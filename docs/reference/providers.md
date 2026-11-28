@@ -1,0 +1,891 @@
+# Provider adapters: Claude Code, Codex, Antigravity
+
+Research notes for `t3-rust`: how T3 Code drives its three agent providers, and how a Rust
+server should do the same while staying wire-compatible with the T3 mobile app.
+
+- Reference checkout: `/Users/matthew/Projects/reference/t3code` at `1068d8a6`. Every path below
+  is relative to that checkout unless it starts with `~` or `/`.
+- Installed CLIs checked on 2026-11-28: `claude` 2.1.332, `agy` 1.4.0. `codex` is **not
+  installed** on this machine, so every Codex fact comes from T3's source and recorded fixtures.
+- Lines marked **UNVERIFIED** are inferences or facts not confirmed against a running binary.
+
+## Contents
+
+1. [The adapter interface](#1-the-adapter-interface-provider-core)
+2. [Claude driver](#2-claude-driver)
+3. [Codex driver](#3-codex-driver)
+4. [Antigravity driver](#4-antigravity-driver-acp)
+5. [Injecting T3's MCP server](#5-how-t3-injects-its-own-mcp-server)
+6. [Model manifest and catalogs](#6-model-manifest-model-lists-and-options)
+7. [Recommended Rust design and replay tests](#7-recommended-rust-design)
+
+---
+
+## 1. The adapter interface (provider-core)
+
+The contract lives in `packages/provider-core/src/server/ProviderAdapter.ts`. The "V2" name is
+the only version left: the orchestrator (`apps/server/src/orchestration-v2/`) consumes nothing
+else. The driver implementations do **not** live in `packages/provider-*`. Claude, Codex and
+Antigravity live in `apps/server/src/orchestration-v2/Adapters/{Claude,Codex,Antigravity}AdapterV2.ts`,
+with probes and catalogs in `apps/server/src/provider/`. `packages/provider-acp` is the shared ACP
+adapter that Antigravity, Grok, Kiro and others reuse.
+
+### 1.1 Three layers
+
+| Layer | Where | Role |
+|---|---|---|
+| `ProviderDriver<Config>` | `packages/provider-core/src/server/driver.ts:130-141` | Per driver kind. Has `configSchema`, `defaultConfig`, and `create(input) -> ProviderInstance`. Different instances must share no mutable state (`driver.ts:129`). |
+| `ProviderInstance` | `driver.ts:44-105` | One configured instance, such as "Claude (work account)". Carries `snapshot` (status, models, usage), `snapshotForCwd`, `refreshModels`, `textGeneration`, `auth`, and **`orchestrationAdapter: ProviderAdapterV2`**. |
+| `ProviderAdapterV2` service | `ProviderAdapter.ts:897-918` | `getCapabilities()`, `planSelectionTransition()`, `openSession(input) -> ProviderAdapterV2SessionRuntime` (scoped), and the optional flag `checksVersionAtHandshake`. |
+
+`ProviderDriverKind` is a branded slug (`packages/contracts/src/providerInstance.ts:17`). The
+driver kinds used here are `"claudeAgent"`, `"codex"` and `"antigravity"`
+(`packages/contracts/src/model.ts:121-130`; antigravity is at
+`apps/server/src/orchestration-v2/Adapters/AntigravityAdapterV2.ts:66`).
+
+### 1.2 `ProviderAdapterV2SessionRuntime` methods
+
+Defined at `ProviderAdapter.ts:770-895`. Methods marked *req* are required; the rest are optional,
+and a missing one means "unsupported".
+
+| Method | Req | Purpose |
+|---|---|---|
+| `events: Stream<ProviderAdapterV2Event>` | req | Single-consumer event stream. `subscribeEvents` is the broadcast variant (`:777-779`). |
+| `ensureThread(EnsureThreadInput) -> ProviderThread` | req | Create or bind a native thread for an app thread (`:579-587`, `:807-809`). |
+| `resumeThread({providerThread, threadId?, modelSelection?, runtimePolicy?, importedNativeSession?})` | req | Reload a native thread after restart (`:810-817`). |
+| `startTurn(TurnInput)` | req | Send a user message and start a run (`:589-613`, `:824-826`). Returns once accepted; progress arrives on `events`. |
+| `steerTurn(SteerInput)` | req | Inject a message into the running turn (`:633-643`). May fail with `ProviderAdapterSteerRunUnsupportedError` or `...SteerDeclinedError`. |
+| `interruptTurn({providerThread, providerTurnId, requestRuntimeRestart?})` | req | Stop (`:645-649`). `ProviderAdapterInterruptTimeoutError` means the provider never confirmed (`:467-480`). |
+| `respondToRuntimeRequest({requestId, decision?, feedback?, answers?})` | req | Answer approvals and user-input questions (`:651-656`). |
+| `readThreadSnapshot`, `rollbackThread`, `forkThread` | req | History operations (`:658-699`). Rollback targets `thread_start` or a `provider_turn`. |
+| `resumeTurn`, `compactThread`, `injectHistory`, `applyModelSelection`, `applyThreadTitle`, `stopTask`, `awaitBackgroundTasks`, `stopSubagent`, `unloadThread`, `uploadFeedback`, `nativeTurnKept`, `getModelContextWindow`, `canReuseContextUsage`, `normalizeThreadLoadModelSelection`, `hasPendingBackgroundWork[ForThread]` | opt | Feature-gated extras (`:780-874`). |
+| `mcpApps {listTools, callTool, readResource}`, `mcpSignIn {start, complete}` | opt | Interactive MCP apps and MCP OAuth (`:726-762`). |
+| Fields `instanceId`, `driver`, `providerSessionId`, `providerSession`, `canResumeAfterRestart`, `backgroundTasksEndWithProcess` | | Session identity and flags. |
+
+Key inputs:
+
+- **`ProviderAdapterV2RuntimePolicy`** (`:65-77`): `runtimeMode` (`approval-required` /
+  `auto-accept-edits` / `auto` / `full-access`, defined at
+  `packages/contracts/src/providerPolicy.ts:25-30`), `interactionMode` (`default` / `plan`,
+  `providerPolicy.ts:45`), `cwd`, and the opaque `approvalPolicy` / `sandboxPolicy` (Codex-shaped).
+  It also has `maxRuntimeMode` (the admin ceiling) and `workspace {folders[], extraRoots[]}`.
+- **`ProviderAdapterV2TurnMessage`** (`:80-88`): `messageId`, `text`, `attachments[]`,
+  `createdBy`, `creationSource`, `scheduledTaskId`, `senderThreadId`.
+- **`TurnInput`** also carries `runId`, `runOrdinal`, `attemptId`, `rootNodeId`, `providerThread`,
+  `modelSelection`, `appContext[] {key, text, updatedAt}` (MCP "app notes"), `inlineContextLength`
+  and `agentFeedback`.
+- **`OpenSessionInput`** (`:567-577`): `threadId`, `providerSessionId`, `modelSelection`,
+  `runtimePolicy`, `promptSuggestions`, `resumeFromSession`, `initialNativeThreadId`.
+
+Errors are tagged structs (`:253-565`). Their union is `ProviderAdapterV2Error`, and each carries
+`driver` plus ids. The adapter must report two cases as typed errors:
+`ProviderAdapterOpenSessionError.requiresSignIn` and `ProviderAdapterThreadInUseError` (the native
+thread is owned by another process, so the caller must not fall back).
+
+### 1.3 Runtime events (field level)
+
+`ProviderAdapterV2Event` (`ProviderAdapter.ts:101-250`). Every event has `type` and
+`driver: ProviderDriverKind`.
+
+| `type` | Fields |
+|---|---|
+| `app_thread.created` | `appThread: OrchestrationV2AppThread`, `createOnly?` |
+| `provider_session.updated` | `providerSession: OrchestrationV2ProviderSession` |
+| `provider_thread.updated` | `providerThread`, `pendingBackgroundWork?`, `sessionScoped?`, `retainedNativeTurnIds?` |
+| `thread_model_selection.updated` | `threadId`, `instanceId`, `changes[] {id, from, to}` (for example, the agent leaving plan mode) |
+| `provider_turn.updated` | `threadId?`, `providerTurn: OrchestrationV2ProviderTurn`, `retainedRuntimeRequestIds?` |
+| `node.updated` | `node: OrchestrationV2ExecutionNode` |
+| `subagent.updated` | `subagent: OrchestrationV2Subagent` |
+| `message.updated` | `message: OrchestrationV2ConversationMessage` |
+| `turn_item.updated` | `turnItem: OrchestrationV2TurnItem`, `sessionScoped?` |
+| `steer.updated` | `threadId`, `runId`, `messageId`, `status: pending/completed/cancelled` |
+| `background_work.updated` | `providerTurnId`, `pending: bool` |
+| `background_work.lost` | `threadId`, `providerThreadId`, `tasks[]: PendingBackgroundTask` |
+| `command_output.delta` | `threadId`, `itemId`, `chunk` (not persisted; live viewers only) |
+| `prompt_suggestion.updated` | `threadId`, `runId`, `text` (not persisted) |
+| `runtime_request.updated` | `threadId?`, `runtimeRequest: OrchestrationV2RuntimeRequest` |
+| `plan.updated` | `plan: OrchestrationV2PlanArtifact` |
+| `turn.terminal` (success) | `providerThreadId`, `providerTurnId`, `runOrdinal`, `status: completed/interrupted/cancelled`, `failure: null`, `reason?`, `threadDisposition: reusable/broken`, `promptDropped?`, `retainedRuntimeRequestIds?` |
+| `turn.terminal` (failed) | the same, plus `failureItemOrdinal`, `failureItemId?`, `status: "failed"`, `failure: ProviderFailure`, `retry?`, `retryStartedAt?`, `childTurnsContinue?` |
+
+The payload types are in `packages/contracts/src/orchestrationV2.ts`. **These are what reach the
+mobile app through projections**, so Rust serde must match them exactly, including optional-key
+vs `null` semantics.
+
+- `OrchestrationV2ProviderRef` (`:180-187`): `{driver, nativeId|null, strength: strong/weak/none, fingerprint?, ordinal?}`.
+- `OrchestrationV2ProviderSession` (`:1111-1137`): `id, driver, providerInstanceId, status (starting/ready/running/waiting/stopped/error), cwd, model|null, capabilities, extensionStatuses[] {key,text}, startupPhase?, startupPhaseThreadId?, createdAt, updatedAt, lastError|null`.
+- `OrchestrationV2ProviderThread` (`:1264-1299`): `id, driver, providerInstanceId, providerSessionId|null, appThreadId|null, ownerNodeId|null, nativeThreadRef|null, nativeConversationHeadRef|null, status (not_loaded/idle/active/archived/closed/error), firstRunOrdinal, lastRunOrdinal, handoffIds[], forkedFrom|null, pendingBackgroundTasks[], contextUsage|null, nativeMetadata|null, goal|null, createdAt, updatedAt`.
+- `OrchestrationV2ProviderTurn` (`:1358-1384`): `id, providerThreadId, nodeId, runAttemptId|null, nativeTurnRef|null, nativeThreadRef?, ordinal, status (pending/running/completed/interrupted/failed/cancelled), startedAt|null, completedAt|null, tokenUsage?, turnTokenUsage?, model?, promptDropped?`.
+- `OrchestrationV2ExecutionNode` (`:912-950`): `kind` is one of root_turn, assistant_message, reasoning, plan, todo_list, tool_call, approval_request, user_input_request, subagent, hook or system, plus status and native refs.
+- `OrchestrationV2TurnItem` (`:1914-2152`): discriminated by `type`. Base fields are at `:1789-1815` (`id, threadId, runId, nodeId, providerThreadId, providerTurnId, nativeItemRef, parentItemId, ordinal, status, title, startedAt, completedAt, updatedAt`, plus `tool*` presentation hints). Variants: `notification`, `user_message`, `assistant_message {phase?, delivery?, messageId, text, streaming}`, `reasoning {text, streaming}`, `proposed_plan {planId, markdown, streaming}`, `todo_list {planId, steps[], explanation?}`, `user_input_request {requestId, questions[], questionAnswer?}`, `file_change {fileName, additions?, deletions?, diffStr?, oldStr?, newStr?, changes?}`, `command_execution {input, output?, exitCode?, monitor?, completionWake?}`, `file_search`, `web_search`, `approval_request {requestId, requestKind, prompt?, reason?, fullAccessOverride?, appName?, pushHooks?, options?}`, `checkpoint`, `run_interrupt_request`, `run_interrupt_result`, `system_notice`, `error {failure, retry?}`, `compaction`, `handoff`, `fork`, `thread_created`, `secret_request`, `link_request`, `feedback_request`, `subagent`, and `dynamic_tool {toolName, input, output?}`.
+- `OrchestrationV2ProviderFailure` (`:1748-1756`): `class` (usage_limit, provider_error, transport_error, permission_error, validation_error or unknown), `message`, `code|null`, `retryable|null`, `resetAt?`, `verificationUrl?`.
+
+### 1.4 Capability flags
+
+`OrchestrationV2ProviderCapabilities` (`orchestrationV2.ts:302-447`) groups booleans and strengths
+under `sessions`, `threads`, `turns`, `streaming`, `tools`, `approvals`, `planning`, `subagents`,
+`context`, `checkpointing`, `identity` (strong/weak/none for native thread, turn, item and request
+ids) and `runtimePolicy.enforcement` (`native` or `client-boundary`). Each adapter publishes a
+constant set:
+
+| Flag (selection) | Claude | Codex | Antigravity (ACP base + overrides) |
+|---|---|---|---|
+| `sessions.supportsMultipleProviderThreadsPerSession` | false (one CLI per thread) | **true** (one app-server, many threads) | false |
+| `sessions.supportsModelSwitchInSession` | true | true | true |
+| `sessions.supportsRuntimeModeSwitchInSession` | false | true | true |
+| `threads.canReadThreadSnapshot` | false | true | false |
+| `threads.canRollbackThread` / `canForkThread` | true / true | true / true | true (fresh session + replay) / false |
+| `turns.exposesNativeTurnId` | false | true | false |
+| `turns.supportsActiveSteering` | true | true | false (ACP base). Antigravity >= 1.5.0 steers by sending a new prompt. |
+| `turns.supportsSteeringByInterruptRestart` | false | true | true |
+| `streaming.streamsToolOutput` | false | true | true |
+| `approvals.supportsApplyPatchApproval` | false | true | false |
+| `approvals.approvalsHaveNativeRequestIds` | true | true | false |
+| `planning.emitsProposedPlan` | true | true | false |
+| `subagents.supportsSubagents` | true | true | true |
+| `identity.nativeTurnIds` | weak | strong | weak |
+| `runtimePolicy.enforcement` | native | native | client-boundary |
+
+Sources: Claude `ClaudeAdapterV2.ts:656-751`, Codex `CodexAdapterV2.ts:355-452`, ACP base
+`packages/provider-acp/src/server/adapter.ts:954-1048`, Antigravity overrides
+`AntigravityAdapterV2.ts:68-84`.
+
+### 1.5 Session lifecycle
+
+1. The orchestrator's `ProviderSessionManager` (`apps/server/src/orchestration-v2/ProviderSessionManager.ts`)
+   picks an instance, issues a per-thread MCP credential (§5, `ProviderSessionManager.ts:660-700`),
+   and calls `adapter.openSession(...)` inside a scope.
+2. The adapter spawns or reuses a process and emits `provider_session.updated` with `status`
+   `starting`, then `ready`. While spawning it sets **`startupPhase`**, a free-form string.
+   Values seen: `"launch"` (the next turn will start a new process), `"mcp"` (waiting for MCP servers),
+   `"resume"` (loading a native session) and `"plugins"` (the contract comment). Sources:
+   `orchestrationV2.ts:1124-1130`, Claude `ClaudeAdapterV2.ts:7055-7071`, ACP
+   `adapter.ts:9613-9630` and `:9242`, `:10373`. Codex reports per-thread
+   `startupPhaseThreadId` (`CodexAdapterV2.ts:2585-2598`). Clients ignore phase values they don't know.
+3. `ensureThread` or `resumeThread` returns a `ProviderThread` with `nativeThreadRef` (Claude
+   session uuid, Codex thread id, ACP sessionId).
+4. `startTurn` makes the adapter emit `provider_turn.updated(running)`, `node.updated(root_turn)`,
+   then streams `turn_item.updated` and `message.updated`. It ends with exactly one `turn.terminal`.
+5. Stopping calls `interruptTurn`. Teardown closes the scope, and the process is killed.
+
+### 1.6 Pending requests (approvals and questions)
+
+Every adapter does the same thing (see Claude `canUseToolEffect`, `ClaudeAdapterV2.ts:13475-13738`,
+and Codex `CodexAdapterV2.ts:6384-6463`):
+
+1. A native permission or question callback arrives.
+2. The adapter builds three artifacts and emits them in order: `node.updated` (kind
+   `approval_request` or `user_input_request`), `runtime_request.updated` (status `pending`), and
+   `turn_item.updated` (type `approval_request` or `user_input_request`).
+3. It stores a `Deferred` in `pendingRuntimeRequests: Map<RuntimeRequestId, {type, decision|answers}>`.
+4. `respondToRuntimeRequest` completes that deferred. The native callback then returns, and the
+   adapter emits a resolved `runtime_request.updated`.
+5. If the native side withdraws the request (its abort signal fires), the request is cancelled.
+
+`OrchestrationV2RuntimeRequest` (`orchestrationV2.ts:1422-1447`): `id, nodeId, providerTurnId,
+nativeRequestRef, kind` (`command | file-read | file-change | mcp-elicitation | permission |
+dynamic_tool_call | user_input | auth_refresh`), `status: pending/resolved/expired/cancelled`,
+`responseCapability` (`{type:"live", providerSessionId, supportsFeedback?}`, `{type:"message"}` or
+`{type:"not_resumable", reason}`), `createdAt, resolvedAt, decision?, feedback?, answers?`.
+
+- Decisions: `accept | acceptForSession | acceptAlways | decline | cancel` (`providerPolicy.ts:58-64`).
+- Answers: `Record<questionId, unknown>` (`providerPolicy.ts:92`).
+- Questions: `OrchestrationV2UserInputQuestion` (`orchestrationV2.ts:1576-1595`): `{id, header,
+  question, options[] {label, description, value?, preview?}, multiSelect?, allowCustomAnswer?,
+  initialAnswer?, required?}`.
+
+### 1.7 Usage limits
+
+`ProviderUsageLimitsUpdate {windows[]}` (`packages/contracts/src/providerUsageLimits.ts:72-74`). Each
+window is `ServerProviderUsageWindow {id, kind: session/weekly/monthly/other, label, modelIds?,
+providerIds?, usedPercent 0..100, resetsAt?, windowDurationMins?}` (`:8-19`). Updates merge by window
+`id` into the instance snapshot through `ManagedServerProvider.applyUsageLimits`
+(`packages/provider-core/src/server/snapshot.ts:10-31`). Sources:
+
+- Claude: `rate_limit_event.rate_limit_info.rateLimitType` maps `five_hour` to the "Session" window
+  and `seven_day` to "Weekly" (`apps/server/src/provider/claudeUsageLimits.ts:25-26`). It also reads
+  the SDK usage call during probes (`ClaudeProvider.ts:549-560`).
+- Codex: notification `account/rateLimits/updated` (`CodexAdapterV2.ts:5396`) and request
+  `account/rateLimits/read`. `primary`/`secondary` become 5-hour/weekly windows, or monthly for
+  Free/Go plans (`apps/server/src/provider/codexUsageLimits.ts:59-68`).
+- Antigravity: `apps/server/src/provider/Drivers/antigravityUsageReader.ts` (not studied in detail; **UNVERIFIED**).
+
+---
+
+## 2. Claude driver
+
+### 2.1 How T3 runs Claude Code
+
+T3 uses the **Claude Agent SDK** (`@anthropic-ai/claude-agent-sdk ^0.3.321`,
+`apps/server/package.json:38`) in Node. The SDK spawns the `claude` CLI as a child process and talks
+NDJSON over stdin/stdout. T3 sets `pathToClaudeCodeExecutable` to the user's binary
+(`ClaudeAdapterV2.ts:2748-2750`). The process model is **one long-lived streaming `query()` per
+thread**: prompts are offered as an async iterable, and the process stays alive between turns.
+Options are built in `makeClaudeQueryOptions` (`ClaudeAdapterV2.ts:2581-2795`):
+
+- `model` = compiled API model id. `effort` comes from the model option `effort`. Thinking is
+  `{type:"adaptive", display:"summarized"}`, plus `settings.showThinkingSummaries:true` unless the
+  model disables thinking.
+- **Thread identity:** a new thread passes `sessionId: <nativeThreadId>`, so T3 chooses the Claude
+  session UUID. A resumed thread passes `resume: <nativeThreadId>`. `resumeSessionAt` is used for
+  rollback (`:2647-2649`).
+- `tools: {type:"preset", preset:"claude_code"}`, or the read-only list `["Read","Glob","Grep"]`
+  (`:756-766`).
+- `permissionMode` comes from the runtime policy (table below). `allowDangerouslySkipPermissions`
+  is set for bypass. `canUseTool` is installed in nearly every mode, because T3 must catch
+  `AskUserQuestion`, `ExitPlanMode` and the user's ask rules (`:1632-1633`, `:3869-3916`).
+- `includePartialMessages: true` (token streaming), `promptSuggestions`, `title`,
+  `additionalDirectories` (cwd, extra roots, attachments dir, `--add-dir` launch args), and `cwd`.
+- `systemPrompt: {type:"preset", preset:"claude_code", append: <T3 runtime + orchestration instructions>}` (`:2754-2771`).
+- `mcpServers: {"t3-code": {type:"http", url, headers:{Authorization}, timeout: 65min}}` and
+  `allowedTools: ["mcp__t3-code__*"]` (§5, `:2913-2946`).
+- `hooks.Stop` / `hooks.SubagentStart` as JS callbacks (`:2773-2783`).
+- `env` includes `T3CODE_THREAD_ID=<threadId>` (`:1796`). The user's `launchArgs` are parsed and
+  folded in as `extraArgs` (`:2614-2626`).
+
+Runtime policy to Claude `permissionMode` (`permissionModeForClaudeRuntimePolicy`, `:3800-3846`):
+
+| T3 | Claude |
+|---|---|
+| `interactionMode: plan` | `plan` (the permission callback is always installed) |
+| `approval-required` | `default` (+ `canUseTool`) |
+| `auto-accept-edits` | `acceptEdits` (+ `canUseTool`) |
+| `auto` | `auto` (+ `canUseTool`); falls back to `default` if auto is disabled by settings |
+| `full-access` | `bypassPermissions` (+ `--allow-dangerously-skip-permissions`); falls back to `auto` or `default` when bypass is disabled by managed settings |
+| read-only sandbox | `dontAsk` + read-only tools |
+
+### 2.2 What the SDK sends to the CLI
+
+This was extracted from the SDK bundle on this machine,
+`~/.bun/install/cache/@anthropic-ai/claude-agent-sdk@0.2.117@@@1/sdk.mjs`. That is an older version
+than T3's ^0.3.321, so newer flags may exist (**UNVERIFIED** for 0.3.x). `ProcessTransport.initialize()`
+builds the argv:
+
+```
+claude --output-format stream-json --verbose --input-format stream-json
+  [--thinking adaptive|disabled | --max-thinking-tokens N] [--thinking-display summarized|omitted]
+  [--effort low|medium|high|xhigh|max] [--max-turns N] [--max-budget-usd X]
+  [--model M] [--agent A] [--betas a,b] [--json-schema JSON]
+  [--permission-prompt-tool stdio]          # when canUseTool is set
+  [--continue] [--resume <session-id>] [--allowedTools a,b] [--disallowedTools a,b]
+  [--tools ""|default|a,b] [--mcp-config '{"mcpServers":{...}}'] [--setting-sources=user,project]
+  [--strict-mcp-config] [--permission-mode M] [--allow-dangerously-skip-permissions]
+  [--fallback-model M] [--include-hook-events] [--include-partial-messages]
+  [--add-dir D]... [--plugin-dir D]... [--fork-session] [--resume-session-at <msg-uuid>]
+  [--session-id <uuid>] [--no-session-persistence] [--settings <json|file>] [--<extraArg> v]...
+env: CLAUDE_CODE_ENTRYPOINT=sdk-ts (unless set), NODE_OPTIONS removed, DEBUG removed
+```
+
+Everything else goes through the **control protocol** on stdin. The first message is an `initialize`
+control request carrying `hooks` (callback ids), `sdkMcpServers`, `systemPrompt`,
+`appendSystemPrompt`, `agents`, `title`, `promptSuggestions` and similar
+(`agentSdkTypes`: `sdk.d.ts:2398-2423`). **The preset `append` text travels in
+`initialize.appendSystemPrompt`, not in `--append-system-prompt`.** T3 relies on this
+(`ClaudeAdapterV2.ts:2627-2633`).
+
+`claude --help` (2.1.332) confirms the public flags above and adds `--permission-prompts host|none`,
+`--replay-user-messages`, `--forward-subagent-text`, `--exclude-dynamic-system-prompt-sections`,
+`--system-prompt-snapshot`, `--autocompact`, `--prompt-suggestions` and `--bare`.
+`--permission-prompt-tool`, `--thinking`, `--thinking-display` and `--resume-session-at` are **not
+listed** in `--help`. They are hidden but used by the SDK. `--permission-prompt-tool stdio` was
+verified to work (see 2.4). The other hidden flags are **UNVERIFIED** on 2.1.332.
+
+### 2.3 Driving `claude` from Rust (no SDK)
+
+Spawn one process per thread with the argv above, using piped stdio and `cwd` = thread cwd. Every
+line in either direction is one JSON object.
+
+**Host to CLI (stdin):**
+
+```jsonc
+// 1. handshake (send before the first user message; the SDK awaits it)
+{"type":"control_request","request_id":"r1","request":{"subtype":"initialize",
+  "appendSystemPrompt":"<T3 instructions>","promptSuggestions":false,"title":"Thread title",
+  "hooks":{"Stop":[{"matcher":null,"hookCallbackIds":["hook_0"]}]}}}
+// 2. a user turn (content is a string or Anthropic content blocks; images are base64 blocks)
+{"type":"user","session_id":"","message":{"role":"user","content":"hello"},"parent_tool_use_id":null}
+// steering mid-turn: same shape with "priority":"next" ("now" cancels in-flight tools; T3 avoids it)
+{"type":"user","message":{...},"parent_tool_use_id":null,"priority":"next","uuid":"<uuid>"}
+// 3. other control requests
+{"type":"control_request","request_id":"r2","request":{"subtype":"interrupt"}}
+{"type":"control_request","request_id":"r3","request":{"subtype":"set_model","model":"claude-opus-5-5"}}
+{"type":"control_request","request_id":"r4","request":{"subtype":"set_permission_mode","mode":"plan"}}
+{"type":"control_request","request_id":"r5","request":{"subtype":"apply_flag_settings","settings":{"effortLevel":"high","fastMode":null}}}
+{"type":"control_request","request_id":"r6","request":{"subtype":"stop_task","task_id":"..."}}
+{"type":"control_request","request_id":"r7","request":{"subtype":"rename_session","title":"..."}}
+// 4. answers to CLI-initiated control requests
+{"type":"control_response","response":{"subtype":"success","request_id":"<cli id>","response":{...}}}
+{"type":"control_response","response":{"subtype":"error","request_id":"<cli id>","error":"msg"}}
+```
+
+**CLI to host (stdout):** any `SDKMessage` (`sdk.d.ts:2804`), plus `control_request`,
+`control_response`, `control_cancel_request {request_id}` and `keep_alive`. The SDK's read loop is
+`sdk.mjs` `readMessages()`: it routes `control_response` by `request_id`, dispatches
+`control_request`, and drops `keep_alive`.
+
+- `system/init`: `{cwd, tools[], mcp_servers[{name,status}], model, permissionMode, slash_commands, skills, plugins, claude_code_version, session_id}` (`sdk.d.ts:3158-3189`).
+- `stream_event`: `{event: BetaRawMessageStreamEvent, parent_tool_use_id, uuid, session_id}` (`:2855-2862`). The event is `message_start`, `content_block_start` (`text`, `thinking` or `tool_use`), `content_block_delta` (`text_delta`, `thinking_delta` or `input_json_delta`), `content_block_stop`, `message_delta` (usage) or `message_stop`.
+- `assistant`: a full `BetaMessage` snapshot per completed message, with `parent_tool_use_id` (non-null means a subagent) (`:2186-2193`).
+- `user`: tool results (`tool_result` blocks), plus `tool_use_result` with structured output.
+- `result`: `subtype` is `success`, `error_during_execution`, `error_max_turns` or similar. It has `is_error, result, stop_reason, terminal_reason, usage, modelUsage, total_cost_usd, permission_denials, errors[], api_error_status` (`:2935-2979`). This is the turn terminal.
+- `system` subtypes: `status {status: compacting|requesting|null, permissionMode}`, `compact_boundary`, `api_retry {attempt, max_retries, retry_delay_ms, error_status}`, `task_started / task_progress / task_updated / task_notification` (background tasks and subagents), `session_state_changed {idle|running|requires_action}`, `hook_started / hook_response`, `thinking_tokens`, `background_tasks_changed`, `commands_changed` and `informational`.
+- `rate_limit_event {rate_limit_info: {status, resetsAt, rateLimitType, utilization, ...}}` (`:2910-2933`), `prompt_suggestion {suggestion}`, `tool_progress` and `auth_status`.
+
+**Permission callbacks** (`--permission-prompt-tool stdio`): the CLI sends
+
+```json
+{"type":"control_request","request_id":"<id>","request":{"subtype":"can_use_tool","tool_name":"Bash",
+ "input":{...},"permission_suggestions":[...],"blocked_path":null,"decision_reason":"...",
+ "decision_reason_type":"rule","title":"...","display_name":"...","tool_use_id":"toolu_..","agent_id":null}}
+```
+
+(`sdk.d.ts:2503-2520`). The host replies with a `control_response` whose `response` is a
+`PermissionResult` (`sdk.d.ts:1719-1731`): either `{"behavior":"allow","updatedInput":{...},
+"updatedPermissions":[...],"toolUseID":"..","decisionClassification":"user_temporary"}` or
+`{"behavior":"deny","message":"..","interrupt":true?,"toolUseID":".."}`. The SDK copies
+`toolUseID` from the request (`sdk.mjs` `processControlRequest`). The CLI may withdraw a pending
+request with `control_cancel_request`; cancel the matching T3 runtime request when that happens.
+
+Other CLI-initiated control requests are `hook_callback {callback_id, input, tool_use_id}`,
+`mcp_message {server_name, message}` (only for in-process "sdk" MCP servers, which T3 doesn't use
+for its own server), `elicitation {mcp_server_name, message, mode, url, requested_schema}` and
+`request_user_dialog {dialog_kind, payload}`.
+
+### 2.4 Verified handshake (2.1.332)
+
+```sh
+printf '%s\n' '{"type":"control_request","request_id":"r1","request":{"subtype":"initialize","appendSystemPrompt":"x","promptSuggestions":false}}' \
+ | claude -p --output-format stream-json --verbose --input-format stream-json \
+     --permission-prompt-tool stdio --permission-mode default --no-session-persistence --model sonnet
+```
+
+This sent no prompt and made no model call. The CLI emitted `system/hook_started`,
+`system/hook_response` (SessionStart hooks), then
+`{"type":"control_response","response":{"subtype":"success","request_id":"r1","response":{...}}}`.
+The response keys were `commands, agents, output_style, available_output_styles, models, account,
+pid, claude_code_version, current_permission_mode, fast_mode_state, session_state, capabilities, ...`.
+`models[]` entries look like
+`{"value":"opus","resolvedModel":"claude-opus-5-5","displayName":"Opus 5.5","supportsEffort":true,"supportedEffortLevels":["low","medium","high","xhigh","max"],"supportsAdaptiveThinking":true,"supportsFastMode":true,"supportsAutoMode":true,"supportsThinkingOff":false}`.
+This list is what T3's probe feeds `claudeReportedModels` (§6). `system/init` was **not** emitted
+before the first user message.
+
+### 2.5 Models, effort, plan mode, interrupt, resume
+
+- **Model:** use `--model <apiModelId>` at spawn, or `set_model` live. T3 switches live only when
+  `canApplyClaudeSelectionLive` holds (`ClaudeAdapterV2.ts:2417-2427`): the thinking toggle is
+  unchanged, effort isn't being cleared, and the pinned alias is unchanged. Otherwise it restarts
+  the process with `--resume`. If a custom model shares an alias name, T3 pins it with the env var
+  `ANTHROPIC_DEFAULT_<ALIAS>_MODEL` (`:2668-2675`).
+- **Effort:** use `--effort` at spawn, or `apply_flag_settings {effortLevel, fastMode, ultracode}`
+  live (`:2429-2436`). The manifest maps the pseudo-efforts `ultracode` to `xhigh` and `ultrathink`
+  to `null` (prompt-injected: T3 prefixes the prompt; `applyClaudePromptEffortPrefix`).
+- **Plan mode:** `--permission-mode plan` or `set_permission_mode`. T3 intercepts `ExitPlanMode` in
+  `can_use_tool`. It emits the plan as a `proposed_plan` turn item, then **denies** the call with
+  the message "The client captured your proposed plan. Stop here…" (`:13601-13619`).
+- **AskUserQuestion:** intercepted in `can_use_tool`, which emits a `user_input_request`. When
+  answered, T3 replies `allow` with `updatedInput: {questions, answers}` (`:13531-13599`).
+- **Interrupt:** `control_request {subtype:"interrupt"}`. The CLI then emits a `result` (classified
+  by `terminal_reason` / `errors[]`: `aborted_streaming`, `aborted_tools`, "interrupt",
+  "cancel"; `:5184-5207`).
+- **Resume and session ids:** pass `--session-id <uuid>` on first launch and `--resume <uuid>`
+  afterwards. Transcripts live under `~/.claude/projects/<cwd-slug>/<uuid>.jsonl`. Rollback and fork
+  use the SDK's `forkSession` / `getSessionMessages` in a worker (`ClaudeAdapterV2.ts:1576-1630`,
+  rollback `:16050`), which rewrite transcript files. In Rust, reimplement them with
+  `--resume <id> --fork-session --resume-session-at <assistant-msg-uuid>`. **UNVERIFIED** whether the
+  CLI flags alone reproduce the SDK helpers; the helpers operate on JSONL files directly.
+- **Steer:** write another `user` line with `"priority":"next"` (`:15308-15311`).
+
+### 2.6 How T3 maps Claude messages to events
+
+The main router is in `ClaudeAdapterV2.ts`, from about `:11400` to `:13100`.
+
+| Claude input | T3 events |
+|---|---|
+| prompt offered | `provider_turn.updated(running)`, `node.updated(root_turn)`, `turn_item.updated(user_message)` |
+| `stream_event` `message_start` | resets per-message block state and emits context usage (`:11884-11890`) |
+| `content_block_start/delta(thinking)` | `reasoning` item, id `"<msgId>:thinking:<n>"`, streaming deltas (`:11899-11924`) |
+| `content_block_start/delta(text)` | `assistant_message` item, id `"<msgId>:text:<n>"` (`:11926-11955`); deltas are coalesced (`ProviderTextDeltaCoalescer.ts`) |
+| `content_block_stop` | completes the reasoning or text item (`:11956-11977`) |
+| `assistant` snapshot | backfills text that didn't stream, and starts tool calls for `tool_use` blocks |
+| `tool_use` block | `node.updated(tool_call)` plus a turn item typed by tool name (`CLAUDE_KNOWN_TOOL_CLASSIFICATIONS`, `:4168-4192`): Bash becomes `command_execution`; Edit, MultiEdit, Write and NotebookEdit become `file_change`; WebSearch and WebFetch become `web_search`; Read, Grep, Glob, Task and anything else become `dynamic_tool`. `Agent`/`Task` launches become `subagent.updated` plus a `subagent` item. `TodoWrite` becomes `plan.updated(todo_list)` and a `todo_list` item (`:12748-12765`). |
+| `user` `tool_result` | completes the tool item with output; `tool_use_result` carries structured data |
+| `can_use_tool` | `approval_request` or `user_input_request` (§1.6). `requestKind` comes from the tool table (Bash is `command`, edits are `file-change`, reads are `file-read`) |
+| `elicitation` | `approval_request` with kind `mcp-elicitation` (`:13743-13800`) |
+| `system/task_*` | background work, `subagent.updated`, `background_work.updated`, `command_output.delta` (task output tail: `ClaudeTaskOutputTail.ts`) |
+| `system/compact_boundary`, `status:compacting` | `compaction` item (`:12162-12200`) |
+| `system/api_retry` | `error` item with `retry` (`:12303`) |
+| `rate_limit_event` | usage-limit update (§1.7) (`:11604`) |
+| `prompt_suggestion` | `prompt_suggestion.updated` (`:11569`) |
+| `result` | `turn.terminal` (`completed`, `interrupted` or `failed`, with `ProviderFailure`). HTTP 429 or `usage_limit` gives class `usage_limit` (`:5397-5411`) |
+
+Decision to `PermissionResult` (`permissionResultFromDecision`, `:4962-5004`):
+`accept` becomes `allow` (`user_temporary`). `acceptForSession` becomes `allow` plus
+`updatedPermissions` (suggestions re-targeted to `destination:"session"`, or
+`addRules [{toolName}]`; `user_permanent`). `decline` becomes `deny` "User declined tool execution."
+`cancel` becomes `deny` with `interrupt:true`. Feedback text becomes the deny message
+"The user declined this tool call and said:\n…".
+
+---
+
+## 3. Codex driver
+
+### 3.1 Spawn
+
+- Command: `<binaryPath> app-server -c thread_unload_delay_secs=0 [launchArgs…]`
+  (`apps/server/src/provider/codexLaunchArgs.ts:19-27`). The env var `T3CODE_CODEX_LAUNCH_ARGS`
+  overrides the launch args (`:4-12`).
+- Env: `CODEX_INTERNAL_ORIGINATOR_OVERRIDE="T3 Code"` and an expanded `CODEX_HOME`
+  (`apps/server/src/provider/CodexProvider.ts:610-640`).
+- There is **one shared app-server per instance**, serving every Codex thread. Each frame is
+  routed by `threadId` (`CodexAdapterV2.ts:1849`). Per-thread identity therefore goes in
+  per-thread config, not in the process env (§3.3).
+
+### 3.2 Wire protocol
+
+The protocol is JSON-RPC over stdio, one JSON object per line (`\n`), **without** the
+`"jsonrpc":"2.0"` member. Recorded frames look like `{"id":1,"method":"initialize","params":{…}}` and
+`{"id":1,"result":{…}}`, and notifications are `{"method":"…","params":{…}}`. Sources:
+`packages/effect-codex-app-server/src/protocol.ts:111` and `:461`, and fixture
+`apps/server/src/orchestration-v2/testkit/fixtures/simple/codex_transcript.ndjson`. Types are
+generated from upstream JSON Schema at `openai/codex/codex-rs/app-server-protocol/schema/json{,/v1,/v2}`,
+pinned to ref `687a119f…` (`packages/effect-codex-app-server/scripts/generate.ts:16-19`, `:701-703`).
+The method catalog is `src/_generated/meta.gen.ts:5-216`.
+
+Handshake (`CodexAdapterV2.ts:2250-2300`):
+
+```jsonc
+→ {"id":1,"method":"initialize","params":{"clientInfo":{"name":"T3 Code","title":"T3 Code","version":"0.0.44"},
+    "capabilities":{"experimentalApi":true,"optOutNotificationMethods":["turn/diff/updated"],
+    "extensions":{"io.modelcontextprotocol/ui":{"mimeTypes":["text/html;profile=mcp-app"]}}}}}
+← {"id":1,"result":{"userAgent":"t3code_desktop/0.156.1 (...)","codexHome":"...","platformFamily":"unix","platformOs":"linux"}}
+→ {"method":"initialized"}
+```
+
+T3 parses the version from `userAgent` and checks it against the manifest compatibility ranges
+(`>=0.156.0` supported, `<0.149.0` broken; `model-manifest.json`). A second initialize returns
+error `-32600 "Already initialized"`. The initialize timeout is 30 s.
+
+Client to server requests T3 uses:
+
+- `config/read {cwd, includeLayers}`
+- `thread/start` (`V2ThreadStartParams`: `cwd, model, config{}, approvalPolicy?, sandbox?, baseInstructions?, developerInstructions?, threadSource?`; `schema.gen.ts:55882`)
+- `thread/resume {threadId, …}`, `thread/fork`, `thread/read {threadId, includeTurns}`, `thread/revert` (`CodexThreadRevert.ts`), `thread/compact/start`, `thread/name/set`, `thread/settings/update {serviceTier}`, `thread/unsubscribe`, `thread/inject_items`
+- `turn/start` (below), `turn/steer {threadId, expectedTurnId, input[], clientUserMessageId?}` returns `{turnId}`, `turn/interrupt {threadId, turnId}`
+- `model/list {cursor?}` (paginated), `account/read`, `account/rateLimits/read`, `skills/list`, `mcpServerStatus/list`, `feedback/upload`
+
+`turn/start` is built in `buildCodexTurnStartParams` (`CodexAdapterV2.ts:921-1034`):
+
+```jsonc
+{"threadId":"…","input":[{"type":"text","text":"…"} /* or image/localImage */],
+ "cwd":"…","model":"gpt-6-astra","summary":"auto","effort":"medium","serviceTier":"fast"?,
+ "approvalPolicy":…, "approvalsReviewer":"user"|"auto_review", "sandboxPolicy":{"type":"workspaceWrite","writableRoots":[…]},
+ "additionalContext":{"t3_code_…":{"kind":"application"|"untrusted","value":"…"}},
+ "collaborationMode":{"mode":"default"|"plan","settings":{"model":"…","reasoning_effort":"…"}}}
+```
+
+Runtime mode to Codex settings (`codexRuntimeModeTurnDefaults`, `:859-906`):
+
+| T3 | approvalPolicy | reviewer | sandboxPolicy |
+|---|---|---|---|
+| approval-required | `untrusted` | user | `readOnly` |
+| auto-accept-edits | `on-request` | user | `workspaceWrite` |
+| auto | `on-request` | `auto_review` | `workspaceWrite` |
+| full-access | `{granular:{mcp_elicitations:true, request_permissions:false, rules:false, sandbox_approval:false, skill_approval:false}}` | user | `dangerFullAccess` |
+
+Plan mode is `collaborationMode.mode = "plan"`, sent on every turn so that leaving plan mode clears it.
+
+### 3.3 Server notifications and requests, and the mapping
+
+Notifications handled (`CodexAdapterV2.ts:5300-7900`):
+
+| Codex | T3 |
+|---|---|
+| `turn/started {threadId, turn}` | `provider_turn.updated(running)` with a strong native turn id |
+| `item/started {item, startedAtMs, threadId, turnId}`, `item/completed` | turn items by `item.type`: `agentMessage` becomes `assistant_message`; `reasoning` becomes `reasoning`; `commandExecution` becomes `command_execution`; `fileChange` becomes `file_change`; `mcpToolCall` and `dynamicToolCall` become `dynamic_tool` (with MCP-app presentation); `webSearch` becomes `web_search`; `plan` becomes `proposed_plan`; `collabAgentToolCall` and `subAgentActivity` become `subagent` / `subagent.updated`; `contextCompaction` becomes `compaction`; `userMessage` becomes `user_message`; `imageGeneration` / `imageView` become dynamic tool output (`:5857-6280`) |
+| `item/agentMessage/delta {delta,itemId,threadId,turnId}` | streaming `assistant_message` text (`:5300`) |
+| `item/reasoning/summaryTextDelta`, `item/reasoning/textDelta` | streaming `reasoning` |
+| `item/commandExecution/outputDelta` | `command_output.delta` |
+| `item/plan/delta`, `turn/plan/updated {plan[], explanation}` | `proposed_plan` streaming; `todo_list` + `plan.updated` |
+| `thread/tokenUsage/updated` | `provider_thread.updated.contextUsage`, turn token usage |
+| `account/rateLimits/updated` | usage-limit update |
+| `model/rerouted` | turn `model` |
+| `mcpServer/startupStatus/updated` | `startupPhase: "mcp"` and `system_notice` on failure |
+| `thread/goal/*`, `thread/settings/updated`, `thread/closed`, `hook/completed`, `error` | goal, selection, failure items |
+| `turn/completed {threadId, turn}` | `turn.terminal` (`:7888`) |
+
+Server to client requests (`:6384-6910`):
+
+| Codex request | Kind | Response |
+|---|---|---|
+| `item/commandExecution/requestApproval {threadId, turnId, itemId, approvalId?, command, reason, networkApprovalContext, …}` | `command` | `{decision: "accept"\|"acceptForSession"\|"decline"\|"cancel"}`. Under full access T3 auto-accepts (`:6394-6405`), and `acceptAlways` is sent as `acceptForSession` |
+| `item/fileChange/requestApproval` | `file-change` | same decision shape |
+| `item/permissions/requestApproval` | `permission` | scope `session` or `turn` (`:773-780`) |
+| `mcpServer/elicitation/request` | `mcp-elicitation` | `CodexMcpElicitation.ts` |
+| `item/tool/requestUserInput {itemId, questions}` | `user_input` | `{answers: {...}}` (`:6852-6906`) |
+| legacy `execCommandApproval`, `applyPatchApproval` | command, file-change | v1 shapes |
+| `item/tool/call` (dynamic tools), `account/chatgptAuthTokens/refresh` | | managed auth only |
+
+Nothing is answered until the user responds. The request waits on a `Deferred`, the same as Claude.
+
+---
+
+## 4. Antigravity driver (ACP)
+
+### 4.1 Integration
+
+Antigravity is a **flavor of the shared ACP adapter**: `makeAcpAdapterV2` in
+`packages/provider-acp/src/server/adapter.ts` takes the flavor object built in
+`AntigravityAdapterV2.ts:232-330`. The process runtime is
+`packages/provider-acp/src/server/AcpSessionRuntime.ts`, and the protocol client is `packages/effect-acp`.
+Antigravity-specific quirks live in `apps/server/src/provider/acp/Antigravity*.ts`.
+
+- **Spawn:** `<antigravity executable> acp --gemini-dir <profile.geminiHome> --app-data-dir antigravity-acp`,
+  with `cwd` = thread cwd, `extendEnv: false` and a curated env (`apps/server/src/provider/antigravityAuthSupport.ts:547-574`).
+  Login is the same command plus `--login` (`apps/server/src/provider/Drivers/AntigravityDriver.ts:496-498`).
+- **Binary:** T3 downloads a managed build into `<baseDir>/tools/antigravity-acp/<platform>-<arch>/versions/…`.
+  The executable is named `antigravity` on Unix and `agy.exe` on Windows. The release manifest URL
+  is `https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests`, with assets
+  on `storage.googleapis.com/antigravity-public/antigravity-cli/…` checked by sha512
+  (`AntigravityInstallation.ts:190-205`, `antigravityCliRelease.ts:1-60`). A user path or override
+  binary also works.
+- **Version gate:** T3 >= 0.1.10 requires runtime `>=1.5.0 <2`
+  (`apps/server/src/provider/model-manifest.json:90-98`). Behavior also changes by version: `agy acp`
+  1.5.0 steers with a new prompt, and 1.5.1 opens all models to non-allowlisted clients
+  (`AntigravityAcpSupport.ts:75-90`). **The installed `agy` here is 1.4.0, and its `--help` lists
+  no `acp` subcommand.** `agy acp --help` prints the generic usage, so `acp` is hidden or missing in
+  1.4.0 (**UNVERIFIED**). Test against a managed >= 1.5 build.
+
+### 4.2 ACP methods used
+
+`effect-acp` is generated from `agentclientprotocol/agent-client-protocol` release
+`schema.unstable.json` (`packages/effect-acp/scripts/generate.ts:95-99`). Its v2 method tables are in
+`src/_generated/meta.gen.ts`. **Antigravity reports `protocolVersion: 2` but answers with v1 shapes**,
+so the client detects the generation from the response shape (`packages/effect-acp/src/client.ts:1110-1122`)
+and normalizes v1 session updates. The fixture is `packages/effect-acp/test/fixtures/antigravity-initialize.json`:
+`agentCapabilities {loadSession, promptCapabilities{image,audio,embeddedContext}, mcpCapabilities{http,sse},
+sessionCapabilities{list,resume}, auth{logout}}` and `authMethods [oauth-personal, oauth-business, gemini-api-key, …]`.
+
+Client to agent (JSON-RPC 2.0, NDJSON):
+
+- `initialize {protocolVersion:2, clientCapabilities:{fs:{readTextFile:<bool>, writeTextFile:false}, terminal:false, …}, clientInfo:{name:"t3-code",title:"T3 Code",version}}` (`AcpSessionRuntime.ts:2328-2335`, Antigravity overrides `AntigravityAcpSupport.ts:113-152`). Write is off because advertising it swaps the agent's diff edits for whole-file writes.
+- `authenticate {methodId:"oauth-personal"}`, sent eagerly. v1 names it `authenticate`, v2 names it `auth/login`.
+- `session/new {cwd, mcpServers[], additionalDirectories?, _meta?:{antigravity:{systemPrompt:{append}}}}`. The `_meta` is set only when initialize advertises `agentCapabilities._meta.antigravity.systemPrompt.append` (`AntigravityAcpSupport.ts:94-111`). The response carries `sessionId`, `modes`, `models` and `configOptions`.
+- `session/resume {sessionId, cwd, mcpServers}` (`resumeMethod: "resume"`; `session/load` would replay history).
+- `session/prompt {sessionId, prompt: ContentBlock[]}`. Its response is `{stopReason: end_turn|max_tokens|refusal|cancelled…}`, and that response is the turn terminal.
+- `session/cancel {sessionId}` (notification). `cancelBehavior: "wait-for-prompt"` means the client waits for the prompt response instead of interrupting locally.
+- `session/set_mode {sessionId, modeId}` and `session/set_model`, or `session/set_config_option {configId, value}` for `model` and the `thought_level` option.
+
+Agent to client:
+
+- `session/update {sessionId, update}` (notification). `update.sessionUpdate` is one of
+  `user_message_chunk`, `agent_message_chunk`, `agent_thought_chunk`, `tool_call`,
+  `tool_call_update`, `plan`, `available_commands_update`, `current_mode_update`,
+  `config_option_update`, `session_info_update` or `usage_update`, plus extensions such as
+  `plan_update`, `compaction_update` and `terminal_output_chunk`
+  (`packages/provider-acp/src/server/runtimeModel.ts:1498-1531`).
+- `session/request_permission {sessionId, toolCall{toolCallId,title,kind,rawInput,…}, options[{optionId,name,kind: allow_once|allow_always|reject_once|reject_always}]}`.
+  The response is `{outcome:{outcome:"selected",optionId}}` or `{outcome:{outcome:"cancelled"}}`
+  (`adapter.ts:8473-8570`). `acceptForSession` picks `allow_always`, falling back to `allow_once`;
+  `accept` picks `allow_once`; decline picks `reject_once` (`adapter.ts:1783-1790`).
+- `fs/read_text_file` (only when advertised, restricted to allowed roots;
+  `AntigravityClientFiles.ts`) and `elicitation/create`.
+
+### 4.3 Mapping
+
+- ACP tool `kind` to item type (`runtimeModel.ts:821-836`): `execute` becomes `command_execution`;
+  `edit`, `delete` and `move` become `file_change`; `search` and `fetch` become `web_search`;
+  `read` and anything else become `dynamic_tool`. Antigravity normalizes its tool calls first
+  (`normalizeAntigravityToolCall`, `AntigravityProtocol.ts`).
+- `agent_message_chunk` streams `assistant_message`, `agent_thought_chunk` streams `reasoning`,
+  `plan` becomes `todo_list` plus `plan.updated`, `usage_update` becomes context usage, and the
+  `session/prompt` response becomes `turn.terminal`.
+- Runtime mode to ACP session mode (`AntigravityAcpSupport.ts:155-186`): full-access is `yolo`,
+  auto-accept-edits is `auto_edit`, auto is `auto`, and approval-required is `default`. **The agy
+  runtime rejects `yolo` and `auto_edit`, so those stay `default`**, and T3 answers each
+  `request_permission` from its own policy (`antigravityPermissionDisposition`, `:224-241`). T3's own
+  MCP tools are auto-allowed in auto modes.
+- Questions arrive as permission requests and are detected with `extractAntigravityUserInputQuestion`.
+  Subagents come from tool calls classified as `subagent` (`AntigravityAdapterV2.ts:121-150`).
+- Flavor flags worth copying (`AntigravityAdapterV2.ts:232-330`):
+  - `mcpOverHttp: true` and `deferMcpTools: "proxy"`: Antigravity freezes its toolbox per turn, so
+    optional T3 tools go through a `tool_call` proxy.
+  - `steersWithPrompt`.
+  - `enablePostSettleContinuation` and `deferFinalizeForBackgroundWork`: background commands wake
+    the agent with no prompt open.
+  - `preserveRuntimeOnSettledInterrupt`.
+  - `promptInactivityTimeout: 15 minutes`.
+  - `compactViaAdvertisedCommand`.
+- Model list: the session's `configOptions` entry with id `model` (`type: select`) and the entry
+  with category `thought_level` (`AntigravityAcpSupport.ts:258-271`). 1.3 encoded thinking level in
+  the model id, as in `gemini-3.8-flash-high`; 1.4+ has a separate option.
+
+---
+
+## 5. How T3 injects its own MCP server
+
+1. **Credential per thread session.** `McpSessionRegistry.issue` (`apps/server/src/mcp/McpSessionRegistry.ts:121-165`):
+   - `providerSessionId = uuidv4`.
+   - The raw token is 32 random bytes in base64url. Only its sha256 hash is stored.
+   - Scope: `{environmentId, thread:{threadId, providerSessionId, providerInstanceId, subagent},
+     capabilities: orchestration, worktree, pull-requests, issues, (+preview, device, background-wait)}`.
+   - Liveness window: 24 h, refreshed on use (`:74`).
+   - It returns `McpProviderSessionConfig {endpoint, authorizationHeader: "Bearer <token>", threadId, providerSessionId, providerInstanceId, capabilities, browserToolsAvailable}`
+     (`packages/provider-core/src/server/mcpSession.ts:21-34`).
+
+   `ProviderSessionManager` issues or re-issues it before opening a session and stores it in
+   `McpProviderSessions` (`ProviderSessionManager.ts:660-700`). Adapters read it with
+   `mcpSessions.read(threadId)`.
+2. **Endpoint:** `http://<loopback host>:<server port>/mcp`, the same HTTP server as the app
+   (`McpSessionRegistry.ts:112-114`). It speaks MCP streamable HTTP (`apps/server/src/mcp/McpHttpServer.ts`).
+   The bearer token resolves to the thread scope, which is how a tool call knows its thread.
+   The optional header `t3-tool-exposure: deferred|deferred-proxy` serves clients that can't defer
+   tools (`mcpSession.ts:10`).
+3. **Per provider:**
+   - **Claude:** `--mcp-config '{"mcpServers":{"t3-code":{"type":"http","url":E,"headers":{"Authorization":"Bearer …"},"timeout":3900000}}}'`
+     plus `--allowedTools mcp__t3-code__*`, or the read-only allowlist in read-only sandboxes
+     (`ClaudeAdapterV2.ts:2880-2946`). The 65-minute timeout covers `request_secret`.
+   - **Codex:** per-thread `thread/start.config` overrides (`codexThreadRuntimeParams`, `CodexAdapterV2.ts:1721-1780`):
+     - `mcp_servers.t3-code = {url, http_headers:{Authorization}, tool_timeout_sec:3900, disabled_tools:["t3_thread_wait","delegate_task"]}`.
+     - `mcp_servers.t3-code-direct = {…same, enabled_tools:[those two], omit_tools_from:["code_mode","deferred"]}`.
+     - `shell_environment_policy.set.T3CODE_THREAD_ID = <threadId>`, also set on each user stdio MCP server's env.
+   - **Antigravity/ACP:** `session/new.mcpServers`, chosen by agent capability (`AcpSessionRuntime.ts:2378-2391`, `adapter.ts:1192-1250`):
+     1. If `mcpCapabilities.acp`, use `{type:"acp", name:"t3-code", serverId:"t3-code"}` (MCP over ACP, `mcpOverAcpBridge.ts`).
+     2. Else, if `mcpCapabilities.http` and the flavor opts in (Antigravity does), use
+        `{type:"http", name:"t3-code", url:E, headers:[{name:"Authorization",value:"Bearer …"},{name:"t3-tool-exposure",value:"deferred-proxy"}]}`.
+     3. Else, use a stdio bridge: `{name:"t3-code", command:<t3 self>, args:[…,"acp-mcp-bridge"], env:[T3_ACP_MCP_ENDPOINT, T3_ACP_MCP_AUTHORIZATION, …]}` (`apps/server/src/mcp/AcpMcpStdioBridge.ts`).
+
+     The process env also gets `T3CODE_THREAD_ID`, `T3_ACP_MCP_ENDPOINT` and `T3_ACP_MCP_AUTHORIZATION`.
+4. **Instructions:** each adapter appends T3's orchestration instructions: the Claude system prompt
+   append, Codex `additionalContext` (`CodexDeveloperInstructions.ts`), and the Antigravity
+   `_meta.systemPrompt.append` (`packages/provider-core/src/server/runtimeInstructions.ts`,
+   `orchestrationInstructions.ts`).
+
+---
+
+## 6. Model manifest, model lists and options
+
+- **Manifest:** `apps/server/src/provider/model-manifest.json` is bundled at build time and
+  refreshed hourly from
+  `https://raw.githubusercontent.com/pingdotgg/t3code/main/apps/server/src/provider/model-manifest.json`
+  (`ModelManifest.ts:28-37`). The fetched copy is cached on disk, and a fetched manifest replaces the
+  bundled one only if its `updatedAt` is newer (`:255-275`). The live install's copy is
+  `~/.t3/userdata/model-manifest.json`.
+  - Shape (`ModelManifest.ts:43-80`): `{version:1, updatedAt, compatibility[], currentModels{driver:[slug]}, providers{driver:{defaults:{chat}, profiles{name:{capabilities{optionDescriptors[]}, adapter}}, models[{slug,name,shortName?,aliases?,status:current|legacy,releasedAt?,profile?,adapter?}]}}}`.
+  - `compatibility[]`: `{driver, t3CodeRange, versionPattern?, recommendedRange, ranges[{range, status: supported|graceful|unsupported|broken|unknown}]}`. Claude needs `>=2.1.280` for supported status. Codex needs `>=0.156.0` for supported status, and below `0.149` is broken. Antigravity needs `>=1.5.0 <2`.
+  - Claude profiles define option descriptors such as `effort` (select: low, medium (default), high,
+    xhigh, max, ultracode, ultrathink; `promptInjectedValues:["ultrathink"]`) and `fastMode`
+    (boolean). They also carry `adapter.claudeCode {effortMap, fixedContextWindowTokens}`. Claude
+    models carry `adapter.claudeCode.minVersion`.
+- **Resolution:** `resolveProviderCatalog` (`ModelManifest.ts:128-169`) produces
+  `ProviderCatalog {models[ProviderCatalogModel], defaultChatModel}`. A model is badged `new` for
+  7 days after `releasedAt`. `catalogServerModel`, `classifyCatalogModels`, `applyCatalogDefault`
+  and `applyModelCatalog` (`packages/provider-core/src/server/ModelCatalog.ts:41-126`) merge it into
+  `ServerProviderModel {slug, name, shortName?, subProvider?, aliases?, badge?, isCustom, isDefault?,
+  isLegacy?, supportsTextGeneration?, capabilities: {optionDescriptors[]}|null}`
+  (`packages/contracts/src/server.ts:79-93`).
+- **Option descriptors** (`packages/contracts/src/model.ts:7-50`) come in two kinds.
+  - `select`: `{id, label, options[{id,label,description?,isDefault?}], currentValue?, promptInjectedValues?, role?: reasoning|mode}`.
+  - `boolean`: `{id, label, currentValue?}`.
+
+  The client sends a `ModelSelection {instanceId, model, options?: [{id, value: string|bool}]}`
+  (`modelSelection.ts:9-13`; legacy object-map input is accepted too).
+- **Per provider:**
+  - **Claude:** manifest catalog (`ClaudeModelCatalog.ts`) plus the CLI-reported models from the
+    `initialize` control response (§2.4; `ClaudeProvider.ts:538`). `claudeReportedModels`
+    (`ClaudeModelCatalog.ts:178-241`) adds reported models not in the catalog (gateways, Bedrock),
+    with an `effort` descriptor from `supportedEffortLevels` and a `default` option. Effort caps
+    from user `modelSettings` relabel options (`:483-548`). `minVersion` gates models behind a CLI
+    upgrade.
+  - **Codex:** `model/list` (paginated, `CodexProvider.ts:522-538`) is the source of truth. Each
+    model's `supportedReasoningEfforts` becomes a `reasoningEffort` select, and
+    `serviceTiers` / `additionalSpeedTiers` become a `serviceTier` select. `availableAccessPrograms.cyber`
+    becomes `cyberAccessProgram` (`mapCodexModelCapabilities`, `CodexProvider.ts:260-330`). The
+    manifest only adds legacy/default classification by model family and update-required models
+    (`codexModelCatalog.ts:1-51`). `gpt-6-astra` defaults to `medium` effort (`CodexProvider.ts:256-258`).
+  - **Antigravity:** a probe session reports `configOptions.model` and `thought_level`. The manifest
+    supplies names, legacy flags and the default `gemini-3.8-flash-high`. The driver probes with
+    `mcpServers: []` (`AntigravityDriver.ts:457`, `:724`). The exact merge code was not read
+    (**UNVERIFIED**). On this machine, `agy models` lists for example `gemini-4-hydrogen-{high,xhigh,medium,low}`,
+    `gemini-3.8-flash-{high,medium,low}`, `claude-sonnet-4-6` and `gpt-oss-120b-medium`, which differs
+    from the manifest. Trust the live list.
+
+---
+
+## 7. Recommended Rust design
+
+### 7.1 Crate layout
+
+```
+crates/
+  t3-contracts/        serde types mirroring packages/contracts (OrchestrationV2*, ProviderAdapterV2Event, …)
+  t3-provider-core/    traits below, PendingRequests, ModelCatalog/manifest, capability constants
+  t3-transport/        NDJSON line codec over tokio ChildStdin/ChildStdout; JSON-RPC peer; Transport trait
+  t3-provider-claude/  claude CLI stream-json driver
+  t3-provider-codex/   codex app-server driver (one shared process per instance)
+  t3-provider-acp/     generic ACP client + Antigravity flavor
+  t3-provider-replay/  transcript loader, ReplayTransport, Claude frame translator
+```
+
+### 7.2 Traits
+
+These mirror `ProviderAdapter.ts` but use Rust idioms. Optional capabilities become default methods
+that return `Err(Unsupported)`, and the static capability struct tells the orchestrator what it may
+call.
+
+```rust
+#[async_trait]
+pub trait ProviderDriver: Send + Sync {
+    fn kind(&self) -> DriverKind;                       // "claudeAgent" | "codex" | "antigravity"
+    async fn create(&self, cfg: InstanceConfig) -> Result<Arc<dyn ProviderInstance>>;
+}
+
+#[async_trait]
+pub trait ProviderInstance: Send + Sync {
+    fn id(&self) -> &ProviderInstanceId;
+    async fn snapshot(&self) -> ServerProvider;          // status, version, models, usage
+    fn snapshot_changes(&self) -> broadcast::Receiver<ServerProvider>;
+    async fn refresh_models(&self) -> Result<()>;
+    fn adapter(&self) -> Arc<dyn ProviderAdapter>;
+}
+
+#[async_trait]
+pub trait ProviderAdapter: Send + Sync {
+    fn capabilities(&self) -> &'static ProviderCapabilities;
+    async fn open_session(&self, input: OpenSessionInput) -> Result<Box<dyn ProviderSession>>;
+}
+
+#[async_trait]
+pub trait ProviderSession: Send + Sync {
+    fn info(&self) -> watch::Receiver<ProviderSessionRecord>;      // provider_session.updated source
+    fn events(&self) -> broadcast::Receiver<AdapterEvent>;         // or mpsc + fan-out in manager
+    async fn ensure_thread(&self, i: EnsureThreadInput) -> Result<ProviderThread>;
+    async fn resume_thread(&self, i: ResumeThreadInput) -> Result<ProviderThread>;
+    async fn start_turn(&self, i: TurnInput) -> Result<()>;
+    async fn steer_turn(&self, i: SteerInput) -> Result<()> { Err(Error::Unsupported) }
+    async fn interrupt_turn(&self, i: InterruptInput) -> Result<()>;
+    async fn respond(&self, i: RuntimeRequestResponse) -> Result<()>;
+    async fn read_thread_snapshot(&self, t: &ProviderThread) -> Result<ThreadSnapshot> { Err(Error::Unsupported) }
+    async fn rollback_thread(&self, i: RollbackInput) -> Result<ThreadSnapshot> { Err(Error::Unsupported) }
+    async fn fork_thread(&self, i: ForkInput) -> Result<ProviderThread> { Err(Error::Unsupported) }
+    async fn apply_model_selection(&self, t: &ProviderThread, s: ModelSelection) -> Result<()> { Ok(()) }
+    async fn compact_thread(&self, i: TurnInput) -> Result<()> { Err(Error::Unsupported) }
+    async fn close(self: Box<Self>) -> Result<()>;
+}
+```
+
+Shared building blocks:
+
+- **`Transport`**: `async fn send(&self, Value)` and `fn incoming(&self) -> mpsc::Receiver<Value>`.
+  There are two implementations: `ChildTransport` (tokio `Command`, kill-on-drop, a stderr tail for
+  errors, a process group so subprocess trees die) and `ReplayTransport`. All three providers are
+  NDJSON, so one line codec serves all of them.
+- **`JsonRpcPeer`** for Codex and ACP: id allocation, a `HashMap<Id, oneshot::Sender>` for responses,
+  routing of server-initiated requests to registered handlers that return a future, and notification
+  fan-out. Codex omits the `jsonrpc` member, so make the codec tolerant either way.
+- **`ClaudeControl`** for Claude: string `request_id`s, `control_request`/`control_response`/`control_cancel_request`,
+  and one inbound `can_use_tool` handler.
+- **`PendingRequests`**: `DashMap<RuntimeRequestId, PendingEntry { kind, tx: oneshot::Sender<Answer>, cancel: CancellationToken }>`.
+  Native callbacks `await` the receiver while the adapter emits node, runtime_request and turn_item
+  (§1.6). `respond()` sends on the channel. Native withdrawal cancels the entry and emits
+  `runtime_request.updated(cancelled)`.
+- **Item id allocation**: T3 derives app ids deterministically from native ids (`IdAllocator.ts`).
+  Port this so replay output is stable.
+- **Codex**: one `CodexAppServer` actor per instance owns the process and routes frames by
+  `threadId` to per-thread session handles. That gives `supportsMultipleProviderThreadsPerSession`.
+- **Claude**: one actor per thread. It must wait for the `initialize` control response before
+  writing the first user line, and must buffer frames until the prompt echo (T3 holds root frames;
+  `--replay-user-messages` can make echoes explicit: **UNVERIFIED** value for this).
+- **Codex types**: generate them from `codex-rs/app-server-protocol/schema/json` with `typify`, or
+  depend on the upstream `codex-app-server-protocol` crate by git rev. Depending on the crate is
+  **UNVERIFIED**: it may pull heavy deps or be unpublished. **ACP types**: Zed's
+  `agent-client-protocol` Rust crate, or `typify` on `schema.unstable.json`. Either way, accept
+  Antigravity's v1-shaped responses (§4.2).
+
+### 7.3 Replay-fixture strategy (reuse T3's recordings)
+
+T3 already records real provider sessions as NDJSON and replays them through the real adapter, then
+asserts the orchestrator projection. Reuse both the transcripts and the assertions.
+
+**Format** (`packages/contracts/src/orchestrationV2.ts:4871-4915`):
+
+```
+{"type":"transcript_start","provider","protocol","version","scenario","metadata":{…}}
+{"type":"expect_outbound","label?","frame":<what the adapter must send>}
+{"type":"emit_inbound","label?","frame":<what the provider sends>,"afterMs?":n}
+{"type":"runtime_exit","status":"success|error|cancelled","error?":…}
+```
+
+Placeholders: `"<workspace>"` is replaced with the temp workspace path
+(`packages/provider-testing/src/replayTranscript.ts:52-90`), and `"<any>"` acts as a wildcard in
+`expect_outbound` frames. The exact matching rules for `<any>` (subset vs exact match, key order)
+are **UNVERIFIED**; see `apps/server/src/orchestration-v2/Adapters/AcpAdapterV2.test.ts` and
+`apps/server/src/orchestration-v2/testkit/ProviderReplayHarness.ts`.
+
+**Fixture paths** (397 files): `apps/server/src/orchestration-v2/testkit/fixtures/<scenario>/`. Each
+scenario has an `input.ts` (steps such as `{type:"message", text}`), per-provider
+`<provider>_transcript.ndjson`, and `<provider>_output.ts` assertions. An example is
+`simple/claude_output.ts`: node kinds `[root_turn, assistant_message]`, item types
+`[user_message, assistant_message]`, and assistant text containing "fixture simple ok".
+
+- **Claude** (42 transcripts, protocol `claude-agent-sdk.query`, recorded with SDK 0.2.111): scenarios
+  include `simple`, `multi_turn`, `multi_turn_restart`, `turn_interrupt`, `turn_interrupt_mid_tool`,
+  `message_steering`, `queued_turn`, `subagent*`, `todo_list`, `proposed_plan`, `plan_questions`,
+  `tool_call_*`, `thread_rollback*`, `thread_fork_native*`, `web_search`, `usage_limit`, `claude_*`
+  (`auto_mode`, `background_*`, `compact_*`, `mcp_tool_presentation`, `result_is_error`, …).
+  Recorder: `apps/server/scripts/record-claude-agent-sdk-replay-fixture.ts`.
+- **Codex** (28 transcripts, protocol `codex.app-server`, Codex 0.156.1): raw JSON-RPC frames, so they
+  replay **verbatim** against a Rust Codex driver. They include `codex_model_reroute`. Recorder:
+  `apps/server/scripts/record-codex-app-server-replay-fixture.ts`. Mock peer:
+  `packages/effect-codex-app-server/test/fixtures/codex-app-server-mock-peer.ts`.
+- **ACP** (`registry_transcript.ndjson` per scenario, protocol `acp.ndjson-jsonrpc`, Grok-shaped):
+  they exercise the generic ACP client. Frames use `{"kind":"request"|"response"|"notification","method",…}`,
+  so translate them to JSON-RPC envelopes. There are also `acp_elicitation`, `acp_titled_multiselect`
+  and `malformed_session_update`, the `grok_*` and `kiro_*` scenarios (useful ACP coverage), and
+  `packages/effect-acp/test/fixtures/antigravity-initialize.json`. **There are no
+  Antigravity-recorded turn transcripts.** Record them with a managed `agy acp` >= 1.5, or build
+  them from `apps/server/src/orchestration-v2/Adapters/AntigravityAdapterV2.test.ts` and
+  `apps/server/src/provider/acp/Antigravity*.test.ts` cases.
+- Other: `apps/server/scripts/dev-replay/*.ndjson` (UI replay streams) and
+  `apps/server/scripts/acp-mock-agent.ts` / `acp-replay-agent.ts` (scriptable ACP agents).
+
+**Claude translation.** Claude fixtures are at the SDK boundary, not raw stdio. Inbound frames
+(`stream_event`, `assistant`, `user`, `system/*`, `result`, `rate_limit_event`) are **byte-for-byte
+CLI stdout lines** and replay verbatim. Outbound and control frames need a translator in
+`t3-provider-replay`:
+
+| Fixture frame | Raw CLI equivalent |
+|---|---|
+| `expect_outbound query.open {options}` | assert argv flags (§2.2) plus the `initialize` control_request; auto-answer the initialize with a canned success |
+| `expect_outbound prompt.offer {message}` | a stdin line equal to `message` (an `SDKUserMessage`) |
+| `emit_inbound permission.request {toolName,input,options{suggestions,toolUseID,…}}` | `control_request{subtype:"can_use_tool", tool_name, input, permission_suggestions, tool_use_id,…}` |
+| `expect_outbound permission.response {result}` | `control_response{subtype:"success", response: result}` |
+| `expect_outbound query.interrupt` | `control_request{subtype:"interrupt"}` |
+| `session.fork` / `session.forked`, `subagent.lookup` / `subagent.found`, `command_lifecycle` | SDK helper calls with no CLI-stream equivalent. Skip these scenarios or emulate them in the Rust rollback/fork code |
+| `runtime_exit` | process exit / EOF |
+
+**Assertions.** Port each `<provider>_output.ts` into Rust integration tests over the projected
+state, or, more cheaply, snapshot the `AdapterEvent` stream with `insta` after normalizing
+timestamps and generated ids. Run every scenario against every provider transcript present, as
+T3 does (`apps/server/src/orchestration-v2/testkit/<Provider>ReplayFixtures.integration.test.ts`).
+
+**New recordings.** Add a `--record <file>` mode to `ChildTransport` that tees both directions into
+the same NDJSON format with protocol `claude-cli.stream-json`, `codex.app-server` or
+`acp.ndjson-jsonrpc`. It should replace the cwd with `<workspace>` and redact tokens: the MCP
+`Authorization` header lands in argv for Claude and in `thread/start.config` for Codex.
+
+### 7.4 Gotchas to carry over
+
+- Claude `system/init` arrives only after the first user message. Read models and account data from
+  the `initialize` response instead.
+- Claude only expands a skill (`/name`) at the start of the last text block, and `/goal` must open
+  the prompt (`ClaudeAdapterV2.ts:3300-3333`).
+- A Codex shared app-server hang affects all threads. T3 retires the process on an initialize
+  timeout or a request deadline (`CodexAdapterV2.ts:632-650`, `:2265-2285`).
+- Codex rejects a turn whose text contains a lone UTF-16 surrogate and never answers it. Cut text on
+  code points (`CodexAdapterV2.ts:575`). Rust `String` can't hold lone surrogates, but check any
+  JSON decoding of client input.
+- Codex reports "active writer" when the thread is open in another Codex client. Map that to
+  `ThreadInUse` (`CodexAdapterV2.ts:462-480`).
+- ACP `session/cancel` kills Antigravity's running commands, so only an explicit Stop sends it.
+- Never write to `~/.t3/userdata`. A Rust server needs its own state dir, but it may read the live
+  install's `model-manifest.json` for comparison.
