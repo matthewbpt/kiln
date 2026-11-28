@@ -1,0 +1,58 @@
+# t3-rust
+
+A native Rust reimplementation of [T3 Code](https://github.com/pingdotgg/t3code): a GUI harness for
+coding agents (Claude Code, Codex, Antigravity). Tokio server + GPUI desktop client + libghostty
+terminals. Runs on macOS and Linux.
+
+**Hard requirement: wire compatibility.** The T3 Code mobile app and real T3 Code environments must
+be able to connect to our server, and our client must connect to real T3 servers. When in doubt,
+match the TypeScript implementation's wire behaviour exactly.
+
+## Reference material
+
+- Read-only t3code clone: `/Users/matthew/Projects/reference/t3code` (on Linux machines it may live
+  at `~/Projects/reference/t3code`; clone `https://github.com/pingdotgg/t3code` there if missing).
+  Never modify it.
+- Our distilled specs: `docs/reference/*.md` (protocol, orchestration, providers, MCP & peer links,
+  GPUI/libghostty). Read the ones relevant to your task before coding. Fix them if you find them wrong.
+- The plan and ticket list: `docs/PLAN.md`.
+
+## Layout
+
+| Crate          | Owns                                                                                  |
+| -------------- | ------------------------------------------------------------------------------------- |
+| `t3-protocol`  | Wire types (serde) matching `packages/contracts`, RPC framing, ids. No I/O.            |
+| `t3-domain`    | Orchestrator: commands → events → projections. Pure, no I/O.                           |
+| `t3-store`     | SQLite persistence (events, projections, receipts, outbox).                            |
+| `t3-git`       | Git worktrees, checkpoints (hidden refs), diffs.                                       |
+| `t3-providers` | Provider trait + adapters: Claude (CLI stream-json), Codex (app-server), ACP/Antigravity |
+| `t3-mcp`       | T3 MCP server exposed to agents (orchestration tools).                                 |
+| `t3-server`    | HTTP/WebSocket server, auth/pairing, RPC dispatch, effect worker, peer links. Bin `t3r-server`. |
+| `t3-client`    | Connection runtime + client state (UI-agnostic), talks to any T3 server.               |
+| `t3-terminal`  | PTY + libghostty VT state, UI-agnostic grid model.                                     |
+| `t3-app`       | GPUI desktop app. Bin `t3r`. Embeds the server.                                        |
+
+Shared dependency versions go in the root `[workspace.dependencies]`.
+
+## How we work (implementor agents)
+
+1. Read your ticket in `docs/PLAN.md` (or the brief you were given) and the relevant `docs/reference` docs.
+2. Implement with the `tdd` skill (red → green, vertical slices). The seams listed in your brief are
+   **pre-agreed by the orchestrator** — treat them as confirmed by the user; don't stop to ask. If you
+   must add a seam, pick it yourself and note it in your final report.
+3. Then review your own diff with the `code-review` skill (against `main`) and fix what it finds.
+4. Before finishing: `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`,
+   `cargo test --workspace` all pass. Commit on your branch with clear messages. **Do not merge to
+   main and do not push** — the orchestrator merges.
+5. Final report: what you built, seams tested, anything deferred, commit sha, branch.
+
+Prefer wire fixtures copied/derived from the TS repo's tests over hand-invented frames. Keep
+modules deep and interfaces small. YAGNI.
+
+## Safety
+
+- `~/.t3/userdata` is the user's **live** T3 Code install (running on port 3773). Read only. Never
+  start a server against it or write to it.
+- Our dev servers use their own home dir (e.g. `T3R_HOME=$(mktemp -d)`) and ports other than 3773.
+- Never kill processes by pattern (`pkill -f`, etc.). Only kill PIDs you spawned.
+- Never commit secrets.
