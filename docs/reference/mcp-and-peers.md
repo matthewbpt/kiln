@@ -1,0 +1,979 @@
+# T3 Code reference: the `/mcp` server, the orchestration tools, and peer links
+
+Research notes for `t3-rust`. They describe how upstream T3 Code (TypeScript, Effect 4) serves
+its MCP endpoint, which tools it advertises, how delegation wakes a parent thread, and how two
+environments link to each other. The goal is wire compatibility with T3 environments and the T3
+apps.
+
+- Source: read-only clone at `/Users/matthew/Projects/reference/t3code`. Every `path:line` below
+  is relative to that clone's root.
+- Effect's own MCP server is vendored at `.repos/effect/packages/effect/src/ai/`. T3 uses it
+  unmodified, so its behaviour is part of the wire contract.
+- **UNVERIFIED** marks anything inferred and not confirmed in code or tests.
+
+---
+
+## 1. The `/mcp` HTTP endpoint
+
+### 1.1 Transport
+
+- **Path:** `/mcp` (`apps/server/src/httpCors.ts:16`). The endpoint is mounted with
+  `McpServer.layerHttp({ name: "T3 Code", path: MCP_HTTP_PATH, protocols: mcpProtocols, allowSessionTermination: true, registrations })`
+  (`apps/server/src/mcp/McpHttpServer.ts:1596-1605`).
+- **Topology:** single-endpoint **Streamable HTTP**. There is no legacy two-endpoint HTTP+SSE,
+  no GET SSE stream, and no event resumption (`.repos/effect/.../McpServer.ts:2805-2809`).
+  - `POST /mcp` carries JSON-RPC.
+  - `DELETE /mcp` with `Mcp-Session-Id` ends the session (`204`). Later requests with that id get
+    `404`.
+  - `GET`, `PUT`, `PATCH` and `OPTIONS` return `405` with `Allow: POST, DELETE`
+    (`McpServer.ts:3014-3027`).
+- **POST checks** (`McpServer.ts:3029-3040`):
+  - `Content-Type` must be `application/json`, otherwise `415`.
+  - `Accept` must include both `application/json` and `text/event-stream`, otherwise `406`.
+- **Response framing:** a single result is plain `application/json`. A streamed body, or a body
+  holding several messages (notifications followed by the result), becomes `text/event-stream`
+  with one `data: <json>\n\n` per message (`McpServer.ts:3029-3080`, `toServerSentEvents` at
+  `3158-3186`).
+  - T3 rewrites an empty `200` to `202` (`McpHttpServer.ts:187-197`).
+  - Clients must accept both framings. T3's own peer client does this by concatenating the
+    `data:` lines (`apps/server/src/peer/PeerMcpClient.ts:100-108`).
+- **Protocol versions:** `[McpProtocol.v2025_06_18, McpProtocol.v2026_07_28]`
+  (`McpHttpServer.ts:200`). The first entry is the fallback for unknown versions.
+  - `2025-06-18` is **stateful**: `initialize` returns an `Mcp-Session-Id`. Later requests send
+    `mcp-session-id` and `mcp-protocol-version`.
+  - `2026-07-28` is **stateless**: no session, and requests carry an `mcp-method` header. T3 has
+    a workaround that answers `202` to notifications this revision does not define, such as the
+    Go SDK's `notifications/roots/list_changed` (`McpHttpServer.ts:202-229`).
+  - Peers talk to each other with `2025-06-18` only (`PeerMcpClient.ts:24-25`).
+  - **For t3-rust: implement `2025-06-18` stateful Streamable HTTP. That is enough for peers, and
+    Claude and Codex accept it.**
+- **Browser `Origin`:** any request that carries an `Origin` header is refused with `403` before
+  credentials are checked (`McpHttpServer.ts:421-422`).
+- **Result encoding** (Effect `registerToolkit`, `McpServer.ts:3239-3240, 3406-3417`):
+  - Success: `{ isError: false, structuredContent: <encoded result>, content: [{ type: "text", text: JSON.stringify(<encoded result>) }] }`.
+  - Declared failure (every T3 tool uses `failureMode: "return"`): `isError: true`, with the
+    failure as JSON text. For example
+    `{"_tag":"OrchestratorMcpFailure","code":"invalid_request","message":"…"}`. Tests parse it
+    back with `JSON.parse` (`apps/server/src/peer/PeerForwarding.test.ts:407`), and the peer
+    client decodes `{code,message}` from it (`PeerMcpClient.ts:281-293`).
+  - The `_tag` key is **UNVERIFIED** (decoders ignore extra keys either way).
+  - Image tools (screenshots, `html_preview`) are registered by hand so they can return image
+    content (`McpHttpServer.ts:912-1000`).
+- **`tool_search` / `tool_call`:** a provider session that sends `t3-tool-exposure: deferred` or
+  `deferred-proxy` (`packages/provider-core/src/server/mcpSession.ts:4-19`) sees only a core
+  subset of tools plus `tool_search` (and `tool_call` in proxy mode)
+  (`McpHttpServer.ts:1670-1815`). Other clients see everything except those two.
+
+### 1.2 Auth: who can call `/mcp`
+
+The auth middleware (`McpHttpServer.ts:303-446`) resolves the bearer token in this order
+(`363-372`):
+
+1. **Per-thread provider tokens (injected agents).** `McpSessionRegistry.issue`
+   (`apps/server/src/mcp/McpSessionRegistry.ts:122-166`) issues a token for each provider session:
+   - The token is 32 random bytes in base64url. Only its sha256 is kept, in memory.
+   - The scope is `{ environmentId, thread: { threadId, providerSessionId, providerInstanceId, subagent }, client: undefined, capabilities }`.
+   - Capabilities default to `orchestration, worktree, pull-requests, issues`, plus `preview` when
+     browser tools are allowed (`139-145`).
+   - The token stops working after 24 h idle (`74`). Each request refreshes `lastAlive`, and
+     `touch(threadId)` revives it (`188-201`). It is revoked per provider session, per thread, or
+     all at once.
+   - The token reaches the agent CLI as an HTTP MCP server with
+     `Authorization: Bearer <token>`. The endpoint is `http://127.0.0.1:<port>/mcp` (`113-115`).
+     - Claude config: `{ type: "http", url, headers: { Authorization } }` under server name
+       `"t3-code"` (`apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts:2905, 2930-2938`).
+       That name is why tools appear as `mcp__t3-code__*`.
+     - Codex config: `{ url, http_headers: { Authorization } }` (`CodexAdapterV2.ts:1733-1739`).
+     - ACP providers get a stdio bridge with `T3_ACP_MCP_AUTHORIZATION`
+       (`packages/provider-acp/src/server/adapter.ts:1214-1248`,
+       `apps/server/src/mcp/AcpMcpStdioBridge.ts`).
+   - Registry tokens contain no `.`. Session tokens are `<payload>.<sig>` (`McpHttpServer.ts:231-232`).
+2. **OAuth clients (outside agents and peer links).** `McpClientAuthenticator`, built by
+   `layerMcpClientAuthenticator` (`apps/server/src/auth/McpOAuth.ts:616-667`), verifies a
+   session token minted by the OAuth flow:
+   - The session must have subject `MCP_CLIENT_SUBJECT` and method `bearer-access-token`
+     (`apps/server/src/auth/EnvironmentAuth.ts:1662-1690`).
+   - Access is the session's runtime-mode ceiling when it holds the `orchestration:operate`
+     scope. Otherwise it is `read-only`.
+   - The resulting scope is `{ thread: undefined, client: { sessionId, label, access, linked: peerLink, linkExpiresAt, hostedAppUrl? }, capabilities: orchestration, worktree, pull-requests }`.
+   - Session TTL is 30 days (`EnvironmentAuth.ts:88`).
+3. **No usable token:** `401` with body
+   `{"error":"invalid_mcp_credential","message":"A valid T3 Code MCP credential is required."}`
+   (`McpHttpServer.ts:132-162`).
+   - The `WWW-Authenticate: Bearer resource_metadata="<origin>/.well-known/oauth-protected-resource/mcp"`
+     hint is offered only when the presented token does not look like a provider token. Launched
+     agents should never start an OAuth browser flow.
+   - `error="invalid_token"` is added when a token was presented.
+
+**OAuth endpoints** (`packages/contracts/src/environmentHttp.ts:681-736`,
+`apps/server/src/auth/McpOAuth.ts`):
+
+| Route                                                | Purpose |
+| ---------------------------------------------------- | ------- |
+| `GET /.well-known/oauth-protected-resource[/mcp]`    | `{ resource: "<origin>/mcp", authorization_servers: [origin], scopes_supported, bearer_methods_supported: ["header"], resource_name: "T3 Code" }` (`McpOAuth.ts:83-91`) |
+| `GET /.well-known/oauth-authorization-server`        | RFC 8414 metadata. Only `response_type: "code"`, `grant_type: "authorization_code"` and `S256` PKCE are supported, with `token_endpoint_auth_methods_supported: ["none"]` (`McpOAuth.ts:93-107`). |
+| `POST /oauth/mcp/register`                           | Dynamic client registration. The `client_id` is **stateless**: a signed `base64url({v:1,n:name,r:redirectUris,p?:1}).<sig>` (`McpOAuth.ts:280-306`). `p:1` marks a peer link, set when `software_id == "t3code-peer-link"` (`packages/contracts/src/auth.ts:570-575`). |
+| `GET /oauth/mcp/authorize`                           | The approval page. |
+| `POST /oauth/mcp/approval`, `POST /oauth/mcp/decision` | The page, or the hosted app with a T3 Connect bearer, gets the details, then approves with either `{_tag:"pairing-code", access, code}` or a cookie-session plus CSRF decision (`McpOAuth.ts:471-519`). The reply is `{ redirectTo }`. |
+| `POST /oauth/mcp/token`                              | `authorization_code` with PKCE. Checks: the code is single-use, `client_id`, `redirect_uri` and `resource` all match, and the verifier passes S256. Returns `{access_token, token_type:"Bearer", expires_in, scope}` (`McpOAuth.ts:531-596`). Redirects must be https or loopback http. Loopback ports are ignored (RFC 8252) (`McpOAuth.ts:110-133`). |
+| `POST /oauth/mcp/revoke`                             | Revokes a token. Used by unlink. |
+
+Access levels (`packages/contracts/src/auth.ts:270-276`) are
+`read-only | approval-required | auto-accept-edits | auto | full-access`. A pairing code carries
+the access it was minted for, and the code's subject prefix differs for peer-link codes versus
+app approval codes (`EnvironmentAuth.ts:1737-1760`). An app approval code is refused for linking
+(`McpOAuth.ts:477-482`).
+
+### 1.3 Per-request headers
+
+| Header                                                    | Direction      | Meaning |
+| --------------------------------------------------------- | -------------- | ------- |
+| `Authorization: Bearer …`                                 | request        | One of the credentials above. |
+| `T3-Mode-Limit: <runtimeMode>/<interactionMode>`, e.g. `auto/default` | request (OAuth clients only) | Narrows this request below the client's approved access. It can only narrow (`McpInvocationContext.ts:62-120`). A malformed value gets `400 {"error":"invalid_mode_limit"}` (`McpHttpServer.ts:234-261`). Peers send it on every call with the calling agent's own modes (`PeerMcpClient.ts:197-199`). The header is ignored for provider tokens. |
+| `T3-Sender-Thread: <envId>/<threadId>/<title>`            | request (linked clients only) | Each part URI-encoded. The title is capped at 200 code points (`PeerMcpClient.ts:200-213`). It names the remote thread a message comes from, so that thread is credited in the target's UI (`McpHttpServer.ts:263-289`). |
+| `T3-Link-Expires-At: <ISO>`                               | response       | Sent to peer-link sessions: when the link's session now expires. Every use renews it (`McpHttpServer.ts:426-439`, `McpInvocationContext.ts:70-74`). |
+| `t3-tool-exposure: deferred\|deferred-proxy`              | request        | Deferred tool listing (§1.1). |
+| `mcp-session-id`, `mcp-protocol-version`                  | both           | Standard Streamable HTTP. |
+
+Other checks run per request:
+
+- An administrator's runtime-mode ceiling (managed policy) is folded in as an extra narrowing
+  (`McpInvocationContext.ts:126-147`).
+- When `linkedEnvironmentsEnabled` is false in settings, linked clients get
+  `403 {"error":"linked_environments_off"}` (`McpHttpServer.ts:291-298, 394`).
+- An outside client's streamed response is cut off when its session is revoked
+  (`McpHttpServer.ts:323-345`).
+
+### 1.4 Elicitation
+
+T3 asks the human through MCP elicitation in one place only: push-hook approval in
+`pull_request_create` (`apps/server/src/mcp/toolkits/pullRequests/handlers.ts:1175-1200`). The
+helper is `McpClientInput.askApproval` (`apps/server/src/mcp/McpClientInput.ts:99-170`):
+
+- The client must advertise `capabilities.elicitation`, and form mode must be allowed.
+- The request is `{ mode: "form", message, requestedSchema: { type: "object", properties: {} } }`.
+- **Stateful session (2025-06-18):** the server sends `elicitation/create` over the session and
+  waits (`131-149`).
+- **Stateless (2026-07-28):** the tool call itself answers with `InputRequired { inputRequests: { <key>: { method: "elicitation/create", params } }, requestState }`.
+  The client then calls the tool again with `inputResponses` (`151-169`). This is the
+  multi-round-trip pattern.
+- For thread callers, the answer counts only if the person approved in T3's own UI, because the
+  provider adapter shows the request (`McpProviderSessions.recordApprovalRequest`,
+  `McpClientInput.ts:56-73`).
+
+Approvals and questions for *delegated children* do **not** use elicitation. They live in the
+child thread: `hasPendingQuestion` and `pendingApproval` on the task result, answered with
+`t3_pending_request`.
+
+**t3-rust: elicitation can wait.** Return `"unavailable"` and do the push without asking, or
+refuse it.
+
+### 1.5 Discovery filtering (`EnabledWhen`)
+
+Tool visibility in `tools/list` depends on the caller (`McpInvocationContext.ts:198-261`).
+`McpToolAccess` still refuses calls that should not be made, whatever the listing showed.
+
+| Rule                         | Tools are shown when… |
+| ---------------------------- | --------------------- |
+| `hiddenFromOutsideClients`   | the caller is a thread (provider token). OAuth clients never see these. |
+| `hiddenWithoutBackgroundWait` | the caller is a thread whose provider has the `background-wait` capability. |
+| `hiddenWhileLinksOff`        | linked environments are enabled. |
+| `hiddenFromSubagents`        | the caller is not a delegated child. |
+| `hiddenWithoutForge`         | the thread's project has a forge. |
+| `hiddenFromThreads`          | the caller is an outside client (MCP events). |
+
+---
+
+## 2. Tool catalogue
+
+### 2.1 Access levels (`apps/server/src/mcp/McpToolAccess.ts`)
+
+Every handler is wrapped in a declaration. The declaration decides the local check and what is
+checked **before forwarding** to a linked environment.
+
+| Wrapper                   | Line | Local rule | Remote pre-check |
+| ------------------------- | ---- | ---------- | ---------------- |
+| `reads`                   | 150  | none | none |
+| `readsAsCaller`           | 156  | caller must be a thread (`thread_credential_required` otherwise) | not forwardable |
+| `actsAsCaller`            | 159  | thread caller, not a read-only client, and the caller's live run is present (`assertLiveCaller`) | not forwardable |
+| `writes`                  | 174  | not read-only, live caller, **not linked** (fenced link work refused) unless `linkedCallers:"allowed"` | `orchestratingCaller` |
+| `writesOwnerWork`         | 198  | as `writes`, plus broadest access | same |
+| `writesWithCapability`    | 213  | write caller, not linked | `writingCaller` |
+| `writesThreads(ids, h)`   | 223  | write caller. Each target thread must be within the caller's mode limits (`assertTargetWithinLimits`) and on the same link (`assertSameLink`). `DispatchModeLimit` rechecks under lock and maps a refusal to `runtime_mode_escalation_denied` or `interaction_mode_escalation_denied`. | `writingCaller` |
+| `startsThreads(modes, h, linked)` | 278 | write caller. Resolves the requested modes against the caller's (they cannot escalate) and stamps `linkOrigin` for linked callers, or refuses | `writingCaller` + mode resolve |
+| `either(pred, a, b)`      | 309  | picks a declaration per call (create vs update) | the picked one's |
+| `afterForwarding(d, f)`   | 335  | `d`, then `f` runs locally on the remote result | `d`'s |
+| `writesEnvironment`       | 350  | not linked, plus **full-access/default** caller (a live full-access thread or a full-access client) | full access |
+
+Read-only OAuth clients are refused on every write path with `capability_denied` (`122-134`).
+
+**Routing (`routed`, `447-493`).** Any tool whose parameters include
+`environmentId: OrchestratorMcpEnvironmentTarget` is forwardable. If `environmentId` names
+another environment:
+
+1. Refuse when links are off.
+2. Run the remote pre-check.
+3. Call `PeerForwarding.call(scope, tool, target, params)`.
+
+The local handler never sees `environmentId`. Two startup checks die early: a tool with no remote
+check that is visible to outside clients, and a caller-bound tool that takes `environmentId`.
+
+Failure codes (`packages/contracts/src/orchestratorMcp.ts:989-1012`): `capability_denied`,
+`parent_not_active`, `provider_unavailable`, `model_unavailable`,
+`runtime_mode_escalation_denied`, `interaction_mode_escalation_denied`, `task_not_found`,
+`task_not_cancellable`, `thread_not_found`, `run_not_found`, `thread_not_sendable`,
+`thread_not_interruptible`, `invalid_request`, `orchestration_error`,
+`thread_credential_required`, `target_required`.
+
+Shared field types:
+
+- `clientRequestId`: string, max 256. It is an idempotency key; T3 scopes it to the caller's
+  `requestNamespace` (`orchestratorMcp.ts:50-58`).
+- Prompts: max 120 000 chars. Titles: max 512.
+- Threads are named in replies by `link`, a Markdown link to `t3-thread://v2/<envId>/<threadId>`
+  (`packages/shared/src/threadLinks.ts:12-13, 257-279`). Outside clients get the hosted
+  `app.t3.codes` link instead (`McpInvocationContext.ts:181-191`).
+
+### 2.2 Orchestrator toolkit (priority)
+
+Definitions are in `apps/server/src/mcp/toolkits/orchestrator/tools.ts`, handlers in
+`apps/server/src/mcp/toolkits/orchestrator/handlers.ts`, and schemas in
+`packages/contracts/src/orchestratorMcp.ts` (abbreviated `OMcp` below).
+
+#### `orchestrator_capabilities` — `reads`, forwardable (`tools.ts:75`)
+
+Description: "List providers, models, options, and runtime modes for `delegate_task`. Short list. `search` finds others. Any catalog model works."
+
+- **Input** (`OMcp:644-651`): `{ environmentId?, search?: string ≤200 }`.
+- **Output** (`OMcp:705-723`):
+  `{ parentThreadId|null, inheritedProviderInstanceId|null, inheritedModel|null, inheritedOptions?, runtimeMode, interactionMode, providers: [{ providerInstanceId, driverKind, displayName|null, models: [{ id, label?, options?: [{id, values, default?}], favorite?: true }], omittedModels?, runtimeModes?, canRunChildTask, canRunCrossProviderChildTask, constraints: string[] }], features: { appOwnedSubagents, asyncPolling, cancellation, batchThreadCreation, threadManagement, incrementalThreadRead, scheduledTasks, maxBatchThreads } }`.
+- Service: `OrchestratorMcpService.capabilities` (`apps/server/src/mcp/OrchestratorMcpService.ts:2855`).
+
+#### `delegate_task` — `actsAsCaller`, thread-only, not forwardable (`tools.ts:89`)
+
+Description: "Start one child agent with only `task`. No parent history. Separate checkout or PR per child: `isolation:'worktree'`. Keep `taskId` for `task_status` and `task_cancel`. No secrets in `task`."
+
+**Input** (`OMcp:171-202`):
+
+- `task`: required, max 120k.
+- `target?`: `{ providerInstanceId?, driverKind?, model?, options?: [{id,value}] | {id: value}, environmentId?, projectId? }`. The object may also arrive as JSON text.
+- `title?`
+- `role?`: `implementation|research|review|design|test|general`.
+- `isolation?`: `shared` (default) or `worktree`.
+- `mode?`: `async` (default) or `wait`.
+- `timeoutMs?`: wait mode only, capped at 45 s.
+- `clientRequestId?`
+- `runtimeMode?`: `inherit` or a RuntimeMode.
+- `interactionMode?`: `inherit`, `default` or `plan`.
+
+**Output** (`OrchestratorMcpDelegateTaskResult`, `OMcp:217-257`):
+
+```
+{ taskId, childThreadId|null, remoteChild?: {environmentId, threadId, label}, link?,
+  childRunId|null, childNodeId,
+  status: queued|starting|running|waiting|completed|failed|cancelled|interrupted,
+  workState: working|waiting_for_children|result_available, hasPendingChildRuns,
+  latestTerminalRunId|null, latestTerminalStatus|null, latestTerminalSummary|null,
+  latestTerminalResultContextTransferId|null, providerInstanceId, model|null, executedModel?,
+  options?, summary|null, resultContextTransferId|null, hasPendingQuestion,
+  pendingApproval: {requestId, kind, runId}|null, waitTimedOut, next? }
+```
+
+`next` is set on running tasks to
+`"Completion wakes this thread. Do not wait on it or poll it. Continue other work, and end your turn when none is left."`
+(`OMcp:205-207`).
+
+**What it does** (`OrchestratorMcpService.ts:2961-3150`):
+
+1. **Remote target.** If `target.environmentId` names another environment, call
+   `RemoteDelegation.delegate` (see §3.5).
+2. **Requires an active parent run.** It must be owned by the calling provider session, with a
+   `rootNodeId` (`2990-3002`). Otherwise the call fails with `parent_not_active`.
+3. **Resolves the target.** Provider and model inherit from the parent. Runtime and interaction
+   modes may narrow but never escalate (`delegatedTaskModes.ts`).
+4. **Isolation `worktree`.**
+   - It resolves the parent checkout's `HEAD` commit (`3035-3082`).
+   - The base is the parent's branch name if that branch still points at the commit, otherwise
+     the commit SHA.
+   - It sets `workspaceStrategy {type:"worktree", baseRef, startFromOrigin:false}`.
+   - A non-git project gets `baseRef:"HEAD"` instead.
+   - Uncommitted edits are not copied.
+5. **Dispatches one command** (`3087-3107`):
+   `delegated_task.request { parentThreadId, parentRunId, parentNodeId, task, title, modelSelection, runtimeMode, interactionMode, workspaceStrategy?, completionWake }`.
+   - `completionWake` is `"always"` for `async` and `"settled_only"` for `wait`.
+   - The command emits `subagent.updated` (origin `app_owned`) and a `run.created` on the new
+     child thread.
+   - Then `threadLaunch.prepareRun` prepares the worktree and starts the child.
+6. **`mode: "wait"` blocks in `awaitTask`** (`OrchestratorMcpService.ts:2151-2207`). The default
+   wait is 30 s and the cap is 45 s (`150-151`).
+   - If the wait ends without a terminal result (timeout, or the tools/call was cancelled), it
+     dispatches `delegated_task.wake-policy { completionWake: "always" }`. A later result then
+     still wakes the parent.
+   - A question or approval in the child ends the wait.
+
+#### `task_status` — `actsAsCaller`, thread-only (`tools.ts:103`)
+
+Description: "Read one delegated task you started. Do not call it on a running task before its completion wakes you. `workState`: working, waiting_for_children, result_available. A finished turn with live child work is not done. `summary`: final result. Reading it marks it delivered."
+
+- **Input:** `{ taskId }`.
+- **Output:** the same shape as `delegate_task`.
+- Reading a terminal result dispatches `delegated_task.completion-delivery.acknowledge`
+  (`OrchestratorMcpService.ts:2116-2140, 2238-2250`). An acknowledged result is not delivered
+  again as a wake.
+- Service: `taskStatus` (`3152`).
+
+#### `task_cancel` — `actsAsCaller`, thread-only (`tools.ts:118`)
+
+Description: "Stop one delegated task by `taskId`. Stops its running and queued turns, its delegates, and its PR watches, including later runs in its child thread. A finished task keeps its result."
+
+- **Input:** `{ taskId, reason? ≤2000, clientRequestId? }`.
+- **Output:** `{ taskId, status: cancel_requested|completed|failed|cancelled|interrupted }`.
+- Service: `cancelTask` (`3156`). It dispatches `subagent.stop` / `thread.stop` (`3230, 3319`).
+  A remote task goes through `RemoteDelegation.cancel` (`apps/server/src/peer/RemoteDelegation.ts:981`).
+
+#### `create_threads` — `actsAsCaller`, thread-only (`tools.ts:224`)
+
+Description: "Create new top-level threads in this checkout. Not delegation. One thread or its own worktree: `t3_thread_launch`. Project, branch, and worktree inherit."
+
+- **Input:** `{ threads: [{ prompt?, title?, target?, runtimeMode?, interactionMode? }] (1..20), clientRequestId? }`.
+- **Output:** `{ threads: [{ threadId, link?, runId|null, status: idle|preparing|<task status>|rolled_back, title, createdBy, creationSource, providerInstanceId, model }] }`.
+- Service: `createThreads` (`3376`). It dispatches `thread.create`, then
+  `message.dispatch {dispatchMode:{type:"start_immediately"}}`, then `thread.created.record`
+  (`3460-3547`).
+
+#### `t3_thread_list` — `reads`, forwardable (`tools.ts:238`)
+
+- **Input** (`OMcp:360-373`): `{ environmentId?, projectId?, allProjects?, statuses?[≤10], titleContains?, settled?, snoozed?, includeSubagents?, cursor?, limit? ≤100 (clamped) }`.
+- **Output:** `{ projectId|null, currentThreadId|null, threads: ThreadListItem[], nextCursor|null, total }`.
+- A `ThreadListItem` (`398-433`) includes `parentThreadId`,
+  `relationshipToParent: fork|subagent|null`, `delegatedFrom?`, `pendingBackgroundTasks?`,
+  `blockedOnThreadWait?`, `pullRequests?`, and the settled, snoozed and pinned flags.
+
+#### `t3_thread_read` — `reads`, forwardable, `Strict` (`tools.ts:252`)
+
+- **Input** (`OMcp:446-459`): `{ environmentId?, threadId, itemId?, textOffset?, view?: messages|activity, afterPosition? ≥-1, beforePosition?, limit ≤100, runLimit ≤50, maxCharsPerItem ≤20000 }`.
+- **Output:** `{ thread: ThreadDetail, recentRuns: Run[], items: TimelineItem[], nextPosition|null, hasMore, earlierPosition? }`.
+- Pages are newest first. Reading a child's final result marks it delivered.
+- Older peers reject `beforePosition`. The forwarder retries without it
+  (`apps/server/src/peer/PeerForwarding.ts:78-92`).
+- Results are capped at about 30 KB (`OrchestratorMcpService.ts:170`).
+
+#### `t3_thread_send` — `afterForwarding(writesThreads)`, forwardable (`tools.ts:284`)
+
+Description: "Send a message to any thread. The target cannot run with broader modes than yours. `mode:'auto'` starts an idle thread, steers a running turn, or queues. `queue`: new turn. `steer`: mid-turn update. `restart`: interrupt and restart. A send to a finished child thread starts a fresh task and returns its `taskId`."
+
+- **Input** (`OMcp:553-571`): `{ environmentId?, threadId, message, mode?: auto|queue|steer|restart, freshContext?, outputSchema?: JSONSchema, clientRequestId? }`.
+- **Output:** `{ threadId, link?, messageId, runId, taskId?, status, delivery: started|queued|steered|restarted }`.
+- Service: `sendToThread` (`3807`).
+- When the send went to a peer, `RemoteDelegation.followUp` runs afterwards on this side
+  (`handlers.ts:177-194`). If that send started a run on a thread this side delegated, it is
+  recorded as a new remote task.
+
+#### `t3_thread_wait` — `reads`, forwardable (`tools.ts:297`)
+
+Description: "Wait for a thread's run to finish. No `runId`: latest. Idle: at once. On timeout, with `next` end your turn; without, call again."
+
+- **Input** (`OMcp:585-602`): `{ environmentId?, threadId, runId?, timeoutMs?, untilDelegatedWorkSettled?, untilOutput? }`.
+- **Output:** `{ threadId, runId|null, status, timedOut, next?, resultRun?: {runId,status}, output?: JSON }`.
+- The default wait is 30 s and the cap 45 s, applied both locally (`OrchestratorMcpService.ts:3862-3872`)
+  and when forwarded (`PeerForwarding.ts:33-35, 232-247`). A wait longer than about 45 s would be
+  cut off by MCP client timeouts and by T3 Connect's roughly 100 s idle drop.
+
+#### `t3_thread_interrupt` — `writesThreads`, forwardable (`tools.ts:311`)
+
+- **Input:** `{ environmentId?, threadId, runId?, reason?, stop?: boolean, clientRequestId? }`. With `stop`, it behaves like the Stop button: it interrupts, holds the queue, ends PR watches, and stops the thread's delegates.
+- **Output:** `{ threadId, runId|null, status: interrupt_requested|no_active_run|completed|failed|cancelled|interrupted|rolled_back }`.
+
+#### `t3_thread_update` — `writesThreads`, forwardable (`tools.ts:267`)
+
+Renames a thread (`action:'rename'` with `title`) or regenerates its title. Implemented in
+`ThreadMetadataMcpService.update`.
+
+#### `t3_environment_links` — `reads`, hidden while links are off (`tools.ts:323`)
+
+- **Input:** none.
+- **Output** (`OMcp:684-703`): `{ environmentId, links: [{ environmentId, label, status: reachable|unreachable|expired, access, expiresAt, lastError|null }], notListed: string }`.
+- Implemented in `PeerForwarding.links`. It probes each link with a 3 s timeout
+  (`PeerLinks.ts:57`).
+
+#### `t3_environment_link` — `writesEnvironment` (`tools.ts:337`)
+
+Description: "Ask the user to link another machine, in a card… Returns `pending`; the outcome arrives as a message in this thread. Do not wait, poll, or call it again to check. Never ask for a pairing code in chat."
+
+- **Input** (`OMcp:906-925`): `{ environmentId?, url?, hint?, reason?, requestedAccess?, clientRequestId? }`.
+- **Output** (`928-956`): one of
+  - `{status:"pending", turnItemId}`
+  - `{status:"linked", environmentId, label, access}`
+  - `{status:"declined"|"cancelled"}`
+  - `{status:"failed", message}`
+- See §3.4.
+
+#### `t3_environment_unlink` — `writesEnvironment` (`tools.ts:351`)
+
+- **Input:** `{ environmentId }`.
+- **Output:** `{ environmentId, removed, endedThere }`.
+- Implemented in `PeerLinks.unlink`.
+
+#### `schedule_task`, `list_scheduled_tasks`, `delete_scheduled_task` (`tools.ts:170-207`)
+
+- **`schedule_task`** is `either`:
+  - **Create** (no `scheduledTaskId`): `startsThreads`, and refused for linked callers. Requires
+    `prompt` and `schedule`.
+  - **Update** (`scheduledTaskId` given): `writes`.
+  - Input (`OMcp:726-757`): `{ environmentId?, projectId?, prompt, schedule, title?, enabled?, bindToCurrentThread?, freshSession?, clientRequestId?, scheduledTaskId? }`.
+  - `schedule` is one of `{type:"interval",everyMs}`, `{type:"fixed_time",timeOfDay,weekdays?}`,
+    `{type:"once",runAt}` or `{type:"webhook"}`. It may also arrive as JSON text (an OpenCode
+    quirk, `OMcp:60-73`).
+  - Output: `ScheduledTask { scheduledTaskId, title, prompt, enabled, projectId, boundThreadId|null, freshSession, schedule, nextRunAt|null, lastRunStatus, webhookUrl? (creation only), webhookSignature?, blockedByPolicy? }`.
+- **`list_scheduled_tasks`** (`reads`): `{ environmentId?, projectId?, scheduledTaskId? }` → `{ tasks }`.
+- **`delete_scheduled_task`** (`writes`): `{ environmentId?, scheduledTaskId }` → `{ scheduledTaskId, deleted }`.
+
+#### Other orchestrator tools
+
+- **`request_secret`** (`actsAsCaller`, thread-only, `anthropic/alwaysLoad`): shows a secret card
+  and returns `{status:"saved", secretRef|file|files}` or `{status: declined|cancelled|timed_out, note?}`
+  (`OMcp:839-903`).
+- **`t3_background_wait`** (`readsAsCaller`): `{ taskIds[1..20], waiting? }` → `{ matched, unmatched }`.
+  It keeps the thread "Working" while provider background tasks run.
+- **`t3_workflow_stop`** (`writesThreads`): `{ environmentId?, threadId, subagentId… }` → `{}`.
+
+### 2.3 Project toolkit (`apps/server/src/mcp/toolkits/project/tools.ts`, handlers `project/handlers.ts:226-671`)
+
+| Tool                | Access | Input | Output |
+| ------------------- | ------ | ----- | ------ |
+| `t3_project_list`   | `reads` | `{ environmentId?, cursor?, limit? ≤100 }` | `{ projects: Project[], nextCursor }` |
+| `t3_project_read`   | `reads` | `{ environmentId?, projectId }` | `Project` |
+| `t3_project_create` | `writesEnvironment` (linked callers allowed) | `{ environmentId?, …ProjectCreatePayload, workspaceRoot? }`. Without `workspaceRoot` it creates a git repo with a README, an icon and a first commit. `createWorkspaceRootIfMissing` creates the folder. | `Project & { commitError? }` |
+| `t3_project_update` | `writesEnvironment` | `{ environmentId?, projectId, …ProjectUpdatePayload }` | `Project` |
+| `t3_project_delete` | `writesEnvironment` | `{ environmentId?, projectId, force? }` | `Project`. The folder on disk is kept. |
+| `t3_project_clone`  | `writesEnvironment` (linked callers allowed) | `{ environmentId?, …SourceControlCloneRepositoryInput }` | `SourceControlCloneRepositoryResult`. Register the clone afterwards with `t3_project_create`. |
+| **`t3_thread_launch`** | `startsThreads(…, "stamped")` | see below | `{ threadId, link?, projectId, modelSelection, runId|null, status|null }` |
+
+`t3_thread_launch` input (`project/tools.ts:108-151`):
+
+```
+{ environmentId?, projectId?, scratch?, title (required), generateTitle?, modelSelection?,
+  runtimeMode?, interactionMode?,
+  workspaceStrategy?: {type:"root",branch?} | {type:"existing_worktree",worktreePath,branch?}
+                    | {type:"worktree",baseRef,branch?,startFromOrigin?},
+  message? ≤120k (omit for an idle thread), attachments? ≤8, outputSchema?, clientRequestId?,
+  delegatedFrom?: {environmentId, threadId, title},  // set by a peer for remote delegation
+  workflowRun? }
+```
+
+The `workspaceStrategy` union is defined at `packages/contracts/src/orchestrationV2.ts:785-800`.
+This is the tool outside clients and peers use to start work. Remote `delegate_task` is built on
+it.
+
+### 2.4 Worktree toolkit (`apps/server/src/mcp/toolkits/worktree/tools.ts`, schemas `packages/contracts/src/worktreeMcp.ts`)
+
+- **`t3_worktree_handoff`** (`actsAsCaller`, thread-only): moves *this* thread into a new git
+  worktree on a new branch.
+  - Input: `{ branch, baseRef?, startFromOrigin?, runSetupScript? (default true), continuationPrompt? }`.
+  - Output: `{ worktreePath, branch, baseRef, startedFromOrigin, setupScript: started{scriptName,terminalId}|no-script|skipped|failed{detail}, continuation: scheduled{delivery}|skipped|failed{detail}, note }`.
+  - The move ends the live provider session. The continuation prompt runs on the next turn.
+  - Implemented in `WorktreeMcpService` (`apps/server/src/mcp/WorktreeMcpService.ts`).
+- **`t3_worktree_status`** (`readsAsCaller`, thread-only). No `parameters`: it must advertise
+  `{type:"object"}`, because an empty Struct serializes to `anyOf`, which breaks clients
+  (`worktree/tools.ts:36-40`).
+  - Output: `{ attached, worktreePath|null, branch|null, projectWorkspaceRoot, defaultStartFromOrigin }`.
+- **`t3_worktree_list`** (`reads`, forwardable): `{ environmentId?, threadId?, query?, cursor?, limit?, refKind?, includeMatchingRemoteRefs? }` → `VcsListRefsResult`.
+
+### 2.5 Thread toolkit (`apps/server/src/mcp/toolkits/thread/tools.ts`, handlers `thread/handlers.ts`)
+
+| Tool | Access | Notes |
+| ---- | ------ | ----- |
+| `t3_thread_organize` | `writesThreads` | `{ environmentId?, threadId?, action: pin|unpin|snooze|unsnooze|settle|unsettle|archive|unarchive|mark_unread, snoozedUntil? }` → `DispatchCommandResult \| {settlesWhenTurnEnds:true}` (`tools.ts:34-60`) |
+| `t3_queue` | `either` | Queued messages: list, read, edit, cancel, reorder, promote_to_steer. |
+| `t3_pending_request` | `either` | Pending user questions: list, read, respond. Cannot approve permission requests. |
+| `t3_thread_configure` | `either` | Read or set provider, model and options. |
+| `t3_thread_transfer` | `either` | fork, merge_back, status (context transfer). |
+| `t3_thread_search` | `reads` | Search by title, branch, PR, project, then message text. |
+| `run_scheduled_task_now` | `writesEnvironment` | Starts a scheduled task now and returns its thread. |
+| `t3_submit_output` | `actsAsCaller` | Returns structured output against an `outputSchema`. |
+
+### 2.6 Remaining toolkits (lower priority)
+
+| Toolkit (dir) | Tools | Access |
+| ------------- | ----- | ------ |
+| environment | `t3_environment_read` (identity, preferences, machine load) | `reads` |
+| | `t3_environment_preferences_update` | `writesEnvironment` |
+| attachment | `t3_attachment_prepare_upload`, `t3_attachment_discard` | `writes` |
+| | `t3_thread_send_attachments` | `writesThreads` |
+| message | `send_to_user` | `actsAsCaller` |
+| html | `html_preview` | `readsAsCaller` |
+| | `html_render` | `actsAsCaller` |
+| preview | `preview_*` (12 tools) | `readsAsCaller` or `actsAsCaller` |
+| previewControls | `t3_preview_list` | `readsAsCaller` |
+| | `t3_preview_close` | `actsAsCaller` |
+| device | `device_list`, `device_screenshot` | `readsAsCaller` |
+| | `device_open`, `device_close` | `actsAsCaller` |
+| pullRequests | `link_*`, `unlink_*`, `watch_*`/`unwatch_pull_request` | `writesThreads` |
+| | `pull_request_read`, `pull_request_list`, `list_thread_pull_requests`, `read_pull_request_guide` | `reads` |
+| | `pull_request_create`, `pull_request_update`, `pull_request_respond`, `pull_request_review`, `pull_request_merge`, `write_pull_request_guides`, `ci_logs`, `ci_rerun` | `writesWithCapability` |
+| issues | `list_issues`, `read_issue`, `list_thread_issues` | `reads` |
+| | `create_issue`, `comment_on_issue`, `set_issue_state` | `writesWithCapability` |
+| | `link_issue`, `unlink_issue` | `writesThreads` |
+| theme | `t3_theme_read` | `reads` |
+| | `t3_theme_set` | `writesEnvironment` |
+| workflow | `t3_workflow` | `either` |
+| feedback | `t3_feedback` | `writes` |
+| toolSearch | `tool_search` | `readsAsCaller` |
+| (raw) | `tool_call` | thread-only (`McpHttpServer.ts:1670`) |
+
+The full set is assembled in `layerTools` (`McpHttpServer.ts:1607-1624`). MCP *events*
+(SEP-3415 milestones: poll, stream, webhooks) are offered to outside clients only
+(`McpHttpServer.ts:1858-1881`).
+
+---
+
+## 3. Peer links (`apps/server/src/peer/`)
+
+### 3.1 Model
+
+A **link** is one-way. Environment A ("linking") signs in to B's `/mcp` as an OAuth outside
+client using a pairing code that B minted. A's agents then call B's T3 tools with A's link token.
+B enforces both the link's access and the calling agent's modes (`packages/contracts/src/peerLink.ts:6-23`).
+
+- **Stored link (A side):** `PeerLink { environmentId, label, urls[], access, linkedAt, expiresAt, lastReachedAt, lastError }`.
+  - The row lives in the SQLite table `peer_environment_links` (migrations
+    `apps/server/src/persistence/Migrations/070_PeerLinks.ts`, `071_PeerLinkFence.ts`).
+    Columns: `environment_id, secret_name, label, urls_json, access, linked_at, expires_at, last_reached_at, last_error, fenced`.
+  - The token itself is in the server secret store under `peer-link-<hex>` (`PeerLinks.ts:259-263, 572-608`).
+- **Status** is computed when listed: `reachable | unreachable | expired` (`peerLink.ts:25-33`).
+- **Link failure reasons:** `unreachable, not_a_t3_environment, incompatible, self, pairing_rejected, expired, unknown_link, storage, disabled` (`peerLink.ts:73-90`).
+- **Feature gate:** `settings.linkedEnvironmentsEnabled` (Settings → Labs). It must be on at
+  **both** ends.
+
+### 3.2 Establishing a link (`PeerLinks.linkWith`, `PeerLinks.ts:510-610`)
+
+Input is `PeerLinkCreateInput { url, alternateUrls?, pairingCode, access, expectedEnvironmentId?, expectedLabel? }` (`peerLink.ts:45-61`).
+
+1. **Normalize each URL to its origin.** Plain `http` is allowed only for loopback or a Tailscale
+   host; otherwise https is required (`peerOrigin`, `PeerLinks.ts:177-201`). Redirects are
+   disabled (`redirect:"manual"`), so credentials never follow a redirect (`265-269`).
+2. **Probe `GET /.well-known/t3/environment`** (descriptor,
+   `packages/contracts/src/environmentHttp.ts:590`). The timeout is 3 s on loopback and 10 s
+   otherwise, with one retry (`PeerLinks.ts:51-55, 277-291`).
+   - With `expectedEnvironmentId`, only URLs that answer as that environment are kept.
+3. **Refuse** self-links (`self`). Refuse a peer whose descriptor lacks
+   `capabilities.mcpModeLimitHeader && capabilities.linkFence` (`incompatible`)
+   (`PeerLinks.ts:242-243, 546-557`; `packages/contracts/src/environment.ts:186-194`). Refuse an
+   address that answers as an already-linked peer at a different URL.
+4. **OAuth sign-in without a browser** (`signIn`, `PeerLinks.ts:330-449`):
+   1. `POST /oauth/mcp/register` with
+      `{ client_name: "T3 Code · <my label>", redirect_uris: ["http://127.0.0.1/t3code-peer-link"], software_id: "t3code-peer-link" }`.
+      Nothing listens on that redirect URI; the code comes back in the JSON response.
+   2. Generate a PKCE verifier (32 random bytes, base64url) with an S256 challenge, a `state`,
+      and `resource = <origin>/mcp`.
+   3. `POST /oauth/mcp/decision` with
+      `{ authorization: { response_type:"code", client_id, redirect_uri, code_challenge, code_challenge_method:"S256", state, resource }, decision: { _tag:"pairing-code", access, code: pairingCode } }`.
+      The response is `{ redirectTo }`. Parse `code` from it and check `state`.
+   4. `POST /oauth/mcp/token` with
+      `{ grant_type:"authorization_code", code, redirect_uri, client_id, code_verifier, resource }`.
+      The response is `{ access_token, expires_in, … }`.
+5. **Store the token** in the secret store and upsert the row with
+   `expiresAt = now + expires_in` and `fenced = 1`. The previous secret is removed.
+
+On B's side, the session is an MCP client session flagged `peerLink: true` (from `p:1` in the
+signed client_id). Its label is the `T3 Code · …` name, and it appears in B's Connections.
+
+### 3.3 Expiry and renewal
+
+- B issues the session with a 30-day TTL (`EnvironmentAuth.ts:88`).
+- **Every authenticated use renews it.** `renewPeerLinkSession` moves the expiry to `now + 30d`
+  when it is at least one day short of that (`PEER_LINK_RENEWAL_STEP`, `EnvironmentAuth.ts:91, 1639-1660`).
+- B returns the new expiry in `T3-Link-Expires-At`. A records it with `recordExpiry`, which only
+  ever moves it later (`PeerMcpClient.ts:129-146`, `PeerLinks.ts:810-814`).
+- Net effect: links expire after 30 days *of inactivity* (`docs/user/remote-access.md:78`). An
+  expired link must be linked again with a new pairing code.
+
+### 3.4 Agent-initiated linking (`t3_environment_link`, `PeerLinkRequests.ts`)
+
+1. **`request`** (`PeerLinkRequests.ts:186`) dispatches `link_request.record`, which puts a
+   `link_request` turn item (a card) in the calling thread. The card id is
+   `turn-item:link-request:<thread>:<requestNamespace>:<clientRequestId>` (`418-421`).
+   - It returns `{status:"pending", turnItemId}` right away.
+   - A retry with the same `clientRequestId` returns the card's current outcome.
+2. **The user answers in the client.** The answer arrives through the WebSocket RPC
+   `peerLinks.answerRequest` with
+   `PeerLinkRequestAnswerInput { threadId, turnItemId, answer: {type:"link", environmentId?, label?, urls[], access, pairingCode} | {type:"use-existing", environmentId} | {type:"decline"} }`
+   (`peerLink.ts:232-253`).
+   - The pairing code goes straight to `PeerLinks.link`. It never enters the transcript.
+3. **The agent is woken** (`PeerLinkRequests.ts:349-406, 455-492`). The card is updated, and a
+   **wake message** with a notification is queued in the thread:
+   `{ source: {kind:"background_task"}, outcome: completed|failed|cancelled, summary }`. The text
+   is, for example,
+   `"The user linked X with auto access. Pass environmentId <id> to act there."`.
+   This wake path is the same one other background notifications use.
+
+### 3.5 Forwarded MCP calls (`PeerForwarding.ts`, `PeerMcpClient.ts`)
+
+`McpToolAccess.routed` hands a call that names another environment to `PeerForwarding.call`
+(`PeerForwarding.ts:266-295`):
+
+- **`requireEnabled`**: no new work starts over links while they are off. Following running
+  tasks still works.
+- **`forwardingCaller`** (`127-133`): the caller is checked here, and **work started by a link
+  may not use this environment's links**. Links do not chain.
+- **`forward`** (`168-217`):
+  - Encodes the params and drops `environmentId`.
+  - Refuses a `runtimeMode` above the link's access (`assertWithinLinkAccess`, `151-166`).
+  - Refuses attachments.
+  - Rewrites `clientRequestId` to `fwd:<sha256(requestNamespace + "\n" + id)>`, so two agents
+    here sharing the one link session never collide there (`139-143`).
+  - Adds `sender = { environmentId, threadId, title }` of the calling thread.
+- **`t3_thread_wait`** is clamped to ≤45 s per forwarded call (`232-247`).
+
+`PeerMcpClient.call` (`PeerMcpClient.ts:192-322`):
+
+1. Resolve the link (`PeerLinks.resolve`, `730-790`). The token is sent only to a URL that still
+   answers as that environment.
+2. **Keep one MCP session per (environment, url).** A new session is opened with
+   `POST /mcp { initialize, protocolVersion:"2025-06-18", clientInfo:{name:"t3code-peer",version:"1"} }`
+   followed by `notifications/initialized`. The handshake has the probe timeout; tool calls have
+   none (`148-190`).
+3. Send `tools/call` with headers `authorization`, `T3-Mode-Limit`, `T3-Sender-Thread`,
+   `mcp-session-id`, `mcp-protocol-version`, and
+   `accept: application/json, text/event-stream`.
+4. **Error mapping** (`239-257`):
+   - `404` (the peer restarted and sessions are in memory): reopen the session and retry once.
+   - `401`: `capability_denied` ("no longer accepts this link").
+   - `403`: Linked environments is off there.
+   - Any other non-200: `orchestration_error`.
+5. Decode the text content as JSON of the tool's success schema. When `isError` is set, decode
+   `{code,message}` and keep the peer's own code (`259-307`).
+6. Record the outcome on the link (`lastError`, `lastReachedAt`) (`309-321`).
+
+**On B's side**, the call comes in as an OAuth client with `linked: true`:
+
+- The modes are the narrower of the link's access and `T3-Mode-Limit`.
+- Everything the call starts is stamped with
+  `linkOrigin = { sessionId, label, access }` (`McpToolAccess.startsThreads` →
+  `linkOrigin.ts:19-29`).
+
+### 3.6 `linkOrigin` fencing (`apps/server/src/mcp/linkOrigin.ts`)
+
+A link is **fenced** unless its access is `full-access` (`packages/contracts/src/orchestrationV2.ts:126-140`).
+A fenced caller is either the link session itself, or a thread whose `linkOrigin` was stamped by
+that link (`callerLinkOrigin`).
+
+A fenced caller:
+
+- **May change only threads its own link started**: `assertSameLink` compares
+  `target.linkOrigin.sessionId` (`linkOrigin.ts:47-55`). `McpToolAccess.writesThreads` applies it
+  to every target thread.
+- **Cannot change the environment**: projects, settings, scheduled tasks, or links
+  (`assertNotLinked`, `58-63`). It cannot reach full access either (`assertFullAccessNamingLink`).
+  - Exceptions are `writesEnvironment(…, {linkedCallers:"allowed"})`: `t3_project_create` and
+    `t3_project_clone` add things without touching existing ones.
+- Is not restricted on reads.
+- Skips project setup scripts (`docs/user/remote-access.md:80`). **UNVERIFIED** where in code.
+
+Threads started by a link may not use the receiving environment's own links
+(`PeerForwarding.ts:121-133`).
+
+### 3.7 Remote delegation (`RemoteDelegation.ts`)
+
+`delegate_task` with `target.environmentId` (`RemoteDelegation.ts:269-466`):
+
+1. **Requires an active parent run**, as for a local task. `isolation:"worktree"` is refused,
+   because the commit may not exist there (`294-303`).
+2. **Picks provider, model and options.** They inherit when the provider is the same. Agent-mode
+   picks are stripped unless both the parent and the link are full-access. Runtime and
+   interaction modes are sent only if explicitly requested.
+3. **Resolves the remote project**: the given `target.projectId`, or the one with the same
+   repository (`resolveRemoteProject`, `184`).
+4. **Forwards `t3_thread_launch`** to the peer with
+   `{ projectId, title, modelSelection, runtimeMode?, interactionMode?, message: task, clientRequestId: "delegate:<parentThread>:<key>", delegatedFrom: { environmentId: here, threadId: parent, title } }`
+   (`367-386`). The remote thread is then marked as a subagent of the parent thread here.
+5. **Records the task here** with `delegated_task.remote.request { parentThreadId, parentRunId, parentNodeId, task, driver: "remote", modelSelection, remoteChild: {environmentId, threadId, label, title, runId?}, completionWake }`
+   (`403-417`). The local task has `childThreadId: null` and `remoteChild` set. If recording
+   fails, the remote thread is stopped.
+6. **A follower fiber** (`followOne`, forked into `followers`) waits on the remote thread. It
+   loops on forwarded
+   `t3_thread_wait { untilDelegatedWorkSettled: true, timeoutMs: FOLLOW_WAIT_MS (10 min, clamped to 45 s by PeerForwarding) }`
+   and backs off exponentially up to 5 min while the peer is unreachable (`56-75, 798-980`).
+   - When the run settles, it reads the last reply (`lastReply`, `635`) and dispatches
+     `delegated_task.remote.complete { status, result }` (`557-575`).
+   - That completion runs the same delegated-completion delivery as a local child (§4), so the
+     parent wakes the same way.
+7. **On restart**, `start()` re-follows every open remote task (`1068-1092`).
+8. **Follow-ups and cancel.**
+   - `t3_thread_send` to the remote child, followed by `followUp` (`467-556`), records a new
+     task (`delegated_task.remote.request`, `495`).
+   - `task_cancel` becomes `cancel`, which forwards `t3_thread_interrupt {stop:true}` to the peer
+     and records `delegated_task.remote.stop`.
+
+### 3.8 Reading a linked thread live (`PeerThreadRelay`, `linkThreadHttp.ts`)
+
+So that A's UI can follow B's thread without pairing directly with B:
+
+**B serves three link-only HTTP routes** (`apps/server/src/peer/linkThreadHttp.ts`; route
+constants at `packages/contracts/src/peerLink.ts:106-114`):
+
+- `GET /api/links/thread/stream?thread=<id>`: SSE (`data: <json>\n\n`, `: ping` every 20 s,
+  `apps/server/src/eventStreamResponse.ts`) carrying `OrchestrationV2ThreadStreamItem` with a
+  bounded snapshot. The same items the owner's subscription would see.
+- `GET /api/links/thread/history?thread=<id>&cursor=<c>`: returns `OrchestrationV2ThreadHistoryPage`.
+- `GET /api/links/thread/item?thread=<id>&item=<itemId>`: returns `OrchestrationV2GetTurnItemResult`.
+
+Admission (`admitLink`, `linkThreadHttp.ts:45-85`):
+
+- No `Origin` header.
+- The bearer must verify as an MCP client session (verifying renews it).
+- The session must be `peerLink` (`403 not_a_link_session` otherwise).
+- Links must be enabled (`403 linked_environments_off` otherwise).
+- The thread must exist (`404 thread_not_found` otherwise).
+- Every access level may read. Open streams re-check every 30 s and end on revoke (`28`).
+- Responses carry `T3-Link-Expires-At`.
+
+**A relays to its own clients** with `PeerThreadRelay` (`apps/server/src/peer/PeerThreadRelay.ts`)
+over the WebSocket RPCs `peerLinks.subscribeThread` (stream), `peerLinks.threadHistoryPage` and
+`peerLinks.threadItem` (`packages/contracts/src/rpc.ts:1007-1024`).
+
+- A stream silent for 75 s counts as dead (`PeerThreadRelay.ts:32-36`).
+- Errors become `PeerLinkThreadReadError { reason: disabled|unknown_link|expired|rejected|unreachable|thread_not_found|incompatible, label, message }`.
+  A `404` without a `thread_not_found` code means "incompatible: old version" (`80-110`).
+
+### 3.9 Other link routes and RPCs
+
+**WebSocket RPCs** (`packages/contracts/src/rpc.ts:608-617, 982-1061`):
+
+| RPC | Payload → result |
+| --- | ---------------- |
+| `peerLinks.list` | `{}` → `{ links: PeerLinkSummary[] }` |
+| `peerLinks.names` | `{}` → `{ links: {environmentId,label}[] }`. Needs thread-read access only. |
+| `peerLinks.link` | `PeerLinkCreateInput` → `PeerLink` |
+| `peerLinks.unlink` | `{environmentId}` → `{removed, endedThere?}` |
+| `peerLinks.answerRequest` | see §3.4 |
+| `peerLinks.subscribeThread`, `peerLinks.threadHistoryPage`, `peerLinks.threadItem` | see §3.8 |
+| `peerLinks.pairClient` | `{environmentId}` → `PeerLinkClientPairingResult` |
+| `peerLinks.pairLink` | `{environmentId, access}` → `PeerLinkClientPairingResult` |
+
+`pairClient` and `pairLink` ask the linked environment, over the link, for a one-time pairing
+credential. `pairClient` gives the user's client a credential for "Connect to interact".
+`pairLink` gives a pairing code for linking a third environment. The result is either
+`{type:"credential", environmentId, label, urls, credential, expiresAt}` or
+`{type:"unsupported", reason: link_access|version|refused|unreachable, …}` (`peerLink.ts:163-210`).
+Both require a full-access link.
+
+**HTTP**: `POST /api/peer-link/client-pairing` with
+`PeerLinkClientPairingRequest { scopes, clientLabel, link?: {access} }` returns
+`{ credential, expiresAt }` (`packages/contracts/src/environmentHttp.ts:1066-1075`,
+`apps/server/src/peer/http.ts`, `apps/server/src/peer/PeerClientPairing.ts`). It accepts only a
+peer-link session.
+
+**Unlink** (`PeerLinks.ts:699-728`) deletes the row and the secret, then calls the peer's
+`POST /oauth/mcp/revoke {token}` (`endedThere`).
+
+**CLI**: `t3 environment link <addr> --pairing-code <code> --access <mode>` and
+`--from <file>` (`docs/user/cli.md:39`).
+
+### 3.10 What the UI shows (from `docs/user/remote-access.md:72-90`, `docs/user/subagents.md`)
+
+- **Settings → Environments → Linked environments → Link.** There is also drag-to-link on the
+  Environments map, and "Link several…".
+  - An "Also link … back" checkbox makes a two-way link.
+  - Each link shows its status (reachable, unreachable, expired) with access, expiry and the
+    last error.
+  - A link can be forgotten here.
+- **Settings → Sharing & access** on B lists the link's session (`T3 Code · <A label>`) and can
+  revoke it.
+- **An agent-requested link** appears as a `link_request` card in the thread: pick a machine and
+  access, then paste a pairing code or choose an existing link.
+- **A remote delegated task** shows as a subagent card. Opening it shows the remote thread live
+  and read-only in the right panel via the relay. "Connect to interact" pairs directly, in one
+  click when the link has Full access.
+- **On B**, the thread shows `delegatedFrom` (the remote parent, with a way back), and messages
+  from A carry the `T3-Sender-Thread` name.
+- `@`-mentions can reference threads on linked machines.
+
+---
+
+## 4. Delegation lifecycle in orchestration
+
+**Relationship.** A delegated child is a separate thread. Its parent is recorded through:
+
+- `parentThreadId` and `relationshipToParent: "subagent"` on the child thread;
+- a **subagent row** in the parent: `OrchestrationV2Subagent` with `id` (the taskId, a NodeId),
+  `origin: "app_owned"`, `runId` (the parent run that spawned it), `childThreadId` or
+  `remoteChild`, `status`, `result`, `completionWake`, and
+  `completionDelivery { state: pending|claimed|delivered|acknowledged|disposed, observedByRunId }`.
+
+The child runs with the parent's modes or narrower. A child is itself a thread caller with
+`subagent: true` and may delegate further.
+
+**Commands:**
+
+- `delegated_task.request`
+- `delegated_task.wake-policy`
+- `delegated_task.completion-delivery.acknowledge` / `.dispose`
+- `delegated_task.remote.request` / `.remote.complete` / `.remote.stop`
+- `subagent.stop`
+
+**Work state** (`OrchestratorMcpService.ts:1912-1985`) combines the child's runs and its own
+children:
+
+- `working`: the child's latest run is not terminal.
+- `waiting_for_children`: the child's turn finished, but its own delegated, background or child
+  work is still live (`delegatedTaskAwaitsWork`). This is "a finished turn with live child work
+  is not done".
+- `result_available`: terminal, and nothing left pending.
+
+`status` is `starting` until the provider actually starts the turn.
+
+**How the parent wakes** (`apps/server/src/orchestration-v2/Orchestrator.ts`,
+`ProviderContinuationService.ts`):
+
+1. **The child reaches terminal / `result_available`.** `planDelegatedCompletionDelivery`
+   (`Orchestrator.ts:15236-15420`) decides what to do:
+   - The result was already acknowledged, delivered or disposed: nothing.
+   - The parent is archived or deleted: dispose.
+   - `completionWake == "settled_only"` and the parent run is still live: nothing, because the
+     blocking `mode:"wait"` call delivers it.
+   - Otherwise the task is **claimed** into the parent run's `delegatedCompletion` cohort
+     `{ disposition:"open", nextGeneration, delivery: { generation, messageId, taskIds } }`.
+     Siblings finishing together join the same queued wake message.
+2. **The wake is offered** through `offerDelegatedCompletionDelivery` (`Orchestrator.ts:2162-2220`),
+   which calls `continuationRequests.offer({ threadId, providerThreadId, delivery: "message_text", delegatedCompletion: {parentRunId, generation, messageId} })`.
+3. **`ProviderContinuationService` dispatches a synthetic user message** into the parent thread
+   (`ProviderContinuationService.ts:163-190`):
+
+   ```
+   message.dispatch {
+     messageId: delivery.messageId,
+     text: "Delegated task <id> reached a terminal state. Use task_status with taskId <id> to read the result.",
+     dispatchMode: { type: "queue_after_active" },
+     createdBy: "agent", creationSource: "server",
+     delegatedCompletion: { parentRunId, generation, taskIds }
+   }
+   ```
+
+   - `queue_after_active` starts a **new parent run** when the parent is idle, or queues it after
+     the active run.
+   - Some providers take it as a steer through a mailbox (`isUndeliveredMailboxSteer`).
+     **UNVERIFIED** which ones.
+4. **The orchestrator rewrites the text** with the results inline
+   (`delegatedCompletionWakeDetail`, `Orchestrator.ts:971-994`), up to 16 KB in total:
+
+   ```
+   Delegated task <id> (<title>) in child thread <childId> [completed]:
+   <result>
+   ```
+
+   A result that does not fit is replaced by the "Use task_status…" line.
+5. **Acknowledgement.** When the parent reads the result via `task_status` or `t3_thread_read`
+   on the child, `delegated_task.completion-delivery.acknowledge` stops redelivery. When the wake
+   run itself completes, the cohort's tasks become `delivered` (`Orchestrator.ts:2255-2340`).
+   An interrupted wake leaves the tasks pending for the next wake.
+6. **Stopping the parent** stops its delegated children. Archiving requires them to be finished
+   or cancelled (`docs/user/subagents.md:16-18`).
+
+Remote tasks follow the same path from step 1, triggered by `delegated_task.remote.complete`
+from the follower (§3.7).
+
+Related: `McpProviderSessionConfig.hasPendingWake` (`packages/provider-core/src/server/mcpSession.ts:32-33`)
+lets an adapter know that a wake is coming, so it does not end the session early.
+
+---
+
+## 5. Recommended minimal Rust implementation
+
+### 5.1 MCP server crate
+
+**Recommendation: `rmcp`** (official `modelcontextprotocol/rust-sdk`). Use its Streamable HTTP
+server (`transport::streamable_http_server::StreamableHttpService` + `LocalSessionManager`)
+mounted at `/mcp` in the axum app the tokio server already runs. The feature names (`server`,
+`transport-streamable-http-server`, `macros`) and the current version are **UNVERIFIED**; pin
+whatever is current and check the features against docs.rs.
+
+Requirements that must match T3, whichever library is used:
+
+- `2025-06-18` stateful sessions (`Mcp-Session-Id`), with `DELETE` support.
+- `202` for notifications.
+- Accept JSON or single-message SSE answers.
+- Reject a browser `Origin` with `403`.
+- **Auth as an axum middleware layer** before the MCP service. It resolves:
+  1. a per-thread provider token (in-memory sha256 map, 24 h idle);
+  2. an OAuth session token.
+
+  It then puts an `InvocationScope` into request extensions.
+- **Read `T3-Mode-Limit` and `T3-Sender-Thread` per request,** not per session: one peer
+  session carries calls for many agents. In rmcp, tool handlers can reach the `http::request::Parts`
+  through `RequestContext.extensions` (**UNVERIFIED**; if they cannot, use a hand-rolled
+  transport).
+- **Tool results:** `structuredContent` = encoded result, and `content[0].text` =
+  `JSON.stringify(result)`. Failures: `isError: true` with text
+  `{"_tag":"OrchestratorMcpFailure","code":…,"message":…}`. Peers parse the **text**, not
+  `structuredContent`.
+- **Input schemas:** compact JSON Schema with top-level `type:"object"`, never a bare `anyOf`
+  (`worktree/tools.ts:36-40`). Generate them with `schemars` from serde structs that use
+  `#[serde(rename_all="camelCase")]` and optional fields. Accept union inputs that may arrive as
+  JSON strings (`target`, `schedule`).
+- **Fallback:** if rmcp's session or header access gets in the way, a hand-rolled JSON-RPC
+  handler is small. It needs `initialize`, `notifications/initialized`, `tools/list`,
+  `tools/call` and `ping`, answering JSON, plus a session map. This is likely under 500 lines
+  using `rmcp::model` types only.
+
+**Peer client:** reuse `rmcp`'s client transport, or (simpler and exactly like T3) a
+`reqwest`-based `PeerMcpClient` that POSTs `initialize` once per (env, url), caches the session
+id, retries once on `404`, and parses JSON or SSE `data:` lines.
+
+### 5.2 Build order
+
+1. **Injected-agent plumbing.**
+   - `McpSessionRegistry`: issue tokens and write the provider config (Claude `mcpServers["t3-code"]`
+     `type:"http"` with an Authorization header; Codex `http_headers`).
+   - `/mcp` with auth middleware.
+   - The access-wrapper enum (`Reads | ReadsAsCaller | ActsAsCaller | Writes | WritesThreads | StartsThreads | WritesEnvironment`)
+     applied in one place, around dispatch, so no tool can skip it.
+2. **Read tools:** `orchestrator_capabilities`, `t3_thread_list`, `t3_thread_read`,
+   `t3_project_list`, `t3_project_read`, `t3_worktree_status`, `t3_worktree_list`.
+3. **Thread control:** `t3_thread_launch`, `t3_thread_send`, `t3_thread_wait` (30 s default,
+   45 s cap, `next` hint), `t3_thread_interrupt`, `create_threads`, `t3_thread_organize`.
+4. **Delegation:**
+   - `delegate_task` (async first, then `wait`), `task_status`, `task_cancel`.
+   - The subagent row with `completionWake` and `completionDelivery`.
+   - The **wake**: on a child terminal, enqueue a server-created user message
+     `queue_after_active` into the parent with the inline result, plus acknowledge on read.
+   - Then `isolation:"worktree"` (resolve the parent `HEAD`, new worktree from it).
+5. **OAuth for outside clients.**
+   - Well-known metadata, `/oauth/mcp/{register,authorize,approval,decision,token,revoke}`, PKCE
+     S256, stateless signed `client_id`.
+   - Pairing-code decisions.
+   - 30-day sessions with the access→scope mapping, the `T3-Mode-Limit` narrowing, and the
+     managed ceiling.
+6. **Peer links.**
+   - The `PeerLinks` store (SQLite row plus keychain or secret file for the token): link,
+     resolve, unlink with revoke, `recordExpiry`.
+   - Descriptor capabilities `peerLinks`, `mcpModeLimitHeader`, `linkFence` and
+     `linkThreadStream`. Upstream refuses to link to a peer that lacks `mcpModeLimitHeader` and
+     `linkFence`, so t3-rust must advertise them.
+   - `environmentId` routing in the dispatcher, with `fwd:` request-id scoping, and
+     `t3_environment_links`, `t3_environment_unlink`.
+   - Server side: peer-link sessions (`software_id == "t3code-peer-link"`), renew-on-use with
+     `T3-Link-Expires-At`, and `linkOrigin` stamping and fencing.
+   - Then remote `delegate_task` (forward `t3_thread_launch` with `delegatedFrom`, follower task
+     looping `t3_thread_wait untilDelegatedWorkSettled`, `delegated_task.remote.complete` into
+     the same wake path).
+   - Then `t3_environment_link` cards and `peerLinks.answerRequest`.
+   - Then the `/api/links/thread/*` relay.
+7. **Later:** scheduled tasks, PR and issue tools, preview, device and html tools, `tool_search`
+   and `tool_call` deferral, MCP events, and elicitation.
+
+### 5.3 Compatibility checklist
+
+- [ ] Header names are lower-case on the wire: `t3-mode-limit`, `t3-sender-thread`,
+      `t3-link-expires-at`, `t3-tool-exposure`.
+- [ ] Error bodies:
+  - [ ] `401 {"error":"invalid_mcp_credential"}` with `WWW-Authenticate`.
+  - [ ] `400 {"error":"invalid_mode_limit"}`.
+  - [ ] `403 {"error":"linked_environments_off"}`.
+- [ ] `OrchestratorMcpFailure.code` values exactly as in §2.1.
+- [ ] Waits never exceed 45 s per call.
+- [ ] Idempotency: `clientRequestId` scoped per caller namespace. Command ids are derived
+      stably from it (`stableCommandId`).
+- [ ] Thread links: `t3-thread://v2/<env>/<thread>` in Markdown form.
+- [ ] Wire shapes in camelCase, from the schemas in `packages/contracts/src/orchestratorMcp.ts`.
+      Optional fields are **omitted**, not `null`, unless the schema says `NullOr`.
