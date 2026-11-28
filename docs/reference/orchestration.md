@@ -1,0 +1,1109 @@
+# T3 Code orchestration (v2): reference for the Rust reimplementation
+
+This is what `t3-rust` has to reproduce to be wire-compatible with the T3 mobile app and to read
+or replace T3 Code's state: the orchestration domain model, its commands and events, the SQLite
+event log and projections, the shell and thread streams, worktrees and checkpoints.
+
+**Source.** Read-only clone at `/Users/matthew/Projects/reference/t3code`, commit
+`1068d8a6c6902353630c825fb45878b9c0ac43f1` (2026-11-28). Every `path:line` below is relative to
+that clone. The live SQLite schema was checked against a scratch copy of
+`~/.t3/userdata/statev2.sqlite` (migration head 119, `WorkflowRunSubject`).
+
+**How sure this is.** Anything marked **UNVERIFIED** comes from reading around the code rather
+than tracing it end to end. The upstream `Orchestrator.ts` alone is 17,860 lines. This document
+covers its structure and the rules that change behaviour; it does not cover every edge case.
+
+---
+
+## 0. The architecture in one page
+
+```
+client (web / mobile / desktop)
+   │  WS RPC "orchestration.dispatchCommand" (OrchestrationV2Command)
+   ▼
+OrchestratorV2.dispatch ── per-thread lock ──► receipt check (idempotency)
+   │                                             │ existing → replay stored events
+   ▼                                             ▼
+dispatchOnce(command) → plan { events[], effects[], cancelUnsettledEffects? }
+   │
+   ▼  ONE SQLite transaction (EventSink.commitCommand)
+   ├─ INSERT receipt (reserve)        orchestration_command_receipts
+   ├─ INSERT events                   orchestration_events (application_event_version = 2)
+   ├─ apply events → projections      orchestration_v2_projection_* (upsert full entity rows)
+   ├─ enqueue effects                 orchestration_v2_effect_outbox
+   └─ UPSERT receipt(result_sequence)
+   │  after commit (serialized "publish lane")
+   ▼
+PubSub of stored events ─► subscribeThread / subscribeShell streams
+EffectWorker  ◄── claims outbox rows (per-thread FIFO) ─► provider adapters, git, cleanup
+provider events ─► ProviderEventIngestor ─► EventSink.write (events + projections, no receipt)
+```
+
+Things to carry over into the Rust design:
+
+- **Every event carries the whole entity.** `run.updated` holds the full `Run`, `turn-item.updated`
+  the full `TurnItem`, and so on. A projection is an upsert by id, never a field patch
+  (`apps/server/src/orchestration-v2/ProjectionStore.ts:1114`, SQL upsert at `:2662`). That keeps
+  projection code simple and makes events last-writer-wins snapshots.
+- **IDs are derived deterministically wherever a retry could repeat them.** A run's id is
+  `run:thread:<threadId>:ordinal:<n>`, its root node `node:run:<runId>:root`, a user message's turn
+  item `turn-item:message:<messageId>`, and so on (`packages/provider-core/src/server/IdAllocator.ts:286`).
+  Event ids and most other ids are `<prefix>:...:<uuidv4>`. Parts are joined with `:` after
+  `encodeURIComponent` (`IdAllocator.ts:199-202`).
+- **Side effects go through a transactional outbox.** A command never calls a provider directly.
+  It enqueues a typed effect row in the same transaction, and a worker runs it.
+- **Clients resume streams by global sequence.** The sequence is the `orchestration_events.sequence`
+  AUTOINCREMENT, shared by threads and projects. A cursor the server can't replay cheaply gets a
+  fresh snapshot instead.
+
+---
+
+## 1. Domain model
+
+All schemas are in `packages/contracts/src/orchestrationV2.ts` unless another file is named. The
+wire format is JSON. `DateTimeUtc` fields go over the wire as ISO-8601 strings; the `*Json`
+variants of each schema (from `orchestrationV2.ts:2651`) do the conversion. Nested timestamps in
+workflow agents are epoch milliseconds (`:960`).
+
+### 1.1 Common enums
+
+| Name | Values | Ref |
+|---|---|---|
+| `Actor` (`createdBy`) | `user`, `agent`, `system` | `orchestrationV2.ts:100` |
+| `CreationSource` | `web`, `mobile`, `mcp`, `provider`, `server` | `:103` |
+| `ThreadHistoryOrigin` | `native`, `v1_import` | `:112` |
+| `RuntimeMode` | `approval-required`, `auto-accept-edits`, `auto`, `full-access` (default `full-access`; ranked in that order) | `packages/contracts/src/providerPolicy.ts:25-43` |
+| `ProviderInteractionMode` | `default`, `plan` (default `default`) | `providerPolicy.ts:45-47` |
+| `ProviderRequestKind` | `command`, `file-read`, `file-change`, `mcp-elicitation`, `permission` | `providerPolicy.ts:49` |
+| `ProviderApprovalDecision` | `accept`, `acceptForSession`, `acceptAlways`, `decline`, `cancel` | `providerPolicy.ts:58` |
+| `ThreadEnvMode` (project default) | `local`, `worktree` | `packages/contracts/src/environment.ts:56` |
+| `ProviderRef` | `{driver, nativeId: string\|null, strength: strong\|weak\|none, fingerprint?, ordinal?}` | `:180` |
+
+### 1.2 Environment
+
+An environment is one server install, identified by `~/.t3/userdata/environment-id`. The
+orchestration schemas don't model it; they only name *other* environments through
+`EnvironmentId` in the linked-environment fields (`delegatedFrom`, `linkedSender`, `remoteChild`,
+`workflowRun.environmentId`). Links to peers live in the `peer_environment_links` table
+(migrations 070–071). That is out of scope for an MVP.
+
+### 1.3 Project
+
+The wire shape is `OrchestrationProjectShell` (`packages/contracts/src/orchestrationProject.ts:8`):
+`id`, `title`, `hasCustomTitle?`, `workspaceRoot`, `repositoryIdentity?`, `defaultModelSelection|null`,
+`defaultThreadEnvMode?`, `autoPull?`, `faviconPath?`, `projectIcon?`, `scripts: ProjectScript[]`,
+`trackedFolders?` (multi-repository projects, at most 128), `pinnedAt?`, `archivedAt?`,
+`createdAt`, `updatedAt`.
+
+Projects are **not** v2 thread events. They are their own aggregate (`aggregate_kind='project'`)
+in the same `orchestration_events` log, with three event types: `project.created`,
+`project.meta-updated` (a sparse patch: absent means unchanged, `null` means cleared) and
+`project.deleted` (`packages/contracts/src/applicationEvent.ts:110`). They are mutated through
+the separate `projects.mutate` RPC with `ProjectMutation = project.create | project.update |
+project.delete` (`packages/contracts/src/project.ts:242`). The read model is the
+`projection_projects` table (§3.3).
+
+### 1.4 Thread (`OrchestrationV2AppThread`, `orchestrationV2.ts:501-589`)
+
+These are the fields the MVP needs; the rest are optional and can be passed through.
+
+- Identity and ownership: `id`, `projectId`, `title`, `createdBy`, `creationSource`, `createdAt`,
+  `updatedAt`, `deletedAt|null` (soft delete followed by a purge).
+- Provider: `providerInstanceId`, `modelSelection`, `activeProviderThreadId|null`.
+- Modes: `runtimeMode`, `interactionMode`.
+- Worktree binding: `branch: GitRefName|null` and `worktreePath|null`. A `null` worktree means
+  the thread works in the project's `workspaceRoot`. Clients mostly change these through
+  `thread.metadata.update`, with optimistic `expectedWorktreePath`/`expectedBranch`.
+- Lineage (`:189`): `{parentThreadId|null, relationshipToParent: "fork"|"subagent"|null,
+  rootThreadId, sideChat?, workflowStep?}`. Thread lists show only "listed" lineages: not
+  subagents, side chats or workflow steps (`isListedThreadLineage`, `:203`).
+- `forkedFrom|null`: `{type:"run",threadId,runId}`, `{type:"node",nodeId}` or
+  `{type:"provider_thread",providerThreadId,providerTurnId?}`.
+- `linkOrigin?` (`:126`): `{sessionId, label, access?}`. It names the MCP client session of the
+  linked environment whose agent created the thread. It is set at creation, never changed, and
+  inherited by work derived from the thread. A link below `full-access` is "fenced": it may only
+  change work from the same link (`linkOriginIsFenced`, `:139`). Only the server sets it;
+  `thread.create` from a client never carries it (`:3346`).
+- `delegatedFrom?` (`:146`): `{environmentId, threadId, title}`, set when a thread in a linked
+  environment delegated this one.
+- `workflowRun?` (`:169`): `{environmentId, runId, workflow, step}`.
+- Settlement and archive: `archivedAt|null`, `settledOverride: "settled"|"active"|null`,
+  `settledAt|null`, `unsettledAt?`, `snoozedUntil?`, `snoozedAt?`, `lastSnoozeWakeAt?`,
+  `autoSettleDisabledAt?`.
+- Ordering: `pinnedAt?`, `pinOrderKey?`, `activeOrderKey?`. These are fractional-index style order
+  keys; the client generates them (**UNVERIFIED**).
+- Read state: `lastVisitedAt|null` and `opens?` (`{openedAt, score, picks[]}`, used for search
+  ranking, `:480`).
+- Other fields: `tags?`, `linkedPullRequest?`, `pullRequests?`, `branchPullRequest?`, `issues?`,
+  `limitRecovery?`, `guestShare?`, `titleRegeneration?`, `lastTitleRegeneration?`, `titleRenamed?`,
+  `rollbackRequestId?`, `rollbackFailure?`, `rollbackUnrestored?`, `historyOrigin?`.
+
+There are two kinds of delegated thread (`:610-622`):
+- `isDelegatedAppThread`: `relationshipToParent === "subagent"` or `delegatedFrom != null`.
+- `isProviderNativeSubagentThread`: a subagent with `creationSource === "provider"`, a child the
+  provider spawned itself. It is read-only: it cannot receive messages. T3 `delegate_task` children
+  (`app_owned`) can. Their thread id is derived as `thread:delegated-task:<commandId>`
+  (`IdAllocator.ts:291-294`).
+
+### 1.5 Run (one user turn) and RunAttempt
+
+`OrchestrationV2Run` (`:822-868`):
+`id`, `threadId`, `ordinal` (1-based per thread, unique `(thread_id, ordinal)`), `providerInstanceId`,
+`modelSelection`, `providerThreadId|null`, `userMessageId`, `rootNodeId|null`, `activeAttemptId|null`,
+`status`, `queuePosition?`, `queueHeld?`, `explicitQueue?`, `steerWhenReadyRunId?`, `requestedAt`,
+`startedAt|null`, `completedAt|null`, `checkpointId|null`, `contextHandoffId|null`, continuation
+links (`restartContinuationOfRunId?`, `manualContinuationOfRunId?`, `usageLimitContinuationOfRunId?`),
+`delegatedTaskId?`, `workStartedAt?`, `sourcePlanRef?`, `delegatedCompletion?`,
+`workspacePreparation?` (the worktree strategy that still has to be prepared), `freshContext?`,
+`outputSchema?` and `output?`.
+
+`RunStatus` (`:719`): `preparing`, `queued`, `starting`, `running`, `waiting`, `completed`,
+`interrupted`, `failed`, `cancelled`, `rolled_back`.
+
+`OrchestrationV2RunAttempt` (`:883`) is one try at executing a run: `attemptOrdinal`,
+`rootNodeId`, `providerThreadId`, `providerTurnId|null`, `reason` (`initial`, `steering_restart`,
+`retry`, `provider_recovery`), `status` (`pending`, `running`, `completed`, `interrupted`, `failed`,
+`cancelled`, `superseded`) and `startedModes` (the runtime and interaction modes the turn started
+with; changing a mode only affects the next turn).
+
+### 1.6 Execution nodes, turn items, messages, plans
+
+- **ExecutionNode** (`:912`) is the tree of work inside a run. `kind` is one of `root_turn`,
+  `assistant_message`, `reasoning`, `plan`, `todo_list`, `tool_call`, `approval_request`,
+  `user_input_request`, `subagent`, `hook` or `system`. `status` is one of `idle`, `pending`,
+  `running`, `waiting`, `completed`, `interrupted`, `failed`, `cancelled` or `rolled_back`. A
+  node is active while it is `pending`, `running` or `waiting` (`isOrchestrationV2WorkActive`, `:1082`).
+- **ConversationMessage** (`:1532`): `id`, `threadId`, `runId`, `nodeId`, `role`
+  (`user`/`assistant`/`system`), `text`, `context?`, `attachments[]`, `streaming`, timestamps,
+  `notification?` (a server-generated wake), `delegatedCompletion?`, `followsThreadSelection?`,
+  `scheduledTaskId?`, `senderThreadId?`, `linkedSender?`, `idleCompaction?`, `workflowScript?`.
+  When an agent sends a message, the provider sees an attribution note prepended to the text
+  (`withMessageSenderNote`, `:651`).
+- **TurnItem** (`:1914-2151`) is the **timeline row clients render**. The union is
+  discriminated on `type`. Every member has these base fields (`:1789`): `id`, `threadId`, `runId`,
+  `nodeId`, `providerThreadId`, `providerTurnId`, `nativeItemRef`, `parentItemId`, `ordinal`,
+  `status` (`idle`, `pending`, `running`, `waiting`, `completed`, `failed`, `cancelled`,
+  `interrupted`), `title`, `startedAt`, `completedAt`, `updatedAt`, plus optional tool display
+  hints and a wire-only `deferredWork` cursor. The `type` values:
+
+  | `type` | Key fields |
+  |---|---|
+  | `user_message` | `messageId`, `text`, `attachments`, `inputIntent` (`turn_start`, `queued_turn`, `steer`, `promoted_queued_to_steer`), `context?`, `modelSwitch?`, `freshContext?` |
+  | `assistant_message` | `messageId`, `text`, `streaming`, `phase?` (`commentary`, `partial_answer`, `final_answer`), `delivery?: "async"` |
+  | `reasoning` | `text`, `streaming` |
+  | `proposed_plan` | `planId`, `markdown`, `streaming` |
+  | `todo_list` | `planId`, `steps[{id,text,status,...}]`, `explanation?` |
+  | `user_input_request` | `requestId`, `questions[]`, `questionAnswer?`, `responseMode?: "message"` |
+  | `approval_request` | `requestId`, `requestKind`, `prompt?`, `reason?`, `options?`, `fullAccessOverride?` |
+  | `command_execution` | `input`, `output?`, `outputOmitted?`, `exitCode?`, `monitor?`, `completionWake?` |
+  | `file_change` | `fileName`, `additions?`, `deletions?`, `diffStr?`, `oldStr?`, `newStr?`, `changes?` |
+  | `file_search` / `web_search` | `pattern(s)?`, `results?` |
+  | `dynamic_tool` | `toolName`, `input`, `output?`, `outputOmitted?` (MCP tools and similar) |
+  | `subagent` | `subagentId`, `origin`, `driver`, `providerInstanceId`, `childThreadId`, `remoteChild?`, `prompt`, `progress?`, `result` |
+  | `checkpoint` | `checkpointId`, `scopeId`, `files[]`, `filesTotal?` |
+  | `run_interrupt_request` / `run_interrupt_result` | `message`, `unresponsiveAt?` (the client offers Force stop once this is set) |
+  | `notification` | the `Notification` fields: `source`, `outcome`, `summary`, `detail?` |
+  | `system_notice` | `message`, `level?`, `mcpSignIn?` |
+  | `error` | `failure: {class, message, code, retryable, resetAt?}`, `retry?` |
+  | `compaction`, `handoff`, `fork`, `thread_created` | context-management markers |
+  | `secret_request`, `link_request`, `feedback_request` | user-only cards; only internal commands can complete them |
+
+  Clients have to tolerate unknown `type` values: they decode to "unknown" and get dropped
+  (`ForwardCompatibleUnionArray`, `:2156`).
+- **ProjectedTurnItem** (`:2177`): `{position, visibility: local|inherited|synthetic, sourceThreadId,
+  sourceItemId, item}`. These make up `visibleTurnItems`, the timeline that also includes rows a
+  fork inherited from its source thread.
+- **Turn item ordinals**: the table `orchestration_v2_turn_item_positions` allots one ordinal per
+  item in the thread. The scheme is `runOrdinal * 1_000_000 + n`
+  (`apps/server/src/persistence/Migrations/OrchestrationV2/Foundation.ts:122-148`;
+  allocator in `apps/server/src/orchestration-v2/TurnItemPositionStore.ts`, which takes a
+  `run_start` or `append` placement).
+- **PlanArtifact** (`:1604`): `proposed_plan {markdown}` or `todo_list {steps, explanation?}`.
+  `status` is `draft`, `active`, `completed` or `superseded`.
+
+### 1.7 Pending requests (approvals and questions)
+
+`OrchestrationV2RuntimeRequest` (`:1422`): `id`, `nodeId`, `providerTurnId`, `nativeRequestRef`,
+`kind` (a `ProviderRequestKind`, or `dynamic_tool_call`, `user_input` or `auth_refresh`),
+`status` (`pending`, `resolved`, `expired`, `cancelled`) and `responseCapability`:
+- `{type:"live", providerSessionId, supportsFeedback?}`: the answer goes to a live provider callback.
+- `{type:"message"}`: the answer is sent as a new message.
+- `{type:"not_resumable", reason}`.
+
+It also holds `decision?`, `feedback?` and `answers?` once answered. When a provider raises a
+request, the adapter writes a node (`approval_request` or `user_input_request`, status `waiting`),
+the runtime request and the matching turn item, for example
+`apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts:5132-5150`. The client answers with
+`runtime-request.respond`, which enqueues a `runtime-request.respond` effect. The shell summarizes
+the oldest pending request as `pendingRuntimeRequest {id, kind, createdAt, blocking?, userOnly?}`
+(`:2397`).
+
+### 1.8 Subagents and background work
+
+`OrchestrationV2Subagent` (`:1038`): `id` (a NodeId), `parentNodeId`, `origin`
+(`provider_native` or `app_owned`), `driver`, `providerInstanceId`, `providerThreadId`,
+`childThreadId|null`, `remoteChild?` (a task delegated to another environment, `:1015`),
+`nativeTaskRef`, `prompt`, `title`, `model`, `completionWake?` (`always` or `settled_only`),
+`completionDelivery?` (`pending`, `claimed`, `acknowledged`, `delivered`, `disposed`),
+`status`, `progress?`, `workflow?`, `result`, timestamps.
+
+The parent hears about a finished task through `run.delegatedCompletion`, a cohort with a
+`generation` and a delivery message, and through `notification` messages. This is the most
+intricate part of the orchestrator (`Orchestrator.ts:15236-16120`). **An MVP can leave it out.**
+
+`ProviderThread.pendingBackgroundTasks` (`:1204`, kinds `subagent`, `command`, `monitor`,
+`background_task`) lists background work that outlived a turn. The shell copies the list so
+clients can show "waiting on N tasks".
+
+### 1.9 Provider-side records
+
+These are needed for the projection snapshot shape even if the Rust side only ever has one
+provider:
+
+- `ProviderSession` (`:1111`): a process or connection. `status` is `starting`, `ready`, `running`,
+  `waiting`, `stopped` or `error`. It also carries `capabilities` (§1.10), `cwd`, `model`,
+  `startupPhase?` and `lastError`.
+- `ProviderThread` (`:1264`): one native conversation. `status` is `not_loaded`, `idle`, `active`,
+  `archived`, `closed` or `error`. Other fields: `nativeThreadRef`, `first/lastRunOrdinal`,
+  `handoffIds[]`, `forkedFrom`, `pendingBackgroundTasks`, `contextUsage`, `nativeMetadata`, `goal`.
+- `ProviderTurn` (`:1358`): one native turn, with `ordinal` unique per provider thread, `status`,
+  `tokenUsage?`, `turnTokenUsage?` and `model?`.
+- `ContextHandoff` (`:1314`) and `ContextTransfer` (`:274`): fork, provider switch and merge-back
+  context. **Defer.**
+- `CheckpointScope` and `Checkpoint`: see §5.3.
+
+### 1.10 Provider capabilities and steering
+
+`OrchestrationV2ProviderCapabilities` (`:432`) is a matrix grouped into `sessions`, `threads`,
+`turns`, `streaming`, `tools`, `approvals`, `planning`, `subagents`, `context`, `checkpointing`,
+`identity` and `runtimePolicy`. The orchestrator branches on these flags in `turns` (`:324`):
+`supportsActiveSteering`, `supportsSteeringByInterruptRestart`, `supportsQueuedMessages`,
+`supportsInterrupt`, `activeSteeringAcceptsAttachments`, `activeSteeringDuringCompaction`. Each
+session snapshot carries its capabilities, so clients read them from `providerSessions[]`.
+
+### 1.11 Thread status as clients see it
+
+The shell `status` (`:2391`) is `"idle"` or a `RunStatus`. The server derives it from the
+**latest run's stored status** (`ProjectionStore.ts:2183-2203`). `idle` means there is no run;
+an unknown value maps to `failed`. Alongside it the shell carries:
+- `activeRunId`, `activityRunStatus` (`preparing`, `starting`, `running` or `waiting`) and
+  `activityRunStartedAt`.
+- `latestRunId`, `latestRun{Requested,Started,Completed}At` and `latestRunStopRequested`.
+- `lastError`, `lastErrorClass`, `lastErrorCode` and `usageLimitResetAt`.
+- `pendingRuntimeRequest`, `pendingBackgroundTasks`, `hasActionableProposedPlan`, `goal`,
+  `itemCount` and `visibleItemCount`.
+
+A subagent child is "live" if any of these holds: it has an activity status; its status is
+`queued`, `preparing`, `starting`, `running` or `waiting`; it has a pending request; or it has
+background tasks (`isLiveSubagentShell`, `:2519`).
+
+---
+
+## 2. Commands, events and the decide logic
+
+### 2.1 RPC surface (`ORCHESTRATION_V2_WS_METHODS`, `orchestrationV2.ts:4115-4139`; schemas `:4784-4869`)
+
+| Method | Input → Output | MVP? |
+|---|---|---|
+| `orchestration.dispatchCommand` | `OrchestrationV2Command` → `{sequence}` | **yes** |
+| `orchestration.subscribeShell` | `SubscribeShellInput` → stream of `ShellStreamItem` | **yes** |
+| `orchestration.subscribeThread` | `SubscribeThreadInput` → stream of `ThreadStreamItem` | **yes** |
+| `orchestration.launchThread` | `ThreadLaunchInput` → `{threadId, projection, resumed, sequence?}` | **yes** (new-thread UI and worktrees) |
+| `orchestration.getThreadProjection` | `{threadId}` → `ThreadProjection` | yes |
+| `orchestration.getTurnItem` | `{threadId, itemId, revision?}` → `{item}` (full output that the wire left out) | yes |
+| `orchestration.getTurnDiff` / `getFullThreadDiff` | turn-count range → diff (`packages/contracts/src/checkpointDiff.ts`) | yes (diff view) |
+| `orchestration.subscribeCommandOutput` | `{threadId,itemId}` → `{kind: replace\|append, text, truncated, running}` (`:4150`), not persisted | nice-to-have |
+| `orchestration.getArchivedShellSnapshot` | `{}` → archived threads and projects | yes |
+| `orchestration.getThreadFamily`, `getThreadTitles`, `getThreadLinkMetadata`, `getWorktreeThreadIds`, `getOlderSettledThreads`, `searchThreads`, `searchThread(Stream)` | reads | later |
+| `orchestration.forceStopThread` | `{threadId, runId?}` → `{outcome: killed\|released\|releasing\|shared, sharedWithThreadIds}` (`:4556`) | later |
+| `orchestration.stopWorkflow`, `getWorkflowScript`, `getNativeChildWork`, `subscribePromptSuggestion` | workflows and native subagents | defer |
+
+Errors are tagged: `OrchestrationV2DispatchCommandError {commandId, commandType, message, detail?}`
+(`:4489`) and so on.
+
+### 2.2 Public commands (`OrchestrationV2Command`, `orchestrationV2.ts:3321-3854`)
+
+Every command has `type`, `commandId` (generated by the client and used as the idempotency key)
+and usually `threadId`. The table lists the other payload fields and the events each command
+produces. Mapping simple thread mutations to events is mechanical
+(`Orchestrator.ts:5727-5760`): every `thread.*` mutation event carries **the full updated
+`AppThread`** as its payload.
+
+| Command | Extra payload | Emits / effects |
+|---|---|---|
+| `thread.create` | `createdBy`, `creationSource`, `projectId`, `title`, `titleRenamed?`, `modelSelection`, `runtimeMode`, `interactionMode`, `branch\|null`, `worktreePath\|null`. Server-only: `linkOrigin?`, `delegatedFrom?`, `workflowRun?`, `importedNativeThread?`, `initialMessage?` (`{messageId, text, attachments, context?, titleSeed?, scheduledTaskId?, senderThreadId?, outputSchema?, workspaceStrategy?}`) | `thread.created`; with `initialMessage` the first run is created in the same commit (§2.5) |
+| `thread.archive` / `thread.unarchive` | — | `thread.archived` / `thread.unarchived`; cascades to live side chats |
+| `thread.delete` | `onlyIfUnused?` | `thread.deleted`, cancellation of live work, effects `scheduled-tasks.cleanup`, `terminal.cleanup`, `preview.cleanup`, `attachment.cleanup`, `thread-content.purge` (`apps/server/src/orchestration-v2/ThreadDeletion.ts:216-243`); cancels unsettled `provider-runtime.continue` and `thread-title.generate` effects (`Orchestrator.ts:16248-16311`) |
+| `thread.settle` | `expectedLatestRunId?`, `settledAt?` | `thread.settled` |
+| `thread.auto-settle` | `snapshotAt`, `settledAt?` | `thread.settled`; rejected if the thread changed after `snapshotAt`, has any override, or has a queued run within 2 minutes of the last run ending (`Orchestrator.ts:16201-16246`, `QUEUED_TURN_START_GRACE_MS` `:796`) |
+| `thread.unsettle` | `reason:"user"`, `restoreUnsettledAt?` | `thread.unsettled` |
+| `thread.snooze` / `thread.unsnooze` | `snoozedUntil` / `reason:"user"` | `thread.snoozed` / `thread.unsnoozed` |
+| `thread.auto-settle.set` | `enabled` | `thread.auto-settle-set` |
+| `thread.pin` / `thread.unpin` / `thread.pin.reorder` / `thread.active.reorder` | `orderKey?` / — / `orderKey` / `orderKey` | `thread.pinned` / `thread.unpinned` / `thread.pin-reordered` / `thread.active-reordered` |
+| `thread.tag.set` | `tag`, `tagged` | `thread.tags-updated` |
+| `thread.visit` | `visitedAt`, `opened?`, `searchQuery?` | `thread.visit-recorded` (payload `{lastVisitedAt, opens}` only, `:593`); a stale visit produces no events and still succeeds |
+| `thread.mark-unread` | — | `thread.marked-unread` |
+| `thread.metadata.update` | `title?`, `regenerateTitle?`, `branch?`, `worktreePath?`, `expectedWorktreePath?`, `expectedBranch?`, `continuation?{messageId,text}`, `expectedEmpty?`, `limitRecovery?`, `linkedPullRequest?` | `thread.metadata-updated`; `continuation` also dispatches a queued message in the same commit |
+| `thread.runtime-mode.set` / `thread.interaction-mode.set` / `thread.model-selection.set` | the mode or selection | `thread.runtime-mode-updated` / `thread.interaction-mode-updated` / `thread.model-selection-updated` |
+| `provider.switch` | `modelSelection` | `thread.provider-switched` plus a context handoff (defer) |
+| `provider-session.detach` | `providerSessionId`, `reason?` | `provider-session.detached` and a `provider-session.detach` effect |
+| `message.dispatch` | see §2.4 | `message.updated`, `turn-item.updated`, `run.created`/`run.updated`, `run-attempt.created`, `node.updated`, `provider-thread.updated`, `checkpoint-scope.created`, and effects such as `provider-turn.start` |
+| `prepared-run.release` | `runId` | run `preparing → starting`, root node, checkpoint scope, the workspace-preparation item set to `completed`, effect `provider-turn.start` (`Orchestrator.ts:12970-13060`) |
+| `prepared-run.progress` | `runId`, `phase: worktree\|setup` | updates the preparation turn item |
+| `prepared-run.fail` / `prepared-run.retry` | `runId`, `failure` / — | run → `failed` / re-prepare |
+| `notification.delivery.accept` | `messageId` | delegated-completion bookkeeping |
+| `run.interrupt` | `runId`, `reason?`, `holdQueue?` | `turn-item.updated` (`run_interrupt_request`) and effect `provider-turn.interrupt`; the run ends `interrupted` when the provider confirms |
+| `thread.stop` | `reason?`, `stopDelegatedTasks?` | interrupts the active run, holds the queue, stops delegated tasks (`delegated-tasks.stop` effect); succeeds even with no events |
+| `subagent.stop` | `runId`, `subagentId` | interrupts that subagent |
+| `queued-message.promote-to-steer` | `queuedRunId`, `targetRunId` | turns a queued run into a steer of the active run |
+| `queue.resume` | — | clears `queueHeld` and starts the next queued run |
+| `queued-run.start` / `queued-run.cancel` / `queued-run.reorder` / `queued-run.edit` | `runId` (+ `beforeRunId\|null` / + `text`, `attachments?`, `modelSelection?`, `context?`) | run status and position updates |
+| `runtime-request.respond` | `requestId`, `decision?`, `feedback?`, `answers?`, `attachmentsByQuestionId?` | `runtime-request.updated` (resolved), node and turn item updates, effect `runtime-request.respond` |
+| `thread.user-input.dismiss` | `requestId` | cancels a question |
+| `checkpoint.rollback` | `scopeId`, `checkpointId`, `restoreFiles?` | `thread.metadata-updated` (`rollbackRequestId`), `checkpoint.rollback-requested`, effect `provider-thread.rollback` (§5.4) |
+| `thread.fork` | `createdBy`, `creationSource`, `sourceThreadId`, `targetThreadId`, `sourcePoint` (`latest_stable`, `{run,runId}` or `{checkpoint,checkpointId}`), `title?`, `sideChat?`, `createdAt?` | `thread.created` (lineage fork), `context-transfer.created`, a `fork` turn item |
+| `thread.merge_back` | like fork | context transfer to the target (defer) |
+| `delegated_task.request` | `parentThreadId`, `parentRunId`, `parentNodeId`, `task`, `title?`, `modelSelection`, `runtimeMode`, `interactionMode`, `workspaceStrategy?`, `completionWake?`, `createdAt?` | child `thread.created` plus its first run, `subagent.updated` and a subagent turn item on the parent (defer) |
+| `delegated_task.wake-policy` / `.completion-delivery.acknowledge` / `.completion-delivery.dispose`, `thread.created.record` | — | delegation bookkeeping (defer) |
+| `thread.pull-request.*`, `thread.issue.*`, `thread.title.regeneration.complete`, `thread.guest-share.close`, `thread.guest-message.dismiss` | — | integrations (defer) |
+
+The **server-only internal commands** (`OrchestrationV2InternalCommand`, `:3858-4110`) are
+rejected from `dispatchCommand`: `run.output.submit`, `thread.guest-share.open/redeem`,
+`thread.guest-message.submit`, `thread.project.adopt-folder`, `thread.pull-request-watch.*`,
+`delegated_task.remote.*`, `checkpoint.rollback.fail`, `runtime-request.delivery.fail`,
+`thread.interrupt.unresponsive`, `thread.background-work.settle`, `secret_request.record`,
+`feedback_request.record` and `link_request.record`. Effects also write receipts under
+synthetic command types; the live database has `checkpoint.capture` rows, for example.
+
+### 2.3 Domain events (`OrchestrationV2DomainEvent`, `orchestrationV2.ts:2186-2352`)
+
+Envelope (`:2186`): `{id: EventId, threadId, runId?, nodeId?, driver?, providerInstanceId?,
+rawEventId?, occurredAt, type, payload}`. In storage it is wrapped as
+`{sequence, commandId|null, event}` (`OrchestrationV2StoredEvent`, `:2644`).
+
+| `type` | `payload` |
+|---|---|
+| `thread.created` | `AppThread` |
+| `thread.{archived, unarchived, deleted, settled, unsettled, snoozed, unsnoozed, pinned, auto-settle-set, unpinned, pin-reordered, active-reordered, tags-updated, visited, marked-unread, metadata-updated, pull-request-synced, issue-synced, runtime-mode-updated, interaction-mode-updated, model-selection-updated, provider-switched, guest-share-updated}` | `AppThread` (the full thread) |
+| `thread.pull-request-link-updated` | `ThreadPullRequestLink` |
+| `thread.visit-recorded` | `{lastVisitedAt, opens}` |
+| `run.created`, `run.updated` | `Run` |
+| `run.background-work-cancelled` | `{runId, restartCancelledBackgroundWork[]}` |
+| `run.output-submitted` | `{runId, output}` |
+| `run-attempt.created`, `run-attempt.updated` | `RunAttempt` |
+| `node.updated` | `ExecutionNode` |
+| `subagent.updated` | `Subagent` |
+| `provider-session.attached`, `provider-session.updated` | `ProviderSession` |
+| `provider-session.detached` | `{providerSessionId, detachedAt, reason?}` |
+| `provider-thread.updated` | `ProviderThread` |
+| `provider-turn.updated` | `ProviderTurn` |
+| `runtime-request.updated` | `RuntimeRequest` |
+| `message.updated` | `ConversationMessage` (also used for streaming text updates) |
+| `turn-item.updated` | `TurnItem` |
+| `plan.updated` | `PlanArtifact` |
+| `checkpoint-scope.created` | `CheckpointScope` |
+| `checkpoint.captured` | `Checkpoint` |
+| `checkpoint.rollback-requested` | `{scopeId, checkpointId, requestedAt}` |
+| `context-handoff.updated` | `ContextHandoff` |
+| `context-transfer.created`, `context-transfer.updated` | `ContextTransfer` |
+
+Clients must skip unknown event types and still advance their cursor
+(`OrchestrationV2UnknownThreadStreamEvent`, `:4430-4461`). The Rust server must never emit a
+known `type` whose payload doesn't fully decode.
+
+### 2.4 `message.dispatch` and steering
+
+Payload (`:3619-3667`): `createdBy`, `creationSource`, `messageId`, `text`, `attachments`,
+`context?`, `titleSeed?`, `modelSelection?`, `sourcePlanRef?` and **`dispatchMode`**:
+
+- `{type:"start_immediately"}`: start a run now if nothing is active, otherwise queue it.
+- `{type:"queue_after_active"}`: queue behind the active run.
+- `{type:"steer_active", targetRunId}`: inject the message into the running provider turn.
+- `{type:"restart_active", targetRunId}`: interrupt the active turn and restart with the message.
+- `{type:"defer_start", workspaceStrategy?}`: create the run as `preparing` while a workspace is
+  being set up; `prepared-run.release` starts it.
+
+There is also an optional **`deliveryIntent: "auto" | "steer" | "restart"`**. When it is set, the
+server picks the mode itself (`apps/server/src/orchestration-v2/CommandPolicy.ts:206-244`):
+
+1. With no active run (`preparing`, `starting`, `running` or `waiting`): `start_immediately`.
+2. With `steer` or `restart`: `steer_active` or `restart_active` against the active run.
+3. With `auto`, queue when the active run is `preparing` or `starting`, or when its attempt has no
+   `running` provider turn.
+4. Otherwise go by the provider's capabilities: `supportsActiveSteering` → steer;
+   `supportsQueuedMessages` → queue; `supportsSteeringByInterruptRestart` → restart; else queue.
+
+Then (`CommandPolicy.ts:105-145`) a steer is downgraded to `queue_after_active` in three cases:
+the target run is a maintenance command (`/compact` or sign-out); the provider can neither steer
+nor restart; or the message is a slash command.
+
+Other flags: `explicitQueue?: true` (the user asked for a separate turn), `freshContext?` (start a
+new provider conversation; never steers), `outputSchema?`, `notification?`, `delegatedCompletion?`,
+`steerFollowUpOfRunId?`, continuation ids, `scheduledTaskId?`, `senderThreadId?`, `linkedSender?`,
+`idleCompaction?` and `guestMessageId?`.
+
+### 2.5 Run lifecycle (the state machine)
+
+```
+                         message.dispatch
+   ┌───────────────────────────┼─────────────────────────────┐
+   │ defer_start               │ start_immediately,          │ start_immediately or
+   │ (worktree launch)         │ no active run               │ queue_after_active, active run exists
+   ▼                           ▼                             ▼
+preparing ──prepared-run.release──► starting ◄──startNextQueuedRun── queued (queuePosition, queueHeld?)
+   │                               │  effect provider-turn.start          │
+   │ prepared-run.fail             │  ProviderTurnStartService:            ├─ queued-run.cancel ─► cancelled
+   ▼                               ▼  run→running, attempt→running,       │
+ failed                         running   root node→running               └─ promote-to-steer ─► (absorbed into active run)
+                                   │   (approval/question nodes are `waiting`)
+           ┌───────────────┬───────┴──────────┬───────────────────┐
+           ▼               ▼                  ▼                   ▼
+       completed      interrupted          failed           rolled_back
+       (turn end)     (run.interrupt /     (provider error,  (checkpoint.rollback of
+                       thread.stop)         usage limit)      a later run)
+           │               │ (and cancelled)
+           └───────┬───────┘
+                   ▼  effect checkpoint.capture (RunExecutionService.ts:886-905)
+         run.checkpointId set → handleRunUpdate → startNextQueuedRun
+```
+
+Code anchors:
+- New run, immediate path (`Orchestrator.ts:8795-8990`). The orchestrator writes the
+  `provider-thread.updated` placeholder, `run.created` (`status: starting`, or `preparing` for
+  `defer_start`, `:8842`), `run-attempt.created` (`pending`, reason `initial`), the root node
+  (`pending`), `checkpoint-scope.created` (the root run scope; skipped for `defer_start`), the user
+  `message.updated` and the `user_message` turn item (`inputIntent: turn_start`). `defer_start`
+  also adds a `command_execution` "workspace preparation" item (`running`).
+- New run, queued path (`Orchestrator.ts:8163-8440`). The run is created as `queued`; its
+  `queuePosition` is one past the highest position among queued runs. A user message from a
+  client (`web` or `mobile`) releases any `queueHeld` runs, while server continuations and
+  scheduled tasks leave them held (`:8226-8257`). A message sent while the launch worktree is still
+  being prepared and no run exists is **rejected** (`:8177-8190`).
+- Starting the next queued run (`Orchestrator.ts:2571`). Nothing starts if the thread is archived
+  or deleted, or if any run is active. Otherwise it takes the head of `queuedRunsInDeliveryOrder`
+  (`apps/server/src/orchestration-v2/QueuedRunOrder.ts:13`): sort by `queuePosition ?? ordinal`,
+  then interleave delegated-completion wakes and user messages by `requestedAt`.
+- Running (`ProviderTurnStartService.ts:2273-2315`). When the provider turn starts, the run
+  becomes `running`, the attempt `running` (stamping `startedModes`), the root node `running`, the
+  provider thread `active` and the provider session `updated`.
+- **`waiting`.** In current code a run's *stored* status is rarely `waiting`; it reads as a legacy
+  value (`CheckpointCaptureService.ts:257` calls it `legacyWaiting`). The orchestrator instead
+  *treats* the latest run as `waiting` until its turn-end checkpoint capture commits, so steers
+  and queued turns line up behind the capture (`holdRunAwaitingCapture`, `Orchestrator.ts:1934-1946`).
+  Pending approvals make **nodes and turn items** `waiting`, not the run. **UNVERIFIED**: whether
+  any adapter still stores run status `waiting`. For Rust: accept `waiting` on read, treat it as
+  active, and don't produce it.
+- **Stop.** `run.interrupt` writes a `run_interrupt_request` turn item and the effect
+  `provider-turn.interrupt`. If the provider doesn't confirm in time, the internal
+  `thread.interrupt.unresponsive` sets `unresponsiveAt` on that item and the client offers
+  `forceStopThread`. `thread.stop` also holds the queue and stops delegated tasks.
+- **Steering.** `steer_active` writes a `user_message` turn item with `inputIntent: steer` and
+  the effect `provider-turn.steer` (`EffectOutbox.ts:74-82`). `restart_active` uses the effect
+  `provider-turn.restart`, which supersedes the attempt and starts a new one with reason
+  `steering_restart`. A steer the provider never read gets re-queued after the run ends
+  (`requeueUnreadSteers`, `Orchestrator.ts:3626`).
+- **Settlement interaction.** Any message on a thread with `settledOverride !== null` emits
+  `thread.unsettled` first (`settledOverride: null`, `settledAt: null`, `unsettledAt: now`). The
+  exception is an `active` override, which keeps its earlier `unsettledAt`
+  (`Orchestrator.ts:7611-7635`). Only messages someone actually sent end a snooze; automatic
+  wakes don't (`:7636-7641`).
+
+### 2.6 Dispatch pipeline, idempotency and locking
+
+`dispatchWithReceipt` (`Orchestrator.ts:16990-17069`) takes these keyed locks:
+- `threadDispatch.withLock(commandThreadId)` for every command.
+- `thread.fork` also locks the source thread.
+- `thread.delete`, `thread.archive` and `thread.unarchive` also lock each live side chat;
+  `thread.delete` additionally takes a global deletion lock.
+- `message.dispatch` goes through a per-thread `messageIntake` lock first, to keep send order.
+- A follow-up to an app-owned subagent locks its parent first. The parent lock always comes
+  before the child lock, to avoid lock-order inversions.
+
+`dispatchWithReceiptEffect` (`:16698-16978`) then:
+1. Looks up the receipt by `commandId`. If one exists, `replayCommandReceipt` (`:16649`) answers
+   instead: a rejected receipt fails again with `CommandPreviouslyRejected`; a receipt for a
+   different thread fails with `CommandIdConflict`; otherwise it returns
+   `{sequence: receipt.resultSequence, storedEvents: <events with that command_id>, replayed: true}`.
+2. Calls `dispatchOnce` (`:16155`) for a plan `{events, effects, cancelUnsettledEffects?}`. A plan
+   with no events is an error, except for an allow-list: `thread.visit`, `thread.stop`,
+   `subagent.stop`, `thread.delete{onlyIfUnused}`, and a few others.
+3. On failure, records a **rejected receipt** (`commitRejectedCommand`), so retrying the same
+   `commandId` fails the same way. Mode-ceiling refusals are not recorded, because the user can
+   fix them and retry.
+4. On success, calls `EventSink.commitCommand` (`EventSink.ts:788-897`). In one transaction it
+   reserves the receipt (`insertIfAbsent` with `result_sequence 0`), appends the events, applies
+   them to the projections, enqueues the effects, upserts the receipt with the last sequence, and
+   cancels any matching unsettled effects. After the commit it notifies the outbox and publishes
+   the events. Commits and publishes share one semaphore, the "publish lane"
+   (`EventSink.ts:328-352`), so subscribers never see sequences out of order.
+5. Returns `{sequence}` to the client. Clients use that sequence to know when their own
+   subscription has caught up with the command.
+
+---
+
+## 3. Persistence: event log, projections, receipts, outbox
+
+The database is `~/.t3/userdata/statev2.sqlite` (`apps/server/src/config.ts:154`), in WAL mode.
+There are 119 migrations (`apps/server/src/persistence/Migrations.ts:80-200`). Migration 055 created
+the whole v2 schema (`Migrations/055_OrchestrationV2.ts`), and the ones after it add indexes and
+columns. The DDL below is the **live schema** as dumped from a scratch copy at migration 119. A
+Rust server that shares a database with T3 Code would also have to honour the
+`effect_sql_migrations` table and the rule that a migration id is never skipped
+(`Migrations.ts:236-262`). **Recommendation:** use your own database file, and reuse this schema
+only as a guide.
+
+### 3.1 Event log (shared with projects)
+
+```sql
+CREATE TABLE orchestration_events (
+  sequence INTEGER PRIMARY KEY AUTOINCREMENT,   -- the global cursor clients see
+  event_id TEXT NOT NULL UNIQUE,
+  aggregate_kind TEXT NOT NULL,                 -- 'thread' | 'project'
+  stream_id TEXT NOT NULL,                      -- thread id or project id
+  stream_version INTEGER NOT NULL,              -- MAX(stream_version)+1 per stream, from 0
+  event_type TEXT NOT NULL,
+  occurred_at TEXT NOT NULL,
+  command_id TEXT,
+  causation_event_id TEXT,
+  correlation_id TEXT,                          -- = command_id for v2 events
+  actor_kind TEXT NOT NULL,                     -- 'server' | 'provider' (provider when rawEventId set)
+  payload_json TEXT NOT NULL,                   -- event.payload, JSON encoded
+  metadata_json TEXT NOT NULL,                  -- {runId?, nodeId?, driver?, providerInstanceId?, rawEventId?}
+  application_event_version INTEGER NOT NULL DEFAULT 1   -- 2 = orchestration v2
+);
+CREATE UNIQUE INDEX idx_orch_events_stream_version ON orchestration_events(aggregate_kind, stream_id, stream_version);
+-- plus partial indexes on (sequence) and (stream_id, sequence) WHERE application_event_version = 2 AND aggregate_kind = 'thread'
+```
+
+v2 events are written by `appendAgentEvents`
+(`apps/server/src/persistence/OrchestrationEventStore.ts:457-556`, metadata at `:201-211`). An
+optimisation reuses repeated subagent prompts: a payload can store `prompt: ""` plus
+`promptSequence: <seq>`, pointing at an earlier row that holds the full prompt (`:463-482`).
+Readers must reverse this; Rust can simply not do it. The old `orchestration_v2_events` table still
+exists but is empty, because migration 055 moved its rows into `orchestration_events`
+(`Migrations/OrchestrationV2/ApplicationEventSource.ts:36-123`).
+
+**Retention and pruning** (`apps/server/src/orchestration-v2/ProjectionMaintenance.ts`):
+- At least one day of events is always kept (`RETAINED_EVENT_HISTORY`, `:55`). Each pass records
+  a mark (`event-log-prune-mark` = head sequence). Once a mark is a day old, the next pass prunes
+  through `min(mark, projected)` (`:536-575`).
+- Before deleting anything, the pass publishes `event-log-pruned-through` in
+  `orchestration_v2_projection_metadata`, so a client resuming below that point is sent a
+  snapshot instead (`:566-570`).
+- Some rows are never pruned (`:157-176`): v1 events, `thread.created`, `run.updated` rows with
+  `status = running`, the newest row of each stream (it keeps `stream_version` and the high-water
+  mark), and rows a later row borrows a prompt from.
+- Deleted threads are purged: their content tables are emptied and the thread row becomes a
+  "Deleted thread" tombstone (`:294-528`).
+- Receipts are kept for idempotency (`:537`).
+
+### 3.2 Command receipts
+
+```sql
+CREATE TABLE orchestration_command_receipts (
+  command_id TEXT PRIMARY KEY,
+  aggregate_kind TEXT NOT NULL,        -- 'thread' | 'project'
+  aggregate_id TEXT NOT NULL,          -- thread id / project id
+  accepted_at TEXT NOT NULL,
+  result_sequence INTEGER NOT NULL,    -- last sequence of the command's events (or thread head if none)
+  status TEXT NOT NULL,                -- 'accepted' | 'rejected'
+  error TEXT,
+  command_type TEXT NOT NULL DEFAULT 'legacy'
+);
+```
+
+The v2 store wraps this table (`apps/server/src/orchestration-v2/CommandReceiptStore.ts:40-200`).
+`orchestration_v2_command_receipts` is legacy and empty.
+
+### 3.3 Projections (read models)
+
+Every table has `payload_json`, the full entity JSON, which is what reads decode. The other
+columns exist only for indexing and filtering. Writes are `INSERT … ON CONFLICT(pk) DO UPDATE`.
+
+```sql
+CREATE TABLE orchestration_v2_projection_threads (
+  thread_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, title TEXT NOT NULL,
+  default_provider TEXT NOT NULL, runtime_mode TEXT NOT NULL, interaction_mode TEXT NOT NULL,
+  active_provider_thread_id TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  archived_at TEXT, deleted_at TEXT, payload_json TEXT NOT NULL,
+  provider_instance_id TEXT, fork_run_ids_json TEXT);
+CREATE TABLE orchestration_v2_projection_runs (
+  run_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, ordinal INTEGER NOT NULL, provider TEXT NOT NULL,
+  provider_thread_id TEXT, status TEXT NOT NULL, requested_at TEXT NOT NULL, completed_at TEXT,
+  payload_json TEXT NOT NULL, provider_instance_id TEXT);
+  -- UNIQUE (thread_id, ordinal); recovery idx WHERE status IN ('queued','preparing','starting','running','waiting')
+CREATE TABLE orchestration_v2_projection_run_attempts (
+  attempt_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, run_id TEXT NOT NULL, attempt_ordinal INTEGER NOT NULL,
+  root_node_id TEXT NOT NULL, provider TEXT NOT NULL, provider_thread_id TEXT NOT NULL, provider_turn_id TEXT,
+  status TEXT NOT NULL, payload_json TEXT NOT NULL, provider_instance_id TEXT);  -- UNIQUE (run_id, attempt_ordinal)
+CREATE TABLE orchestration_v2_projection_nodes (
+  node_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, run_id TEXT, parent_node_id TEXT, root_node_id TEXT NOT NULL,
+  kind TEXT NOT NULL, status TEXT NOT NULL, provider_thread_id TEXT, provider_turn_id TEXT,
+  runtime_request_id TEXT, checkpoint_scope_id TEXT, started_at TEXT, completed_at TEXT, payload_json TEXT NOT NULL);
+CREATE TABLE orchestration_v2_projection_subagents (
+  subagent_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, run_id TEXT, parent_node_id TEXT NOT NULL,
+  provider TEXT NOT NULL, provider_thread_id TEXT, child_thread_id TEXT, origin TEXT NOT NULL, status TEXT NOT NULL,
+  started_at TEXT, completed_at TEXT, updated_at TEXT NOT NULL, payload_json TEXT NOT NULL,
+  driver TEXT, provider_instance_id TEXT, completion_delivery_state TEXT);
+CREATE TABLE orchestration_v2_projection_provider_sessions (
+  provider_session_id TEXT PRIMARY KEY, thread_id TEXT, provider TEXT NOT NULL, status TEXT NOT NULL,
+  model TEXT, updated_at TEXT NOT NULL, payload_json TEXT NOT NULL, driver TEXT, provider_instance_id TEXT);
+CREATE TABLE orchestration_v2_projection_provider_session_bindings (   -- a session may serve several threads
+  provider_session_id TEXT NOT NULL, thread_id TEXT NOT NULL, PRIMARY KEY (provider_session_id, thread_id));
+CREATE TABLE orchestration_v2_projection_provider_threads (
+  provider_thread_id TEXT PRIMARY KEY, thread_id TEXT, owner_node_id TEXT, provider TEXT NOT NULL,
+  provider_session_id TEXT, status TEXT NOT NULL, first_run_ordinal INTEGER, last_run_ordinal INTEGER,
+  updated_at TEXT NOT NULL, payload_json TEXT NOT NULL, driver TEXT, provider_instance_id TEXT);
+CREATE TABLE orchestration_v2_projection_provider_turns (
+  provider_turn_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, provider_thread_id TEXT NOT NULL, node_id TEXT NOT NULL,
+  run_attempt_id TEXT, ordinal INTEGER NOT NULL, status TEXT NOT NULL, started_at TEXT, completed_at TEXT,
+  payload_json TEXT NOT NULL);  -- UNIQUE (provider_thread_id, ordinal)
+CREATE TABLE orchestration_v2_projection_runtime_requests (
+  runtime_request_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, node_id TEXT NOT NULL, provider_turn_id TEXT,
+  kind TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL, resolved_at TEXT, payload_json TEXT NOT NULL);
+CREATE TABLE orchestration_v2_projection_messages (
+  message_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, run_id TEXT, node_id TEXT, role TEXT NOT NULL,
+  streaming INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, payload_json TEXT NOT NULL,
+  search_text TEXT);
+CREATE TABLE orchestration_v2_projection_plans (
+  plan_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, run_id TEXT, node_id TEXT NOT NULL, kind TEXT NOT NULL,
+  status TEXT NOT NULL, payload_json TEXT NOT NULL);
+CREATE TABLE orchestration_v2_projection_turn_items (
+  turn_item_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, run_id TEXT, node_id TEXT, provider_thread_id TEXT,
+  provider_turn_id TEXT, parent_item_id TEXT, ordinal INTEGER NOT NULL, type TEXT NOT NULL, status TEXT NOT NULL,
+  updated_at TEXT NOT NULL, payload_json TEXT NOT NULL, inline_work_output INTEGER NOT NULL DEFAULT 0);
+  -- idx (thread_id, ordinal, turn_item_id); many partial idx by type/status (migrations 060-100)
+CREATE TABLE orchestration_v2_turn_item_positions (
+  thread_id TEXT NOT NULL, turn_item_id TEXT NOT NULL, ordinal INTEGER NOT NULL,
+  PRIMARY KEY (thread_id, turn_item_id), UNIQUE (thread_id, ordinal));
+CREATE TABLE orchestration_v2_projection_turn_item_counts (
+  thread_id TEXT NOT NULL, run_key TEXT NOT NULL, item_count INTEGER NOT NULL, PRIMARY KEY (thread_id, run_key)) WITHOUT ROWID;
+CREATE TABLE orchestration_v2_projection_thread_item_counts (
+  thread_id TEXT PRIMARY KEY, item_count INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE orchestration_v2_projection_checkpoint_scopes (
+  scope_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, run_id TEXT, node_id TEXT NOT NULL, parent_scope_id TEXT,
+  provider_thread_id TEXT, kind TEXT NOT NULL, ordinal_within_parent INTEGER NOT NULL,
+  advances_app_run_count INTEGER NOT NULL, created_at TEXT NOT NULL, payload_json TEXT NOT NULL);
+CREATE TABLE orchestration_v2_projection_checkpoints (
+  checkpoint_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, scope_id TEXT NOT NULL, run_id TEXT, node_id TEXT NOT NULL,
+  parent_checkpoint_id TEXT, ordinal_within_scope INTEGER NOT NULL, app_run_ordinal INTEGER, status TEXT NOT NULL,
+  captured_at TEXT NOT NULL, payload_json TEXT NOT NULL);  -- UNIQUE (scope_id, ordinal_within_scope)
+CREATE TABLE orchestration_v2_projection_context_handoffs (
+  context_handoff_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, target_run_id TEXT NOT NULL,
+  to_provider_thread_id TEXT NOT NULL, strategy TEXT NOT NULL, status TEXT NOT NULL, updated_at TEXT NOT NULL,
+  payload_json TEXT NOT NULL);
+CREATE TABLE orchestration_v2_projection_context_transfers (
+  context_transfer_id TEXT PRIMARY KEY, source_thread_id TEXT NOT NULL, target_thread_id TEXT NOT NULL,
+  target_run_id TEXT, type TEXT NOT NULL, status TEXT NOT NULL, source_provider TEXT, target_provider TEXT,
+  updated_at TEXT NOT NULL, payload_json TEXT NOT NULL, source_provider_instance_id TEXT, target_provider_instance_id TEXT);
+CREATE TABLE orchestration_v2_projection_metadata (   -- rows: 'thread-projections', 'event-log-prune-mark', 'event-log-pruned-through'
+  projection_name TEXT PRIMARY KEY, schema_version INTEGER NOT NULL, last_sequence INTEGER NOT NULL, updated_at TEXT NOT NULL);
+CREATE VIRTUAL TABLE orchestration_v2_message_search USING fts5(
+  text, content = '', contentless_delete = 1, tokenize = 'trigram remove_diacritics 1');  -- migration 069
+
+CREATE TABLE projection_projects (
+  project_id TEXT PRIMARY KEY, title TEXT NOT NULL, workspace_root TEXT NOT NULL, scripts_json TEXT NOT NULL,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL, deleted_at TEXT,
+  default_model_selection_json TEXT, default_thread_env_mode TEXT, favicon_path TEXT,
+  auto_pull INTEGER NOT NULL DEFAULT 0, project_icon_json TEXT, pinned_at TEXT, archived_at TEXT,
+  has_custom_title INTEGER NOT NULL DEFAULT 0, tracked_folders_json TEXT NOT NULL DEFAULT '[]');
+CREATE TABLE task_folders (   -- multi-repository worktree "task folders" (migration 105)
+  root TEXT PRIMARY KEY, real_root TEXT NOT NULL, project_id TEXT NOT NULL, project_root TEXT NOT NULL,
+  anchor TEXT NOT NULL, project_path TEXT NOT NULL, project_is_worktree INTEGER NOT NULL,
+  repositories_json TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL);
+```
+
+Some legacy or unused tables still exist: `orchestration_v2_thread_launch_workflows`
+(`Migrations/OrchestrationV2/ThreadLaunchWorkflows.ts:6`; no server code reads it now — **UNVERIFIED** that it
+is fully dead), `orchestration_v2_legacy_imports` (the v1-to-v2 import),
+`provider_session_runtime`, and the v1 `projection_threads`/`projection_thread_messages`/`projection_thread_sessions`
+tables.
+
+The projection schema version sent to clients is `ORCHESTRATION_V2_PROJECTION_SCHEMA_VERSION = 2`
+(`ProjectionStore.ts:949`); it appears as `schemaVersion` in shell snapshots.
+
+### 3.4 Effect outbox and worker
+
+```sql
+CREATE TABLE orchestration_v2_effect_outbox (
+  effect_id TEXT PRIMARY KEY,              -- deterministic, e.g. effect:checkpoint.capture:<runId>
+  command_id TEXT NOT NULL, thread_id TEXT NOT NULL, effect_type TEXT NOT NULL, payload_json TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('pending','running','succeeded','failed','cancelled')),
+  attempt_count INTEGER NOT NULL DEFAULT 0, available_at TEXT NOT NULL,
+  lease_owner TEXT, lease_expires_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  completed_at TEXT, last_error TEXT);
+CREATE INDEX orchestration_v2_effect_outbox_claim_idx ON orchestration_v2_effect_outbox(status, available_at, lease_expires_at, created_at);
+CREATE INDEX orchestration_v2_effect_outbox_thread_status_idx ON orchestration_v2_effect_outbox(thread_id, status, effect_type);
+```
+
+Effect request types (`apps/server/src/orchestration-v2/EffectOutbox.ts:36-148`):
+`provider-runtime.continue`, `provider-session.detach`, `provider-session.apply-model-selection`,
+`provider-session.apply-thread-title`, `provider-turn.start {runId}`,
+`provider-turn.interrupt {providerSessionId, providerThreadId, providerTurnId, subagent?}`,
+`provider-turn.steer {…, messageId, modelSelection?}`,
+`provider-turn.restart {…, interruptedAttemptId, runId, sessionTransition?}`,
+`runtime-request.respond {providerSessionId, requestId, decision?, feedback?, answers?}`,
+`provider-thread.rollback {restoreFiles?, providerThreadId, checkpointId, scopeId}`,
+`checkpoint.capture {runId, scopeId}`, `scheduled-tasks.cleanup`, `terminal.cleanup`,
+`preview.cleanup`, `attachment.cleanup {attachmentIds, skipReferenced?}`,
+`thread-content.purge`, `thread-title.generate {kind: initial{messageId} | regenerate}` and
+`delegated-tasks.stop {reason?}`.
+
+Worker semantics:
+- **Per-thread FIFO lane.** An effect can be claimed only when no older pending effect and no
+  running effect exists on the same thread. `thread-title.generate` runs on its own lane, and at
+  most `concurrency - 1` title generations run at once (`EffectOutbox.ts:349-399`, claim at
+  `:589-640`). Retry backoff blocks the lane deliberately, so a turn cannot overtake a pending
+  rollback.
+- **Concurrency.** 4 workers by default (`EffectWorker.ts:1093`). A queue wakes them when an
+  effect is enqueued, and a liveness poll catches anything missed.
+- **Retry.** At most 5 attempts (`EffectWorker.ts:852`). The delay is
+  `min(30s, 100ms * 2^(attempt-1))` (`:1035`). After that the effect becomes `failed`.
+- **Restart reconciliation.** Some effects are *replay-safe after process loss* and are requeued
+  on startup: continue, detach, rollback, capture, cleanups, title and delegated stop. The
+  *process-bound* ones are cancelled instead, because their live provider process is gone: model
+  or title apply, turn start, interrupt, steer, restart and respond
+  (`EffectOutbox.ts:150-171`).
+- Settled rows are kept for 7 days and pruned hourly (`EffectOutbox.ts:184`, `:811`).
+
+---
+
+## 4. Client streams: shell snapshot vs thread detail
+
+### 4.1 Shell (`orchestration.subscribeShell`): the sidebar and thread list
+
+Input (`orchestrationV2.ts:4229`): `afterSequence?`, `httpSnapshotFallback?: true`,
+`knownProjectIdentities?`, `requestCompletionMarker?`, `omitIdleSubagents?` and `omitOlderSettled?`.
+
+Stream items (`ShellStreamItem`, `:2603`):
+- `{kind:"snapshot", snapshot: {schemaVersion, snapshotSequence, threads: ThreadShell[],
+  archivedThreads: ThreadShell[], projects: ProjectShell[], olderSettled?}, resolvedRepositoryIdentityRoots?}`.
+  A second, "enrichment" snapshot can follow. It has empty thread lists and only the projects
+  whose repository identity has since resolved (`ShellStream.ts:714-740`).
+- `{kind:"synchronized"}`: sent once after the initial items, when `requestCompletionMarker` is set.
+- `{kind:"snapshot-required"}`: sent instead of a socket snapshot when `httpSnapshotFallback` is set
+  and the cursor can't be replayed. The client then fetches the gzip HTTP snapshot, which has a
+  `resumeFrom` query (`apps/server/src/orchestration-v2/http.ts:112-117`) and can answer
+  `{resumable:true}` (`:2598`).
+- `{kind:"project.updated", sequence, project}` and `{kind:"project.removed", sequence, projectId}`.
+- `{kind:"thread.updated", sequence, location:"active", thread}` and
+  `{kind:"thread.removed", sequence, location:"active", threadId}`.
+
+How the server builds deltas (`apps/server/src/ws.ts:1167-1360`; helpers in `ShellStream.ts`):
+- It tails the shared committed-event PubSub, keeping only the thread id and sequence of each
+  event (`toShellApplicationEvent`, `:564`).
+- It groups events in windows of 512 items or 50 ms and coalesces them per aggregate.
+- For each touched thread it **re-reads the whole `ThreadShell`** from the projection and emits
+  `thread.updated`. If the thread is now archived or gone, it emits `thread.removed`
+  (`shellStreamItemFromThreadShell`, `:791-821`).
+- It drops an unchanged shell sent within the last 5 s, so a skipped delta can't leave a resume
+  cursor stuck behind (`:751-789`).
+- Transcript events of subagent children (`node.updated`, `turn-item.updated`,
+  `provider-turn.updated`, `message.updated`) are filtered out of the shell stream, except for
+  turn items that change whether the user is waiting (`:534-562`).
+- Resume from `afterSequence` replays when all of these hold: the gap is at most 1,000 events, the
+  cursor is at or above `prunedThrough`, and the stored payloads are at most 8 MiB
+  (`canResumeShellFrom`, `ShellStream.ts:45-80`). Otherwise the server sends a snapshot. A cursor
+  equal to the head always resumes.
+- `omitOlderSettled` leaves out settled top-level threads beyond the newest 25 and counts them
+  per project in `olderSettled` (`:199`; `isOlderSettledThreadShell`, `orchestrationV2.ts:2538`).
+  `omitIdleSubagents` leaves out idle subagent children. Clients fetch either set on demand with
+  `getOlderSettledThreads` or `getThreadFamily`.
+
+### 4.2 Thread detail (`orchestration.subscribeThread`): an open thread
+
+Input (`orchestrationV2.ts:4350`): `threadId`, `afterSequence?`, `requestCompletionMarker?`, and
+the opt-in wire compressions `acceptBoundedSnapshot`, `acceptDeferredWork`,
+`acceptCompactTurnItems`, `acceptDedupedBodies` and `acceptCompactIds`.
+
+Stream items (`ThreadStreamItem`, `:4463`):
+- `{kind:"snapshot", snapshotSequence, projection: ThreadProjection, historyCursor?, hasMoreHistory?,
+  latestLocalTurnOrdinal?, turnItemsOmitLocalVisible?, idTable?}`.
+  `ThreadProjection` (`:2355`) is `{thread, runs, attempts, nodes, subagents, providerSessions,
+  providerThreads, providerTurns, runtimeRequests, messages, plans, turnItems, checkpointScopes,
+  checkpoints, contextHandoffs, contextTransfers, visibleTurnItems, updatedAt}`.
+- `{kind:"synchronized"}`.
+- `{kind:"event", sequence, event: DomainEvent}`: the client applies it with the same upsert
+  reducer the server's projection uses. The server's in-memory reducer is `applyToProjection`
+  (`ProjectionStore.ts:1052`)
+  (**UNVERIFIED**: whether the client imports it from `packages/shared`).
+
+The server logic (`ws.ts:930-1165`; budgets in `apps/server/src/orchestration-v2/ThreadStream.ts`):
+1. Without `afterSequence`: send a snapshot, then live events from `snapshotSequence`.
+2. With `afterSequence`:
+   - If the cursor is past the thread's high-water mark, or is below it and below
+     `prunedThrough`: send a snapshot.
+   - Otherwise measure the replay. More than 128 events or more than 1 MiB of raw payload means a
+     snapshot (`ThreadStream.ts:18-23`). So does a replay containing `thread.created` for a thread
+     that still exists (it was recreated).
+   - Otherwise load events `(afterSequence, highWater]`, check `prunedThrough` again (a prune may
+     have run during the read), start at the last `thread.deleted` if there is one, coalesce
+     consecutive `*.updated` events of the same entity, and apply the byte budget again
+     (`decideThreadResume`, `ThreadStream.ts:100`).
+   - Then send the replay events, the `synchronized` marker, and live events from `highWater`.
+3. The server subscribes **before** reading persisted events, so the live tail can overlap the
+   replay. **Clients drop duplicate sequences.**
+
+**Wire slimming.** `projectThreadProjectionForWire` and `projectDomainEventForWire`
+(`apps/server/src/orchestration-v2/WireProjection.ts`) leave large command and tool output out,
+setting `outputOmitted: true`; clients fetch it with `getTurnItem`. Checkpoint file lists are
+capped on the wire, with `filesTotal` giving the real totals. Three more compressions are opt-in:
+- Bounded snapshots: a window of recent user turns plus `historyCursor` for paging
+  (`threadHistoryPaging.ts`).
+- `*Omitted` body dedupe (`DedupedBodyMarker`, `orchestrationV2.ts:1002-1008`).
+- An id table: `id`/`*Id`/`*Ids` values are replaced by indexes into a per-response `ids` array
+  (`packages/contracts/src/orchestrationV2IdTable.ts:4-8`).
+
+**MVP:** support none of the opt-ins and send full snapshots. Every opt-in is
+client-advertised, so a server that ignores them stays compatible.
+**UNVERIFIED:** that the mobile app copes with a non-bounded snapshot on very long threads.
+
+---
+
+## 5. Worktrees and checkpoints
+
+### 5.1 Getting a worktree: `orchestration.launchThread`
+
+The input (`orchestrationV2.ts:4186`) takes `workspaceStrategy` (`:785`):
+- `{type:"root", branch?}`: work in the project checkout, optionally switching to `branch`.
+- `{type:"existing_worktree", worktreePath, branch?}`.
+- `{type:"worktree", baseRef, branch?, startFromOrigin?, repositories?}`: create a new worktree.
+
+The flow in `apps/server/src/orchestration-v2/ThreadLaunchService.ts`:
+1. Dispatch `thread.create` with `initialMessage.workspaceStrategy` (`:1462`). The first run is
+   created as **`preparing`**, with a running "workspace preparation" turn item; the
+   `defer_start` path is in §2.5.
+2. Choose a branch (`:703-723`). If none was requested, generate a temporary `t3/<8 hex>`
+   (`buildTemporaryWorktreeBranchName`, `packages/shared/src/git.ts:110-118`; prefix `t3`, `:14`).
+   With the `static` naming setting it becomes `<prefix>/<hex>` (`formatGeneratedBranchName`, `:40`).
+   An LLM branch name is generated in parallel from the first message, and the temporary branch is
+   renamed once the worktree exists (`:1016-1070`; temporary names are recognised by
+   `isTemporaryWorktreeBranch`, `git.ts:128`).
+3. Dispatch `prepared-run.progress {phase:"worktree"}`. With `startFromOrigin`, fetch the base from
+   its remote first. Then create the worktree (`:886`):
+   - First `git branch <newRef> <startRef>`, then `git worktree add [--lock --reason t3-create-<uuid>] -- <path> <newRef>`
+     (`apps/server/src/vcs/GitVcsDriverCore.ts:6600-6760`). `t3.json` can also request sparse
+     checkout and submodule initialisation.
+   - **Path:** `<worktreesDir>/<repoName>/<branch with "/"→"-", at most 23 bytes>-<sha256(gitCommonDir + "\0" + branch)[0:16] hex>`,
+     with `-2`, `-3`, … appended if the folder exists (`GitVcsDriverCore.ts:6635-6668`).
+     `worktreesDir` defaults to `~/.t3/worktrees` (`apps/server/src/config.ts:166`) and can be
+     overridden in settings (`apps/server/src/worktreesDirectory.ts:12`). This worktree is an
+     example: `~/.t3/worktrees/t3-rust/t3-0e8b3946-0a0948fb629ddc05`.
+   - Multi-repository projects use "task folders" instead (`workspace/TaskFolders.ts`, the
+     `task_folders` table). **Defer.**
+4. Dispatch `thread.metadata.update {branch, worktreePath}` (`:967`). This binds the worktree.
+5. Dispatch `prepared-run.progress {phase:"setup"}`, then run the **setup script**: the first
+   project script with `runOnWorktreeCreate` (`packages/shared/src/projectScripts.ts:55`).
+   - It runs in a managed terminal with id `setup-<scriptId>`, cwd = the worktree, and env
+     `T3CODE_PROJECT_ROOT`, `T3CODE_WORKTREE_PATH` (`projectScripts.ts:40-53`;
+     `apps/server/src/project/ProjectSetupScriptRunner.ts:495-560`).
+   - With `async` (the default) the agent starts while the script runs. With `async:false` the
+     launch waits, and a non-zero exit fails it (`ThreadLaunchService.ts:1111-1190`).
+   - It is skipped when the project's command policy is `agent-below-full-access`.
+6. Dispatch `prepared-run.release` (`:1196`): the run moves to `starting` and the effect
+   `provider-turn.start` is enqueued. On error, dispatch `prepared-run.fail` (`:1323`) and remove
+   any worktree that was created (`:1238`).
+
+`WorktreeSetupTracker` (`apps/server/src/project/WorktreeSetupTracker.ts`) streams the setup
+stages (`fetch`, `checkout`, `submodules`, `setup-script`, `agent`) to clients, outside the event
+log.
+
+**`t3.json`** sits at the repository root (`packages/contracts/src/t3ProjectFile.ts:8`, schema
+`:79`). Its fields are `iconPath`, `defaultThreadEnvMode`, `worktreeSubmodules`
+(`recursive`, `top-level` or `none`), `ignoreRepositories`, `worktreeLayout {create, remove?}`
+(custom commands to create and remove worktrees), `worktreeSparsePatternsPath`, and `scripts[]`
+(the same flags as `ProjectScript`). Settings that are backed by the project file resolve in this
+order: project override, then environment setting, then `t3.json`, then the built-in default
+(`:158-175`). The loader never fails; an invalid file is logged and treated as absent
+(`apps/server/src/project/T3ProjectFileLoader.ts:51-88`).
+
+### 5.2 Handoff and cleanup
+
+- **Handoff:** the MCP tool `t3_worktree_handoff` moves the *current* thread into a new worktree
+  on a new branch. It runs the setup script by default, ends the live provider session, and can
+  queue a `continuationPrompt`. It fails if the thread already has a worktree
+  (`apps/server/src/mcp/toolkits/worktree/tools.ts:28-43`). Underneath it uses
+  `thread.metadata.update` with `expectedWorktreePath: null` and a `continuation` (**UNVERIFIED**:
+  traced through the schema, not through `WorktreeMcpService`).
+- **Cleanup:** deleting a thread never removes its worktree directly; a failed delete effect is
+  even kept so the worktree can be recovered (`EffectOutbox.ts:183`). A background storage-cleanup
+  pass removes worktrees according to `WorktreeCleanupRules {worktreeAfterDays,
+  worktreeSettledAfterDays, worktreeOnMerge, worktreeOnDelete, worktreeUnchanged}`
+  (`packages/contracts/src/settings.ts:1189`; `apps/server/src/storageCleanup.ts:129-330`), using
+  `git worktree remove` (`vcs/worktreeRemoval.ts`). A worktree shared by a chain of subagents or
+  side chats belongs to the root of that chain.
+- **Settle scripts:** a project script with `runOnSettle` runs when a thread settles. It gets a
+  terminal id `settle-<id>-<8 hex>`, and `stopOnSettle` scripts are stopped
+  (`ProjectSetupScriptRunner.ts:505-509`; `ThreadSettlementService.ts:59`).
+
+### 5.3 Checkpoints: hidden git refs
+
+- **Scopes** (`OrchestrationV2CheckpointScope`, `orchestrationV2.ts:1088`). Each run gets a
+  `root_run` scope with `cwd` = the worktree or project root (`checkpointService.prepareRootRunScope`,
+  `Orchestrator.ts:8810-8827`). Other kinds are `subagent`, `tool`, `provider_thread` and `manual`.
+  A tracked extra repository gets a `manual` scope with `repositoryPath`.
+- **Ref naming:**
+  `refs/t3/orchestration-v2/checkpoints/<base64url(hex(sha256(scopeId))[0:32])>/ordinal/<ordinalWithinScope>`
+  (`apps/server/src/orchestration-v2/CheckpointService.ts:37`, `:287-299`). Ordinal `n-1` is the
+  **baseline** taken before run `n`; ordinal `n` is captured after the turn. The baseline must
+  finish within a short budget, or the turn starts without one (`CheckpointService.ts:39`).
+- **Capture** (`apps/server/src/vcs/GitVcsDriver.ts:1275-2110`) never touches the user's index or
+  HEAD:
+  1. Use a scratch index file (`GIT_INDEX_FILE`), with `core.fsmonitor=false`,
+     `core.splitIndex=false`, and so on.
+  2. `read-tree HEAD`, then `add -A` (with exclusions for nested scopes), then `write-tree`.
+  3. `commit-tree <tree> -p HEAD [-p <turnStart>] -m …`, authored as `t3code@users.noreply.github.com`
+     (`:1214`).
+  4. `update-ref <checkpointRef> <commit>` (`:2105`).
+
+  When the folder is clean at HEAD, the cheaper path snapshots straight from HEAD
+  (`resolveCleanHead`, `:2174`). Once the capture is recorded, the server emits
+  `checkpoint.captured` (`Checkpoint {ref, status: ready|missing|error|stale, files[{path, kind,
+  additions, deletions}], filesTotal?, appRunOrdinal, ordinalWithinScope, parentCheckpointId}`,
+  `orchestrationV2.ts:1636`), a `checkpoint` turn item, and `run.updated` with `checkpointId`.
+  Capture runs as the effect `checkpoint.capture`, enqueued at run end for `completed`,
+  `interrupted` and `cancelled` runs (`RunExecutionService.ts:886-905`).
+- **Diff:** `git diff --patch|--numstat -z --no-color --no-ext-diff --no-textconv --submodule=short
+  [--ignore-all-space] <from>^{commit} <to>^{commit}` (`GitVcsDriver.ts:2530-2560`). `getTurnDiff`
+  and `getFullThreadDiff` take turn-count ranges (`fromTurnCount`/`toTurnCount`) and return the
+  patch, with one entry per tracked repository (`packages/contracts/src/checkpointDiff.ts:10-66`;
+  `apps/server/src/checkpointing/CheckpointDiffQuery.ts`).
+- **Revert** (`checkpoint.rollback`):
+  1. The decide step (`Orchestrator.ts:14924-15160`) validates the request. The checkpoint must be
+     `ready`, except that `error` or `missing` is allowed when `restoreFiles:false`. The workspace
+     must not be shared with another live thread (`CheckpointRestoreSafety.ts`). The target turn
+     must exist on the active provider thread.
+  2. It then emits `thread.metadata-updated` with `rollbackRequestId` and
+     `checkpoint.rollback-requested`, and enqueues `provider-thread.rollback`.
+  3. The effect (`CheckpointRollbackService.ts`) rolls the provider conversation back natively and,
+     unless `restoreFiles:false`, restores the files:
+     `git restore --source <commit> --worktree --staged -- <scope>` then `git clean -fd -- <scope>`
+     (`GitVcsDriver.ts:2327`, `:2415`).
+  4. Every later run is marked `rolled_back`, with its root node too (`ProviderEventIngestor.ts:449-460`).
+     Repository snapshots at the reused ordinals are discarded.
+  5. On failure, the internal `checkpoint.rollback.fail` sets `thread.rollbackFailure`.
+
+  The checkpoint a tracked repository restores to is `repositoryRewindCheckpoint`
+  (`orchestrationV2.ts:1659`).
+
+---
+
+## 6. Server-owned project scripts, settings and keybindings
+
+- **Project scripts:** `ProjectScript {id, name, command, icon: play|test|lint|configure|build|debug,
+  runOnWorktreeCreate, runOnSettle?, stopOnSettle?, async?, previewUrl?, autoOpenPreview?}`
+  (`packages/contracts/src/project.ts:26-47`). They are stored in `projection_projects.scripts_json`
+  and merged with the scripts from `t3.json`. Clients run them in terminals with the env from
+  §5.1. Keybindings can target a script with the command `script.<id>.run`
+  (`packages/contracts/src/keybindings.ts:123`).
+- **Settings:** `~/.t3/userdata/settings.json` (`config.ts:163`), schema `ServerSettings` in
+  `packages/contracts/src/settings.ts`. Read and written with the RPCs `server.getSettings` and
+  `server.updateSettings` (`packages/contracts/src/rpc.ts:618-619`); changes reach clients through
+  `subscribeServerConfig` (`rpc.ts:748`). Settings the orchestration code reads include
+  `defaultThreadEnvMode`, `defaultModelSelection`, `worktreesDirectory`, branch naming, the
+  `sidebarAutoSettle*` group (auto-settle after N days, on merge, keep pull requests;
+  `ThreadSettlementService.ts:240-283`), `storageCleanup` and worktree cleanup, `idleCompaction`,
+  and `projectSettingsOverrides[projectId]`.
+- **Keybindings:** `~/.t3/userdata/keybindings.json` (`config.ts:162`), an array of
+  `{key, command, when?}` with at most 256 entries (`keybindings.ts:8`, `:147-164`). The server
+  owns the file and resolves the `when` expressions. Clients change it with
+  `server.upsertKeybinding` and `server.removeKeybinding` (`rpc.ts:602-603`) and receive the
+  resolved config through `subscribeServerConfig`. The GPUI client could read this file directly,
+  but should go through the server for parity.
+- **Auto-settle sweep** (`ThreadSettlementService.ts`): it dispatches `thread.auto-settle` with a
+  `snapshotAt` (`:402`, `:428`). It never settles threads that are pinned or have auto-settle
+  disabled (`:189`). It settles when a linked pull request closes, or merges with `autoSettleOnMerge`
+  set, or after `autoSettleAfterDays` of inactivity.
+
+---
+
+## 7. Recommended Rust module design
+
+A tokio server with SQLite through `rusqlite`/`sqlx`, one writer connection plus a reader pool.
+
+```
+t3-core (no I/O)
+  ids.rs            typed ids + deterministic derive (run:thread:<t>:ordinal:<n>, …), uuid allocate
+  model/            serde structs for AppThread, Run, RunAttempt, ExecutionNode, TurnItem (enum, #[serde(tag="type")] + Unknown),
+                    ConversationMessage, RuntimeRequest, Checkpoint(Scope), ProviderSession/Thread/Turn, ThreadShell, ProjectShell
+  command.rs        OrchestrationV2Command enum (#[serde(tag="type")]), InternalCommand
+  event.rs          DomainEvent enum + envelope; StoredEvent{sequence, command_id, event}
+  projection.rs     pure reducer: fn apply(&mut ThreadProjection, &DomainEvent) (upsert-by-id), used by server AND client
+  decide/           pure fn decide(cmd, &ThreadProjection, &Caps, now, ids) -> Result<Plan{events, effects}, Reject>
+     message.rs     dispatch-mode resolution (CommandPolicy port), run creation/queueing
+     thread.rs      metadata/settle/archive/pin/visit/delete mutations
+     run.rs         interrupt/stop/queue ops/prepared-run/runtime-request respond
+  shell.rs          derive ThreadShell from projection (status = latest run status, pendingRuntimeRequest, …)
+
+t3-store (sqlite)
+  migrations        own schema mirroring §3 (events, receipts, projection tables w/ payload_json, outbox, positions, metadata)
+  event_store.rs    append (in tx), read_range(thread?, after, through), head sequence, pruned_through
+  projections.rs    persist reducer output; load ThreadProjection; list shells
+  receipts.rs       insert_if_absent / upsert / get
+  outbox.rs         enqueue (in tx), claim_next (per-thread FIFO), succeed/retry/fail/cancel, startup reconcile
+
+t3-orchestrator (tokio)
+  dispatcher.rs     per-thread keyed Mutex; receipt check → decide → commit tx → broadcast (single publish lane)
+  bus.rs            tokio::broadcast<Arc<StoredEvent>> + sequence
+  effects/worker.rs N workers, Notify + poll, backoff min(30s, 100ms·2^(n-1)), max 5
+  effects/*.rs      provider_turn_start/steer/interrupt/restart, runtime_request_respond, checkpoint_capture, rollback, cleanup
+  ingest.rs         provider adapter events → DomainEvents → store.write(events) (no receipt) → bus
+  queue.rs          start_next_queued_run on run end / queue.resume
+  recovery.rs       on boot: reconcile outbox, mark orphaned starting/running runs interrupted (or continue)
+
+t3-workspace
+  worktree.rs       branch naming (t3/<hex>, rename), path hashing (§5.1), git worktree add/remove
+  t3json.rs         load t3.json (never fail), merge scripts/settings
+  setup_script.rs   run runOnWorktreeCreate in a libghostty/PTY terminal with T3CODE_* env
+  checkpoint.rs     scratch-index capture → hidden ref, diff, restore/clean
+
+t3-rpc (ws)
+  dispatchCommand, launchThread, getThreadProjection, getTurnItem, getTurnDiff/getFullThreadDiff,
+  subscribeShell (snapshot → synchronized → coalesced thread.updated/removed), subscribeThread (snapshot|replay → synchronized → events)
+```
+
+**Essential for an MVP that the mobile app can drive:**
+1. The domain structs with exact serde names, including `#[serde(other)]`/untagged fallbacks for
+   unknown `type`s, and ISO-8601 timestamps. Model optional fields as `Option` with
+   `skip_serializing_if`, so the JSON matches upstream's optional and nullable distinction
+   (`Schema.optional` means the key may be absent; `NullOr` means the key is present and may be
+   `null`).
+2. The event log, receipts and projections in one transaction, the publish lane, and the global
+   sequence.
+3. These commands: `thread.create`, `message.dispatch` (`start_immediately`, `queue_after_active`;
+   `steer_active` only if the provider supports it; `deliveryIntent`), `run.interrupt`,
+   `thread.stop`, `runtime-request.respond`, `thread.metadata.update` (title, branch, worktree),
+   `thread.archive`/`unarchive`/`delete`, `thread.settle`/`unsettle`, `thread.pin`/`unpin`,
+   `thread.visit`, `thread.runtime-mode.set`, `thread.interaction-mode.set`,
+   `thread.model-selection.set`, `queued-run.cancel`/`start`/`edit`, `queue.resume`, and the
+   prepared-run commands.
+4. The run state machine: `preparing`, `queued`, `starting`, `running`, then a terminal status;
+   the queue; checkpoint capture at run end.
+5. `subscribeShell` and `subscribeThread` with a full snapshot, the `synchronized` marker, live
+   events, and a simple resume (replay when the gap is small, otherwise snapshot). Ignore every
+   `accept*` opt-in.
+6. The outbox with these effects: `provider-turn.start`, `provider-turn.interrupt`,
+   `provider-turn.steer`, `runtime-request.respond`, `checkpoint.capture`, plus a stub for
+   `thread-title.generate`.
+7. Worktree launch (`launchThread` with `root` and `worktree` strategies), the setup script, and
+   `t3.json` scripts.
+8. Checkpoint capture and diff (`getTurnDiff`). Rollback can come in phase 2.
+
+**Can be deferred:** forks and merge-back, context handoffs and transfers, provider switching,
+delegated tasks, subagents and the completion-delivery machinery, remote and linked environments
+(`linkOrigin` fencing: store and echo the field, enforce nothing), workflows, guest share,
+pull-request and issue sync and watches, scheduled tasks, snooze and limit recovery, title
+regeneration, message search (FTS5), event-log pruning, bounded snapshots, deduped bodies and the
+id table, older-settled trimming, task folders (multi-repository), `restart_active` steering,
+`forceStopThread`, and v1 import.
+
+**Design tips:**
+- Keep `decide` pure, taking the projection and the clock. Most of the upstream file's size is
+  guards against races between concurrent writers (`writeIfRunCurrent`,
+  `writeIfProviderThreadOwner`, …; `EventSink.ts:136-205`). A single-writer actor per thread
+  avoids most of them.
+- Share the reducer between the server and the GPUI client, so a client applies `event` items
+  exactly the way the server projects them.
+- Derive ids exactly like upstream for runs, attempts, root nodes and user turn items. Clients
+  sometimes predict them. **UNVERIFIED** which ones the mobile app predicts; at least
+  `turn-item:message:<messageId>` is likely, because the client generates `messageId`.
