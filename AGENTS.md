@@ -17,6 +17,19 @@ match the TypeScript implementation's wire behaviour exactly.
   GPUI/libghostty). Read the ones relevant to your task before coding. Fix them if you find them wrong.
 - The plan and ticket list: `docs/PLAN.md`.
 
+## Compatibility oracle: a real T3 server
+
+The real T3 CLI is installed at `~/.t3/bin/t3` (Mac). Run an **isolated** reference server to
+compare wire behaviour against ours:
+
+```sh
+REF=$(mktemp -d); ~/.t3/bin/t3 serve --base-dir "$REF" --port 3790 --no-browser &   # remember the PID
+~/.t3/bin/t3 auth --help    # / `t3 pair` to mint pairing credentials for it (pass --base-dir "$REF")
+```
+
+Always pass `--base-dir` to a temp dir and a port other than 3773, and kill only the PID you started.
+Capturing real frames from it beats guessing.
+
 ## Layout
 
 | Crate          | Owns                                                                                  |
