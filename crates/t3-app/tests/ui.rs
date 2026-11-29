@@ -10,7 +10,8 @@ use gpui_kit::{
     AppContext as _, Bounds, Entity, Point, TestAppContext, WindowBounds, WindowHandle,
     WindowOptions, base::Root, px, size,
 };
-use t3_app::backend::{Backend, demo_snapshot};
+use t3_app::backend::Backend;
+use t3_app::demo::demo_snapshot;
 use t3_app::model::{Command, ThreadId, Update};
 use t3_app::ui::Workspace;
 

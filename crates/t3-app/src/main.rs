@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::*;
-use t3_app::backend::DemoBackend;
+use t3_app::demo::DemoBackend;
 use t3_app::theme;
 use t3_app::ui::Workspace;
 

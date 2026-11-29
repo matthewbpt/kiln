@@ -31,6 +31,8 @@ portable-pty = "0.9"
 async-channel = "2"
 # GPUI via GPUI Kit (pinned weekly gpui-pre snapshot + gpui-base + gpui-component). Upgrade on purpose.
 gpui-kit = "=0.11.0"
+# Must match gpui-kit's gpui-pre snapshot; used on Linux to enable Wayland (gpui-kit only forwards x11).
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14" }
 
 [profile.dev.package."*"]
 opt-level = 1

@@ -2,6 +2,7 @@
 //! pure [`model`] view-model.
 
 pub mod backend;
+pub mod demo;
 pub mod model;
 pub mod theme;
 pub mod ui;
