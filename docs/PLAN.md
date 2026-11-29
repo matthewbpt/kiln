@@ -21,11 +21,11 @@ Status: `todo` / `wip` / `done` (merged to main).
 
 | Id    | Crate          | Ticket                                                                                         | Status |
 | ----- | -------------- | ---------------------------------------------------------------------------------------------- | ------ |
-| P1    | t3-protocol    | Orchestration v2 wire types: ids, AppThread/Run/TurnItem/…, commands, events, shell/thread stream items; serde round-trip against TS fixtures | wip |
+| P1    | t3-protocol    | Orchestration v2 wire types: ids, AppThread/Run/TurnItem/…, commands, events, shell/thread stream items; serde round-trip against TS fixtures | done |
 | P2    | t3-protocol    | RPC framing + method catalogue + auth/HTTP types (folded into SV1)                              | wip    |
-| D1    | t3-domain      | Pure decide + reducer: thread lifecycle, message.dispatch, run state machine, queue, interrupt, runtime requests | todo |
-| S1    | t3-store       | SQLite: event log, receipts, projections, outbox; one-tx commit                                 | todo   |
-| G1    | t3-git         | Worktrees (naming, paths, t3.json, setup scripts) + checkpoints (hidden refs) + diffs          | wip    |
+| D1    | t3-domain      | Pure decide + reducer: thread lifecycle, message.dispatch, run state machine, queue, interrupt, runtime requests | wip |
+| S1    | t3-store       | SQLite: event log, receipts, projections, outbox; one-tx commit                                 | wip |
+| G1    | t3-git         | Worktrees (naming, paths, t3.json, setup scripts) + checkpoints (hidden refs) + diffs          | done |
 | PR1   | t3-providers   | Provider traits, NDJSON transport, replay harness; Claude CLI stream-json adapter               | wip    |
 | PR2   | t3-providers   | Codex app-server adapter (replay fixtures; live test on Linux)                                  | todo   |
 | PR3   | t3-providers   | ACP adapter + Antigravity flavour                                                               | todo   |
@@ -35,6 +35,6 @@ Status: `todo` / `wip` / `done` (merged to main).
 | MCP2  | t3-mcp         | delegate_task / task_status / task_cancel + parent wake-up; worktree tools                     | todo   |
 | PEER1 | t3-server      | Peer links (OAuth client, link codes), forwarded MCP calls, thread relay                       | todo   |
 | CL1   | t3-client      | Connection runtime: connect/pair to any T3 server, shell + thread subscriptions, shared reducer | todo  |
-| TERM1 | t3-terminal    | PTY + libghostty-vt grid model                                                                 | wip    |
+| TERM1 | t3-terminal    | PTY + libghostty-vt grid model                                                                 | done |
 | UI1   | t3-app         | GPUI shell: sidebar (envs/projects/threads), thread view, composer                             | todo   |
 | UI2   | t3-app         | Approvals, tool-call rendering, diff view, terminal pane, settings, command palette            | todo   |
