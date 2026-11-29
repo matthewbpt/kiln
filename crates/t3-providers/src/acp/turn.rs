@@ -593,6 +593,13 @@ impl ActiveTurn {
                 Some(failure(&error.message, Some(error.code.to_string()))),
             ),
         };
+        // The prompt response's own usage report (Antigravity sends token counts) wins over
+        // the last context-usage update.
+        if let Ok(result) = prompt
+            && result["usage"].is_object()
+        {
+            self.usage = Some(result["usage"].clone());
+        }
         self.conclude(status, failure, ThreadDisposition::Reusable, out)
     }
 
