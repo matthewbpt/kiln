@@ -1,0 +1,393 @@
+//! HTTP routes: discovery, auth (token exchange, tickets, pairing) and the `/ws` upgrade.
+//! See `docs/reference/protocol.md` §1.2, §1.3, §4, §7.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use axum::extract::ws::{WebSocketUpgrade, rejection::WebSocketUpgradeRejection};
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
+use axum::response::{IntoResponse, Json, Response};
+use axum::routing::{get, post};
+use rand::Rng;
+use t3_protocol::auth::{
+    ACCESS_TOKEN_TYPE, AccessTokenKind, AuthAccessTokenResult, AuthPairingCredentialRequest,
+    AuthPairingCredentialResult, AuthScope, AuthSessionState, AuthTokenExchangeRequest,
+    AuthWebSocketTicketResult, BootstrapTokenType, ServerAuthSessionMethod,
+    TOKEN_EXCHANGE_GRANT_TYPE, WebSocketTicketUse, format_oauth_scope, parse_oauth_scope,
+    scope_response,
+};
+use t3_protocol::http::{
+    EnvironmentHttpError, ORCHESTRATION_PROTOCOL_HEADER, ORCHESTRATION_PROTOCOL_QUERY_PARAM,
+    ORCHESTRATION_PROTOCOL_VERSION, OrchestrationProtocolIncompatible, WELL_KNOWN_ENVIRONMENT_PATH,
+};
+use t3_protocol::rpc::FRAME_PARTS_QUERY_PARAM;
+use t3_protocol::time::Timestamp;
+use tower_http::cors::{Any, CorsLayer};
+
+use crate::ServerState;
+use crate::auth::{AuthError, ClientMetadata, PairingOptions, Session};
+use crate::rpc::Registry;
+use crate::session::{self, MAX_FRAME_BYTES, SessionOptions};
+
+#[derive(Clone)]
+struct AppState {
+    server: Arc<ServerState>,
+    registry: Arc<Registry>,
+}
+
+pub(crate) fn router(server: Arc<ServerState>, registry: Registry) -> Router {
+    let state = AppState {
+        server,
+        registry: Arc::new(registry),
+    };
+    Router::new()
+        .route(WELL_KNOWN_ENVIRONMENT_PATH, get(environment_descriptor))
+        .route("/api/auth/session", get(auth_session))
+        .route("/oauth/token", post(token_exchange))
+        .route("/api/auth/websocket-ticket", post(websocket_ticket_legacy))
+        .route("/api/auth/websocket-ticket/{use}", post(websocket_ticket))
+        .route("/api/auth/pairing-token", post(pairing_token))
+        .route("/api/orchestration/shell", get(not_implemented))
+        .route("/api/orchestration/threads/{id}", get(not_implemented))
+        .route(
+            "/api/orchestration/threads/{id}/bounded",
+            get(not_implemented),
+        )
+        .route(
+            "/api/orchestration/threads/{id}/history",
+            get(not_implemented),
+        )
+        .route(
+            "/api/orchestration/threads/{id}/transcript",
+            get(not_implemented),
+        )
+        .route("/ws", get(websocket))
+        .layer(cors())
+        .with_state(state)
+}
+
+/// Upstream's wildcard browser CORS (`apps/server/src/httpCors.ts`, `http.ts`).
+fn cors() -> CorsLayer {
+    CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+        .allow_headers([
+            header::AUTHORIZATION,
+            HeaderName::from_static("b3"),
+            HeaderName::from_static("traceparent"),
+            header::CONTENT_TYPE,
+            HeaderName::from_static("dpop"),
+            HeaderName::from_static(ORCHESTRATION_PROTOCOL_HEADER),
+        ])
+        .max_age(Duration::from_secs(600))
+}
+
+/// An error response with the class's status code.
+struct HttpError {
+    body: EnvironmentHttpError,
+    dpop_challenge: bool,
+}
+
+impl From<EnvironmentHttpError> for HttpError {
+    fn from(body: EnvironmentHttpError) -> Self {
+        HttpError {
+            body,
+            dpop_challenge: false,
+        }
+    }
+}
+
+impl From<AuthError> for HttpError {
+    fn from(error: AuthError) -> Self {
+        let trace = trace_id();
+        match error {
+            AuthError::MissingCredential => {
+                EnvironmentHttpError::auth_invalid("missing_credential", trace).into()
+            }
+            AuthError::InvalidCredential => {
+                EnvironmentHttpError::auth_invalid("invalid_credential", trace).into()
+            }
+            AuthError::InvalidRequest(reason) => {
+                EnvironmentHttpError::request_invalid(reason, trace).into()
+            }
+            AuthError::Internal(error) => {
+                tracing::error!(%error, "auth operation failed");
+                EnvironmentHttpError::internal("internal_error", trace).into()
+            }
+        }
+    }
+}
+
+impl IntoResponse for HttpError {
+    fn into_response(self) -> Response {
+        let status = StatusCode::from_u16(self.body.status()).unwrap();
+        let mut response = (status, Json(self.body)).into_response();
+        if self.dpop_challenge {
+            response
+                .headers_mut()
+                .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("DPoP"));
+        }
+        response
+    }
+}
+
+fn trace_id() -> String {
+    let bytes: [u8; 16] = rand::rng().random();
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Credential responses must not be cached.
+fn no_store(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    response
+}
+
+/// The session behind an `Authorization: Bearer` header.
+fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Session, AuthError> {
+    let value = headers
+        .get(header::AUTHORIZATION)
+        .ok_or(AuthError::MissingCredential)?
+        .to_str()
+        .map_err(|_| AuthError::InvalidCredential)?;
+    let (scheme, token) = value.split_once(' ').ok_or(AuthError::InvalidCredential)?;
+    // DPoP-bound tokens are not issued by this server yet.
+    if !scheme.eq_ignore_ascii_case("bearer") || token.trim().is_empty() {
+        return Err(AuthError::InvalidCredential);
+    }
+    state.server.auth_store.authenticate_access_token(token)
+}
+
+async fn environment_descriptor(State(state): State<AppState>) -> Response {
+    Json(state.server.descriptor.clone()).into_response()
+}
+
+async fn auth_session(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let auth = state.server.auth.clone();
+    let body = match authenticate(&state, &headers) {
+        Ok(session) => {
+            let scopes = scope_response(&session.scopes);
+            AuthSessionState {
+                authenticated: true,
+                auth,
+                scopes: Some(scopes.scopes),
+                permissions: Some(scopes.permissions),
+                session_method: Some(ServerAuthSessionMethod::BearerAccessToken),
+                session_id: Some(session.id),
+                expires_at: Some(Timestamp::from(session.expires_at)),
+            }
+        }
+        Err(_) => AuthSessionState {
+            authenticated: false,
+            auth,
+            scopes: None,
+            permissions: None,
+            session_method: None,
+            session_id: None,
+            expires_at: None,
+        },
+    };
+    Json(body).into_response()
+}
+
+async fn token_exchange(State(state): State<AppState>, body: String) -> Response {
+    no_store(match exchange(&state, &body) {
+        Ok(result) => Json(result).into_response(),
+        Err(error) => error.into_response(),
+    })
+}
+
+fn exchange(state: &AppState, body: &str) -> Result<AuthAccessTokenResult, HttpError> {
+    let bad_request = |message: String| EnvironmentHttpError::BadRequest { message };
+    let request: AuthTokenExchangeRequest =
+        serde_urlencoded::from_str(body).map_err(|error| bad_request(error.to_string()))?;
+    if request.grant_type != TOKEN_EXCHANGE_GRANT_TYPE
+        || request.requested_token_type != ACCESS_TOKEN_TYPE
+        || request.subject_token.trim().is_empty()
+    {
+        return Err(bad_request("Unsupported token exchange request.".into()).into());
+    }
+    let requested =
+        match request.scope.as_deref() {
+            None => None,
+            Some(scope) => Some(parse_oauth_scope(scope).ok_or_else(|| {
+                EnvironmentHttpError::request_invalid("invalid_scope", trace_id())
+            })?),
+        };
+    if request.subject_token_type == BootstrapTokenType::AccessToken {
+        // Renewal needs DPoP, which this server does not offer.
+        if requested.is_some() {
+            return Err(EnvironmentHttpError::request_invalid("invalid_scope", trace_id()).into());
+        }
+        return Err(HttpError {
+            body: EnvironmentHttpError::auth_invalid("invalid_credential", trace_id()),
+            dpop_challenge: true,
+        });
+    }
+    let client = ClientMetadata {
+        label: request.client_label,
+        device_type: request.client_device_type,
+        os: request.client_os,
+    };
+    let token = state.server.auth_store.exchange_bootstrap_credential(
+        &request.subject_token,
+        requested.as_deref(),
+        client,
+    )?;
+    let expires_in = (token.session.expires_at - chrono::Utc::now())
+        .num_seconds()
+        .max(0) as u64;
+    Ok(AuthAccessTokenResult {
+        access_token: token.token,
+        issued_token_type: ACCESS_TOKEN_TYPE.into(),
+        token_type: AccessTokenKind::Bearer,
+        expires_in,
+        scope: format_oauth_scope(&token.session.scopes),
+    })
+}
+
+async fn websocket_ticket_legacy(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    issue_ticket(&state, &headers, None)
+}
+
+async fn websocket_ticket(
+    State(state): State<AppState>,
+    Path(use_): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let use_ = match use_.as_str() {
+        "rpc" => WebSocketTicketUse::Rpc,
+        "media" => WebSocketTicketUse::Media,
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    issue_ticket(&state, &headers, Some(use_))
+}
+
+fn issue_ticket(
+    state: &AppState,
+    headers: &HeaderMap,
+    use_: Option<WebSocketTicketUse>,
+) -> Response {
+    let session = match authenticate(state, headers) {
+        Ok(session) => session,
+        Err(error) => return HttpError::from(error).into_response(),
+    };
+    let ticket = state
+        .server
+        .auth_store
+        .issue_websocket_ticket(&session, use_);
+    no_store(
+        Json(AuthWebSocketTicketResult {
+            ticket: ticket.ticket,
+            expires_at: Timestamp::from(ticket.expires_at),
+        })
+        .into_response(),
+    )
+}
+
+async fn pairing_token(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    let result = (|| -> Result<AuthPairingCredentialResult, HttpError> {
+        let session = authenticate(&state, &headers)?;
+        if !session.has_scope(AuthScope::AccessWrite) {
+            return Err(
+                EnvironmentHttpError::scope_required(AuthScope::AccessWrite, trace_id()).into(),
+            );
+        }
+        let request: AuthPairingCredentialRequest = if body.trim().is_empty() {
+            AuthPairingCredentialRequest::default()
+        } else {
+            serde_json::from_str(&body).map_err(|error| EnvironmentHttpError::BadRequest {
+                message: error.to_string(),
+            })?
+        };
+        let scopes = request
+            .scopes
+            .unwrap_or_else(|| AuthScope::STANDARD.to_vec());
+        let mut unique = scopes.clone();
+        unique.sort();
+        unique.dedup();
+        if scopes.is_empty() || unique.len() != scopes.len() {
+            return Err(EnvironmentHttpError::request_invalid("invalid_scope", trace_id()).into());
+        }
+        // A link can only delegate what the minting session holds.
+        if let Some(missing) = scopes.iter().find(|s| !session.has_scope(**s)) {
+            return Err(EnvironmentHttpError::scope_required(*missing, trace_id()).into());
+        }
+        let credential = state
+            .server
+            .auth_store
+            .issue_pairing_credential(PairingOptions {
+                label: request.label,
+                scopes: Some(scopes),
+                ttl: None,
+            })?;
+        Ok(AuthPairingCredentialResult {
+            id: credential.id,
+            credential: credential.credential,
+            label: credential.label,
+            expires_at: Timestamp::from(credential.expires_at),
+        })
+    })();
+    no_store(match result {
+        Ok(result) => Json(result).into_response(),
+        Err(error) => error.into_response(),
+    })
+}
+
+/// Snapshot routes are not implemented yet. A 501 without a `_tag` body makes clients fall back
+/// to the socket snapshot (`docs/reference/protocol.md` §7).
+async fn not_implemented() -> StatusCode {
+    StatusCode::NOT_IMPLEMENTED
+}
+
+async fn websocket(
+    State(state): State<AppState>,
+    Query(params): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+) -> Response {
+    let version = ORCHESTRATION_PROTOCOL_VERSION.to_string();
+    if params.get(ORCHESTRATION_PROTOCOL_QUERY_PARAM) != Some(&version) {
+        return (
+            StatusCode::UPGRADE_REQUIRED,
+            Json(OrchestrationProtocolIncompatible::default()),
+        )
+            .into_response();
+    }
+    let session = match params
+        .get("wsTicket")
+        .map(|t| t.trim())
+        .filter(|t| !t.is_empty())
+    {
+        Some(ticket) => state
+            .server
+            .auth_store
+            .authenticate_websocket_ticket(ticket, WebSocketTicketUse::Rpc),
+        None => authenticate(&state, &headers),
+    };
+    let session = match session {
+        Ok(session) => Arc::new(session),
+        Err(error) => return HttpError::from(error).into_response(),
+    };
+    let upgrade = match upgrade {
+        Ok(upgrade) => upgrade,
+        Err(rejection) => return rejection.into_response(),
+    };
+    let options = SessionOptions {
+        frame_parts: params.contains_key(FRAME_PARTS_QUERY_PARAM),
+        heartbeat: state.server.heartbeat_interval,
+    };
+    let registry = state.registry.clone();
+    let shutdown = state.server.shutdown.clone();
+    upgrade
+        .max_message_size(MAX_FRAME_BYTES)
+        .on_upgrade(move |socket| session::run(socket, registry, session, options, shutdown))
+}

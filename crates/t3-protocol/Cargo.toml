@@ -8,3 +8,8 @@ license.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+serde_urlencoded.workspace = true
+jsonschema.workspace = true

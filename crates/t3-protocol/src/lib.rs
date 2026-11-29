@@ -1,6 +1,10 @@
 //! Wire types shared with T3 Code (`packages/contracts`). No I/O.
 
+pub mod auth;
+pub mod http;
 pub mod ids;
 pub mod orchestration;
+pub mod rpc;
 pub mod serde_util;
+pub mod server_config;
 pub mod time;
