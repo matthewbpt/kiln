@@ -2,7 +2,8 @@
 //! recording permission: `GPUI Window::render_to_image`.
 //!
 //!   cargo run -p t3-app --example screenshot -- out.png [--pair LINK] [--select TITLE]
-//!       [--dialog] [--wait SECS] [--dark] [--no-embedded-server]
+//!       [--dialog] [--wait SECS] [--dark] [--no-embedded-server] [--demo]
+//!       [--terminal SCRIPT] [--palette [QUERY]] [--settings] [--diff]
 //! Env: T3R_HOME (use a temp dir!).
 
 use std::rc::Rc;
@@ -10,6 +11,7 @@ use std::time::Duration;
 
 use gpui_kit::*;
 use t3_app::backend::Backend;
+use t3_app::demo::DemoBackend;
 use t3_app::launch::{LaunchOptions, launch};
 use t3_app::theme;
 use t3_app::ui::Workspace;
@@ -19,6 +21,7 @@ fn main() {
     let out = args.next().expect("output path");
     let mut options = LaunchOptions::new(t3_server::default_home());
     let (mut select, mut dialog, mut wait, mut dark) = (None, false, 4u64, false);
+    let (mut demo, mut terminal) = (false, None::<String>);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--pair" => options.pair = args.next(),
@@ -26,6 +29,8 @@ fn main() {
             "--dialog" => dialog = true,
             "--wait" => wait = args.next().and_then(|s| s.parse().ok()).unwrap_or(wait),
             "--dark" => dark = true,
+            "--demo" => demo = true,
+            "--terminal" => terminal = args.next(),
             "--no-embedded-server" => options.embedded = false,
             other => panic!("unknown argument {other}"),
         }
@@ -36,10 +41,14 @@ fn main() {
         .enable_all()
         .build()
         .unwrap();
-    let launched = runtime
-        .block_on(launch(runtime.handle().clone(), options))
-        .expect("launch");
-    let backend: Rc<dyn Backend> = Rc::new(launched.backend.clone());
+    let (backend, _launched): (Rc<dyn Backend>, _) = if demo {
+        (Rc::new(DemoBackend::new(runtime.handle().clone())), None)
+    } else {
+        let launched = runtime
+            .block_on(launch(runtime.handle().clone(), options))
+            .expect("launch");
+        (Rc::new(launched.backend.clone()), Some(launched))
+    };
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -86,6 +95,10 @@ fn main() {
                             }
                             if dialog {
                                 ws.open_add_environment(window, cx);
+                            }
+                            if let Some(script) = &terminal {
+                                ws.set_terminal_command("sh", vec!["-c".into(), script.clone()]);
+                                ws.toggle_terminal_for_screenshot(window, cx);
                             }
                         });
                     });

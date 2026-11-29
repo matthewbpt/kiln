@@ -103,6 +103,15 @@ pub struct ApplyOutcome {
     pub add_environment: Option<Result<(), String>>,
 }
 
+/// Where a terminal for a thread can run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TerminalTarget {
+    /// On this machine, in `cwd`.
+    Local { cwd: String },
+    /// The thread's environment is remote (needs the terminal RPCs) or the thread is unknown.
+    Unsupported,
+}
+
 /// The composer's primary button.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ComposerAction {
@@ -384,6 +393,30 @@ impl AppState {
             .flat_map(|p| p.threads)
             .map(|t| t.id.clone())
             .collect()
+    }
+
+    /// Where a terminal for `id` runs: the thread's worktree, else its project's workspace
+    /// root, and only for threads in the local environment.
+    pub fn terminal_target(&self, id: &ThreadId) -> TerminalTarget {
+        let Some(thread) = self.threads.get(id) else {
+            return TerminalTarget::Unsupported;
+        };
+        let Some(project) = self.project(&thread.project_id) else {
+            return TerminalTarget::Unsupported;
+        };
+        let local = self
+            .environments
+            .iter()
+            .any(|e| e.id == project.environment_id && e.kind == EnvironmentKind::Local);
+        if !local {
+            return TerminalTarget::Unsupported;
+        }
+        TerminalTarget::Local {
+            cwd: thread
+                .worktree_path
+                .clone()
+                .unwrap_or_else(|| project.workspace_root.clone()),
+        }
     }
 
     // ---- sidebar intents -----------------------------------------------------------

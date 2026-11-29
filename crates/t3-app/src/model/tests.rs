@@ -646,3 +646,33 @@ fn a_loaded_transcript_replaces_the_old_one_and_resets_the_list() {
         Some(ThreadStatus::Waiting)
     );
 }
+
+#[test]
+fn terminals_open_in_the_threads_worktree_else_the_project_root_and_only_locally() {
+    let mut s = state();
+    // a1 lives in the local environment's project `a`.
+    assert_eq!(
+        s.terminal_target(&ThreadId::new("a1")),
+        TerminalTarget::Local {
+            cwd: "/src/a".into()
+        }
+    );
+    let mut with_worktree = thread("a1", "a", 1);
+    with_worktree.worktree_path = Some("/wt/a1".into());
+    s.apply(Update::ThreadUpserted(with_worktree));
+    assert_eq!(
+        s.terminal_target(&ThreadId::new("a1")),
+        TerminalTarget::Local {
+            cwd: "/wt/a1".into()
+        }
+    );
+    // Remote environments need the terminal RPCs, which the client doesn't speak yet.
+    assert_eq!(
+        s.terminal_target(&ThreadId::new("r1")),
+        TerminalTarget::Unsupported
+    );
+    assert_eq!(
+        s.terminal_target(&ThreadId::new("nope")),
+        TerminalTarget::Unsupported
+    );
+}

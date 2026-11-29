@@ -6,8 +6,11 @@ mod composer;
 mod environment_dialog;
 mod palette;
 mod sidebar;
+mod terminal_dock;
+pub mod terminal_pane;
 mod thread_view;
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use chrono::Utc;
@@ -19,12 +22,15 @@ use crate::backend::Backend;
 use crate::model::{AppState, Command, ProjectId, ThreadId, TranscriptChange, Update};
 use crate::theme::ActiveTokens as _;
 use environment_dialog::AddEnvironmentDialog;
+use terminal_dock::ThreadTerminals;
 
 actions!(
     t3r,
     [
         NewThread,
         ToggleCommandPalette,
+        ToggleTerminal,
+        NewTerminal,
         SelectNextThread,
         SelectPreviousThread,
         CloseOverlay,
@@ -55,14 +61,16 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(secondary!("n"), NewThread, None),
         KeyBinding::new(secondary!("k"), ToggleCommandPalette, None),
+        KeyBinding::new(secondary!("j"), ToggleTerminal, None),
+        KeyBinding::new(secondary!("shift-j"), NewTerminal, None),
         KeyBinding::new(secondary!("q"), Quit, None),
         // Arrow keys navigate threads unless a text field has focus (the
         // field's own bindings win there); cmd/ctrl-alt works everywhere.
-        KeyBinding::new("down", SelectNextThread, Some("Workspace")),
-        KeyBinding::new("up", SelectPreviousThread, Some("Workspace")),
+        KeyBinding::new("down", SelectNextThread, Some("Workspace && !Terminal")),
+        KeyBinding::new("up", SelectPreviousThread, Some("Workspace && !Terminal")),
         KeyBinding::new(secondary!("alt-down"), SelectNextThread, None),
         KeyBinding::new(secondary!("alt-up"), SelectPreviousThread, None),
-        KeyBinding::new("escape", CloseOverlay, Some("Workspace")),
+        KeyBinding::new("escape", CloseOverlay, Some("Workspace && !Terminal")),
     ]);
 }
 
@@ -76,6 +84,10 @@ pub struct Workspace {
     list_thread: Option<ThreadId>,
     sidebar_width: Pixels,
     resizing_sidebar: bool,
+    resizing_terminal: bool,
+    terminals: HashMap<ThreadId, ThreadTerminals>,
+    terminal_height: Pixels,
+    terminal_command: Option<(String, Vec<String>)>,
     palette_open: bool,
     add_environment: Option<AddEnvironmentDialog>,
     /// The selection the backend was last told about.
@@ -129,6 +141,10 @@ impl Workspace {
             list_thread: None,
             sidebar_width: px(272.),
             resizing_sidebar: false,
+            resizing_terminal: false,
+            terminals: HashMap::new(),
+            terminal_height: terminal_dock::default_height(),
+            terminal_command: None,
             palette_open: false,
             add_environment: None,
             backend_selection: None,
@@ -138,6 +154,8 @@ impl Workspace {
         for update in initial {
             this.apply_update(update);
         }
+        // Actions only reach the workspace when focus is inside it.
+        this.focus.focus(window, cx);
         this
     }
 
@@ -164,6 +182,8 @@ impl Workspace {
         if let Some(result) = outcome.add_environment {
             self.finish_add_environment(result);
         }
+        let state = &self.state;
+        self.terminals.retain(|id, _| state.thread(id).is_some());
         let selected = self.state.selected().cloned();
         self.sync_backend_selection();
         if selected != self.list_thread {
@@ -351,9 +371,11 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::select_next))
             .on_action(cx.listener(Self::select_previous))
             .on_action(cx.listener(Self::toggle_palette))
+            .on_action(cx.listener(Self::toggle_terminal))
+            .on_action(cx.listener(Self::new_terminal))
             .on_action(cx.listener(Self::close_overlay))
             .on_action(|_: &Quit, _, cx| cx.quit())
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
                 if this.resizing_sidebar {
                     this.sidebar_width = ev
                         .position
@@ -361,12 +383,19 @@ impl Render for Workspace {
                         .clamp(px(MIN_SIDEBAR_WIDTH), px(MAX_SIDEBAR_WIDTH));
                     cx.notify();
                 }
+                if this.resizing_terminal {
+                    let window_height = window.bounds().size.height;
+                    this.terminal_height = (window_height - ev.position.y)
+                        .clamp(px(terminal_dock::MIN_TERMINAL_HEIGHT), window_height * 0.75);
+                    cx.notify();
+                }
             }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    if this.resizing_sidebar {
+                    if this.resizing_sidebar || this.resizing_terminal {
                         this.resizing_sidebar = false;
+                        this.resizing_terminal = false;
                         cx.notify();
                     }
                 }),

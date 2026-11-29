@@ -99,6 +99,24 @@ impl Workspace {
                         format!("{} · {}", thread.model.provider.label(), thread.model.model),
                         &tokens,
                     )),
+            )
+            .child(
+                div()
+                    .id("toggle-terminal")
+                    .flex_none()
+                    .cursor_pointer()
+                    .p_1()
+                    .rounded_md()
+                    .text_color(tokens.muted_foreground)
+                    .hover(|s| s.bg(tokens.accent))
+                    .tooltip(|window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new("Toggle terminal")
+                            .build(window, cx)
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_terminal(&super::ToggleTerminal, window, cx)
+                    }))
+                    .child(Icon::new(IconName::SquareTerminal).small()),
             );
 
         let list = list(
@@ -119,6 +137,7 @@ impl Workspace {
                     .child(list),
             )
             .child(self.render_composer(window, cx))
+            .children(self.render_terminal_dock(cx))
     }
 
     fn render_empty_header(&self, tokens: &Tokens) -> Div {

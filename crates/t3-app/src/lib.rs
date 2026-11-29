@@ -6,6 +6,7 @@ pub mod client;
 pub mod demo;
 pub mod launch;
 pub mod model;
+pub mod terminal;
 pub mod theme;
 pub mod ui;
 

@@ -7743,6 +7743,7 @@ dependencies = [
  "t3-client",
  "t3-protocol",
  "t3-server",
+ "t3-terminal",
  "tempfile",
  "tokio",
  "tracing",

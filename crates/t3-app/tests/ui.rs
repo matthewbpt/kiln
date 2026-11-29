@@ -215,3 +215,85 @@ fn the_add_environment_dialog_sends_a_command_and_closes_on_success(cx: &mut Tes
     });
     let _ = workspace;
 }
+
+/// Real PTY output arrives from another thread: poll the executor until `done` or give up.
+fn wait_until(cx: &mut TestAppContext, mut done: impl FnMut(&mut TestAppContext) -> bool) -> bool {
+    for _ in 0..200 {
+        cx.run_until_parked();
+        if done(cx) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    false
+}
+
+fn screen(cx: &mut TestAppContext, workspace: &Entity<Workspace>) -> String {
+    cx.update(|cx| {
+        let pane = workspace.read(cx).active_terminal();
+        pane.map(|p| p.update(cx, |p, _| p.screen_text()))
+            .unwrap_or_default()
+    })
+}
+
+#[gpui_kit::test]
+fn the_terminal_drawer_toggles_runs_a_shell_and_takes_typed_input(cx: &mut TestAppContext) {
+    // The PTY reader is a real thread.
+    cx.executor().allow_parking();
+    let (window, workspace, _) = open(cx);
+    let step = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+        cx.update_window(window.into(), |_, window, cx| f(window, cx))
+            .unwrap();
+    };
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        workspace.update(cx, |ws, _| {
+            ws.set_terminal_command("sh", vec!["-c".into(), "echo ready; exec cat".into()]);
+        });
+        assert!(!workspace.read(cx).terminal_open());
+        window.press("secondary-j", cx);
+        assert!(workspace.read(cx).terminal_open());
+        assert_eq!(workspace.read(cx).terminal_count(), 1);
+        window.render_frame(cx);
+    });
+    assert!(
+        wait_until(cx, |cx| screen(cx, &workspace).contains("ready")),
+        "shell output reaches the grid: {:?}",
+        screen(cx, &workspace)
+    );
+
+    // Typed text goes to the shell (the pty echoes it back).
+    step(cx, &|window, cx| window.input("abc", cx));
+    assert!(
+        wait_until(cx, |cx| screen(cx, &workspace).contains("abc")),
+        "{:?}",
+        screen(cx, &workspace)
+    );
+
+    // Toggling again hides the drawer but keeps the terminal alive.
+    step(cx, &|window, cx| window.press("secondary-j", cx));
+    assert!(!workspace.read_with(cx, |ws, _| ws.terminal_open()));
+    assert_eq!(workspace.read_with(cx, |ws, _| ws.terminal_count()), 1);
+    step(cx, &|window, cx| window.press("secondary-j", cx));
+    assert!(workspace.read_with(cx, |ws, _| ws.terminal_open()));
+    assert_eq!(workspace.read_with(cx, |ws, _| ws.terminal_count()), 1);
+    assert!(screen(cx, &workspace).contains("abc"));
+}
+
+#[gpui_kit::test]
+fn a_shell_that_exits_cleanly_closes_its_tab_and_the_drawer(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (window, workspace, _) = open(cx);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        workspace.update(cx, |ws, _| {
+            ws.set_terminal_command("sh", vec!["-c".into(), "exit 0".into()]);
+        });
+        window.press("secondary-j", cx);
+    })
+    .unwrap();
+    assert!(wait_until(cx, |cx| {
+        workspace.read_with(cx, |ws, _| ws.terminal_count() == 0)
+    }));
+    assert!(!workspace.read_with(cx, |ws, _| ws.terminal_open()));
+}
