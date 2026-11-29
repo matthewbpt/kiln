@@ -1,8 +1,14 @@
 //! The [`Terminal`]: libghostty-vt state, optionally attached to a PTY.
 
-use ghostty_vt::{Event as VtEvent, TerminalOptions, screen::Screen, terminal::ScrollViewport};
+use ghostty_vt::{
+    Event as VtEvent, TerminalOptions,
+    key::{Encoder, OptionAsAlt},
+    paste,
+    screen::Screen,
+    terminal::{Mode, ScrollViewport},
+};
 
-use crate::{Result, Scroll, Snapshot, Theme, snapshot::SnapshotBuilder};
+use crate::{KeyEvent, Result, Scroll, Snapshot, Theme, input, snapshot::SnapshotBuilder};
 
 /// Something the UI may want to react to, produced by [`Terminal::feed`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,6 +38,7 @@ pub struct Size {
 pub struct Terminal {
     vt: ghostty_vt::Terminal,
     builder: SnapshotBuilder,
+    encoder: Encoder,
     title: String,
     cwd: Option<String>,
 }
@@ -51,6 +58,7 @@ impl Terminal {
         Ok(Self {
             vt,
             builder: SnapshotBuilder::new()?,
+            encoder: Encoder::new()?,
             title: String::new(),
             cwd: None,
         })
@@ -77,6 +85,56 @@ impl Terminal {
             }
         }
         out
+    }
+
+    /// Bytes for a key press, honoring the modes the program enabled
+    /// (DECCKM, Kitty keyboard flags, modifyOtherKeys). Empty when the key
+    /// produces nothing.
+    pub fn encode_key(&mut self, event: &KeyEvent) -> Vec<u8> {
+        let mut out = Vec::new();
+        if let Some(ev) = input::to_vt_event(event) {
+            self.encoder
+                .set_options_from_terminal(&self.vt)
+                // Option/Alt sends ESC-prefixed keys on every platform.
+                .set_macos_option_as_alt(OptionAsAlt::True);
+            if self.encoder.encode_to_vec(&ev, &mut out).is_err() {
+                out.clear();
+            }
+        }
+        out
+    }
+
+    /// Bytes for pasted text: bracketed (mode 2004) when the program asked
+    /// for it, otherwise with newlines turned into CR. Unsafe control bytes
+    /// are replaced so a paste can't break out of the brackets.
+    pub fn encode_paste(&self, text: &str) -> Vec<u8> {
+        let bracketed = self.vt.mode(Mode::BRACKETED_PASTE).unwrap_or(false);
+        let mut data = text.as_bytes().to_vec();
+        let mut buf = vec![0u8; data.len() + 16];
+        match paste::encode(&mut data, bracketed, &mut buf) {
+            Ok(n) => buf.truncate(n),
+            Err(_) => buf.clear(),
+        }
+        buf
+    }
+
+    /// The grid size in cells.
+    pub fn size(&self) -> Size {
+        Size {
+            cols: self.vt.cols().unwrap_or(1),
+            rows: self.vt.rows().unwrap_or(1),
+        }
+    }
+
+    /// Resize the grid (the primary screen reflows soft-wrapped lines).
+    /// `cell_px` is the cell size in pixels, used for size reports and image
+    /// protocols. Zero-sized grids are ignored.
+    pub fn resize(&mut self, size: Size, cell_px: Option<(u32, u32)>) {
+        if size.cols == 0 || size.rows == 0 {
+            return;
+        }
+        let (cw, ch) = cell_px.unwrap_or((0, 0));
+        let _ = self.vt.resize(size.cols, size.rows, cw, ch);
     }
 
     /// Scroll the viewport by `delta` rows (negative = up, into history).

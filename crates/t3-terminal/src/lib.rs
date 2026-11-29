@@ -9,10 +9,12 @@
 //! on the UI thread. PTY I/O runs on two plain `std` threads per terminal (a
 //! blocking reader and a writer), so a stalled program never blocks the UI.
 
+mod input;
 mod snapshot;
 mod terminal;
 mod theme;
 
+pub use input::{Key, KeyEvent, Modifiers};
 pub use snapshot::{Attrs, Cell, CellWidth, Cursor, CursorShape, Row, Scroll, Snapshot, Underline};
 pub use terminal::{Size, Terminal, TerminalEvent};
 pub use theme::{Rgb, Theme};

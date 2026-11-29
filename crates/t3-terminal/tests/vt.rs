@@ -149,3 +149,26 @@ fn scrollback_viewport_scrolls() {
     t.scroll_to_bottom();
     assert_eq!(t.snapshot().scroll.offset, 8);
 }
+
+#[test]
+fn resize_reflows_soft_wrapped_lines() {
+    let mut t = term(10, 4);
+    t.feed(b"abcdefghij\r\nxy");
+    assert_eq!(row_text(&mut t, 0), "abcdefghij");
+
+    t.resize(Size { cols: 5, rows: 4 }, None);
+    assert_eq!(t.size(), Size { cols: 5, rows: 4 });
+    let s = t.snapshot();
+    assert_eq!(s.cols, 5);
+    assert_eq!(s.rows.len(), 4);
+    assert!(s.rows.iter().all(|r| r.cells.len() == 5));
+    assert_eq!(row_text(&mut t, 0), "abcde");
+    assert_eq!(row_text(&mut t, 1), "fghij");
+    assert_eq!(row_text(&mut t, 2), "xy");
+
+    t.resize(Size { cols: 12, rows: 2 }, None);
+    let s = t.snapshot();
+    assert_eq!((s.cols, s.rows.len()), (12, 2));
+    assert_eq!(row_text(&mut t, 0), "abcdefghij");
+    assert_eq!(row_text(&mut t, 1), "xy");
+}
