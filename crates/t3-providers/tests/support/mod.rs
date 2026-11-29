@@ -182,3 +182,51 @@ pub fn describe(event: &ProviderEvent) -> Option<String> {
         other => other.to_string(),
     })
 }
+
+// ---- Codex ----------------------------------------------------------------------------
+
+pub mod codex {
+    use super::*;
+    use t3_providers::codex::replay::CodexReplay;
+    use t3_providers::codex::{CodexAdapter, CodexAdapterConfig};
+
+    pub fn replay(name: &str) -> CodexReplay {
+        let path = format!(
+            "{}/tests/fixtures/codex/{name}.ndjson",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        CodexReplay::parse(&text, WORKSPACE).expect("transcript parses")
+    }
+
+    pub fn adapter(replay: &CodexReplay) -> CodexAdapter {
+        CodexAdapter::new(
+            CodexAdapterConfig::default(),
+            Arc::new(replay.script.clone()),
+        )
+    }
+
+    /// A second adapter sharing the replay script, as a restarted server would see it.
+    pub fn adapter_for(replay: &CodexReplay) -> CodexAdapter {
+        adapter(replay)
+    }
+
+    /// The session input the recording was made with.
+    pub fn session_input(replay: &CodexReplay, runtime_mode: RuntimeMode) -> OpenSessionInput {
+        let mut input = super::session_input(NativeThread::start_new(), policy(runtime_mode));
+        input.model_selection = ModelSelection::new(replay.model());
+        input.append_system_prompt = None;
+        input.title = Some(format!("Replay fixture: {}", replay.scenario()));
+        input
+    }
+
+    pub async fn open(
+        replay: &CodexReplay,
+        runtime_mode: RuntimeMode,
+    ) -> (Box<dyn ProviderSession>, EventStream) {
+        adapter(replay)
+            .open_session(session_input(replay, runtime_mode))
+            .await
+            .expect("session opens")
+    }
+}

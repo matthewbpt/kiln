@@ -34,6 +34,33 @@ pub enum ProviderEvent {
     /// `turn.terminal`: exactly one per started turn.
     #[serde(rename = "turn.terminal")]
     TurnTerminal(TurnTerminal),
+    /// The provider's account allowance changed (Codex `account/rateLimits/updated`). Not tied
+    /// to a turn; consumers merge the windows into the instance's usage snapshot by `id`.
+    #[serde(rename = "usage_limits.updated")]
+    UsageLimitsUpdated { windows: Vec<UsageWindow> },
+}
+
+/// `ServerProviderUsageWindow` (`providerUsageLimits.ts`), with the reset as epoch seconds.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageWindow {
+    pub id: String,
+    pub kind: UsageWindowKind,
+    pub label: String,
+    pub used_percent: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resets_at_epoch_secs: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_duration_mins: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageWindowKind {
+    Session,
+    Weekly,
+    Monthly,
+    Other,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -67,6 +94,9 @@ pub struct ProviderTurn {
     /// The orchestrator's provider turn id, echoed from `TurnInput`.
     pub id: String,
     pub native_thread_id: String,
+    /// The provider's own turn id, for providers that have one (Codex).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_turn_id: Option<String>,
     pub status: TurnStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -150,6 +180,8 @@ pub enum TurnItemKind {
         input: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         output: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i64>,
     },
     FileChange {
         file_name: String,
@@ -157,6 +189,11 @@ pub enum TurnItemKind {
         old_str: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         new_str: Option<String>,
+        /// A unified diff, when the provider reports one (Codex).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        diff_str: Option<String>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        changes: Vec<FileChangeEntry>,
     },
     WebSearch {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -173,6 +210,9 @@ pub enum TurnItemKind {
         request_kind: RequestKind,
         #[serde(skip_serializing_if = "Option::is_none")]
         prompt: Option<String>,
+        /// Why the provider is asking, in its own words.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     UserInputRequest {
         request_id: String,
@@ -181,6 +221,17 @@ pub enum TurnItemKind {
     Error {
         failure: ProviderFailure,
     },
+}
+
+/// One file touched by a `file_change` item.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileChangeEntry {
+    /// `add`, `delete` or `update`.
+    pub operation: String,
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

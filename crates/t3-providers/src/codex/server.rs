@@ -1,0 +1,244 @@
+//! The shared `codex app-server` process: owns the JSON-RPC peer, performs the handshake and
+//! routes every notification and server request to the session that owns its thread.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+use super::usage::usage_windows;
+use crate::error::{ProviderError, Result};
+use crate::events::UsageWindow;
+use crate::jsonrpc::{CallError, Inbound, JsonRpcPeer};
+use crate::transport::{LaunchSpec, Launcher};
+
+const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Codex older than this cannot be driven (`model-manifest.json` marks it broken).
+const MIN_VERSION: (u64, u64) = (0, 149);
+/// Unrouted notifications kept per thread, for a session that has not registered yet.
+const UNCLAIMED_PER_THREAD: usize = 512;
+const UNCLAIMED_THREADS: usize = 32;
+
+/// What a session receives from the shared app-server.
+#[derive(Debug)]
+pub(crate) enum Routed {
+    Notification {
+        method: String,
+        params: Value,
+    },
+    Request {
+        id: Value,
+        method: String,
+        params: Value,
+    },
+    Usage(Vec<UsageWindow>),
+    /// The app-server exited.
+    Closed,
+}
+
+#[derive(Default)]
+struct Routes {
+    threads: HashMap<String, mpsc::UnboundedSender<Routed>>,
+    /// Notifications that arrived for a thread before its session registered.
+    unclaimed: HashMap<String, Vec<Routed>>,
+    /// Threads whose session closed; their late traffic is dropped, not buffered.
+    released: HashSet<String>,
+}
+
+pub(crate) struct AppServer {
+    pub peer: JsonRpcPeer,
+    routes: Arc<Mutex<Routes>>,
+    router: JoinHandle<()>,
+}
+
+impl Drop for AppServer {
+    fn drop(&mut self) {
+        // The router owns a peer clone; without this the process would outlive the server.
+        self.router.abort();
+    }
+}
+
+impl AppServer {
+    /// Launches the process and completes the `initialize` / `initialized` handshake.
+    pub async fn start(launcher: &dyn Launcher, spec: LaunchSpec) -> Result<Arc<Self>> {
+        let transport = launcher.launch(spec).await?;
+        let (peer, inbound) = JsonRpcPeer::start(transport);
+        let routes = Arc::new(Mutex::new(Routes::default()));
+        let router = tokio::spawn(route(peer.clone(), inbound, routes.clone()));
+        let server = Arc::new(Self {
+            peer,
+            routes,
+            router,
+        });
+        server.initialize().await?;
+        Ok(server)
+    }
+
+    async fn initialize(&self) -> Result<()> {
+        let params = json!({
+            "clientInfo": {"name": "T3 Code", "title": "T3 Code", "version": env!("CARGO_PKG_VERSION")},
+            "capabilities": {
+                "experimentalApi": true,
+                "optOutNotificationMethods": ["turn/diff/updated"],
+                "extensions": {"io.modelcontextprotocol/ui": {"mimeTypes": ["text/html;profile=mcp-app"]}},
+            },
+        });
+        let result = self
+            .peer
+            .request_with_timeout("initialize", params, INITIALIZE_TIMEOUT)
+            .await;
+        match result {
+            Ok(response) => {
+                if let Some(version) = response["userAgent"].as_str().and_then(user_agent_version)
+                    && version < MIN_VERSION
+                {
+                    return Err(ProviderError::Protocol(format!(
+                        "Codex {}.{} is too old to drive; update to 0.{}.0 or newer.",
+                        version.0, version.1, MIN_VERSION.1
+                    )));
+                }
+            }
+            // Interruption can leave Codex initialized before we noted it.
+            Err(CallError::Rpc(error))
+                if error.code == -32600 && error.message == "Already initialized" => {}
+            Err(CallError::Closed) => {
+                return Err(ProviderError::Spawn(
+                    self.peer
+                        .diagnostics()
+                        .unwrap_or_else(|| "codex app-server exited during startup".into()),
+                ));
+            }
+            Err(CallError::Timeout) => {
+                return Err(ProviderError::Protocol(
+                    "Codex app-server did not answer initialize".into(),
+                ));
+            }
+            Err(CallError::Rpc(error)) => return Err(ProviderError::Protocol(error.message)),
+        }
+        self.peer
+            .notify("initialized", Value::Null)
+            .await
+            .map_err(|_| ProviderError::SessionClosed)
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.peer.is_closed()
+    }
+
+    /// Forgets what is left of an earlier session on a thread about to be resumed, so its
+    /// stale traffic is not replayed into the new one.
+    pub fn prepare(&self, thread_id: &str) {
+        let mut routes = self.routes.lock().expect("routes");
+        routes.released.remove(thread_id);
+        routes.unclaimed.remove(thread_id);
+    }
+
+    /// Claims a thread's traffic. Anything that arrived for it already is delivered first.
+    pub fn register(&self, thread_id: &str) -> mpsc::UnboundedReceiver<Routed> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut routes = self.routes.lock().expect("routes");
+        routes.released.remove(thread_id);
+        for early in routes.unclaimed.remove(thread_id).unwrap_or_default() {
+            let _ = tx.send(early);
+        }
+        // The process may have exited between the thread's response and this call.
+        if self.peer.is_closed() {
+            let _ = tx.send(Routed::Closed);
+        }
+        routes.threads.insert(thread_id.to_string(), tx);
+        rx
+    }
+
+    pub fn unregister(&self, thread_id: &str) {
+        let mut routes = self.routes.lock().expect("routes");
+        routes.threads.remove(thread_id);
+        routes.unclaimed.remove(thread_id);
+        routes.released.insert(thread_id.to_string());
+    }
+}
+
+/// `"<originator>/<version> (…)"` → `(major, minor)`.
+fn user_agent_version(user_agent: &str) -> Option<(u64, u64)> {
+    let version = user_agent.split_once('/')?.1.split_whitespace().next()?;
+    let mut parts = version.split('.');
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
+fn thread_of(method: &str, params: &Value) -> Option<String> {
+    let id = if method == "thread/started" {
+        &params["thread"]["id"]
+    } else {
+        &params["threadId"]
+    };
+    id.as_str().map(String::from)
+}
+
+async fn route(
+    peer: JsonRpcPeer,
+    mut inbound: mpsc::Receiver<Inbound>,
+    routes: Arc<Mutex<Routes>>,
+) {
+    while let Some(message) = inbound.recv().await {
+        match message {
+            Inbound::Notification { method, params } => {
+                if method == "account/rateLimits/updated" {
+                    let windows = usage_windows(&params["rateLimits"]);
+                    if !windows.is_empty() {
+                        let routes = routes.lock().expect("routes");
+                        for route in routes.threads.values() {
+                            let _ = route.send(Routed::Usage(windows.clone()));
+                        }
+                    }
+                    continue;
+                }
+                let Some(thread) = thread_of(&method, &params) else {
+                    tracing::debug!(method, "ignoring a thread-less Codex notification");
+                    continue;
+                };
+                let mut routes = routes.lock().expect("routes");
+                let routed = Routed::Notification { method, params };
+                match routes.threads.get(&thread) {
+                    Some(route) => {
+                        let _ = route.send(routed);
+                    }
+                    None if routes.released.contains(&thread) => {}
+                    None => {
+                        if routes.unclaimed.len() < UNCLAIMED_THREADS
+                            || routes.unclaimed.contains_key(&thread)
+                        {
+                            let buffer = routes.unclaimed.entry(thread).or_default();
+                            if buffer.len() < UNCLAIMED_PER_THREAD {
+                                buffer.push(routed);
+                            }
+                        }
+                    }
+                }
+            }
+            Inbound::Request { id, method, params } => {
+                let route = thread_of(&method, &params).and_then(|thread| {
+                    routes.lock().expect("routes").threads.get(&thread).cloned()
+                });
+                match route {
+                    Some(route) => {
+                        let _ = route.send(Routed::Request { id, method, params });
+                    }
+                    None => {
+                        tracing::debug!(method, "refusing a Codex request nobody owns");
+                        let _ = peer
+                            .respond_error(id, -32601, "No T3 session owns this request.")
+                            .await;
+                    }
+                }
+            }
+        }
+    }
+    // The process is gone: tell every session.
+    let mut routes = routes.lock().expect("routes");
+    for (_, route) in routes.threads.drain() {
+        let _ = route.send(Routed::Closed);
+    }
+    routes.unclaimed.clear();
+}

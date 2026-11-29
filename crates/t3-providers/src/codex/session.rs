@@ -1,0 +1,524 @@
+//! The per-thread Codex session: an actor over one native thread on the shared app-server.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use serde_json::{Value, json};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+
+use super::policy::{ThreadParams, thread_params, turn_policy, turn_start_params};
+use super::server::{AppServer, Routed};
+use super::turn::{ActiveTurn, Events, RequestAction, RequestPolicy};
+use crate::error::{ProviderError, Result};
+use crate::events::{
+    ApprovalDecision, ProviderEvent, ProviderSessionState, RequestKind, SessionStatus, SteerStatus,
+};
+use crate::jsonrpc::CallError;
+use crate::models::{ModelSelection, ProviderModel};
+use crate::provider::{
+    NativeThread, OpenSessionInput, ProviderSession, RuntimeMode, RuntimePolicy,
+    RuntimeRequestResponse, SteerInput, TurnInput,
+};
+
+/// Session setup and turn start answer promptly; silence this long means a wedged app-server.
+const REQUEST_DEADLINE: Duration = Duration::from_secs(120);
+/// Steering and stopping must not hold the session up for long: nothing else is handled
+/// while the actor waits for the answer.
+const CONTROL_DEADLINE: Duration = Duration::from_secs(20);
+
+pub(crate) struct CodexSession {
+    native_thread_id: String,
+    commands: mpsc::Sender<Command>,
+    actor: JoinHandle<()>,
+}
+
+enum Command {
+    StartTurn(TurnInput, oneshot::Sender<Result<()>>),
+    Steer(SteerInput, oneshot::Sender<Result<()>>),
+    Interrupt(String, oneshot::Sender<Result<()>>),
+    Respond(RuntimeRequestResponse, oneshot::Sender<Result<()>>),
+    ApplyPolicy(RuntimePolicy, oneshot::Sender<Result<()>>),
+}
+
+impl CodexSession {
+    /// `thread/start`s or `thread/resume`s the native thread and starts its actor.
+    pub async fn open(
+        server: Arc<AppServer>,
+        input: &OpenSessionInput,
+        events: mpsc::UnboundedSender<ProviderEvent>,
+    ) -> Result<Self> {
+        let cwd = input.cwd.to_string_lossy().into_owned();
+        let stdio_mcp_servers = read_stdio_mcp_servers(&server, &cwd).await;
+        let mut params = thread_params(&ThreadParams {
+            thread_id: &input.thread_id,
+            cwd: &cwd,
+            model: &input.model_selection.model,
+            mcp: input.mcp.as_ref(),
+            stdio_mcp_servers: &stdio_mcp_servers,
+        });
+        let (method, response_key) = match &input.native_thread {
+            NativeThread::Start(_) => ("thread/start", "thread"),
+            NativeThread::Resume(id) => {
+                server.prepare(id);
+                params["threadId"] = json!(id);
+                // The history is already on the provider's side; the client rebuilds from events.
+                params["excludeTurns"] = json!(true);
+                ("thread/resume", "thread")
+            }
+        };
+        let response = call(&server, method, params).await?;
+        let native_thread_id = response[response_key]["id"]
+            .as_str()
+            .ok_or_else(|| ProviderError::Protocol(format!("{method} returned no thread id")))?
+            .to_string();
+        let routed = server.register(&native_thread_id);
+
+        let actor = Actor {
+            server,
+            native_thread_id: native_thread_id.clone(),
+            cwd,
+            model_selection: input.model_selection.clone(),
+            runtime_policy: input.runtime_policy,
+            additional_directories: input.additional_directories.clone(),
+            instructions: input.append_system_prompt.clone(),
+            title: input.title.clone(),
+            events,
+            turn: None,
+            allowance: Vec::new(),
+        };
+        actor.session_status(SessionStatus::Ready, None);
+        let (commands, command_rx) = mpsc::channel(16);
+        let actor = tokio::spawn(actor.run(command_rx, routed));
+        Ok(Self {
+            native_thread_id,
+            commands,
+            actor,
+        })
+    }
+
+    async fn call(&self, make: impl FnOnce(oneshot::Sender<Result<()>>) -> Command) -> Result<()> {
+        let (tx, rx) = oneshot::channel();
+        self.commands
+            .send(make(tx))
+            .await
+            .map_err(|_| ProviderError::SessionClosed)?;
+        rx.await.map_err(|_| ProviderError::SessionClosed)?
+    }
+}
+
+#[async_trait]
+impl ProviderSession for CodexSession {
+    fn native_thread_id(&self) -> &str {
+        &self.native_thread_id
+    }
+
+    fn models(&self) -> Vec<ProviderModel> {
+        // Codex only lists models on request (`CodexInstance::list_models`).
+        Vec::new()
+    }
+
+    async fn start_turn(&self, input: TurnInput) -> Result<()> {
+        self.call(|tx| Command::StartTurn(input, tx)).await
+    }
+
+    async fn steer_turn(&self, input: SteerInput) -> Result<()> {
+        self.call(|tx| Command::Steer(input, tx)).await
+    }
+
+    async fn interrupt_turn(&self, provider_turn_id: &str) -> Result<()> {
+        let id = provider_turn_id.to_string();
+        self.call(|tx| Command::Interrupt(id, tx)).await
+    }
+
+    async fn respond_to_runtime_request(&self, response: RuntimeRequestResponse) -> Result<()> {
+        self.call(|tx| Command::Respond(response, tx)).await
+    }
+
+    async fn apply_runtime_policy(&self, policy: RuntimePolicy) -> Result<()> {
+        self.call(|tx| Command::ApplyPolicy(policy, tx)).await
+    }
+
+    async fn close(self: Box<Self>) {
+        let Self {
+            commands, actor, ..
+        } = *self;
+        drop(commands);
+        let _ = actor.await;
+    }
+}
+
+/// A request that must answer within [`REQUEST_DEADLINE`], with failures as provider errors.
+async fn call(server: &AppServer, method: &str, params: Value) -> Result<Value> {
+    server
+        .peer
+        .request_with_timeout(method, params, REQUEST_DEADLINE)
+        .await
+        .map_err(|error| call_error(method, error, server))
+}
+
+fn call_error(method: &str, error: CallError, server: &AppServer) -> ProviderError {
+    match error {
+        CallError::Rpc(error) => ProviderError::Protocol(error.message),
+        CallError::Timeout => {
+            ProviderError::Protocol(format!("Codex app-server did not answer {method}"))
+        }
+        CallError::Closed => ProviderError::Spawn(
+            server
+                .peer
+                .diagnostics()
+                .unwrap_or_else(|| "codex app-server exited".into()),
+        ),
+    }
+}
+
+/// Names of the user's stdio MCP servers; Codex starts them per thread, so each needs the
+/// thread id in its own env. A failed read just means none.
+async fn read_stdio_mcp_servers(server: &AppServer, cwd: &str) -> Vec<String> {
+    let config = read_config(server, cwd).await;
+    config["config"]["mcp_servers"]
+        .as_object()
+        .map(|servers| {
+            servers
+                .iter()
+                // Codex splits config override keys on every dot.
+                .filter(|(name, server)| !name.contains('.') && server["command"].is_string())
+                .map(|(name, _)| name.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+async fn read_config(server: &AppServer, cwd: &str) -> Value {
+    match call(
+        server,
+        "config/read",
+        json!({"cwd": cwd, "includeLayers": false}),
+    )
+    .await
+    {
+        Ok(config) => config,
+        Err(error) => {
+            tracing::debug!(%error, "Codex config read failed");
+            Value::Null
+        }
+    }
+}
+
+struct Actor {
+    server: Arc<AppServer>,
+    native_thread_id: String,
+    cwd: String,
+    model_selection: ModelSelection,
+    runtime_policy: RuntimePolicy,
+    additional_directories: Vec<std::path::PathBuf>,
+    /// T3's runtime instructions, sent with the first turn.
+    instructions: Option<String>,
+    /// The thread name, applied once before the first turn.
+    title: Option<String>,
+    events: mpsc::UnboundedSender<ProviderEvent>,
+    turn: Option<ActiveTurn>,
+    /// Request kinds the user approved "for the session".
+    allowance: Vec<RequestKind>,
+}
+
+impl Actor {
+    async fn run(
+        mut self,
+        mut commands: mpsc::Receiver<Command>,
+        mut routed: mpsc::UnboundedReceiver<Routed>,
+    ) {
+        loop {
+            tokio::select! {
+                command = commands.recv() => match command {
+                    Some(command) => self.on_command(command).await,
+                    // The session handle was closed.
+                    None => {
+                        self.on_closed().await;
+                        return;
+                    }
+                },
+                message = routed.recv() => match message {
+                    Some(Routed::Closed) | None => {
+                        self.on_exit();
+                        return;
+                    }
+                    Some(message) => self.on_routed(message).await,
+                },
+            }
+        }
+    }
+
+    /// The session handle was closed: stop a turn still running, so Codex does not keep
+    /// working (and the orchestrator still gets its terminal).
+    async fn on_closed(&mut self) {
+        if let Some(mut turn) = self.turn.take() {
+            let params = json!({"threadId": self.native_thread_id, "turnId": turn.native_turn_id});
+            let stopped = self
+                .server
+                .peer
+                .request_with_timeout("turn/interrupt", params, CONTROL_DEADLINE)
+                .await;
+            if let Err(error) = stopped {
+                tracing::debug!(%error, "could not interrupt the turn of a closing session");
+            }
+            let mut out = Vec::new();
+            let terminal = turn.on_close(&mut out);
+            out.push(ProviderEvent::TurnTerminal(terminal));
+            self.emit(out);
+        }
+        self.server.unregister(&self.native_thread_id);
+        self.session_status(SessionStatus::Stopped, None);
+    }
+
+    fn emit(&self, events: Events) {
+        for event in events {
+            let _ = self.events.send(event);
+        }
+    }
+
+    fn session_status(&self, status: SessionStatus, last_error: Option<String>) {
+        self.emit(vec![ProviderEvent::SessionUpdated {
+            session: ProviderSessionState {
+                status,
+                native_thread_id: self.native_thread_id.clone(),
+                cwd: self.cwd.clone(),
+                model: Some(self.model_selection.model.clone()).filter(|m| !m.is_empty()),
+                startup_phase: None,
+                last_error,
+            },
+        }]);
+    }
+
+    async fn call(&self, method: &str, params: Value) -> Result<Value> {
+        call(&self.server, method, params).await
+    }
+
+    async fn control_call(&self, method: &str, params: Value) -> Result<Value> {
+        self.server
+            .peer
+            .request_with_timeout(method, params, CONTROL_DEADLINE)
+            .await
+            .map_err(|error| call_error(method, error, &self.server))
+    }
+
+    async fn on_command(&mut self, command: Command) {
+        match command {
+            Command::StartTurn(input, reply) => {
+                let _ = reply.send(self.start_turn(input).await);
+            }
+            Command::Steer(input, reply) => {
+                let _ = reply.send(self.steer(input).await);
+            }
+            Command::Interrupt(turn_id, reply) => {
+                let _ = reply.send(self.interrupt(&turn_id).await);
+            }
+            Command::Respond(response, reply) => {
+                let _ = reply.send(self.respond(response).await);
+            }
+            Command::ApplyPolicy(policy, reply) => {
+                self.runtime_policy = policy;
+                let _ = reply.send(Ok(()));
+            }
+        }
+    }
+
+    async fn start_turn(&mut self, input: TurnInput) -> Result<()> {
+        if self.turn.is_some() {
+            return Err(ProviderError::TurnInProgress);
+        }
+        if let Some(title) = self.title.take() {
+            let params = json!({"threadId": self.native_thread_id, "name": title});
+            if let Err(error) = self.call("thread/name/set", params).await {
+                tracing::debug!(%error, "could not name the Codex thread");
+            }
+        }
+        let config = read_config(&self.server, &self.cwd).await;
+        let summary = config["config"]["model_reasoning_summary"].as_str();
+        let policy = turn_policy(
+            self.runtime_policy.runtime_mode,
+            &self.additional_directories,
+        );
+        let params = turn_start_params(
+            &self.native_thread_id,
+            &input.message.text,
+            &self.cwd,
+            &self.model_selection,
+            &policy,
+            self.runtime_policy.interaction_mode,
+            summary,
+            self.instructions.as_deref(),
+        );
+        let response = self.call("turn/start", params).await?;
+        let native_turn_id = response["turn"]["id"]
+            .as_str()
+            .ok_or_else(|| ProviderError::Protocol("turn/start returned no turn id".into()))?;
+        // Sent with the first turn only; Codex keeps it for the thread.
+        self.instructions = None;
+        let mut out = Vec::new();
+        self.turn = Some(ActiveTurn::start(
+            &input.provider_turn_id,
+            native_turn_id,
+            &self.native_thread_id,
+            Some(self.model_selection.model.clone()).filter(|m| !m.is_empty()),
+            &input.message,
+            &mut out,
+        ));
+        self.emit(out);
+        Ok(())
+    }
+
+    fn active_turn(&mut self, turn_id: &str) -> Result<&mut ActiveTurn> {
+        self.turn
+            .as_mut()
+            .filter(|t| t.turn_id == turn_id)
+            .ok_or_else(|| ProviderError::NoActiveTurn(turn_id.to_string()))
+    }
+
+    async fn steer(&mut self, input: SteerInput) -> Result<()> {
+        let native_turn_id = self
+            .active_turn(&input.provider_turn_id)?
+            .native_turn_id
+            .clone();
+        let mut out = Vec::new();
+        self.active_turn(&input.provider_turn_id)?
+            .steer_sent(&input.message, &mut out);
+        self.emit(out);
+        let params = json!({
+            "threadId": self.native_thread_id,
+            "expectedTurnId": native_turn_id,
+            "input": [{"type": "text", "text": input.message.text}],
+        });
+        let outcome = self.control_call("turn/steer", params).await;
+        // The turn may have ended while the call was in flight; the steer still settles.
+        let status = if outcome.is_ok() {
+            SteerStatus::Completed
+        } else {
+            SteerStatus::Cancelled
+        };
+        self.emit(vec![ProviderEvent::SteerUpdated {
+            provider_turn_id: input.provider_turn_id.clone(),
+            message_id: input.message.message_id.clone(),
+            status,
+        }]);
+        outcome.map(|_| ())
+    }
+
+    async fn interrupt(&mut self, turn_id: &str) -> Result<()> {
+        let native_turn_id = self.active_turn(turn_id)?.native_turn_id.clone();
+        let params = json!({"threadId": self.native_thread_id, "turnId": native_turn_id});
+        self.control_call("turn/interrupt", params).await?;
+        let processes = match self.turn.as_mut() {
+            Some(turn) => {
+                turn.mark_interrupted();
+                turn.running_processes()
+            }
+            None => Vec::new(),
+        };
+        // Stopping the turn leaves its commands running; end them too.
+        for process in processes {
+            let params = json!({"threadId": self.native_thread_id, "processId": process});
+            if let Err(error) = self
+                .call("thread/backgroundTerminals/terminate", params)
+                .await
+            {
+                tracing::debug!(%error, process, "could not end a background terminal");
+            }
+        }
+        Ok(())
+    }
+
+    async fn respond(&mut self, response: RuntimeRequestResponse) -> Result<()> {
+        let mut out = Vec::new();
+        let turn = self
+            .turn
+            .as_mut()
+            .ok_or_else(|| ProviderError::UnknownRuntimeRequest(response.request_id.clone()))?;
+        let (rpc_id, result, kind) = turn.respond(&response, &mut out)?;
+        self.emit(out);
+        // "For the session" approvals stand for later requests of the same kind.
+        if matches!(
+            response.decision,
+            Some(ApprovalDecision::AcceptForSession | ApprovalDecision::AcceptAlways)
+        ) && !self.allowance.contains(&kind)
+        {
+            self.allowance.push(kind);
+        }
+        self.server
+            .peer
+            .respond(rpc_id, result)
+            .await
+            .map_err(|_| ProviderError::SessionClosed)
+    }
+
+    async fn on_routed(&mut self, message: Routed) {
+        match message {
+            Routed::Notification { method, params } => {
+                let mut out = Vec::new();
+                let terminal = self
+                    .turn
+                    .as_mut()
+                    .and_then(|turn| turn.on_notification(&method, &params, &mut out));
+                if let Some(terminal) = terminal {
+                    self.turn = None;
+                    out.push(ProviderEvent::TurnTerminal(terminal));
+                }
+                self.emit(out);
+            }
+            Routed::Request { id, method, params } => self.on_request(id, &method, &params).await,
+            Routed::Usage(windows) => {
+                let _ = self
+                    .events
+                    .send(ProviderEvent::UsageLimitsUpdated { windows });
+            }
+            Routed::Closed => {}
+        }
+    }
+
+    async fn on_request(&mut self, id: Value, method: &str, params: &Value) {
+        let mut out = Vec::new();
+        let full_access = self.runtime_policy.runtime_mode == RuntimeMode::FullAccess;
+        let action = match self.turn.as_mut() {
+            Some(turn) if params["turnId"].as_str() == Some(turn.native_turn_id.as_str()) => {
+                let mut policy = RequestPolicy {
+                    full_access,
+                    allowance: &mut self.allowance,
+                };
+                turn.on_request(&id, method, params, &mut policy, &mut out)
+            }
+            _ if method == "mcpServer/elicitation/request" => {
+                RequestAction::Reply(json!({"action": "decline"}))
+            }
+            _ => RequestAction::Unsupported,
+        };
+        self.emit(out);
+        let peer = &self.server.peer;
+        let _ = match action {
+            RequestAction::Reply(result) => peer.respond(id, result).await,
+            RequestAction::Wait => Ok(()),
+            RequestAction::Unsupported => {
+                tracing::debug!(method, "refusing an unsupported Codex request");
+                peer.respond_error(id, -32601, "T3 Code does not handle this request.")
+                    .await
+            }
+        };
+    }
+
+    fn on_exit(&mut self) {
+        let diagnostics = self.server.peer.diagnostics();
+        let Some(mut turn) = self.turn.take() else {
+            self.session_status(SessionStatus::Stopped, None);
+            return;
+        };
+        let mut out = Vec::new();
+        let terminal = turn.on_exit(diagnostics, &mut out);
+        let failure = terminal.failure.clone();
+        out.push(ProviderEvent::TurnTerminal(terminal));
+        self.emit(out);
+        match failure {
+            Some(failure) => self.session_status(SessionStatus::Error, Some(failure.message)),
+            None => self.session_status(SessionStatus::Stopped, None),
+        }
+    }
+}

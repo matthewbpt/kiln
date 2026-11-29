@@ -30,6 +30,10 @@ Status: `todo` / `wip` / `done` (merged to main).
 | PR2   | t3-providers   | Codex app-server adapter (replay fixtures; live test on Linux)                                  | wip |
 | PR3   | t3-providers   | ACP adapter + Antigravity flavour                                                               | wip |
 | SV1   | t3-server      | axum HTTP + WS, auth/pairing/tickets/DPoP, RPC dispatch, subscriptions                         | done |
+| PR1   | t3-providers   | Provider traits, NDJSON transport, replay harness; Claude CLI stream-json adapter               | wip    |
+| PR2   | t3-providers   | Codex app-server adapter (replay fixtures; live test on Linux)                                  | done   |
+| PR3   | t3-providers   | ACP adapter + Antigravity flavour                                                               | todo   |
+| SV1   | t3-server      | axum HTTP + WS, auth/pairing/tickets/DPoP, RPC dispatch, subscriptions                         | wip    |
 | SV2   | t3-server      | Effect worker + provider ingestion wiring (end-to-end turn with Claude)                        | todo   |
 | MCP1  | t3-mcp         | /mcp streamable HTTP, per-thread tokens, read tools, thread launch/send/read/wait              | done   |
 | MCP2  | t3-mcp         | delegate_task / task_status / task_cancel + parent wake-up; worktree tools                     | todo   |

@@ -25,6 +25,10 @@ impl<T> PendingRequests<T> {
         self.entries.push((request_id, entry));
     }
 
+    pub fn contains(&self, request_id: &str) -> bool {
+        self.entries.iter().any(|(id, _)| id == request_id)
+    }
+
     /// Removes and returns the entry for a request the user answered.
     pub fn take(&mut self, request_id: &str) -> Option<T> {
         let index = self.entries.iter().position(|(id, _)| id == request_id)?;
