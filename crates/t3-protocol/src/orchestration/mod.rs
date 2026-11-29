@@ -10,6 +10,8 @@ mod event;
 mod provider;
 mod records;
 mod run;
+mod shell;
+mod stream;
 mod thread;
 mod turn_item;
 
@@ -18,5 +20,7 @@ pub use event::*;
 pub use provider::*;
 pub use records::*;
 pub use run::*;
+pub use shell::*;
+pub use stream::*;
 pub use thread::*;
 pub use turn_item::*;
