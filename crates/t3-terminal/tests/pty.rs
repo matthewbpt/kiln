@@ -63,7 +63,8 @@ fn spawn_applies_cwd_env_size_and_exit_code() {
 #[test]
 fn input_written_to_the_pty_reaches_the_program() {
     let (mut t, rx) = Terminal::spawn(sh("read l; printf \"got:%s\" \"$l\"")).unwrap();
-    t.paste("abc");
+    t.send_text("ab");
+    t.paste("c");
     t.send_key(&t3_terminal::KeyEvent {
         key: t3_terminal::Key::Enter,
         mods: t3_terminal::Modifiers::NONE,

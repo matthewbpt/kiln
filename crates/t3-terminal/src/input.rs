@@ -25,7 +25,8 @@ pub struct KeyEvent {
 }
 
 /// A key. Printable keys are [`Key::Char`] with their *unshifted* character
-/// (`'a'`, `'1'`, `'['`, `' '`).
+/// (`'a'`, `'1'`, `'['`, `' '`); shifted US symbols (`'!'`) are accepted and
+/// mapped to their base key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(missing_docs)]
 pub enum Key {
@@ -57,7 +58,9 @@ pub struct Modifiers {
     pub ctrl: bool,
     /// Alt / Option (always treated as Alt, i.e. ESC-prefixed).
     pub alt: bool,
-    /// Super / Command / Windows.
+    /// Super / Command / Windows. Passed to the encoder (Kitty protocol can
+    /// report it); the UI should keep its own Cmd/Super shortcuts (copy,
+    /// paste, keybindings) and not forward those presses.
     pub super_key: bool,
 }
 
@@ -92,24 +95,59 @@ pub(crate) fn to_vt_event(ev: &KeyEvent) -> Option<key::Event> {
     out.set_mods(mods);
     out.set_key(physical_key(ev.key));
     if let Key::Char(c) = ev.key {
+        let base = unshifted(c);
         let text = ev
             .text
             .as_deref()
-            .filter(|t| !t.is_empty() && !t.chars().any(char::is_control))
+            .filter(|t| !t.is_empty() && !t.chars().any(not_text))
             .map(str::to_owned)
             // Ctrl chords often report no text; the encoder needs the key's
             // character to produce e.g. ^C.
-            .or_else(|| (!c.is_control()).then(|| c.to_string()));
+            .or_else(|| (!not_text(c)).then(|| c.to_string()));
         out.set_utf8(text);
-        out.set_unshifted_codepoint(c.to_ascii_lowercase());
+        out.set_unshifted_codepoint(base);
     }
     Some(out)
+}
+
+/// C0/C1 controls and the macOS function-key private-use range must never
+/// reach the encoder as text.
+fn not_text(c: char) -> bool {
+    c.is_control() || ('\u{F700}'..='\u{F8FF}').contains(&c)
+}
+
+/// The US-layout unshifted character for a (possibly shifted) key character.
+fn unshifted(c: char) -> char {
+    match c {
+        ')' => '0',
+        '!' => '1',
+        '@' => '2',
+        '#' => '3',
+        '$' => '4',
+        '%' => '5',
+        '^' => '6',
+        '&' => '7',
+        '*' => '8',
+        '(' => '9',
+        '~' => '`',
+        '|' => '\\',
+        '{' => '[',
+        '}' => ']',
+        '<' => ',',
+        '+' => '=',
+        '_' => '-',
+        '>' => '.',
+        '"' => '\'',
+        ':' => ';',
+        '?' => '/',
+        c => c.to_ascii_lowercase(),
+    }
 }
 
 fn physical_key(k: Key) -> key::Key {
     use key::Key as K;
     match k {
-        Key::Char(c) => match c.to_ascii_lowercase() {
+        Key::Char(c) => match unshifted(c) {
             'a' => K::A,
             'b' => K::B,
             'c' => K::C,
@@ -136,27 +174,27 @@ fn physical_key(k: Key) -> key::Key {
             'x' => K::X,
             'y' => K::Y,
             'z' => K::Z,
-            '0' | ')' => K::Digit0,
-            '1' | '!' => K::Digit1,
-            '2' | '@' => K::Digit2,
-            '3' | '#' => K::Digit3,
-            '4' | '$' => K::Digit4,
-            '5' | '%' => K::Digit5,
-            '6' | '^' => K::Digit6,
-            '7' | '&' => K::Digit7,
-            '8' | '*' => K::Digit8,
-            '9' | '(' => K::Digit9,
-            '`' | '~' => K::Backquote,
-            '\\' | '|' => K::Backslash,
-            '[' | '{' => K::BracketLeft,
-            ']' | '}' => K::BracketRight,
-            ',' | '<' => K::Comma,
-            '=' | '+' => K::Equal,
-            '-' | '_' => K::Minus,
-            '.' | '>' => K::Period,
-            '\'' | '"' => K::Quote,
-            ';' | ':' => K::Semicolon,
-            '/' | '?' => K::Slash,
+            '0' => K::Digit0,
+            '1' => K::Digit1,
+            '2' => K::Digit2,
+            '3' => K::Digit3,
+            '4' => K::Digit4,
+            '5' => K::Digit5,
+            '6' => K::Digit6,
+            '7' => K::Digit7,
+            '8' => K::Digit8,
+            '9' => K::Digit9,
+            '`' => K::Backquote,
+            '\\' => K::Backslash,
+            '[' => K::BracketLeft,
+            ']' => K::BracketRight,
+            ',' => K::Comma,
+            '=' => K::Equal,
+            '-' => K::Minus,
+            '.' => K::Period,
+            '\'' => K::Quote,
+            ';' => K::Semicolon,
+            '/' => K::Slash,
             ' ' => K::Space,
             _ => K::Unidentified,
         },

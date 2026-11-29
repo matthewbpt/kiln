@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use ghostty_vt::{
     render::{CellIterator, CursorVisualStyle, Dirty, RenderState, RowIterator},
-    screen::CellWide,
+    screen::{CellWide, Screen},
     style::Underline as VtUnderline,
 };
 
@@ -181,11 +181,24 @@ impl SnapshotBuilder {
         self.force_full = true;
     }
 
-    pub(crate) fn update(
-        &mut self,
-        term: &ghostty_vt::Terminal,
-        extra: impl FnOnce(&mut Snapshot),
-    ) -> crate::Result<&Snapshot> {
+    /// Bring the cached snapshot up to date and return a copy. On an FFI
+    /// error the last good snapshot is returned and the next call rebuilds
+    /// everything.
+    pub(crate) fn snapshot(&mut self, term: &ghostty_vt::Terminal) -> Snapshot {
+        if self.rebuild(term).is_err() {
+            self.force_full = true;
+        }
+        self.snapshot.clone()
+    }
+
+    fn rebuild(&mut self, term: &ghostty_vt::Terminal) -> crate::Result<()> {
+        self.snapshot.alt_screen = term.active_screen()? == Screen::Alternate;
+        let bar = term.scrollbar()?;
+        self.snapshot.scroll = Scroll {
+            total: bar.total,
+            offset: bar.offset,
+            visible: bar.len,
+        };
         let snap = self.render.update(term)?;
         let colors = snap.colors()?;
         let cursor = snap.cursor()?;
@@ -284,7 +297,6 @@ impl SnapshotBuilder {
             y += 1;
         }
         snap.clean()?;
-        extra(out);
-        Ok(&self.snapshot)
+        Ok(())
     }
 }

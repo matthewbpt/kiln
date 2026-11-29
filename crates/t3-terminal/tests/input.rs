@@ -40,6 +40,9 @@ fn key_table_encodes_legacy_bytes() {
         (ev(Key::Char('d'), CTRL, Some("d")), b"\x04"),
         (ev(Key::Char('b'), ALT, Some("b")), b"\x1bb"),
         (ev(Key::Char('é'), NONE, Some("é")), "é".as_bytes()),
+        (ev(Key::Char('!'), SHIFT, Some("!")), b"!"),
+        // macOS function-key private-use chars are not text.
+        (ev(Key::Char('a'), NONE, Some("\u{F700}")), b"a"),
         (ev(Key::Enter, NONE, None), b"\r"),
         (ev(Key::Tab, NONE, None), b"\t"),
         (ev(Key::Tab, SHIFT, None), b"\x1b[Z"),

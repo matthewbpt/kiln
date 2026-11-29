@@ -4,14 +4,14 @@ use ghostty_vt::{
     Event as VtEvent, TerminalOptions,
     key::{Encoder, OptionAsAlt},
     paste,
-    screen::Screen,
+    screen::TrackedGridRef,
     selection::{FormatOptions, Selection},
-    terminal::{Mode, Point as VtPoint, PointCoordinate, PointSpace, ScrollViewport},
+    terminal::{Mode, Point as VtPoint, PointCoordinate, ScrollViewport},
 };
 
 use crate::{
-    ExitStatus, KeyEvent, Output, OutputReceiver, Result, Scroll, Snapshot, SpawnOptions, Theme,
-    input, pty::Pty, snapshot::SnapshotBuilder,
+    ExitStatus, KeyEvent, Output, OutputReceiver, Result, Snapshot, SpawnOptions, Theme, input,
+    pty::Pty, snapshot::SnapshotBuilder,
 };
 
 /// Something the UI may want to react to, produced by [`Terminal::feed`].
@@ -54,9 +54,9 @@ pub struct Terminal {
     vt: ghostty_vt::Terminal,
     builder: SnapshotBuilder,
     encoder: Encoder,
-    /// Selection anchor in screen space (scrollback-inclusive), so it stays
-    /// put while the viewport scrolls during a drag.
-    anchor: Option<PointCoordinate>,
+    /// Selection anchor, tracked by libghostty so it stays on the same cell
+    /// while the viewport scrolls or scrollback is pruned during a drag.
+    anchor: Option<TrackedGridRef>,
     title: String,
     cwd: Option<String>,
     pty: Option<Pty>,
@@ -97,7 +97,9 @@ impl Terminal {
         Ok((term, rx))
     }
 
-    /// Apply one message from the PTY threads.
+    /// Apply one message from the PTY threads. Cheap: it only feeds the
+    /// parser. Drain everything queued, then take one [`Self::snapshot`] per
+    /// frame, so output floods coalesce into a single rebuild.
     pub fn handle(&mut self, output: Output) -> Vec<TerminalEvent> {
         match output {
             Output::Data(bytes) => self.feed(&bytes),
@@ -128,6 +130,15 @@ impl Terminal {
         if !bytes.is_empty() {
             self.scroll_to_bottom();
             self.write(&bytes);
+        }
+    }
+
+    /// Send typed text as-is (IME commits, text the UI could not map to a
+    /// [`KeyEvent`]); snaps the viewport back to the live screen.
+    pub fn send_text(&mut self, text: &str) {
+        if !text.is_empty() {
+            self.scroll_to_bottom();
+            self.write(text.as_bytes());
         }
     }
 
@@ -198,19 +209,14 @@ impl Terminal {
     /// existing selection; nothing is selected until [`Self::selection_extend`].
     pub fn selection_start(&mut self, at: Point) {
         self.selection_clear();
-        self.anchor = self.to_screen(at);
+        self.anchor = self.vt.track_grid_ref(viewport(at)).ok();
     }
 
     /// Extend the selection from the anchor to a viewport cell (e.g. drag).
     /// Linear (stream) selection; both ends inclusive, either direction.
     pub fn selection_extend(&mut self, to: Point) {
-        let (Some(anchor), Some(head)) = (self.anchor, self.to_screen(to)) else {
-            return;
-        };
-        if let (Ok(a), Ok(b)) = (
-            self.vt.grid_ref(VtPoint::Screen(anchor)),
-            self.vt.grid_ref(VtPoint::Screen(head)),
-        ) {
+        let Some(anchor) = &self.anchor else { return };
+        if let (Ok(Some(a)), Ok(b)) = (anchor.snapshot(&self.vt), self.vt.grid_ref(viewport(to))) {
             let _ = self.vt.set_selection(Some(&Selection::new(a, b, false)));
             self.builder.invalidate();
         }
@@ -231,17 +237,6 @@ impl Terminal {
         Some(String::from_utf8_lossy(&bytes).into_owned())
     }
 
-    fn to_screen(&self, p: Point) -> Option<PointCoordinate> {
-        let r = self
-            .vt
-            .grid_ref(VtPoint::Viewport(PointCoordinate {
-                x: p.col,
-                y: p.row.into(),
-            }))
-            .ok()?;
-        self.vt.point_from_grid_ref(&r, PointSpace::Screen).ok()?
-    }
-
     /// The grid size in cells.
     pub fn size(&self) -> Size {
         Size {
@@ -258,7 +253,9 @@ impl Terminal {
             return;
         }
         let (cw, ch) = cell_px.unwrap_or((0, 0));
-        let _ = self.vt.resize(size.cols, size.rows, cw, ch);
+        if self.vt.resize(size.cols, size.rows, cw, ch).is_err() {
+            return;
+        }
         if let Some(pty) = &self.pty {
             pty.resize(size, cell_px);
         }
@@ -292,24 +289,15 @@ impl Terminal {
     /// The current visible screen. Only rows libghostty marked dirty since the
     /// last call are rebuilt (and get a new [`crate::Row::generation`]).
     pub fn snapshot(&mut self) -> Snapshot {
-        let alt_screen = self.vt.active_screen().ok() == Some(Screen::Alternate);
-        let scroll = self
-            .vt
-            .scrollbar()
-            .map(|b| Scroll {
-                total: b.total,
-                offset: b.offset,
-                visible: b.len,
-            })
-            .unwrap_or_default();
-        match self.builder.update(&self.vt, |s| {
-            s.alt_screen = alt_screen;
-            s.scroll = scroll;
-        }) {
-            Ok(s) => s.clone(),
-            Err(_) => Snapshot::default(),
-        }
+        self.builder.snapshot(&self.vt)
     }
+}
+
+fn viewport(p: Point) -> VtPoint {
+    VtPoint::Viewport(PointCoordinate {
+        x: p.col,
+        y: p.row.into(),
+    })
 }
 
 /// `file://host/a%20b` → `/a b`; anything else is already a path.
