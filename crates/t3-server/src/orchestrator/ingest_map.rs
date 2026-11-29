@@ -305,7 +305,11 @@ pub(crate) fn failure(message: &str) -> ProviderFailure {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use t3_providers::events::*;
+    use t3_providers::events::{
+        InputIntent, ItemStatus, RequestKind, RuntimeRequestStatus, ThreadDisposition, TurnItemKind,
+        TurnStatus, TurnTerminal,
+    };
+    use t3_providers::events::{RuntimeRequest as ProviderRequest, TurnItem as ProviderTurnItem};
 
     fn mapper() -> EventMapper {
         let mut mapper = EventMapper::new(
@@ -323,7 +327,7 @@ mod tests {
 
     fn item(kind: TurnItemKind, status: ItemStatus) -> ProviderEvent {
         ProviderEvent::TurnItemUpdated {
-            turn_item: TurnItem {
+            turn_item: ProviderTurnItem {
                 id: "item-1".into(),
                 provider_turn_id: "turn-1".into(),
                 native_item_ref: Some("native-1".into()),
@@ -377,7 +381,7 @@ mod tests {
     fn a_request_opens_once_its_record_and_approval_item_have_both_arrived() {
         let mut mapper = mapper();
         let request = ProviderEvent::RuntimeRequestUpdated {
-            runtime_request: RuntimeRequest {
+            runtime_request: ProviderRequest {
                 id: "req-1".into(),
                 provider_turn_id: "turn-1".into(),
                 native_request_ref: Some("cli-1".into()),
