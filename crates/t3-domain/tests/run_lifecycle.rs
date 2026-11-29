@@ -13,7 +13,12 @@ use t3_protocol::orchestration::{
 };
 
 fn key_set(value: &Value) -> Vec<&str> {
-    let mut keys: Vec<&str> = value.as_object().unwrap().keys().map(String::as_str).collect();
+    let mut keys: Vec<&str> = value
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
     keys.sort_unstable();
     keys
 }
@@ -33,7 +38,11 @@ fn ts_payload(event_type: &str) -> Value {
 fn first_message_starts_a_run_with_the_ids_and_shapes_the_ts_server_writes() {
     let mut h = Harness::with_thread();
     let plan = h
-        .dispatch(dispatch_message("m1", "build it", json!({"type": "start_immediately"})))
+        .dispatch(dispatch_message(
+            "m1",
+            "build it",
+            json!({"type": "start_immediately"}),
+        ))
         .unwrap();
 
     assert_eq!(
@@ -52,7 +61,7 @@ fn first_message_starts_a_run_with_the_ids_and_shapes_the_ts_server_writes() {
     assert_eq!(effect_types(&plan), ["provider-turn.start"]);
     assert_eq!(
         plan.effects[0].id,
-        "effect:cmd-m1:provider-turn.start:run:thread:thread-1:ordinal:1".replace(':', ":")
+        "effect:cmd-m1:provider-turn.start:run:thread:thread-1:ordinal:1"
     );
 
     let run = h.run(1);
@@ -95,13 +104,20 @@ fn first_message_starts_a_run_with_the_ids_and_shapes_the_ts_server_writes() {
         .map(|event| serde_json::to_value(event).unwrap()["payload"].clone())
         .collect();
     let by_type = |t: &str| {
-        let at = plan.events.iter().position(|e| e.body.event_type() == t).unwrap();
+        let at = plan
+            .events
+            .iter()
+            .position(|e| e.body.event_type() == t)
+            .unwrap();
         payloads[at].clone()
     };
     let mut ours = by_type("run.created");
     let mut theirs = ts_payload("run.created");
     // `workspacePreparation` only exists on deferred starts.
-    theirs.as_object_mut().unwrap().remove("workspacePreparation");
+    theirs
+        .as_object_mut()
+        .unwrap()
+        .remove("workspacePreparation");
     ours.as_object_mut().unwrap().remove("queuePosition");
     theirs.as_object_mut().unwrap().remove("queuePosition");
     assert_eq!(key_set(&ours), key_set(&theirs), "run.created keys");
@@ -113,8 +129,12 @@ fn first_message_starts_a_run_with_the_ids_and_shapes_the_ts_server_writes() {
 #[test]
 fn turn_started_moves_run_attempt_and_root_node_to_running() {
     let mut h = Harness::with_thread();
-    h.dispatch(dispatch_message("m1", "build it", json!({"type": "start_immediately"})))
-        .unwrap();
+    h.dispatch(dispatch_message(
+        "m1",
+        "build it",
+        json!({"type": "start_immediately"}),
+    ))
+    .unwrap();
     let plan = h.ingest(turn_started(1)).unwrap();
     assert!(event_types(&plan).contains(&"provider-turn.updated"));
 
@@ -128,8 +148,7 @@ fn turn_started_moves_run_attempt_and_root_node_to_running() {
     assert_eq!(projection.nodes[0].status, NodeStatus::Running);
     assert_eq!(projection.provider_turns.len(), 1);
     assert_eq!(
-        projection.thread.active_provider_thread_id,
-        run.provider_thread_id,
+        projection.thread.active_provider_thread_id, run.provider_thread_id,
         "the provider thread takes over once it is a real conversation"
     );
 
@@ -141,14 +160,21 @@ fn turn_started_moves_run_attempt_and_root_node_to_running() {
 #[test]
 fn provider_items_are_numbered_and_upserted_by_id() {
     let mut h = running_thread();
-    h.ingest(assistant_item(1, "item-a", "Working", true)).unwrap();
-    h.ingest(assistant_item(1, "item-a", "Working on it.", false)).unwrap();
-    h.ingest(assistant_item(1, "item-b", "Done", false)).unwrap();
+    h.ingest(assistant_item(1, "item-a", "Working", true))
+        .unwrap();
+    h.ingest(assistant_item(1, "item-a", "Working on it.", false))
+        .unwrap();
+    h.ingest(assistant_item(1, "item-b", "Done", false))
+        .unwrap();
 
     let items = h.turn_items();
     assert_eq!(items.len(), 3, "user message plus two assistant items");
     assert_eq!(items[1].ordinal, 1_000_002);
-    assert_eq!(items[1].status, ItemStatus::Completed, "the second write replaced the first");
+    assert_eq!(
+        items[1].status,
+        ItemStatus::Completed,
+        "the second write replaced the first"
+    );
     assert_eq!(items[2].ordinal, 1_000_003);
     assert_eq!(h.shell().visible_item_count, 3);
 }
@@ -159,11 +185,23 @@ fn a_finished_turn_waits_for_its_checkpoint_before_the_next_queued_run_starts() 
     // Two messages sent mid-turn on a provider that can queue but not steer.
     h.caps.turns = queue_only_caps();
     let q2 = h
-        .dispatch(dispatch_message("m2", "then this", json!({"type": "queue_after_active"})))
+        .dispatch(dispatch_message(
+            "m2",
+            "then this",
+            json!({"type": "queue_after_active"}),
+        ))
         .unwrap();
-    assert_eq!(effect_types(&q2), Vec::<&str>::new(), "queuing starts nothing");
-    h.dispatch(dispatch_message("m3", "and this", json!({"type": "queue_after_active"})))
-        .unwrap();
+    assert_eq!(
+        effect_types(&q2),
+        Vec::<&str>::new(),
+        "queuing starts nothing"
+    );
+    h.dispatch(dispatch_message(
+        "m3",
+        "and this",
+        json!({"type": "queue_after_active"}),
+    ))
+    .unwrap();
     assert_eq!(h.run_status(2), RunStatus::Queued);
     assert_eq!(h.run(2).queue_position, Some(Some(1)));
     assert_eq!(h.run(3).queue_position, Some(Some(2)));
@@ -172,13 +210,20 @@ fn a_finished_turn_waits_for_its_checkpoint_before_the_next_queued_run_starts() 
     // The turn ends: capture is enqueued and nothing starts yet.
     let ended = h.ingest(turn_ended(1, TurnOutcome::Completed)).unwrap();
     assert_eq!(effect_types(&ended), ["checkpoint.capture"]);
-    assert_eq!(ended.effects[0].id, "effect:checkpoint.capture:run:thread:thread-1:ordinal:1");
+    assert_eq!(
+        ended.effects[0].id,
+        "effect:checkpoint.capture:run:thread:thread-1:ordinal:1"
+    );
     assert_eq!(h.run_status(1), RunStatus::Completed);
     assert_eq!(h.run_status(2), RunStatus::Queued);
 
     // A message arriving now lines up behind the pending capture, as if the run were `waiting`.
-    h.dispatch(dispatch_message("m4", "late", json!({"type": "start_immediately"})))
-        .unwrap();
+    h.dispatch(dispatch_message(
+        "m4",
+        "late",
+        json!({"type": "start_immediately"}),
+    ))
+    .unwrap();
     assert_eq!(h.run_status(4), RunStatus::Queued);
     assert_eq!(h.run(4).queue_position, Some(Some(3)));
 
@@ -195,7 +240,9 @@ fn a_finished_turn_waits_for_its_checkpoint_before_the_next_queued_run_starts() 
         .into_iter()
         .find(|item| item.id.as_str() == "turn-item:message:m2")
         .expect("the queued message gets its transcript row when it starts");
-    let TurnItemBody::UserMessage(user) = &started_item.body else { panic!() };
+    let TurnItemBody::UserMessage(user) = &started_item.body else {
+        panic!()
+    };
     assert_eq!(user.input_intent, InputIntent::QueuedTurn);
     assert_eq!(started_item.ordinal, 2_000_001);
 }
@@ -204,13 +251,27 @@ fn a_finished_turn_waits_for_its_checkpoint_before_the_next_queued_run_starts() 
 fn queue_runs_one_at_a_time_in_order() {
     let mut h = running_thread();
     h.caps.turns = queue_only_caps();
-    h.dispatch(dispatch_message("m2", "two", json!({"type": "queue_after_active"}))).unwrap();
-    h.dispatch(dispatch_message("m3", "three", json!({"type": "queue_after_active"}))).unwrap();
+    h.dispatch(dispatch_message(
+        "m2",
+        "two",
+        json!({"type": "queue_after_active"}),
+    ))
+    .unwrap();
+    h.dispatch(dispatch_message(
+        "m3",
+        "three",
+        json!({"type": "queue_after_active"}),
+    ))
+    .unwrap();
     h.ingest(turn_ended(1, TurnOutcome::Completed)).unwrap();
     h.ingest(capture_landed(1)).unwrap();
     h.ingest(turn_started(2)).unwrap();
     h.ingest(turn_ended(2, TurnOutcome::Completed)).unwrap();
-    assert_eq!(h.run_status(3), RunStatus::Queued, "waits for run 2's capture");
+    assert_eq!(
+        h.run_status(3),
+        RunStatus::Queued,
+        "waits for run 2's capture"
+    );
     h.ingest(capture_landed(2)).unwrap();
     assert_eq!(h.run_status(3), RunStatus::Starting);
 }
@@ -219,23 +280,43 @@ fn queue_runs_one_at_a_time_in_order() {
 fn a_failed_turn_holds_the_queue_and_the_shell_shows_the_error() {
     let mut h = running_thread();
     h.caps.turns = queue_only_caps();
-    h.dispatch(dispatch_message("m2", "two", json!({"type": "queue_after_active"}))).unwrap();
+    h.dispatch(dispatch_message(
+        "m2",
+        "two",
+        json!({"type": "queue_after_active"}),
+    ))
+    .unwrap();
     let failure: t3_protocol::orchestration::ProviderFailure = serde_json::from_value(json!({
         "class": "provider_error", "message": "the model fell over", "code": "boom", "retryable": false
     }))
     .unwrap();
-    let plan = h.ingest(turn_ended(1, TurnOutcome::Failed(failure))).unwrap();
+    let plan = h
+        .ingest(turn_ended(1, TurnOutcome::Failed(failure)))
+        .unwrap();
 
     assert_eq!(h.run_status(1), RunStatus::Failed);
-    assert_eq!(effect_types(&plan), Vec::<&str>::new(), "no capture for a failed run");
-    assert_eq!(h.run(2).queue_held, Some(true), "a failure holds waiting work for a person");
+    assert_eq!(
+        effect_types(&plan),
+        Vec::<&str>::new(),
+        "no capture for a failed run"
+    );
+    assert_eq!(
+        h.run(2).queue_held,
+        Some(true),
+        "a failure holds waiting work for a person"
+    );
     assert_eq!(h.run_status(2), RunStatus::Queued);
     let shell = h.shell();
-    assert_eq!(shell.last_error, Some(Some("the model fell over".to_owned())));
+    assert_eq!(
+        shell.last_error,
+        Some(Some("the model fell over".to_owned()))
+    );
     assert_eq!(shell.last_error_code, Some(Some("boom".to_owned())));
 
     // Resuming releases the hold and starts the head of the queue.
-    let plan = h.dispatch(json!({"type": "queue.resume", "commandId": "resume", "threadId": THREAD})).unwrap();
+    let plan = h
+        .dispatch(json!({"type": "queue.resume", "commandId": "resume", "threadId": THREAD}))
+        .unwrap();
     assert_eq!(effect_types(&plan), ["provider-turn.start"]);
     assert_eq!(h.run_status(2), RunStatus::Starting);
 }
@@ -256,7 +337,11 @@ fn interrupt_asks_the_provider_to_stop_then_the_confirmation_ends_the_run() {
         panic!()
     };
     assert_eq!(request.message, "Stopped by user");
-    assert_eq!(h.run_status(1), RunStatus::Running, "the run ends when the provider confirms");
+    assert_eq!(
+        h.run_status(1),
+        RunStatus::Running,
+        "the run ends when the provider confirms"
+    );
     assert_eq!(h.shell().latest_run_stop_requested, Some(true));
 
     let ended = h.ingest(turn_ended(1, TurnOutcome::Interrupted)).unwrap();
@@ -264,7 +349,8 @@ fn interrupt_asks_the_provider_to_stop_then_the_confirmation_ends_the_run() {
     assert!(effect_types(&ended).contains(&"checkpoint.capture"));
     assert_eq!(h.shell().status, ShellThreadStatus::Interrupted);
     assert_eq!(
-        h.item_of(|b| matches!(b, TurnItemBody::RunInterruptResult(_))).len(),
+        h.item_of(|b| matches!(b, TurnItemBody::RunInterruptResult(_)))
+            .len(),
         1
     );
 }
@@ -272,14 +358,21 @@ fn interrupt_asks_the_provider_to_stop_then_the_confirmation_ends_the_run() {
 #[test]
 fn interrupting_a_run_that_never_reached_the_provider_ends_it_at_once() {
     let mut h = Harness::with_thread();
-    h.dispatch(dispatch_message("m1", "build it", json!({"type": "start_immediately"})))
-        .unwrap();
+    h.dispatch(dispatch_message(
+        "m1",
+        "build it",
+        json!({"type": "start_immediately"}),
+    ))
+    .unwrap();
     let plan = h
         .dispatch(json!({"type": "run.interrupt", "commandId": "stop-1", "threadId": THREAD, "runId": run_id(1)}))
         .unwrap();
     assert_eq!(h.run_status(1), RunStatus::Interrupted);
     assert!(effect_types(&plan).is_empty());
-    assert_eq!(h.projection().attempts[0].status, RunAttemptStatus::Interrupted);
+    assert_eq!(
+        h.projection().attempts[0].status,
+        RunAttemptStatus::Interrupted
+    );
     assert_eq!(h.shell().status, ShellThreadStatus::Interrupted);
 }
 
@@ -302,7 +395,12 @@ fn interrupting_an_unknown_or_finished_run_is_rejected() {
 fn stop_with_hold_queue_keeps_queued_messages_until_the_queue_resumes() {
     let mut h = running_thread();
     h.caps.turns = queue_only_caps();
-    h.dispatch(dispatch_message("m2", "two", json!({"type": "queue_after_active"}))).unwrap();
+    h.dispatch(dispatch_message(
+        "m2",
+        "two",
+        json!({"type": "queue_after_active"}),
+    ))
+    .unwrap();
     let plan = h
         .dispatch(json!({"type": "thread.stop", "commandId": "stop", "threadId": THREAD}))
         .unwrap();
@@ -310,9 +408,14 @@ fn stop_with_hold_queue_keeps_queued_messages_until_the_queue_resumes() {
     assert_eq!(h.run(2).queue_held, Some(true));
 
     h.ingest(turn_ended(1, TurnOutcome::Interrupted)).unwrap();
-    assert_eq!(h.run_status(2), RunStatus::Queued, "a stopped thread does not drain its queue");
+    assert_eq!(
+        h.run_status(2),
+        RunStatus::Queued,
+        "a stopped thread does not drain its queue"
+    );
 
-    h.dispatch(json!({"type": "queue.resume", "commandId": "resume", "threadId": THREAD})).unwrap();
+    h.dispatch(json!({"type": "queue.resume", "commandId": "resume", "threadId": THREAD}))
+        .unwrap();
     assert_eq!(h.run_status(2), RunStatus::Starting);
 }
 
@@ -329,7 +432,12 @@ fn stopping_an_idle_thread_succeeds_without_events() {
 fn a_plain_interrupt_lets_the_queue_drain() {
     let mut h = running_thread();
     h.caps.turns = queue_only_caps();
-    h.dispatch(dispatch_message("m2", "two", json!({"type": "queue_after_active"}))).unwrap();
+    h.dispatch(dispatch_message(
+        "m2",
+        "two",
+        json!({"type": "queue_after_active"}),
+    ))
+    .unwrap();
     h.dispatch(json!({"type": "run.interrupt", "commandId": "stop", "threadId": THREAD, "runId": run_id(1)}))
         .unwrap();
     let plan = h.ingest(turn_ended(1, TurnOutcome::Interrupted)).unwrap();
@@ -342,20 +450,38 @@ fn steer_when_the_provider_can_steer_otherwise_queue() {
     // Explicit steer_active against a provider that steers.
     let mut h = running_thread();
     let plan = h
-        .dispatch(dispatch_message("m2", "use rust", json!({"type": "steer_active", "targetRunId": run_id(1)})))
+        .dispatch(dispatch_message(
+            "m2",
+            "use rust",
+            json!({"type": "steer_active", "targetRunId": run_id(1)}),
+        ))
         .unwrap();
     assert_eq!(event_types(&plan), ["message.updated", "turn-item.updated"]);
     assert_eq!(effect_types(&plan), ["provider-turn.steer"]);
-    let steer = h.turn_items().into_iter().find(|i| i.id.as_str() == "turn-item:message:m2").unwrap();
-    let TurnItemBody::UserMessage(user) = &steer.body else { panic!() };
+    let steer = h
+        .turn_items()
+        .into_iter()
+        .find(|i| i.id.as_str() == "turn-item:message:m2")
+        .unwrap();
+    let TurnItemBody::UserMessage(user) = &steer.body else {
+        panic!()
+    };
     assert_eq!(user.input_intent, InputIntent::Steer);
-    assert_eq!(h.projection().runs.len(), 1, "a steer joins the running turn");
+    assert_eq!(
+        h.projection().runs.len(),
+        1,
+        "a steer joins the running turn"
+    );
 
     // A provider that cannot steer takes the same message after the turn.
     let mut h = running_thread();
     h.caps.turns = queue_only_caps();
     let plan = h
-        .dispatch(dispatch_message("m2", "use rust", json!({"type": "steer_active", "targetRunId": run_id(1)})))
+        .dispatch(dispatch_message(
+            "m2",
+            "use rust",
+            json!({"type": "steer_active", "targetRunId": run_id(1)}),
+        ))
         .unwrap();
     assert_eq!(effect_types(&plan), Vec::<&str>::new());
     assert_eq!(h.run_status(2), RunStatus::Queued);
@@ -364,7 +490,11 @@ fn steer_when_the_provider_can_steer_otherwise_queue() {
     let mut h = running_thread();
     h.caps.turns = Default::default();
     let error = h
-        .dispatch(dispatch_message("m2", "use rust", json!({"type": "steer_active", "targetRunId": run_id(1)})))
+        .dispatch(dispatch_message(
+            "m2",
+            "use rust",
+            json!({"type": "steer_active", "targetRunId": run_id(1)}),
+        ))
         .unwrap_err();
     assert!(matches!(error, Rejection::Unsupported(_)));
 }
@@ -410,8 +540,12 @@ fn delivery_intent_auto_picks_steer_queue_or_start_from_the_runs_state() {
 #[test]
 fn a_slash_command_never_steers() {
     let mut h = running_thread();
-    h.dispatch(dispatch_message("m2", "/compact", json!({"type": "steer_active", "targetRunId": run_id(1)})))
-        .unwrap();
+    h.dispatch(dispatch_message(
+        "m2",
+        "/compact",
+        json!({"type": "steer_active", "targetRunId": run_id(1)}),
+    ))
+    .unwrap();
     assert_eq!(h.run_status(2), RunStatus::Queued);
 }
 
@@ -419,13 +553,24 @@ fn a_slash_command_never_steers() {
 fn a_user_send_releases_a_held_queue_and_an_idle_thread_starts_the_new_message_first() {
     let mut h = running_thread();
     h.caps.turns = queue_only_caps();
-    h.dispatch(dispatch_message("m2", "two", json!({"type": "queue_after_active"}))).unwrap();
-    h.dispatch(json!({"type": "thread.stop", "commandId": "stop", "threadId": THREAD})).unwrap();
+    h.dispatch(dispatch_message(
+        "m2",
+        "two",
+        json!({"type": "queue_after_active"}),
+    ))
+    .unwrap();
+    h.dispatch(json!({"type": "thread.stop", "commandId": "stop", "threadId": THREAD}))
+        .unwrap();
     h.ingest(turn_ended(1, TurnOutcome::Interrupted)).unwrap();
     assert_eq!(h.run(2).queue_held, Some(true));
 
     // The thread is idle, so the new message starts at once; the release lets run 2 follow it.
-    h.dispatch(dispatch_message("m3", "three", json!({"type": "start_immediately"}))).unwrap();
+    h.dispatch(dispatch_message(
+        "m3",
+        "three",
+        json!({"type": "start_immediately"}),
+    ))
+    .unwrap();
     assert_eq!(h.run_status(3), RunStatus::Starting);
     assert_eq!(h.run_status(2), RunStatus::Queued);
     assert_eq!(h.run(2).queue_held, Some(false));
@@ -444,16 +589,26 @@ fn explicit_queue_marks_the_run() {
 #[test]
 fn messages_to_an_archived_or_deleted_thread_are_rejected() {
     let mut h = Harness::with_thread();
-    h.dispatch(json!({"type": "thread.archive", "commandId": "a", "threadId": THREAD})).unwrap();
+    h.dispatch(json!({"type": "thread.archive", "commandId": "a", "threadId": THREAD}))
+        .unwrap();
     let error = h
-        .dispatch(dispatch_message("m1", "hi", json!({"type": "start_immediately"})))
+        .dispatch(dispatch_message(
+            "m1",
+            "hi",
+            json!({"type": "start_immediately"}),
+        ))
         .unwrap_err();
     assert!(matches!(error, Rejection::ThreadArchived(_)));
 
     let mut h = Harness::with_thread();
-    h.dispatch(json!({"type": "thread.delete", "commandId": "d", "threadId": THREAD})).unwrap();
+    h.dispatch(json!({"type": "thread.delete", "commandId": "d", "threadId": THREAD}))
+        .unwrap();
     let error = h
-        .dispatch(dispatch_message("m1", "hi", json!({"type": "start_immediately"})))
+        .dispatch(dispatch_message(
+            "m1",
+            "hi",
+            json!({"type": "start_immediately"}),
+        ))
         .unwrap_err();
     assert!(matches!(error, Rejection::ThreadDeleted(_)));
 }
@@ -461,9 +616,14 @@ fn messages_to_an_archived_or_deleted_thread_are_rejected() {
 #[test]
 fn a_message_ends_a_settled_threads_settlement() {
     let mut h = Harness::with_thread();
-    h.dispatch(json!({"type": "thread.settle", "commandId": "s", "threadId": THREAD})).unwrap();
+    h.dispatch(json!({"type": "thread.settle", "commandId": "s", "threadId": THREAD}))
+        .unwrap();
     let plan = h
-        .dispatch(dispatch_message("m1", "back again", json!({"type": "start_immediately"})))
+        .dispatch(dispatch_message(
+            "m1",
+            "back again",
+            json!({"type": "start_immediately"}),
+        ))
         .unwrap();
     assert!(event_types(&plan).contains(&"thread.unsettled"));
     assert_eq!(h.shell().settled_at, None);
@@ -484,7 +644,11 @@ fn a_thread_with_a_running_or_queued_run_cannot_be_settled() {
 #[test]
 fn a_title_seed_on_the_first_message_asks_for_a_generated_title() {
     let mut h = Harness::with_thread();
-    let mut first = dispatch_message("m1", "fix the build please", json!({"type": "start_immediately"}));
+    let mut first = dispatch_message(
+        "m1",
+        "fix the build please",
+        json!({"type": "start_immediately"}),
+    );
     first["titleSeed"] = json!("fix the build please");
     let plan = h.dispatch(first).unwrap();
     assert!(effect_types(&plan).contains(&"thread-title.generate"));
@@ -502,7 +666,10 @@ fn event_stream_replayed_into_a_fresh_projection_matches_the_decided_one() {
     let mut replay = None;
     for event in &h.events {
         if let EventBody::ThreadCreated(thread) = &event.body {
-            replay = Some(t3_domain::empty_projection((**thread).clone(), event.occurred_at));
+            replay = Some(t3_domain::empty_projection(
+                (**thread).clone(),
+                event.occurred_at,
+            ));
         }
         t3_domain::apply(replay.as_mut().unwrap(), event);
     }

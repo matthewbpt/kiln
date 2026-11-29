@@ -62,16 +62,46 @@ fn reject_unsupported(message: &MessageDispatch) -> Result<(), Rejection> {
     let unsupported = [
         (message.guest_message_id.is_some(), "guest messages"),
         (message.source_plan_ref.is_some(), "sourcePlanRef"),
-        (message.delegated_completion.is_some(), "delegated completion delivery"),
-        (message.restart_continuation_of_run_id.is_some(), "restart continuations"),
-        (message.manual_continuation_of_run_id.is_some(), "manual continuations"),
-        (message.usage_limit_continuation_of_run_id.is_some(), "usage-limit continuations"),
-        (message.steer_follow_up_of_run_id.is_some(), "steer follow-ups"),
-        (message.steer_follow_up_after_run_ordinal.is_some(), "steer follow-ups"),
-        (message.usage_limit_recovery_request_id.is_some(), "usage-limit recovery"),
-        (matches!(message.dispatch_mode, DispatchMode::DeferStart { .. }), "defer_start"),
-        (matches!(message.dispatch_mode, DispatchMode::RestartActive { .. }), "restart_active"),
-        (message.delivery_intent == Some(DeliveryIntent::Restart), "restart delivery"),
+        (
+            message.delegated_completion.is_some(),
+            "delegated completion delivery",
+        ),
+        (
+            message.restart_continuation_of_run_id.is_some(),
+            "restart continuations",
+        ),
+        (
+            message.manual_continuation_of_run_id.is_some(),
+            "manual continuations",
+        ),
+        (
+            message.usage_limit_continuation_of_run_id.is_some(),
+            "usage-limit continuations",
+        ),
+        (
+            message.steer_follow_up_of_run_id.is_some(),
+            "steer follow-ups",
+        ),
+        (
+            message.steer_follow_up_after_run_ordinal.is_some(),
+            "steer follow-ups",
+        ),
+        (
+            message.usage_limit_recovery_request_id.is_some(),
+            "usage-limit recovery",
+        ),
+        (
+            matches!(message.dispatch_mode, DispatchMode::DeferStart { .. }),
+            "defer_start",
+        ),
+        (
+            matches!(message.dispatch_mode, DispatchMode::RestartActive { .. }),
+            "restart_active",
+        ),
+        (
+            message.delivery_intent == Some(DeliveryIntent::Restart),
+            "restart delivery",
+        ),
     ];
     match unsupported.iter().find(|(present, _)| *present) {
         Some((_, what)) => Err(Rejection::Unsupported(format!("message.dispatch {what}"))),
@@ -194,7 +224,10 @@ fn prelude(ctx: &mut Ctx, message: &MessageDispatch) {
     }
 
     if !maintenance && seeds_untitled_thread(&ctx.projection, message) {
-        let seed = message.title_seed.clone().expect("checked by seeds_untitled_thread");
+        let seed = message
+            .title_seed
+            .clone()
+            .expect("checked by seeds_untitled_thread");
         let command_id = message.command_id.clone();
         ctx.mutate_thread(ThreadChange::MetadataUpdated, |thread| {
             thread.title = seed;
@@ -271,7 +304,11 @@ fn start_or_queue(ctx: &mut Ctx, message: &MessageDispatch) -> Result<(), Reject
     let Some(behind) = queue_behind else {
         // Nothing in the way: the run starts now.
         let model = message.model_selection.clone().unwrap_or(thread_selection);
-        let reusable = if fresh { None } else { active_provider_thread(&ctx.projection) };
+        let reusable = if fresh {
+            None
+        } else {
+            active_provider_thread(&ctx.projection)
+        };
         let provider_thread = match reusable {
             Some(existing) => ProviderThread {
                 provider_session_id: existing
@@ -317,7 +354,10 @@ fn start_or_queue(ctx: &mut Ctx, message: &MessageDispatch) -> Result<(), Reject
             },
             EventBody::ProviderThreadUpdated(Box::new(provider_thread)),
         );
-        ctx.emit(run_meta.clone(), EventBody::RunCreated(Box::new(run.clone())));
+        ctx.emit(
+            run_meta.clone(),
+            EventBody::RunCreated(Box::new(run.clone())),
+        );
         ctx.emit(run_meta.clone(), EventBody::RunAttemptCreated(attempt));
         ctx.emit(run_meta.clone(), EventBody::NodeUpdated(node));
         ensure_root_scope(ctx, &run, &run_meta);
@@ -363,7 +403,12 @@ fn start_or_queue(ctx: &mut Ctx, message: &MessageDispatch) -> Result<(), Reject
         let existing = active_provider_thread(&ctx.projection)
             .map(|thread| thread.id.clone())
             .or_else(|| behind.provider_thread_id.clone())
-            .filter(|id| ctx.projection.provider_threads.iter().any(|pt| &pt.id == id))
+            .filter(|id| {
+                ctx.projection
+                    .provider_threads
+                    .iter()
+                    .any(|pt| &pt.id == id)
+            })
             .ok_or_else(|| {
                 Rejection::Invalid(format!(
                     "Active run {} has no provider thread for queued dispatch.",
@@ -399,7 +444,13 @@ fn start_or_queue(ctx: &mut Ctx, message: &MessageDispatch) -> Result<(), Reject
     let run_meta = Meta::run(&run);
     let attempt = new_attempt(&run, &ids);
     let node = new_root_node(&run, &ids, root_scope_id(&ctx.projection));
-    let chat = new_message(&ctx.projection, &run, message, follows_thread_selection, now);
+    let chat = new_message(
+        &ctx.projection,
+        &run,
+        message,
+        follows_thread_selection,
+        now,
+    );
 
     if let Some(placeholder) = new_thread {
         ctx.emit(
@@ -411,7 +462,10 @@ fn start_or_queue(ctx: &mut Ctx, message: &MessageDispatch) -> Result<(), Reject
             EventBody::ProviderThreadUpdated(Box::new(placeholder)),
         );
     }
-    ctx.emit(run_meta.clone(), EventBody::RunCreated(Box::new(run.clone())));
+    ctx.emit(
+        run_meta.clone(),
+        EventBody::RunCreated(Box::new(run.clone())),
+    );
     ctx.emit(run_meta.clone(), EventBody::RunAttemptCreated(attempt));
     ctx.emit(run_meta.clone(), EventBody::NodeUpdated(node));
     ensure_root_scope(ctx, &run, &run_meta);
@@ -426,13 +480,21 @@ pub(crate) fn provider_turn_start_id(command_id: &CommandId, run_id: &RunId) -> 
 /// The thread's provider thread, once a real conversation owns it.
 fn active_provider_thread(projection: &ThreadProjection) -> Option<&ProviderThread> {
     let id = projection.thread.active_provider_thread_id.as_ref()?;
-    projection.provider_threads.iter().find(|thread| &thread.id == id)
+    projection
+        .provider_threads
+        .iter()
+        .find(|thread| &thread.id == id)
 }
 
 /// Every run of a thread shares one root checkpoint scope; the first run creates it.
 fn ensure_root_scope(ctx: &mut Ctx, run: &Run, meta: &Meta) {
     let id = root_scope_id(&ctx.projection);
-    if ctx.projection.checkpoint_scopes.iter().any(|scope| scope.id == id) {
+    if ctx
+        .projection
+        .checkpoint_scopes
+        .iter()
+        .any(|scope| scope.id == id)
+    {
         return;
     }
     let cwd = ctx
@@ -497,7 +559,10 @@ fn steer(ctx: &mut Ctx, message: &MessageDispatch, target_id: &RunId) -> Result<
         .ok_or_else(|| {
             Rejection::Invalid(format!(
                 "Provider thread {} has no active provider session for steering.",
-                target.provider_thread_id.as_ref().map_or("", |id| id.as_str())
+                target
+                    .provider_thread_id
+                    .as_ref()
+                    .map_or("", |id| id.as_str())
             ))
         })?;
     let turn = running_turn(projection, &target).cloned().ok_or_else(|| {

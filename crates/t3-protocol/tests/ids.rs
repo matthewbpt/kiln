@@ -155,3 +155,12 @@ fn a_native_subagent_thread_maps_to_an_app_thread() {
         "thread:provider:claudeAgent:native-thread:provider-thread%3Aprovider%3AclaudeAgent%3Anative-thread%3Apending%253Arun%253Athread%253A35bed2b5-5a61-4fc0-9b02-7fff2942fe0a%253Aordinal%253A1%3Aab14e8153b756e342"
     );
 }
+
+#[test]
+fn run_signal_turn_item_nests_the_run_id() {
+    let run = RunId::from("run:thread:7f5228cc-4e29-4983-b4e6-fb4d7b5e85dd:ordinal:1");
+    assert_eq!(
+        ids::run_signal_turn_item(&run, "interrupt-request").as_str(),
+        "turn-item:run:run%3Athread%3A7f5228cc-4e29-4983-b4e6-fb4d7b5e85dd%3Aordinal%3A1:signal:interrupt-request"
+    );
+}

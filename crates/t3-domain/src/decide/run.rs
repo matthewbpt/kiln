@@ -4,16 +4,16 @@
 use t3_protocol::ids::{RunId, run_signal_turn_item};
 use t3_protocol::orchestration::{
     ApprovalDecision, Command, EventBody, ItemStatus, KnownTurnItem, NodeStatus,
-    ProviderTurnStatus, ResponseCapability, Run, RunAttemptStatus, RunStatus, RuntimeRequestKind,
-    RuntimeRequestStatus, ThreadChange, TurnItem, TurnItemBody, RunInterruptRequestItem,
-    RunInterruptResultItem,
+    ProviderTurnStatus, ResponseCapability, Run, RunAttemptStatus, RunInterruptRequestItem,
+    RunInterruptResultItem, RunStatus, RuntimeRequestKind, RuntimeRequestStatus, ThreadChange,
+    TurnItem, TurnItemBody,
 };
 
+use crate::Rejection;
 use crate::ctx::{Ctx, Meta};
 use crate::effect::Effect;
 use crate::query::{is_active, next_turn_item_ordinal};
 use crate::rejection::request_status_name;
-use crate::Rejection;
 
 /// What the transcript says when a user stops a run.
 const USER_STOP_REASON: &str = "Stopped by user";
@@ -122,7 +122,10 @@ pub(super) fn interrupt(
             ctx.emit(meta, EventBody::RunUpdated(Box::new(ended)));
             ctx.cancel_unsettled(
                 vec!["provider-turn.start", "provider-turn.restart"],
-                format!("Run {} was interrupted before its provider turn started.", run.id),
+                format!(
+                    "Run {} was interrupted before its provider turn started.",
+                    run.id
+                ),
             );
             if hold_queue {
                 super::queue::hold_queue(ctx);
@@ -243,7 +246,11 @@ pub(super) fn interrupt_active_turns(ctx: &mut Ctx) {
                 .provider_threads
                 .iter()
                 .find(|pt| Some(&pt.id) == run.provider_thread_id.as_ref())?;
-            Some((thread.provider_session_id.clone()?, thread.id.clone(), turn.id.clone()))
+            Some((
+                thread.provider_session_id.clone()?,
+                thread.id.clone(),
+                turn.id.clone(),
+            ))
         })
         .collect();
     for (session, thread, turn) in turns {
@@ -299,14 +306,13 @@ pub(super) fn respond(ctx: &mut Ctx, command: &Command) -> Result<(), Rejection>
             provider_session_id,
             supports_feedback,
         } => {
-            if let Some(feedback) = feedback {
-                if supports_feedback != &Some(true)
+            if feedback.as_ref().is_some_and(|feedback| {
+                supports_feedback != &Some(true)
                     || request.kind == RuntimeRequestKind::UserInput
                     || *decision != Some(ApprovalDecision::Decline)
                     || feedback.trim().is_empty()
-                {
-                    return Err(Rejection::InvalidFeedback);
-                }
+            }) {
+                return Err(Rejection::InvalidFeedback);
             }
             provider_session_id.clone()
         }
@@ -361,12 +367,11 @@ pub(super) fn respond(ctx: &mut Ctx, command: &Command) -> Result<(), Rejection>
     }
     if let Some(mut item) = item {
         if let (TurnItemBody::UserInputRequest(body), Some(answers)) = (&mut item.body, answers) {
-            let texts: serde_json::Map<String, serde_json::Value> = match &body.questions[..] {
-                questions => questions
-                    .iter()
-                    .map(|q| (q.id.clone(), serde_json::Value::String(q.question.clone())))
-                    .collect(),
-            };
+            let texts: serde_json::Map<String, serde_json::Value> = body
+                .questions
+                .iter()
+                .map(|q| (q.id.clone(), serde_json::Value::String(q.question.clone())))
+                .collect();
             body.question_answer = Some(serde_json::json!({
                 "requestId": request_id,
                 "answers": answers,

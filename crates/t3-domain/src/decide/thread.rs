@@ -4,9 +4,9 @@
 use serde_json::json;
 use t3_protocol::ids::RunId;
 use t3_protocol::orchestration::{
-    Actor, AppThread, Command, EventBody, InteractionMode, ModelSelection, RunStatus, RuntimeMode,
-    RuntimeRequestKind, RuntimeRequestStatus, ResponseCapability, SettledOverride, ThreadChange,
-    ThreadLineage, ThreadProjection, ThreadVisit, TitleRegeneration,
+    Actor, AppThread, Command, EventBody, InteractionMode, ModelSelection, ResponseCapability,
+    RunStatus, RuntimeMode, RuntimeRequestKind, RuntimeRequestStatus, SettledOverride,
+    ThreadChange, ThreadLineage, ThreadProjection, ThreadVisit, TitleRegeneration,
 };
 use t3_protocol::time::Timestamp;
 
@@ -50,10 +50,14 @@ pub(super) fn create(
         return Err(Rejection::ThreadAlreadyExists(thread_id.clone()));
     }
     if imported_native_thread.is_some() {
-        return Err(Rejection::Unsupported("thread.create importedNativeThread".into()));
+        return Err(Rejection::Unsupported(
+            "thread.create importedNativeThread".into(),
+        ));
     }
     if initial_message.is_some() {
-        return Err(Rejection::Unsupported("thread.create initialMessage".into()));
+        return Err(Rejection::Unsupported(
+            "thread.create initialMessage".into(),
+        ));
     }
     let thread = AppThread {
         created_by: *created_by,
@@ -143,7 +147,9 @@ pub(super) fn archive(ctx: &mut Ctx) -> Result<(), Rejection> {
 
 pub(super) fn unarchive(ctx: &mut Ctx) -> Result<(), Rejection> {
     if ctx.projection.thread.archived_at.is_none() {
-        return Err(Rejection::ThreadNotArchived(ctx.projection.thread.id.clone()));
+        return Err(Rejection::ThreadNotArchived(
+            ctx.projection.thread.id.clone(),
+        ));
     }
     let now = ctx.now;
     ctx.mutate_thread(ThreadChange::Unarchived, |thread| {
@@ -233,7 +239,8 @@ pub(super) fn settle(
         let already_settled = thread.settled_override == Some(Some(SettledOverride::Settled))
             && thread.settled_at.flatten().is_some()
             && !was_pinned;
-        let had_snooze = thread.snoozed_until.flatten().is_some() || thread.snoozed_at.flatten().is_some();
+        let had_snooze =
+            thread.snoozed_until.flatten().is_some() || thread.snoozed_at.flatten().is_some();
         thread.settled_override = Some(Some(SettledOverride::Settled));
         thread.settled_at = if already_settled {
             thread.settled_at
@@ -261,9 +268,11 @@ pub(super) fn unsettle(
     let restored = match restore_unsettled_at {
         None => None,
         Some(None) => Some(None),
-        Some(Some(text)) => Some(Some(text.parse::<Timestamp>().map_err(|_| {
-            Rejection::Invalid(format!("{text} is not a valid timestamp."))
-        })?)),
+        Some(Some(text)) => {
+            Some(Some(text.parse::<Timestamp>().map_err(|_| {
+                Rejection::Invalid(format!("{text} is not a valid timestamp."))
+            })?))
+        }
     };
     let now = ctx.now;
     ctx.mutate_thread(ThreadChange::Unsettled, |thread| {
@@ -390,7 +399,9 @@ pub(super) fn metadata_update(ctx: &mut Ctx, command: &Command) -> Result<(), Re
         unreachable!("metadata_update is called for thread.metadata.update");
     };
     if continuation.is_some() {
-        return Err(Rejection::Unsupported("thread.metadata.update continuation".into()));
+        return Err(Rejection::Unsupported(
+            "thread.metadata.update continuation".into(),
+        ));
     }
     if limit_recovery.is_some() || linked_pull_request.is_some() {
         return Err(Rejection::Unsupported(

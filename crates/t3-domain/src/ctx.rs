@@ -13,7 +13,7 @@ use t3_protocol::time::Timestamp;
 use crate::effect::{Effect, PendingEffect};
 use crate::ids::IdSource;
 use crate::projection::apply;
-use crate::{Caps, CancelUnsettled, Plan};
+use crate::{CancelUnsettled, Caps, Plan};
 
 /// Who caused the events: a command, or a provider adapter (no command, no receipt).
 #[derive(Clone, Debug)]

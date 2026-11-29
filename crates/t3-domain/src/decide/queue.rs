@@ -3,17 +3,18 @@
 
 use t3_protocol::ids::{CommandId, RunId};
 use t3_protocol::orchestration::{
-    Command, EventBody, InputIntent, ProviderThread, Run, RunAttemptStatus, RunStatus,
-    ThreadProjection, TurnItem, TurnItemBody, NodeStatus,
+    Command, EventBody, InputIntent, NodeStatus, ProviderThread, Run, RunAttemptStatus, RunStatus,
+    ThreadProjection, TurnItem, TurnItemBody,
 };
 
+use crate::Rejection;
 use crate::build::user_turn_item;
 use crate::ctx::{Ctx, Meta};
 use crate::effect::Effect;
 use crate::query::{
-    blocking_run, next_queued_run, next_run_ordinal, next_turn_item_ordinal, queued_in_delivery_order,
+    blocking_run, next_queued_run, next_run_ordinal, next_turn_item_ordinal,
+    queued_in_delivery_order,
 };
-use crate::Rejection;
 
 /// Starts the head of the queue if the thread is free. Called whenever something that could
 /// have been in the way ends or is released.
@@ -74,7 +75,12 @@ fn start_queued_run(ctx: &mut Ctx, queued: Run) {
     let Some(provider_thread) = queued
         .provider_thread_id
         .as_ref()
-        .and_then(|id| ctx.projection.provider_threads.iter().find(|pt| &pt.id == id))
+        .and_then(|id| {
+            ctx.projection
+                .provider_threads
+                .iter()
+                .find(|pt| &pt.id == id)
+        })
         .cloned()
     else {
         return;
@@ -145,15 +151,24 @@ fn start_queued_run(ctx: &mut Ctx, queued: Run) {
     ctx.enqueue_as(
         Some(command_id.clone()),
         super::message::provider_turn_start_id(&command_id, &starting.id),
-        Effect::ProviderTurnStart { run_id: starting.id },
+        Effect::ProviderTurnStart {
+            run_id: starting.id,
+        },
     );
 }
 
 fn has_user_item(projection: &ThreadProjection, run: &Run) -> bool {
-    projection.turn_items.iter().filter_map(TurnItem::known).any(|item| {
-        item.run_id.as_ref() == Some(&run.id)
-            && matches!(item.body, TurnItemBody::UserMessage(_) | TurnItemBody::Notification(_))
-    })
+    projection
+        .turn_items
+        .iter()
+        .filter_map(TurnItem::known)
+        .any(|item| {
+            item.run_id.as_ref() == Some(&run.id)
+                && matches!(
+                    item.body,
+                    TurnItemBody::UserMessage(_) | TurnItemBody::Notification(_)
+                )
+        })
 }
 
 fn require_active_thread(ctx: &Ctx) -> Result<(), Rejection> {
@@ -294,7 +309,9 @@ pub(super) fn edit(ctx: &mut Ctx, command: &Command) -> Result<(), Rejection> {
         .as_ref()
         .is_some_and(|selection| selection.instance_id != run.provider_instance_id)
     {
-        return Err(Rejection::Unsupported("moving a queued run to another provider".into()));
+        return Err(Rejection::Unsupported(
+            "moving a queued run to another provider".into(),
+        ));
     }
     let now = ctx.now;
     let meta = Meta::run(&run);

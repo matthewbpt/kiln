@@ -35,10 +35,9 @@ pub fn thread_shell(projection: &ThreadProjection) -> ThreadShell {
         .max_by_key(|run| run.ordinal);
 
     let user_messages = || {
-        projection
-            .messages
-            .iter()
-            .filter(|message| message.role == MessageRole::User && message.idle_compaction.is_none())
+        projection.messages.iter().filter(|message| {
+            message.role == MessageRole::User && message.idle_compaction.is_none()
+        })
     };
     let latest_user_message_at = user_messages().map(|message| message.updated_at).max();
     let latest_user_authored_message_at = user_messages()
@@ -78,10 +77,14 @@ pub fn thread_shell(projection: &ThreadProjection) -> ThreadShell {
         latest_run_started_at: Some(latest_run.and_then(|run| run.started_at)),
         latest_run_completed_at: Some(latest_run.and_then(|run| run.completed_at)),
         latest_run_stop_requested: Some(latest_run.is_some_and(|run| {
-            projection.turn_items.iter().filter_map(|i| i.known()).any(|item| {
-                item.run_id.as_ref() == Some(&run.id)
-                    && matches!(item.body, TurnItemBody::RunInterruptRequest(_))
-            })
+            projection
+                .turn_items
+                .iter()
+                .filter_map(|i| i.known())
+                .any(|item| {
+                    item.run_id.as_ref() == Some(&run.id)
+                        && matches!(item.body, TurnItemBody::RunInterruptRequest(_))
+                })
         })),
         latest_run_background_wake: Some(false),
         active_run_id: active_run.map(|run| run.id.clone()),
@@ -115,7 +118,11 @@ pub fn thread_shell(projection: &ThreadProjection) -> ThreadShell {
                 .find(|pt| Some(&pt.id) == thread.active_provider_thread_id.as_ref())
                 .and_then(|pt| pt.goal.clone().flatten()),
         ),
-        item_count: projection.turn_items.iter().filter(|i| i.known().is_some()).count() as u64,
+        item_count: projection
+            .turn_items
+            .iter()
+            .filter(|i| i.known().is_some())
+            .count() as u64,
         visible_item_count: projection.visible_turn_items.len() as u64,
         created_at: thread.created_at,
         updated_at: thread.updated_at,
@@ -176,7 +183,10 @@ fn pending_request_summary(requests: &[RuntimeRequest]) -> Option<PendingRuntime
         id: request.id.clone(),
         kind: request.kind,
         created_at: request.created_at,
-        blocking: Some(!matches!(request.response_capability, ResponseCapability::Message)),
+        blocking: Some(!matches!(
+            request.response_capability,
+            ResponseCapability::Message
+        )),
         user_only: None,
     })
 }
@@ -235,7 +245,8 @@ fn usage_limit_run_presented_as_latest<'a>(
     projection: &'a ThreadProjection,
     session_error: Option<&str>,
 ) -> Option<&'a Run> {
-    let blocked = latest_executed_run(&projection.runs).filter(|run| run.status == RunStatus::Failed)?;
+    let blocked =
+        latest_executed_run(&projection.runs).filter(|run| run.status == RunStatus::Failed)?;
     let failure = latest_root_provider_failure(projection, Some(blocked));
     let (_, class, _, _) = error_summary(failure, session_error);
     if class != Some(ProviderFailureClass::UsageLimit) {
@@ -257,7 +268,8 @@ type ErrorSummary = (
 
 /// `threadErrorSummary`: (`lastError`, class, code, `usageLimitResetAt`).
 fn error_summary(failure: Option<&ProviderFailure>, session_error: Option<&str>) -> ErrorSummary {
-    let current = failure.filter(|failure| session_error.is_none_or(|error| error == failure.message));
+    let current =
+        failure.filter(|failure| session_error.is_none_or(|error| error == failure.message));
     (
         session_error
             .map(str::to_owned)

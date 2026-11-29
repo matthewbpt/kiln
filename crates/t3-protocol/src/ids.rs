@@ -137,7 +137,10 @@ pub fn root_node(run_id: &RunId) -> NodeId {
 /// A turn item that marks a signal on a run, such as `interrupt-request` or `interrupt-result`
 /// (`runSignalTurnItem`).
 pub fn run_signal_turn_item(run_id: &RunId, signal: &str) -> TurnItemId {
-    TurnItemId(join("turn-item", &["run", run_id.as_str(), "signal", signal]))
+    TurnItemId(join(
+        "turn-item",
+        &["run", run_id.as_str(), "signal", signal],
+    ))
 }
 
 /// The `user_message` turn item of a client-generated message id.

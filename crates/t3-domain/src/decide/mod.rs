@@ -33,8 +33,8 @@ pub fn decide(
     if let Command::ThreadCreate { .. } = command {
         return thread::create(command, thread, caps, now, ids);
     }
-    let (command_id, thread_id) = target(command)
-        .ok_or_else(|| Rejection::Unsupported(command.command_type().to_owned()))?;
+    let (command_id, thread_id) =
+        target(command).ok_or_else(|| Rejection::Unsupported(command.command_type().to_owned()))?;
     let projection = thread.ok_or_else(|| Rejection::ThreadNotFound(thread_id.clone()))?;
     if projection.thread.deleted_at.is_some() {
         // Stopping a deleted thread is a no-op, not an error.
@@ -68,9 +68,7 @@ pub fn decide(
         Command::ThreadPin { order_key, .. } => thread::pin(&mut ctx, order_key.as_deref())?,
         Command::ThreadUnpin { .. } => thread::unpin(&mut ctx)?,
         Command::ThreadVisit {
-            visited_at,
-            opened,
-            ..
+            visited_at, opened, ..
         } => thread::visit(&mut ctx, visited_at, opened.unwrap_or(false))?,
         Command::ThreadMetadataUpdate { .. } => thread::metadata_update(&mut ctx, command)?,
         Command::ThreadRuntimeModeSet { runtime_mode, .. } => {
@@ -88,7 +86,12 @@ pub fn decide(
             reason,
             hold_queue,
             ..
-        } => run::interrupt(&mut ctx, run_id, reason.as_deref(), hold_queue.unwrap_or(false))?,
+        } => run::interrupt(
+            &mut ctx,
+            run_id,
+            reason.as_deref(),
+            hold_queue.unwrap_or(false),
+        )?,
         Command::ThreadStop { reason, .. } => run::stop(&mut ctx, reason.as_deref())?,
         Command::RuntimeRequestRespond { .. } => run::respond(&mut ctx, command)?,
         Command::QueuedRunCancel { run_id, .. } => queue::cancel(&mut ctx, run_id)?,
@@ -103,10 +106,7 @@ pub fn decide(
 /// The idempotency key and thread of the commands this build decides.
 fn target(
     command: &Command,
-) -> Option<(
-    &t3_protocol::ids::CommandId,
-    &t3_protocol::ids::ThreadId,
-)> {
+) -> Option<(&t3_protocol::ids::CommandId, &t3_protocol::ids::ThreadId)> {
     use Command::*;
     match command {
         ThreadArchive {

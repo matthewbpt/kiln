@@ -10,9 +10,9 @@ use t3_protocol::ids::{
 use t3_protocol::orchestration::{
     Checkpoint, CheckpointItem, ConversationMessage, ErrorItem, EventBody, ExecutionNode,
     ItemStatus, KnownTurnItem, NodeKind, NodeStatus, ProviderFailure, ProviderFailureClass,
-    ProviderRef, ProviderSession, ProviderThreadStatus, ProviderTurn, ProviderTurnStatus,
-    Run, RunAttemptStatus, RunInterruptResultItem, RunStatus, RuntimeRequest,
-    RuntimeRequestStatus, StartedModes, ThreadProjection, TurnItem, TurnItemBody,
+    ProviderRef, ProviderSession, ProviderThreadStatus, ProviderTurn, ProviderTurnStatus, Run,
+    RunAttemptStatus, RunInterruptResultItem, RunStatus, RuntimeRequest, RuntimeRequestStatus,
+    StartedModes, ThreadProjection, TurnItem, TurnItemBody,
 };
 use t3_protocol::time::Timestamp;
 
@@ -43,7 +43,10 @@ pub enum ProviderInput {
     /// The turn ended.
     TurnCompleted { run_id: RunId, outcome: TurnOutcome },
     /// The `checkpoint.capture` effect landed a checkpoint for a finished run.
-    CheckpointCaptured { run_id: RunId, checkpoint: Checkpoint },
+    CheckpointCaptured {
+        run_id: RunId,
+        checkpoint: Checkpoint,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -127,9 +130,7 @@ fn turn_started(ctx: &mut Ctx, started: &TurnStarted) -> Result<(), Rejection> {
         .as_ref()
         .and_then(|id| projection.provider_threads.iter().find(|pt| &pt.id == id))
         .cloned()
-        .ok_or_else(|| {
-            Rejection::Invalid(format!("Run {} has no provider thread.", run.id))
-        })?;
+        .ok_or_else(|| Rejection::Invalid(format!("Run {} has no provider thread.", run.id)))?;
     let attempt = run
         .active_attempt_id
         .as_ref()
@@ -152,10 +153,12 @@ fn turn_started(ctx: &mut Ctx, started: &TurnStarted) -> Result<(), Rejection> {
         runtime_mode: projection.thread.runtime_mode,
         interaction_mode: projection.thread.interaction_mode,
     };
-    let known_session = started
-        .provider_session
-        .as_ref()
-        .is_some_and(|session| projection.provider_sessions.iter().any(|s| s.id == session.id));
+    let known_session = started.provider_session.as_ref().is_some_and(|session| {
+        projection
+            .provider_sessions
+            .iter()
+            .any(|s| s.id == session.id)
+    });
 
     if let Some(session) = &started.provider_session {
         provider_thread.provider_session_id = Some(session.id.clone());
@@ -173,7 +176,10 @@ fn turn_started(ctx: &mut Ctx, started: &TurnStarted) -> Result<(), Rejection> {
         .or(provider_thread.native_thread_ref);
     provider_thread.updated_at = now;
     let provider_thread_id = provider_thread.id.clone();
-    ctx.emit(meta.clone(), EventBody::ProviderThreadUpdated(Box::new(provider_thread)));
+    ctx.emit(
+        meta.clone(),
+        EventBody::ProviderThreadUpdated(Box::new(provider_thread)),
+    );
 
     if let Some(mut attempt) = attempt {
         attempt.status = RunAttemptStatus::Running;
@@ -197,7 +203,10 @@ fn turn_started(ctx: &mut Ctx, started: &TurnStarted) -> Result<(), Rejection> {
         EventBody::ProviderTurnUpdated(Box::new(ProviderTurn {
             id: started.provider_turn_id.clone(),
             provider_thread_id,
-            node_id: run.root_node_id.clone().expect("a started run has a root node"),
+            node_id: run
+                .root_node_id
+                .clone()
+                .expect("a started run has a root node"),
             run_attempt_id: run.active_attempt_id.clone(),
             native_turn_ref: started.native_turn_ref.clone(),
             native_thread_ref: None,
@@ -222,7 +231,9 @@ fn item_updated(
 ) -> Result<(), Rejection> {
     let run = find_run(ctx, run_id)?;
     let TurnItem::Known(known) = item else {
-        return Err(Rejection::Invalid("Unknown turn item types cannot be written.".into()));
+        return Err(Rejection::Invalid(
+            "Unknown turn item types cannot be written.".into(),
+        ));
     };
     let mut known = (**known).clone();
     let existing = ctx
@@ -242,7 +253,10 @@ fn item_updated(
     }
     let meta = provider_meta(ctx, &run);
     if let Some(message) = message {
-        ctx.emit(meta.clone(), EventBody::MessageUpdated(Box::new(message.clone())));
+        ctx.emit(
+            meta.clone(),
+            EventBody::MessageUpdated(Box::new(message.clone())),
+        );
     }
     ctx.emit(meta, EventBody::TurnItemUpdated(known.into()));
     Ok(())
@@ -279,7 +293,10 @@ fn request_opened(
     };
     let now = ctx.now;
     let meta = provider_meta(ctx, &run).node(request.node_id.clone());
-    let root = run.root_node_id.clone().expect("an active run has a root node");
+    let root = run
+        .root_node_id
+        .clone()
+        .expect("an active run has a root node");
     let node = ExecutionNode {
         id: request.node_id.clone(),
         thread_id: run.thread_id.clone(),
@@ -319,7 +336,10 @@ fn request_opened(
         updated_at: now,
         body: body.clone(),
     };
-    ctx.emit(meta.clone(), EventBody::RuntimeRequestUpdated(request.clone()));
+    ctx.emit(
+        meta.clone(),
+        EventBody::RuntimeRequestUpdated(request.clone()),
+    );
     ctx.emit(meta.clone(), EventBody::NodeUpdated(node));
     ctx.emit(meta, EventBody::TurnItemUpdated(item.into()));
     Ok(())
@@ -385,7 +405,10 @@ fn turn_completed(ctx: &mut Ctx, run_id: &RunId, outcome: &TurnOutcome) -> Resul
     let end = ending(outcome);
     let now = ctx.now;
     let meta = provider_meta(ctx, &run);
-    let root_id = run.root_node_id.clone().expect("an active run has a root node");
+    let root_id = run
+        .root_node_id
+        .clone()
+        .expect("an active run has a root node");
 
     // The provider turn, if one began.
     if let Some(mut turn) = running_turn(&ctx.projection, &run).cloned() {
@@ -523,8 +546,15 @@ fn turn_completed(ctx: &mut Ctx, run_id: &RunId, outcome: &TurnOutcome) -> Resul
         attempt.completed_at = Some(now);
         ctx.emit(meta.clone(), EventBody::RunAttemptUpdated(attempt));
     }
-    let root = ctx.projection.nodes.iter().find(|n| n.id == root_id).cloned();
-    let scope_id = root.as_ref().and_then(|node| node.checkpoint_scope_id.clone());
+    let root = ctx
+        .projection
+        .nodes
+        .iter()
+        .find(|n| n.id == root_id)
+        .cloned();
+    let scope_id = root
+        .as_ref()
+        .and_then(|node| node.checkpoint_scope_id.clone());
     if let Some(mut root) = root {
         root.status = end.node;
         root.completed_at = Some(now);
@@ -553,10 +583,9 @@ fn turn_completed(ctx: &mut Ctx, run_id: &RunId, outcome: &TurnOutcome) -> Resul
         );
     }
     // A failure holds waiting work for a person, whatever the provider's class of error.
-    if let TurnOutcome::Failed(failure) = outcome {
-        if failure.class != ProviderFailureClass::ValidationError {
-            crate::decide::hold_queue(ctx);
-        }
+    if matches!(outcome, TurnOutcome::Failed(failure) if failure.class != ProviderFailureClass::ValidationError)
+    {
+        crate::decide::hold_queue(ctx);
     }
     crate::decide::start_next_queued(ctx);
     Ok(())
@@ -601,7 +630,10 @@ fn checkpoint_captured(
             files_omitted: None,
         }),
     };
-    ctx.emit(meta.clone(), EventBody::CheckpointCaptured(checkpoint.clone()));
+    ctx.emit(
+        meta.clone(),
+        EventBody::CheckpointCaptured(checkpoint.clone()),
+    );
     ctx.emit(meta.clone(), EventBody::TurnItemUpdated(item.into()));
     let mut stamped = run;
     stamped.checkpoint_id = Some(checkpoint.id.clone());

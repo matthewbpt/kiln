@@ -6,9 +6,7 @@ mod support;
 use serde_json::json;
 use support::*;
 use t3_domain::Rejection;
-use t3_protocol::orchestration::{
-    EventBody, SettledOverride, ShellThreadStatus, ThreadChange,
-};
+use t3_protocol::orchestration::{EventBody, SettledOverride, ShellThreadStatus, ThreadChange};
 
 fn cmd(kind: &str, extra: serde_json::Value) -> serde_json::Value {
     let mut command = json!({"type": kind, "commandId": format!("cmd-{kind}"), "threadId": THREAD});
@@ -49,7 +47,8 @@ fn created_thread_round_trips_through_the_wire_encoding() {
         .dispatch(fixture_command("thread.create", json!({})))
         .unwrap();
     let json = serde_json::to_value(&plan.events[0]).unwrap();
-    let back: t3_protocol::orchestration::DomainEvent = serde_json::from_value(json.clone()).unwrap();
+    let back: t3_protocol::orchestration::DomainEvent =
+        serde_json::from_value(json.clone()).unwrap();
     assert_eq!(back, plan.events[0]);
     assert_eq!(json["type"], "thread.created");
     assert_eq!(json["payload"]["settledOverride"], serde_json::Value::Null);
@@ -60,7 +59,10 @@ fn created_thread_round_trips_through_the_wire_encoding() {
 fn creating_an_existing_thread_is_rejected() {
     let mut h = Harness::with_thread();
     let error = h
-        .dispatch(fixture_command("thread.create", json!({"commandId": "again"})))
+        .dispatch(fixture_command(
+            "thread.create",
+            json!({"commandId": "again"}),
+        ))
         .unwrap_err();
     assert!(matches!(error, Rejection::ThreadAlreadyExists(_)));
 }
@@ -121,7 +123,8 @@ fn settle_then_unsettle_moves_the_override_and_pin_promotes_a_settled_thread() {
     assert_eq!(shell.settled_at, None);
     assert!(shell.pinned_at.flatten().is_some());
 
-    h.dispatch(cmd("thread.unsettle", json!({"reason": "user"}))).unwrap();
+    h.dispatch(cmd("thread.unsettle", json!({"reason": "user"})))
+        .unwrap();
     assert_eq!(h.shell().settled_override, Some(SettledOverride::Active));
 }
 
@@ -140,13 +143,19 @@ fn visit_records_read_state_only_and_ignores_a_stale_visit() {
     let mut h = Harness::with_thread();
     let at = h.now().to_string();
     let plan = h
-        .dispatch(cmd("thread.visit", json!({"visitedAt": at, "opened": true})))
+        .dispatch(cmd(
+            "thread.visit",
+            json!({"visitedAt": at, "opened": true}),
+        ))
         .unwrap();
     assert_eq!(event_types(&plan), ["thread.visit-recorded"]);
     let json = serde_json::to_value(&plan.events[0]).unwrap();
     assert_eq!(json["payload"]["opens"]["score"], 1);
     assert_eq!(json["payload"]["lastVisitedAt"], at.as_str());
-    assert!(json["payload"].get("title").is_none(), "only read state travels");
+    assert!(
+        json["payload"].get("title").is_none(),
+        "only read state travels"
+    );
     let before = h.projection().thread.updated_at;
 
     let plan = h
@@ -154,7 +163,12 @@ fn visit_records_read_state_only_and_ignores_a_stale_visit() {
         .unwrap();
     assert!(plan.events.is_empty(), "a stale visit produces no events");
     assert_eq!(h.projection().thread.updated_at, before);
-    assert_eq!(h.shell().last_visited_at, Some(Some(h.projection().thread.last_visited_at.flatten().unwrap())));
+    assert_eq!(
+        h.shell().last_visited_at,
+        Some(Some(
+            h.projection().thread.last_visited_at.flatten().unwrap()
+        ))
+    );
 }
 
 #[test]
@@ -196,7 +210,10 @@ fn null_string() -> serde_json::Value {
 fn mode_and_model_changes_emit_their_own_events() {
     let mut h = Harness::with_thread();
     let plan = h
-        .dispatch(cmd("thread.runtime-mode.set", json!({"runtimeMode": "auto"})))
+        .dispatch(cmd(
+            "thread.runtime-mode.set",
+            json!({"runtimeMode": "auto"}),
+        ))
         .unwrap();
     assert_eq!(event_types(&plan), ["thread.runtime-mode-updated"]);
     h.dispatch(cmd(
@@ -244,8 +261,12 @@ fn delete_is_soft_and_blocks_every_later_command() {
 #[test]
 fn delete_only_if_unused_leaves_a_used_thread_alone() {
     let mut h = Harness::with_thread();
-    h.dispatch(dispatch_message("m1", "hello", json!({"type": "start_immediately"})))
-        .unwrap();
+    h.dispatch(dispatch_message(
+        "m1",
+        "hello",
+        json!({"type": "start_immediately"}),
+    ))
+    .unwrap();
     let plan = h
         .dispatch(cmd("thread.delete", json!({"onlyIfUnused": true})))
         .unwrap();

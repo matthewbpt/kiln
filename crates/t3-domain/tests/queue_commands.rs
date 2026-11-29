@@ -1,0 +1,170 @@
+//! `queued-run.*` and `queue.resume`.
+
+mod support;
+
+use serde_json::json;
+use support::*;
+use t3_domain::{Rejection, TurnOutcome};
+use t3_protocol::orchestration::{NodeStatus, RunAttemptStatus, RunStatus};
+
+fn cmd(kind: &str, extra: serde_json::Value) -> serde_json::Value {
+    let mut command = json!({"type": kind, "commandId": format!("cmd-{kind}"), "threadId": THREAD});
+    for (key, value) in extra.as_object().unwrap() {
+        command[key] = value.clone();
+    }
+    command
+}
+
+fn two_queued() -> Harness {
+    let mut h = running_thread();
+    h.caps.turns = queue_only_caps();
+    h.dispatch(dispatch_message(
+        "m2",
+        "two",
+        json!({"type": "queue_after_active"}),
+    ))
+    .unwrap();
+    h.dispatch(dispatch_message(
+        "m3",
+        "three",
+        json!({"type": "queue_after_active"}),
+    ))
+    .unwrap();
+    h
+}
+
+#[test]
+fn cancelling_a_queued_run_ends_it_with_its_attempt_and_node() {
+    let mut h = two_queued();
+    let plan = h
+        .dispatch(cmd("queued-run.cancel", json!({"runId": run_id(2)})))
+        .unwrap();
+    assert_eq!(
+        event_types(&plan),
+        ["run.updated", "run-attempt.updated", "node.updated"]
+    );
+    assert_eq!(h.run_status(2), RunStatus::Cancelled);
+    assert_eq!(h.run(2).queue_position, Some(None));
+    assert!(h.run(2).completed_at.is_some());
+    let attempt = h
+        .projection()
+        .attempts
+        .iter()
+        .find(|a| a.run_id == run_id(2))
+        .unwrap();
+    assert_eq!(attempt.status, RunAttemptStatus::Cancelled);
+    let node = h
+        .projection()
+        .nodes
+        .iter()
+        .find(|n| n.run_id.as_ref() == Some(&run_id(2)))
+        .unwrap();
+    assert_eq!(node.status, NodeStatus::Cancelled);
+
+    // The cancelled run is out of the way: when run 1 is done, run 3 starts.
+    h.ingest(turn_ended(1, TurnOutcome::Interrupted)).unwrap();
+    assert_eq!(h.run_status(3), RunStatus::Starting);
+}
+
+#[test]
+fn only_a_queued_run_can_be_cancelled() {
+    let mut h = two_queued();
+    let error = h
+        .dispatch(cmd("queued-run.cancel", json!({"runId": run_id(1)})))
+        .unwrap_err();
+    assert!(matches!(error, Rejection::RunNotQueued(_)));
+}
+
+#[test]
+fn editing_a_queued_run_rewrites_its_message() {
+    let mut h = two_queued();
+    let plan = h
+        .dispatch(cmd(
+            "queued-run.edit",
+            json!({"runId": run_id(2), "text": "two, but better"}),
+        ))
+        .unwrap();
+    assert_eq!(event_types(&plan), ["message.updated"]);
+    let message = h
+        .projection()
+        .messages
+        .iter()
+        .find(|m| m.id.as_str() == "m2")
+        .unwrap();
+    assert_eq!(message.text, "two, but better");
+
+    let error = h
+        .dispatch(cmd(
+            "queued-run.edit",
+            json!({"runId": run_id(2), "text": "   "}),
+        ))
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "Queued run {} cannot be edited to an empty message.",
+            run_id(2)
+        )
+    );
+}
+
+#[test]
+fn a_queued_run_that_follows_the_thread_pick_starts_on_the_new_model() {
+    let mut h = two_queued();
+    h.dispatch(cmd(
+        "thread.model-selection.set",
+        json!({"modelSelection": {"instanceId": "codex", "model": "gpt-5.5"}}),
+    ))
+    .unwrap();
+    h.ingest(turn_ended(1, TurnOutcome::Interrupted)).unwrap();
+    assert_eq!(h.run(2).model_selection.model, "gpt-5.5");
+}
+
+#[test]
+fn start_sends_one_queued_message_now_while_the_thread_is_stopped() {
+    let mut h = two_queued();
+    let busy = h
+        .dispatch(cmd("queued-run.start", json!({"runId": run_id(3)})))
+        .unwrap_err();
+    assert!(
+        matches!(busy, Rejection::Invalid(_)),
+        "a running thread takes it in order"
+    );
+
+    h.dispatch(cmd("thread.stop", json!({}))).unwrap();
+    h.ingest(turn_ended(1, TurnOutcome::Interrupted)).unwrap();
+    assert_eq!(h.run_status(2), RunStatus::Queued, "stop held the queue");
+
+    // Skip ahead: run 3 goes first.
+    let plan = h
+        .dispatch(cmd("queued-run.start", json!({"runId": run_id(3)})))
+        .unwrap();
+    assert!(effect_types(&plan).contains(&"provider-turn.start"));
+    assert_eq!(h.run_status(3), RunStatus::Starting);
+    assert_eq!(h.run_status(2), RunStatus::Queued);
+    assert_eq!(h.run(2).queue_held, Some(false));
+}
+
+#[test]
+fn queue_commands_on_an_archived_thread_are_rejected() {
+    let mut h = two_queued();
+    h.dispatch(cmd("thread.archive", json!({}))).unwrap();
+    let error = h.dispatch(cmd("queue.resume", json!({}))).unwrap_err();
+    assert!(matches!(error, Rejection::ThreadNotActive(_)));
+}
+
+#[test]
+fn resuming_an_empty_queue_still_commits_an_event() {
+    let mut h = Harness::with_thread();
+    let plan = h.dispatch(cmd("queue.resume", json!({}))).unwrap();
+    assert_eq!(event_types(&plan), ["thread.metadata-updated"]);
+}
+
+#[test]
+fn deleting_a_thread_cancels_its_queue_and_interrupts_the_running_turn() {
+    let mut h = two_queued();
+    let plan = h.dispatch(cmd("thread.delete", json!({}))).unwrap();
+    assert_eq!(h.run_status(2), RunStatus::Cancelled);
+    assert_eq!(h.run_status(3), RunStatus::Cancelled);
+    assert_eq!(effect_types(&plan), ["provider-turn.interrupt"]);
+}

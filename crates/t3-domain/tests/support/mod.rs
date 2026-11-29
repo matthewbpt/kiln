@@ -209,7 +209,10 @@ impl Harness {
 }
 
 pub fn event_types(plan: &Plan) -> Vec<&str> {
-    plan.events.iter().map(|event| event.body.event_type()).collect()
+    plan.events
+        .iter()
+        .map(|event| event.body.event_type())
+        .collect()
 }
 
 pub fn effect_types(plan: &Plan) -> Vec<&'static str> {
@@ -328,7 +331,11 @@ pub fn capture_landed(ordinal: u64) -> ProviderInput {
     }
 }
 
-pub fn approval_opened(ordinal: u64, request: &str, capability: serde_json::Value) -> ProviderInput {
+pub fn approval_opened(
+    ordinal: u64,
+    request: &str,
+    capability: serde_json::Value,
+) -> ProviderInput {
     let request_id = ids::RuntimeRequestId::from(request);
     let run = run_id(ordinal);
     let driver = ProviderDriverKind::from("codex");
@@ -364,8 +371,12 @@ pub fn live_capability() -> serde_json::Value {
 /// A harness with `m1` dispatched and its turn running.
 pub fn running_thread() -> Harness {
     let mut h = Harness::with_thread();
-    h.dispatch(dispatch_message("m1", "build it", json!({"type": "start_immediately"})))
-        .unwrap();
+    h.dispatch(dispatch_message(
+        "m1",
+        "build it",
+        json!({"type": "start_immediately"}),
+    ))
+    .unwrap();
     h.ingest(turn_started(1)).unwrap();
     h
 }

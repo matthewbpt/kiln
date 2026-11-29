@@ -111,7 +111,9 @@ pub fn apply(projection: &mut ThreadProjection, event: &DomainEvent) {
         }
         EventBody::RunAttemptCreated(attempt) | EventBody::RunAttemptUpdated(attempt) => {
             touch(projection);
-            upsert_by(&mut projection.attempts, attempt.clone(), |a, b| a.id == b.id);
+            upsert_by(&mut projection.attempts, attempt.clone(), |a, b| {
+                a.id == b.id
+            });
             refresh_visible_turn_items(projection);
         }
         EventBody::NodeUpdated(node) => {
@@ -121,19 +123,21 @@ pub fn apply(projection: &mut ThreadProjection, event: &DomainEvent) {
         EventBody::SubagentUpdated(subagent) => {
             touch(projection);
             let mut next = (**subagent).clone();
-            if next.completion_delivery.is_none() {
-                if let Some(known) = projection.subagents.iter().find(|s| s.id == next.id) {
-                    next.completion_delivery = known.completion_delivery.clone();
-                }
+            if next.completion_delivery.is_none()
+                && let Some(known) = projection.subagents.iter().find(|s| s.id == next.id)
+            {
+                next.completion_delivery = known.completion_delivery.clone();
             }
             upsert_by(&mut projection.subagents, next, |a, b| a.id == b.id);
         }
         EventBody::ProviderSessionAttached(session)
         | EventBody::ProviderSessionUpdated(session) => {
             touch(projection);
-            upsert_by(&mut projection.provider_sessions, (**session).clone(), |a, b| {
-                a.id == b.id
-            });
+            upsert_by(
+                &mut projection.provider_sessions,
+                (**session).clone(),
+                |a, b| a.id == b.id,
+            );
         }
         EventBody::ProviderSessionDetached(detached) => {
             touch(projection);
@@ -149,8 +153,7 @@ pub fn apply(projection: &mut ThreadProjection, event: &DomainEvent) {
                 && provider_thread.first_run_ordinal.is_none()
                 && provider_thread.native_thread_ref.is_none()
                 && provider_thread.provider_session_id.is_none();
-            if provider_thread.app_thread_id.as_ref() == Some(&projection.thread.id)
-                && !placeholder
+            if provider_thread.app_thread_id.as_ref() == Some(&projection.thread.id) && !placeholder
             {
                 projection.thread.active_provider_thread_id = Some(provider_thread.id.clone());
             }
@@ -163,10 +166,10 @@ pub fn apply(projection: &mut ThreadProjection, event: &DomainEvent) {
         EventBody::ProviderTurnUpdated(turn) => {
             touch(projection);
             let mut next = (**turn).clone();
-            if next.token_usage.is_none() {
-                if let Some(known) = projection.provider_turns.iter().find(|t| t.id == next.id) {
-                    next.token_usage = known.token_usage.clone();
-                }
+            if next.token_usage.is_none()
+                && let Some(known) = projection.provider_turns.iter().find(|t| t.id == next.id)
+            {
+                next.token_usage = known.token_usage.clone();
             }
             upsert_by(&mut projection.provider_turns, next, |a, b| a.id == b.id);
         }
@@ -208,16 +211,20 @@ pub fn apply(projection: &mut ThreadProjection, event: &DomainEvent) {
         EventBody::CheckpointRollbackRequested(_) => touch(projection),
         EventBody::ContextHandoffUpdated(handoff) => {
             touch(projection);
-            upsert_by(&mut projection.context_handoffs, (**handoff).clone(), |a, b| {
-                a.id == b.id
-            });
+            upsert_by(
+                &mut projection.context_handoffs,
+                (**handoff).clone(),
+                |a, b| a.id == b.id,
+            );
         }
         EventBody::ContextTransferCreated(transfer)
         | EventBody::ContextTransferUpdated(transfer) => {
             touch(projection);
-            upsert_by(&mut projection.context_transfers, (**transfer).clone(), |a, b| {
-                a.id == b.id
-            });
+            upsert_by(
+                &mut projection.context_transfers,
+                (**transfer).clone(),
+                |a, b| a.id == b.id,
+            );
         }
         // The link lives on pull-request fields this build only passes through.
         EventBody::ThreadPullRequestLinkUpdated(_) | EventBody::Unknown { .. } => {}
@@ -270,7 +277,8 @@ fn refresh_visible_turn_items(projection: &mut ThreadProjection) {
 
 /// A run that never started: queued, or cancelled before it ran (`isHeldRun`).
 fn is_held_run(run: &Run) -> bool {
-    run.status == RunStatus::Queued || (run.status == RunStatus::Cancelled && run.started_at.is_none())
+    run.status == RunStatus::Queued
+        || (run.status == RunStatus::Cancelled && run.started_at.is_none())
 }
 
 /// `isOrchestrationV2TurnItemVisible`.
@@ -284,15 +292,14 @@ fn is_visible(projection: &ThreadProjection, item: &KnownTurnItem) -> bool {
             return false;
         }
         // A queued steer waits out of the transcript until its run starts.
-        if let TurnItemBody::UserMessage(message) = &item.body {
-            if message.input_intent == InputIntent::QueuedTurn
-                && projection
-                    .runs
-                    .iter()
-                    .any(|run| &run.id == run_id && is_held_run(run))
-            {
-                return false;
-            }
+        if let TurnItemBody::UserMessage(message) = &item.body
+            && message.input_intent == InputIntent::QueuedTurn
+            && projection
+                .runs
+                .iter()
+                .any(|run| &run.id == run_id && is_held_run(run))
+        {
+            return false;
         }
     }
     !is_superseded_interrupt(projection, item)

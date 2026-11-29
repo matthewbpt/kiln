@@ -51,7 +51,11 @@ pub enum Effect {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all_fields = "camelCase", rename_all = "snake_case")]
+#[serde(
+    tag = "type",
+    rename_all_fields = "camelCase",
+    rename_all = "snake_case"
+)]
 pub enum TitleKind {
     Initial { message_id: MessageId },
     Regenerate,

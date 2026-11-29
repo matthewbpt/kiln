@@ -24,7 +24,10 @@ pub(crate) fn latest_started_run(projection: &ThreadProjection) -> Option<&Run> 
 /// Held queues can execute out of ordinal order; unfinished runs count as latest
 /// (`runRanAfter`).
 fn ran_after(run: &Run, other: &Run) -> bool {
-    let end = |run: &Run| run.completed_at.map(|at| at.as_datetime().timestamp_millis());
+    let end = |run: &Run| {
+        run.completed_at
+            .map(|at| at.as_datetime().timestamp_millis())
+    };
     // `None` is "still running", later than any end.
     let key = |run: &Run| (end(run).unwrap_or(i64::MAX), run.ordinal);
     key(run) > key(other)
@@ -94,7 +97,13 @@ pub(crate) fn next_queued_run(projection: &ThreadProjection) -> Option<&Run> {
 }
 
 pub(crate) fn next_run_ordinal(projection: &ThreadProjection) -> u64 {
-    projection.runs.iter().map(|run| run.ordinal).max().unwrap_or(0) + 1
+    projection
+        .runs
+        .iter()
+        .map(|run| run.ordinal)
+        .max()
+        .unwrap_or(0)
+        + 1
 }
 
 /// Turn item ordinals are `runOrdinal * 1_000_000 + n`, one counter per run.
@@ -111,10 +120,14 @@ pub(crate) fn next_turn_item_ordinal(projection: &ThreadProjection, run: &Run) -
 
 /// A Stop request reached this run (`stopReachedRun`).
 pub(crate) fn stop_reached(projection: &ThreadProjection, run: &Run) -> bool {
-    projection.turn_items.iter().filter_map(|i| i.known()).any(|item| {
-        item.run_id.as_ref() == Some(&run.id)
-            && matches!(item.body, TurnItemBody::RunInterruptRequest(_))
-    })
+    projection
+        .turn_items
+        .iter()
+        .filter_map(|i| i.known())
+        .any(|item| {
+            item.run_id.as_ref() == Some(&run.id)
+                && matches!(item.body, TurnItemBody::RunInterruptRequest(_))
+        })
 }
 
 /// The provider turn of the run's active attempt that is running now.
@@ -142,7 +155,11 @@ pub(crate) fn is_slash_command(text: &str, attachments: &[ChatAttachment]) -> bo
     let name_len = rest
         .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':' || c == '-'))
         .unwrap_or(rest.len());
-    name_len > 0 && rest[name_len..].chars().next().is_none_or(char::is_whitespace)
+    name_len > 0
+        && rest[name_len..]
+            .chars()
+            .next()
+            .is_none_or(char::is_whitespace)
 }
 
 /// `/compact` and `/logout` run natively and take no steering (`isNativeMaintenanceCommand`).
