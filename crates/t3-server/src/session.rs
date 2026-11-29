@@ -12,8 +12,8 @@ use futures::{SinkExt, StreamExt};
 use serde_json::Value;
 use t3_protocol::auth::EnvironmentAuthorizationError;
 use t3_protocol::rpc::{
-    ClientMessage, Exit, FRAME_PART_BYTES, Request, RequestId, ServerMessage,
-    decode_client_frame, encode_frame, split_frame, unknown_request_tag,
+    ClientMessage, Exit, FRAME_PART_BYTES, Request, RequestId, ServerMessage, decode_client_frame,
+    encode_frame, split_frame, unknown_request_tag,
 };
 use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio::task::AbortHandle;
@@ -103,7 +103,13 @@ pub(crate) async fn run(
         let messages = match decode_client_frame(&text) {
             Ok(messages) => messages,
             Err(error) => {
-                send(&out, ServerMessage::Defect { defect: error.defect() }).await;
+                send(
+                    &out,
+                    ServerMessage::Defect {
+                        defect: error.defect(),
+                    },
+                )
+                .await;
                 continue;
             }
         };

@@ -380,7 +380,8 @@ pub fn normalize_pairing_code(credential: &str) -> String {
         .filter(|c| !c.is_whitespace() && *c != '-')
         .collect();
     let upper = compact.to_ascii_uppercase();
-    if upper.len() == PAIRING_CODE_LENGTH && upper.chars().all(|c| PAIRING_CODE_ALPHABET.contains(c))
+    if upper.len() == PAIRING_CODE_LENGTH
+        && upper.chars().all(|c| PAIRING_CODE_ALPHABET.contains(c))
     {
         upper
     } else {

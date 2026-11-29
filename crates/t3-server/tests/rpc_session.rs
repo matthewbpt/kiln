@@ -24,13 +24,17 @@ fn register_count(registry: &mut Registry) {
         n: u64,
         delay_ms: u64,
     }
-    registry.register_stream("test.count", AuthScope::OrchestrationRead, |_, input: Input| {
-        let delay = Duration::from_millis(input.delay_ms);
-        stream::iter(0..input.n).then(move |i| async move {
-            tokio::time::sleep(delay).await;
-            RpcResult::Ok(i)
-        })
-    });
+    registry.register_stream(
+        "test.count",
+        AuthScope::OrchestrationRead,
+        |_, input: Input| {
+            let delay = Duration::from_millis(input.delay_ms);
+            stream::iter(0..input.n).then(move |i| async move {
+                tokio::time::sleep(delay).await;
+                RpcResult::Ok(i)
+            })
+        },
+    );
     registry.register_unary(
         "test.big",
         AuthScope::OrchestrationRead,
@@ -67,7 +71,8 @@ async fn a_session_without_the_methods_scope_is_refused() {
     let token = harness.exchange(&code).await;
     let ticket = harness.ticket(&token).await;
     let mut ws = harness.connect(&ticket, "").await;
-    ws.send(request(0, "subscribeServerConfig", json!({}))).await;
+    ws.send(request(0, "subscribeServerConfig", json!({})))
+        .await;
     assert_eq!(
         ws.recv().await,
         json!({"_tag": "Exit", "requestId": 0, "exit": {"_tag": "Failure", "cause": [{
@@ -86,7 +91,8 @@ async fn a_session_without_the_methods_scope_is_refused() {
 async fn payloads_that_do_not_decode_die() {
     let harness = Harness::start_with(register_count).await;
     let mut ws = harness.connect_mobile().await;
-    ws.send(request(4, "test.count", json!({"n": "lots"}))).await;
+    ws.send(request(4, "test.count", json!({"n": "lots"})))
+        .await;
     let exit = ws.recv().await;
     assert_eq!(exit["requestId"], 4);
     assert_eq!(exit["exit"]["cause"][0]["_tag"], "Die");
@@ -96,7 +102,8 @@ async fn payloads_that_do_not_decode_die() {
 async fn streams_hold_back_after_eight_unacked_chunks() {
     let harness = Harness::start_with(register_count).await;
     let mut ws = harness.connect_mobile().await;
-    ws.send(request(1, "test.count", json!({"n": 20, "delayMs": 5}))).await;
+    ws.send(request(1, "test.count", json!({"n": 20, "delayMs": 5})))
+        .await;
 
     let held = ws.drain(Duration::from_millis(400)).await;
     assert_eq!(held.len(), 8, "{held:?}");
@@ -133,7 +140,8 @@ async fn streams_hold_back_after_eight_unacked_chunks() {
 async fn interrupting_a_stream_ends_it_with_an_interrupt_exit() {
     let harness = Harness::start().await;
     let mut ws = harness.connect_mobile().await;
-    ws.send(request(0, "subscribeServerConfig", json!({}))).await;
+    ws.send(request(0, "subscribeServerConfig", json!({})))
+        .await;
     assert_eq!(ws.recv().await["_tag"], "Chunk");
     ws.send(json!({"_tag": "Interrupt", "requestId": 0})).await;
     let exit = ws.recv().await;
@@ -223,7 +231,11 @@ async fn replays_the_annotated_mobile_session_as_far_as_implemented() {
             ws.recv().await
         };
         assert_eq!(actual["_tag"], expected["_tag"], "{}", entry["note"]);
-        assert_eq!(actual["requestId"], expected["requestId"], "{}", entry["note"]);
+        assert_eq!(
+            actual["requestId"], expected["requestId"],
+            "{}",
+            entry["note"]
+        );
         if expected["_tag"] == "Chunk" {
             let kinds = |frame: &Value| -> Vec<Value> {
                 frame["values"]

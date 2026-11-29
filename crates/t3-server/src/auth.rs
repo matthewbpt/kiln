@@ -18,8 +18,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use t3_protocol::auth::{
-    AuthScope, ClientDeviceType, PAIRING_CODE_ALPHABET, PAIRING_CODE_LENGTH,
-    WebSocketTicketUse, normalize_pairing_code,
+    AuthScope, ClientDeviceType, PAIRING_CODE_ALPHABET, PAIRING_CODE_LENGTH, WebSocketTicketUse,
+    normalize_pairing_code,
 };
 
 pub const AUTH_DB_FILE: &str = "auth.sqlite";
@@ -271,9 +271,11 @@ impl AuthStore {
                 session.subject,
                 serde_json::to_string(&session.scopes).unwrap(),
                 client.label,
-                client
-                    .device_type
-                    .map(|d| serde_json::to_value(d).unwrap().as_str().unwrap().to_owned()),
+                client.device_type.map(|d| serde_json::to_value(d)
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .to_owned()),
                 client.os,
                 now.timestamp_millis(),
                 session.expires_at.timestamp_millis(),

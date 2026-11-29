@@ -107,7 +107,10 @@ fn bootstrap_token_exchange_form_decodes() {
     let body = request.split("\r\n\r\n").nth(1).unwrap().trim();
     let form: AuthTokenExchangeRequest = serde_urlencoded::from_str(body).unwrap();
     assert_eq!(form.subject_token, "Q8RZ3NWD5KTC");
-    assert_eq!(form.subject_token_type, BootstrapTokenType::EnvironmentBootstrap);
+    assert_eq!(
+        form.subject_token_type,
+        BootstrapTokenType::EnvironmentBootstrap
+    );
     assert_eq!(form.client_label.as_deref(), Some("iPhone"));
     assert_eq!(form.client_os.as_deref(), Some("iOS"));
     assert_eq!(form.scope, None);
@@ -117,8 +120,14 @@ fn bootstrap_token_exchange_form_decodes() {
 fn standard_scopes_and_their_legacy_projection_match_the_fixture() {
     let session = json_fixture("http/get-api-auth-session.200.authenticated.json");
     let response = scope_response(AuthScope::STANDARD);
-    assert_eq!(serde_json::to_value(&response.permissions).unwrap(), session["permissions"]);
-    assert_eq!(serde_json::to_value(&response.scopes).unwrap(), session["scopes"]);
+    assert_eq!(
+        serde_json::to_value(&response.permissions).unwrap(),
+        session["permissions"]
+    );
+    assert_eq!(
+        serde_json::to_value(&response.scopes).unwrap(),
+        session["scopes"]
+    );
 }
 
 #[test]

@@ -111,9 +111,8 @@ impl EnvironmentHttpError {
     /// The HTTP status the error class is sent with.
     pub fn status(&self) -> u16 {
         match self {
-            EnvironmentHttpError::RequestInvalid { .. } | EnvironmentHttpError::BadRequest { .. } => {
-                400
-            }
+            EnvironmentHttpError::RequestInvalid { .. }
+            | EnvironmentHttpError::BadRequest { .. } => 400,
             EnvironmentHttpError::AuthInvalid { .. } => 401,
             EnvironmentHttpError::ScopeRequired { .. } => 403,
             EnvironmentHttpError::ResourceNotFound { .. } => 404,

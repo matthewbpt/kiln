@@ -42,8 +42,12 @@ async fn ws_rejects_missing_and_invalid_credentials() {
     assert_eq!(body["_tag"], "EnvironmentAuthInvalidError");
     assert_eq!(body["reason"], "missing_credential");
 
-    let (status, body) =
-        ws_upgrade_status(&harness, "?orchestrationProtocol=2&wsTicket=nope.nope", None).await;
+    let (status, body) = ws_upgrade_status(
+        &harness,
+        "?orchestrationProtocol=2&wsTicket=nope.nope",
+        None,
+    )
+    .await;
     assert_eq!(status, 401);
     assert_eq!(body["reason"], "invalid_credential");
     assert_eq!(body["code"], "auth_invalid");
@@ -106,7 +110,10 @@ async fn token_exchange_issues_a_30_day_bearer_token_once() {
     assert_eq!(body["issued_token_type"], expected["issued_token_type"]);
     assert_eq!(body["scope"], expected["scope"]);
     let expires_in = body["expires_in"].as_u64().unwrap();
-    assert!((2_591_990..=2_592_000).contains(&expires_in), "{expires_in}");
+    assert!(
+        (2_591_990..=2_592_000).contains(&expires_in),
+        "{expires_in}"
+    );
 
     // One-time: the second exchange fails.
     let again = harness.exchange_raw(&code).await;
@@ -121,7 +128,7 @@ async fn pairing_codes_are_case_and_grouping_insensitive() {
     let code = harness.pair(None);
     let typed = format!(
         "{}-{}-{}",
-        &code[..4].to_lowercase(),
+        code[..4].to_lowercase(),
         &code[4..8],
         &code[8..]
     );
@@ -134,7 +141,10 @@ async fn requested_scopes_narrow_the_grant_and_bad_ones_do_not_spend_the_code() 
     let code = harness.pair(None);
     let exchange = |scope: &'static str| {
         let form = serde_urlencoded::to_string([
-            ("grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"),
+            (
+                "grant_type",
+                "urn:ietf:params:oauth:grant-type:token-exchange",
+            ),
             ("subject_token", code.as_str()),
             (
                 "subject_token_type",
@@ -198,8 +208,14 @@ async fn auth_session_reports_the_callers_grant() {
         .await
         .unwrap();
     assert_eq!(anonymous["authenticated"], false);
-    assert_eq!(anonymous["auth"]["bootstrapMethods"], json!(["one-time-token"]));
-    assert_eq!(anonymous["auth"]["sessionMethods"], json!(["bearer-access-token"]));
+    assert_eq!(
+        anonymous["auth"]["bootstrapMethods"],
+        json!(["one-time-token"])
+    );
+    assert_eq!(
+        anonymous["auth"]["sessionMethods"],
+        json!(["bearer-access-token"])
+    );
     assert_eq!(anonymous["auth"]["policy"], "loopback-browser");
 
     let token = harness.exchange(&harness.pair(None)).await;

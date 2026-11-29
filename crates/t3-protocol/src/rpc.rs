@@ -97,9 +97,14 @@ pub enum ServerMessage {
     },
     /// Terminal for its request.
     #[serde(rename_all = "camelCase")]
-    Exit { request_id: RequestId, exit: Exit },
+    Exit {
+        request_id: RequestId,
+        exit: Exit,
+    },
     /// Connection-level failure: the client fails every in-flight request.
-    Defect { defect: Value },
+    Defect {
+        defect: Value,
+    },
     Pong,
 }
 
@@ -108,8 +113,12 @@ pub enum ServerMessage {
 #[serde(tag = "_tag")]
 pub enum Exit {
     /// The unary result, or `null` when a stream ends.
-    Success { value: Value },
-    Failure { cause: Vec<Cause> },
+    Success {
+        value: Value,
+    },
+    Failure {
+        cause: Vec<Cause>,
+    },
 }
 
 impl Exit {
@@ -205,9 +214,8 @@ fn decode_client_message(value: Value) -> Result<ClientMessage, FrameDecodeError
         let id = value.get("id").map(Value::to_string).unwrap_or_default();
         return Err(FrameDecodeError(json!(format!("Invalid request id: {id}"))));
     }
-    serde_json::from_value(value).map_err(|error| {
-        FrameDecodeError(json!({"name": "Error", "message": error.to_string()}))
-    })
+    serde_json::from_value(value)
+        .map_err(|error| FrameDecodeError(json!({"name": "Error", "message": error.to_string()})))
 }
 
 /// Encodes one message as a text frame.

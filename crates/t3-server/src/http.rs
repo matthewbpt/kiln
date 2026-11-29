@@ -21,16 +21,16 @@ use t3_protocol::auth::{
 };
 use t3_protocol::http::{
     EnvironmentHttpError, ORCHESTRATION_PROTOCOL_HEADER, ORCHESTRATION_PROTOCOL_QUERY_PARAM,
-    ORCHESTRATION_PROTOCOL_VERSION, OrchestrationProtocolIncompatible,
-    WELL_KNOWN_ENVIRONMENT_PATH, format_date_time,
+    ORCHESTRATION_PROTOCOL_VERSION, OrchestrationProtocolIncompatible, WELL_KNOWN_ENVIRONMENT_PATH,
+    format_date_time,
 };
 use t3_protocol::rpc::FRAME_PARTS_QUERY_PARAM;
 use tower_http::cors::{Any, CorsLayer};
 
+use crate::ServerState;
 use crate::auth::{AuthError, ClientMetadata, PairingOptions, Session};
 use crate::rpc::Registry;
 use crate::session::{self, MAX_FRAME_BYTES, SessionOptions};
-use crate::ServerState;
 
 #[derive(Clone)]
 struct AppState {
@@ -52,9 +52,18 @@ pub(crate) fn router(server: Arc<ServerState>, registry: Registry) -> Router {
         .route("/api/auth/pairing-token", post(pairing_token))
         .route("/api/orchestration/shell", get(not_implemented))
         .route("/api/orchestration/threads/{id}", get(not_implemented))
-        .route("/api/orchestration/threads/{id}/bounded", get(not_implemented))
-        .route("/api/orchestration/threads/{id}/history", get(not_implemented))
-        .route("/api/orchestration/threads/{id}/transcript", get(not_implemented))
+        .route(
+            "/api/orchestration/threads/{id}/bounded",
+            get(not_implemented),
+        )
+        .route(
+            "/api/orchestration/threads/{id}/history",
+            get(not_implemented),
+        )
+        .route(
+            "/api/orchestration/threads/{id}/transcript",
+            get(not_implemented),
+        )
         .route("/ws", get(websocket))
         .layer(cors())
         .with_state(state)
@@ -145,9 +154,7 @@ fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Session, AuthEr
         .ok_or(AuthError::MissingCredential)?
         .to_str()
         .map_err(|_| AuthError::InvalidCredential)?;
-    let (scheme, token) = value
-        .split_once(' ')
-        .ok_or(AuthError::InvalidCredential)?;
+    let (scheme, token) = value.split_once(' ').ok_or(AuthError::InvalidCredential)?;
     // DPoP-bound tokens are not issued by this server yet.
     if !scheme.eq_ignore_ascii_case("bearer") || token.trim().is_empty() {
         return Err(AuthError::InvalidCredential);
@@ -204,12 +211,13 @@ fn exchange(state: &AppState, body: &str) -> Result<AuthAccessTokenResult, HttpE
     {
         return Err(bad_request("Unsupported token exchange request.".into()).into());
     }
-    let requested = match request.scope.as_deref() {
-        None => None,
-        Some(scope) => Some(parse_oauth_scope(scope).ok_or_else(|| {
-            EnvironmentHttpError::request_invalid("invalid_scope", trace_id())
-        })?),
-    };
+    let requested =
+        match request.scope.as_deref() {
+            None => None,
+            Some(scope) => Some(parse_oauth_scope(scope).ok_or_else(|| {
+                EnvironmentHttpError::request_invalid("invalid_scope", trace_id())
+            })?),
+        };
     if request.subject_token_type == BootstrapTokenType::AccessToken {
         // Renewal needs DPoP, which this server does not offer.
         if requested.is_some() {
@@ -259,12 +267,19 @@ async fn websocket_ticket(
     issue_ticket(&state, &headers, Some(use_))
 }
 
-fn issue_ticket(state: &AppState, headers: &HeaderMap, use_: Option<WebSocketTicketUse>) -> Response {
+fn issue_ticket(
+    state: &AppState,
+    headers: &HeaderMap,
+    use_: Option<WebSocketTicketUse>,
+) -> Response {
     let session = match authenticate(state, headers) {
         Ok(session) => session,
         Err(error) => return HttpError::from(error).into_response(),
     };
-    let ticket = state.server.auth_store.issue_websocket_ticket(&session, use_);
+    let ticket = state
+        .server
+        .auth_store
+        .issue_websocket_ticket(&session, use_);
     no_store(
         Json(AuthWebSocketTicketResult {
             ticket: ticket.ticket,
@@ -282,7 +297,9 @@ async fn pairing_token(
     let result = (|| -> Result<AuthPairingCredentialResult, HttpError> {
         let session = authenticate(&state, &headers)?;
         if !session.has_scope(AuthScope::AccessWrite) {
-            return Err(EnvironmentHttpError::scope_required(AuthScope::AccessWrite, trace_id()).into());
+            return Err(
+                EnvironmentHttpError::scope_required(AuthScope::AccessWrite, trace_id()).into(),
+            );
         }
         let request: AuthPairingCredentialRequest = if body.trim().is_empty() {
             AuthPairingCredentialRequest::default()

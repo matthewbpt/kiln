@@ -11,6 +11,7 @@
 //! ```
 
 pub mod auth;
+pub mod cli;
 pub mod environment;
 mod http;
 mod methods;
@@ -142,9 +143,10 @@ impl App {
 
     /// Binds and starts serving in the background.
     pub async fn serve(self, registry: Registry) -> anyhow::Result<RunningServer> {
-        let listener = tokio::net::TcpListener::bind((self.options.host.as_str(), self.options.port))
-            .await
-            .with_context(|| format!("binding {}:{}", self.options.host, self.options.port))?;
+        let listener =
+            tokio::net::TcpListener::bind((self.options.host.as_str(), self.options.port))
+                .await
+                .with_context(|| format!("binding {}:{}", self.options.host, self.options.port))?;
         let addr = listener.local_addr()?;
         runtime_state::write(
             &self.options.home,

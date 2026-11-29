@@ -29,8 +29,9 @@ pub fn load_or_create_environment_id(home: &Path) -> std::io::Result<String> {
     let _ = std::fs::remove_file(&temp);
     match published {
         Ok(()) => Ok(candidate),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => read_id(&path)?
-            .ok_or_else(|| std::io::Error::other("environment id file is empty")),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            read_id(&path)?.ok_or_else(|| std::io::Error::other("environment id file is empty"))
+        }
         Err(error) => Err(error),
     }
 }

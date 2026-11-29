@@ -90,7 +90,9 @@ fn request_ids_keep_their_json_type() {
 #[test]
 fn undecodable_frames_become_connection_defects() {
     assert_eq!(
-        decode_client_frame(r#"{"_tag":"Bogus"}"#).unwrap_err().defect(),
+        decode_client_frame(r#"{"_tag":"Bogus"}"#)
+            .unwrap_err()
+            .defect(),
         json!("Unknown request tag: Bogus")
     );
     let not_json = decode_client_frame("{nope").unwrap_err().defect();
