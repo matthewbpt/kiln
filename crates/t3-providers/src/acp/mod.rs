@@ -121,15 +121,11 @@ pub const GENERIC_ACP: AcpFlavor = AcpFlavor {
     mcp_http_without_capability: false,
     system_prompt_via_meta: false,
     mcp_tool_exposure: None,
-    permission_disposition: policy_generic,
+    permission_disposition: policy::disposition_for_tool_call,
     session_mode: None,
     permission_question: None,
     resolve_model: resolve_model_generic,
 };
-
-fn policy_generic(ctx: &PolicyContext<'_>, tool_call: &Value) -> Disposition {
-    policy::disposition_for_tool_call(ctx, tool_call)
-}
 
 /// Generic agents list models under `models`; switch with `session/set_model` when the
 /// requested model is offered and is not already current.

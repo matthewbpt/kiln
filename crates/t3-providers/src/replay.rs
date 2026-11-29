@@ -422,16 +422,24 @@ pub fn frame_matches(expected: &Value, actual: &Value) -> bool {
     }
 }
 
-/// `a<any>b<any>c` matches `a…b…c`: the literal parts in order, anything between.
+/// `a<any>b<any>c` matches `a…b…c`: the first literal part is a prefix, the last a suffix,
+/// the others appear in order in between.
 fn text_matches(expected: &str, actual: &str) -> bool {
-    let mut offset = 0;
-    for part in expected.split("<any>") {
-        match actual[offset..].find(part) {
-            Some(index) => offset += index + part.len(),
+    let parts: Vec<&str> = expected.split("<any>").collect();
+    let (first, rest) = parts.split_first().expect("split yields a part");
+    let Some(mut remaining) = actual.strip_prefix(first) else {
+        return false;
+    };
+    let Some((last, middle)) = rest.split_last() else {
+        return remaining.is_empty();
+    };
+    for part in middle {
+        match remaining.find(part) {
+            Some(index) => remaining = &remaining[index + part.len()..],
             None => return false,
         }
     }
-    true
+    remaining.ends_with(last)
 }
 
 fn fill_request_id(mut frame: Value, request_id: &Value) -> Value {

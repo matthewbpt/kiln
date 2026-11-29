@@ -5,7 +5,8 @@
 //! [`Peer::request`] call; requests and notifications from the agent come out of the
 //! [`Inbound`] stream, where requests are answered with [`Peer::respond`]. Responses never
 //! travel through the `Inbound` stream, so a consumer may await a call while agent requests
-//! are still queued.
+//! are still queued. (Inbound requests do queue on a bounded channel, so a consumer that stops
+//! reading it eventually stalls response routing too: the session actor always keeps reading.)
 //!
 //! Self-contained on purpose: the Codex adapter has its own peer (`crate::jsonrpc` on its
 //! branch) that omits the `jsonrpc` member; the two can be reconciled later.

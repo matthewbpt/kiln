@@ -680,7 +680,14 @@ impl Actor {
                 Ok(())
             }
             Err(_) => {
-                self.turn = None;
+                // The agent is gone before the prompt left: end the turn we just announced.
+                if let Some(mut turn) = self.turn.take() {
+                    let mut out = Vec::new();
+                    let (terminal, _) =
+                        turn.on_exit(self.peer.diagnostics(), self.flavor.harness, &mut out);
+                    out.push(ProviderEvent::TurnTerminal(terminal));
+                    self.emit(out);
+                }
                 Err(ProviderError::SessionClosed)
             }
         }
@@ -809,8 +816,8 @@ impl Actor {
             cwd: &self.cwd,
             extra_roots: &self.extra_roots,
         };
-        let disposition: Disposition =
-            (self.flavor.permission_disposition)(&ctx, &params["toolCall"]);
+        let tool_call = turn.tracked_tool_call(&params["toolCall"]);
+        let disposition: Disposition = (self.flavor.permission_disposition)(&ctx, &tool_call);
         match turn.on_permission_request(id.clone(), params, disposition, &mut out) {
             Permission::Immediate(result) => {
                 self.emit(out);

@@ -327,6 +327,44 @@ impl ActiveTurn {
 
     // ---- pending requests ---------------------------------------------------------------
 
+    /// A permission request's `toolCall` with what the agent already told us about that call
+    /// filled in where the request left it out (some agents send only the id), so policy sees
+    /// the call's kind, input and changed paths (`withTrackedPermissionToolCall`).
+    pub fn tracked_tool_call(&self, tool_call: &Value) -> Value {
+        let mut merged = tool_call.clone();
+        let Some(state) = tool_call["toolCallId"]
+            .as_str()
+            .and_then(|id| self.tools.get(id))
+        else {
+            return merged;
+        };
+        let fill = |merged: &mut Value, key: &str, value: Option<Value>| {
+            if merged[key].is_null()
+                && let Some(value) = value
+            {
+                merged[key] = value;
+            }
+        };
+        fill(&mut merged, "title", state.title.clone().map(Value::String));
+        fill(&mut merged, "kind", state.kind.clone().map(Value::String));
+        fill(
+            &mut merged,
+            "rawInput",
+            (!state.raw_input.is_null()).then(|| state.raw_input.clone()),
+        );
+        fill(
+            &mut merged,
+            "locations",
+            (!state.locations.is_empty()).then(|| Value::Array(state.locations.clone())),
+        );
+        fill(
+            &mut merged,
+            "content",
+            (!state.content.is_empty()).then(|| Value::Array(state.content.clone())),
+        );
+        merged
+    }
+
     /// A `session/request_permission` the policy answered itself (`result`) or must ask about.
     pub fn on_permission_request(
         &mut self,
@@ -977,4 +1015,35 @@ fn option_matching(options: &[Value], value: &str) -> Option<String> {
         .is_none()
         .then(|| first["optionId"].as_str().map(String::from))
         .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_permission_request_without_details_takes_them_from_the_tracked_call() {
+        let message = TurnMessage {
+            message_id: "m".into(),
+            text: "t".into(),
+        };
+        let mut out = Vec::new();
+        let mut turn = ActiveTurn::start("turn", "thread", None, &message, &mut out);
+        turn.on_update(
+            &json!({"sessionUpdate": "tool_call", "toolCallId": "c1", "kind": "edit",
+                "title": "Edit a.rs", "locations": [{"path": "a.rs"}]}),
+            &mut out,
+        );
+        let merged = turn.tracked_tool_call(&json!({"toolCallId": "c1"}));
+        assert_eq!(merged["kind"], "edit");
+        assert_eq!(merged["locations"], json!([{"path": "a.rs"}]));
+        // What the request itself says wins.
+        let merged = turn.tracked_tool_call(&json!({"toolCallId": "c1", "kind": "execute"}));
+        assert_eq!(merged["kind"], "execute");
+        // An unknown call is left alone.
+        assert_eq!(
+            turn.tracked_tool_call(&json!({"toolCallId": "zz"})),
+            json!({"toolCallId": "zz"})
+        );
+    }
 }

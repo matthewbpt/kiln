@@ -169,18 +169,9 @@ fn is_t3_tool(name: &str) -> bool {
     T3_MCP_TOOLS.contains(&name)
 }
 
-/// `Run mcp_t3-code_<tool>` with an optional trailing `?`.
-fn t3_title_tool(title: &str) -> Option<&str> {
-    let tool = title.strip_prefix("Run mcp_t3-code_")?;
-    let tool = tool.strip_suffix('?').unwrap_or(tool);
-    (!tool.is_empty() && tool.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
-        .then_some(tool)
-}
-
-/// `MCP Tool <tool>` with an optional trailing `?`: the proxied form, whose raw input names
-/// the server.
-fn proxied_title_tool(title: &str) -> Option<&str> {
-    let tool = title.strip_prefix("MCP Tool ")?;
+/// `<prefix><tool>` with an optional trailing `?`.
+fn tool_after_prefix<'a>(title: &'a str, prefix: &str) -> Option<&'a str> {
+    let tool = title.strip_prefix(prefix)?;
     let tool = tool.strip_suffix('?').unwrap_or(tool);
     (!tool.is_empty() && tool.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
         .then_some(tool)
@@ -205,7 +196,7 @@ fn is_t3_mcp_request(tool_call: &Value) -> bool {
         .map(str::trim)
         .unwrap_or_default();
     let raw = &tool_call["rawInput"];
-    if let Some(tool) = proxied_title_tool(title) {
+    if let Some(tool) = tool_after_prefix(title, "MCP Tool ") {
         return raw["ServerName"] == "t3-code"
             && raw["ToolName"] == tool
             && is_t3_mcp_tool(tool, &raw["Arguments"]);
@@ -213,7 +204,7 @@ fn is_t3_mcp_request(tool_call: &Value) -> bool {
     if raw["CommandLine"].is_string() {
         return false;
     }
-    t3_title_tool(title).is_some_and(|tool| is_t3_mcp_tool(tool, raw))
+    tool_after_prefix(title, "Run mcp_t3-code_").is_some_and(|tool| is_t3_mcp_tool(tool, raw))
 }
 
 /// `antigravityPermissionDisposition`: who answers a `session/request_permission`.

@@ -9,7 +9,6 @@
 //! skill catalogue is cut to a few entries.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -211,19 +210,8 @@ impl Launcher for RecordingLauncher {
             }
         });
         let diagnostics = Arc::new(handle);
-        let mut transport = Transport::new(
-            out_tx,
-            in_rx,
-            Box::new(DiagnosticsGuard(diagnostics.clone())),
-        );
+        let mut transport = Transport::new(out_tx, in_rx, Box::new(diagnostics.clone()));
         transport.set_diagnostics(Arc::new(move || diagnostics.diagnostics()));
         Ok(transport)
     }
-}
-
-struct DiagnosticsGuard(#[allow(dead_code)] Arc<crate::transport::TransportHandle>);
-
-/// A home path helper for callers that name output files.
-pub fn default_fixture_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/antigravity")
 }
