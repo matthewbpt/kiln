@@ -7651,7 +7651,6 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.22.1",
- "hex",
  "jsonschema",
  "rand 0.9.5",
  "reqwest",

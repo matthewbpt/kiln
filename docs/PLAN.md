@@ -31,7 +31,7 @@ Status: `todo` / `wip` / `done` (merged to main).
 | PR3   | t3-providers   | ACP adapter + Antigravity flavour                                                               | wip |
 | SV1   | t3-server      | axum HTTP + WS, auth/pairing/tickets/DPoP, RPC dispatch, subscriptions                         | done |
 | SV2   | t3-server      | Effect worker + provider ingestion wiring (end-to-end turn with Claude)                        | todo   |
-| MCP1  | t3-mcp         | /mcp streamable HTTP, per-thread tokens, read tools, thread launch/send/read/wait              | todo   |
+| MCP1  | t3-mcp         | /mcp streamable HTTP, per-thread tokens, read tools, thread launch/send/read/wait              | done   |
 | MCP2  | t3-mcp         | delegate_task / task_status / task_cancel + parent wake-up; worktree tools                     | todo   |
 | PEER1 | t3-server      | Peer links (OAuth client, link codes), forwarded MCP calls, thread relay                       | todo   |
 | CL1   | t3-client      | Connection runtime: connect/pair to any T3 server, shell + thread subscriptions, shared reducer | todo  |

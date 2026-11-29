@@ -10,7 +10,7 @@
 //! `POST` carries JSON-RPC, `DELETE` ends a session (`204`), every other method is `405` with
 //! `Allow: POST, DELETE`. Responses are always plain `application/json`; no tool streams.
 
-use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
@@ -45,14 +45,40 @@ struct Inner {
     api: Arc<dyn T3Api>,
     tokens: McpTokens,
     clients: Option<Arc<dyn ClientAuthenticator>>,
-    sessions: Mutex<HashMap<String, Session>>,
+    sessions: Mutex<Sessions>,
     version: String,
 }
 
-struct Session {
-    /// Set by `notifications/initialized`. Kept for diagnostics only; upstream does not gate on it.
-    #[allow(dead_code)]
-    client_name: Option<String>,
+/// Live sessions, oldest first. Upstream keeps them for the process lifetime; a cap keeps a
+/// misbehaving client that never sends `DELETE` from growing the map without bound.
+#[derive(Default)]
+struct Sessions {
+    ids: VecDeque<String>,
+}
+
+const MAX_SESSIONS: usize = 4096;
+
+impl Sessions {
+    fn insert(&mut self, id: String) {
+        if self.ids.len() >= MAX_SESSIONS {
+            self.ids.pop_front();
+        }
+        self.ids.push_back(id);
+    }
+
+    fn contains(&self, id: &str) -> bool {
+        self.ids.iter().any(|s| s == id)
+    }
+
+    fn remove(&mut self, id: &str) -> bool {
+        match self.ids.iter().position(|s| s == id) {
+            Some(index) => {
+                self.ids.remove(index);
+                true
+            }
+            None => false,
+        }
+    }
 }
 
 /// The MCP server. Clones share sessions, tokens and the API.
@@ -68,7 +94,7 @@ impl McpServer {
                 api,
                 tokens,
                 clients: None,
-                sessions: Mutex::new(HashMap::new()),
+                sessions: Mutex::new(Sessions::default()),
                 version: env!("CARGO_PKG_VERSION").into(),
             }),
         }
@@ -254,7 +280,7 @@ impl Inner {
         let Some(session) = headers.get(SESSION_HEADER).and_then(|v| v.to_str().ok()) else {
             return empty(StatusCode::BAD_REQUEST);
         };
-        if self.sessions.lock().unwrap().remove(session).is_some() {
+        if self.sessions.lock().unwrap().remove(session) {
             empty(StatusCode::NO_CONTENT)
         } else {
             empty(StatusCode::NOT_FOUND)
@@ -312,16 +338,21 @@ impl Inner {
         let params = object.get("params").cloned().unwrap_or(Value::Null);
 
         if method == "initialize" && id.is_some() {
-            return self.initialize(session, &id_or_null, &params);
+            return self.initialize(session, &id_or_null);
         }
         if let Some(session) = session
-            && !self.sessions.lock().unwrap().contains_key(session)
+            && !self.sessions.lock().unwrap().contains(session)
         {
             return empty(StatusCode::NOT_FOUND);
         }
         let Some(id) = id else {
             // A notification.
-            return rpc_response(StatusCode::ACCEPTED, Value::Null).map_empty();
+            let mut accepted = empty(StatusCode::ACCEPTED);
+            accepted.headers_mut().insert(
+                HeaderName::from_static(PROTOCOL_HEADER),
+                HeaderValue::from_static(PROTOCOL_VERSION),
+            );
+            return accepted;
         };
         if session.is_none() {
             return rpc_response(
@@ -355,7 +386,7 @@ impl Inner {
         )
     }
 
-    fn initialize(&self, session: Option<&str>, id: &Value, params: &Value) -> Response {
+    fn initialize(&self, session: Option<&str>, id: &Value) -> Response {
         if session.is_some() {
             return rpc_response(
                 StatusCode::BAD_REQUEST,
@@ -368,12 +399,7 @@ impl Inner {
             );
         }
         let session_id = uuid::Uuid::new_v4().to_string();
-        self.sessions.lock().unwrap().insert(
-            session_id.clone(),
-            Session {
-                client_name: params["clientInfo"]["name"].as_str().map(str::to_owned),
-            },
-        );
+        self.sessions.lock().unwrap().insert(session_id.clone());
         // Any other requested version is answered with ours; the client decides to continue.
         let mut response = rpc_response(
             StatusCode::OK,
@@ -445,14 +471,20 @@ fn no_store(mut response: Response) -> Response {
     response
 }
 
-trait MapEmpty {
-    fn map_empty(self) -> Response;
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-impl MapEmpty for Response {
-    /// A body-less response keeps the status and protocol header but not the JSON `null`.
-    fn map_empty(self) -> Response {
-        let (parts, _) = self.into_parts();
-        Response::from_parts(parts, axum::body::Body::empty())
+    #[test]
+    fn sessions_are_capped_and_the_oldest_goes_first() {
+        let mut sessions = Sessions::default();
+        for i in 0..MAX_SESSIONS + 1 {
+            sessions.insert(format!("s{i}"));
+        }
+        assert!(!sessions.contains("s0"));
+        assert!(sessions.contains("s1"));
+        assert!(sessions.contains(&format!("s{MAX_SESSIONS}")));
+        assert!(sessions.remove("s1"));
+        assert!(!sessions.remove("s1"));
     }
 }
