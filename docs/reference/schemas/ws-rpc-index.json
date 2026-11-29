@@ -1,0 +1,2612 @@
+[
+ {
+  "method": "issues.list",
+  "constant": "WS_METHODS.issuesList",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:155",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1468",
+  "mobileReachable": true
+ },
+ {
+  "method": "issues.detail",
+  "constant": "WS_METHODS.issuesDetail",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:156",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1474",
+  "mobileReachable": true
+ },
+ {
+  "method": "issues.comments",
+  "constant": "WS_METHODS.issuesComments",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:157",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1487",
+  "mobileReachable": true
+ },
+ {
+  "method": "issues.templates",
+  "constant": "WS_METHODS.issuesTemplates",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:158",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1493",
+  "mobileReachable": true
+ },
+ {
+  "method": "issues.candidates",
+  "constant": "WS_METHODS.issuesCandidates",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:159",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1500",
+  "mobileReachable": true
+ },
+ {
+  "method": "issues.linkedThreads",
+  "constant": "WS_METHODS.issuesLinkedThreads",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:160",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1481",
+  "mobileReachable": true
+ },
+ {
+  "method": "issues.create",
+  "constant": "WS_METHODS.issuesCreate",
+  "kind": "unary",
+  "requiredScope": "source-control:write",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:48",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1506",
+  "mobileReachable": true
+ },
+ {
+  "method": "issues.comment",
+  "constant": "WS_METHODS.issuesComment",
+  "kind": "unary",
+  "requiredScope": "source-control:write",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:49",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1512",
+  "mobileReachable": true
+ },
+ {
+  "method": "issues.update",
+  "constant": "WS_METHODS.issuesUpdate",
+  "kind": "unary",
+  "requiredScope": "source-control:write",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:50",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1518",
+  "mobileReachable": true
+ },
+ {
+  "method": "issues.setState",
+  "constant": "WS_METHODS.issuesSetState",
+  "kind": "unary",
+  "requiredScope": "source-control:write",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:51",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1524",
+  "mobileReachable": true
+ },
+ {
+  "method": "issues.react",
+  "constant": "WS_METHODS.issuesReact",
+  "kind": "unary",
+  "requiredScope": "source-control:write",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:52",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1530",
+  "mobileReachable": true
+ },
+ {
+  "method": "issueTrackers.list",
+  "constant": "WS_METHODS.issueTrackersList",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:161",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1542",
+  "mobileReachable": true
+ },
+ {
+  "method": "issueTrackers.connect",
+  "constant": "WS_METHODS.issueTrackersConnect",
+  "kind": "unary",
+  "requiredScope": "settings:write",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:162",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1552",
+  "mobileReachable": true
+ },
+ {
+  "method": "issueTrackers.bindProject",
+  "constant": "WS_METHODS.issueTrackersBindProject",
+  "kind": "unary",
+  "requiredScope": "settings:write",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:163",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1558",
+  "mobileReachable": true
+ },
+ {
+  "method": "guestShare.create",
+  "constant": "WS_METHODS.guestShareCreate",
+  "kind": "unary",
+  "requiredScope": "access:write",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:99",
+  "scopeDependsOnPayload": true,
+  "definedAt": "packages/contracts/src/rpc.ts:2454",
+  "mobileReachable": true
+ },
+ {
+  "method": "server.probe",
+  "constant": "WS_METHODS.serverProbe",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:71",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:766",
+  "mobileReachable": true
+ },
+ {
+  "method": "server.getConfig",
+  "constant": "WS_METHODS.serverGetConfig",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:72",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:774",
+  "mobileReachable": true
+ },
+ {
+  "method": "server.refreshProviders",
+  "constant": "WS_METHODS.serverRefreshProviders",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:74",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:780",
+  "mobileReachable": true
+ },
+ {
+  "method": "server.updateProvider",
+  "constant": "WS_METHODS.serverUpdateProvider",
+  "kind": "unary",
+  "requiredScope": "providers:manage",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:75",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:834",
+  "mobileReachable": true
+ },
+ {
+  "method": "provider.consumeResetCredit",
+  "constant": "WS_METHODS.providerConsumeResetCredit",
+  "kind": "unary",
+  "requiredScope": "providers:manage",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:77",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:842",
+  "mobileReachable": true
+ },
+ {
+  "method": "provider.auth.start",
+  "constant": "WS_METHODS.providerAuthStart",
+  "kind": "unary",
+  "requiredScope": "providers:manage",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:76",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:848",
+  "mobileReachable": true
+ },
+ {
+  "method": "provider.auth.complete",
+  "constant": "WS_METHODS.providerAuthComplete",
+  "kind": "unary",
+  "requiredScope": "providers:manage",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:78",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:860",
+  "mobileReachable": true
+ },
+ {
+  "method": "provider.chatgpt.reconnect-profile",
+  "constant": "WS_METHODS.chatGptReconnectProfile",
+  "kind": "unary",
+  "requiredScope": "providers:manage",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:81",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:866",
+  "mobileReachable": true
+ },
+ {
+  "method": "provider.chatgpt.import-profile",
+  "constant": "WS_METHODS.chatGptImportProfile",
+  "kind": "unary",
+  "requiredScope": "providers:manage",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:82",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:871",
+  "mobileReachable": true
+ },
+ {
+  "method": "provider.chatgpt.handoff.subscribe",
+  "constant": "WS_METHODS.chatGptHandoffSubscribe",
+  "kind": "stream",
+  "requiredScope": "providers:manage",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:83",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:876",
+  "mobileReachable": true
+ },
+ {
+  "method": "provider.auth.respond",
+  "constant": "WS_METHODS.providerAuthRespond",
+  "kind": "unary",
+  "requiredScope": "providers:manage",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:84",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:854",
+  "mobileReachable": true
+ },
+ {
+  "method": "provider.auth.cancel",
+  "constant": "WS_METHODS.providerAuthCancel",
+  "kind": "unary",
+  "requiredScope": "providers:manage",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:85",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:883",
+  "mobileReachable": true
+ },
+ {
+  "method": "provider.auth.removeMethod",
+  "constant": "WS_METHODS.providerAuthRemoveMethod",
+  "kind": "unary",
+  "requiredScope": "providers:manage",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:86",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:889",
+  "mobileReachable": true
+ },
+ {
+  "method": "provider.auth.logout",
+  "constant": "WS_METHODS.providerAuthLogout",
+  "kind": "unary",
+  "requiredScope": "providers:manage",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:87",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:895",
+  "mobileReachable": true
+ },
+ {
+  "method": "provider.auth.subscribe",
+  "constant": "WS_METHODS.providerAuthSubscribe",
+  "kind": "stream",
+  "requiredScope": "providers:manage",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:88",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:901",
+  "mobileReachable": true
+ },
+ {
+  "method": "provider.install.start",
+  "constant": "WS_METHODS.providerInstallStart",
+  "kind": "unary",
+  "requiredScope": "providers:manage",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:89",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:908",
+  "mobileReachable": true
+ },
+ {
+  "method": "provider.install.cancel",
+  "constant": "WS_METHODS.providerInstallCancel",
+  "kind": "unary",
+  "requiredScope": "providers:manage",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:90",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:914",
+  "mobileReachable": true
+ },
+ {
+  "method": "provider.install.subscribe",
+  "constant": "WS_METHODS.providerInstallSubscribe",
+  "kind": "stream",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:91",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:920",
+  "mobileReachable": true
+ },
+ {
+  "method": "provider.install.remove",
+  "constant": "WS_METHODS.providerInstallRemove",
+  "kind": "unary",
+  "requiredScope": "providers:manage",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:92",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:927",
+  "mobileReachable": true
+ },
+ {
+  "method": "server.updateServer",
+  "constant": "WS_METHODS.serverUpdateServer",
+  "kind": "unary",
+  "requiredScope": "environment:maintain",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:93",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:939",
+  "mobileReachable": true
+ },
+ {
+  "method": "server.getNpmRelease",
+  "constant": "WS_METHODS.serverGetNpmRelease",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:73",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:933",
+  "mobileReachable": true
+ },
+ {
+  "method": "server.updateServerWithProgress",
+  "constant": "WS_METHODS.serverUpdateServerWithProgress",
+  "kind": "stream",
+  "requiredScope": "environment:maintain",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:94",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:945",
+  "mobileReachable": true
+ },
+ {
+  "method": "server.commitDesktopUpdate",
+  "constant": "WS_METHODS.serverCommitDesktopUpdate",
+  "kind": "unary",
+  "requiredScope": "environment:maintain",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:95",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:952",
+  "mobileReachable": true
+ },
+ {
+  "method": "server.upsertKeybinding",
+  "constant": "WS_METHODS.serverUpsertKeybinding",
+  "kind": "unary",
+  "requiredScope": "settings:write",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:96",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:754",
+  "mobileReachable": true
+ },
+ {
+  "method": "server.removeKeybinding",
+  "constant": "WS_METHODS.serverRemoveKeybinding",
+  "kind": "unary",
+  "requiredScope": "settings:write",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:97",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:760",
+  "mobileReachable": true
+ },
+ {
+  "method": "server.runStorageCleanup",
+  "constant": "WS_METHODS.serverRunStorageCleanup",
+  "kind": "unary",
+  "requiredScope": "settings:write",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:29",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:958",
+  "mobileReachable": true
+ },
+ {
+  "method": "server.getStorageCleanupReport",
+  "constant": "WS_METHODS.serverGetStorageCleanupReport",
+  "kind": "stream",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:98",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:963",
+  "mobileReachable": true
+ },
+ {
+  "method": "server.getDatabaseStorage",
+  "constant": "WS_METHODS.serverGetDatabaseStorage",
+  "kind": "stream",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:99",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:970",
+  "mobileReachable": true
+ },
+ {
+  "method": "server.getSettings",
+  "constant": "WS_METHODS.serverGetSettings",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:100",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1045",
+  "mobileReachable": false
+ },
+ {
+  "method": "server.reclaimDatabaseSpace",
+  "constant": "WS_METHODS.serverReclaimDatabaseSpace",
+  "kind": "unary",
+  "requiredScope": "environment:maintain",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:31",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:977",
+  "mobileReachable": true
+ },
+ {
+  "method": "server.updateSettings",
+  "constant": "WS_METHODS.serverUpdateSettings",
+  "kind": "unary",
+  "requiredScope": "settings:write",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:108",
+  "scopeDependsOnPayload": true,
+  "definedAt": "packages/contracts/src/rpc.ts:1051",
+  "mobileReachable": true
+ },
+ {
+  "method": "peerLinks.list",
+  "constant": "WS_METHODS.peerLinksList",
+  "kind": "unary",
+  "requiredScope": "access:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:101",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:982",
+  "mobileReachable": true
+ },
+ {
+  "method": "peerLinks.names",
+  "constant": "WS_METHODS.peerLinksNames",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:103",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:989",
+  "mobileReachable": true
+ },
+ {
+  "method": "peerLinks.link",
+  "constant": "WS_METHODS.peerLinksLink",
+  "kind": "unary",
+  "requiredScope": "access:write",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:100",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:995",
+  "mobileReachable": true
+ },
+ {
+  "method": "peerLinks.unlink",
+  "constant": "WS_METHODS.peerLinksUnlink",
+  "kind": "unary",
+  "requiredScope": "access:write",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:101",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1001",
+  "mobileReachable": true
+ },
+ {
+  "method": "peerLinks.answerRequest",
+  "constant": "WS_METHODS.peerLinksAnswerRequest",
+  "kind": "unary",
+  "requiredScope": "access:write",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:103",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1039",
+  "mobileReachable": true
+ },
+ {
+  "method": "peerLinks.subscribeThread",
+  "constant": "WS_METHODS.peerLinksSubscribeThread",
+  "kind": "stream",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:105",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1008",
+  "mobileReachable": true
+ },
+ {
+  "method": "peerLinks.threadHistoryPage",
+  "constant": "WS_METHODS.peerLinksThreadHistoryPage",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:106",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1015",
+  "mobileReachable": true
+ },
+ {
+  "method": "peerLinks.threadItem",
+  "constant": "WS_METHODS.peerLinksThreadItem",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:107",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1021",
+  "mobileReachable": true
+ },
+ {
+  "method": "peerLinks.pairClient",
+  "constant": "WS_METHODS.peerLinksPairClient",
+  "kind": "unary",
+  "requiredScope": "access:write",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:104",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1027",
+  "mobileReachable": true
+ },
+ {
+  "method": "peerLinks.pairLink",
+  "constant": "WS_METHODS.peerLinksPairLink",
+  "kind": "unary",
+  "requiredScope": "access:write",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:105",
+  "scopeDependsOnPayload": true,
+  "definedAt": "packages/contracts/src/rpc.ts:1033",
+  "mobileReachable": true
+ },
+ {
+  "method": "server.discoverSourceControl",
+  "constant": "WS_METHODS.serverDiscoverSourceControl",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:121",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1060",
+  "mobileReachable": true
+ },
+ {
+  "method": "server.checkSecretSource",
+  "constant": "WS_METHODS.serverCheckSecretSource",
+  "kind": "unary",
+  "requiredScope": "settings:write",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:33",
+  "scopeDependsOnPayload": true,
+  "definedAt": "packages/contracts/src/rpc.ts:1066",
+  "mobileReachable": true
+ },
+ {
+  "method": "server.searchAcpRegistry",
+  "constant": "WS_METHODS.serverSearchAcpRegistry",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:109",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1072",
+  "mobileReachable": true
+ },
+ {
+  "method": "server.prepareAcpRegistryAgent",
+  "constant": "WS_METHODS.serverPrepareAcpRegistryAgent",
+  "kind": "unary",
+  "requiredScope": "providers:manage",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:110",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1078",
+  "mobileReachable": true
+ },
+ {
+  "method": "server.uninstallAcpRegistryManagedBinary",
+  "constant": "WS_METHODS.serverUninstallAcpRegistryManagedBinary",
+  "kind": "unary",
+  "requiredScope": "providers:manage",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:111",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1084",
+  "mobileReachable": true
+ },
+ {
+  "method": "server.acceptAcpRegistryUrlAuth",
+  "constant": "WS_METHODS.serverAcceptAcpRegistryUrlAuth",
+  "kind": "unary",
+  "requiredScope": "providers:manage",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:112",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1093",
+  "mobileReachable": true
+ },
+ {
+  "method": "server.listAcpRegistrySessions",
+  "constant": "WS_METHODS.serverListAcpRegistrySessions",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:113",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1099",
+  "mobileReachable": true
+ },
+ {
+  "method": "server.importAcpRegistrySession",
+  "constant": "WS_METHODS.serverImportAcpRegistrySession",
+  "kind": "unary",
+  "requiredScope": "orchestration:operate",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:114",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1105",
+  "mobileReachable": true
+ },
+ {
+  "method": "server.deleteAcpRegistrySession",
+  "constant": "WS_METHODS.serverDeleteAcpRegistrySession",
+  "kind": "unary",
+  "requiredScope": "orchestration:operate",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:115",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1111",
+  "mobileReachable": true
+ },
+ {
+  "method": "server.listAcpRegistryProviders",
+  "constant": "WS_METHODS.serverListAcpRegistryProviders",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:116",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1117",
+  "mobileReachable": true
+ },
+ {
+  "method": "server.getProviderRuntimeModeLimits",
+  "constant": "WS_METHODS.serverGetProviderRuntimeModeLimits",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:117",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:825",
+  "mobileReachable": true
+ },
+ {
+  "method": "server.setAcpRegistryProvider",
+  "constant": "WS_METHODS.serverSetAcpRegistryProvider",
+  "kind": "unary",
+  "requiredScope": "providers:manage",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:118",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1123",
+  "mobileReachable": true
+ },
+ {
+  "method": "server.disableAcpRegistryProvider",
+  "constant": "WS_METHODS.serverDisableAcpRegistryProvider",
+  "kind": "unary",
+  "requiredScope": "providers:manage",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:119",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1129",
+  "mobileReachable": true
+ },
+ {
+  "method": "server.logoutAcpRegistry",
+  "constant": "WS_METHODS.serverLogoutAcpRegistry",
+  "kind": "unary",
+  "requiredScope": "providers:manage",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:120",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1138",
+  "mobileReachable": true
+ },
+ {
+  "method": "server.getTraceDiagnostics",
+  "constant": "WS_METHODS.serverGetTraceDiagnostics",
+  "kind": "unary",
+  "requiredScope": "diagnostics:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:122",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1144",
+  "mobileReachable": true
+ },
+ {
+  "method": "server.getProcessDiagnostics",
+  "constant": "WS_METHODS.serverGetProcessDiagnostics",
+  "kind": "unary",
+  "requiredScope": "diagnostics:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:123",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1150",
+  "mobileReachable": true
+ },
+ {
+  "method": "server.getHostResources",
+  "constant": "WS_METHODS.serverGetHostResources",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:125",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1156",
+  "mobileReachable": true
+ },
+ {
+  "method": "server.getProcessResourceHistory",
+  "constant": "WS_METHODS.serverGetProcessResourceHistory",
+  "kind": "unary",
+  "requiredScope": "diagnostics:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:126",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1162",
+  "mobileReachable": true
+ },
+ {
+  "method": "server.getResourceTelemetryHistory",
+  "constant": "WS_METHODS.serverGetResourceTelemetryHistory",
+  "kind": "unary",
+  "requiredScope": "diagnostics:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:127",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1168",
+  "mobileReachable": true
+ },
+ {
+  "method": "server.retryResourceTelemetry",
+  "constant": "WS_METHODS.serverRetryResourceTelemetry",
+  "kind": "unary",
+  "requiredScope": "diagnostics:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:128",
+  "scopeDependsOnPayload": true,
+  "definedAt": "packages/contracts/src/rpc.ts:1177",
+  "mobileReachable": true
+ },
+ {
+  "method": "server.checkOtlpEndpoint",
+  "constant": "WS_METHODS.serverCheckOtlpEndpoint",
+  "kind": "unary",
+  "requiredScope": "settings:write",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:32",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1183",
+  "mobileReachable": true
+ },
+ {
+  "method": "server.listTextGeneratorModels",
+  "constant": "WS_METHODS.serverListTextGeneratorModels",
+  "kind": "unary",
+  "requiredScope": "settings:write",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:35",
+  "scopeDependsOnPayload": true,
+  "definedAt": "packages/contracts/src/rpc.ts:1189",
+  "mobileReachable": true
+ },
+ {
+  "method": "server.prepareTriage",
+  "constant": "WS_METHODS.serverPrepareTriage",
+  "kind": "unary",
+  "requiredScope": "orchestration:operate",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:82",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1195",
+  "mobileReachable": true
+ },
+ {
+  "method": "server.getUsageSummary",
+  "constant": "WS_METHODS.serverGetUsageSummary",
+  "kind": "unary",
+  "requiredScope": "diagnostics:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:129",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1201",
+  "mobileReachable": true
+ },
+ {
+  "method": "server.refreshUsageRates",
+  "constant": "WS_METHODS.serverRefreshUsageRates",
+  "kind": "unary",
+  "requiredScope": "diagnostics:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:130",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1207",
+  "mobileReachable": true
+ },
+ {
+  "method": "server.signalProcess",
+  "constant": "WS_METHODS.serverSignalProcess",
+  "kind": "unary",
+  "requiredScope": "environment:maintain",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:131",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1213",
+  "mobileReachable": true
+ },
+ {
+  "method": "workflows.subscribe",
+  "constant": "WS_METHODS.workflowsSubscribe",
+  "kind": "stream",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:134",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2355",
+  "mobileReachable": true
+ },
+ {
+  "method": "workflows.counts",
+  "constant": "WS_METHODS.workflowsCounts",
+  "kind": "stream",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:135",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2362",
+  "mobileReachable": true
+ },
+ {
+  "method": "workflows.get",
+  "constant": "WS_METHODS.workflowsGet",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:136",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2369",
+  "mobileReachable": true
+ },
+ {
+  "method": "workflows.about",
+  "constant": "WS_METHODS.workflowsAbout",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:137",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2375",
+  "mobileReachable": true
+ },
+ {
+  "method": "workflows.answer",
+  "constant": "WS_METHODS.workflowsAnswer",
+  "kind": "unary",
+  "requiredScope": "orchestration:operate",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:90",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2381",
+  "mobileReachable": true
+ },
+ {
+  "method": "workflows.resume",
+  "constant": "WS_METHODS.workflowsResume",
+  "kind": "unary",
+  "requiredScope": "orchestration:operate",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:91",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2386",
+  "mobileReachable": true
+ },
+ {
+  "method": "workflows.cancel",
+  "constant": "WS_METHODS.workflowsCancel",
+  "kind": "unary",
+  "requiredScope": "orchestration:operate",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:92",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2391",
+  "mobileReachable": true
+ },
+ {
+  "method": "workflows.getDefinition",
+  "constant": "WS_METHODS.workflowsGetDefinition",
+  "kind": "unary",
+  "requiredScope": "filesystem:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:138",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2396",
+  "mobileReachable": true
+ },
+ {
+  "method": "workflows.saveDefinition",
+  "constant": "WS_METHODS.workflowsSaveDefinition",
+  "kind": "unary",
+  "requiredScope": "terminal:operate",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:94",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2402",
+  "mobileReachable": true
+ },
+ {
+  "method": "workflows.deleteDefinition",
+  "constant": "WS_METHODS.workflowsDeleteDefinition",
+  "kind": "unary",
+  "requiredScope": "terminal:operate",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:95",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2408",
+  "mobileReachable": true
+ },
+ {
+  "method": "scheduledTasks.subscribe",
+  "constant": "WS_METHODS.scheduledTasksSubscribe",
+  "kind": "stream",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:133",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2414",
+  "mobileReachable": true
+ },
+ {
+  "method": "scheduledTasks.upsert",
+  "constant": "WS_METHODS.scheduledTasksUpsert",
+  "kind": "unary",
+  "requiredScope": "orchestration:operate",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:83",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2421",
+  "mobileReachable": true
+ },
+ {
+  "method": "scheduledTasks.setEnabled",
+  "constant": "WS_METHODS.scheduledTasksSetEnabled",
+  "kind": "unary",
+  "requiredScope": "orchestration:operate",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:84",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2427",
+  "mobileReachable": true
+ },
+ {
+  "method": "scheduledTasks.delete",
+  "constant": "WS_METHODS.scheduledTasksDelete",
+  "kind": "unary",
+  "requiredScope": "orchestration:operate",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:85",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2433",
+  "mobileReachable": true
+ },
+ {
+  "method": "scheduledTasks.runNow",
+  "constant": "WS_METHODS.scheduledTasksRunNow",
+  "kind": "unary",
+  "requiredScope": "orchestration:operate",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:86",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2439",
+  "mobileReachable": true
+ },
+ {
+  "method": "scheduledTasks.rotateWebhookToken",
+  "constant": "WS_METHODS.scheduledTasksRotateWebhookToken",
+  "kind": "unary",
+  "requiredScope": "orchestration:operate",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:87",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2445",
+  "mobileReachable": true
+ },
+ {
+  "method": "secrets.answerRequest",
+  "constant": "WS_METHODS.secretsAnswerRequest",
+  "kind": "unary",
+  "requiredScope": "orchestration:operate",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:139",
+  "scopeDependsOnPayload": true,
+  "definedAt": "packages/contracts/src/rpc.ts:2460",
+  "mobileReachable": true
+ },
+ {
+  "method": "agentFeedback.answerRequest",
+  "constant": "WS_METHODS.agentFeedbackAnswerRequest",
+  "kind": "unary",
+  "requiredScope": "orchestration:operate",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:140",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2465",
+  "mobileReachable": true
+ },
+ {
+  "method": "scheduledTasks.listWebhookDeliveries",
+  "constant": "WS_METHODS.scheduledTasksListWebhookDeliveries",
+  "kind": "unary",
+  "requiredScope": "orchestration:operate",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:142",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2470",
+  "mobileReachable": true
+ },
+ {
+  "method": "scheduledTasks.getWebhookDelivery",
+  "constant": "WS_METHODS.scheduledTasksGetWebhookDelivery",
+  "kind": "unary",
+  "requiredScope": "orchestration:operate",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:143",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2479",
+  "mobileReachable": true
+ },
+ {
+  "method": "server.reportClientActivity",
+  "constant": "WS_METHODS.serverReportClientActivity",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:132",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1232",
+  "mobileReachable": true
+ },
+ {
+  "method": "cloud.getRelayClientStatus",
+  "constant": "WS_METHODS.cloudGetRelayClientStatus",
+  "kind": "unary",
+  "requiredScope": "relay:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:144",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1219",
+  "mobileReachable": false
+ },
+ {
+  "method": "cloud.installRelayClient",
+  "constant": "WS_METHODS.cloudInstallRelayClient",
+  "kind": "stream",
+  "requiredScope": "relay:write",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:145",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1225",
+  "mobileReachable": true
+ },
+ {
+  "method": "pullRequests.list",
+  "constant": "WS_METHODS.pullRequestsList",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:146",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1243",
+  "mobileReachable": true
+ },
+ {
+  "method": "pullRequests.listStats",
+  "constant": "WS_METHODS.pullRequestsListStats",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:147",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1250",
+  "mobileReachable": true
+ },
+ {
+  "method": "pullRequests.filterOptions",
+  "constant": "WS_METHODS.pullRequestsFilterOptions",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:148",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1256",
+  "mobileReachable": true
+ },
+ {
+  "method": "pullRequests.summary",
+  "constant": "WS_METHODS.pullRequestsSummary",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:149",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1274",
+  "mobileReachable": true
+ },
+ {
+  "method": "pullRequests.routing",
+  "constant": "WS_METHODS.pullRequestsRouting",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:150",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1262",
+  "mobileReachable": true
+ },
+ {
+  "method": "pullRequests.routingIdentity",
+  "constant": "WS_METHODS.pullRequestsRoutingIdentity",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:151",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1268",
+  "mobileReachable": true
+ },
+ {
+  "method": "pullRequests.stack",
+  "constant": "WS_METHODS.pullRequestsStack",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:152",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1280",
+  "mobileReachable": true
+ },
+ {
+  "method": "pullRequests.linkedThreads",
+  "constant": "WS_METHODS.pullRequestsLinkedThreads",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:153",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1286",
+  "mobileReachable": true
+ },
+ {
+  "method": "pullRequests.detail",
+  "constant": "WS_METHODS.pullRequestsDetail",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:154",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1292",
+  "mobileReachable": true
+ },
+ {
+  "method": "pullRequests.preview",
+  "constant": "WS_METHODS.pullRequestsPreview",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:164",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1298",
+  "mobileReachable": true
+ },
+ {
+  "method": "pullRequests.checks",
+  "constant": "WS_METHODS.pullRequestsChecks",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:165",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1304",
+  "mobileReachable": true
+ },
+ {
+  "method": "pullRequests.activity",
+  "constant": "WS_METHODS.pullRequestsActivity",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:166",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1310",
+  "mobileReachable": true
+ },
+ {
+  "method": "pullRequests.reviewGuide",
+  "constant": "WS_METHODS.pullRequestsReviewGuide",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:167",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1316",
+  "mobileReachable": true
+ },
+ {
+  "method": "pullRequests.generateReviewGuide",
+  "constant": "WS_METHODS.pullRequestsGenerateReviewGuide",
+  "kind": "unary",
+  "requiredScope": "orchestration:operate",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:57",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1322",
+  "mobileReachable": true
+ },
+ {
+  "method": "pullRequests.threadComments",
+  "constant": "WS_METHODS.pullRequestsThreadComments",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:168",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1328",
+  "mobileReachable": true
+ },
+ {
+  "method": "pullRequests.diffFileContents",
+  "constant": "WS_METHODS.pullRequestsDiffFileContents",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:169",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1334",
+  "mobileReachable": true
+ },
+ {
+  "method": "pullRequests.filesViewed",
+  "constant": "WS_METHODS.pullRequestsFilesViewed",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:170",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1340",
+  "mobileReachable": true
+ },
+ {
+  "method": "pullRequests.changeBreakdown",
+  "constant": "WS_METHODS.pullRequestsChangeBreakdown",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:171",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1346",
+  "mobileReachable": true
+ },
+ {
+  "method": "pullRequests.setFilesViewed",
+  "constant": "WS_METHODS.pullRequestsSetFilesViewed",
+  "kind": "unary",
+  "requiredScope": "source-control:write",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:45",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1352",
+  "mobileReachable": true
+ },
+ {
+  "method": "pullRequests.runAction",
+  "constant": "WS_METHODS.pullRequestsRunAction",
+  "kind": "unary",
+  "requiredScope": "source-control:write",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:37",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1358",
+  "mobileReachable": true
+ },
+ {
+  "method": "pullRequests.update",
+  "constant": "WS_METHODS.pullRequestsUpdate",
+  "kind": "unary",
+  "requiredScope": "source-control:write",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:38",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1365",
+  "mobileReachable": true
+ },
+ {
+  "method": "pullRequests.comment",
+  "constant": "WS_METHODS.pullRequestsComment",
+  "kind": "unary",
+  "requiredScope": "source-control:write",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:39",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1371",
+  "mobileReachable": true
+ },
+ {
+  "method": "pullRequests.updateComment",
+  "constant": "WS_METHODS.pullRequestsUpdateComment",
+  "kind": "unary",
+  "requiredScope": "source-control:write",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:40",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1377",
+  "mobileReachable": true
+ },
+ {
+  "method": "pullRequests.submitReview",
+  "constant": "WS_METHODS.pullRequestsSubmitReview",
+  "kind": "unary",
+  "requiredScope": "source-control:write",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:41",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1383",
+  "mobileReachable": true
+ },
+ {
+  "method": "pullRequests.replyToThread",
+  "constant": "WS_METHODS.pullRequestsReplyToThread",
+  "kind": "unary",
+  "requiredScope": "source-control:write",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:42",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1389",
+  "mobileReachable": true
+ },
+ {
+  "method": "pullRequests.setThreadResolution",
+  "constant": "WS_METHODS.pullRequestsSetThreadResolution",
+  "kind": "unary",
+  "requiredScope": "source-control:write",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:43",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1395",
+  "mobileReachable": true
+ },
+ {
+  "method": "pullRequests.setReaction",
+  "constant": "WS_METHODS.pullRequestsSetReaction",
+  "kind": "unary",
+  "requiredScope": "source-control:write",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:44",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1401",
+  "mobileReachable": true
+ },
+ {
+  "method": "pullRequests.invalidate",
+  "constant": "WS_METHODS.pullRequestsInvalidate",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:172",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1407",
+  "mobileReachable": true
+ },
+ {
+  "method": "pullRequests.reportState",
+  "constant": "WS_METHODS.pullRequestsReportState",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:173",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1413",
+  "mobileReachable": true
+ },
+ {
+  "method": "pullRequests.subscribeRefreshes",
+  "constant": "WS_METHODS.pullRequestsSubscribeRefreshes",
+  "kind": "stream",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:174",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1419",
+  "mobileReachable": true
+ },
+ {
+  "method": "pullRequests.subscribeLinkedThreadRefreshes",
+  "constant": "WS_METHODS.pullRequestsSubscribeLinkedThreadRefreshes",
+  "kind": "stream",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:175",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1427",
+  "mobileReachable": true
+ },
+ {
+  "method": "pullRequests.reviewerCandidates",
+  "constant": "WS_METHODS.pullRequestsReviewerCandidates",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:176",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1438",
+  "mobileReachable": true
+ },
+ {
+  "method": "pullRequests.requestReviewers",
+  "constant": "WS_METHODS.pullRequestsRequestReviewers",
+  "kind": "unary",
+  "requiredScope": "source-control:write",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:46",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1444",
+  "mobileReachable": true
+ },
+ {
+  "method": "pullRequests.labelCandidates",
+  "constant": "WS_METHODS.pullRequestsLabelCandidates",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:177",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1450",
+  "mobileReachable": true
+ },
+ {
+  "method": "pullRequests.setLabels",
+  "constant": "WS_METHODS.pullRequestsSetLabels",
+  "kind": "unary",
+  "requiredScope": "source-control:write",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:47",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1456",
+  "mobileReachable": true
+ },
+ {
+  "method": "sourceControl.lookupRepository",
+  "constant": "WS_METHODS.sourceControlLookupRepository",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:178",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1564",
+  "mobileReachable": true
+ },
+ {
+  "method": "sourceControl.cloneRepository",
+  "constant": "WS_METHODS.sourceControlCloneRepository",
+  "kind": "unary",
+  "requiredScope": "source-control:write",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:59",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1570",
+  "mobileReachable": false
+ },
+ {
+  "method": "sourceControl.publishRepository",
+  "constant": "WS_METHODS.sourceControlPublishRepository",
+  "kind": "unary",
+  "requiredScope": "source-control:write",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:60",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1647",
+  "mobileReachable": true
+ },
+ {
+  "method": "sourceControl.signInStart",
+  "constant": "WS_METHODS.sourceControlSignInStart",
+  "kind": "unary",
+  "requiredScope": "settings:write",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:63",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1577",
+  "mobileReachable": true
+ },
+ {
+  "method": "sourceControl.signInWait",
+  "constant": "WS_METHODS.sourceControlSignInWait",
+  "kind": "unary",
+  "requiredScope": "settings:write",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:64",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1584",
+  "mobileReachable": true
+ },
+ {
+  "method": "sourceControl.signInCancel",
+  "constant": "WS_METHODS.sourceControlSignInCancel",
+  "kind": "unary",
+  "requiredScope": "settings:write",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:65",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1591",
+  "mobileReachable": true
+ },
+ {
+  "method": "sourceControl.appAccess",
+  "constant": "WS_METHODS.sourceControlAppAccess",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:179",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1597",
+  "mobileReachable": true
+ },
+ {
+  "method": "sourceControl.starred",
+  "constant": "WS_METHODS.sourceControlStarred",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:180",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1604",
+  "mobileReachable": true
+ },
+ {
+  "method": "sourceControl.star",
+  "constant": "WS_METHODS.sourceControlStar",
+  "kind": "unary",
+  "requiredScope": "source-control:write",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:61",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1611",
+  "mobileReachable": true
+ },
+ {
+  "method": "projectClone.start",
+  "constant": "WS_METHODS.projectCloneStart",
+  "kind": "unary",
+  "requiredScope": "source-control:write",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:66",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1618",
+  "mobileReachable": true
+ },
+ {
+  "method": "projectClone.cancel",
+  "constant": "WS_METHODS.projectCloneCancel",
+  "kind": "unary",
+  "requiredScope": "source-control:write",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:67",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1628",
+  "mobileReachable": true
+ },
+ {
+  "method": "projectClone.retry",
+  "constant": "WS_METHODS.projectCloneRetry",
+  "kind": "unary",
+  "requiredScope": "source-control:write",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:68",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1634",
+  "mobileReachable": true
+ },
+ {
+  "method": "subscribeProjectClones",
+  "constant": "WS_METHODS.subscribeProjectClones",
+  "kind": "stream",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:181",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1640",
+  "mobileReachable": true
+ },
+ {
+  "method": "projects.listEntries",
+  "constant": "WS_METHODS.projectsListEntries",
+  "kind": "unary",
+  "requiredScope": "filesystem:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:182",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1665",
+  "mobileReachable": true
+ },
+ {
+  "method": "projects.listIgnoredFiles",
+  "constant": "WS_METHODS.projectsListIgnoredFiles",
+  "kind": "unary",
+  "requiredScope": "filesystem:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:183",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1671",
+  "mobileReachable": true
+ },
+ {
+  "method": "projects.readFile",
+  "constant": "WS_METHODS.projectsReadFile",
+  "kind": "unary",
+  "requiredScope": "filesystem:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:184",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1677",
+  "mobileReachable": true
+ },
+ {
+  "method": "projects.searchContents",
+  "constant": "WS_METHODS.projectsSearchContents",
+  "kind": "unary",
+  "requiredScope": "filesystem:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:185",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1659",
+  "mobileReachable": false
+ },
+ {
+  "method": "projects.searchEntries",
+  "constant": "WS_METHODS.projectsSearchEntries",
+  "kind": "unary",
+  "requiredScope": "filesystem:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:186",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1653",
+  "mobileReachable": true
+ },
+ {
+  "method": "projects.ensureScratch",
+  "constant": "WS_METHODS.projectsEnsureScratch",
+  "kind": "unary",
+  "requiredScope": "orchestration:operate",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:188",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1695",
+  "mobileReachable": true
+ },
+ {
+  "method": "projects.createNew",
+  "constant": "WS_METHODS.projectsCreateNew",
+  "kind": "unary",
+  "requiredScope": "orchestration:operate",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:189",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1701",
+  "mobileReachable": true
+ },
+ {
+  "method": "projects.createFromThread",
+  "constant": "WS_METHODS.projectsCreateFromThread",
+  "kind": "unary",
+  "requiredScope": "orchestration:operate",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:58",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1707",
+  "mobileReachable": true
+ },
+ {
+  "method": "projects.writeFile",
+  "constant": "WS_METHODS.projectsWriteFile",
+  "kind": "unary",
+  "requiredScope": "filesystem:write",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:187",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1683",
+  "mobileReachable": true
+ },
+ {
+  "method": "projects.mutate",
+  "constant": "WS_METHODS.projectsMutate",
+  "kind": "unary",
+  "requiredScope": "orchestration:operate",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:70",
+  "scopeDependsOnPayload": true,
+  "definedAt": "packages/contracts/src/rpc.ts:1689",
+  "mobileReachable": true
+ },
+ {
+  "method": "shell.openInEditor",
+  "constant": "WS_METHODS.shellOpenInEditor",
+  "kind": "unary",
+  "requiredScope": "orchestration:operate",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:190",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1713",
+  "mobileReachable": true
+ },
+ {
+  "method": "filesystem.browse",
+  "constant": "WS_METHODS.filesystemBrowse",
+  "kind": "unary",
+  "requiredScope": "filesystem:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:191",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1724",
+  "mobileReachable": true
+ },
+ {
+  "method": "workspace.listFolders",
+  "constant": "WS_METHODS.workspaceListFolders",
+  "kind": "unary",
+  "requiredScope": "filesystem:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:192",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1730",
+  "mobileReachable": true
+ },
+ {
+  "method": "workspace.scanFolders",
+  "constant": "WS_METHODS.workspaceScanFolders",
+  "kind": "unary",
+  "requiredScope": "filesystem:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:195",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1736",
+  "mobileReachable": true
+ },
+ {
+  "method": "workspace.taskFolder",
+  "constant": "WS_METHODS.workspaceTaskFolder",
+  "kind": "unary",
+  "requiredScope": "filesystem:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:196",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1742",
+  "mobileReachable": true
+ },
+ {
+  "method": "workspace.addTaskFolderRepository",
+  "constant": "WS_METHODS.workspaceAddTaskFolderRepository",
+  "kind": "unary",
+  "requiredScope": "source-control:write",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:74",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1748",
+  "mobileReachable": true
+ },
+ {
+  "method": "workspace.layoutCommands",
+  "constant": "WS_METHODS.workspaceLayoutCommands",
+  "kind": "unary",
+  "requiredScope": "filesystem:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:194",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1757",
+  "mobileReachable": true
+ },
+ {
+  "method": "workspace.approveLayoutCommands",
+  "constant": "WS_METHODS.workspaceApproveLayoutCommands",
+  "kind": "unary",
+  "requiredScope": "terminal:operate",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:76",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1763",
+  "mobileReachable": true
+ },
+ {
+  "method": "filesystem.getMetadata",
+  "constant": "WS_METHODS.filesystemGetMetadata",
+  "kind": "unary",
+  "requiredScope": "filesystem:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:197",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1718",
+  "mobileReachable": true
+ },
+ {
+  "method": "agentSessions.scan",
+  "constant": "WS_METHODS.agentSessionsScan",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:198",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1769",
+  "mobileReachable": false
+ },
+ {
+  "method": "agentSessions.import",
+  "constant": "WS_METHODS.agentSessionsImport",
+  "kind": "unary",
+  "requiredScope": "orchestration:operate",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:199",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1775",
+  "mobileReachable": false
+ },
+ {
+  "method": "assets.createUrl",
+  "constant": "WS_METHODS.assetsCreateUrl",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:200",
+  "scopeDependsOnPayload": true,
+  "definedAt": "packages/contracts/src/rpc.ts:1786",
+  "mobileReachable": true
+ },
+ {
+  "method": "assets.persistChatAttachments",
+  "constant": "WS_METHODS.assetsPersistChatAttachments",
+  "kind": "unary",
+  "requiredScope": "orchestration:operate",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:201",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1792",
+  "mobileReachable": true
+ },
+ {
+  "method": "attachments.createUploadUrl",
+  "constant": "WS_METHODS.attachmentsCreateUploadUrl",
+  "kind": "unary",
+  "requiredScope": "orchestration:operate",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:202",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1798",
+  "mobileReachable": true
+ },
+ {
+  "method": "attachments.delete",
+  "constant": "WS_METHODS.attachmentsDelete",
+  "kind": "unary",
+  "requiredScope": "orchestration:operate",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:203",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1804",
+  "mobileReachable": true
+ },
+ {
+  "method": "mcpApps.callTool",
+  "constant": "WS_METHODS.mcpAppsCallTool",
+  "kind": "unary",
+  "requiredScope": "orchestration:operate",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:205",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1809",
+  "mobileReachable": true
+ },
+ {
+  "method": "mcpApps.toolInfo",
+  "constant": "WS_METHODS.mcpAppsToolInfo",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:206",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1815",
+  "mobileReachable": true
+ },
+ {
+  "method": "mcpApps.readResource",
+  "constant": "WS_METHODS.mcpAppsReadResource",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:207",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1826",
+  "mobileReachable": true
+ },
+ {
+  "method": "mcpApps.updateModelContext",
+  "constant": "WS_METHODS.mcpAppsUpdateModelContext",
+  "kind": "unary",
+  "requiredScope": "orchestration:operate",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:208",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1821",
+  "mobileReachable": true
+ },
+ {
+  "method": "provider.uploadFeedback",
+  "constant": "WS_METHODS.providerUploadFeedback",
+  "kind": "unary",
+  "requiredScope": "orchestration:operate",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:204",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1832",
+  "mobileReachable": true
+ },
+ {
+  "method": "provider.mcpSignIn.start",
+  "constant": "WS_METHODS.providerMcpSignInStart",
+  "kind": "unary",
+  "requiredScope": "providers:manage",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:79",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1838",
+  "mobileReachable": true
+ },
+ {
+  "method": "provider.mcpSignIn.complete",
+  "constant": "WS_METHODS.providerMcpSignInComplete",
+  "kind": "unary",
+  "requiredScope": "providers:manage",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:80",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1844",
+  "mobileReachable": true
+ },
+ {
+  "method": "subscribeVcsStatus",
+  "constant": "WS_METHODS.subscribeVcsStatus",
+  "kind": "stream",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:209",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1863",
+  "mobileReachable": true
+ },
+ {
+  "method": "subscribeVcsBranch",
+  "constant": "WS_METHODS.subscribeVcsBranch",
+  "kind": "stream",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:210",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1850",
+  "mobileReachable": true
+ },
+ {
+  "method": "vcs.refreshBranch",
+  "constant": "WS_METHODS.vcsRefreshBranch",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:211",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1857",
+  "mobileReachable": true
+ },
+ {
+  "method": "subscribeWorktreeSetup",
+  "constant": "WS_METHODS.subscribeWorktreeSetup",
+  "kind": "stream",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:212",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1885",
+  "mobileReachable": true
+ },
+ {
+  "method": "worktreeSetup.cancel",
+  "constant": "WS_METHODS.worktreeSetupCancel",
+  "kind": "unary",
+  "requiredScope": "orchestration:operate",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:213",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1892",
+  "mobileReachable": true
+ },
+ {
+  "method": "vcs.pull",
+  "constant": "WS_METHODS.vcsPull",
+  "kind": "unary",
+  "requiredScope": "source-control:write",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:69",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1870",
+  "mobileReachable": true
+ },
+ {
+  "method": "vcs.refreshStatus",
+  "constant": "WS_METHODS.vcsRefreshStatus",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:215",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1876",
+  "mobileReachable": true
+ },
+ {
+  "method": "git.runStackedAction",
+  "constant": "WS_METHODS.gitRunStackedAction",
+  "kind": "stream",
+  "requiredScope": "source-control:write",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:70",
+  "scopeDependsOnPayload": true,
+  "definedAt": "packages/contracts/src/rpc.ts:1898",
+  "mobileReachable": true
+ },
+ {
+  "method": "git.resolvePullRequest",
+  "constant": "WS_METHODS.gitResolvePullRequest",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:216",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1905",
+  "mobileReachable": true
+ },
+ {
+  "method": "git.preparePullRequestThread",
+  "constant": "WS_METHODS.gitPreparePullRequestThread",
+  "kind": "unary",
+  "requiredScope": "source-control:write",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:71",
+  "scopeDependsOnPayload": true,
+  "definedAt": "packages/contracts/src/rpc.ts:1911",
+  "mobileReachable": true
+ },
+ {
+  "method": "vcs.listRefs",
+  "constant": "WS_METHODS.vcsListRefs",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:217",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1917",
+  "mobileReachable": true
+ },
+ {
+  "method": "vcs.createWorktree",
+  "constant": "WS_METHODS.vcsCreateWorktree",
+  "kind": "unary",
+  "requiredScope": "source-control:write",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:72",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1923",
+  "mobileReachable": true
+ },
+ {
+  "method": "vcs.removeWorktree",
+  "constant": "WS_METHODS.vcsRemoveWorktree",
+  "kind": "unary",
+  "requiredScope": "source-control:write",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:73",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1930",
+  "mobileReachable": true
+ },
+ {
+  "method": "vcs.createRef",
+  "constant": "WS_METHODS.vcsCreateRef",
+  "kind": "unary",
+  "requiredScope": "source-control:write",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:77",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1935",
+  "mobileReachable": true
+ },
+ {
+  "method": "vcs.switchRef",
+  "constant": "WS_METHODS.vcsSwitchRef",
+  "kind": "unary",
+  "requiredScope": "source-control:write",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:78",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1941",
+  "mobileReachable": true
+ },
+ {
+  "method": "vcs.init",
+  "constant": "WS_METHODS.vcsInit",
+  "kind": "unary",
+  "requiredScope": "source-control:write",
+  "scopeDeclaredAt": "packages/contracts/src/clientRpcPermissions.ts:79",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1947",
+  "mobileReachable": true
+ },
+ {
+  "method": "review.getBranchCommits",
+  "constant": "WS_METHODS.reviewGetBranchCommits",
+  "kind": "unary",
+  "requiredScope": "filesystem:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:218",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1952",
+  "mobileReachable": true
+ },
+ {
+  "method": "review.getDiffPreview",
+  "constant": "WS_METHODS.reviewGetDiffPreview",
+  "kind": "unary",
+  "requiredScope": "filesystem:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:219",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1958",
+  "mobileReachable": true
+ },
+ {
+  "method": "review.getDiffFileContents",
+  "constant": "WS_METHODS.reviewGetDiffFileContents",
+  "kind": "unary",
+  "requiredScope": "filesystem:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:220",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1964",
+  "mobileReachable": true
+ },
+ {
+  "method": "terminal.open",
+  "constant": "WS_METHODS.terminalOpen",
+  "kind": "unary",
+  "requiredScope": "terminal:operate",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:221",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1970",
+  "mobileReachable": true
+ },
+ {
+  "method": "terminal.attach",
+  "constant": "WS_METHODS.terminalAttach",
+  "kind": "stream",
+  "requiredScope": "terminal:operate",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:222",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1976",
+  "mobileReachable": true
+ },
+ {
+  "method": "terminal.observe",
+  "constant": "WS_METHODS.terminalObserve",
+  "kind": "stream",
+  "requiredScope": "terminal:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:223",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1983",
+  "mobileReachable": true
+ },
+ {
+  "method": "terminal.write",
+  "constant": "WS_METHODS.terminalWrite",
+  "kind": "unary",
+  "requiredScope": "terminal:operate",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:224",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1990",
+  "mobileReachable": true
+ },
+ {
+  "method": "terminal.resize",
+  "constant": "WS_METHODS.terminalResize",
+  "kind": "unary",
+  "requiredScope": "terminal:operate",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:225",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:1995",
+  "mobileReachable": true
+ },
+ {
+  "method": "terminal.clear",
+  "constant": "WS_METHODS.terminalClear",
+  "kind": "unary",
+  "requiredScope": "terminal:operate",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:226",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2000",
+  "mobileReachable": true
+ },
+ {
+  "method": "terminal.close",
+  "constant": "WS_METHODS.terminalClose",
+  "kind": "unary",
+  "requiredScope": "terminal:operate",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:227",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2005",
+  "mobileReachable": true
+ },
+ {
+  "method": "subscribeTerminalMetadata",
+  "constant": "WS_METHODS.subscribeTerminalMetadata",
+  "kind": "stream",
+  "requiredScope": "terminal:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:228",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2316",
+  "mobileReachable": true
+ },
+ {
+  "method": "preview.open",
+  "constant": "WS_METHODS.previewOpen",
+  "kind": "unary",
+  "requiredScope": "preview:operate",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:229",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2010",
+  "mobileReachable": true
+ },
+ {
+  "method": "preview.resize",
+  "constant": "WS_METHODS.previewResize",
+  "kind": "unary",
+  "requiredScope": "preview:operate",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:230",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2016",
+  "mobileReachable": true
+ },
+ {
+  "method": "preview.adjust",
+  "constant": "WS_METHODS.previewAdjust",
+  "kind": "unary",
+  "requiredScope": "preview:operate",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:231",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2022",
+  "mobileReachable": true
+ },
+ {
+  "method": "preview.close",
+  "constant": "WS_METHODS.previewClose",
+  "kind": "unary",
+  "requiredScope": "preview:operate",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:232",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2028",
+  "mobileReachable": true
+ },
+ {
+  "method": "preview.list",
+  "constant": "WS_METHODS.previewList",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:233",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2033",
+  "mobileReachable": true
+ },
+ {
+  "method": "preview.clearProfile",
+  "constant": "WS_METHODS.previewClearProfile",
+  "kind": "unary",
+  "requiredScope": "preview:operate",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:234",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2039",
+  "mobileReachable": true
+ },
+ {
+  "method": "preview.reportProfiles",
+  "constant": "WS_METHODS.previewReportProfiles",
+  "kind": "unary",
+  "requiredScope": "preview:operate",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:235",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2044",
+  "mobileReachable": true
+ },
+ {
+  "method": "preview.reportStatus",
+  "constant": "WS_METHODS.previewReportStatus",
+  "kind": "unary",
+  "requiredScope": "preview:operate",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:236",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2049",
+  "mobileReachable": true
+ },
+ {
+  "method": "subscribePreviewEvents",
+  "constant": "WS_METHODS.subscribePreviewEvents",
+  "kind": "stream",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:238",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2054",
+  "mobileReachable": true
+ },
+ {
+  "method": "preview.stopLocalServer",
+  "constant": "WS_METHODS.previewStopLocalServer",
+  "kind": "unary",
+  "requiredScope": "terminal:operate",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:237",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2061",
+  "mobileReachable": true
+ },
+ {
+  "method": "subscribeDiscoveredLocalServers",
+  "constant": "WS_METHODS.subscribeDiscoveredLocalServers",
+  "kind": "stream",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:239",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2066",
+  "mobileReachable": true
+ },
+ {
+  "method": "device.configure",
+  "constant": "WS_METHODS.deviceConfigure",
+  "kind": "unary",
+  "requiredScope": "settings:write",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:240",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2099",
+  "mobileReachable": true
+ },
+ {
+  "method": "device.list",
+  "constant": "WS_METHODS.deviceList",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:244",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2093",
+  "mobileReachable": true
+ },
+ {
+  "method": "device.testHost",
+  "constant": "WS_METHODS.deviceTestHost",
+  "kind": "unary",
+  "requiredScope": "settings:write",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:241",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2075",
+  "mobileReachable": true
+ },
+ {
+  "method": "device.easAccount",
+  "constant": "WS_METHODS.deviceEasAccount",
+  "kind": "unary",
+  "requiredScope": "settings:write",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:242",
+  "scopeDependsOnPayload": true,
+  "definedAt": "packages/contracts/src/rpc.ts:2081",
+  "mobileReachable": true
+ },
+ {
+  "method": "device.simlockIdentity",
+  "constant": "WS_METHODS.deviceSimlockIdentity",
+  "kind": "unary",
+  "requiredScope": "settings:write",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:243",
+  "scopeDependsOnPayload": true,
+  "definedAt": "packages/contracts/src/rpc.ts:2087",
+  "mobileReachable": false
+ },
+ {
+  "method": "device.open",
+  "constant": "WS_METHODS.deviceOpen",
+  "kind": "unary",
+  "requiredScope": "orchestration:operate",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:245",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2105",
+  "mobileReachable": true
+ },
+ {
+  "method": "device.close",
+  "constant": "WS_METHODS.deviceClose",
+  "kind": "unary",
+  "requiredScope": "orchestration:operate",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:246",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2111",
+  "mobileReachable": true
+ },
+ {
+  "method": "device.shutdown",
+  "constant": "WS_METHODS.deviceShutdown",
+  "kind": "unary",
+  "requiredScope": "orchestration:operate",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:247",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2116",
+  "mobileReachable": true
+ },
+ {
+  "method": "device.detail",
+  "constant": "WS_METHODS.deviceDetail",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:248",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2121",
+  "mobileReachable": true
+ },
+ {
+  "method": "device.action",
+  "constant": "WS_METHODS.deviceAction",
+  "kind": "unary",
+  "requiredScope": "orchestration:operate",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:249",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2127",
+  "mobileReachable": true
+ },
+ {
+  "method": "subscribeDeviceState",
+  "constant": "WS_METHODS.subscribeDeviceState",
+  "kind": "stream",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:250",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2133",
+  "mobileReachable": true
+ },
+ {
+  "method": "subscribeServerConfig",
+  "constant": "WS_METHODS.subscribeServerConfig",
+  "kind": "stream",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:251",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2323",
+  "mobileReachable": true
+ },
+ {
+  "method": "subscribeServerLifecycle",
+  "constant": "WS_METHODS.subscribeServerLifecycle",
+  "kind": "stream",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:252",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2348",
+  "mobileReachable": true
+ },
+ {
+  "method": "subscribeAuthAccess",
+  "constant": "WS_METHODS.subscribeAuthAccess",
+  "kind": "stream",
+  "requiredScope": "access:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:253",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2488",
+  "mobileReachable": true
+ },
+ {
+  "method": "subscribeResourceTelemetry",
+  "constant": "WS_METHODS.subscribeResourceTelemetry",
+  "kind": "stream",
+  "requiredScope": "diagnostics:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:214",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2495",
+  "mobileReachable": true
+ },
+ {
+  "method": "orchestration.dispatchCommand",
+  "constant": "ORCHESTRATION_V2_WS_METHODS.dispatchCommand",
+  "kind": "unary",
+  "requiredScope": "orchestration:operate",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:47",
+  "scopeDependsOnPayload": true,
+  "definedAt": "packages/contracts/src/rpc.ts:2140",
+  "mobileReachable": true
+ },
+ {
+  "method": "orchestration.getWorkflowScript",
+  "constant": "ORCHESTRATION_V2_WS_METHODS.getWorkflowScript",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:48",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2252",
+  "mobileReachable": true
+ },
+ {
+  "method": "orchestration.getNativeChildWork",
+  "constant": "ORCHESTRATION_V2_WS_METHODS.getNativeChildWork",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:49",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2261",
+  "mobileReachable": true
+ },
+ {
+  "method": "orchestration.stopWorkflow",
+  "constant": "ORCHESTRATION_V2_WS_METHODS.stopWorkflow",
+  "kind": "unary",
+  "requiredScope": "orchestration:operate",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:50",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2240",
+  "mobileReachable": true
+ },
+ {
+  "method": "orchestration.forceStopThread",
+  "constant": "ORCHESTRATION_V2_WS_METHODS.forceStopThread",
+  "kind": "unary",
+  "requiredScope": "orchestration:operate",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:51",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2246",
+  "mobileReachable": true
+ },
+ {
+  "method": "orchestration.getTurnItem",
+  "constant": "ORCHESTRATION_V2_WS_METHODS.getTurnItem",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:64",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2270",
+  "mobileReachable": true
+ },
+ {
+  "method": "orchestration.getTurnDiff",
+  "constant": "ORCHESTRATION_V2_WS_METHODS.getTurnDiff",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:52",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2146",
+  "mobileReachable": true
+ },
+ {
+  "method": "orchestration.getFullThreadDiff",
+  "constant": "ORCHESTRATION_V2_WS_METHODS.getFullThreadDiff",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:53",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2152",
+  "mobileReachable": true
+ },
+ {
+  "method": "orchestration.searchThreads",
+  "constant": "ORCHESTRATION_V2_WS_METHODS.searchThreads",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:54",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2177",
+  "mobileReachable": true
+ },
+ {
+  "method": "orchestration.searchThread",
+  "constant": "ORCHESTRATION_V2_WS_METHODS.searchThread",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:55",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2161",
+  "mobileReachable": true
+ },
+ {
+  "method": "orchestration.searchThreadStream",
+  "constant": "ORCHESTRATION_V2_WS_METHODS.searchThreadStream",
+  "kind": "stream",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:56",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2167",
+  "mobileReachable": true
+ },
+ {
+  "method": "orchestration.getArchivedShellSnapshot",
+  "constant": "ORCHESTRATION_V2_WS_METHODS.getArchivedShellSnapshot",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:57",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2183",
+  "mobileReachable": true
+ },
+ {
+  "method": "orchestration.getThreadFamily",
+  "constant": "ORCHESTRATION_V2_WS_METHODS.getThreadFamily",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:58",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2192",
+  "mobileReachable": true
+ },
+ {
+  "method": "orchestration.getThreadTitles",
+  "constant": "ORCHESTRATION_V2_WS_METHODS.getThreadTitles",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:59",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2198",
+  "mobileReachable": true
+ },
+ {
+  "method": "orchestration.getThreadLinkMetadata",
+  "constant": "ORCHESTRATION_V2_WS_METHODS.getThreadLinkMetadata",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:60",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2204",
+  "mobileReachable": true
+ },
+ {
+  "method": "orchestration.getWorktreeThreadIds",
+  "constant": "ORCHESTRATION_V2_WS_METHODS.getWorktreeThreadIds",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:61",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2213",
+  "mobileReachable": true
+ },
+ {
+  "method": "orchestration.getOlderSettledThreads",
+  "constant": "ORCHESTRATION_V2_WS_METHODS.getOlderSettledThreads",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:62",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2222",
+  "mobileReachable": true
+ },
+ {
+  "method": "orchestration.getThreadProjection",
+  "constant": "ORCHESTRATION_V2_WS_METHODS.getThreadProjection",
+  "kind": "unary",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:63",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2231",
+  "mobileReachable": true
+ },
+ {
+  "method": "orchestration.launchThread",
+  "constant": "ORCHESTRATION_V2_WS_METHODS.launchThread",
+  "kind": "unary",
+  "requiredScope": "orchestration:operate",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:65",
+  "scopeDependsOnPayload": true,
+  "definedAt": "packages/contracts/src/rpc.ts:2276",
+  "mobileReachable": true
+ },
+ {
+  "method": "orchestration.subscribeShell",
+  "constant": "ORCHESTRATION_V2_WS_METHODS.subscribeShell",
+  "kind": "stream",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:66",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2282",
+  "mobileReachable": true
+ },
+ {
+  "method": "orchestration.subscribeThread",
+  "constant": "ORCHESTRATION_V2_WS_METHODS.subscribeThread",
+  "kind": "stream",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:67",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2289",
+  "mobileReachable": true
+ },
+ {
+  "method": "orchestration.subscribeCommandOutput",
+  "constant": "ORCHESTRATION_V2_WS_METHODS.subscribeCommandOutput",
+  "kind": "stream",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:68",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2296",
+  "mobileReachable": true
+ },
+ {
+  "method": "orchestration.subscribePromptSuggestion",
+  "constant": "ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion",
+  "kind": "stream",
+  "requiredScope": "orchestration:read",
+  "scopeDeclaredAt": "apps/server/src/auth/RpcAuthorization.ts:69",
+  "scopeDependsOnPayload": false,
+  "definedAt": "packages/contracts/src/rpc.ts:2306",
+  "mobileReachable": true
+ }
+]

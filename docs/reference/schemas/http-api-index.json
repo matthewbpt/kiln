@@ -1,0 +1,618 @@
+[
+ {
+  "group": "metadata",
+  "name": "descriptor",
+  "method": "GET",
+  "path": "/.well-known/t3/environment",
+  "payloadContentTypes": [],
+  "middlewares": []
+ },
+ {
+  "group": "auth",
+  "name": "session",
+  "method": "GET",
+  "path": "/api/auth/session",
+  "payloadContentTypes": [],
+  "middlewares": []
+ },
+ {
+  "group": "auth",
+  "name": "browserSession",
+  "method": "POST",
+  "path": "/api/auth/browser-session",
+  "payloadContentTypes": [
+   "application/json"
+  ],
+  "middlewares": []
+ },
+ {
+  "group": "auth",
+  "name": "token",
+  "method": "POST",
+  "path": "/oauth/token",
+  "payloadContentTypes": [
+   "application/x-www-form-urlencoded"
+  ],
+  "middlewares": []
+ },
+ {
+  "group": "auth",
+  "name": "webSocketTicket",
+  "method": "POST",
+  "path": "/api/auth/websocket-ticket",
+  "payloadContentTypes": [],
+  "middlewares": [
+   "EnvironmentAuthenticatedAuth"
+  ]
+ },
+ {
+  "group": "auth",
+  "name": "webSocketTicketFor",
+  "method": "POST",
+  "path": "/api/auth/websocket-ticket/:use",
+  "payloadContentTypes": [],
+  "middlewares": [
+   "EnvironmentAuthenticatedAuth"
+  ]
+ },
+ {
+  "group": "auth",
+  "name": "pairingCredential",
+  "method": "POST",
+  "path": "/api/auth/pairing-token",
+  "payloadContentTypes": [
+   "application/json"
+  ],
+  "middlewares": [
+   "EnvironmentAuthenticatedAuth"
+  ]
+ },
+ {
+  "group": "auth",
+  "name": "revokePairingLink",
+  "method": "POST",
+  "path": "/api/auth/pairing-links/revoke",
+  "payloadContentTypes": [
+   "application/json"
+  ],
+  "middlewares": [
+   "EnvironmentAuthenticatedAuth"
+  ]
+ },
+ {
+  "group": "auth",
+  "name": "revokeClient",
+  "method": "POST",
+  "path": "/api/auth/clients/revoke",
+  "payloadContentTypes": [
+   "application/json"
+  ],
+  "middlewares": [
+   "EnvironmentAuthenticatedAuth"
+  ]
+ },
+ {
+  "group": "auth",
+  "name": "approveConnectDevice",
+  "method": "POST",
+  "path": "/api/auth/connect-devices/approve",
+  "payloadContentTypes": [
+   "application/json"
+  ],
+  "middlewares": [
+   "EnvironmentAuthenticatedAuth"
+  ]
+ },
+ {
+  "group": "auth",
+  "name": "revokeConnectDevice",
+  "method": "POST",
+  "path": "/api/auth/connect-devices/revoke",
+  "payloadContentTypes": [
+   "application/json"
+  ],
+  "middlewares": [
+   "EnvironmentAuthenticatedAuth"
+  ]
+ },
+ {
+  "group": "auth",
+  "name": "revokeOtherClients",
+  "method": "POST",
+  "path": "/api/auth/clients/revoke-others",
+  "payloadContentTypes": [],
+  "middlewares": [
+   "EnvironmentAuthenticatedAuth"
+  ]
+ },
+ {
+  "group": "mcpOAuth",
+  "name": "protectedResource",
+  "method": "GET",
+  "path": "/.well-known/oauth-protected-resource",
+  "payloadContentTypes": [],
+  "middlewares": []
+ },
+ {
+  "group": "mcpOAuth",
+  "name": "mcpProtectedResource",
+  "method": "GET",
+  "path": "/.well-known/oauth-protected-resource/mcp",
+  "payloadContentTypes": [],
+  "middlewares": []
+ },
+ {
+  "group": "mcpOAuth",
+  "name": "authorizationServer",
+  "method": "GET",
+  "path": "/.well-known/oauth-authorization-server",
+  "payloadContentTypes": [],
+  "middlewares": []
+ },
+ {
+  "group": "mcpOAuth",
+  "name": "register",
+  "method": "POST",
+  "path": "/oauth/mcp/register",
+  "payloadContentTypes": [
+   "application/json"
+  ],
+  "middlewares": []
+ },
+ {
+  "group": "mcpOAuth",
+  "name": "authorize",
+  "method": "GET",
+  "path": "/oauth/mcp/authorize",
+  "payloadContentTypes": [],
+  "middlewares": []
+ },
+ {
+  "group": "mcpOAuth",
+  "name": "approval",
+  "method": "POST",
+  "path": "/oauth/mcp/approval",
+  "payloadContentTypes": [
+   "application/json"
+  ],
+  "middlewares": []
+ },
+ {
+  "group": "mcpOAuth",
+  "name": "decision",
+  "method": "POST",
+  "path": "/oauth/mcp/decision",
+  "payloadContentTypes": [
+   "application/json"
+  ],
+  "middlewares": []
+ },
+ {
+  "group": "mcpOAuth",
+  "name": "token",
+  "method": "POST",
+  "path": "/oauth/mcp/token",
+  "payloadContentTypes": [
+   "application/x-www-form-urlencoded"
+  ],
+  "middlewares": []
+ },
+ {
+  "group": "mcpOAuth",
+  "name": "revoke",
+  "method": "POST",
+  "path": "/oauth/mcp/revoke",
+  "payloadContentTypes": [
+   "application/x-www-form-urlencoded"
+  ],
+  "middlewares": []
+ },
+ {
+  "group": "orchestration",
+  "name": "shellSnapshot",
+  "method": "GET",
+  "path": "/api/orchestration/shell",
+  "payloadContentTypes": [],
+  "middlewares": [
+   "EnvironmentAuthenticatedAuth"
+  ]
+ },
+ {
+  "group": "orchestration",
+  "name": "threadSnapshot",
+  "method": "GET",
+  "path": "/api/orchestration/threads/:threadId",
+  "payloadContentTypes": [],
+  "middlewares": [
+   "EnvironmentAuthenticatedAuth"
+  ]
+ },
+ {
+  "group": "orchestration",
+  "name": "threadTranscript",
+  "method": "GET",
+  "path": "/api/orchestration/threads/:threadId/transcript",
+  "payloadContentTypes": [],
+  "middlewares": [
+   "EnvironmentAuthenticatedAuth"
+  ]
+ },
+ {
+  "group": "orchestration",
+  "name": "threadBoundedSnapshot",
+  "method": "GET",
+  "path": "/api/orchestration/threads/:threadId/bounded",
+  "payloadContentTypes": [],
+  "middlewares": [
+   "EnvironmentAuthenticatedAuth"
+  ]
+ },
+ {
+  "group": "orchestration",
+  "name": "threadHistoryPage",
+  "method": "GET",
+  "path": "/api/orchestration/threads/:threadId/history",
+  "payloadContentTypes": [],
+  "middlewares": [
+   "EnvironmentAuthenticatedAuth"
+  ]
+ },
+ {
+  "group": "pullRequests",
+  "name": "diff",
+  "method": "POST",
+  "path": "/api/pull-requests/diff",
+  "payloadContentTypes": [
+   "application/json"
+  ],
+  "middlewares": [
+   "EnvironmentAuthenticatedAuth"
+  ]
+ },
+ {
+  "group": "projects",
+  "name": "snapshot",
+  "method": "GET",
+  "path": "/api/projects",
+  "payloadContentTypes": [],
+  "middlewares": [
+   "EnvironmentAuthenticatedAuth"
+  ]
+ },
+ {
+  "group": "projects",
+  "name": "mutate",
+  "method": "POST",
+  "path": "/api/projects/mutate",
+  "payloadContentTypes": [
+   "application/json"
+  ],
+  "middlewares": [
+   "EnvironmentAuthenticatedAuth"
+  ]
+ },
+ {
+  "group": "voice",
+  "name": "cloudKeys",
+  "method": "GET",
+  "path": "/api/voice/cloud/keys",
+  "payloadContentTypes": [],
+  "middlewares": [
+   "EnvironmentAuthenticatedAuth"
+  ]
+ },
+ {
+  "group": "voice",
+  "name": "setCloudKey",
+  "method": "POST",
+  "path": "/api/voice/cloud/:provider/key",
+  "payloadContentTypes": [
+   "application/json"
+  ],
+  "middlewares": [
+   "EnvironmentAuthenticatedAuth"
+  ]
+ },
+ {
+  "group": "voice",
+  "name": "cloudModels",
+  "method": "GET",
+  "path": "/api/voice/cloud/openrouter/models",
+  "payloadContentTypes": [],
+  "middlewares": [
+   "EnvironmentAuthenticatedAuth"
+  ]
+ },
+ {
+  "group": "voice",
+  "name": "transcribeCloud",
+  "method": "POST",
+  "path": "/api/voice/cloud/:provider/transcribe",
+  "payloadContentTypes": [
+   "application/octet-stream"
+  ],
+  "middlewares": [
+   "EnvironmentVoiceBodyLimit",
+   "EnvironmentAuthenticatedAuth"
+  ]
+ },
+ {
+  "group": "voice",
+  "name": "status",
+  "method": "GET",
+  "path": "/api/voice/status",
+  "payloadContentTypes": [],
+  "middlewares": [
+   "EnvironmentAuthenticatedAuth"
+  ]
+ },
+ {
+  "group": "voice",
+  "name": "prepareModel",
+  "method": "POST",
+  "path": "/api/voice/models/prepare",
+  "payloadContentTypes": [],
+  "middlewares": [
+   "EnvironmentAuthenticatedAuth"
+  ]
+ },
+ {
+  "group": "voice",
+  "name": "models",
+  "method": "GET",
+  "path": "/api/voice/models",
+  "payloadContentTypes": [],
+  "middlewares": [
+   "EnvironmentAuthenticatedAuth"
+  ]
+ },
+ {
+  "group": "voice",
+  "name": "downloadModel",
+  "method": "POST",
+  "path": "/api/voice/models/download",
+  "payloadContentTypes": [
+   "application/json"
+  ],
+  "middlewares": [
+   "EnvironmentAuthenticatedAuth"
+  ]
+ },
+ {
+  "group": "voice",
+  "name": "selectModel",
+  "method": "POST",
+  "path": "/api/voice/models/select",
+  "payloadContentTypes": [
+   "application/json"
+  ],
+  "middlewares": [
+   "EnvironmentAuthenticatedAuth"
+  ]
+ },
+ {
+  "group": "voice",
+  "name": "cancelModelDownload",
+  "method": "POST",
+  "path": "/api/voice/models/cancel",
+  "payloadContentTypes": [
+   "application/json"
+  ],
+  "middlewares": [
+   "EnvironmentAuthenticatedAuth"
+  ]
+ },
+ {
+  "group": "voice",
+  "name": "removeModel",
+  "method": "POST",
+  "path": "/api/voice/models/remove",
+  "payloadContentTypes": [
+   "application/json"
+  ],
+  "middlewares": [
+   "EnvironmentAuthenticatedAuth"
+  ]
+ },
+ {
+  "group": "voice",
+  "name": "linkModels",
+  "method": "POST",
+  "path": "/api/voice/models/link",
+  "payloadContentTypes": [
+   "application/json"
+  ],
+  "middlewares": [
+   "EnvironmentAuthenticatedAuth"
+  ]
+ },
+ {
+  "group": "voice",
+  "name": "updateAcceleration",
+  "method": "POST",
+  "path": "/api/voice/acceleration",
+  "payloadContentTypes": [
+   "application/json"
+  ],
+  "middlewares": [
+   "EnvironmentAuthenticatedAuth"
+  ]
+ },
+ {
+  "group": "voice",
+  "name": "updateModelUnloadTimeout",
+  "method": "POST",
+  "path": "/api/voice/model-unload-timeout",
+  "payloadContentTypes": [
+   "application/json"
+  ],
+  "middlewares": [
+   "EnvironmentAuthenticatedAuth"
+  ]
+ },
+ {
+  "group": "voice",
+  "name": "transcribe",
+  "method": "POST",
+  "path": "/api/voice/transcribe",
+  "payloadContentTypes": [
+   "application/octet-stream"
+  ],
+  "middlewares": [
+   "EnvironmentVoiceBodyLimit",
+   "EnvironmentAuthenticatedAuth"
+  ]
+ },
+ {
+  "group": "voice",
+  "name": "postProcess",
+  "method": "POST",
+  "path": "/api/voice/post-process",
+  "payloadContentTypes": [
+   "application/json"
+  ],
+  "middlewares": [
+   "EnvironmentAuthenticatedAuth"
+  ]
+ },
+ {
+  "group": "connect",
+  "name": "linkProof",
+  "method": "POST",
+  "path": "/api/connect/link-proof",
+  "payloadContentTypes": [
+   "application/json"
+  ],
+  "middlewares": [
+   "EnvironmentAuthenticatedAuth"
+  ]
+ },
+ {
+  "group": "connect",
+  "name": "relayConfig",
+  "method": "POST",
+  "path": "/api/connect/relay-config",
+  "payloadContentTypes": [
+   "application/json"
+  ],
+  "middlewares": [
+   "EnvironmentAuthenticatedAuth"
+  ]
+ },
+ {
+  "group": "connect",
+  "name": "linkState",
+  "method": "GET",
+  "path": "/api/connect/link-state",
+  "payloadContentTypes": [],
+  "middlewares": [
+   "EnvironmentAuthenticatedAuth"
+  ]
+ },
+ {
+  "group": "connect",
+  "name": "checkReachability",
+  "method": "POST",
+  "path": "/api/connect/reachability",
+  "payloadContentTypes": [],
+  "middlewares": [
+   "EnvironmentAuthenticatedAuth"
+  ]
+ },
+ {
+  "group": "connect",
+  "name": "unlink",
+  "method": "POST",
+  "path": "/api/connect/unlink",
+  "payloadContentTypes": [],
+  "middlewares": [
+   "EnvironmentAuthenticatedAuth"
+  ]
+ },
+ {
+  "group": "connect",
+  "name": "preferences",
+  "method": "POST",
+  "path": "/api/connect/preferences",
+  "payloadContentTypes": [
+   "application/json"
+  ],
+  "middlewares": [
+   "EnvironmentAuthenticatedAuth"
+  ]
+ },
+ {
+  "group": "connect",
+  "name": "liveActivityPreference",
+  "method": "POST",
+  "path": "/api/connect/live-activity-preference",
+  "payloadContentTypes": [
+   "application/json"
+  ],
+  "middlewares": [
+   "EnvironmentAuthenticatedAuth"
+  ]
+ },
+ {
+  "group": "connect",
+  "name": "health",
+  "method": "POST",
+  "path": "/api/t3-connect/health",
+  "payloadContentTypes": [
+   "application/json"
+  ],
+  "middlewares": []
+ },
+ {
+  "group": "connect",
+  "name": "t3MintCredential",
+  "method": "POST",
+  "path": "/api/t3-connect/mint-credential",
+  "payloadContentTypes": [
+   "application/json"
+  ],
+  "middlewares": []
+ },
+ {
+  "group": "webhooks",
+  "name": "webhookPost",
+  "method": "POST",
+  "path": "/api/hooks/:hookId/:token",
+  "payloadContentTypes": [],
+  "middlewares": []
+ },
+ {
+  "group": "webhooks",
+  "name": "webhookPut",
+  "method": "PUT",
+  "path": "/api/hooks/:hookId/:token",
+  "payloadContentTypes": [],
+  "middlewares": []
+ },
+ {
+  "group": "webhooks",
+  "name": "webhookPatch",
+  "method": "PATCH",
+  "path": "/api/hooks/:hookId/:token",
+  "payloadContentTypes": [],
+  "middlewares": []
+ },
+ {
+  "group": "webhooks",
+  "name": "webhookGet",
+  "method": "GET",
+  "path": "/api/hooks/:hookId/:token",
+  "payloadContentTypes": [],
+  "middlewares": []
+ },
+ {
+  "group": "peerLink",
+  "name": "clientPairing",
+  "method": "POST",
+  "path": "/api/peer-link/client-pairing",
+  "payloadContentTypes": [
+   "application/json"
+  ],
+  "middlewares": []
+ }
+]

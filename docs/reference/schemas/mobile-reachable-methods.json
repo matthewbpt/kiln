@@ -1,0 +1,834 @@
+{
+ "ORCHESTRATION_V2_WS_METHODS.dispatchCommand": [
+  "packages/client-runtime/src/operations/commands.ts",
+  "packages/client-runtime/src/state/orchestration.ts"
+ ],
+ "ORCHESTRATION_V2_WS_METHODS.forceStopThread": [
+  "packages/client-runtime/src/state/orchestration.ts"
+ ],
+ "ORCHESTRATION_V2_WS_METHODS.getArchivedShellSnapshot": [
+  "packages/client-runtime/src/state/orchestration.ts"
+ ],
+ "ORCHESTRATION_V2_WS_METHODS.getFullThreadDiff": [
+  "packages/client-runtime/src/state/orchestration.ts"
+ ],
+ "ORCHESTRATION_V2_WS_METHODS.getNativeChildWork": [
+  "packages/client-runtime/src/state/orchestration.ts"
+ ],
+ "ORCHESTRATION_V2_WS_METHODS.getOlderSettledThreads": [
+  "packages/client-runtime/src/state/olderSettledThreads.ts"
+ ],
+ "ORCHESTRATION_V2_WS_METHODS.getThreadFamily": [
+  "packages/client-runtime/src/state/orchestration.ts",
+  "packages/client-runtime/src/state/threadFamilies.ts"
+ ],
+ "ORCHESTRATION_V2_WS_METHODS.getThreadLinkMetadata": [
+  "packages/client-runtime/src/state/orchestration.ts"
+ ],
+ "ORCHESTRATION_V2_WS_METHODS.getThreadProjection": [
+  "packages/client-runtime/src/operations/commands.ts"
+ ],
+ "ORCHESTRATION_V2_WS_METHODS.getThreadTitles": [
+  "packages/client-runtime/src/state/orchestration.ts"
+ ],
+ "ORCHESTRATION_V2_WS_METHODS.getTurnDiff": [
+  "packages/client-runtime/src/state/orchestration.ts"
+ ],
+ "ORCHESTRATION_V2_WS_METHODS.getTurnItem": [
+  "packages/client-runtime/src/state/orchestration.ts",
+  "packages/client-runtime/src/state/threads.ts"
+ ],
+ "ORCHESTRATION_V2_WS_METHODS.getWorkflowScript": [
+  "packages/client-runtime/src/state/orchestration.ts"
+ ],
+ "ORCHESTRATION_V2_WS_METHODS.getWorktreeThreadIds": [
+  "packages/client-runtime/src/state/orchestration.ts"
+ ],
+ "ORCHESTRATION_V2_WS_METHODS.launchThread": [
+  "packages/client-runtime/src/operations/commands.ts"
+ ],
+ "ORCHESTRATION_V2_WS_METHODS.searchThread": [
+  "packages/client-runtime/src/state/orchestration.ts"
+ ],
+ "ORCHESTRATION_V2_WS_METHODS.searchThreadStream": [
+  "packages/client-runtime/src/rpc/client.ts",
+  "packages/client-runtime/src/state/orchestration.ts"
+ ],
+ "ORCHESTRATION_V2_WS_METHODS.searchThreads": [
+  "packages/client-runtime/src/state/olderSettledThreads.ts",
+  "packages/client-runtime/src/state/orchestration.ts"
+ ],
+ "ORCHESTRATION_V2_WS_METHODS.stopWorkflow": [
+  "packages/client-runtime/src/state/orchestration.ts"
+ ],
+ "ORCHESTRATION_V2_WS_METHODS.subscribeCommandOutput": [
+  "packages/client-runtime/src/rpc/client.ts",
+  "packages/client-runtime/src/state/orchestration.ts"
+ ],
+ "ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion": [
+  "packages/client-runtime/src/rpc/client.ts",
+  "packages/client-runtime/src/state/orchestration.ts"
+ ],
+ "ORCHESTRATION_V2_WS_METHODS.subscribeShell": [
+  "packages/client-runtime/src/rpc/client.ts",
+  "packages/client-runtime/src/state/orchestration.ts",
+  "packages/client-runtime/src/state/shell.ts"
+ ],
+ "ORCHESTRATION_V2_WS_METHODS.subscribeThread": [
+  "packages/client-runtime/src/rpc/client.ts",
+  "packages/client-runtime/src/state/orchestration.ts",
+  "packages/client-runtime/src/state/threads.ts"
+ ],
+ "WS_METHODS.agentFeedbackAnswerRequest": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.assetsCreateUrl": [
+  "packages/client-runtime/src/state/assets.ts"
+ ],
+ "WS_METHODS.assetsPersistChatAttachments": [
+  "packages/client-runtime/src/operations/commands.ts"
+ ],
+ "WS_METHODS.attachmentsCreateUploadUrl": [
+  "packages/client-runtime/src/state/attachments.ts"
+ ],
+ "WS_METHODS.attachmentsDelete": [
+  "packages/client-runtime/src/state/attachments.ts"
+ ],
+ "WS_METHODS.chatGptHandoffSubscribe": [
+  "packages/client-runtime/src/rpc/client.ts",
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.chatGptImportProfile": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.chatGptReconnectProfile": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.cloudInstallRelayClient": [
+  "packages/client-runtime/src/rpc/client.ts"
+ ],
+ "WS_METHODS.deviceAction": [
+  "packages/client-runtime/src/state/device.ts"
+ ],
+ "WS_METHODS.deviceClose": [
+  "packages/client-runtime/src/state/device.ts"
+ ],
+ "WS_METHODS.deviceConfigure": [
+  "packages/client-runtime/src/state/device.ts"
+ ],
+ "WS_METHODS.deviceDetail": [
+  "packages/client-runtime/src/state/device.ts"
+ ],
+ "WS_METHODS.deviceEasAccount": [
+  "packages/client-runtime/src/state/device.ts"
+ ],
+ "WS_METHODS.deviceList": [
+  "packages/client-runtime/src/state/device.ts"
+ ],
+ "WS_METHODS.deviceOpen": [
+  "packages/client-runtime/src/state/device.ts"
+ ],
+ "WS_METHODS.deviceShutdown": [
+  "packages/client-runtime/src/state/device.ts"
+ ],
+ "WS_METHODS.deviceTestHost": [
+  "packages/client-runtime/src/state/device.ts"
+ ],
+ "WS_METHODS.filesystemBrowse": [
+  "packages/client-runtime/src/state/filesystem.ts"
+ ],
+ "WS_METHODS.filesystemGetMetadata": [
+  "packages/client-runtime/src/state/fileMetadata.ts",
+  "packages/client-runtime/src/state/filesystem.ts"
+ ],
+ "WS_METHODS.gitPreparePullRequestThread": [
+  "packages/client-runtime/src/state/git.ts"
+ ],
+ "WS_METHODS.gitResolvePullRequest": [
+  "packages/client-runtime/src/state/git.ts"
+ ],
+ "WS_METHODS.gitRunStackedAction": [
+  "packages/client-runtime/src/rpc/client.ts",
+  "packages/client-runtime/src/state/vcsAction.ts"
+ ],
+ "WS_METHODS.guestShareCreate": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.issueTrackersBindProject": [
+  "packages/client-runtime/src/state/issueTrackers.ts"
+ ],
+ "WS_METHODS.issueTrackersConnect": [
+  "packages/client-runtime/src/state/issueTrackers.ts"
+ ],
+ "WS_METHODS.issueTrackersList": [
+  "packages/client-runtime/src/state/issueTrackers.ts"
+ ],
+ "WS_METHODS.issuesCandidates": [
+  "packages/client-runtime/src/state/issues.ts"
+ ],
+ "WS_METHODS.issuesComment": [
+  "packages/client-runtime/src/state/issues.ts"
+ ],
+ "WS_METHODS.issuesComments": [
+  "packages/client-runtime/src/state/issues.ts"
+ ],
+ "WS_METHODS.issuesCreate": [
+  "packages/client-runtime/src/state/issues.ts"
+ ],
+ "WS_METHODS.issuesDetail": [
+  "packages/client-runtime/src/state/issues.ts"
+ ],
+ "WS_METHODS.issuesLinkedThreads": [
+  "packages/client-runtime/src/state/issues.ts"
+ ],
+ "WS_METHODS.issuesList": [
+  "packages/client-runtime/src/state/issues.ts"
+ ],
+ "WS_METHODS.issuesReact": [
+  "packages/client-runtime/src/state/issues.ts"
+ ],
+ "WS_METHODS.issuesSetState": [
+  "packages/client-runtime/src/state/issues.ts"
+ ],
+ "WS_METHODS.issuesTemplates": [
+  "packages/client-runtime/src/state/issues.ts"
+ ],
+ "WS_METHODS.issuesUpdate": [
+  "packages/client-runtime/src/state/issues.ts"
+ ],
+ "WS_METHODS.mcpAppsCallTool": [
+  "packages/client-runtime/src/state/mcpApps.ts"
+ ],
+ "WS_METHODS.mcpAppsReadResource": [
+  "packages/client-runtime/src/state/mcpApps.ts"
+ ],
+ "WS_METHODS.mcpAppsToolInfo": [
+  "packages/client-runtime/src/state/mcpApps.ts"
+ ],
+ "WS_METHODS.mcpAppsUpdateModelContext": [
+  "packages/client-runtime/src/state/mcpApps.ts"
+ ],
+ "WS_METHODS.peerLinksAnswerRequest": [
+  "packages/client-runtime/src/state/peerLinks.ts"
+ ],
+ "WS_METHODS.peerLinksLink": [
+  "packages/client-runtime/src/state/peerLinks.ts"
+ ],
+ "WS_METHODS.peerLinksList": [
+  "packages/client-runtime/src/state/peerLinks.ts"
+ ],
+ "WS_METHODS.peerLinksNames": [
+  "packages/client-runtime/src/state/peerLinks.ts"
+ ],
+ "WS_METHODS.peerLinksPairClient": [
+  "packages/client-runtime/src/state/peerLinks.ts"
+ ],
+ "WS_METHODS.peerLinksPairLink": [
+  "packages/client-runtime/src/state/peerLinks.ts"
+ ],
+ "WS_METHODS.peerLinksSubscribeThread": [
+  "packages/client-runtime/src/rpc/client.ts",
+  "packages/client-runtime/src/state/peerLinks.ts"
+ ],
+ "WS_METHODS.peerLinksThreadHistoryPage": [
+  "packages/client-runtime/src/state/peerLinks.ts"
+ ],
+ "WS_METHODS.peerLinksThreadItem": [
+  "packages/client-runtime/src/state/peerLinks.ts"
+ ],
+ "WS_METHODS.peerLinksUnlink": [
+  "packages/client-runtime/src/state/peerLinks.ts"
+ ],
+ "WS_METHODS.previewAdjust": [
+  "packages/client-runtime/src/state/preview.ts"
+ ],
+ "WS_METHODS.previewClearProfile": [
+  "packages/client-runtime/src/state/preview.ts"
+ ],
+ "WS_METHODS.previewClose": [
+  "packages/client-runtime/src/state/preview.ts"
+ ],
+ "WS_METHODS.previewList": [
+  "packages/client-runtime/src/state/preview.ts"
+ ],
+ "WS_METHODS.previewOpen": [
+  "packages/client-runtime/src/state/preview.ts"
+ ],
+ "WS_METHODS.previewReportProfiles": [
+  "packages/client-runtime/src/state/preview.ts"
+ ],
+ "WS_METHODS.previewReportStatus": [
+  "packages/client-runtime/src/state/preview.ts"
+ ],
+ "WS_METHODS.previewResize": [
+  "packages/client-runtime/src/state/preview.ts"
+ ],
+ "WS_METHODS.previewStopLocalServer": [
+  "packages/client-runtime/src/state/preview.ts"
+ ],
+ "WS_METHODS.projectCloneCancel": [
+  "packages/client-runtime/src/state/sourceControl.ts"
+ ],
+ "WS_METHODS.projectCloneRetry": [
+  "packages/client-runtime/src/state/sourceControl.ts"
+ ],
+ "WS_METHODS.projectCloneStart": [
+  "packages/client-runtime/src/state/sourceControl.ts"
+ ],
+ "WS_METHODS.projectsCreateFromThread": [
+  "packages/client-runtime/src/state/projectCommands.ts"
+ ],
+ "WS_METHODS.projectsCreateNew": [
+  "packages/client-runtime/src/state/projectCommands.ts"
+ ],
+ "WS_METHODS.projectsEnsureScratch": [
+  "packages/client-runtime/src/state/projectCommands.ts"
+ ],
+ "WS_METHODS.projectsListEntries": [
+  "packages/client-runtime/src/state/projectCommands.ts"
+ ],
+ "WS_METHODS.projectsListIgnoredFiles": [
+  "packages/client-runtime/src/state/projectCommands.ts"
+ ],
+ "WS_METHODS.projectsMutate": [
+  "packages/client-runtime/src/operations/commands.ts"
+ ],
+ "WS_METHODS.projectsReadFile": [
+  "packages/client-runtime/src/state/projectCommands.ts"
+ ],
+ "WS_METHODS.projectsSearchEntries": [
+  "packages/client-runtime/src/state/projectCommands.ts"
+ ],
+ "WS_METHODS.projectsWriteFile": [
+  "packages/client-runtime/src/state/projectCommands.ts"
+ ],
+ "WS_METHODS.providerAuthCancel": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.providerAuthComplete": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.providerAuthLogout": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.providerAuthRemoveMethod": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.providerAuthRespond": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.providerAuthStart": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.providerAuthSubscribe": [
+  "packages/client-runtime/src/rpc/client.ts",
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.providerConsumeResetCredit": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.providerInstallCancel": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.providerInstallRemove": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.providerInstallStart": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.providerInstallSubscribe": [
+  "packages/client-runtime/src/rpc/client.ts",
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.providerMcpSignInComplete": [
+  "packages/client-runtime/src/state/threadCommands.ts"
+ ],
+ "WS_METHODS.providerMcpSignInStart": [
+  "packages/client-runtime/src/state/threadCommands.ts"
+ ],
+ "WS_METHODS.providerUploadFeedback": [
+  "packages/client-runtime/src/state/threadCommands.ts"
+ ],
+ "WS_METHODS.pullRequestsActivity": [
+  "packages/client-runtime/src/state/pullRequestRouting.ts",
+  "packages/client-runtime/src/state/pullRequests.ts"
+ ],
+ "WS_METHODS.pullRequestsChangeBreakdown": [
+  "packages/client-runtime/src/state/pullRequestRouting.ts",
+  "packages/client-runtime/src/state/pullRequests.ts"
+ ],
+ "WS_METHODS.pullRequestsChecks": [
+  "packages/client-runtime/src/state/pullRequestRouting.ts",
+  "packages/client-runtime/src/state/pullRequests.ts"
+ ],
+ "WS_METHODS.pullRequestsComment": [
+  "packages/client-runtime/src/state/pullRequestRouting.ts",
+  "packages/client-runtime/src/state/pullRequests.ts"
+ ],
+ "WS_METHODS.pullRequestsDetail": [
+  "packages/client-runtime/src/state/pullRequestRouting.ts",
+  "packages/client-runtime/src/state/pullRequests.ts"
+ ],
+ "WS_METHODS.pullRequestsDiffFileContents": [
+  "packages/client-runtime/src/state/pullRequestRouting.ts",
+  "packages/client-runtime/src/state/pullRequests.ts"
+ ],
+ "WS_METHODS.pullRequestsFilesViewed": [
+  "packages/client-runtime/src/state/pullRequestRouting.ts",
+  "packages/client-runtime/src/state/pullRequests.ts"
+ ],
+ "WS_METHODS.pullRequestsFilterOptions": [
+  "packages/client-runtime/src/state/pullRequests.ts"
+ ],
+ "WS_METHODS.pullRequestsGenerateReviewGuide": [
+  "packages/client-runtime/src/state/pullRequests.ts"
+ ],
+ "WS_METHODS.pullRequestsInvalidate": [
+  "packages/client-runtime/src/state/pullRequestRouting.ts",
+  "packages/client-runtime/src/state/pullRequests.ts"
+ ],
+ "WS_METHODS.pullRequestsLabelCandidates": [
+  "packages/client-runtime/src/state/pullRequestRouting.ts",
+  "packages/client-runtime/src/state/pullRequests.ts"
+ ],
+ "WS_METHODS.pullRequestsLinkedThreads": [
+  "packages/client-runtime/src/state/pullRequests.ts"
+ ],
+ "WS_METHODS.pullRequestsList": [
+  "packages/client-runtime/src/state/pullRequests.ts"
+ ],
+ "WS_METHODS.pullRequestsListStats": [
+  "packages/client-runtime/src/state/pullRequests.ts"
+ ],
+ "WS_METHODS.pullRequestsPreview": [
+  "packages/client-runtime/src/state/pullRequestRouting.ts",
+  "packages/client-runtime/src/state/pullRequests.ts"
+ ],
+ "WS_METHODS.pullRequestsReplyToThread": [
+  "packages/client-runtime/src/state/pullRequestRouting.ts",
+  "packages/client-runtime/src/state/pullRequests.ts"
+ ],
+ "WS_METHODS.pullRequestsReportState": [
+  "packages/client-runtime/src/state/pullRequestRouting.ts"
+ ],
+ "WS_METHODS.pullRequestsRequestReviewers": [
+  "packages/client-runtime/src/state/pullRequestRouting.ts",
+  "packages/client-runtime/src/state/pullRequests.ts"
+ ],
+ "WS_METHODS.pullRequestsReviewGuide": [
+  "packages/client-runtime/src/state/pullRequests.ts"
+ ],
+ "WS_METHODS.pullRequestsReviewerCandidates": [
+  "packages/client-runtime/src/state/pullRequestRouting.ts",
+  "packages/client-runtime/src/state/pullRequests.ts"
+ ],
+ "WS_METHODS.pullRequestsRouting": [
+  "packages/client-runtime/src/state/pullRequestRouting.ts"
+ ],
+ "WS_METHODS.pullRequestsRoutingIdentity": [
+  "packages/client-runtime/src/state/pullRequestRouting.ts"
+ ],
+ "WS_METHODS.pullRequestsRunAction": [
+  "packages/client-runtime/src/state/pullRequestRouting.ts",
+  "packages/client-runtime/src/state/pullRequests.ts"
+ ],
+ "WS_METHODS.pullRequestsSetFilesViewed": [
+  "packages/client-runtime/src/state/pullRequestRouting.ts",
+  "packages/client-runtime/src/state/pullRequests.ts"
+ ],
+ "WS_METHODS.pullRequestsSetLabels": [
+  "packages/client-runtime/src/state/pullRequestRouting.ts",
+  "packages/client-runtime/src/state/pullRequests.ts"
+ ],
+ "WS_METHODS.pullRequestsSetReaction": [
+  "packages/client-runtime/src/state/pullRequestRouting.ts",
+  "packages/client-runtime/src/state/pullRequests.ts"
+ ],
+ "WS_METHODS.pullRequestsSetThreadResolution": [
+  "packages/client-runtime/src/state/pullRequestRouting.ts",
+  "packages/client-runtime/src/state/pullRequests.ts"
+ ],
+ "WS_METHODS.pullRequestsStack": [
+  "packages/client-runtime/src/state/pullRequestRouting.ts",
+  "packages/client-runtime/src/state/pullRequests.ts"
+ ],
+ "WS_METHODS.pullRequestsSubmitReview": [
+  "packages/client-runtime/src/state/pullRequestRouting.ts",
+  "packages/client-runtime/src/state/pullRequests.ts"
+ ],
+ "WS_METHODS.pullRequestsSubscribeLinkedThreadRefreshes": [
+  "packages/client-runtime/src/rpc/client.ts",
+  "packages/client-runtime/src/state/issues.ts",
+  "packages/client-runtime/src/state/pullRequests.ts"
+ ],
+ "WS_METHODS.pullRequestsSubscribeRefreshes": [
+  "packages/client-runtime/src/rpc/client.ts",
+  "packages/client-runtime/src/state/pullRequests.ts"
+ ],
+ "WS_METHODS.pullRequestsSummary": [
+  "packages/client-runtime/src/state/pullRequestRouting.ts",
+  "packages/client-runtime/src/state/pullRequests.ts"
+ ],
+ "WS_METHODS.pullRequestsThreadComments": [
+  "packages/client-runtime/src/state/pullRequestRouting.ts",
+  "packages/client-runtime/src/state/pullRequests.ts"
+ ],
+ "WS_METHODS.pullRequestsUpdate": [
+  "packages/client-runtime/src/state/pullRequestRouting.ts",
+  "packages/client-runtime/src/state/pullRequests.ts"
+ ],
+ "WS_METHODS.pullRequestsUpdateComment": [
+  "packages/client-runtime/src/state/pullRequestRouting.ts",
+  "packages/client-runtime/src/state/pullRequests.ts"
+ ],
+ "WS_METHODS.reviewGetBranchCommits": [
+  "packages/client-runtime/src/state/review.ts"
+ ],
+ "WS_METHODS.reviewGetDiffFileContents": [
+  "packages/client-runtime/src/state/review.ts"
+ ],
+ "WS_METHODS.reviewGetDiffPreview": [
+  "packages/client-runtime/src/state/review.ts"
+ ],
+ "WS_METHODS.scheduledTasksDelete": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.scheduledTasksGetWebhookDelivery": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.scheduledTasksListWebhookDeliveries": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.scheduledTasksRotateWebhookToken": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.scheduledTasksRunNow": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.scheduledTasksSetEnabled": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.scheduledTasksSubscribe": [
+  "packages/client-runtime/src/rpc/client.ts",
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.scheduledTasksUpsert": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.secretsAnswerRequest": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.serverAcceptAcpRegistryUrlAuth": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.serverCheckOtlpEndpoint": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.serverCheckSecretSource": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.serverCommitDesktopUpdate": [
+  "packages/client-runtime/src/connection/outdatedHostUpdate.ts",
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.serverDeleteAcpRegistrySession": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.serverDisableAcpRegistryProvider": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.serverDiscoverSourceControl": [
+  "packages/client-runtime/src/state/sourceControl.ts"
+ ],
+ "WS_METHODS.serverGetConfig": [
+  "packages/client-runtime/src/rpc/session.ts"
+ ],
+ "WS_METHODS.serverGetDatabaseStorage": [
+  "packages/client-runtime/src/rpc/client.ts",
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.serverGetHostResources": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.serverGetNpmRelease": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.serverGetProcessDiagnostics": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.serverGetProcessResourceHistory": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.serverGetProviderRuntimeModeLimits": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.serverGetResourceTelemetryHistory": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.serverGetStorageCleanupReport": [
+  "packages/client-runtime/src/rpc/client.ts",
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.serverGetTraceDiagnostics": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.serverGetUsageSummary": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.serverImportAcpRegistrySession": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.serverListAcpRegistryProviders": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.serverListAcpRegistrySessions": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.serverListTextGeneratorModels": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.serverLogoutAcpRegistry": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.serverPrepareAcpRegistryAgent": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.serverPrepareTriage": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.serverProbe": [
+  "packages/client-runtime/src/rpc/session.ts"
+ ],
+ "WS_METHODS.serverReclaimDatabaseSpace": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.serverRefreshProviders": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.serverRefreshUsageRates": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.serverRemoveKeybinding": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.serverReportClientActivity": [
+  "apps/mobile/src/connection/background-activity.ts"
+ ],
+ "WS_METHODS.serverRetryResourceTelemetry": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.serverRunStorageCleanup": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.serverSearchAcpRegistry": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.serverSetAcpRegistryProvider": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.serverSignalProcess": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.serverUninstallAcpRegistryManagedBinary": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.serverUpdateProvider": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.serverUpdateServer": [
+  "packages/client-runtime/src/connection/outdatedHostUpdate.ts",
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.serverUpdateServerWithProgress": [
+  "packages/client-runtime/src/connection/outdatedHostUpdate.ts",
+  "packages/client-runtime/src/rpc/client.ts",
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.serverUpdateSettings": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.serverUpsertKeybinding": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.shellOpenInEditor": [
+  "packages/client-runtime/src/state/shellCommands.ts"
+ ],
+ "WS_METHODS.sourceControlAppAccess": [
+  "packages/client-runtime/src/state/sourceControl.ts"
+ ],
+ "WS_METHODS.sourceControlLookupRepository": [
+  "packages/client-runtime/src/state/sourceControl.ts"
+ ],
+ "WS_METHODS.sourceControlPublishRepository": [
+  "packages/client-runtime/src/state/sourceControl.ts"
+ ],
+ "WS_METHODS.sourceControlSignInCancel": [
+  "packages/client-runtime/src/state/sourceControl.ts"
+ ],
+ "WS_METHODS.sourceControlSignInStart": [
+  "packages/client-runtime/src/state/sourceControl.ts"
+ ],
+ "WS_METHODS.sourceControlSignInWait": [
+  "packages/client-runtime/src/state/sourceControl.ts"
+ ],
+ "WS_METHODS.sourceControlStar": [
+  "packages/client-runtime/src/state/sourceControl.ts"
+ ],
+ "WS_METHODS.sourceControlStarred": [
+  "packages/client-runtime/src/state/sourceControl.ts"
+ ],
+ "WS_METHODS.subscribeAuthAccess": [
+  "packages/client-runtime/src/rpc/client.ts",
+  "packages/client-runtime/src/state/auth.ts"
+ ],
+ "WS_METHODS.subscribeDeviceState": [
+  "packages/client-runtime/src/rpc/client.ts",
+  "packages/client-runtime/src/state/device.ts"
+ ],
+ "WS_METHODS.subscribeDiscoveredLocalServers": [
+  "packages/client-runtime/src/rpc/client.ts",
+  "packages/client-runtime/src/state/preview.ts"
+ ],
+ "WS_METHODS.subscribePreviewEvents": [
+  "packages/client-runtime/src/rpc/client.ts",
+  "packages/client-runtime/src/state/preview.ts"
+ ],
+ "WS_METHODS.subscribeProjectClones": [
+  "packages/client-runtime/src/rpc/client.ts",
+  "packages/client-runtime/src/state/sourceControl.ts"
+ ],
+ "WS_METHODS.subscribeResourceTelemetry": [
+  "apps/mobile/src/connection/background-activity-scopes.ts",
+  "packages/client-runtime/src/rpc/client.ts",
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.subscribeServerConfig": [
+  "packages/client-runtime/src/rpc/client.ts",
+  "packages/client-runtime/src/rpc/session.ts",
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.subscribeServerLifecycle": [
+  "packages/client-runtime/src/rpc/client.ts",
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.subscribeTerminalMetadata": [
+  "packages/client-runtime/src/rpc/client.ts",
+  "packages/client-runtime/src/state/terminal.ts"
+ ],
+ "WS_METHODS.subscribeVcsBranch": [
+  "packages/client-runtime/src/rpc/client.ts",
+  "packages/client-runtime/src/state/vcs.ts"
+ ],
+ "WS_METHODS.subscribeVcsStatus": [
+  "apps/mobile/src/connection/background-activity-scopes.ts",
+  "packages/client-runtime/src/rpc/client.ts",
+  "packages/client-runtime/src/state/vcs.ts"
+ ],
+ "WS_METHODS.subscribeWorktreeSetup": [
+  "packages/client-runtime/src/rpc/client.ts",
+  "packages/client-runtime/src/state/vcs.ts"
+ ],
+ "WS_METHODS.terminalAttach": [
+  "packages/client-runtime/src/rpc/client.ts",
+  "packages/client-runtime/src/state/terminal.ts"
+ ],
+ "WS_METHODS.terminalClear": [
+  "packages/client-runtime/src/state/terminal.ts"
+ ],
+ "WS_METHODS.terminalClose": [
+  "packages/client-runtime/src/state/terminal.ts"
+ ],
+ "WS_METHODS.terminalObserve": [
+  "packages/client-runtime/src/rpc/client.ts",
+  "packages/client-runtime/src/state/terminal.ts"
+ ],
+ "WS_METHODS.terminalOpen": [
+  "packages/client-runtime/src/state/terminal.ts"
+ ],
+ "WS_METHODS.terminalResize": [
+  "packages/client-runtime/src/state/terminal.ts"
+ ],
+ "WS_METHODS.terminalWrite": [
+  "packages/client-runtime/src/state/terminal.ts"
+ ],
+ "WS_METHODS.vcsCreateRef": [
+  "packages/client-runtime/src/state/vcs.ts"
+ ],
+ "WS_METHODS.vcsCreateWorktree": [
+  "packages/client-runtime/src/state/vcs.ts"
+ ],
+ "WS_METHODS.vcsInit": [
+  "packages/client-runtime/src/state/vcs.ts"
+ ],
+ "WS_METHODS.vcsListRefs": [
+  "packages/client-runtime/src/state/vcs.ts"
+ ],
+ "WS_METHODS.vcsPull": [
+  "packages/client-runtime/src/state/vcs.ts"
+ ],
+ "WS_METHODS.vcsRefreshBranch": [
+  "packages/client-runtime/src/rpc/client.ts",
+  "packages/client-runtime/src/state/vcs.ts"
+ ],
+ "WS_METHODS.vcsRefreshStatus": [
+  "packages/client-runtime/src/state/vcs.ts"
+ ],
+ "WS_METHODS.vcsRemoveWorktree": [
+  "packages/client-runtime/src/state/vcs.ts"
+ ],
+ "WS_METHODS.vcsSwitchRef": [
+  "packages/client-runtime/src/state/vcs.ts"
+ ],
+ "WS_METHODS.workflowsAbout": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.workflowsAnswer": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.workflowsCancel": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.workflowsCounts": [
+  "packages/client-runtime/src/rpc/client.ts"
+ ],
+ "WS_METHODS.workflowsDeleteDefinition": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.workflowsGet": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.workflowsGetDefinition": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.workflowsResume": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.workflowsSaveDefinition": [
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.workflowsSubscribe": [
+  "packages/client-runtime/src/rpc/client.ts",
+  "packages/client-runtime/src/state/server.ts"
+ ],
+ "WS_METHODS.workspaceAddTaskFolderRepository": [
+  "packages/client-runtime/src/state/filesystem.ts"
+ ],
+ "WS_METHODS.workspaceApproveLayoutCommands": [
+  "packages/client-runtime/src/state/filesystem.ts"
+ ],
+ "WS_METHODS.workspaceLayoutCommands": [
+  "packages/client-runtime/src/state/filesystem.ts"
+ ],
+ "WS_METHODS.workspaceListFolders": [
+  "packages/client-runtime/src/state/filesystem.ts"
+ ],
+ "WS_METHODS.workspaceScanFolders": [
+  "packages/client-runtime/src/state/filesystem.ts"
+ ],
+ "WS_METHODS.workspaceTaskFolder": [
+  "packages/client-runtime/src/state/filesystem.ts"
+ ],
+ "WS_METHODS.worktreeSetupCancel": [
+  "packages/client-runtime/src/state/vcs.ts"
+ ]
+}
