@@ -34,7 +34,7 @@ Status: `todo` / `wip` / `done` (merged to main).
 | MCP1  | t3-mcp         | /mcp streamable HTTP, per-thread tokens, read tools, thread launch/send/read/wait              | done   |
 | MCP2  | t3-mcp         | delegate_task / task_status / task_cancel + parent wake-up; worktree tools                     | todo   |
 | PEER1 | t3-server      | Peer links (OAuth client, link codes), forwarded MCP calls, thread relay                       | todo   |
-| CL1   | t3-client      | Connection runtime: connect/pair to any T3 server, shell + thread subscriptions, shared reducer | todo  |
+| CL1   | t3-client      | Connection runtime: connect/pair to any T3 server, shell + thread subscriptions, shared reducer | done |
 | TERM1 | t3-terminal    | PTY + libghostty-vt grid model                                                                 | done |
 | UI1   | t3-app         | GPUI shell: sidebar (envs/projects/threads), thread view, composer                             | wip |
 | UI2   | t3-app         | Approvals, tool-call rendering, diff view, terminal pane, settings, command palette            | todo   |

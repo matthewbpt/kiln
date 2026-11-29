@@ -1,0 +1,109 @@
+//! All environments this client talks to (the embedded local server and remote ones), keyed by
+//! environment id.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use crate::connection::Connector;
+use crate::credentials::{CredentialStore, EnvironmentRecord};
+use crate::environment::EnvironmentClient;
+use crate::observable::Observable;
+use crate::pairing::{ClientIdentity, PairingError, PairingTarget, pair};
+use crate::supervisor::BackoffPolicy;
+
+#[derive(Debug, thiserror::Error)]
+pub enum RegistryError {
+    #[error(transparent)]
+    Pairing(#[from] PairingError),
+    #[error("credential store: {0}")]
+    Store(#[from] std::io::Error),
+}
+
+pub struct EnvironmentRegistry {
+    store: Arc<dyn CredentialStore>,
+    connector: Arc<dyn Connector>,
+    policy: BackoffPolicy,
+    http: reqwest::Client,
+    environments: Observable<BTreeMap<String, Arc<EnvironmentClient>>>,
+}
+
+impl EnvironmentRegistry {
+    pub fn new(
+        store: Arc<dyn CredentialStore>,
+        connector: Arc<dyn Connector>,
+        policy: BackoffPolicy,
+    ) -> Self {
+        EnvironmentRegistry {
+            store,
+            connector,
+            policy,
+            http: reqwest::Client::new(),
+            environments: Observable::new(BTreeMap::new()),
+        }
+    }
+
+    /// Starts a client for every stored record.
+    pub fn load(&self) -> std::io::Result<()> {
+        for record in self.store.list()? {
+            self.start(record);
+        }
+        Ok(())
+    }
+
+    /// The set of environments; subscribe to hear about additions and removals.
+    pub fn environments(&self) -> &Observable<BTreeMap<String, Arc<EnvironmentClient>>> {
+        &self.environments
+    }
+
+    pub fn get(&self, environment_id: &str) -> Option<Arc<EnvironmentClient>> {
+        self.environments.read().get(environment_id).cloned()
+    }
+
+    /// Persists `record` and connects to it. A known environment keeps its client and gets the
+    /// new credentials (and a wake-up), so its projections survive a re-pair.
+    pub fn add(&self, record: EnvironmentRecord) -> Result<Arc<EnvironmentClient>, RegistryError> {
+        self.store.put(&record)?;
+        if let Some(existing) = self.get(&record.environment_id) {
+            existing.set_record(record);
+            existing.wake();
+            return Ok(existing);
+        }
+        Ok(self.start(record))
+    }
+
+    /// Pairs with a server (link or host + code), stores the credentials and connects.
+    pub async fn pair(
+        &self,
+        target: &PairingTarget,
+        identity: &ClientIdentity,
+    ) -> Result<Arc<EnvironmentClient>, RegistryError> {
+        let record = pair(&self.http, target, identity).await?;
+        self.add(record)
+    }
+
+    /// Disconnects and forgets an environment, including its stored credentials.
+    pub fn remove(&self, environment_id: &str) -> Result<(), RegistryError> {
+        self.store.remove(environment_id)?;
+        let removed = self.environments.update(|map| {
+            let removed = map.remove(environment_id);
+            (removed.is_some(), removed)
+        });
+        if let Some(client) = removed {
+            client.stop();
+        }
+        Ok(())
+    }
+
+    fn start(&self, record: EnvironmentRecord) -> Arc<EnvironmentClient> {
+        let client = Arc::new(EnvironmentClient::start(
+            record.clone(),
+            self.connector.clone(),
+            self.policy.clone(),
+        ));
+        self.environments.update(|map| {
+            map.insert(record.environment_id, client.clone());
+            (true, ())
+        });
+        client
+    }
+}
