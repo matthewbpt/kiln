@@ -1,0 +1,22 @@
+//! Orchestration v2 wire types (`packages/contracts/src/orchestrationV2.ts`).
+//!
+//! Field names and optionality follow the TypeScript schemas exactly; see
+//! [`crate::serde_util`] for how `Schema.optional` and `Schema.NullOr` map to `Option`.
+//! Nested structures this build does not interpret are kept as raw [`serde_json::Value`], so
+//! they survive a decode and re-encode unchanged.
+
+mod common;
+mod event;
+mod provider;
+mod records;
+mod run;
+mod thread;
+mod turn_item;
+
+pub use common::*;
+pub use event::*;
+pub use provider::*;
+pub use records::*;
+pub use run::*;
+pub use thread::*;
+pub use turn_item::*;
