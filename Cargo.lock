@@ -7709,6 +7709,15 @@ dependencies = [
 [[package]]
 name = "t3-store"
 version = "0.1.0"
+dependencies = [
+ "chrono",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "t3-protocol",
+ "tempfile",
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "t3-terminal"
