@@ -5,8 +5,8 @@ use std::path::Path;
 use sha2::{Digest, Sha256};
 use support::{git, init_repo, realpath};
 use t3_git::worktree::{
-    CreateWorktree, create_worktree, is_temporary_worktree_branch, list_worktrees, remove_worktree,
-    rename_branch,
+    CreateWorktree, create_worktree, flatten_temporary_worktree_branch_name,
+    is_temporary_worktree_branch, list_worktrees, remove_worktree, rename_branch,
 };
 
 /// The folder name T3 gives a worktree (`GitVcsDriverCore.ts` createWorktree): branch with `/`→`-`
@@ -234,4 +234,38 @@ fn recognises_temporary_branches() {
     assert!(!is_temporary_worktree_branch("t3/feature/demo"));
     assert!(!is_temporary_worktree_branch("main"));
     assert!(!is_temporary_worktree_branch("t3/deadbeef-extra"));
+    assert_eq!(
+        flatten_temporary_worktree_branch_name("t3/deadbeef"),
+        "t3-deadbeef"
+    );
+    assert_eq!(
+        flatten_temporary_worktree_branch_name("t3code/f4ae4e0e-f971-4d48-b4f2-9cf0aa54ab12"),
+        "t3-f4ae4e0e"
+    );
+    assert_eq!(
+        flatten_temporary_worktree_branch_name("t3code-deadbeef"),
+        "t3-deadbeef"
+    );
+    assert_eq!(
+        flatten_temporary_worktree_branch_name("t3code/deadbeef"),
+        "t3-deadbeef"
+    );
+}
+
+#[tokio::test]
+async fn flattens_temporary_branch_when_a_plain_t3_branch_exists() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = init_repo(tmp.path());
+    git(&repo, &["branch", "t3", "main"]);
+    let created = create_worktree(CreateWorktree {
+        repo: &repo,
+        base_ref: "main",
+        branch: None,
+        worktrees_dir: &tmp.path().join("wt"),
+        start_from_origin: false,
+    })
+    .await
+    .unwrap();
+    assert!(created.branch.starts_with("t3-"), "{}", created.branch);
+    assert!(is_temporary_worktree_branch(&created.branch));
 }

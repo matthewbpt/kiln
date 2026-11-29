@@ -10,7 +10,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::git::Git;
+use crate::git::{Git, line};
 
 /// The host and repository path a remote names (lower case, no port).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -201,13 +201,13 @@ pub struct RepositoryIdentity {
     pub origin: Option<RepositoryOrigin>,
 }
 
-static DISPLAY_PATH_A: LazyLock<Regex> = LazyLock::new(|| {
+static USER_HOST_OR_URL_PATH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?i)^(?:[^@/:\s]+@[^:/\s]+:/?|(?:ssh|https?|git)://[^/]+/)((?:[^/\s]+/)+[^/\s]+?)(?:\.git)?/?$",
     )
     .unwrap()
 });
-static DISPLAY_PATH_B: LazyLock<Regex> = LazyLock::new(|| {
+static HOST_ALIAS_PATH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^[^@:/\\\s]{2,}:/?((?:[^/\s]+/)+[^/\s]+?)(?:\.git)?/?$").unwrap()
 });
 
@@ -222,24 +222,28 @@ fn repository_path_from_remote_url(url: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let captures = DISPLAY_PATH_A.captures(trimmed).or_else(|| {
+    let captures = USER_HOST_OR_URL_PATH.captures(trimmed).or_else(|| {
         // The TS pattern has `:(?!:)` here; emulate the lookahead.
         let colon = trimmed.find(':')?;
         if trimmed[colon + 1..].starts_with(':') {
             return None;
         }
-        DISPLAY_PATH_B.captures(trimmed)
+        HOST_ALIAS_PATH.captures(trimmed)
     })?;
     let path = captures.get(1)?.as_str().trim();
     (!path.is_empty()).then(|| path.to_string())
 }
 
+/// The repository path of a `host/path` key.
+fn key_path(canonical_key: &str) -> String {
+    canonical_key
+        .split_once('/')
+        .map_or("", |(_, path)| path)
+        .to_string()
+}
+
 fn repository_path_of(canonical_key: &str, remote_url: &str) -> String {
-    let canonical_path = canonical_key
-        .split('/')
-        .skip(1)
-        .collect::<Vec<_>>()
-        .join("/");
+    let canonical_path = key_path(canonical_key);
     let Some(display) = repository_path_from_remote_url(remote_url) else {
         return canonical_path;
     };
@@ -352,12 +356,7 @@ fn pick_marked_remote(remotes: &[(String, String)], config: &str) -> Option<(Str
         .iter()
         .find(|(_, candidate)| {
             parse_git_remote_repository(candidate).map(|r| r.host) == host
-                && normalize_git_remote_url(candidate)
-                    .split('/')
-                    .skip(1)
-                    .collect::<Vec<_>>()
-                    .join("/")
-                    == marked
+                && key_path(&normalize_git_remote_url(candidate)) == marked
         })
         .cloned()
 }
@@ -386,7 +385,7 @@ pub async fn resolve_repository_identity(cwd: &Path) -> Option<RepositoryIdentit
     }
     let git = Git::new(cwd);
     let top = git.run(["rev-parse", "--show-toplevel"]).await.ok()?;
-    let root_path = top.strip_suffix('\n').unwrap_or(&top).to_string();
+    let root_path = line(&top).to_string();
     if root_path.is_empty() {
         return None;
     }

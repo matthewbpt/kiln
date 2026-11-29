@@ -38,6 +38,14 @@ pub fn is_temporary_worktree_branch(name: &str) -> bool {
     TEMP_BRANCH.is_match(&name.trim().to_lowercase())
 }
 
+/// `flattenTemporaryWorktreeBranchName`: `t3/<hex>` (or a legacy `t3code` name) as `t3-<hex>`.
+pub fn flatten_temporary_worktree_branch_name(name: &str) -> String {
+    let normalized = name.trim().to_lowercase();
+    let start = normalized.find(['-', '/']).map_or(0, |i| i + 1);
+    let token: String = normalized[start..].chars().take(8).collect();
+    format!("{WORKTREE_BRANCH_PREFIX}-{token}")
+}
+
 /// `~/.t3/worktrees` for a T3 home of `~/.t3` (`apps/server/src/config.ts`).
 pub fn default_worktrees_dir(t3_home: &Path) -> PathBuf {
     t3_home.join("worktrees")
@@ -221,13 +229,33 @@ fn refuse_option_like(name: &str) -> Result<()> {
 ///
 /// Not yet ported: sparse checkout, submodule initialisation, the checkout cache, `--lock`.
 pub async fn create_worktree(input: CreateWorktree<'_>) -> Result<CreatedWorktree> {
-    let branch = input
+    let generated = input.branch.is_none();
+    let mut branch = input
         .branch
         .map(str::to_string)
         .unwrap_or_else(temporary_worktree_branch_name);
     refuse_option_like(input.base_ref)?;
     refuse_option_like(&branch)?;
     let git = Git::new(input.repo);
+
+    // An existing `t3` branch blocks `t3/<hex>`, so a temporary name flattens to `t3-<hex>`.
+    if generated || is_temporary_worktree_branch(&branch) {
+        let parts: Vec<&str> = branch.split('/').collect();
+        for depth in 1..parts.len() {
+            let parent = format!("refs/heads/{}^{{commit}}", parts[..depth].join("/"));
+            let found = git
+                .output(["rev-parse", "--verify", "--quiet", &parent], None)
+                .await?;
+            if found.success() {
+                branch = if generated {
+                    branch.replace('/', "-")
+                } else {
+                    flatten_temporary_worktree_branch_name(&branch)
+                };
+                break;
+            }
+        }
+    }
 
     let mut start_ref = input.base_ref.to_string();
     if input.start_from_origin

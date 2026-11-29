@@ -270,25 +270,44 @@ pub async fn restore_checkpoint(cwd: &Path, checkpoint_ref: &str) -> Result<bool
         .run(["ls-files", "--cached", &with_tree, "-z", "--", "."])
         .await?;
     if !tracked.is_empty() {
-        git.run([
-            "restore",
-            "--source",
-            &commit,
-            "--worktree",
-            "--staged",
-            "--ignore-skip-worktree-bits",
-            "--",
-            ".",
-        ])
-        .await?;
+        let sparse = git
+            .output(["config", "--bool", "core.sparseCheckout"], None)
+            .await?
+            .stdout
+            .trim()
+            == "true";
+        let mut restore = vec!["restore", "--source", &commit, "--worktree", "--staged"];
+        // Outside a sparse checkout every skip-worktree bit was set by hand, so override them.
+        // (Sparse checkouts keep their exclusions; manual bits inside the patterns are not yet
+        // handled.)
+        if !sparse {
+            restore.push("--ignore-skip-worktree-bits");
+        }
+        restore.extend(["--", "."]);
+        git.run(&restore).await?;
     }
-    // Removing a new .gitignore can expose files it hid; clean until nothing is left.
+    let cleaned = clean_workspace(&git).await;
+    // The index goes back to HEAD whether or not the clean succeeded.
+    let reset = git.run(["reset", "--quiet", "--", "."]).await;
+    cleaned?;
+    reset?;
+    Ok(true)
+}
+
+/// `git clean -fd` until nothing more is removed (deleting a new `.gitignore` exposes the files
+/// it hid), failing if untracked files still remain after a few passes.
+async fn clean_workspace(git: &Git) -> Result<()> {
     for _ in 0..4 {
         let out = git.run(["clean", "-fd", "--", "."]).await?;
         if !out.lines().any(|l| l.starts_with("Removing ")) {
-            break;
+            return Ok(());
         }
     }
-    git.run(["reset", "--quiet", "--", "."]).await?;
-    Ok(true)
+    let remaining = git.run(["clean", "-dn", "--", "."]).await?;
+    if remaining.lines().any(|l| l.starts_with("Would remove ")) {
+        return Err(GitError::Invalid(
+            "could not clean the checkpoint workspace: untracked files remain".into(),
+        ));
+    }
+    Ok(())
 }
