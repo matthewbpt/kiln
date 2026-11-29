@@ -70,3 +70,29 @@ pub fn open() -> TestStore {
     let store = Store::open_with_clock(dir.path().join("t3.sqlite"), clock.clone()).unwrap();
     TestStore { store, clock, dir }
 }
+
+/// The thread's `thread.created` plus `n` further `message.updated` events (distinct event ids),
+/// each message carrying `text_bytes` of text. Cheap filler with a realistic payload.
+pub fn thread_with_messages(n: usize, text_bytes: usize) -> (t3_protocol::ids::ThreadId, Vec<NewEvent>) {
+    let base = busiest_thread_events();
+    let NewEvent::Thread(created) = &base[0] else { unreachable!() };
+    let thread_id = created.thread_id.clone();
+    let template = base
+        .iter()
+        .find_map(|e| match e {
+            NewEvent::Thread(d) if matches!(d.body, EventBody::MessageUpdated(_)) => Some(d.clone()),
+            _ => None,
+        })
+        .expect("a message event");
+    let mut events = vec![base[0].clone()];
+    for i in 0..n {
+        let mut e = template.clone();
+        e.id = format!("event:filler:{i}").into();
+        if let EventBody::MessageUpdated(m) = &mut e.body {
+            m.id = format!("message:filler:{i}").into();
+            m.text = "x".repeat(text_bytes);
+        }
+        events.push(NewEvent::Thread(e));
+    }
+    (thread_id, events)
+}

@@ -25,5 +25,8 @@ pub use outbox::{
     EffectCancel, EffectRecord, EffectStatus, MAX_ATTEMPTS, NewEffect, REPLAY_SAFE_EFFECT_TYPES,
     ReconcileReport, RetryOutcome, retry_delay,
 };
-pub use resume::{PruneReport, ShellResume, ThreadResume};
+pub use resume::{
+    PruneReport, SHELL_REPLAY_MAX_BYTES, SHELL_REPLAY_MAX_EVENTS, ShellResume,
+    THREAD_REPLAY_MAX_BYTES, THREAD_REPLAY_MAX_EVENTS, ThreadResume,
+};
 pub use shell::SHELL_SCHEMA_VERSION;
