@@ -660,3 +660,27 @@ async fn a_thread_resumes_on_a_fresh_app_server_after_the_old_one_exits() {
     assert_eq!(resume["params"]["excludeTurns"], true);
     session.close().await;
 }
+
+#[tokio::test]
+async fn closing_a_session_mid_turn_stops_the_turn_and_reports_it() {
+    let replay = codex::replay("turn_interrupt");
+    let (session, mut events) = codex::open(&replay, RuntimeMode::FullAccess).await;
+    session
+        .start_turn(turn("turn-1", "msg-1", &replay.prompts()[0]))
+        .await
+        .unwrap();
+    session.close().await;
+    let seen = collect_turn(&mut events).await;
+    replay.script.finished().await.unwrap();
+    assert_eq!(
+        describe_all(&seen).last().unwrap(),
+        "terminal turn-1 interrupted"
+    );
+    assert!(
+        replay
+            .script
+            .outbound_frames()
+            .iter()
+            .any(|f| f["method"] == "turn/interrupt")
+    );
+}

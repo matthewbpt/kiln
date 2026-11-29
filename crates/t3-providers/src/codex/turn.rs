@@ -131,15 +131,6 @@ impl ActiveTurn {
         self.user_message(message, InputIntent::Steer, out);
     }
 
-    pub fn steer_settled(&mut self, message_id: &str, accepted: bool, out: &mut Events) {
-        let status = if accepted {
-            SteerStatus::Completed
-        } else {
-            SteerStatus::Cancelled
-        };
-        out.push(self.steer_event(message_id, status));
-    }
-
     fn steer_event(&self, message_id: &str, status: SteerStatus) -> ProviderEvent {
         ProviderEvent::SteerUpdated {
             provider_turn_id: self.turn_id.clone(),
@@ -210,7 +201,10 @@ impl ActiveTurn {
     ) -> Option<TurnTerminal> {
         // Notifications name their turn; those for other turns (subagents, a previous turn's
         // stragglers) are not ours.
-        if let Some(turn_id) = params["turnId"].as_str()
+        let named = params["turnId"]
+            .as_str()
+            .or_else(|| params["turn"]["id"].as_str());
+        if let Some(turn_id) = named
             && turn_id != self.native_turn_id
         {
             return None;
@@ -544,6 +538,17 @@ impl ActiveTurn {
         self.finish(status, failure, ThreadDisposition::Reusable, usage, out)
     }
 
+    /// The session closed while the turn ran; Codex was asked to stop it.
+    pub fn on_close(&mut self, out: &mut Events) -> TurnTerminal {
+        self.finish(
+            TurnStatus::Interrupted,
+            None,
+            ThreadDisposition::Reusable,
+            None,
+            out,
+        )
+    }
+
     /// The app-server went away before the turn ended.
     pub fn on_exit(&mut self, diagnostics: Option<String>, out: &mut Events) -> TurnTerminal {
         if self.interrupted {
@@ -656,9 +661,7 @@ impl ActiveTurn {
                     || params["proposedNetworkPolicyAmendments"]
                         .as_array()
                         .is_some_and(|a| !a.is_empty());
-                if let Some(action) =
-                    auto_approve(policy, RequestKind::Command, !network, "acceptForSession")
-                {
+                if let Some(action) = auto_approve(policy, RequestKind::Command, !network) {
                     return action;
                 }
                 let prompt = command_prompt(params);
@@ -677,9 +680,7 @@ impl ActiveTurn {
                 )
             }
             "item/fileChange/requestApproval" => {
-                if let Some(action) =
-                    auto_approve(policy, RequestKind::FileChange, true, "acceptForSession")
-                {
+                if let Some(action) = auto_approve(policy, RequestKind::FileChange, true) {
                     return action;
                 }
                 let prompt = params["reason"]
@@ -727,10 +728,16 @@ impl ActiveTurn {
         prompt: Option<String>,
         out: &mut Events,
     ) -> RequestAction {
-        let item_id = format!(
-            "{}:request",
-            params["itemId"].as_str().unwrap_or(native_ref)
-        );
+        let unique_ref = self.unique_request_id(native_ref, rpc_id);
+        let item_id = if unique_ref == native_ref {
+            format!(
+                "{}:request",
+                params["itemId"].as_str().unwrap_or(native_ref)
+            )
+        } else {
+            format!("{unique_ref}:request")
+        };
+        let native_ref = unique_ref.as_str();
         let entry = PendingCodexRequest {
             rpc_id: rpc_id.clone(),
             responder,
@@ -770,6 +777,7 @@ impl ActiveTurn {
         out: &mut Events,
     ) -> RequestAction {
         let native_ref = params["itemId"].as_str().unwrap_or_default();
+        let native_ref = &self.unique_request_id(native_ref, rpc_id);
         let mut native_question_ids = Vec::new();
         let questions = params["questions"]
             .as_array()
@@ -851,6 +859,15 @@ impl ActiveTurn {
         self.publish(item, out);
         self.pending.insert(native_ref.to_string(), entry);
         RequestAction::Wait
+    }
+
+    /// Codex can ask twice about one item; the second request must not replace the first.
+    fn unique_request_id(&self, native_ref: &str, rpc_id: &Value) -> String {
+        if self.pending.contains(native_ref) {
+            format!("{native_ref}#{rpc_id}")
+        } else {
+            native_ref.to_string()
+        }
     }
 
     fn request_event(
@@ -955,20 +972,23 @@ impl ActiveTurn {
     }
 }
 
-/// Full access, or an earlier "for this session", answers without asking the user.
+/// Full access, or an earlier "for this session", answers without asking the user. Requests
+/// that widen network access (`eligible` false) always ask: they enforce the user's allowlist.
 fn auto_approve(
     policy: &mut RequestPolicy<'_>,
     kind: RequestKind,
-    eligible_for_full_access: bool,
-    remembered: &str,
+    eligible: bool,
 ) -> Option<RequestAction> {
-    if policy.full_access && eligible_for_full_access {
+    if !eligible {
+        return None;
+    }
+    if policy.full_access {
         return Some(RequestAction::Reply(json!({"decision": "accept"})));
     }
     policy
         .allowance
         .contains(&kind)
-        .then(|| RequestAction::Reply(json!({"decision": remembered})))
+        .then(|| RequestAction::Reply(json!({"decision": "acceptForSession"})))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1271,5 +1291,102 @@ mod tests {
         }));
         assert_eq!(failure.message, "the real reason");
         assert_eq!(failure.code.as_deref(), Some("badRequest"));
+    }
+
+    fn started_turn() -> ActiveTurn {
+        let mut out = Vec::new();
+        ActiveTurn::start(
+            "turn-1",
+            "native-turn",
+            "thread",
+            None,
+            &TurnMessage {
+                message_id: "m".into(),
+                text: "hi".into(),
+            },
+            &mut out,
+        )
+    }
+
+    #[test]
+    fn a_completion_for_another_turn_does_not_end_this_one() {
+        let mut turn = started_turn();
+        let mut out = Vec::new();
+        let stale =
+            json!({"threadId": "thread", "turn": {"id": "old-turn", "status": "completed"}});
+        assert!(
+            turn.on_notification("turn/completed", &stale, &mut out)
+                .is_none()
+        );
+        let ours =
+            json!({"threadId": "thread", "turn": {"id": "native-turn", "status": "completed"}});
+        assert!(
+            turn.on_notification("turn/completed", &ours, &mut out)
+                .is_some()
+        );
+    }
+
+    fn command_request(
+        id: u64,
+        params: Value,
+        policy: &mut RequestPolicy<'_>,
+        turn: &mut ActiveTurn,
+    ) -> RequestAction {
+        turn.on_request(
+            &json!(id),
+            "item/commandExecution/requestApproval",
+            &params,
+            policy,
+            &mut Vec::new(),
+        )
+    }
+
+    #[test]
+    fn a_second_request_for_the_same_item_does_not_replace_the_first() {
+        let mut turn = started_turn();
+        let mut allowance = Vec::new();
+        let mut policy = RequestPolicy {
+            full_access: false,
+            allowance: &mut allowance,
+        };
+        let params = json!({"threadId": "thread", "turnId": "native-turn", "itemId": "item-1", "command": "ls"});
+        assert!(matches!(
+            command_request(7, params.clone(), &mut policy, &mut turn),
+            RequestAction::Wait
+        ));
+        assert!(matches!(
+            command_request(8, params, &mut policy, &mut turn),
+            RequestAction::Wait
+        ));
+        let mut out = Vec::new();
+        let answer = |id: &str| RuntimeRequestResponse {
+            request_id: id.into(),
+            decision: Some(ApprovalDecision::Accept),
+            ..Default::default()
+        };
+        let (first, ..) = turn.respond(&answer("item-1"), &mut out).unwrap();
+        let (second, ..) = turn.respond(&answer("item-1#8"), &mut out).unwrap();
+        assert_eq!((first, second), (json!(7), json!(8)));
+    }
+
+    #[test]
+    fn a_session_allowance_never_covers_network_access() {
+        let mut turn = started_turn();
+        let mut allowance = vec![RequestKind::Command];
+        let mut policy = RequestPolicy {
+            full_access: false,
+            allowance: &mut allowance,
+        };
+        let plain = json!({"turnId": "native-turn", "itemId": "a", "command": "ls"});
+        assert!(matches!(
+            command_request(1, plain, &mut policy, &mut turn),
+            RequestAction::Reply(reply) if reply == json!({"decision": "acceptForSession"})
+        ));
+        let network = json!({"turnId": "native-turn", "itemId": "b", "command": "curl x",
+            "networkApprovalContext": {"protocol": "https", "host": "x"}});
+        assert!(matches!(
+            command_request(2, network, &mut policy, &mut turn),
+            RequestAction::Wait
+        ));
     }
 }

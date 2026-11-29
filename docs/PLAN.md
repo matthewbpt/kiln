@@ -27,7 +27,7 @@ Status: `todo` / `wip` / `done` (merged to main).
 | S1    | t3-store       | SQLite: event log, receipts, projections, outbox; one-tx commit                                 | wip |
 | G1    | t3-git         | Worktrees (naming, paths, t3.json, setup scripts) + checkpoints (hidden refs) + diffs          | done |
 | PR1   | t3-providers   | Provider traits, NDJSON transport, replay harness; Claude CLI stream-json adapter               | wip    |
-| PR2   | t3-providers   | Codex app-server adapter (replay fixtures; live test on Linux)                                  | todo   |
+| PR2   | t3-providers   | Codex app-server adapter (replay fixtures; live test on Linux)                                  | done   |
 | PR3   | t3-providers   | ACP adapter + Antigravity flavour                                                               | todo   |
 | SV1   | t3-server      | axum HTTP + WS, auth/pairing/tickets/DPoP, RPC dispatch, subscriptions                         | wip    |
 | SV2   | t3-server      | Effect worker + provider ingestion wiring (end-to-end turn with Claude)                        | todo   |

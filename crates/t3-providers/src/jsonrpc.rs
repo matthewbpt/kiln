@@ -131,7 +131,7 @@ impl JsonRpcPeer {
 
     /// Sends a request and waits for its response. `Value::Null` params are omitted.
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, CallError> {
-        let (_, waiter) = self.send_request(method, params).await?;
+        let (_guard, waiter) = self.send_request(method, params).await?;
         waiter.await.unwrap_or(Err(CallError::Closed))
     }
 
@@ -142,13 +142,10 @@ impl JsonRpcPeer {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, CallError> {
-        let (id, waiter) = self.send_request(method, params).await?;
+        let (_guard, waiter) = self.send_request(method, params).await?;
         match tokio::time::timeout(timeout, waiter).await {
             Ok(outcome) => outcome.unwrap_or(Err(CallError::Closed)),
-            Err(_) => {
-                self.forget(id);
-                Err(CallError::Timeout)
-            }
+            Err(_) => Err(CallError::Timeout),
         }
     }
 
@@ -187,7 +184,7 @@ impl JsonRpcPeer {
         &self,
         method: &str,
         params: Value,
-    ) -> Result<(u64, oneshot::Receiver<Result<Value, CallError>>), CallError> {
+    ) -> Result<(PendingGuard, oneshot::Receiver<Result<Value, CallError>>), CallError> {
         let (tx, rx) = oneshot::channel();
         let id = {
             let mut state = self.core.state.lock().expect("state");
@@ -198,15 +195,31 @@ impl JsonRpcPeer {
             state.pending.insert(id, tx);
             id
         };
+        // Dropping the guard (answered, timed out or cancelled) forgets the call.
+        let guard = PendingGuard {
+            core: self.core.clone(),
+            id,
+        };
         if self.write(message(Some(id), method, params)).await.is_err() {
-            self.forget(id);
             return Err(CallError::Closed);
         }
-        Ok((id, rx))
+        Ok((guard, rx))
     }
+}
 
-    fn forget(&self, id: u64) {
-        self.core.state.lock().expect("state").pending.remove(&id);
+struct PendingGuard {
+    core: Arc<Core>,
+    id: u64,
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        self.core
+            .state
+            .lock()
+            .expect("state")
+            .pending
+            .remove(&self.id);
     }
 }
 

@@ -13,7 +13,7 @@ use super::server::{AppServer, Routed};
 use super::turn::{ActiveTurn, Events, RequestAction, RequestPolicy};
 use crate::error::{ProviderError, Result};
 use crate::events::{
-    ApprovalDecision, ProviderEvent, ProviderSessionState, RequestKind, SessionStatus,
+    ApprovalDecision, ProviderEvent, ProviderSessionState, RequestKind, SessionStatus, SteerStatus,
 };
 use crate::jsonrpc::CallError;
 use crate::models::{ModelSelection, ProviderModel};
@@ -24,6 +24,9 @@ use crate::provider::{
 
 /// Session setup and turn start answer promptly; silence this long means a wedged app-server.
 const REQUEST_DEADLINE: Duration = Duration::from_secs(120);
+/// Steering and stopping must not hold the session up for long: nothing else is handled
+/// while the actor waits for the answer.
+const CONTROL_DEADLINE: Duration = Duration::from_secs(20);
 
 pub(crate) struct CodexSession {
     native_thread_id: String,
@@ -58,6 +61,7 @@ impl CodexSession {
         let (method, response_key) = match &input.native_thread {
             NativeThread::Start(_) => ("thread/start", "thread"),
             NativeThread::Resume(id) => {
+                server.prepare(id);
                 params["threadId"] = json!(id);
                 // The history is already on the provider's side; the client rebuilds from events.
                 params["excludeTurns"] = json!(true);
@@ -231,8 +235,7 @@ impl Actor {
                     Some(command) => self.on_command(command).await,
                     // The session handle was closed.
                     None => {
-                        self.server.unregister(&self.native_thread_id);
-                        self.session_status(SessionStatus::Stopped, None);
+                        self.on_closed().await;
                         return;
                     }
                 },
@@ -245,6 +248,28 @@ impl Actor {
                 },
             }
         }
+    }
+
+    /// The session handle was closed: stop a turn still running, so Codex does not keep
+    /// working (and the orchestrator still gets its terminal).
+    async fn on_closed(&mut self) {
+        if let Some(mut turn) = self.turn.take() {
+            let params = json!({"threadId": self.native_thread_id, "turnId": turn.native_turn_id});
+            let stopped = self
+                .server
+                .peer
+                .request_with_timeout("turn/interrupt", params, CONTROL_DEADLINE)
+                .await;
+            if let Err(error) = stopped {
+                tracing::debug!(%error, "could not interrupt the turn of a closing session");
+            }
+            let mut out = Vec::new();
+            let terminal = turn.on_close(&mut out);
+            out.push(ProviderEvent::TurnTerminal(terminal));
+            self.emit(out);
+        }
+        self.server.unregister(&self.native_thread_id);
+        self.session_status(SessionStatus::Stopped, None);
     }
 
     fn emit(&self, events: Events) {
@@ -268,6 +293,14 @@ impl Actor {
 
     async fn call(&self, method: &str, params: Value) -> Result<Value> {
         call(&self.server, method, params).await
+    }
+
+    async fn control_call(&self, method: &str, params: Value) -> Result<Value> {
+        self.server
+            .peer
+            .request_with_timeout(method, params, CONTROL_DEADLINE)
+            .await
+            .map_err(|error| call_error(method, error, &self.server))
     }
 
     async fn on_command(&mut self, command: Command) {
@@ -357,19 +390,25 @@ impl Actor {
             "expectedTurnId": native_turn_id,
             "input": [{"type": "text", "text": input.message.text}],
         });
-        let outcome = self.call("turn/steer", params).await;
-        let mut out = Vec::new();
-        if let Some(turn) = self.turn.as_mut() {
-            turn.steer_settled(&input.message.message_id, outcome.is_ok(), &mut out);
-        }
-        self.emit(out);
+        let outcome = self.control_call("turn/steer", params).await;
+        // The turn may have ended while the call was in flight; the steer still settles.
+        let status = if outcome.is_ok() {
+            SteerStatus::Completed
+        } else {
+            SteerStatus::Cancelled
+        };
+        self.emit(vec![ProviderEvent::SteerUpdated {
+            provider_turn_id: input.provider_turn_id.clone(),
+            message_id: input.message.message_id.clone(),
+            status,
+        }]);
         outcome.map(|_| ())
     }
 
     async fn interrupt(&mut self, turn_id: &str) -> Result<()> {
         let native_turn_id = self.active_turn(turn_id)?.native_turn_id.clone();
         let params = json!({"threadId": self.native_thread_id, "turnId": native_turn_id});
-        self.call("turn/interrupt", params).await?;
+        self.control_call("turn/interrupt", params).await?;
         let processes = match self.turn.as_mut() {
             Some(turn) => {
                 turn.mark_interrupted();

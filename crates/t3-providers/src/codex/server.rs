@@ -1,7 +1,7 @@
 //! The shared `codex app-server` process: owns the JSON-RPC peer, performs the handshake and
 //! routes every notification and server request to the session that owns its thread.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -44,6 +44,8 @@ struct Routes {
     threads: HashMap<String, mpsc::UnboundedSender<Routed>>,
     /// Notifications that arrived for a thread before its session registered.
     unclaimed: HashMap<String, Vec<Routed>>,
+    /// Threads whose session closed; their late traffic is dropped, not buffered.
+    released: HashSet<String>,
 }
 
 pub(crate) struct AppServer {
@@ -126,23 +128,35 @@ impl AppServer {
         self.peer.is_closed()
     }
 
+    /// Forgets what is left of an earlier session on a thread about to be resumed, so its
+    /// stale traffic is not replayed into the new one.
+    pub fn prepare(&self, thread_id: &str) {
+        let mut routes = self.routes.lock().expect("routes");
+        routes.released.remove(thread_id);
+        routes.unclaimed.remove(thread_id);
+    }
+
     /// Claims a thread's traffic. Anything that arrived for it already is delivered first.
     pub fn register(&self, thread_id: &str) -> mpsc::UnboundedReceiver<Routed> {
         let (tx, rx) = mpsc::unbounded_channel();
         let mut routes = self.routes.lock().expect("routes");
+        routes.released.remove(thread_id);
         for early in routes.unclaimed.remove(thread_id).unwrap_or_default() {
             let _ = tx.send(early);
+        }
+        // The process may have exited between the thread's response and this call.
+        if self.peer.is_closed() {
+            let _ = tx.send(Routed::Closed);
         }
         routes.threads.insert(thread_id.to_string(), tx);
         rx
     }
 
     pub fn unregister(&self, thread_id: &str) {
-        self.routes
-            .lock()
-            .expect("routes")
-            .threads
-            .remove(thread_id);
+        let mut routes = self.routes.lock().expect("routes");
+        routes.threads.remove(thread_id);
+        routes.unclaimed.remove(thread_id);
+        routes.released.insert(thread_id.to_string());
     }
 }
 
@@ -190,6 +204,7 @@ async fn route(
                     Some(route) => {
                         let _ = route.send(routed);
                     }
+                    None if routes.released.contains(&thread) => {}
                     None => {
                         if routes.unclaimed.len() < UNCLAIMED_THREADS
                             || routes.unclaimed.contains_key(&thread)

@@ -5,8 +5,9 @@ server should do the same while staying wire-compatible with the T3 mobile app.
 
 - Reference checkout: `/Users/matthew/Projects/reference/t3code` at `1068d8a6`. Every path below
   is relative to that checkout unless it starts with `~` or `/`.
-- Installed CLIs checked on 2026-11-28: `claude` 2.1.332, `agy` 1.4.0. `codex` is **not
-  installed** on this machine, so every Codex fact comes from T3's source and recorded fixtures.
+- Installed CLIs checked on 2026-11-28: `claude` 2.1.332, `agy` 1.4.0. `codex` 0.172.0 was
+  verified on 2026-11-29 (Linux): the §3 handshake, `model/list`, `thread/start` and a turn work as
+  documented (live smoke test `crates/t3-providers/tests/codex_live.rs`).
 - Lines marked **UNVERIFIED** are inferences or facts not confirmed against a running binary.
 
 ## Contents

@@ -107,7 +107,11 @@ pub fn turn_start_params(
     if let Some(effort) = effort {
         params.insert("effort".into(), json!(effort));
     }
-    if let Some(tier) = selection.text_option("serviceTier") {
+    // `fastMode` is the older boolean form of the `fast` service tier.
+    let tier = selection
+        .text_option("serviceTier")
+        .or_else(|| (selection.flag_option("fastMode") == Some(true)).then_some("fast"));
+    if let Some(tier) = tier {
         params.insert("serviceTier".into(), json!(tier));
     }
     if let Some(instructions) = instructions {
