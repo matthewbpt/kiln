@@ -58,6 +58,8 @@ pub enum TurnItemVisibility {
     Synthetic,
 }
 
+// Stream items are encoded or decoded one at a time and dropped; their size does not matter.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ThreadStreamItem {
