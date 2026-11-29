@@ -1,0 +1,1219 @@
+//! One active Codex turn: maps app-server notifications and server requests to provider
+//! events (providers.md §3.3) and holds the turn's pending approvals and questions. Pure:
+//! callers feed frames and get events back, like `claude::turn`.
+
+use std::collections::HashMap;
+
+use serde_json::{Map, Value, json};
+
+use crate::error::{ProviderError, Result};
+use crate::events::{
+    ApprovalDecision, FailureClass, FileChangeEntry, InputIntent, ItemStatus, PlanStep,
+    PlanStepStatus, ProviderEvent, ProviderFailure, ProviderTurn, RequestKind, RuntimeRequest,
+    RuntimeRequestStatus, SteerStatus, ThreadDisposition, TurnItem, TurnItemKind, TurnStatus,
+    TurnTerminal, UserInputOption, UserInputQuestion,
+};
+use crate::pending::PendingRequests;
+use crate::provider::{RuntimeRequestResponse, TurnMessage};
+
+pub(crate) type Events = Vec<ProviderEvent>;
+
+/// What the session knows that decides how a server request is answered.
+pub(crate) struct RequestPolicy<'a> {
+    /// Full access auto-approves commands and file changes Codex still asks about.
+    pub full_access: bool,
+    /// Kinds the user approved "for the session"; they are approved again without asking.
+    pub allowance: &'a mut Vec<RequestKind>,
+}
+
+/// What to do with a server request after the turn has looked at it.
+pub(crate) enum RequestAction {
+    /// Answer now with this result.
+    Reply(Value),
+    /// The request waits for the user; the turn emitted it.
+    Wait,
+    /// Not something this adapter handles; answer with a JSON-RPC error.
+    Unsupported,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Responder {
+    Command,
+    FileChange,
+    Permissions,
+    UserInput,
+}
+
+struct PendingCodexRequest {
+    rpc_id: Value,
+    responder: Responder,
+    kind: RequestKind,
+    item_id: String,
+    native_ref: String,
+    /// For permission requests: what Codex asked for, granted back on accept.
+    permissions: Value,
+    /// For questions: our question id → Codex's id.
+    native_question_ids: Vec<(String, String)>,
+}
+
+pub(crate) struct ActiveTurn {
+    pub turn_id: String,
+    pub native_turn_id: String,
+    native_thread_id: String,
+    model: Option<String>,
+    items: HashMap<String, TurnItem>,
+    /// Items in the order they first appeared, so settling is deterministic.
+    order: Vec<String>,
+    pending: PendingRequests<PendingCodexRequest>,
+    /// Running command processes by item id, to terminate on interrupt.
+    processes: HashMap<String, String>,
+    interrupted: bool,
+    failure: Option<ProviderFailure>,
+    usage: Option<Value>,
+}
+
+impl ActiveTurn {
+    pub fn start(
+        turn_id: &str,
+        native_turn_id: &str,
+        native_thread_id: &str,
+        model: Option<String>,
+        message: &TurnMessage,
+        out: &mut Events,
+    ) -> Self {
+        let mut turn = Self {
+            turn_id: turn_id.to_string(),
+            native_turn_id: native_turn_id.to_string(),
+            native_thread_id: native_thread_id.to_string(),
+            model,
+            items: HashMap::new(),
+            order: Vec::new(),
+            pending: PendingRequests::default(),
+            processes: HashMap::new(),
+            interrupted: false,
+            failure: None,
+            usage: None,
+        };
+        out.push(ProviderEvent::TurnUpdated {
+            turn: turn.provider_turn(TurnStatus::Running),
+        });
+        turn.user_message(message, InputIntent::TurnStart, out);
+        turn
+    }
+
+    fn provider_turn(&self, status: TurnStatus) -> ProviderTurn {
+        ProviderTurn {
+            id: self.turn_id.clone(),
+            native_thread_id: self.native_thread_id.clone(),
+            native_turn_id: Some(self.native_turn_id.clone()),
+            status,
+            model: self.model.clone(),
+        }
+    }
+
+    fn user_message(&mut self, message: &TurnMessage, intent: InputIntent, out: &mut Events) {
+        let item = self.item(
+            format!("user:{}", message.message_id),
+            None,
+            ItemStatus::Completed,
+            TurnItemKind::UserMessage {
+                message_id: message.message_id.clone(),
+                input_intent: intent,
+                text: message.text.clone(),
+            },
+        );
+        self.publish(item, out);
+    }
+
+    /// A steer was written: show it as pending until Codex acknowledges it.
+    pub fn steer_sent(&mut self, message: &TurnMessage, out: &mut Events) {
+        out.push(self.steer_event(&message.message_id, SteerStatus::Pending));
+        self.user_message(message, InputIntent::Steer, out);
+    }
+
+    pub fn steer_settled(&mut self, message_id: &str, accepted: bool, out: &mut Events) {
+        let status = if accepted {
+            SteerStatus::Completed
+        } else {
+            SteerStatus::Cancelled
+        };
+        out.push(self.steer_event(message_id, status));
+    }
+
+    fn steer_event(&self, message_id: &str, status: SteerStatus) -> ProviderEvent {
+        ProviderEvent::SteerUpdated {
+            provider_turn_id: self.turn_id.clone(),
+            message_id: message_id.to_string(),
+            status,
+        }
+    }
+
+    pub fn mark_interrupted(&mut self) {
+        self.interrupted = true;
+    }
+
+    /// Process ids of commands still running, for `thread/backgroundTerminals/terminate`.
+    pub fn running_processes(&self) -> Vec<String> {
+        let mut processes: Vec<_> = self.processes.values().cloned().collect();
+        processes.sort();
+        processes
+    }
+
+    fn item(
+        &self,
+        id: String,
+        native: Option<&str>,
+        status: ItemStatus,
+        kind: TurnItemKind,
+    ) -> TurnItem {
+        TurnItem {
+            id,
+            provider_turn_id: self.turn_id.clone(),
+            native_item_ref: native.map(String::from),
+            parent_item_id: None,
+            status,
+            title: None,
+            kind,
+        }
+    }
+
+    fn publish(&mut self, item: TurnItem, out: &mut Events) {
+        out.push(ProviderEvent::TurnItemUpdated {
+            turn_item: item.clone(),
+        });
+        if !self.items.contains_key(&item.id) {
+            self.order.push(item.id.clone());
+        }
+        self.items.insert(item.id.clone(), item);
+    }
+
+    /// Changes an item and emits its new snapshot. Returns whether the item existed.
+    fn update(&mut self, id: &str, out: &mut Events, change: impl FnOnce(&mut TurnItem)) -> bool {
+        match self.items.get_mut(id) {
+            Some(item) => {
+                change(item);
+                out.push(ProviderEvent::TurnItemUpdated {
+                    turn_item: item.clone(),
+                });
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Feeds one notification for this thread. Returns the terminal once the turn has ended.
+    pub fn on_notification(
+        &mut self,
+        method: &str,
+        params: &Value,
+        out: &mut Events,
+    ) -> Option<TurnTerminal> {
+        // Notifications name their turn; those for other turns (subagents, a previous turn's
+        // stragglers) are not ours.
+        if let Some(turn_id) = params["turnId"].as_str()
+            && turn_id != self.native_turn_id
+        {
+            return None;
+        }
+        match method {
+            "item/started" => self.on_item(&params["item"], false, out),
+            "item/completed" => self.on_item(&params["item"], true, out),
+            "item/agentMessage/delta" => {
+                self.append_text(params, TextKind::Assistant, "", out);
+            }
+            "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+                self.append_text(params, TextKind::Reasoning, "", out);
+            }
+            "item/reasoning/summaryPartAdded" => {
+                // A new summary section starts after the first.
+                if params["summaryIndex"].as_u64().unwrap_or(0) > 0 {
+                    self.append_text(params, TextKind::Reasoning, "\n\n", out);
+                }
+            }
+            "item/plan/delta" => {
+                self.append_text(params, TextKind::Plan, "", out);
+            }
+            "item/commandExecution/outputDelta" => self.on_command_output(params, out),
+            "turn/plan/updated" => self.on_plan_updated(params, out),
+            "thread/tokenUsage/updated" => {
+                self.usage = params.get("tokenUsage").cloned();
+            }
+            "model/rerouted" => {
+                if let Some(model) = params["toModel"].as_str() {
+                    self.model = Some(model.to_string());
+                    out.push(ProviderEvent::TurnUpdated {
+                        turn: self.provider_turn(TurnStatus::Running),
+                    });
+                }
+            }
+            "error" => self.on_error(params),
+            "serverRequest/resolved" => self.on_request_resolved(&params["requestId"], out),
+            "turn/completed" => return Some(self.on_completed(&params["turn"], out)),
+            _ => {}
+        }
+        None
+    }
+
+    fn on_item(&mut self, item: &Value, completed: bool, out: &mut Events) {
+        let Some(id) = item["id"].as_str() else {
+            return;
+        };
+        let status = item_status(item, completed);
+        match item["type"].as_str().unwrap_or_default() {
+            "agentMessage" => {
+                let text = item["text"].as_str().unwrap_or_default();
+                self.upsert_text(id, TextKind::Assistant, text, completed, out);
+            }
+            "reasoning" => {
+                if completed {
+                    let text = reasoning_text(item);
+                    self.upsert_text(id, TextKind::Reasoning, &text, true, out);
+                }
+            }
+            "plan" => {
+                let text = item["text"].as_str().unwrap_or_default();
+                self.upsert_text(id, TextKind::Plan, text, completed, out);
+            }
+            "commandExecution" => self.on_command_item(id, item, status, completed, out),
+            // Codex streams nothing for a file change until it settles, so only the end counts.
+            "fileChange" if completed => self.on_file_change_item(id, item, status, out),
+            "mcpToolCall" | "dynamicToolCall" => {
+                let published = self.item(id.to_string(), Some(id), status, tool_item_kind(item));
+                self.publish(published, out);
+            }
+            "webSearch" => {
+                let published = self.item(
+                    id.to_string(),
+                    Some(id),
+                    if completed {
+                        ItemStatus::Completed
+                    } else {
+                        ItemStatus::Running
+                    },
+                    TurnItemKind::WebSearch {
+                        patterns: web_search_patterns(item),
+                    },
+                );
+                self.publish(published, out);
+            }
+            // The user's own prompt is published by `start`/`steer_sent`; other item types
+            // (compaction, images, subagents) are not mapped yet.
+            _ => {}
+        }
+    }
+
+    fn upsert_text(
+        &mut self,
+        id: &str,
+        kind: TextKind,
+        text: &str,
+        completed: bool,
+        out: &mut Events,
+    ) {
+        let existing = match self.items.get(id).map(|i| &i.kind) {
+            Some(
+                TurnItemKind::AssistantMessage { text, .. }
+                | TurnItemKind::Reasoning { text, .. }
+                | TurnItemKind::ProposedPlan { markdown: text, .. },
+            ) => Some(text.clone()),
+            _ => None,
+        };
+        // Deltas are authoritative until the item completes with its final text.
+        let final_text = if completed && !text.is_empty() {
+            text.to_string()
+        } else {
+            existing.clone().unwrap_or_else(|| text.to_string())
+        };
+        if existing.is_none() && final_text.is_empty() && completed {
+            // An item that never carried text (empty reasoning) is not worth showing.
+            return;
+        }
+        let status = if completed {
+            ItemStatus::Completed
+        } else {
+            ItemStatus::Running
+        };
+        let item = self.item(
+            id.to_string(),
+            Some(id),
+            status,
+            kind.make(final_text, !completed),
+        );
+        // A reasoning item appears with its first text rather than empty.
+        if !completed && kind == TextKind::Reasoning && existing.is_none() {
+            return;
+        }
+        self.publish(item, out);
+    }
+
+    fn append_text(&mut self, params: &Value, kind: TextKind, prefix: &str, out: &mut Events) {
+        let Some(id) = params["itemId"].as_str() else {
+            return;
+        };
+        let delta = format!("{prefix}{}", params["delta"].as_str().unwrap_or_default());
+        if delta.is_empty() {
+            return;
+        }
+        if !self.items.contains_key(id) {
+            let item = self.item(
+                id.to_string(),
+                Some(id),
+                ItemStatus::Running,
+                kind.make(String::new(), true),
+            );
+            self.publish(item, out);
+        }
+        self.update(id, out, |item| match &mut item.kind {
+            TurnItemKind::AssistantMessage { text, .. }
+            | TurnItemKind::Reasoning { text, .. }
+            | TurnItemKind::ProposedPlan { markdown: text, .. } => text.push_str(&delta),
+            _ => {}
+        });
+    }
+
+    fn on_command_item(
+        &mut self,
+        id: &str,
+        item: &Value,
+        status: ItemStatus,
+        completed: bool,
+        out: &mut Events,
+    ) {
+        match item["processId"].as_str() {
+            Some(process) if !completed => {
+                self.processes.insert(id.to_string(), process.to_string());
+            }
+            _ => {
+                self.processes.remove(id);
+            }
+        }
+        let streamed = match self.items.get(id).map(|i| &i.kind) {
+            Some(TurnItemKind::CommandExecution { output, .. }) => output.clone(),
+            _ => None,
+        };
+        let output = item["aggregatedOutput"]
+            .as_str()
+            .map(String::from)
+            .or(streamed);
+        let published = self.item(
+            id.to_string(),
+            Some(id),
+            status,
+            TurnItemKind::CommandExecution {
+                input: item["command"].as_str().unwrap_or_default().to_string(),
+                output,
+                exit_code: item["exitCode"].as_i64(),
+            },
+        );
+        self.publish(published, out);
+    }
+
+    fn on_command_output(&mut self, params: &Value, out: &mut Events) {
+        let (Some(id), Some(delta)) = (params["itemId"].as_str(), params["delta"].as_str()) else {
+            return;
+        };
+        self.update(id, out, |item| {
+            if let TurnItemKind::CommandExecution { output, .. } = &mut item.kind {
+                output.get_or_insert_with(String::new).push_str(delta);
+            }
+        });
+    }
+
+    fn on_file_change_item(
+        &mut self,
+        id: &str,
+        item: &Value,
+        status: ItemStatus,
+        out: &mut Events,
+    ) {
+        let changes = item["changes"].as_array().cloned().unwrap_or_default();
+        let Some(first) = changes.first() else {
+            return;
+        };
+        let entries = changes
+            .iter()
+            .map(|change| {
+                let operation = change["kind"]["type"].as_str().unwrap_or("update");
+                match change["kind"]["move_path"].as_str() {
+                    Some(moved) => FileChangeEntry {
+                        operation: operation.to_string(),
+                        path: moved.to_string(),
+                        old_path: change["path"].as_str().map(String::from),
+                    },
+                    None => FileChangeEntry {
+                        operation: operation.to_string(),
+                        path: change["path"].as_str().unwrap_or_default().to_string(),
+                        old_path: None,
+                    },
+                }
+            })
+            .collect();
+        let diff = if changes.len() > 1 {
+            changes
+                .iter()
+                .filter_map(|c| c["diff"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            first["diff"].as_str().unwrap_or_default().to_string()
+        };
+        let published = self.item(
+            id.to_string(),
+            Some(id),
+            status,
+            TurnItemKind::FileChange {
+                file_name: first["path"].as_str().unwrap_or_default().to_string(),
+                old_str: None,
+                new_str: None,
+                diff_str: Some(diff),
+                changes: entries,
+            },
+        );
+        self.publish(published, out);
+    }
+
+    fn on_plan_updated(&mut self, params: &Value, out: &mut Events) {
+        let steps = params["plan"]
+            .as_array()
+            .map(|steps| {
+                steps
+                    .iter()
+                    .enumerate()
+                    .map(|(index, step)| PlanStep {
+                        id: format!("step-{}", index + 1),
+                        text: step["step"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(String::from)
+                            .unwrap_or_else(|| format!("Step {}", index + 1)),
+                        status: match step["status"].as_str() {
+                            Some("completed") => PlanStepStatus::Completed,
+                            Some("inProgress") => PlanStepStatus::InProgress,
+                            _ => PlanStepStatus::Pending,
+                        },
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        // Each update is a complete snapshot; nothing later completes the item.
+        let item = self.item(
+            format!("turn-plan:{}", self.native_turn_id),
+            None,
+            ItemStatus::Completed,
+            TurnItemKind::TodoList { steps },
+        );
+        self.publish(item, out);
+    }
+
+    fn on_error(&mut self, params: &Value) {
+        if params["willRetry"].as_bool() == Some(true) {
+            // Codex retries on its own; the final outcome arrives with the turn.
+            tracing::debug!(error = %params["error"], "Codex is retrying");
+            return;
+        }
+        self.failure = Some(failure_from_error(&params["error"]));
+    }
+
+    fn on_completed(&mut self, turn: &Value, out: &mut Events) -> TurnTerminal {
+        let (status, failure) = match turn["status"].as_str() {
+            Some("interrupted") => (TurnStatus::Interrupted, None),
+            Some("failed") => (
+                TurnStatus::Failed,
+                Some(
+                    self.failure
+                        .take()
+                        .or_else(|| {
+                            turn["error"]
+                                .is_object()
+                                .then(|| failure_from_error(&turn["error"]))
+                        })
+                        .unwrap_or_else(|| ProviderFailure {
+                            class: FailureClass::ProviderError,
+                            message: "Codex ended the turn with an error.".into(),
+                            code: None,
+                            retryable: None,
+                        }),
+                ),
+            ),
+            // A stop Codex finished anyway still counts as the stop the user asked for.
+            _ if self.interrupted => (TurnStatus::Interrupted, None),
+            _ => (TurnStatus::Completed, None),
+        };
+        let usage = self.usage.take();
+        self.finish(status, failure, ThreadDisposition::Reusable, usage, out)
+    }
+
+    /// The app-server went away before the turn ended.
+    pub fn on_exit(&mut self, diagnostics: Option<String>, out: &mut Events) -> TurnTerminal {
+        if self.interrupted {
+            return self.finish(
+                TurnStatus::Interrupted,
+                None,
+                ThreadDisposition::Broken,
+                None,
+                out,
+            );
+        }
+        let message = match diagnostics {
+            Some(tail) => format!("Codex app-server exited before the turn finished.\n{tail}"),
+            None => "Codex app-server exited before the turn finished.".into(),
+        };
+        let failure = ProviderFailure {
+            class: FailureClass::TransportError,
+            message,
+            code: Some("process_exit".into()),
+            retryable: Some(true),
+        };
+        self.finish(
+            TurnStatus::Failed,
+            Some(failure),
+            ThreadDisposition::Broken,
+            None,
+            out,
+        )
+    }
+
+    fn finish(
+        &mut self,
+        status: TurnStatus,
+        failure: Option<ProviderFailure>,
+        thread_disposition: ThreadDisposition,
+        usage: Option<Value>,
+        out: &mut Events,
+    ) -> TurnTerminal {
+        let item_status = match status {
+            TurnStatus::Completed => ItemStatus::Completed,
+            TurnStatus::Interrupted => ItemStatus::Interrupted,
+            TurnStatus::Cancelled => ItemStatus::Cancelled,
+            _ => ItemStatus::Failed,
+        };
+        self.settle_open_items(item_status, out);
+        for (request_id, entry) in self.pending.drain() {
+            self.cancel_request(&request_id, &entry, out);
+        }
+        if let Some(failure) = &failure {
+            let item = self.item(
+                format!("{}:error", self.turn_id),
+                None,
+                ItemStatus::Completed,
+                TurnItemKind::Error {
+                    failure: failure.clone(),
+                },
+            );
+            self.publish(item, out);
+        }
+        TurnTerminal {
+            provider_turn_id: self.turn_id.clone(),
+            native_thread_id: self.native_thread_id.clone(),
+            status,
+            failure,
+            thread_disposition,
+            usage,
+        }
+    }
+
+    /// Items still open when the turn stops (streams cut off, tools never finished).
+    fn settle_open_items(&mut self, status: ItemStatus, out: &mut Events) {
+        let open: Vec<String> = self
+            .order
+            .iter()
+            .filter(|id| {
+                self.items.get(*id).is_some_and(|item| {
+                    matches!(item.status, ItemStatus::Running | ItemStatus::Pending)
+                })
+            })
+            .cloned()
+            .collect();
+        for id in open {
+            self.update(&id, out, |item| {
+                item.status = status;
+                match &mut item.kind {
+                    TurnItemKind::AssistantMessage { streaming, .. }
+                    | TurnItemKind::Reasoning { streaming, .. }
+                    | TurnItemKind::ProposedPlan { streaming, .. } => *streaming = false,
+                    _ => {}
+                }
+            });
+        }
+        self.processes.clear();
+    }
+
+    // ---- server requests -------------------------------------------------------------
+
+    /// A server request tied to this turn (approvals, questions).
+    pub fn on_request(
+        &mut self,
+        rpc_id: &Value,
+        method: &str,
+        params: &Value,
+        policy: &mut RequestPolicy<'_>,
+        out: &mut Events,
+    ) -> RequestAction {
+        match method {
+            "item/commandExecution/requestApproval" => {
+                let network = !params["networkApprovalContext"].is_null()
+                    || params["proposedNetworkPolicyAmendments"]
+                        .as_array()
+                        .is_some_and(|a| !a.is_empty());
+                if let Some(action) =
+                    auto_approve(policy, RequestKind::Command, !network, "acceptForSession")
+                {
+                    return action;
+                }
+                let prompt = command_prompt(params);
+                let native_ref = params["approvalId"]
+                    .as_str()
+                    .or(params["itemId"].as_str())
+                    .unwrap_or_default();
+                self.open_approval(
+                    rpc_id,
+                    params,
+                    Responder::Command,
+                    RequestKind::Command,
+                    native_ref,
+                    prompt,
+                    out,
+                )
+            }
+            "item/fileChange/requestApproval" => {
+                if let Some(action) =
+                    auto_approve(policy, RequestKind::FileChange, true, "acceptForSession")
+                {
+                    return action;
+                }
+                let prompt = params["reason"]
+                    .as_str()
+                    .or(params["grantRoot"].as_str())
+                    .map(String::from);
+                let native_ref = params["itemId"].as_str().unwrap_or_default();
+                self.open_approval(
+                    rpc_id,
+                    params,
+                    Responder::FileChange,
+                    RequestKind::FileChange,
+                    native_ref,
+                    prompt,
+                    out,
+                )
+            }
+            "item/permissions/requestApproval" => {
+                let kind = permission_request_kind(&params["permissions"]);
+                let prompt = params["reason"].as_str().map(String::from);
+                let native_ref = params["itemId"].as_str().unwrap_or_default();
+                self.open_approval(
+                    rpc_id,
+                    params,
+                    Responder::Permissions,
+                    kind,
+                    native_ref,
+                    prompt,
+                    out,
+                )
+            }
+            "item/tool/requestUserInput" => self.open_user_input(rpc_id, params, out),
+            _ => RequestAction::Unsupported,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_approval(
+        &mut self,
+        rpc_id: &Value,
+        params: &Value,
+        responder: Responder,
+        kind: RequestKind,
+        native_ref: &str,
+        prompt: Option<String>,
+        out: &mut Events,
+    ) -> RequestAction {
+        let item_id = format!(
+            "{}:request",
+            params["itemId"].as_str().unwrap_or(native_ref)
+        );
+        let entry = PendingCodexRequest {
+            rpc_id: rpc_id.clone(),
+            responder,
+            kind,
+            item_id: item_id.clone(),
+            native_ref: native_ref.to_string(),
+            permissions: params["permissions"].clone(),
+            native_question_ids: Vec::new(),
+        };
+        out.push(self.request_event(
+            native_ref,
+            &entry,
+            RuntimeRequestStatus::Pending,
+            None,
+            None,
+        ));
+        let item = self.item(
+            item_id,
+            params["itemId"].as_str(),
+            ItemStatus::Waiting,
+            TurnItemKind::ApprovalRequest {
+                request_id: native_ref.to_string(),
+                request_kind: kind,
+                prompt,
+                reason: params["reason"].as_str().map(String::from),
+            },
+        );
+        self.publish(item, out);
+        self.pending.insert(native_ref.to_string(), entry);
+        RequestAction::Wait
+    }
+
+    fn open_user_input(
+        &mut self,
+        rpc_id: &Value,
+        params: &Value,
+        out: &mut Events,
+    ) -> RequestAction {
+        let native_ref = params["itemId"].as_str().unwrap_or_default();
+        let mut native_question_ids = Vec::new();
+        let questions = params["questions"]
+            .as_array()
+            .map(|questions| {
+                questions
+                    .iter()
+                    .enumerate()
+                    .map(|(index, question)| {
+                        let native_id = question["id"].as_str().unwrap_or_default();
+                        let id = non_empty(native_id, &format!("question-{}", index + 1));
+                        native_question_ids.push((id.clone(), native_id.to_string()));
+                        UserInputQuestion {
+                            id,
+                            header: non_empty(
+                                question["header"].as_str().unwrap_or_default(),
+                                "Question",
+                            ),
+                            question: non_empty(
+                                question["question"].as_str().unwrap_or_default(),
+                                "Choose an answer.",
+                            ),
+                            options: question["options"]
+                                .as_array()
+                                .map(|options| {
+                                    options
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(i, option)| {
+                                            let label = non_empty(
+                                                option["label"].as_str().unwrap_or_default(),
+                                                &format!("Option {}", i + 1),
+                                            );
+                                            UserInputOption {
+                                                description: non_empty(
+                                                    option["description"]
+                                                        .as_str()
+                                                        .unwrap_or_default(),
+                                                    &label,
+                                                ),
+                                                label,
+                                                preview: None,
+                                            }
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default(),
+                            multi_select: false,
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let item_id = format!("{native_ref}:request");
+        let entry = PendingCodexRequest {
+            rpc_id: rpc_id.clone(),
+            responder: Responder::UserInput,
+            kind: RequestKind::UserInput,
+            item_id: item_id.clone(),
+            native_ref: native_ref.to_string(),
+            permissions: Value::Null,
+            native_question_ids,
+        };
+        out.push(self.request_event(
+            native_ref,
+            &entry,
+            RuntimeRequestStatus::Pending,
+            None,
+            None,
+        ));
+        let item = self.item(
+            item_id,
+            Some(native_ref),
+            ItemStatus::Waiting,
+            TurnItemKind::UserInputRequest {
+                request_id: native_ref.to_string(),
+                questions,
+            },
+        );
+        self.publish(item, out);
+        self.pending.insert(native_ref.to_string(), entry);
+        RequestAction::Wait
+    }
+
+    fn request_event(
+        &self,
+        request_id: &str,
+        entry: &PendingCodexRequest,
+        status: RuntimeRequestStatus,
+        decision: Option<ApprovalDecision>,
+        answers: Option<Map<String, Value>>,
+    ) -> ProviderEvent {
+        ProviderEvent::RuntimeRequestUpdated {
+            runtime_request: RuntimeRequest {
+                id: request_id.to_string(),
+                provider_turn_id: self.turn_id.clone(),
+                native_request_ref: Some(entry.native_ref.clone()),
+                kind: entry.kind,
+                status,
+                decision,
+                answers,
+            },
+        }
+    }
+
+    /// Answers a pending request. Returns the JSON-RPC id to answer, the result and the
+    /// kind of request it was.
+    pub fn respond(
+        &mut self,
+        response: &RuntimeRequestResponse,
+        out: &mut Events,
+    ) -> Result<(Value, Value, RequestKind)> {
+        let entry = self
+            .pending
+            .take(&response.request_id)
+            .ok_or_else(|| ProviderError::UnknownRuntimeRequest(response.request_id.clone()))?;
+        let decision = response.decision.unwrap_or(ApprovalDecision::Decline);
+        let result = match entry.responder {
+            Responder::Command | Responder::FileChange => {
+                json!({"decision": decision_name(decision)})
+            }
+            Responder::Permissions => {
+                let granted = matches!(
+                    decision,
+                    ApprovalDecision::Accept
+                        | ApprovalDecision::AcceptForSession
+                        | ApprovalDecision::AcceptAlways
+                );
+                if granted {
+                    json!({
+                        "permissions": entry.permissions,
+                        "scope": if decision == ApprovalDecision::Accept { "turn" } else { "session" },
+                    })
+                } else {
+                    json!({"permissions": {}, "scope": "turn"})
+                }
+            }
+            Responder::UserInput => {
+                let mut answers = Map::new();
+                for (id, value) in response.answers.iter().flatten() {
+                    let native = entry
+                        .native_question_ids
+                        .iter()
+                        .find(|(ours, _)| ours == id)
+                        .map(|(_, native)| native.clone());
+                    if let Some(native) = native {
+                        answers.insert(native, json!({"answers": answer_strings(value)}));
+                    }
+                }
+                json!({"answers": answers})
+            }
+        };
+        out.push(self.request_event(
+            &response.request_id,
+            &entry,
+            RuntimeRequestStatus::Resolved,
+            response.decision,
+            response.answers.clone(),
+        ));
+        self.update(&entry.item_id, out, |item| {
+            item.status = ItemStatus::Completed
+        });
+        Ok((entry.rpc_id, result, entry.kind))
+    }
+
+    /// Codex says a request it sent is settled (answered elsewhere or withdrawn).
+    fn on_request_resolved(&mut self, rpc_id: &Value, out: &mut Events) {
+        if let Some((request_id, entry)) = self.pending.take_where(|e| e.rpc_id == *rpc_id) {
+            self.cancel_request(&request_id, &entry, out);
+        }
+    }
+
+    fn cancel_request(&mut self, request_id: &str, entry: &PendingCodexRequest, out: &mut Events) {
+        out.push(self.request_event(
+            request_id,
+            entry,
+            RuntimeRequestStatus::Cancelled,
+            None,
+            None,
+        ));
+        self.update(&entry.item_id, out, |item| {
+            item.status = ItemStatus::Cancelled
+        });
+    }
+}
+
+/// Full access, or an earlier "for this session", answers without asking the user.
+fn auto_approve(
+    policy: &mut RequestPolicy<'_>,
+    kind: RequestKind,
+    eligible_for_full_access: bool,
+    remembered: &str,
+) -> Option<RequestAction> {
+    if policy.full_access && eligible_for_full_access {
+        return Some(RequestAction::Reply(json!({"decision": "accept"})));
+    }
+    policy
+        .allowance
+        .contains(&kind)
+        .then(|| RequestAction::Reply(json!({"decision": remembered})))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TextKind {
+    Assistant,
+    Reasoning,
+    Plan,
+}
+
+impl TextKind {
+    fn make(self, text: String, streaming: bool) -> TurnItemKind {
+        match self {
+            Self::Assistant => TurnItemKind::AssistantMessage { text, streaming },
+            Self::Reasoning => TurnItemKind::Reasoning { text, streaming },
+            Self::Plan => TurnItemKind::ProposedPlan {
+                markdown: text,
+                streaming,
+            },
+        }
+    }
+}
+
+/// `codexItemStatus`; an item that has not completed is running regardless of its status.
+fn item_status(item: &Value, completed: bool) -> ItemStatus {
+    match item["status"].as_str() {
+        Some("completed") => ItemStatus::Completed,
+        Some("failed") => ItemStatus::Failed,
+        Some("declined") => ItemStatus::Cancelled,
+        _ if completed => ItemStatus::Completed,
+        _ => ItemStatus::Running,
+    }
+}
+
+fn reasoning_text(item: &Value) -> String {
+    let join = |key: &str| {
+        item[key]
+            .as_array()
+            .map(|parts| {
+                parts
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join("\n\n")
+            })
+            .unwrap_or_default()
+    };
+    let summary = join("summary");
+    if summary.is_empty() {
+        join("content")
+    } else {
+        summary
+    }
+}
+
+fn tool_item_kind(item: &Value) -> TurnItemKind {
+    if item["type"] == "mcpToolCall" {
+        let output = match (item["result"].is_null(), item["error"]["message"].as_str()) {
+            (true, None) => None,
+            (true, Some(error)) => Some(json!({"error": error})),
+            (false, None) => Some(item["result"].clone()),
+            (false, Some(error)) => Some(json!({"error": error, "result": item["result"]})),
+        };
+        TurnItemKind::DynamicTool {
+            tool_name: format!(
+                "{}.{}",
+                item["server"].as_str().unwrap_or_default(),
+                item["tool"].as_str().unwrap_or_default()
+            ),
+            input: item["arguments"].clone(),
+            output,
+        }
+    } else {
+        let tool_name = [
+            item["namespace"]
+                .as_str()
+                .map(str::trim)
+                .unwrap_or_default(),
+            item["tool"].as_str().unwrap_or_default(),
+        ]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(".");
+        let output = if !item["contentItems"].is_null() {
+            Some(item["contentItems"].clone())
+        } else if item["success"] == false {
+            Some(json!({"success": false}))
+        } else {
+            None
+        };
+        TurnItemKind::DynamicTool {
+            tool_name,
+            input: item["arguments"].clone(),
+            output,
+        }
+    }
+}
+
+/// `webSearchPatterns`: the distinct non-empty strings the search names.
+fn web_search_patterns(item: &Value) -> Option<Vec<String>> {
+    let action = &item["action"];
+    let mut candidates: Vec<&str> = Vec::new();
+    match action["type"].as_str() {
+        Some("search") => {
+            candidates.extend(
+                action["queries"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str),
+            );
+            candidates.extend(action["query"].as_str());
+        }
+        Some("openPage") => candidates.extend(action["url"].as_str()),
+        Some("findInPage") => {
+            candidates.extend(action["pattern"].as_str());
+            candidates.extend(action["url"].as_str());
+        }
+        _ => {}
+    }
+    candidates.extend(item["query"].as_str());
+    let mut patterns: Vec<String> = Vec::new();
+    for candidate in candidates {
+        let trimmed = candidate.trim();
+        if !trimmed.is_empty() && !patterns.iter().any(|p| p == trimmed) {
+            patterns.push(trimmed.to_string());
+        }
+    }
+    (!patterns.is_empty()).then_some(patterns)
+}
+
+/// `codexCommandApprovalPrompt`.
+fn command_prompt(params: &Value) -> Option<String> {
+    let mut lines = Vec::new();
+    if let Some(command) = params["command"].as_str().filter(|c| !c.trim().is_empty()) {
+        lines.push(command.to_string());
+    }
+    if let Some(cwd) = params["cwd"].as_str().filter(|c| !c.trim().is_empty()) {
+        lines.push(format!("cwd {cwd}"));
+    }
+    let network = &params["networkApprovalContext"];
+    if let (Some(protocol), Some(host)) = (network["protocol"].as_str(), network["host"].as_str()) {
+        lines.push(format!("network {protocol} {host}"));
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// `providerRequestKindFromPermissions`.
+fn permission_request_kind(permissions: &Value) -> RequestKind {
+    let requests = |access: &str| {
+        let legacy = permissions["fileSystem"][access]
+            .as_array()
+            .is_some_and(|paths| !paths.is_empty());
+        let entries = permissions["fileSystem"]["entries"]
+            .as_array()
+            .is_some_and(|entries| entries.iter().any(|e| e["access"] == access));
+        legacy || entries
+    };
+    if requests("write") {
+        RequestKind::FileChange
+    } else if requests("read") {
+        RequestKind::FileRead
+    } else {
+        RequestKind::Command
+    }
+}
+
+/// `acceptAlways` has no Codex equivalent and goes as "for the session".
+fn decision_name(decision: ApprovalDecision) -> &'static str {
+    match decision {
+        ApprovalDecision::Accept => "accept",
+        ApprovalDecision::AcceptForSession | ApprovalDecision::AcceptAlways => "acceptForSession",
+        ApprovalDecision::Decline => "decline",
+        ApprovalDecision::Cancel => "cancel",
+    }
+}
+
+fn answer_strings(value: &Value) -> Vec<String> {
+    match value {
+        Value::Array(items) => items.iter().map(plain_string).collect(),
+        other => vec![plain_string(other)],
+    }
+}
+
+fn plain_string(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn non_empty(value: &str, fallback: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// The key of a `codexErrorInfo` enum value: a bare string, or the single key of an object.
+fn error_code(info: &Value) -> Option<String> {
+    match info {
+        Value::String(code) => Some(code.clone()),
+        Value::Object(map) => map.keys().next().cloned(),
+        _ => None,
+    }
+}
+
+/// `codexUsageLimitError` / `codexTerminalFailureClass`.
+pub(crate) fn failure_from_error(error: &Value) -> ProviderFailure {
+    let info = &error["codexErrorInfo"];
+    let code = error_code(info);
+    let detail = info.as_object().and_then(|m| m.values().next());
+    let exhaustion_429 = info["responseTooManyFailedAttempts"]["httpStatusCode"] == 429;
+    let usage_limit = matches!(
+        code.as_deref(),
+        Some("usageLimitExceeded" | "rateLimitExceeded")
+    ) || exhaustion_429;
+    let transport = matches!(
+        code.as_deref(),
+        Some(
+            "responseStreamDisconnected"
+                | "responseStreamConnectionFailed"
+                | "httpConnectionFailed"
+        )
+    ) && detail.is_some_and(|d| d["httpStatusCode"].is_null());
+    let class = if usage_limit {
+        FailureClass::UsageLimit
+    } else if transport {
+        FailureClass::TransportError
+    } else {
+        FailureClass::ProviderError
+    };
+    let message = error["additionalDetails"]
+        .as_str()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .or(error["message"].as_str())
+        .unwrap_or("Codex reported an error.")
+        .to_string();
+    ProviderFailure {
+        class,
+        message,
+        code,
+        retryable: None,
+    }
+}

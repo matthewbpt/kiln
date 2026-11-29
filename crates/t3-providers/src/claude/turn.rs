@@ -100,6 +100,7 @@ impl ActiveTurn {
         ProviderTurn {
             id: self.turn_id.clone(),
             native_thread_id: self.native_thread_id.clone(),
+            native_turn_id: None,
             status,
             model: self.model.clone(),
         }
@@ -634,6 +635,7 @@ impl ActiveTurn {
                     request_id: tool_use_id.clone(),
                     request_kind: kind,
                     prompt: Some(prompt),
+                    reason: None,
                 },
             )
         };
@@ -923,6 +925,7 @@ fn tool_item_kind(name: &str, input: &Value) -> TurnItemKind {
         ToolItem::Command => TurnItemKind::CommandExecution {
             input: text("command").unwrap_or_default(),
             output: None,
+            exit_code: None,
         },
         ToolItem::FileChange => TurnItemKind::FileChange {
             file_name: text("file_path")
@@ -930,6 +933,8 @@ fn tool_item_kind(name: &str, input: &Value) -> TurnItemKind {
                 .unwrap_or_else(|| name.to_string()),
             old_str: text("old_string"),
             new_str: text("new_string").or_else(|| text("content")),
+            diff_str: None,
+            changes: Vec::new(),
         },
         ToolItem::WebSearch => TurnItemKind::WebSearch {
             patterns: text("query").or_else(|| text("url")).map(|p| vec![p]),
