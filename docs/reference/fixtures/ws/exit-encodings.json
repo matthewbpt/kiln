@@ -1,0 +1,84 @@
+{
+  "success_unary": {
+    "_tag": "Exit",
+    "requestId": 7,
+    "exit": {
+      "_tag": "Success",
+      "value": {}
+    }
+  },
+  "success_stream_end": {
+    "_tag": "Exit",
+    "requestId": 8,
+    "exit": {
+      "_tag": "Success",
+      "value": null
+    }
+  },
+  "typed_failure": {
+    "_tag": "Exit",
+    "requestId": 9,
+    "exit": {
+      "_tag": "Failure",
+      "cause": [
+        {
+          "_tag": "Fail",
+          "error": {
+            "_tag": "EnvironmentAuthorizationError",
+            "message": "The authenticated token is missing required scope: terminal:operate.",
+            "requiredScope": "terminal:operate",
+            "requiredPermission": "terminal:operate"
+          }
+        }
+      ]
+    }
+  },
+  "dispatch_failure": {
+    "_tag": "Exit",
+    "requestId": 10,
+    "exit": {
+      "_tag": "Failure",
+      "cause": [
+        {
+          "_tag": "Fail",
+          "error": {
+            "_tag": "OrchestrationV2DispatchCommandError",
+            "commandId": "cmd-send-1",
+            "commandType": "message.dispatch",
+            "message": "Thread thread-v2 is archived."
+          }
+        }
+      ]
+    }
+  },
+  "defect_unknown_method": {
+    "_tag": "Exit",
+    "requestId": 11,
+    "exit": {
+      "_tag": "Failure",
+      "cause": [
+        {
+          "_tag": "Die",
+          "defect": "Unknown request tag: no.such.method"
+        }
+      ]
+    }
+  },
+  "interrupted": {
+    "_tag": "Exit",
+    "requestId": 12,
+    "exit": {
+      "_tag": "Failure",
+      "cause": [
+        {
+          "_tag": "Interrupt",
+          "fiberId": 1
+        }
+      ]
+    }
+  },
+  "connection_defect": {
+    "_tag": "Defect",
+    "defect": "Unknown request tag: Bogus"
+  }
+}

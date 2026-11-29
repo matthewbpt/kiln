@@ -1,0 +1,6 @@
+POST /oauth/token HTTP/1.1
+Host: workstation.tailnet.ts.net
+Content-Type: application/x-www-form-urlencoded
+DPoP: <proof: htm=POST htu=https://workstation.tailnet.ts.net/oauth/token, no ath>
+
+grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange&subject_token=%3Ccurrent+DPoP+access+token%3E&subject_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token&requested_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token

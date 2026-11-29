@@ -1,0 +1,4 @@
+{
+  "ticket": "<opaque base64url(payload).base64url(hmac)>",
+  "expiresAt": "2026-06-20T00:05:00.000Z"
+}

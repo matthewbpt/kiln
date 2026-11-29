@@ -1,0 +1,16 @@
+{
+  "environmentId": "7d4f0f8e-2b0c-4b8e-9a51-2f1f3c5d8e01",
+  "label": "workstation",
+  "platform": {
+    "os": "darwin",
+    "arch": "arm64",
+    "machine": "laptop"
+  },
+  "serverVersion": "0.1.13",
+  "orchestrationProtocolVersion": 2,
+  "capabilities": {
+    "repositoryIdentity": true,
+    "connectionProbe": true,
+    "attachmentUploads": true
+  }
+}
