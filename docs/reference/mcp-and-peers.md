@@ -56,7 +56,24 @@ apps.
     `{"_tag":"OrchestratorMcpFailure","code":"invalid_request","message":"…"}`. Tests parse it
     back with `JSON.parse` (`apps/server/src/peer/PeerForwarding.test.ts:407`), and the peer
     client decodes `{code,message}` from it (`PeerMcpClient.ts:281-293`).
-  - The `_tag` key is **UNVERIFIED** (decoders ignore extra keys either way).
+  - The `_tag` key is **verified** against `t3 serve` 0.1.13: the text is exactly
+    `{"_tag":"OrchestratorMcpFailure","code":…,"message":…}` (that key order), the result has no
+    `structuredContent`, and a success is `{content, structuredContent, isError:false}` in that
+    order.
+  - A malformed call (unknown or invalid argument, missing `name`) is not a tool result but a
+    JSON-RPC error `-32602`: `Invalid parameters for tool '<t>': <reason>`, `Invalid method parameters`
+    or `Tool '<t>' not found`. Extra top-level arguments are rejected:
+    `Unknown argument "x". Accepted arguments: a, b.`. A tool hidden from the caller (§1.5) is
+    "not found" when called, not forbidden.
+  - Other probed replies: `ping`/`logging/setLevel` → `{}`; `resources/list` → `{resources:[]}`;
+    `prompts/list` → `{prompts:[]}`; unknown method → `-32601 Method not found: <m>`; no
+    `jsonrpc:"2.0"` → `-32600 Invalid Request` (200); unparsable body → `-32700` (200, `id:null`);
+    batch → `400`; a request outside a session → `400` `-32600` "MCP-Session-Id header is
+    required…"; unknown session → `404`; `initialize` with a session id → `400`; wrong
+    `mcp-protocol-version` → `400` `-32022`; an `initialize` for any other protocol version is
+    answered with `2025-06-18`; `DELETE` without a session id → `400`.
+  - Check order: `Origin` (403) → credential (401) → `T3-Mode-Limit` (400) → method (405) →
+    `Content-Type` (415) → `Accept` (406) → body.
   - Image tools (screenshots, `html_preview`) are registered by hand so they can return image
     content (`McpHttpServer.ts:912-1000`).
 - **`tool_search` / `tool_call`:** a provider session that sends `t3-tool-exposure: deferred` or
@@ -882,7 +899,13 @@ lets an adapter know that a wake is coming, so it does not end the session early
 
 ### 5.1 MCP server crate
 
-**Recommendation: `rmcp`** (official `modelcontextprotocol/rust-sdk`). Use its Streamable HTTP
+**Decision (MCP1): hand-rolled, not `rmcp`.** `crates/t3-mcp` implements the JSON-RPC subset
+itself (about 450 lines in `server.rs`). Every request needs its own headers, caller context and
+upstream's exact status codes and error bodies, which an SDK service would hide; the Effect
+`McpServer` behaviour is the contract. The rest of this section is the original (superseded)
+`rmcp` plan, kept for the requirements list.
+
+**Original recommendation: `rmcp`** (official `modelcontextprotocol/rust-sdk`). Use its Streamable HTTP
 server (`transport::streamable_http_server::StreamableHttpService` + `LocalSessionManager`)
 mounted at `/mcp` in the axum app the tokio server already runs. The feature names (`server`,
 `transport-streamable-http-server`, `macros`) and the current version are **UNVERIFIED**; pin

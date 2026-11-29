@@ -1,0 +1,188 @@
+//! Access levels (`McpToolAccess.ts`) and the mode rules they enforce.
+//!
+//! Every tool is declared with one [`Access`] level, checked in one place, in front of dispatch,
+//! so no tool can skip it. Only the levels the current tools use are here; the rest
+//! (`actsAsCaller`, `writes`, `writesEnvironment`, …) arrive with their tools.
+
+use serde::Serialize;
+use t3_protocol::ids::ThreadId;
+use t3_protocol::orchestration::{InteractionMode, RuntimeMode};
+
+use crate::caller::{CallerContext, Capability, Modes, interaction_rank};
+use crate::error::{FailureCode, McpFailure};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    /// No caller needed beyond the credential.
+    Reads,
+    /// Acts on the calling thread, so an outside client has none (`thread_credential_required`).
+    ReadsAsCaller,
+    /// Changes existing threads. The implementation checks each target against the caller's
+    /// limits ([`assert_target_within_limits`]).
+    WritesThreads,
+    /// Starts threads. The requested modes are resolved against the caller's limits here, so
+    /// a call can never start broader work than its caller may.
+    StartsThreads,
+}
+
+/// Where a tool is listed. Listing is discovery only: [`check`] still refuses the call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Visibility {
+    Everyone,
+    /// `hiddenFromOutsideClients`: tools that act as the calling thread.
+    ThreadsOnly,
+}
+
+impl Visibility {
+    pub fn shows_to(self, caller: &CallerContext) -> bool {
+        match self {
+            Visibility::Everyone => true,
+            Visibility::ThreadsOnly => caller.thread.is_some(),
+        }
+    }
+}
+
+/// The checks that run before a tool's handler.
+pub fn check(
+    caller: &CallerContext,
+    access: Access,
+    capability: Option<Capability>,
+) -> Result<(), McpFailure> {
+    if let Some(capability) = capability
+        && !caller.capabilities.contains(&capability)
+    {
+        return Err(McpFailure::capability_denied(match capability {
+            Capability::Worktree => "This credential cannot inspect worktrees.",
+            _ => "This credential cannot control threads.",
+        }));
+    }
+    if access == Access::ReadsAsCaller && caller.thread.is_none() {
+        return Err(McpFailure::new(
+            FailureCode::ThreadCredentialRequired,
+            "This tool acts as the calling T3 thread, so it needs an agent running inside T3 Code. This MCP client signed in from outside a thread.",
+        ));
+    }
+    Ok(())
+}
+
+fn name<T: Serialize>(value: &T) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// The runtime mode a started thread runs at: the one asked for, or the parent's, never broader
+/// than the parent's (`resolveRuntimeMode`).
+pub fn resolve_runtime_mode(
+    parent: RuntimeMode,
+    requested: Option<RuntimeMode>,
+) -> Result<RuntimeMode, McpFailure> {
+    let resolved = requested.unwrap_or(parent);
+    if resolved > parent {
+        return Err(McpFailure::new(
+            FailureCode::RuntimeModeEscalationDenied,
+            format!(
+                "Child runtime mode {} is broader than parent mode {}.",
+                name(&resolved),
+                name(&parent)
+            ),
+        ));
+    }
+    Ok(resolved)
+}
+
+/// The same, for interaction modes.
+pub fn resolve_interaction_mode(
+    parent: InteractionMode,
+    requested: Option<InteractionMode>,
+) -> Result<InteractionMode, McpFailure> {
+    let resolved = requested.unwrap_or(parent);
+    if interaction_rank(resolved) > interaction_rank(parent) {
+        return Err(McpFailure::new(
+            FailureCode::InteractionModeEscalationDenied,
+            format!(
+                "Child interaction mode {} is broader than parent mode {}.",
+                name(&resolved),
+                name(&parent)
+            ),
+        ));
+    }
+    Ok(resolved)
+}
+
+/// Refuses a send to a thread that runs above the caller's limits (`assertTargetWithinLimits`).
+pub fn assert_target_within_limits(
+    limits: Modes,
+    target: &ThreadId,
+    target_modes: Modes,
+) -> Result<(), McpFailure> {
+    let denied = resolve_runtime_mode(limits.runtime_mode, Some(target_modes.runtime_mode))
+        .map(|_| ())
+        .and_then(|()| {
+            resolve_interaction_mode(limits.interaction_mode, Some(target_modes.interaction_mode))
+                .map(|_| ())
+        });
+    denied.map_err(|error| {
+        McpFailure::new(
+            error.code,
+            format!(
+                "Thread \"{target}\" runs in {}/{}, above this caller's {}/{} limit. For linked calls, this limit is also capped by the link's approved access. This call does not create an approval request. Have the user act directly in the target thread through an authorized client.",
+                name(&target_modes.runtime_mode),
+                name(&target_modes.interaction_mode),
+                name(&limits.runtime_mode),
+                name(&limits.interaction_mode),
+            ),
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requested_modes_resolve_against_the_parent_and_never_escalate() {
+        assert_eq!(
+            resolve_runtime_mode(RuntimeMode::Auto, None).unwrap(),
+            RuntimeMode::Auto
+        );
+        assert_eq!(
+            resolve_runtime_mode(RuntimeMode::Auto, Some(RuntimeMode::ApprovalRequired)).unwrap(),
+            RuntimeMode::ApprovalRequired
+        );
+        let denied =
+            resolve_runtime_mode(RuntimeMode::Auto, Some(RuntimeMode::FullAccess)).unwrap_err();
+        assert_eq!(denied.code, FailureCode::RuntimeModeEscalationDenied);
+        assert_eq!(
+            denied.message,
+            "Child runtime mode full-access is broader than parent mode auto."
+        );
+        let denied =
+            resolve_interaction_mode(InteractionMode::Plan, Some(InteractionMode::Default))
+                .unwrap_err();
+        assert_eq!(denied.code, FailureCode::InteractionModeEscalationDenied);
+        assert_eq!(
+            denied.message,
+            "Child interaction mode default is broader than parent mode plan."
+        );
+    }
+
+    #[test]
+    fn a_target_above_the_callers_limits_is_refused_with_upstreams_message() {
+        let limits = Modes {
+            runtime_mode: RuntimeMode::Auto,
+            interaction_mode: InteractionMode::Default,
+        };
+        let target = Modes {
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+        };
+        let denied = assert_target_within_limits(limits, &"t9".into(), target).unwrap_err();
+        assert_eq!(denied.code, FailureCode::RuntimeModeEscalationDenied);
+        assert!(denied.message.starts_with(
+            "Thread \"t9\" runs in full-access/default, above this caller's auto/default limit."
+        ));
+        assert!(assert_target_within_limits(limits, &"t9".into(), limits).is_ok());
+    }
+}

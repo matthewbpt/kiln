@@ -1,0 +1,237 @@
+//! Typed tool inputs. Field names and optionality follow `definitions.json` (upstream's
+//! `inputSchema`s, which the dispatcher validates before deserializing). `environmentId` is
+//! routing, handled before a tool runs, so no input carries it.
+
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use t3_protocol::ids::{ProjectId, RunId, ThreadId};
+use t3_protocol::orchestration::{
+    InteractionMode, LinkedThread, ModelSelection, RuntimeMode, WorkspaceStrategy,
+};
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CapabilitiesInput {
+    pub search: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectListInput {
+    pub cursor: Option<u64>,
+    /// At most 100.
+    pub limit: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectReadInput {
+    pub project_id: ProjectId,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadListInput {
+    pub project_id: Option<ProjectId>,
+    pub all_projects: Option<bool>,
+    pub statuses: Option<Vec<String>>,
+    pub title_contains: Option<String>,
+    pub settled: Option<bool>,
+    pub snoozed: Option<bool>,
+    pub include_subagents: Option<bool>,
+    pub cursor: Option<u64>,
+    /// At most 100.
+    pub limit: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThreadView {
+    Messages,
+    Activity,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadReadInput {
+    pub thread_id: ThreadId,
+    pub item_id: Option<String>,
+    pub text_offset: Option<u64>,
+    pub view: Option<ThreadView>,
+    /// `-1` reads from the start.
+    pub after_position: Option<i64>,
+    pub before_position: Option<u64>,
+    /// At most 100.
+    pub limit: Option<u64>,
+    /// At most 50.
+    pub run_limit: Option<u64>,
+    /// At most 20000.
+    pub max_chars_per_item: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadSearchInput {
+    pub query: String,
+    /// 1 to 50.
+    pub limit: Option<u64>,
+    pub project_id: Option<ProjectId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadLaunchInput {
+    pub project_id: Option<ProjectId>,
+    pub scratch: Option<bool>,
+    pub title: String,
+    pub generate_title: Option<bool>,
+    pub model_selection: Option<ModelSelection>,
+    pub runtime_mode: Option<RuntimeMode>,
+    pub interaction_mode: Option<InteractionMode>,
+    pub workspace_strategy: Option<WorkspaceStrategy>,
+    pub message: Option<String>,
+    pub attachments: Option<Vec<Value>>,
+    /// JSON Schema for a result the first turn must return.
+    pub output_schema: Option<Value>,
+    pub client_request_id: Option<String>,
+    /// Set by a peer for remote delegation.
+    pub delegated_from: Option<LinkedThread>,
+    pub workflow_run: Option<Value>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SendMode {
+    Auto,
+    Queue,
+    Steer,
+    Restart,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadSendInput {
+    pub thread_id: ThreadId,
+    pub message: String,
+    pub mode: Option<SendMode>,
+    pub fresh_context: Option<bool>,
+    pub output_schema: Option<Value>,
+    pub client_request_id: Option<String>,
+}
+
+/// Wait defaults and cap, so a result returns before MCP client timeouts expire.
+pub const DEFAULT_WAIT_TIMEOUT: Duration = Duration::from_millis(30_000);
+pub const MAX_WAIT_TIMEOUT: Duration = Duration::from_millis(45_000);
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ThreadWaitWire {
+    pub thread_id: ThreadId,
+    pub run_id: Option<RunId>,
+    pub timeout_ms: Option<f64>,
+    pub until_delegated_work_settled: Option<bool>,
+    pub until_output: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadWaitInput {
+    pub thread_id: ThreadId,
+    /// `None`: the thread's latest run.
+    pub run_id: Option<RunId>,
+    /// Already clamped to `1 ms ..= 45 s` (default 30 s).
+    pub timeout: Duration,
+    pub until_delegated_work_settled: bool,
+    pub until_output: bool,
+}
+
+impl From<ThreadWaitWire> for ThreadWaitInput {
+    fn from(wire: ThreadWaitWire) -> Self {
+        // `Math.min(MAX, Math.max(1, timeoutMs ?? DEFAULT))` (`OrchestratorMcpService.ts`).
+        let ms = wire
+            .timeout_ms
+            .unwrap_or(DEFAULT_WAIT_TIMEOUT.as_millis() as f64)
+            .clamp(1.0, MAX_WAIT_TIMEOUT.as_millis() as f64);
+        ThreadWaitInput {
+            thread_id: wire.thread_id,
+            run_id: wire.run_id,
+            timeout: Duration::from_millis(ms as u64),
+            until_delegated_work_settled: wire.until_delegated_work_settled.unwrap_or(false),
+            until_output: wire.until_output.unwrap_or(false),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RefKind {
+    All,
+    Local,
+    Remote,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeListInput {
+    /// `None`: the calling thread.
+    pub thread_id: Option<ThreadId>,
+    pub query: Option<String>,
+    pub cursor: Option<u64>,
+    /// 1 to 200.
+    pub limit: Option<u64>,
+    pub ref_kind: Option<RefKind>,
+    pub include_matching_remote_refs: Option<bool>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn wait(timeout_ms: Option<f64>) -> Duration {
+        ThreadWaitInput::from(ThreadWaitWire {
+            thread_id: "t".into(),
+            run_id: None,
+            timeout_ms,
+            until_delegated_work_settled: None,
+            until_output: None,
+        })
+        .timeout
+    }
+
+    #[test]
+    fn wait_timeout_defaults_to_30s_and_clamps_to_1ms_and_45s() {
+        assert_eq!(wait(None), Duration::from_secs(30));
+        assert_eq!(wait(Some(5_000.0)), Duration::from_secs(5));
+        assert_eq!(wait(Some(600_000.0)), Duration::from_secs(45));
+        assert_eq!(wait(Some(0.0)), Duration::from_millis(1));
+        assert_eq!(wait(Some(-5.0)), Duration::from_millis(1));
+    }
+
+    #[test]
+    fn launch_input_reuses_protocol_types() {
+        let input: ThreadLaunchInput = serde_json::from_value(json!({
+            "title": "t",
+            "modelSelection": {"provider": "claudeAgent", "model": "claude-sonnet-5-5"},
+            "workspaceStrategy": {"type": "worktree", "baseRef": "origin/main", "startFromOrigin": true},
+            "runtimeMode": "auto",
+            "delegatedFrom": {"environmentId": "e", "threadId": "t", "title": "p"}
+        }))
+        .unwrap();
+        assert_eq!(
+            input.model_selection.unwrap().instance_id.as_str(),
+            "claudeAgent"
+        );
+        assert!(matches!(
+            input.workspace_strategy,
+            Some(WorkspaceStrategy::Worktree {
+                start_from_origin: Some(true),
+                ..
+            })
+        ));
+        assert_eq!(input.runtime_mode, Some(RuntimeMode::Auto));
+        assert_eq!(input.delegated_from.unwrap().title, "p");
+    }
+}

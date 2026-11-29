@@ -1,14 +1,38 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
-}
+//! The T3 MCP server: orchestration tools exposed to agents at `/mcp`.
+//!
+//! Streamable HTTP (protocol `2025-06-18`, stateful sessions), per-thread bearer tokens, and the
+//! tool catalogue of upstream T3 Code with its exact schemas and error shapes. The server
+//! supplies a [`T3Api`]; [`McpServer::router`] mounts into its axum app.
+//!
+//! ```ignore
+//! let tokens = McpTokens::new();
+//! let mcp = McpServer::new(api, tokens.clone());
+//! let app = app.merge(mcp.router());
+//! // When starting a provider session for a thread:
+//! let issued = tokens.issue(TokenGrant::new(environment_id, thread, modes));
+//! // Pass `issued.authorization_header` to the agent CLI's MCP config for `mcp_endpoint(addr)`.
+//! ```
+//!
+//! Transport decision: hand-rolled JSON-RPC rather than `rmcp`; see [`server`].
+//! `definitions.json` is the `tools/list` content of a real server.
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+pub mod access;
+pub mod api;
+pub mod caller;
+pub mod clock;
+pub mod error;
+pub mod fake;
+pub mod input;
+pub mod server;
+pub mod tokens;
+pub mod tools;
 
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
-}
+pub use access::{
+    Access, Visibility, assert_target_within_limits, resolve_interaction_mode, resolve_runtime_mode,
+};
+pub use api::{T3Api, ToolResult};
+pub use caller::{CallerContext, Capability, Modes, ThreadCaller};
+pub use clock::{Clock, SystemClock};
+pub use error::{FailureCode, McpFailure};
+pub use server::{ClientAuthenticator, MCP_PATH, McpServer, PROTOCOL_VERSION};
+pub use tokens::{IssuedToken, McpTokens, TokenGrant, mcp_endpoint};

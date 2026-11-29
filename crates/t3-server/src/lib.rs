@@ -95,6 +95,8 @@ pub struct App {
     state: Arc<ServerState>,
     options: ServerOptions,
     shutdown: watch::Sender<bool>,
+    /// Routes of other crates (such as `/mcp`), served beside the built-in ones.
+    extra_routes: Option<axum::Router>,
 }
 
 impl App {
@@ -127,7 +129,18 @@ impl App {
             state: Arc::new(state),
             options,
             shutdown,
+            extra_routes: None,
         })
+    }
+
+    /// Serves `routes` beside the built-in routes, outside their CORS layer. Used to mount
+    /// `t3_mcp::McpServer::router()` at `/mcp`.
+    pub fn merge_routes(mut self, routes: axum::Router) -> Self {
+        self.extra_routes = Some(match self.extra_routes.take() {
+            Some(existing) => existing.merge(routes),
+            None => routes,
+        });
+        self
     }
 
     /// The built-in methods. Callers may register more before serving.
@@ -157,7 +170,10 @@ impl App {
             },
         )
         .context("writing runtime state")?;
-        let router = http::router(self.state.clone(), registry);
+        let mut router = http::router(self.state.clone(), registry);
+        if let Some(extra) = self.extra_routes {
+            router = router.merge(extra);
+        }
         let mut stopping = self.state.shutdown.clone();
         let task = tokio::spawn(async move {
             let served = axum::serve(listener, router)
