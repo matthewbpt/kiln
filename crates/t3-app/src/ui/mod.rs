@@ -1,0 +1,382 @@
+//! GPUI views. One [`Workspace`] entity owns the [`AppState`] and the
+//! backend; the submodules render its parts (sidebar, thread view, composer,
+//! command palette) as `impl Workspace` blocks.
+
+mod composer;
+mod palette;
+mod sidebar;
+mod thread_view;
+
+use std::rc::Rc;
+
+use chrono::Utc;
+use gpui_kit::component::input::{InputEvent, TextareaState};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::backend::Backend;
+use crate::model::{AppState, Command, ProjectId, ThreadId, TranscriptChange, Update};
+use crate::theme::ActiveTokens as _;
+
+actions!(
+    t3r,
+    [
+        NewThread,
+        ToggleCommandPalette,
+        SelectNextThread,
+        SelectPreviousThread,
+        CloseOverlay,
+        Quit
+    ]
+);
+
+const MIN_SIDEBAR_WIDTH: f32 = 200.;
+const MAX_SIDEBAR_WIDTH: f32 = 480.;
+
+/// `cmd-<key>` on macOS, `ctrl-<key>` elsewhere (`KeyBinding::new` can't
+/// resolve `secondary-` without the OS).
+#[cfg(target_os = "macos")]
+macro_rules! secondary {
+    ($key:literal) => {
+        concat!("cmd-", $key)
+    };
+}
+#[cfg(not(target_os = "macos"))]
+macro_rules! secondary {
+    ($key:literal) => {
+        concat!("ctrl-", $key)
+    };
+}
+
+/// Registers the app's key bindings.
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new(secondary!("n"), NewThread, None),
+        KeyBinding::new(secondary!("k"), ToggleCommandPalette, None),
+        KeyBinding::new(secondary!("q"), Quit, None),
+        // Arrow keys navigate threads unless a text field has focus (the
+        // field's own bindings win there); cmd/ctrl-alt works everywhere.
+        KeyBinding::new("down", SelectNextThread, Some("Workspace")),
+        KeyBinding::new("up", SelectPreviousThread, Some("Workspace")),
+        KeyBinding::new(secondary!("alt-down"), SelectNextThread, None),
+        KeyBinding::new(secondary!("alt-up"), SelectPreviousThread, None),
+        KeyBinding::new("escape", CloseOverlay, Some("Workspace")),
+    ]);
+}
+
+pub struct Workspace {
+    pub(crate) state: AppState,
+    backend: Rc<dyn Backend>,
+    focus: FocusHandle,
+    composer: Entity<TextareaState>,
+    transcript: ListState,
+    /// Thread whose transcript `transcript` currently mirrors.
+    list_thread: Option<ThreadId>,
+    sidebar_width: Pixels,
+    resizing_sidebar: bool,
+    palette_open: bool,
+    _updates: Task<()>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Workspace {
+    pub fn new(backend: Rc<dyn Backend>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let composer = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .submit_on_enter(true)
+                .auto_grow(1, 10)
+                .placeholder("Ask anything, @tag files, / for commands")
+        });
+        let subscriptions = vec![cx.subscribe_in(&composer, window, Self::on_composer_event)];
+
+        let rx = backend.subscribe();
+        // Whatever the backend already has (the snapshot) goes into the very
+        // first frame; the rest streams in through the pump below.
+        let initial: Vec<Update> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        let updates = cx.spawn(async move |this, cx| {
+            while let Ok(first) = rx.recv().await {
+                // Coalesce whatever else is queued into one notify.
+                let mut batch = vec![first];
+                while let Ok(more) = rx.try_recv() {
+                    batch.push(more);
+                }
+                let applied = this.update(cx, |this, cx| {
+                    for update in batch {
+                        this.apply_update(update);
+                    }
+                    cx.notify();
+                });
+                if applied.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let transcript = ListState::new(0, ListAlignment::Top, px(1200.));
+        transcript.set_follow_mode(FollowMode::Tail);
+
+        let mut this = Self {
+            state: AppState::default(),
+            backend,
+            focus: cx.focus_handle(),
+            composer,
+            transcript,
+            list_thread: None,
+            sidebar_width: px(272.),
+            resizing_sidebar: false,
+            palette_open: false,
+            _updates: updates,
+            _subscriptions: subscriptions,
+        };
+        for update in initial {
+            this.apply_update(update);
+        }
+        this
+    }
+
+    pub fn state(&self) -> &AppState {
+        &self.state
+    }
+
+    /// Current text in the composer field.
+    pub fn composer_value(&self, cx: &App) -> String {
+        self.composer.read(cx).value().to_string()
+    }
+
+    /// Focus handle of the composer's text field.
+    pub fn composer_focus_handle(&self, cx: &App) -> FocusHandle {
+        self.composer.focus_handle(cx)
+    }
+
+    fn apply_update(&mut self, update: Update) {
+        let is_snapshot = matches!(update, Update::Snapshot(_));
+        let outcome = self.state.apply(update);
+        if is_snapshot && self.state.selected().is_none() {
+            self.state.select_next();
+        }
+        let selected = self.state.selected().cloned();
+        if selected != self.list_thread {
+            self.sync_transcript_list();
+            return;
+        }
+        for (thread, change) in outcome.transcript_changes {
+            if Some(&thread) != selected.as_ref() {
+                continue;
+            }
+            match change {
+                TranscriptChange::Reset => self.sync_transcript_list(),
+                TranscriptChange::Inserted(ix) => self.transcript.splice(ix..ix, 1),
+                TranscriptChange::Updated(ix) => self.transcript.remeasure_items(ix..ix + 1),
+            }
+        }
+    }
+
+    /// Resets the virtualized list to the selected thread's transcript.
+    fn sync_transcript_list(&mut self) {
+        self.list_thread = self.state.selected().cloned();
+        let count = self
+            .list_thread
+            .as_ref()
+            .map_or(0, |id| self.state.transcript(id).items().len());
+        self.transcript.reset(count);
+        self.transcript.set_follow_mode(FollowMode::Tail);
+    }
+
+    /// After an optimistic local edit (send, approval response): grow the
+    /// list to the transcript and re-measure.
+    fn after_local_transcript_edit(&mut self) {
+        let Some(thread) = &self.list_thread else {
+            return;
+        };
+        let len = self.state.transcript(thread).items().len();
+        let have = self.transcript.item_count();
+        if len > have {
+            self.transcript.splice(have..have, len - have);
+        }
+        self.transcript.remeasure();
+    }
+
+    fn execute(&self, command: Option<Command>) {
+        if let Some(command) = command {
+            self.backend.execute(command);
+        }
+    }
+
+    /// Call after anything that may have changed the selection.
+    fn selection_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.selected() != self.list_thread.as_ref() {
+            self.sync_transcript_list();
+            let draft = self.state.draft().to_string();
+            self.composer
+                .update(cx, |c, cx| c.set_value(draft, window, cx));
+        }
+        cx.notify();
+    }
+
+    pub fn select_thread(&mut self, id: &ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.select(id);
+        self.selection_changed(window, cx);
+    }
+
+    fn new_thread(&mut self, _: &NewThread, window: &mut Window, cx: &mut Context<Self>) {
+        let command = self.state.new_thread(Utc::now());
+        self.thread_created(command, window, cx);
+    }
+
+    fn new_thread_in(&mut self, project: &ProjectId, window: &mut Window, cx: &mut Context<Self>) {
+        let command = self.state.new_thread_in(project, Utc::now());
+        self.thread_created(command, window, cx);
+    }
+
+    fn thread_created(
+        &mut self,
+        command: Option<Command>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.execute(command);
+        self.palette_open = false;
+        self.selection_changed(window, cx);
+        self.composer.focus_handle(cx).focus(window, cx);
+    }
+
+    fn select_next(&mut self, _: &SelectNextThread, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.select_next();
+        self.selection_changed(window, cx);
+    }
+
+    fn select_previous(
+        &mut self,
+        _: &SelectPreviousThread,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.select_previous();
+        self.selection_changed(window, cx);
+    }
+
+    fn toggle_palette(&mut self, _: &ToggleCommandPalette, _: &mut Window, cx: &mut Context<Self>) {
+        self.palette_open = !self.palette_open;
+        cx.notify();
+    }
+
+    fn close_overlay(&mut self, _: &CloseOverlay, _: &mut Window, cx: &mut Context<Self>) {
+        if self.palette_open {
+            self.palette_open = false;
+            cx.notify();
+        } else {
+            cx.propagate();
+        }
+    }
+
+    pub(crate) fn submit_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let command = self.state.submit_composer(Utc::now());
+        if command.is_some() {
+            self.composer
+                .update(cx, |c, cx| c.set_value("", window, cx));
+            self.after_local_transcript_edit();
+        }
+        self.execute(command);
+        cx.notify();
+    }
+
+    pub(crate) fn stop_turn(&mut self, cx: &mut Context<Self>) {
+        let command = self.state.stop();
+        self.execute(command);
+        cx.notify();
+    }
+
+    fn on_composer_event(
+        &mut self,
+        composer: &Entity<TextareaState>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            InputEvent::Change => {
+                let value = composer.read(cx).value().to_string();
+                if value != self.state.draft() {
+                    self.state.set_draft(value);
+                    cx.notify();
+                }
+            }
+            InputEvent::PressEnter { shift: false, .. } => self.submit_composer(window, cx),
+            _ => {}
+        }
+    }
+}
+
+impl Focusable for Workspace {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for Workspace {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = *cx.tokens();
+        let sidebar = self.render_sidebar(window, cx);
+        let main = self.render_main(window, cx);
+
+        div()
+            .id("workspace")
+            .key_context("Workspace")
+            .track_focus(&self.focus)
+            .on_action(cx.listener(Self::new_thread))
+            .on_action(cx.listener(Self::select_next))
+            .on_action(cx.listener(Self::select_previous))
+            .on_action(cx.listener(Self::toggle_palette))
+            .on_action(cx.listener(Self::close_overlay))
+            .on_action(|_: &Quit, _, cx| cx.quit())
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if this.resizing_sidebar {
+                    this.sidebar_width = ev
+                        .position
+                        .x
+                        .clamp(px(MIN_SIDEBAR_WIDTH), px(MAX_SIDEBAR_WIDTH));
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.resizing_sidebar {
+                        this.resizing_sidebar = false;
+                        cx.notify();
+                    }
+                }),
+            )
+            .relative()
+            .flex()
+            .flex_row()
+            .size_full()
+            .bg(tokens.background)
+            .text_color(tokens.foreground)
+            .text_size(px(14.))
+            .when(self.resizing_sidebar, |d| d.cursor_col_resize())
+            .child(sidebar)
+            .child(
+                // Resize handle straddling the sidebar's border.
+                div()
+                    .id("sidebar-resize")
+                    .flex_none()
+                    .w(px(5.))
+                    .ml(px(-3.))
+                    .h_full()
+                    .cursor_col_resize()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.resizing_sidebar = true;
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    ),
+            )
+            .child(main)
+            .when(self.palette_open, |d| {
+                d.child(self.render_palette(window, cx))
+            })
+    }
+}

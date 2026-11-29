@@ -1,0 +1,417 @@
+//! Main pane: thread header, virtualized transcript, composer.
+
+use gpui_kit::component::text::TextView;
+use gpui_kit::component::{Icon, IconName, Sizable as _, spinner::Spinner};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use super::Workspace;
+use super::sidebar::TITLEBAR_HEIGHT;
+use crate::model::{
+    ApprovalDecision, ApprovalState, ItemKind, PlanStepStatus, ThreadStatus, ToolStatus,
+    TranscriptItem,
+};
+use crate::theme::{ActiveTokens as _, Tokens};
+
+/// Max width of transcript and composer content (T3's `--chat-content-max-width`).
+pub(crate) const CONTENT_MAX_WIDTH: f32 = 736.;
+
+impl Workspace {
+    pub(super) fn render_main(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let tokens = *cx.tokens();
+        let main = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .bg(tokens.background);
+
+        let Some(thread) = self.state.selected_thread().cloned() else {
+            return main.child(self.render_empty_header(&tokens)).child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .text_color(tokens.muted_foreground)
+                    .child(if cfg!(target_os = "macos") {
+                        "Select a thread, or press ⌘N to start one"
+                    } else {
+                        "Select a thread, or press Ctrl+N to start one"
+                    }),
+            );
+        };
+
+        let status = self
+            .state
+            .thread_status(&thread.id)
+            .unwrap_or(ThreadStatus::Idle);
+        let project = self
+            .state
+            .project(&thread.project_id)
+            .map(|p| p.name.clone())
+            .unwrap_or_default();
+
+        let header = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_3()
+            .h(px(TITLEBAR_HEIGHT))
+            .px_4()
+            .border_b_1()
+            .border_color(tokens.border)
+            .window_control_area(WindowControlArea::Drag)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .id("thread-title")
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .truncate()
+                            .child(thread.title.clone()),
+                    )
+                    .child(status_pill(status, &tokens)),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(tokens.muted_foreground)
+                    .child(chip(IconName::Folder, project, &tokens))
+                    .when_some(thread.branch.clone(), |d, b| {
+                        d.child(chip(IconName::Network, b, &tokens))
+                    })
+                    .when_some(thread.worktree_path.clone(), |d, w| {
+                        d.child(chip(IconName::FolderOpen, w, &tokens))
+                    })
+                    .child(chip(
+                        IconName::Bot,
+                        format!("{} · {}", thread.model.provider.label(), thread.model.model),
+                        &tokens,
+                    )),
+            );
+
+        let list = list(
+            self.transcript.clone(),
+            cx.processor(|this, ix: usize, window, cx| this.render_item(ix, window, cx)),
+        )
+        .size_full();
+
+        main.child(header)
+            .child(
+                div()
+                    .id("transcript")
+                    .relative()
+                    .text_size(px(14.))
+                    .line_height(px(22.))
+                    .flex_1()
+                    .min_h_0()
+                    .child(list),
+            )
+            .child(self.render_composer(window, cx))
+    }
+
+    fn render_empty_header(&self, tokens: &Tokens) -> Div {
+        div()
+            .flex_none()
+            .h(px(TITLEBAR_HEIGHT))
+            .border_b_1()
+            .border_color(tokens.border)
+            .window_control_area(WindowControlArea::Drag)
+    }
+
+    fn render_item(&mut self, ix: usize, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let tokens = *cx.tokens();
+        let Some(thread) = self.list_thread.clone() else {
+            return div().into_any_element();
+        };
+        let items = self.state.transcript(&thread).items();
+        let Some(item) = items.get(ix).cloned() else {
+            return div().into_any_element();
+        };
+        let first = ix == 0;
+        let last = ix + 1 == items.len();
+        let body = self.render_item_body(&item, &tokens, cx);
+        div()
+            .w_full()
+            .flex()
+            .justify_center()
+            .px_6()
+            .pt(px(if first { 24. } else { 6. }))
+            .pb(px(if last { 24. } else { 6. }))
+            .child(div().w_full().max_w(px(CONTENT_MAX_WIDTH)).child(body))
+            .into_any_element()
+    }
+
+    fn render_item_body(
+        &mut self,
+        item: &TranscriptItem,
+        tokens: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let element_id = SharedString::from(format!("item-{}", item.id.as_str()));
+        match &item.kind {
+            ItemKind::UserMessage { text } => div()
+                .flex()
+                .justify_end()
+                .child(
+                    div()
+                        .max_w(relative(0.8))
+                        .px_4()
+                        .py_2p5()
+                        .rounded_xl()
+                        .bg(tokens.message_surface)
+                        .child(text.clone()),
+                )
+                .into_any_element(),
+            ItemKind::AssistantMessage {
+                markdown,
+                streaming,
+            } => div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(TextView::markdown(element_id, markdown.clone()).selectable(true))
+                .when(*streaming, |d| {
+                    d.child(Spinner::new().xsmall().color(tokens.muted_foreground))
+                })
+                .into_any_element(),
+            ItemKind::ToolCall {
+                name,
+                summary,
+                status,
+                detail,
+            } => {
+                let expanded = self.state.is_expanded(&item.id);
+                let id = item.id.clone();
+                let (icon, color): (AnyElement, Hsla) = match status {
+                    ToolStatus::Running => (
+                        Spinner::new()
+                            .xsmall()
+                            .color(tokens.info)
+                            .into_any_element(),
+                        tokens.info,
+                    ),
+                    ToolStatus::Completed => (
+                        Icon::new(IconName::Check).xsmall().into_any_element(),
+                        tokens.success,
+                    ),
+                    ToolStatus::Failed => (
+                        Icon::new(IconName::CircleX).xsmall().into_any_element(),
+                        tokens.error,
+                    ),
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .id(element_id)
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_2()
+                            .py_1()
+                            .mx(px(-8.))
+                            .rounded_md()
+                            .text_sm()
+                            .text_color(tokens.muted_foreground)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(tokens.accent))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.state.toggle_item_expanded(&id);
+                                if let Some(ix) = this.list_thread.as_ref().and_then(|t| {
+                                    this.state
+                                        .transcript(t)
+                                        .items()
+                                        .iter()
+                                        .position(|i| i.id == id)
+                                }) {
+                                    this.transcript.remeasure_items(ix..ix + 1);
+                                }
+                                cx.notify();
+                            }))
+                            .child(div().flex_none().text_color(color).child(icon))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(tokens.foreground)
+                                    .child(name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(mono_font())
+                                    .text_xs()
+                                    .child(summary.clone()),
+                            )
+                            .when(!detail.is_empty(), |d| {
+                                d.child(
+                                    Icon::new(if expanded {
+                                        IconName::ChevronDown
+                                    } else {
+                                        IconName::ChevronRight
+                                    })
+                                    .xsmall(),
+                                )
+                            }),
+                    )
+                    .when(expanded && !detail.is_empty(), |d| {
+                        d.child(code_block(detail, tokens))
+                    })
+                    .into_any_element()
+            }
+            ItemKind::Approval { summary, state, .. } => {
+                let (label, color) = match state {
+                    ApprovalState::Pending => ("Waiting for approval", tokens.warning_foreground),
+                    ApprovalState::Resolved(ApprovalDecision::Approve) => {
+                        ("Approved", tokens.success_foreground)
+                    }
+                    ApprovalState::Resolved(ApprovalDecision::Deny) => {
+                        ("Denied", tokens.error_foreground)
+                    }
+                };
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_sm()
+                    .text_color(tokens.muted_foreground)
+                    .child(
+                        Icon::new(IconName::TriangleAlert)
+                            .xsmall()
+                            .text_color(color),
+                    )
+                    .child(div().truncate().child(summary.clone()))
+                    .child(div().text_xs().text_color(color).child(label))
+                    .into_any_element()
+            }
+            ItemKind::Plan { steps } => div()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .p_3()
+                .rounded_lg()
+                .border_1()
+                .border_color(tokens.border)
+                .bg(tokens.card)
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(tokens.muted_foreground)
+                        .child("PLAN"),
+                )
+                .children(steps.iter().map(|step| {
+                    let (icon, color) = match step.status {
+                        PlanStepStatus::Completed => (IconName::CircleCheck, tokens.success),
+                        PlanStepStatus::InProgress => (IconName::LoaderCircle, tokens.info),
+                        PlanStepStatus::Pending => (IconName::Dash, tokens.muted_foreground),
+                    };
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_sm()
+                        .child(Icon::new(icon).small().text_color(color))
+                        .child(
+                            div()
+                                .when(step.status == PlanStepStatus::Completed, |d| {
+                                    d.line_through().text_color(tokens.muted_foreground)
+                                })
+                                .child(step.text.clone()),
+                        )
+                }))
+                .into_any_element(),
+            ItemKind::Error { message } => div()
+                .flex()
+                .items_start()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .rounded_lg()
+                .border_1()
+                .border_color(tokens.error.opacity(0.3))
+                .bg(tokens.error_surface)
+                .text_sm()
+                .text_color(tokens.error_foreground)
+                .child(Icon::new(IconName::CircleAlert).small())
+                .child(div().flex_1().child(message.clone()))
+                .into_any_element(),
+        }
+    }
+}
+
+pub(crate) fn mono_font() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Menlo"
+    } else {
+        "DejaVu Sans Mono"
+    }
+}
+
+pub(crate) fn code_block(text: &str, tokens: &Tokens) -> Div {
+    div()
+        .px_3()
+        .py_2()
+        .rounded_md()
+        .border_1()
+        .border_color(tokens.border)
+        .bg(tokens.code_background)
+        .font_family(mono_font())
+        .text_xs()
+        .text_color(tokens.foreground)
+        .child(text.trim_end().to_string())
+}
+
+fn chip(icon: IconName, label: impl Into<SharedString>, tokens: &Tokens) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .px_2()
+        .h(px(22.))
+        .max_w(px(260.))
+        .rounded_md()
+        .border_1()
+        .border_color(tokens.border)
+        .child(Icon::new(icon).xsmall())
+        .child(div().truncate().child(label.into()))
+}
+
+fn status_pill(status: ThreadStatus, tokens: &Tokens) -> impl IntoElement {
+    let (label, color) = match status {
+        ThreadStatus::Running => ("Working", tokens.info),
+        ThreadStatus::Waiting => ("Needs approval", tokens.warning_foreground),
+        ThreadStatus::Error => ("Error", tokens.error_foreground),
+        ThreadStatus::Idle => return div().into_any_element(),
+    };
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_1()
+        .px_2()
+        .h(px(20.))
+        .rounded_full()
+        .bg(color.opacity(0.12))
+        .text_xs()
+        .text_color(color)
+        .child(div().size(px(6.)).rounded_full().bg(color))
+        .child(label)
+        .into_any_element()
+}

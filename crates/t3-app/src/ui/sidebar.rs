@@ -1,0 +1,328 @@
+//! Left sidebar: environment headers → collapsible projects → thread rows.
+
+use chrono::{DateTime, Utc};
+use gpui_kit::component::{Icon, IconName, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use super::{NewThread, Workspace};
+use crate::model::{ConnectionState, EnvironmentKind, ThreadShell, ThreadStatus};
+use crate::theme::{ActiveTokens as _, Tokens};
+
+/// Height reserved for the macOS traffic lights / titlebar drag area.
+pub(crate) const TITLEBAR_HEIGHT: f32 = 52.;
+
+impl Workspace {
+    pub(super) fn render_sidebar(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Div {
+        let tokens = *cx.tokens();
+        let selected = self.state.selected().cloned();
+        let mut list = div()
+            .id("sidebar-scroll")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px_2()
+            .pb_2();
+
+        for env in self.state.sidebar() {
+            let env_kind = match env.environment.kind {
+                EnvironmentKind::Local => "Local",
+                EnvironmentKind::Remote => "Remote",
+            };
+            let connection = match env.environment.connection {
+                ConnectionState::Connected => tokens.success,
+                ConnectionState::Connecting => tokens.warning,
+                ConnectionState::Disconnected => tokens.muted_foreground,
+            };
+            list = list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .pt_4()
+                    .pb_1()
+                    .text_xs()
+                    .text_color(tokens.sidebar_muted_foreground)
+                    .child(
+                        Icon::new(match env.environment.kind {
+                            EnvironmentKind::Local => IconName::HardDrive,
+                            EnvironmentKind::Remote => IconName::Globe,
+                        })
+                        .xsmall(),
+                    )
+                    .child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(env.environment.label.clone()),
+                    )
+                    .child(div().size(px(6.)).rounded_full().bg(connection))
+                    .child(div().flex_1())
+                    .child(env_kind),
+            );
+
+            for project in env.projects {
+                let pid = project.project.id.clone();
+                let pid_new = pid.clone();
+                list = list.child(
+                    div()
+                        .id(SharedString::from(format!("project-{}", pid.as_str())))
+                        .group("project-row")
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .h(px(30.))
+                        .px_2()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .text_sm()
+                        .text_color(tokens.sidebar_foreground)
+                        .hover(|s| s.bg(tokens.sidebar_row_hover))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.state.toggle_project_collapsed(&pid);
+                            cx.notify();
+                        }))
+                        .child(
+                            Icon::new(if project.collapsed {
+                                IconName::ChevronRight
+                            } else {
+                                IconName::ChevronDown
+                            })
+                            .xsmall()
+                            .text_color(tokens.sidebar_muted_foreground),
+                        )
+                        .child(
+                            Icon::new(if project.collapsed {
+                                IconName::FolderClosed
+                            } else {
+                                IconName::FolderOpen
+                            })
+                            .small()
+                            .text_color(tokens.sidebar_muted_foreground),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(project.project.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "new-thread-{}",
+                                    pid_new.as_str()
+                                )))
+                                .invisible()
+                                .group_hover("project-row", |s| s.visible())
+                                .p_0p5()
+                                .rounded_sm()
+                                .hover(|s| s.bg(tokens.accent))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.new_thread_in(&pid_new, window, cx);
+                                }))
+                                .child(
+                                    Icon::new(IconName::Plus)
+                                        .xsmall()
+                                        .text_color(tokens.sidebar_muted_foreground),
+                                ),
+                        ),
+                );
+
+                for thread in &project.threads {
+                    let status = self
+                        .state
+                        .thread_status(&thread.id)
+                        .unwrap_or(ThreadStatus::Idle);
+                    let is_selected = selected.as_ref() == Some(&thread.id);
+                    list = list.child(thread_row(thread, status, is_selected, &tokens, cx));
+                }
+                if !project.collapsed && project.threads.is_empty() {
+                    list = list.child(
+                        div()
+                            .pl(px(30.))
+                            .py_1()
+                            .text_xs()
+                            .text_color(tokens.sidebar_muted_foreground)
+                            .child("No threads yet"),
+                    );
+                }
+            }
+        }
+
+        let archived_total: usize = self
+            .state
+            .sidebar()
+            .iter()
+            .flat_map(|e| &e.projects)
+            .map(|p| p.archived_count)
+            .sum();
+        let show_archived = self.state.show_archived();
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(self.sidebar_width)
+            .h_full()
+            .bg(tokens.sidebar)
+            .border_r_1()
+            .border_color(tokens.border)
+            .child(
+                // Titlebar strip: drag area + app name + new thread.
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .h(px(TITLEBAR_HEIGHT))
+                    .pl(px(if cfg!(target_os = "macos") { 84. } else { 14. }))
+                    .pr_2()
+                    .window_control_area(WindowControlArea::Drag)
+                    .child(
+                        div()
+                            .flex_1()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_sm()
+                            .child("t3r"),
+                    )
+                    .child(
+                        div()
+                            .id("new-thread")
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .text_xs()
+                            .text_color(tokens.sidebar_muted_foreground)
+                            .hover(|s| s.bg(tokens.sidebar_row_hover).text_color(tokens.foreground))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.new_thread(&NewThread, window, cx)
+                            }))
+                            .child(Icon::new(IconName::Plus).xsmall())
+                            .child("New thread"),
+                    ),
+            )
+            .child(list)
+            .child(
+                div()
+                    .id("toggle-archived")
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_2()
+                    .mx_2()
+                    .mb_2()
+                    .px_2()
+                    .h(px(30.))
+                    .rounded_md()
+                    .text_xs()
+                    .text_color(tokens.sidebar_muted_foreground)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(tokens.sidebar_row_hover))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.state.toggle_show_archived();
+                        cx.notify();
+                    }))
+                    .child(Icon::new(IconName::Inbox).xsmall())
+                    .child(if show_archived {
+                        "Hide archived".to_string()
+                    } else if archived_total > 0 {
+                        format!("Show archived ({archived_total})")
+                    } else {
+                        "Show archived".to_string()
+                    }),
+            )
+    }
+}
+
+fn thread_row(
+    thread: &ThreadShell,
+    status: ThreadStatus,
+    selected: bool,
+    tokens: &Tokens,
+    cx: &mut Context<Workspace>,
+) -> impl IntoElement {
+    let id = thread.id.clone();
+    let dot = tokens.status_color(status);
+    div()
+        .id(SharedString::from(format!("thread-{}", thread.id.as_str())))
+        .test_support()
+        .flex()
+        .items_center()
+        .gap_2()
+        .h(px(30.))
+        .pl(px(30.))
+        .pr_2()
+        .rounded_md()
+        .cursor_pointer()
+        .text_sm()
+        .when(selected, |d| {
+            d.bg(tokens.sidebar_row_selected)
+                .shadow_xs()
+                .text_color(tokens.foreground)
+        })
+        .when(!selected, |d| {
+            d.text_color(tokens.sidebar_foreground.opacity(0.85))
+                .hover(|s| s.bg(tokens.sidebar_row_hover))
+        })
+        .when(thread.archived, |d| d.opacity(0.6))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.select_thread(&id, window, cx);
+            this.focus.focus(window, cx);
+        }))
+        .child(
+            div()
+                .flex_none()
+                .size(px(7.))
+                .rounded_full()
+                .when_some(dot, |d, c| d.bg(c)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .child(thread.title.clone()),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_xs()
+                .text_color(tokens.sidebar_muted_foreground)
+                .child(relative_time(thread.updated_at, Utc::now())),
+        )
+}
+
+/// Compact relative timestamp like T3's sidebar ("now", "5m", "3h", "2d").
+pub(crate) fn relative_time(at: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    let secs = (now - at).num_seconds().max(0);
+    match secs {
+        0..60 => "now".into(),
+        60..3600 => format!("{}m", secs / 60),
+        3600..86_400 => format!("{}h", secs / 3600),
+        _ => format!("{}d", secs / 86_400),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: the gpui glob would shadow `#[test]`.
+    use super::{Utc, relative_time};
+
+    #[test]
+    fn relative_time_buckets() {
+        let now = Utc::now();
+        let ago = |s| relative_time(now - chrono::Duration::seconds(s), now);
+        assert_eq!(ago(5), "now");
+        assert_eq!(ago(300), "5m");
+        assert_eq!(ago(3 * 3600), "3h");
+        assert_eq!(ago(2 * 86_400 + 5), "2d");
+    }
+}

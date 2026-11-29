@@ -3,7 +3,7 @@
 //! gpui-component's global theme and follows the system appearance.
 
 use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::{App, Global, Hsla, Rgba, Window, WindowAppearance, rgb, rgba};
+use gpui_kit::{App, Global, Hsla, Window, WindowAppearance, rgb, rgba};
 
 use crate::model::ThreadStatus;
 
@@ -56,7 +56,7 @@ pub struct Tokens {
 }
 
 fn c(hex: u32) -> Hsla {
-    Rgba::from(rgb(hex)).into()
+    rgb(hex).into()
 }
 
 fn ca(hex_rgba: u32) -> Hsla {
@@ -192,6 +192,10 @@ pub fn apply(appearance: Appearance, cx: &mut App) {
         theme.primary_hover = t.primary.opacity(0.9);
         theme.primary_active = t.primary.opacity(0.8);
         theme.primary_foreground = t.primary_foreground;
+        theme.button_primary = t.primary;
+        theme.button_primary_hover = t.primary.opacity(0.9);
+        theme.button_primary_active = t.primary.opacity(0.8);
+        theme.button_primary_foreground = t.primary_foreground;
         theme.secondary = t.accent;
         theme.secondary_hover = t.sidebar_row_hover;
         theme.secondary_foreground = t.foreground;

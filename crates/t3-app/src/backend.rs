@@ -67,10 +67,11 @@ impl DemoInner {
                 item_id,
                 delta,
             } => {
-                if let Some(ItemKind::AssistantMessage { markdown, .. }) = transcript_mut(s, thread_id)
-                    .iter_mut()
-                    .find(|i| &i.id == item_id)
-                    .map(|i| &mut i.kind)
+                if let Some(ItemKind::AssistantMessage { markdown, .. }) =
+                    transcript_mut(s, thread_id)
+                        .iter_mut()
+                        .find(|i| &i.id == item_id)
+                        .map(|i| &mut i.kind)
                 {
                     markdown.push_str(delta);
                 }
@@ -221,8 +222,9 @@ impl Backend for DemoBackend {
                                     id: ItemId::new(id),
                                     created_at: Utc::now(),
                                     kind: ItemKind::AssistantMessage {
-                                        markdown: "Okay — I won't run that. What should I do instead?"
-                                            .into(),
+                                        markdown:
+                                            "Okay — I won't run that. What should I do instead?"
+                                                .into(),
                                         streaming: false,
                                     },
                                 },
@@ -458,8 +460,8 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
         provider: ProviderKind::ClaudeAgent,
         model: "claude-opus-5-5".into(),
     };
-    let shell = |id: &str, project: &str, title: &str, updated: i64, model: &ModelSelection| {
-        ThreadShell {
+    let shell =
+        |id: &str, project: &str, title: &str, updated: i64, model: &ModelSelection| ThreadShell {
             id: ThreadId::new(id),
             project_id: ProjectId::new(project),
             title: title.into(),
@@ -473,8 +475,7 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
             model: model.clone(),
             runtime_mode: RuntimeMode::FullAccess,
             archived: false,
-        }
-    };
+        };
 
     let mut sidebar_thread = shell("t-sidebar", "p-t3r", "Port the sidebar to GPUI", 2, &claude);
     sidebar_thread.branch = Some("t3/ui1-gpui-app-shell".into());
@@ -486,16 +487,46 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
     flaky.session = Some(SessionStatus::Running);
     flaky.branch = Some("t3/fix-flaky-checkpoint".into());
 
-    let mut diff = shell("t-diff", "p-t3r", "Add a side-by-side diff view", 48, &codex);
+    let mut diff = shell(
+        "t-diff",
+        "p-t3r",
+        "Add a side-by-side diff view",
+        48,
+        &codex,
+    );
     diff.session = Some(SessionStatus::Error);
     diff.last_error = Some("Provider exited with status 1".into());
 
-    let mut archived = shell("t-old", "p-t3r", "GPUI + libghostty spike", 60 * 26, &claude);
+    let mut archived = shell(
+        "t-old",
+        "p-t3r",
+        "GPUI + libghostty spike",
+        60 * 26,
+        &claude,
+    );
     archived.archived = true;
 
-    let long = shell("t-long", "p-t3code", "Read through the orchestration engine", 90, &claude);
-    let relay = shell("t-relay", "p-t3code", "Explain the relay pairing flow", 60 * 5, &codex);
-    let mut remote = shell("t-remote", "p-api", "Bump tokio and fix warnings", 15, &codex);
+    let long = shell(
+        "t-long",
+        "p-t3code",
+        "Read through the orchestration engine",
+        90,
+        &claude,
+    );
+    let relay = shell(
+        "t-relay",
+        "p-t3code",
+        "Explain the relay pairing flow",
+        60 * 5,
+        &codex,
+    );
+    let mut remote = shell(
+        "t-remote",
+        "p-api",
+        "Bump tokio and fix warnings",
+        15,
+        &codex,
+    );
     remote.branch = Some("chore/tokio-bump".into());
 
     let item = |id: &str, kind: ItemKind| TranscriptItem {
@@ -617,7 +648,11 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
         long_items.push(item(
             &format!("l{i}u"),
             ItemKind::UserMessage {
-                text: format!("Question {}: what does step {} of the engine do?", i + 1, i + 1),
+                text: format!(
+                    "Question {}: what does step {} of the engine do?",
+                    i + 1,
+                    i + 1
+                ),
             },
         ));
         long_items.push(item(
@@ -723,7 +758,9 @@ mod tests {
         let items = state.transcript(&tid).items();
         // user message (deduped echo), tool call, assistant reply
         assert_eq!(items.len(), 3, "{items:#?}");
-        assert!(matches!(&items[2].kind, ItemKind::AssistantMessage { markdown, streaming: false } if markdown.contains("hello from t3r")));
+        assert!(
+            matches!(&items[2].kind, ItemKind::AssistantMessage { markdown, streaming: false } if markdown.contains("hello from t3r"))
+        );
     }
 
     #[test]

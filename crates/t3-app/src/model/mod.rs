@@ -376,6 +376,12 @@ impl AppState {
                     .map(|p| p.project.id.clone())
                     .next()
             })?;
+        self.new_thread_in(&project_id, now)
+    }
+
+    /// Creates a thread in `project_id` and selects it.
+    pub fn new_thread_in(&mut self, project_id: &ProjectId, now: DateTime<Utc>) -> Option<Command> {
+        let project_id = self.project(project_id)?.id.clone();
         let (model, runtime_mode) = self
             .selected
             .as_ref()
@@ -459,7 +465,10 @@ impl AppState {
         self.edit_composer_selection(|_, r| *r = mode);
     }
 
-    fn edit_composer_selection(&mut self, edit: impl FnOnce(&mut ModelSelection, &mut RuntimeMode)) {
+    fn edit_composer_selection(
+        &mut self,
+        edit: impl FnOnce(&mut ModelSelection, &mut RuntimeMode),
+    ) {
         let Some(id) = self.selected.clone() else {
             return;
         };
@@ -471,10 +480,7 @@ impl AppState {
     }
 
     pub fn composer_action(&self) -> ComposerAction {
-        let running = self
-            .selected
-            .as_ref()
-            .and_then(|id| self.thread_status(id))
+        let running = self.selected.as_ref().and_then(|id| self.thread_status(id))
             == Some(ThreadStatus::Running);
         if running {
             ComposerAction::Stop

@@ -84,7 +84,11 @@ fn state() -> AppState {
             env("remote", EnvironmentKind::Remote),
             env("local", EnvironmentKind::Local),
         ],
-        projects: vec![project("a", "local"), project("b", "local"), project("r", "remote")],
+        projects: vec![
+            project("a", "local"),
+            project("b", "local"),
+            project("r", "remote"),
+        ],
         threads: vec![
             thread("a1", "a", 1),
             thread("a2", "a", 5),
@@ -96,7 +100,10 @@ fn state() -> AppState {
     s
 }
 
-fn sidebar_ids(s: &AppState) -> Vec<(String, Vec<(String, Vec<String>)>)> {
+/// (environment, [(project, [thread])]) ids in sidebar order.
+type SidebarIds = Vec<(String, Vec<(String, Vec<String>)>)>;
+
+fn sidebar_ids(s: &AppState) -> SidebarIds {
     s.sidebar()
         .into_iter()
         .map(|e| {
@@ -159,7 +166,10 @@ fn collapsed_project_hides_its_threads_from_list_and_navigation() {
     let sidebar = s.sidebar();
     assert!(sidebar[0].projects[0].collapsed);
     assert!(sidebar[0].projects[0].threads.is_empty());
-    assert_eq!(s.navigation_order(), vec![ThreadId::new("b1"), ThreadId::new("r1")]);
+    assert_eq!(
+        s.navigation_order(),
+        vec![ThreadId::new("b1"), ThreadId::new("r1")]
+    );
 }
 
 // ---- selection & navigation -------------------------------------------------
@@ -233,12 +243,18 @@ fn optimistic_send_shows_running_until_backend_reports_the_thread() {
     s.select(&ThreadId::new("a1"));
     s.set_draft("hi");
     s.submit_composer(t(10)).unwrap();
-    assert_eq!(s.thread_status(&ThreadId::new("a1")), Some(ThreadStatus::Running));
+    assert_eq!(
+        s.thread_status(&ThreadId::new("a1")),
+        Some(ThreadStatus::Running)
+    );
 
     let mut ready = thread("a1", "a", 11);
     ready.session = Some(SessionStatus::Ready);
     s.apply(Update::ThreadUpserted(ready));
-    assert_eq!(s.thread_status(&ThreadId::new("a1")), Some(ThreadStatus::Idle));
+    assert_eq!(
+        s.thread_status(&ThreadId::new("a1")),
+        Some(ThreadStatus::Idle)
+    );
 }
 
 // ---- transcript ----------------------------------------------------------------
@@ -251,14 +267,20 @@ fn transcript_items_append_update_by_id_and_stream_deltas() {
         thread_id: a1.clone(),
         item: assistant("m1", "Hel"),
     });
-    assert_eq!(out.transcript_changes, vec![(a1.clone(), TranscriptChange::Inserted(0))]);
+    assert_eq!(
+        out.transcript_changes,
+        vec![(a1.clone(), TranscriptChange::Inserted(0))]
+    );
 
     let out = s.apply(Update::AssistantDelta {
         thread_id: a1.clone(),
         item_id: ItemId::new("m1"),
         delta: "lo".into(),
     });
-    assert_eq!(out.transcript_changes, vec![(a1.clone(), TranscriptChange::Updated(0))]);
+    assert_eq!(
+        out.transcript_changes,
+        vec![(a1.clone(), TranscriptChange::Updated(0))]
+    );
 
     s.apply(Update::ItemUpserted {
         thread_id: a1.clone(),
@@ -284,11 +306,16 @@ fn transcript_items_append_update_by_id_and_stream_deltas() {
             },
         ),
     });
-    assert_eq!(out.transcript_changes, vec![(a1.clone(), TranscriptChange::Updated(1))]);
+    assert_eq!(
+        out.transcript_changes,
+        vec![(a1.clone(), TranscriptChange::Updated(1))]
+    );
 
     let items = s.transcript(&a1).items();
     assert_eq!(items.len(), 2);
-    assert!(matches!(&items[0].kind, ItemKind::AssistantMessage { markdown, .. } if markdown == "Hello"));
+    assert!(
+        matches!(&items[0].kind, ItemKind::AssistantMessage { markdown, .. } if markdown == "Hello")
+    );
     assert!(matches!(
         &items[1].kind,
         ItemKind::ToolCall {
@@ -453,7 +480,10 @@ fn composer_submit_emits_send_appends_user_message_clears_draft_and_bumps_thread
             },
         },
     });
-    assert_eq!(out.transcript_changes, vec![(a1.clone(), TranscriptChange::Updated(0))]);
+    assert_eq!(
+        out.transcript_changes,
+        vec![(a1.clone(), TranscriptChange::Updated(0))]
+    );
 }
 
 #[test]
@@ -548,4 +578,18 @@ fn new_thread_expands_a_collapsed_project() {
     s.toggle_project_collapsed(&ProjectId::new("a"));
     s.new_thread(t(20)).unwrap();
     assert!(!s.sidebar()[0].projects[0].collapsed);
+}
+
+#[test]
+fn new_thread_in_a_specific_project_ignores_the_selection() {
+    let mut s = state();
+    s.select(&ThreadId::new("a1"));
+    let Some(Command::CreateThread { project_id, .. }) =
+        s.new_thread_in(&ProjectId::new("r"), t(20))
+    else {
+        panic!()
+    };
+    assert_eq!(project_id, ProjectId::new("r"));
+    assert_eq!(s.selected_thread().unwrap().project_id, ProjectId::new("r"));
+    assert_eq!(s.new_thread_in(&ProjectId::new("nope"), t(20)), None);
 }

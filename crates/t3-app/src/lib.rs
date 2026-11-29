@@ -1,6 +1,15 @@
 //! t3r desktop app: GPUI shell over a [`backend::Backend`], driven by the
 //! pure [`model`] view-model.
 
+pub mod backend;
 pub mod model;
 pub mod theme;
-pub mod backend;
+pub mod ui;
+
+/// Initializes gpui-kit, key bindings and a default (light) theme. Call once
+/// per `App` before opening a [`ui::Workspace`].
+pub fn init(cx: &mut gpui_kit::App) {
+    gpui_kit::init(cx);
+    ui::bind_keys(cx);
+    theme::apply(theme::Appearance::Light, cx);
+}
