@@ -154,10 +154,8 @@ impl Peer {
     }
 
     pub async fn respond_error(&self, id: Value, code: i64, text: &str) -> Result<(), CallError> {
-        self.write(
-            json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": text}}),
-        )
-        .await
+        self.write(json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": text}}))
+            .await
     }
 
     /// Whatever the process said on stderr lately.
@@ -263,7 +261,12 @@ mod tests {
     use super::*;
 
     /// A peer wired to channels the test plays the agent on.
-    fn pair() -> (Peer, mpsc::Receiver<Inbound>, mpsc::Receiver<Value>, mpsc::Sender<Value>) {
+    fn pair() -> (
+        Peer,
+        mpsc::Receiver<Inbound>,
+        mpsc::Receiver<Value>,
+        mpsc::Sender<Value>,
+    ) {
         let (out_tx, out_rx) = mpsc::channel(16);
         let (in_tx, in_rx) = mpsc::channel(16);
         let (peer, inbound) = Peer::start(Transport::new(out_tx, in_rx, Box::new(())));
@@ -275,7 +278,10 @@ mod tests {
         let (peer, _inbound, mut written, agent) = pair();
         let call = tokio::spawn({
             let peer = peer.clone();
-            async move { peer.request("initialize", json!({"protocolVersion": 2})).await }
+            async move {
+                peer.request("initialize", json!({"protocolVersion": 2}))
+                    .await
+            }
         });
         let frame = written.recv().await.unwrap();
         assert_eq!(
@@ -305,7 +311,10 @@ mod tests {
         let Err(CallError::Rpc(error)) = call.await.unwrap() else {
             panic!("expected an rpc error");
         };
-        assert_eq!((error.code, error.message.as_str()), (-32000, "Authentication required"));
+        assert_eq!(
+            (error.code, error.message.as_str()),
+            (-32000, "Authentication required")
+        );
     }
 
     #[tokio::test]
@@ -321,12 +330,17 @@ mod tests {
             .unwrap();
         assert_eq!(
             inbound.recv().await.unwrap(),
-            Inbound::Notification { method: "session/update".into(), params: json!({"x": 1}) }
+            Inbound::Notification {
+                method: "session/update".into(),
+                params: json!({"x": 1})
+            }
         );
         let Inbound::Request { id, .. } = inbound.recv().await.unwrap() else {
             panic!("expected a request");
         };
-        peer.respond(id, json!({"outcome": {"outcome": "cancelled"}})).await.unwrap();
+        peer.respond(id, json!({"outcome": {"outcome": "cancelled"}}))
+            .await
+            .unwrap();
         assert_eq!(
             written.recv().await.unwrap(),
             json!({"jsonrpc": "2.0", "id": "perm-1", "result": {"outcome": {"outcome": "cancelled"}}})

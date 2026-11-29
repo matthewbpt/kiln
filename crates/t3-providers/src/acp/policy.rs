@@ -141,14 +141,15 @@ fn checkable_path(value: &Value) -> Option<String> {
     if Path::new(text).is_absolute() {
         return Some(text.to_string());
     }
-    let has_scheme = text
-        .split_once(':')
-        .is_some_and(|(scheme, _)| {
-            scheme.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
-                && scheme
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
-        });
+    let has_scheme = text.split_once(':').is_some_and(|(scheme, _)| {
+        scheme
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
+    });
     if text.starts_with('~') || has_scheme || text.contains('\\') {
         return None;
     }
@@ -289,8 +290,8 @@ mod tests {
         pub struct Dir(PathBuf);
         impl Dir {
             pub fn new() -> Self {
-                let path = std::env::temp_dir()
-                    .join(format!("t3r-policy-{}", uuid::Uuid::new_v4()));
+                let path =
+                    std::env::temp_dir().join(format!("t3r-policy-{}", uuid::Uuid::new_v4()));
                 std::fs::create_dir_all(&path).unwrap();
                 Self(std::fs::canonicalize(path).unwrap())
             }
@@ -343,10 +344,17 @@ mod tests {
         let policy = ctx(RuntimeMode::ApprovalRequired, dir.path());
         for kind in ["execute", "edit", "delete", "move", "fetch", "other"] {
             let call = json!({"kind": kind});
-            assert_eq!(disposition_for_tool_call(&policy, &call), Disposition::Ask, "{kind}");
+            assert_eq!(
+                disposition_for_tool_call(&policy, &call),
+                Disposition::Ask,
+                "{kind}"
+            );
         }
         // A missing kind counts as "other".
-        assert_eq!(disposition_for_tool_call(&policy, &json!({})), Disposition::Ask);
+        assert_eq!(
+            disposition_for_tool_call(&policy, &json!({})),
+            Disposition::Ask
+        );
     }
 
     #[test]
@@ -392,7 +400,11 @@ mod tests {
             json!({"kind": "edit"}),
             json!({"kind": "edit", "locations": [{"path": 5}]}),
         ] {
-            assert_eq!(disposition_for_tool_call(&policy, &call), Disposition::Ask, "{call}");
+            assert_eq!(
+                disposition_for_tool_call(&policy, &call),
+                Disposition::Ask,
+                "{call}"
+            );
         }
     }
 
@@ -406,7 +418,10 @@ mod tests {
         assert_eq!(disposition_for_tool_call(&policy, &call), Disposition::Ask);
         let call = json!({"kind": "move", "content": [{"type": "diff", "changes": [
             {"operation": "move", "oldPath": "a.rs", "path": "b.rs"}]}]});
-        assert_eq!(disposition_for_tool_call(&policy, &call), Disposition::Allow);
+        assert_eq!(
+            disposition_for_tool_call(&policy, &call),
+            Disposition::Allow
+        );
         let call = json!({"kind": "edit", "content": [{"type": "diff", "changes": [
             {"operation": "teleport", "path": "a.rs"}]}]});
         assert_eq!(disposition_for_tool_call(&policy, &call), Disposition::Ask);

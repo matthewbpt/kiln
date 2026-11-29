@@ -455,8 +455,14 @@ mod tests {
     #[test]
     fn a_wildcard_inside_text_matches_anything_between_the_literal_parts() {
         let expected = json!({"text": "<head>\n<any>\n</head>\n\nask: hi"});
-        assert!(frame_matches(&expected, &json!({"text": "<head>\nlots\nof stuff\n</head>\n\nask: hi"})));
-        assert!(!frame_matches(&expected, &json!({"text": "<head>\nx\n</head>\n\nask: bye"})));
+        assert!(frame_matches(
+            &expected,
+            &json!({"text": "<head>\nlots\nof stuff\n</head>\n\nask: hi"})
+        ));
+        assert!(!frame_matches(
+            &expected,
+            &json!({"text": "<head>\nx\n</head>\n\nask: bye"})
+        ));
     }
 
     #[test]

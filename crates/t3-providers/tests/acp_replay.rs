@@ -51,7 +51,11 @@ async fn a_malformed_usage_update_is_ignored_and_the_turn_completes() {
     let (session, mut events) = open_session(&replay, RuntimeMode::FullAccess).await;
     assert_eq!(session.native_thread_id(), "grok-replay-session-1");
     assert_eq!(
-        session.models().iter().map(|m| m.slug.as_str()).collect::<Vec<_>>(),
+        session
+            .models()
+            .iter()
+            .map(|m| m.slug.as_str())
+            .collect::<Vec<_>>(),
         ["grok-build", "grok-composer-2.5-fast"]
     );
     let prompt = "Respond with the following text: malformed update fixture ok";
@@ -85,17 +89,27 @@ async fn a_malformed_usage_update_is_ignored_and_the_turn_completes() {
     let written = replay.script.outbound_frames();
     assert_eq!(written[0]["method"], "initialize");
     assert_eq!(written[0]["params"]["protocolVersion"], 2);
-    assert_eq!(written[0]["params"]["clientCapabilities"]["fs"]["readTextFile"], false);
-    assert_eq!(written[0]["params"]["clientCapabilities"]["terminal"], false);
+    assert_eq!(
+        written[0]["params"]["clientCapabilities"]["fs"]["readTextFile"],
+        false
+    );
+    assert_eq!(
+        written[0]["params"]["clientCapabilities"]["terminal"],
+        false
+    );
     assert_eq!(written[0]["params"]["clientInfo"]["name"], "t3-code");
     assert_eq!(
         written[1]["params"],
         json!({"cwd": WORKSPACE, "mcpServers": []})
     );
     let prompt_text = written[2]["params"]["prompt"][0]["text"].as_str().unwrap();
-    assert!(prompt_text.starts_with("<t3_code_instructions>\n## T3 Code interaction mode: Default"));
+    assert!(
+        prompt_text.starts_with("<t3_code_instructions>\n## T3 Code interaction mode: Default")
+    );
     assert!(prompt_text.contains("T3 runtime instructions"));
-    assert!(prompt_text.ends_with(&format!("</t3_code_instructions>\n\n<user_request>\n{prompt}\n</user_request>")));
+    assert!(prompt_text.ends_with(&format!(
+        "</t3_code_instructions>\n\n<user_request>\n{prompt}\n</user_request>"
+    )));
     assert_eq!(written.len(), 3);
     session.close().await;
 }
@@ -115,7 +129,10 @@ async fn an_elicitation_form_becomes_a_question_answered_with_form_content() {
     let Some(ProviderEvent::RuntimeRequestUpdated { runtime_request }) = before.last() else {
         panic!()
     };
-    assert_eq!(runtime_request.kind, t3_providers::events::RequestKind::UserInput);
+    assert_eq!(
+        runtime_request.kind,
+        t3_providers::events::RequestKind::UserInput
+    );
     let request_id = runtime_request.id.clone();
     session
         .respond_to_runtime_request(RuntimeRequestResponse {
@@ -142,10 +159,23 @@ async fn an_elicitation_form_becomes_a_question_answered_with_form_content() {
         })
         .expect("a user input request item");
     assert_eq!(question[0].id, "schema_vs_ui_flexibility");
-    assert_eq!(question[0].question, "Should this fixture prefer strict schemas or UI flexibility?");
+    assert_eq!(
+        question[0].question,
+        "Should this fixture prefer strict schemas or UI flexibility?"
+    );
     assert_eq!(question[0].options.len(), 2);
-    assert!(describe_all(&rest).contains(&"item assistant_message turn-1:assistant:0 completed: plan questions fixture complete".to_string()));
-    assert!(describe_all(&rest).last().unwrap().starts_with("terminal turn-1 completed"));
+    assert!(
+        describe_all(&rest).contains(
+            &"item assistant_message turn-1:assistant:0 completed: plan questions fixture complete"
+                .to_string()
+        )
+    );
+    assert!(
+        describe_all(&rest)
+            .last()
+            .unwrap()
+            .starts_with("terminal turn-1 completed")
+    );
     session.close().await;
 }
 
@@ -167,7 +197,9 @@ async fn titled_multi_select_answers_drop_unknown_options() {
     session
         .respond_to_runtime_request(RuntimeRequestResponse {
             request_id: runtime_request.id.clone(),
-            answers: json!({"fixture_areas": ["ui", "unknown", "schemas"]}).as_object().cloned(),
+            answers: json!({"fixture_areas": ["ui", "unknown", "schemas"]})
+                .as_object()
+                .cloned(),
             ..Default::default()
         })
         .await

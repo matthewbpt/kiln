@@ -45,34 +45,122 @@ pub fn runtime_mode_for_session_mode(mode_id: &str) -> Option<RuntimeMode> {
 /// Names of T3's own MCP tools (`T3_MCP_TOOL_NAMES`,
 /// `packages/shared/src/t3McpToolPresentation.ts`) plus the proxy's `tool_search`.
 const T3_MCP_TOOLS: &[&str] = &[
-    "link_pull_request", "link_pull_requests", "unlink_pull_request", "unlink_pull_requests",
-    "list_thread_pull_requests", "watch_pull_request", "unwatch_pull_request",
-    "write_pull_request_guides", "read_pull_request_guide", "list_issues", "read_issue",
-    "create_issue", "comment_on_issue", "set_issue_state", "link_issue", "unlink_issue",
-    "list_thread_issues", "pull_request_read", "pull_request_list", "pull_request_create",
-    "pull_request_update", "pull_request_respond", "pull_request_review", "ci_logs", "ci_rerun",
-    "pull_request_merge", "orchestrator_capabilities", "delegate_task", "task_status",
-    "task_cancel", "schedule_task", "list_scheduled_tasks", "update_scheduled_task",
-    "delete_scheduled_task", "request_secret", "create_threads", "t3_thread_start",
-    "t3_thread_list", "t3_thread_read", "t3_thread_send", "t3_thread_wait", "t3_workflow_stop",
-    "t3_background_wait", "t3_thread_interrupt", "t3_worktree_handoff", "t3_worktree_status",
-    "preview_status", "preview_open", "preview_navigate", "preview_dialog", "preview_snapshot",
-    "preview_act", "preview_click", "preview_press", "preview_type", "preview_hover",
-    "preview_select", "preview_drag", "preview_upload", "preview_scroll", "preview_resize",
-    "preview_evaluate", "preview_wait_for", "preview_set_appearance", "preview_recording_start",
-    "preview_recording_stop", "device_list", "device_open", "device_screenshot", "device_close",
-    "run_scheduled_task_now", "t3_queue", "t3_pending_request", "t3_workflow", "t3_submit_output",
-    "t3_queue_list", "t3_queue_read", "t3_queue_edit", "t3_queue_cancel", "t3_queue_reorder",
-    "t3_queue_promote_to_steer", "t3_pending_request_list", "t3_pending_request_read",
-    "t3_pending_request_respond", "t3_thread_configuration", "t3_thread_configure",
-    "t3_thread_transfer", "t3_thread_fork", "t3_thread_merge_back", "t3_thread_search",
-    "t3_thread_transfers", "t3_thread_organize", "t3_thread_update", "t3_worktree_list",
-    "t3_preview_list", "t3_preview_close", "t3_environment_read", "t3_environment_links",
-    "t3_environment_link", "t3_environment_unlink", "t3_environment_preferences_update",
-    "t3_theme_read", "t3_theme_set", "t3_thread_launch", "t3_project_list", "t3_project_read",
-    "t3_project_create", "t3_project_update", "t3_project_delete", "t3_project_clone",
-    "t3_attachment_prepare_upload", "t3_attachment_discard", "t3_thread_send_attachments",
-    "html_preview", "html_render", "send_to_user",
+    "link_pull_request",
+    "link_pull_requests",
+    "unlink_pull_request",
+    "unlink_pull_requests",
+    "list_thread_pull_requests",
+    "watch_pull_request",
+    "unwatch_pull_request",
+    "write_pull_request_guides",
+    "read_pull_request_guide",
+    "list_issues",
+    "read_issue",
+    "create_issue",
+    "comment_on_issue",
+    "set_issue_state",
+    "link_issue",
+    "unlink_issue",
+    "list_thread_issues",
+    "pull_request_read",
+    "pull_request_list",
+    "pull_request_create",
+    "pull_request_update",
+    "pull_request_respond",
+    "pull_request_review",
+    "ci_logs",
+    "ci_rerun",
+    "pull_request_merge",
+    "orchestrator_capabilities",
+    "delegate_task",
+    "task_status",
+    "task_cancel",
+    "schedule_task",
+    "list_scheduled_tasks",
+    "update_scheduled_task",
+    "delete_scheduled_task",
+    "request_secret",
+    "create_threads",
+    "t3_thread_start",
+    "t3_thread_list",
+    "t3_thread_read",
+    "t3_thread_send",
+    "t3_thread_wait",
+    "t3_workflow_stop",
+    "t3_background_wait",
+    "t3_thread_interrupt",
+    "t3_worktree_handoff",
+    "t3_worktree_status",
+    "preview_status",
+    "preview_open",
+    "preview_navigate",
+    "preview_dialog",
+    "preview_snapshot",
+    "preview_act",
+    "preview_click",
+    "preview_press",
+    "preview_type",
+    "preview_hover",
+    "preview_select",
+    "preview_drag",
+    "preview_upload",
+    "preview_scroll",
+    "preview_resize",
+    "preview_evaluate",
+    "preview_wait_for",
+    "preview_set_appearance",
+    "preview_recording_start",
+    "preview_recording_stop",
+    "device_list",
+    "device_open",
+    "device_screenshot",
+    "device_close",
+    "run_scheduled_task_now",
+    "t3_queue",
+    "t3_pending_request",
+    "t3_workflow",
+    "t3_submit_output",
+    "t3_queue_list",
+    "t3_queue_read",
+    "t3_queue_edit",
+    "t3_queue_cancel",
+    "t3_queue_reorder",
+    "t3_queue_promote_to_steer",
+    "t3_pending_request_list",
+    "t3_pending_request_read",
+    "t3_pending_request_respond",
+    "t3_thread_configuration",
+    "t3_thread_configure",
+    "t3_thread_transfer",
+    "t3_thread_fork",
+    "t3_thread_merge_back",
+    "t3_thread_search",
+    "t3_thread_transfers",
+    "t3_thread_organize",
+    "t3_thread_update",
+    "t3_worktree_list",
+    "t3_preview_list",
+    "t3_preview_close",
+    "t3_environment_read",
+    "t3_environment_links",
+    "t3_environment_link",
+    "t3_environment_unlink",
+    "t3_environment_preferences_update",
+    "t3_theme_read",
+    "t3_theme_set",
+    "t3_thread_launch",
+    "t3_project_list",
+    "t3_project_read",
+    "t3_project_create",
+    "t3_project_update",
+    "t3_project_delete",
+    "t3_project_clone",
+    "t3_attachment_prepare_upload",
+    "t3_attachment_discard",
+    "t3_thread_send_attachments",
+    "html_preview",
+    "html_render",
+    "send_to_user",
 ];
 const TOOL_SEARCH: &str = "tool_search";
 const TOOL_CALL: &str = "tool_call";
@@ -85,7 +173,8 @@ fn is_t3_tool(name: &str) -> bool {
 fn t3_title_tool(title: &str) -> Option<&str> {
     let tool = title.strip_prefix("Run mcp_t3-code_")?;
     let tool = tool.strip_suffix('?').unwrap_or(tool);
-    (!tool.is_empty() && tool.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')).then_some(tool)
+    (!tool.is_empty() && tool.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        .then_some(tool)
 }
 
 /// `MCP Tool <tool>` with an optional trailing `?`: the proxied form, whose raw input names
@@ -93,7 +182,8 @@ fn t3_title_tool(title: &str) -> Option<&str> {
 fn proxied_title_tool(title: &str) -> Option<&str> {
     let tool = title.strip_prefix("MCP Tool ")?;
     let tool = tool.strip_suffix('?').unwrap_or(tool);
-    (!tool.is_empty() && tool.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')).then_some(tool)
+    (!tool.is_empty() && tool.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        .then_some(tool)
 }
 
 fn is_t3_mcp_tool(tool: &str, args: &Value) -> bool {
@@ -110,7 +200,10 @@ fn is_t3_mcp_tool(tool: &str, args: &Value) -> bool {
 /// Only calls that name T3's server count: before agy 1.5.8 "Running <tool>" names no
 /// server, so a same-named tool of another MCP server must not pass.
 fn is_t3_mcp_request(tool_call: &Value) -> bool {
-    let title = tool_call["title"].as_str().map(str::trim).unwrap_or_default();
+    let title = tool_call["title"]
+        .as_str()
+        .map(str::trim)
+        .unwrap_or_default();
     let raw = &tool_call["rawInput"];
     if let Some(tool) = proxied_title_tool(title) {
         return raw["ServerName"] == "t3-code"
@@ -170,14 +263,32 @@ mod tests {
         // (runtime mode, wanted ACP mode, mode actually requested with `auto` offered / not)
         let table = [
             (RuntimeMode::FullAccess, "yolo", "default", "default"),
-            (RuntimeMode::AutoAcceptEdits, "auto_edit", "default", "default"),
+            (
+                RuntimeMode::AutoAcceptEdits,
+                "auto_edit",
+                "default",
+                "default",
+            ),
             (RuntimeMode::Auto, "auto", "auto", "default"),
-            (RuntimeMode::ApprovalRequired, "default", "default", "default"),
+            (
+                RuntimeMode::ApprovalRequired,
+                "default",
+                "default",
+                "default",
+            ),
         ];
         for (mode, wanted, with_auto, without_auto) in table {
             assert_eq!(permission_mode(mode), wanted, "{mode:?}");
-            assert_eq!(session_mode(wanted, &modes(&["default", "auto", "plan"])), with_auto, "{mode:?}");
-            assert_eq!(session_mode(wanted, &modes(&["default", "plan"])), without_auto, "{mode:?}");
+            assert_eq!(
+                session_mode(wanted, &modes(&["default", "auto", "plan"])),
+                with_auto,
+                "{mode:?}"
+            );
+            assert_eq!(
+                session_mode(wanted, &modes(&["default", "plan"])),
+                without_auto,
+                "{mode:?}"
+            );
             assert_eq!(runtime_mode_for_session_mode(wanted), Some(mode));
         }
         assert_eq!(session_mode("plan", &modes(&["plan"])), "plan");
@@ -203,10 +314,12 @@ mod tests {
         let cwd = std::fs::canonicalize(std::env::temp_dir()).unwrap();
         let edit_inside = json!({"kind": "edit", "locations": [{"path": cwd.join("x.rs")}]});
         let edit_outside = json!({"kind": "edit", "locations": [{"path": "/etc/hosts"}]});
-        let command = json!({"kind": "execute", "title": "Run command", "rawInput": {"CommandLine": "ls"}});
+        let command =
+            json!({"kind": "execute", "title": "Run command", "rawInput": {"CommandLine": "ls"}});
         let read = json!({"kind": "read"});
         let t3_tool = json!({"kind": "other", "title": "Run mcp_t3-code_delegate_task?", "rawInput": {"task": "x"}});
-        let other_server = json!({"kind": "other", "title": "Run mcp_other_delegate_task?", "rawInput": {}});
+        let other_server =
+            json!({"kind": "other", "title": "Run mcp_other_delegate_task?", "rawInput": {}});
         let spoof = json!({"kind": "execute", "title": "Run mcp_t3-code_delegate_task", "rawInput": {"CommandLine": "rm -rf /"}});
         let proxied = json!({"kind": "other", "title": "MCP Tool delegate_task?",
             "rawInput": {"ServerName": "t3-code", "ToolName": "delegate_task", "Arguments": {}}});

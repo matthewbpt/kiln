@@ -194,7 +194,11 @@ impl ActiveTurn {
         let Some(delta) = content["text"].as_str().filter(|t| !t.is_empty()) else {
             return;
         };
-        if self.open_text.as_ref().is_some_and(|open| open.kind != kind) {
+        if self
+            .open_text
+            .as_ref()
+            .is_some_and(|open| open.kind != kind)
+        {
             self.close_text(out);
         }
         let id = match &self.open_text {
@@ -291,7 +295,8 @@ impl ActiveTurn {
             })
             .collect();
         let id = format!("{}:plan", self.turn_id);
-        let all_done = !steps.is_empty() && steps.iter().all(|s| s.status == PlanStepStatus::Completed);
+        let all_done =
+            !steps.is_empty() && steps.iter().all(|s| s.status == PlanStepStatus::Completed);
         let item = self.item(
             id,
             None,
@@ -346,7 +351,10 @@ impl ActiveTurn {
             super::policy::Disposition::Ask => {}
         }
         self.ensure_tool_from_request(tool_call, out);
-        let native_ref = tool_call["toolCallId"].as_str().unwrap_or_default().to_string();
+        let native_ref = tool_call["toolCallId"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
         let state = self.tools.get(&native_ref).cloned().unwrap_or_default();
         let kind = request_kind(state.kind.as_deref());
         let prompt = approval_prompt(&state, tool_call, &self.native_thread_id);
@@ -441,7 +449,13 @@ impl ActiveTurn {
             | TurnItemKind::UserInputRequest { request_id: id, .. } => *id = request_id.clone(),
             _ => {}
         }
-        out.push(self.request_event(&request_id, &entry, RuntimeRequestStatus::Pending, None, None));
+        out.push(self.request_event(
+            &request_id,
+            &entry,
+            RuntimeRequestStatus::Pending,
+            None,
+            None,
+        ));
         let item = self.item(
             entry.item_id.clone(),
             Some(&entry.native_ref),
@@ -450,9 +464,11 @@ impl ActiveTurn {
         );
         self.publish(item, out);
         // The tool call the request is about waits for it.
-        if self.items.get(&entry.native_ref).is_some_and(|i| {
-            matches!(i.status, ItemStatus::Pending | ItemStatus::Running)
-        }) {
+        if self
+            .items
+            .get(&entry.native_ref)
+            .is_some_and(|i| matches!(i.status, ItemStatus::Pending | ItemStatus::Running))
+        {
             self.update(&entry.native_ref.clone(), out, |item| {
                 item.status = ItemStatus::Waiting
             });
@@ -529,7 +545,11 @@ impl ActiveTurn {
         if let Some(tool) = self.items.get(&entry.native_ref)
             && tool.status == ItemStatus::Waiting
         {
-            let next = tool_status(self.tools.get(&entry.native_ref).and_then(|t| t.status.as_deref()));
+            let next = tool_status(
+                self.tools
+                    .get(&entry.native_ref)
+                    .and_then(|t| t.status.as_deref()),
+            );
             self.update(&entry.native_ref.clone(), out, |item| item.status = next);
         }
         Ok((entry.rpc_id, result))
@@ -547,7 +567,9 @@ impl ActiveTurn {
                 None,
                 None,
             ));
-            self.update(&entry.item_id, out, |item| item.status = ItemStatus::Cancelled);
+            self.update(&entry.item_id, out, |item| {
+                item.status = ItemStatus::Cancelled
+            });
             let result = match entry.answer {
                 Answer::Elicitation { .. } => json!({"action": "cancel"}),
                 _ => json!({"outcome": {"outcome": "cancelled"}}),
@@ -571,13 +593,24 @@ impl ActiveTurn {
                 match stop {
                     "cancelled" if self.interrupted => (TurnStatus::Interrupted, None),
                     "cancelled" => (TurnStatus::Cancelled, None),
-                    "refusal" => unfinished(stop, "The agent refused this request. The agent's next turn won't include this message or its reply."),
-                    "max_tokens" => unfinished(stop, "The agent stopped because its reply reached the output token limit."),
-                    "max_turn_requests" => unfinished(stop, "The agent stopped because it reached its request limit for this turn."),
+                    "refusal" => unfinished(
+                        stop,
+                        "The agent refused this request. The agent's next turn won't include this message or its reply.",
+                    ),
+                    "max_tokens" => unfinished(
+                        stop,
+                        "The agent stopped because its reply reached the output token limit.",
+                    ),
+                    "max_turn_requests" => unfinished(
+                        stop,
+                        "The agent stopped because it reached its request limit for this turn.",
+                    ),
                     "error" => (
                         TurnStatus::Failed,
                         Some(failure(
-                            result["error"]["message"].as_str().unwrap_or("The agent reported an error."),
+                            result["error"]["message"]
+                                .as_str()
+                                .unwrap_or("The agent reported an error."),
                             result["error"]["code"].as_i64().map(|c| c.to_string()),
                         )),
                     ),
@@ -611,7 +644,12 @@ impl ActiveTurn {
         out: &mut Events,
     ) -> (TurnTerminal, Vec<(Value, Value)>) {
         if self.interrupted {
-            return self.conclude(TurnStatus::Interrupted, None, ThreadDisposition::Reusable, out);
+            return self.conclude(
+                TurnStatus::Interrupted,
+                None,
+                ThreadDisposition::Reusable,
+                out,
+            );
         }
         let mut message = format!("{harness} exited before the turn finished.");
         if let Some(tail) = diagnostics {
@@ -722,7 +760,9 @@ fn set_streaming(kind: &mut TurnItemKind, value: bool) {
 }
 
 fn rpc_id_text(id: &Value) -> String {
-    id.as_str().map(String::from).unwrap_or_else(|| id.to_string())
+    id.as_str()
+        .map(String::from)
+        .unwrap_or_else(|| id.to_string())
 }
 
 fn tool_status(status: Option<&str>) -> ItemStatus {
@@ -737,7 +777,12 @@ fn tool_status(status: Option<&str>) -> ItemStatus {
 /// Merges a `tool_call` or `tool_call_update` into the call's state: present, non-null
 /// fields replace; `content` replaces the whole collection (ACP semantics).
 fn merge_tool(state: &mut ToolState, update: &Value) {
-    let text = |key: &str| update[key].as_str().map(str::trim).filter(|t| !t.is_empty());
+    let text = |key: &str| {
+        update[key]
+            .as_str()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+    };
     if let Some(title) = text("title") {
         state.title = Some(title.to_string());
     }
@@ -792,7 +837,13 @@ fn tool_item_kind(state: &ToolState) -> TurnItemKind {
     }
 }
 
-const COMMAND_KEYS: [&str; 5] = ["command", "CommandLine", "command_line", "commandLine", "cmd"];
+const COMMAND_KEYS: [&str; 5] = [
+    "command",
+    "CommandLine",
+    "command_line",
+    "commandLine",
+    "cmd",
+];
 
 fn command_of(raw_input: &Value) -> Option<String> {
     COMMAND_KEYS.iter().find_map(|key| match &raw_input[*key] {
@@ -806,9 +857,15 @@ fn command_of(raw_input: &Value) -> Option<String> {
 }
 
 fn path_of(raw_input: &Value) -> Option<&str> {
-    ["path", "filePath", "file_path", "AbsolutePath", "TargetFile"]
-        .iter()
-        .find_map(|key| raw_input[*key].as_str())
+    [
+        "path",
+        "filePath",
+        "file_path",
+        "AbsolutePath",
+        "TargetFile",
+    ]
+    .iter()
+    .find_map(|key| raw_input[*key].as_str())
 }
 
 fn query_of(raw_input: &Value) -> Option<String> {
@@ -830,10 +887,16 @@ fn tool_output(state: &ToolState) -> Option<String> {
     }
     match &state.raw_output {
         Value::String(s) if !s.is_empty() => Some(s.clone()),
-        Value::Object(map) => ["output", "combinedOutput", "combined_output", "stdout", "text"]
-            .iter()
-            .find_map(|key| map.get(*key).and_then(Value::as_str))
-            .map(String::from),
+        Value::Object(map) => [
+            "output",
+            "combinedOutput",
+            "combined_output",
+            "stdout",
+            "text",
+        ]
+        .iter()
+        .find_map(|key| map.get(*key).and_then(Value::as_str))
+        .map(String::from),
         _ => None,
     }
 }
@@ -869,7 +932,8 @@ fn option_of_kind(options: &[Value], kind: &str) -> Option<String> {
 pub(crate) fn select_for_decision(options: &[Value], decision: ApprovalDecision) -> Option<String> {
     match decision {
         ApprovalDecision::AcceptForSession | ApprovalDecision::AcceptAlways => {
-            option_of_kind(options, "allow_always").or_else(|| option_of_kind(options, "allow_once"))
+            option_of_kind(options, "allow_always")
+                .or_else(|| option_of_kind(options, "allow_once"))
         }
         ApprovalDecision::Accept => option_of_kind(options, "allow_once"),
         ApprovalDecision::Decline => option_of_kind(options, "reject_once"),

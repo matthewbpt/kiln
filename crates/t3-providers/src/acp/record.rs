@@ -70,7 +70,7 @@ impl Recording {
 
     fn record(&self, outbound: bool, frame: &Value) {
         let mut inner = self.inner.lock().expect("recording");
-        let Some(mut logical) = inner.to_logical(outbound, frame) else {
+        let Some(mut logical) = inner.logical_frame(outbound, frame) else {
             return;
         };
         redact(&mut logical, &inner.workspace, inner.home.as_deref());
@@ -84,9 +84,12 @@ impl Recording {
 }
 
 impl Inner {
-    fn to_logical(&mut self, outbound: bool, frame: &Value) -> Option<Value> {
+    fn logical_frame(&mut self, outbound: bool, frame: &Value) -> Option<Value> {
         let method = frame["method"].as_str();
-        let id = frame.get("id").filter(|id| !id.is_null()).map(|id| id.to_string());
+        let id = frame
+            .get("id")
+            .filter(|id| !id.is_null())
+            .map(|id| id.to_string());
         let (mine, theirs) = if outbound {
             (&mut self.client_requests, &mut self.agent_requests)
         } else {
@@ -95,7 +98,10 @@ impl Inner {
         match (method, id) {
             (Some(method), Some(id)) => {
                 mine.insert(id, method.to_string());
-                Some(with_params(json!({"kind": "request", "method": method}), frame))
+                Some(with_params(
+                    json!({"kind": "request", "method": method}),
+                    frame,
+                ))
             }
             (Some(method), None) => Some(with_params(
                 json!({"kind": "notification", "method": method}),
@@ -136,17 +142,25 @@ fn redact(value: &mut Value, workspace: &str, home: Option<&str>) {
         }
         Value::Array(items) => items.iter_mut().for_each(|v| redact(v, workspace, home)),
         Value::Object(map) => {
-            if map.get("name").and_then(Value::as_str).is_some_and(|n| n.eq_ignore_ascii_case("authorization"))
+            if map
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|n| n.eq_ignore_ascii_case("authorization"))
                 && let Some(value) = map.get_mut("value")
             {
                 *value = json!("<redacted>");
             }
             if map.get("sessionUpdate") == Some(&json!("available_commands_update"))
-                && let Some(commands) = map.get_mut("availableCommands").and_then(Value::as_array_mut)
+                && let Some(commands) = map
+                    .get_mut("availableCommands")
+                    .and_then(Value::as_array_mut)
             {
                 // The agent lists every installed skill; keep the built-in commands only.
                 commands.retain(|c| {
-                    matches!(c["name"].as_str(), Some("goal" | "compact" | "plan" | "schedule"))
+                    matches!(
+                        c["name"].as_str(),
+                        Some("goal" | "compact" | "plan" | "schedule")
+                    )
                 });
             }
             map.values_mut().for_each(|v| redact(v, workspace, home));
@@ -197,7 +211,11 @@ impl Launcher for RecordingLauncher {
             }
         });
         let diagnostics = Arc::new(handle);
-        let mut transport = Transport::new(out_tx, in_rx, Box::new(DiagnosticsGuard(diagnostics.clone())));
+        let mut transport = Transport::new(
+            out_tx,
+            in_rx,
+            Box::new(DiagnosticsGuard(diagnostics.clone())),
+        );
         transport.set_diagnostics(Arc::new(move || diagnostics.diagnostics()));
         Ok(transport)
     }

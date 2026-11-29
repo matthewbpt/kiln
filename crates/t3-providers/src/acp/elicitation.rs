@@ -12,10 +12,18 @@ use crate::events::{UserInputOption, UserInputQuestion};
 #[derive(Debug, Clone)]
 enum Field {
     Text,
-    Number { integer: bool },
+    Number {
+        integer: bool,
+    },
     Boolean,
-    Choice { values: HashSet<String> },
-    MultiChoice { values: HashSet<String>, min: usize, max: usize },
+    Choice {
+        values: HashSet<String>,
+    },
+    MultiChoice {
+        values: HashSet<String>,
+        min: usize,
+        max: usize,
+    },
 }
 
 /// A parsed form: the questions to ask and how to turn answers into response content.
@@ -337,7 +345,11 @@ mod tests {
         let form = ElicitationForm::parse(&schema, "Choose the fixture areas.", false).unwrap();
         let question = &form.questions[0];
         assert_eq!(
-            (question.id.as_str(), question.header.as_str(), question.multi_select),
+            (
+                question.id.as_str(),
+                question.header.as_str(),
+                question.multi_select
+            ),
             ("fixture_areas", "Areas", true)
         );
         assert_eq!(question.required, Some(true));

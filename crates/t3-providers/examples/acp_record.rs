@@ -15,10 +15,8 @@ use std::time::Duration;
 
 use serde_json::json;
 use t3_providers::acp::record::{Recording, RecordingLauncher};
-use t3_providers::antigravity::{AntigravityAdapter, AntigravityConfig};
-use t3_providers::events::{
-    ApprovalDecision, ProviderEvent, RuntimeRequestStatus, TurnStatus,
-};
+use t3_providers::antigravity::{AntigravityConfig, antigravity_adapter};
+use t3_providers::events::{ApprovalDecision, ProviderEvent, RuntimeRequestStatus, TurnStatus};
 use t3_providers::models::ModelSelection;
 use t3_providers::provider::{
     InteractionMode, NativeThread, OpenSessionInput, ProviderAdapter, RuntimeMode, RuntimePolicy,
@@ -29,7 +27,9 @@ use t3_providers::transport::ProcessLauncher;
 #[tokio::main]
 async fn main() {
     let mut args = std::env::args().skip(1);
-    let scenario = args.next().expect("scenario: simple | tool_permission | cancel");
+    let scenario = args
+        .next()
+        .expect("scenario: simple | tool_permission | cancel");
     let out: PathBuf = args.next().expect("output file").into();
     let binary: PathBuf = args.next().unwrap_or_else(|| "agy".into()).into();
 
@@ -38,7 +38,9 @@ async fn main() {
         "tool_permission" => {
             "Run the shell command `echo t3r-permission-fixture` and then reply with exactly the command's output."
         }
-        "cancel" => "Write a detailed 1500 word essay about the history of the lighthouse. Do not use any tools.",
+        "cancel" => {
+            "Write a detailed 1500 word essay about the history of the lighthouse. Do not use any tools."
+        }
         other => panic!("unknown scenario {other}"),
     };
     let cwd = std::env::temp_dir().join(format!("t3r-agy-record-{}", uuid::Uuid::new_v4()));
@@ -61,8 +63,11 @@ async fn main() {
         json!({"generatedBy": "t3-providers acp_record example", "agyVersion": version,
                "args": config.args(), "prompts": [prompt]}),
     );
-    let launcher = Arc::new(RecordingLauncher::new(Arc::new(ProcessLauncher), recording.clone()));
-    let adapter = AntigravityAdapter::new(config, launcher);
+    let launcher = Arc::new(RecordingLauncher::new(
+        Arc::new(ProcessLauncher),
+        recording.clone(),
+    ));
+    let adapter = antigravity_adapter(config, launcher);
     let input = OpenSessionInput {
         thread_id: "record-thread".into(),
         cwd: cwd.clone(),
@@ -128,7 +133,8 @@ async fn main() {
     std::fs::write(&out, recording.finish("success")).unwrap();
     let _ = std::fs::remove_dir_all(&cwd);
     assert!(
-        status == TurnStatus::Completed || (scenario == "cancel" && status == TurnStatus::Interrupted),
+        status == TurnStatus::Completed
+            || (scenario == "cancel" && status == TurnStatus::Interrupted),
         "unexpected status {status:?}"
     );
 }

@@ -97,7 +97,10 @@ fn parse_version(version: &str) -> Option<[u64; 3]> {
     let major = parts.next()?.parse().ok()?;
     let minor = parts.next()?.parse().ok()?;
     let patch_text = parts.next()?;
-    let digits: String = patch_text.chars().take_while(char::is_ascii_digit).collect();
+    let digits: String = patch_text
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
     Some([major, minor, digits.parse().ok()?])
 }
 
@@ -130,11 +133,17 @@ fn permission_question(params: &Value) -> Option<UserInputQuestion> {
     let mut seen = std::collections::HashSet::new();
     let mut choices = Vec::new();
     for option in options {
-        let option_id = option["optionId"].as_str().map(str::trim).filter(|s| !s.is_empty())?;
+        let option_id = option["optionId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
         if !seen.insert(option_id.to_string()) {
             return None;
         }
-        let name = option["name"].as_str().map(str::trim).filter(|s| !s.is_empty());
+        let name = option["name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let label = bound(name.unwrap_or(option_id), 512);
         choices.push(UserInputOption {
             description: label.clone(),
@@ -247,22 +256,19 @@ fn session_mode_for(runtime_mode: RuntimeMode, modes: &ModeState) -> Option<Stri
     Some(session_mode(permission_mode(runtime_mode), modes))
 }
 
-pub struct AntigravityAdapter;
-
-impl AntigravityAdapter {
-    /// `launcher` is `ProcessLauncher` in production and a replay script in tests.
-    pub fn new(config: AntigravityConfig, launcher: Arc<dyn Launcher>) -> AcpAdapter {
-        AcpAdapter::new(
-            ANTIGRAVITY,
-            AcpAdapterConfig {
-                binary_path: config.binary_path.clone(),
-                args: config.args(),
-                env: config.env.clone(),
-                extra_file_roots: config.attachments_dir.clone().into_iter().collect(),
-            },
-            launcher,
-        )
-    }
+/// The Antigravity adapter: [`AcpAdapter`] with the [`ANTIGRAVITY`] flavour. `launcher` is
+/// `ProcessLauncher` in production and a replay script in tests.
+pub fn antigravity_adapter(config: AntigravityConfig, launcher: Arc<dyn Launcher>) -> AcpAdapter {
+    AcpAdapter::new(
+        ANTIGRAVITY,
+        AcpAdapterConfig {
+            binary_path: config.binary_path.clone(),
+            args: config.args(),
+            env: config.env.clone(),
+            extra_file_roots: config.attachments_dir.clone().into_iter().collect(),
+        },
+        launcher,
+    )
 }
 
 /// The Antigravity driver (`"antigravity"`).
@@ -277,13 +283,19 @@ impl ProviderDriver for AntigravityDriver {
 
     async fn create(&self, config: InstanceConfig) -> Result<Arc<dyn ProviderInstance>> {
         let adapter_config = AntigravityConfig {
-            binary_path: config.binary_path.clone().unwrap_or_else(|| PathBuf::from("agy")),
+            binary_path: config
+                .binary_path
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("agy")),
             env: config.env.clone(),
             ..Default::default()
         };
         Ok(Arc::new(AntigravityInstance {
             id: config.instance_id,
-            adapter: Arc::new(AntigravityAdapter::new(adapter_config, Arc::new(ProcessLauncher))),
+            adapter: Arc::new(antigravity_adapter(
+                adapter_config,
+                Arc::new(ProcessLauncher),
+            )),
         }))
     }
 }
@@ -354,7 +366,13 @@ mod tests {
         };
         assert_eq!(
             config.args(),
-            ["acp", "--gemini-dir", "/p/gemini", "--app-data-dir", "antigravity-acp"]
+            [
+                "acp",
+                "--gemini-dir",
+                "/p/gemini",
+                "--app-data-dir",
+                "antigravity-acp"
+            ]
         );
     }
 
@@ -375,8 +393,10 @@ mod tests {
 
     #[test]
     fn models_resolve_against_the_model_option() {
-        let options = vec![json!({"id": "model", "type": "select", "currentValue": "gemini-4-hydrogen",
-            "options": [{"value": "gemini-4-hydrogen", "name": "G4"}, {"value": "gemini-3.8-flash", "name": "F"}]})];
+        let options = vec![
+            json!({"id": "model", "type": "select", "currentValue": "gemini-4-hydrogen",
+            "options": [{"value": "gemini-4-hydrogen", "name": "G4"}, {"value": "gemini-3.8-flash", "name": "F"}]}),
+        ];
         let resolve = |model: &str| {
             resolve_model(&ModelRequest {
                 requested: model,
@@ -388,12 +408,18 @@ mod tests {
         assert_eq!(resolve("default"), Ok(vec![]));
         assert_eq!(
             resolve("gemini-3.8-flash"),
-            Ok(vec![ConfigWrite::Option { id: "model".into(), value: json!("gemini-3.8-flash") }])
+            Ok(vec![ConfigWrite::Option {
+                id: "model".into(),
+                value: json!("gemini-3.8-flash")
+            }])
         );
         // The pre-1.4 id with the thinking level baked in still works.
         assert_eq!(
             resolve("gemini-3.8-flash-high"),
-            Ok(vec![ConfigWrite::Option { id: "model".into(), value: json!("gemini-3.8-flash-high") }])
+            Ok(vec![ConfigWrite::Option {
+                id: "model".into(),
+                value: json!("gemini-3.8-flash-high")
+            }])
         );
         assert!(resolve("gpt-9").unwrap_err().contains("unavailable"));
     }

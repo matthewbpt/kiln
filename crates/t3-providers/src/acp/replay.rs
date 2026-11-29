@@ -125,10 +125,9 @@ fn translate(transcript: &Transcript) -> Result<Vec<ReplayStep>> {
                             .push_back(id.clone());
                         envelope(frame, json!(id))?
                     }
-                    Some("response") => envelope(
-                        frame,
-                        json!(format!("<response_to:{}>", method_of(frame)?)),
-                    )?,
+                    Some("response") => {
+                        envelope(frame, json!(format!("<response_to:{}>", method_of(frame)?)))?
+                    }
                     _ => envelope(frame, Value::Null)?,
                 };
                 steps.push(ReplayStep::Emit {

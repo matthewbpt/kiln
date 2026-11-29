@@ -65,7 +65,7 @@ pub struct AcpFlavor {
     pub client_read_text_file: bool,
     pub resume_method: ResumeMethod,
     /// Rejects an agent whose reported version T3 does not support.
-    pub check_version: Option<fn(Option<&str>) -> std::result::Result<(), String>>,
+    pub check_version: Option<VersionCheck>,
     /// Inject the T3 MCP server as `type: http` even if the agent did not advertise
     /// `mcpCapabilities.http`.
     pub mcp_http_without_capability: bool,
@@ -85,6 +85,9 @@ pub struct AcpFlavor {
     /// Maps a model + thinking selection onto `session/new`'s config options.
     pub resolve_model: fn(&ModelRequest<'_>) -> std::result::Result<Vec<ConfigWrite>, String>,
 }
+
+/// Judges the version an agent reported in `initialize` (`None`: it reported none).
+pub type VersionCheck = fn(Option<&str>) -> std::result::Result<(), String>;
 
 /// What `resolve_model` sees.
 pub struct ModelRequest<'a> {
@@ -130,7 +133,9 @@ fn policy_generic(ctx: &PolicyContext<'_>, tool_call: &Value) -> Disposition {
 
 /// Generic agents list models under `models`; switch with `session/set_model` when the
 /// requested model is offered and is not already current.
-fn resolve_model_generic(request: &ModelRequest<'_>) -> std::result::Result<Vec<ConfigWrite>, String> {
+fn resolve_model_generic(
+    request: &ModelRequest<'_>,
+) -> std::result::Result<Vec<ConfigWrite>, String> {
     let wanted = request.requested;
     if wanted.is_empty()
         || request.current_model == Some(wanted)

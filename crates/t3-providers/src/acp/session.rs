@@ -337,7 +337,8 @@ impl Actor {
             .await?;
         if initialize.get("info").is_some() && initialize.get("agentInfo").is_none() {
             return Err(ProviderError::Protocol(
-                "the agent answered with the ACP v2 response shape, which is not supported yet".into(),
+                "the agent answered with the ACP v2 response shape, which is not supported yet"
+                    .into(),
             ));
         }
         if let Some(check) = flavor.check_version {
@@ -385,8 +386,12 @@ impl Actor {
                 let can_load = capabilities["loadSession"] == true
                     || !capabilities["sessionCapabilities"]["load"].is_null();
                 let order = match flavor.resume_method {
-                    ResumeMethod::Resume => [("session/resume", can_resume), ("session/load", can_load)],
-                    ResumeMethod::Load => [("session/load", can_load), ("session/resume", can_resume)],
+                    ResumeMethod::Resume => {
+                        [("session/resume", can_resume), ("session/load", can_load)]
+                    }
+                    ResumeMethod::Load => {
+                        [("session/load", can_load), ("session/resume", can_resume)]
+                    }
                 };
                 let Some((method, _)) = order.into_iter().find(|(_, supported)| *supported) else {
                     return Err(ProviderError::Unsupported {
@@ -409,7 +414,10 @@ impl Actor {
             ));
         }
         self.modes = parse_modes(&setup);
-        self.config_options = setup["configOptions"].as_array().cloned().unwrap_or_default();
+        self.config_options = setup["configOptions"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
         let available_models: Vec<String> = setup["models"]["availableModels"]
             .as_array()
             .into_iter()
@@ -418,8 +426,12 @@ impl Actor {
             .collect();
         let current_model = setup["models"]["currentModelId"].as_str().map(String::from);
         let models = provider_models(&setup);
-        self.apply_model_selection(&input.model_selection, &available_models, current_model.as_deref())
-            .await?;
+        self.apply_model_selection(
+            &input.model_selection,
+            &available_models,
+            current_model.as_deref(),
+        )
+        .await?;
         self.apply_runtime_mode(input.runtime_policy.runtime_mode)
             .await?;
         self.apply_interaction_mode(input.runtime_policy.interaction_mode)
@@ -435,7 +447,9 @@ impl Actor {
             || self.flavor.mcp_http_without_capability;
         if !http {
             // A stdio bridge (`acp-mcp-bridge`) is not implemented yet.
-            tracing::warn!("the agent does not advertise HTTP MCP servers; T3 tools are not injected");
+            tracing::warn!(
+                "the agent does not advertise HTTP MCP servers; T3 tools are not injected"
+            );
             return json!([]);
         }
         let mut headers = vec![json!({"name": "Authorization", "value": mcp.authorization_header})];
@@ -727,7 +741,9 @@ impl Actor {
         match update["sessionUpdate"].as_str().unwrap_or_default() {
             "current_mode_update" => {
                 if let (Some(id), Some(modes)) = (
-                    update["currentModeId"].as_str().or(update["modeId"].as_str()),
+                    update["currentModeId"]
+                        .as_str()
+                        .or(update["modeId"].as_str()),
                     &mut self.modes,
                 ) && modes.available.iter().any(|m| m == id)
                 {
@@ -756,9 +772,14 @@ impl Actor {
             "session/request_permission" => self.on_permission(id, params).await,
             "elicitation/create" => self.on_elicitation(id, params).await,
             "fs/read_text_file" if self.flavor.client_read_text_file => {
-                let reply = match super::files::read_text_file(params, &self.cwd, &self.file_roots) {
+                let reply = match super::files::read_text_file(params, &self.cwd, &self.file_roots)
+                {
                     Ok(result) => self.peer.respond(id, result).await,
-                    Err(error) => self.peer.respond_error(id, error.code, &error.message).await,
+                    Err(error) => {
+                        self.peer
+                            .respond_error(id, error.code, &error.message)
+                            .await
+                    }
                 };
                 let _ = reply;
             }
@@ -788,7 +809,8 @@ impl Actor {
             cwd: &self.cwd,
             extra_roots: &self.extra_roots,
         };
-        let disposition: Disposition = (self.flavor.permission_disposition)(&ctx, &params["toolCall"]);
+        let disposition: Disposition =
+            (self.flavor.permission_disposition)(&ctx, &params["toolCall"]);
         match turn.on_permission_request(id.clone(), params, disposition, &mut out) {
             Permission::Immediate(result) => {
                 self.emit(out);
@@ -836,7 +858,9 @@ impl Actor {
         let (terminal, replies) = match &result {
             Ok(value) => turn.finish(Ok(value), &mut out),
             Err(CallError::Rpc(error)) => turn.finish(Err(error), &mut out),
-            Err(CallError::Closed) => turn.on_exit(self.peer.diagnostics(), self.flavor.harness, &mut out),
+            Err(CallError::Closed) => {
+                turn.on_exit(self.peer.diagnostics(), self.flavor.harness, &mut out)
+            }
         };
         out.push(ProviderEvent::TurnTerminal(terminal));
         self.emit(out);
@@ -951,7 +975,10 @@ fn provider_models(setup: &Value) -> Vec<ProviderModel> {
     let capabilities = descriptor.map(|d| ModelCapabilities {
         option_descriptors: vec![d],
     });
-    let model_option = options.and_then(|o| o.iter().find(|c| c["id"] == "model" && c["type"] == "select"));
+    let model_option = options.and_then(|o| {
+        o.iter()
+            .find(|c| c["id"] == "model" && c["type"] == "select")
+    });
     let current = model_option
         .and_then(|m| m["currentValue"].as_str())
         .or(setup["models"]["currentModelId"].as_str());

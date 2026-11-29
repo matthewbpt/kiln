@@ -27,7 +27,11 @@ fn invalid(message: String) -> FileError {
 /// Resolves all symlinks (including the final component), canonicalising the deepest
 /// existing ancestor so a link above missing directories cannot escape the roots.
 fn resolve(cwd: &Path, roots: &[PathBuf], request_path: &str) -> Result<PathBuf, FileError> {
-    let outside = || invalid(format!("Path '{request_path}' is outside the session workspace."));
+    let outside = || {
+        invalid(format!(
+            "Path '{request_path}' is outside the session workspace."
+        ))
+    };
     let requested = Path::new(request_path);
     let resolved = if requested.is_absolute() {
         requested.to_path_buf()
@@ -128,13 +132,22 @@ mod tests {
         std::fs::write(cwd.join("a.txt"), "one\ntwo\nthree\nfour").unwrap();
         let roots = [cwd.clone()];
         let read = |params: Value| read_text_file(&params, &cwd, &roots);
-        assert_eq!(read(json!({"path": "a.txt"})).unwrap(), json!({"content": "one\ntwo\nthree\nfour"}));
+        assert_eq!(
+            read(json!({"path": "a.txt"})).unwrap(),
+            json!({"content": "one\ntwo\nthree\nfour"})
+        );
         assert_eq!(
             read(json!({"path": cwd.join("a.txt"), "line": 2, "limit": 2})).unwrap(),
             json!({"content": "two\nthree"})
         );
-        assert_eq!(read(json!({"path": "a.txt", "line": 4})).unwrap(), json!({"content": "four"}));
-        assert_eq!(read(json!({"path": "a.txt", "line": 9})).unwrap(), json!({"content": ""}));
+        assert_eq!(
+            read(json!({"path": "a.txt", "line": 4})).unwrap(),
+            json!({"content": "four"})
+        );
+        assert_eq!(
+            read(json!({"path": "a.txt", "line": 9})).unwrap(),
+            json!({"content": ""})
+        );
         let _ = std::fs::remove_dir_all(cwd);
     }
 
@@ -148,7 +161,12 @@ mod tests {
         std::os::unix::fs::symlink(&other, cwd.join("link")).unwrap();
         let roots = [cwd.clone()];
         let read = |path: &str| read_text_file(&json!({"path": path}), &cwd, &roots);
-        assert_eq!(read(other.join("secret.txt").to_str().unwrap()).unwrap_err().code, INVALID_PARAMS);
+        assert_eq!(
+            read(other.join("secret.txt").to_str().unwrap())
+                .unwrap_err()
+                .code,
+            INVALID_PARAMS
+        );
         assert_eq!(read("../x").unwrap_err().code, INVALID_PARAMS);
         #[cfg(unix)]
         assert_eq!(read("link/secret.txt").unwrap_err().code, INVALID_PARAMS);
