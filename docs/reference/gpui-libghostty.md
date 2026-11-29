@@ -61,7 +61,7 @@ sudo apt install build-essential clang pkg-config cmake \
 ```
 (Fedora: `fontconfig-devel wayland-devel libxkbcommon-x11-devel libxcb-devel vulkan-loader mesa-vulkan-drivers openssl-devel`.)
 A Vulkan-capable driver is needed at runtime, so VMs may need `mesa-vulkan-drivers` (lavapipe).
-I have not built on Linux in this spike. The dep list comes from the crate manifests and zed's script.
+Verified on Linux (Ubuntu 26.04, x86_64, AMD iGPU): the spike builds with zig 0.17.0 (cold build ~3m40s) and runs natively on Wayland and on X11 (XWayland) using the apt list above.
 
 ## 2. libghostty from Rust
 
