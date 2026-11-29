@@ -2,6 +2,8 @@
 //! model catalog types) and the Claude Code adapter. Independent of `t3-protocol`: the
 //! orchestrator maps these events onto wire types.
 
+pub mod acp;
+pub mod antigravity;
 pub mod capabilities;
 pub mod claude;
 pub mod error;
