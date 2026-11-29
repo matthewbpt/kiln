@@ -16,8 +16,8 @@ base64.workspace = true
 rand.workspace = true
 axum.workspace = true
 async-trait.workspace = true
+tokio.workspace = true
 jsonschema.workspace = true
 
 [dev-dependencies]
 reqwest.workspace = true
-tokio.workspace = true

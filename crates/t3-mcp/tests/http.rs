@@ -382,15 +382,22 @@ async fn tools_list_offers_the_upstream_tools_to_a_thread() {
         names,
         [
             "orchestrator_capabilities",
+            "delegate_task",
+            "task_status",
+            "task_cancel",
+            "create_threads",
             "t3_thread_list",
             "t3_thread_read",
+            "t3_thread_update",
             "t3_thread_send",
             "t3_thread_wait",
             "t3_thread_search",
+            "t3_thread_organize",
             "t3_thread_launch",
             "t3_project_list",
             "t3_project_read",
             "t3_environment_read",
+            "t3_worktree_handoff",
             "t3_worktree_status",
             "t3_worktree_list",
         ]
@@ -420,7 +427,10 @@ async fn tools_list_offers_the_upstream_tools_to_a_thread() {
         .iter()
         .find(|t| t["name"] == "t3_worktree_status")
         .unwrap();
-    assert_eq!(status["inputSchema"], json!({"type": "object"}));
+    assert_eq!(
+        status["inputSchema"],
+        json!({"type": "object", "additionalProperties": false})
+    );
 }
 
 #[tokio::test]
@@ -429,8 +439,18 @@ async fn tools_that_act_as_the_thread_are_hidden_from_outside_clients() {
         Harness::start_with(|s| s.with_client_authenticator(std::sync::Arc::new(Outsider))).await;
     let tools = tools_list(&h, OUTSIDE_TOKEN).await;
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names.len(), 11);
-    assert!(!names.contains(&"t3_worktree_status"));
+    for hidden in [
+        "t3_worktree_status",
+        "t3_worktree_handoff",
+        "delegate_task",
+        "task_status",
+        "task_cancel",
+        "create_threads",
+    ] {
+        assert!(!names.contains(&hidden), "{hidden}");
+    }
+    assert!(names.contains(&"t3_thread_organize") && names.contains(&"t3_thread_update"));
+    assert_eq!(names.len(), 13);
 
     // Hidden is absent, not forbidden (as upstream answers).
     let session = h.initialize(OUTSIDE_TOKEN).await;

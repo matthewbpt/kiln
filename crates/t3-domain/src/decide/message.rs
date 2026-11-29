@@ -29,7 +29,7 @@ enum Mode {
     Steer(RunId),
 }
 
-pub(super) fn dispatch(ctx: &mut Ctx, message: &MessageDispatch) -> Result<(), Rejection> {
+pub(crate) fn dispatch(ctx: &mut Ctx, message: &MessageDispatch) -> Result<(), Rejection> {
     reject_unsupported(message)?;
     let thread = &ctx.projection.thread;
     if thread.archived_at.is_some() {
@@ -62,10 +62,6 @@ fn reject_unsupported(message: &MessageDispatch) -> Result<(), Rejection> {
     let unsupported = [
         (message.guest_message_id.is_some(), "guest messages"),
         (message.source_plan_ref.is_some(), "sourcePlanRef"),
-        (
-            message.delegated_completion.is_some(),
-            "delegated completion delivery",
-        ),
         (
             message.restart_continuation_of_run_id.is_some(),
             "restart continuations",

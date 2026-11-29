@@ -90,6 +90,10 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    pub fn ids_mut(&mut self) -> &mut dyn IdSource {
+        &mut *self.ids
+    }
+
     pub fn command_id(&self) -> Option<&CommandId> {
         match &self.origin {
             Origin::Command(id) => Some(id),
@@ -158,6 +162,12 @@ impl<'a> Ctx<'a> {
             effect_types,
             reason,
         });
+    }
+
+    /// Hands over the events emitted so far; the projection keeps them applied. For decisions
+    /// that interleave the events of several threads in one plan.
+    pub fn take_events(&mut self) -> Vec<DomainEvent> {
+        std::mem::take(&mut self.events)
     }
 
     pub fn finish(self) -> Plan {

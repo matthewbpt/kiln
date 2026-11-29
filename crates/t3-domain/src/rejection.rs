@@ -27,6 +27,9 @@ pub enum Rejection {
     BranchChanged(ThreadId),
     #[error("Thread {0} is no longer empty.")]
     ThreadNotEmpty(ThreadId),
+    /// `delegated_task.request` from a run that is over (`parent_not_active` in the MCP tool).
+    #[error("Parent run {0} is not active.")]
+    ParentNotActive(RunId),
     #[error("Run {0} was not found.")]
     RunNotFound(RunId),
     #[error("Run {0} is not interruptible.")]
