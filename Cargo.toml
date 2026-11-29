@@ -10,7 +10,7 @@ license = "MIT"
 [workspace.dependencies]
 # Shared deps are pinned here; crates use `dep.workspace = true`.
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }  # match TS insertion order; GPUI deps enable it anyway
 tokio = { version = "1", features = ["full"] }
 anyhow = "1"
 thiserror = "2"
@@ -43,6 +43,10 @@ serde_urlencoded = "0.7"
 tokio-tungstenite = "0.30"
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
 jsonschema = { version = "0.63", default-features = false }
+# GPUI via GPUI Kit (pinned weekly gpui-pre snapshot + gpui-base + gpui-component). Upgrade on purpose.
+gpui-kit = "=0.11.0"
+# Must match gpui-kit's gpui-pre snapshot; used on Linux to enable Wayland (gpui-kit only forwards x11).
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14" }
 
 [profile.dev.package."*"]
 opt-level = 1

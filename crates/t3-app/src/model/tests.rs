@@ -1,0 +1,595 @@
+use chrono::{DateTime, TimeZone, Utc};
+
+use super::*;
+
+fn t(min: i64) -> DateTime<Utc> {
+    Utc.timestamp_opt(1_790_000_000 + min * 60, 0).unwrap()
+}
+
+fn env(id: &str, kind: EnvironmentKind) -> Environment {
+    Environment {
+        id: EnvironmentId::new(id),
+        label: id.to_string(),
+        kind,
+        connection: ConnectionState::Connected,
+    }
+}
+
+fn project(id: &str, env: &str) -> Project {
+    Project {
+        id: ProjectId::new(id),
+        environment_id: EnvironmentId::new(env),
+        name: id.to_string(),
+        workspace_root: format!("/src/{id}"),
+    }
+}
+
+fn thread(id: &str, project: &str, updated: i64) -> ThreadShell {
+    ThreadShell {
+        id: ThreadId::new(id),
+        project_id: ProjectId::new(project),
+        title: id.to_string(),
+        session: None,
+        has_pending_approval: false,
+        last_error: None,
+        created_at: t(0),
+        updated_at: t(updated),
+        branch: None,
+        worktree_path: None,
+        model: ModelSelection {
+            provider: ProviderKind::Codex,
+            model: "gpt-5.5-codex".into(),
+        },
+        runtime_mode: RuntimeMode::FullAccess,
+        archived: false,
+    }
+}
+
+fn item(id: &str, kind: ItemKind) -> TranscriptItem {
+    TranscriptItem {
+        id: ItemId::new(id),
+        created_at: t(1),
+        kind,
+    }
+}
+
+fn assistant(id: &str, text: &str) -> TranscriptItem {
+    item(
+        id,
+        ItemKind::AssistantMessage {
+            markdown: text.into(),
+            streaming: true,
+        },
+    )
+}
+
+fn approval(id: &str, request: &str) -> TranscriptItem {
+    item(
+        id,
+        ItemKind::Approval {
+            request_id: RequestId::new(request),
+            summary: "Run `cargo test`".into(),
+            detail: String::new(),
+            state: ApprovalState::Pending,
+        },
+    )
+}
+
+/// local env with projects `a` (threads a1 older, a2 newer) and `b` (b1);
+/// remote env with project `r` (r1).
+fn state() -> AppState {
+    let mut s = AppState::default();
+    s.apply(Update::Snapshot(Snapshot {
+        environments: vec![
+            env("remote", EnvironmentKind::Remote),
+            env("local", EnvironmentKind::Local),
+        ],
+        projects: vec![
+            project("a", "local"),
+            project("b", "local"),
+            project("r", "remote"),
+        ],
+        threads: vec![
+            thread("a1", "a", 1),
+            thread("a2", "a", 5),
+            thread("b1", "b", 3),
+            thread("r1", "r", 2),
+        ],
+        transcripts: vec![],
+    }));
+    s
+}
+
+/// (environment, [(project, [thread])]) ids in sidebar order.
+type SidebarIds = Vec<(String, Vec<(String, Vec<String>)>)>;
+
+fn sidebar_ids(s: &AppState) -> SidebarIds {
+    s.sidebar()
+        .into_iter()
+        .map(|e| {
+            (
+                e.environment.id.0.clone(),
+                e.projects
+                    .into_iter()
+                    .map(|p| {
+                        (
+                            p.project.id.0.clone(),
+                            p.threads.iter().map(|t| t.id.0.clone()).collect(),
+                        )
+                    })
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+fn ids(v: &[&str]) -> Vec<String> {
+    v.iter().map(|s| s.to_string()).collect()
+}
+
+// ---- sidebar grouping / ordering -------------------------------------------
+
+#[test]
+fn sidebar_groups_by_environment_local_first_and_orders_threads_newest_first() {
+    let s = state();
+    assert_eq!(
+        sidebar_ids(&s),
+        vec![
+            (
+                "local".into(),
+                vec![("a".into(), ids(&["a2", "a1"])), ("b".into(), ids(&["b1"]))]
+            ),
+            ("remote".into(), vec![("r".into(), ids(&["r1"]))]),
+        ]
+    );
+}
+
+#[test]
+fn thread_update_reorders_and_archived_threads_hide_until_toggled() {
+    let mut s = state();
+    s.apply(Update::ThreadUpserted(thread("a1", "a", 9)));
+    let mut archived = thread("a2", "a", 5);
+    archived.archived = true;
+    s.apply(Update::ThreadUpserted(archived));
+
+    assert_eq!(sidebar_ids(&s)[0].1[0], ("a".into(), ids(&["a1"])));
+    assert_eq!(s.sidebar()[0].projects[0].archived_count, 1);
+
+    s.toggle_show_archived();
+    assert_eq!(sidebar_ids(&s)[0].1[0], ("a".into(), ids(&["a1", "a2"])));
+}
+
+#[test]
+fn collapsed_project_hides_its_threads_from_list_and_navigation() {
+    let mut s = state();
+    s.toggle_project_collapsed(&ProjectId::new("a"));
+    let sidebar = s.sidebar();
+    assert!(sidebar[0].projects[0].collapsed);
+    assert!(sidebar[0].projects[0].threads.is_empty());
+    assert_eq!(
+        s.navigation_order(),
+        vec![ThreadId::new("b1"), ThreadId::new("r1")]
+    );
+}
+
+// ---- selection & navigation -------------------------------------------------
+
+#[test]
+fn select_next_and_previous_walk_the_visible_order_and_clamp() {
+    let mut s = state();
+    // Nothing selected: down picks the first row, up the last.
+    s.select_next();
+    assert_eq!(s.selected(), Some(&ThreadId::new("a2")));
+    s.select_next();
+    s.select_next();
+    s.select_next();
+    assert_eq!(s.selected(), Some(&ThreadId::new("r1")));
+    s.select_next();
+    assert_eq!(s.selected(), Some(&ThreadId::new("r1")));
+    s.select_previous();
+    assert_eq!(s.selected(), Some(&ThreadId::new("b1")));
+
+    let mut s = state();
+    s.select_previous();
+    assert_eq!(s.selected(), Some(&ThreadId::new("r1")));
+}
+
+#[test]
+fn selecting_unknown_thread_is_ignored() {
+    let mut s = state();
+    s.select(&ThreadId::new("a1"));
+    s.select(&ThreadId::new("nope"));
+    assert_eq!(s.selected(), Some(&ThreadId::new("a1")));
+    assert_eq!(s.selected_thread().unwrap().title, "a1");
+}
+
+#[test]
+fn snapshot_without_a_selection_keeps_nothing_selected_and_drops_vanished_selection() {
+    let mut s = state();
+    assert_eq!(s.selected(), None);
+    s.select(&ThreadId::new("b1"));
+    s.apply(Update::Snapshot(Snapshot {
+        environments: vec![env("local", EnvironmentKind::Local)],
+        projects: vec![project("a", "local")],
+        threads: vec![thread("a1", "a", 1)],
+        transcripts: vec![],
+    }));
+    assert_eq!(s.selected(), None);
+}
+
+// ---- status derivation -------------------------------------------------------
+
+#[test]
+fn status_derivation_prefers_approval_then_running_then_error() {
+    let mut th = thread("x", "a", 0);
+    assert_eq!(th.status(), ThreadStatus::Idle);
+    th.session = Some(SessionStatus::Ready);
+    assert_eq!(th.status(), ThreadStatus::Idle);
+    th.session = Some(SessionStatus::Running);
+    assert_eq!(th.status(), ThreadStatus::Running);
+    th.has_pending_approval = true;
+    assert_eq!(th.status(), ThreadStatus::Waiting);
+    th.has_pending_approval = false;
+    th.session = Some(SessionStatus::Error);
+    assert_eq!(th.status(), ThreadStatus::Error);
+    th.session = Some(SessionStatus::Stopped);
+    th.last_error = Some("boom".into());
+    assert_eq!(th.status(), ThreadStatus::Error);
+}
+
+#[test]
+fn optimistic_send_shows_running_until_backend_reports_the_thread() {
+    let mut s = state();
+    s.select(&ThreadId::new("a1"));
+    s.set_draft("hi");
+    s.submit_composer(t(10)).unwrap();
+    assert_eq!(
+        s.thread_status(&ThreadId::new("a1")),
+        Some(ThreadStatus::Running)
+    );
+
+    let mut ready = thread("a1", "a", 11);
+    ready.session = Some(SessionStatus::Ready);
+    s.apply(Update::ThreadUpserted(ready));
+    assert_eq!(
+        s.thread_status(&ThreadId::new("a1")),
+        Some(ThreadStatus::Idle)
+    );
+}
+
+// ---- transcript ----------------------------------------------------------------
+
+#[test]
+fn transcript_items_append_update_by_id_and_stream_deltas() {
+    let mut s = state();
+    let a1 = ThreadId::new("a1");
+    let out = s.apply(Update::ItemUpserted {
+        thread_id: a1.clone(),
+        item: assistant("m1", "Hel"),
+    });
+    assert_eq!(
+        out.transcript_changes,
+        vec![(a1.clone(), TranscriptChange::Inserted(0))]
+    );
+
+    let out = s.apply(Update::AssistantDelta {
+        thread_id: a1.clone(),
+        item_id: ItemId::new("m1"),
+        delta: "lo".into(),
+    });
+    assert_eq!(
+        out.transcript_changes,
+        vec![(a1.clone(), TranscriptChange::Updated(0))]
+    );
+
+    s.apply(Update::ItemUpserted {
+        thread_id: a1.clone(),
+        item: item(
+            "tool",
+            ItemKind::ToolCall {
+                name: "bash".into(),
+                summary: "ls".into(),
+                status: ToolStatus::Running,
+                detail: String::new(),
+            },
+        ),
+    });
+    let out = s.apply(Update::ItemUpserted {
+        thread_id: a1.clone(),
+        item: item(
+            "tool",
+            ItemKind::ToolCall {
+                name: "bash".into(),
+                summary: "ls".into(),
+                status: ToolStatus::Completed,
+                detail: "Cargo.toml".into(),
+            },
+        ),
+    });
+    assert_eq!(
+        out.transcript_changes,
+        vec![(a1.clone(), TranscriptChange::Updated(1))]
+    );
+
+    let items = s.transcript(&a1).items();
+    assert_eq!(items.len(), 2);
+    assert!(
+        matches!(&items[0].kind, ItemKind::AssistantMessage { markdown, .. } if markdown == "Hello")
+    );
+    assert!(matches!(
+        &items[1].kind,
+        ItemKind::ToolCall {
+            status: ToolStatus::Completed,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn delta_for_unknown_item_changes_nothing() {
+    let mut s = state();
+    let out = s.apply(Update::AssistantDelta {
+        thread_id: ThreadId::new("a1"),
+        item_id: ItemId::new("ghost"),
+        delta: "x".into(),
+    });
+    assert!(out.transcript_changes.is_empty());
+    assert!(s.transcript(&ThreadId::new("a1")).items().is_empty());
+}
+
+#[test]
+fn toggling_item_expansion() {
+    let mut s = state();
+    let id = ItemId::new("tool");
+    assert!(!s.is_expanded(&id));
+    s.toggle_item_expanded(&id);
+    assert!(s.is_expanded(&id));
+    s.toggle_item_expanded(&id);
+    assert!(!s.is_expanded(&id));
+}
+
+// ---- approvals -------------------------------------------------------------------
+
+#[test]
+fn pending_approval_marks_thread_waiting_and_resolves_once() {
+    let mut s = state();
+    let a1 = ThreadId::new("a1");
+    s.select(&a1);
+    s.apply(Update::ItemUpserted {
+        thread_id: a1.clone(),
+        item: approval("ap", "req-1"),
+    });
+    assert_eq!(s.thread_status(&a1), Some(ThreadStatus::Waiting));
+    assert_eq!(s.pending_approval().unwrap().id, ItemId::new("ap"));
+
+    let cmd = s.respond_to_approval(&RequestId::new("req-1"), ApprovalDecision::Approve);
+    assert_eq!(
+        cmd,
+        Some(Command::RespondToApproval {
+            thread_id: a1.clone(),
+            request_id: RequestId::new("req-1"),
+            decision: ApprovalDecision::Approve,
+        })
+    );
+    assert!(s.pending_approval().is_none());
+    assert_ne!(s.thread_status(&a1), Some(ThreadStatus::Waiting));
+    // Double-click / second response is a no-op.
+    assert_eq!(
+        s.respond_to_approval(&RequestId::new("req-1"), ApprovalDecision::Deny),
+        None
+    );
+}
+
+#[test]
+fn backend_resolution_of_approval_clears_waiting() {
+    let mut s = state();
+    let a1 = ThreadId::new("a1");
+    s.apply(Update::ItemUpserted {
+        thread_id: a1.clone(),
+        item: approval("ap", "req-1"),
+    });
+    let mut resolved = approval("ap", "req-1");
+    if let ItemKind::Approval { state, .. } = &mut resolved.kind {
+        *state = ApprovalState::Resolved(ApprovalDecision::Deny);
+    }
+    s.apply(Update::ItemUpserted {
+        thread_id: a1.clone(),
+        item: resolved,
+    });
+    assert_eq!(s.thread_status(&a1), Some(ThreadStatus::Idle));
+}
+
+#[test]
+fn shell_update_does_not_resurrect_a_locally_resolved_approval_in_loaded_transcript() {
+    let mut s = state();
+    let a1 = ThreadId::new("a1");
+    s.select(&a1);
+    s.apply(Update::ItemUpserted {
+        thread_id: a1.clone(),
+        item: approval("ap", "req-1"),
+    });
+    s.respond_to_approval(&RequestId::new("req-1"), ApprovalDecision::Approve);
+    // A stale shell still says pending, but the loaded transcript knows better.
+    let mut stale = thread("a1", "a", 2);
+    stale.has_pending_approval = true;
+    s.apply(Update::ThreadUpserted(stale));
+    assert_eq!(s.thread_status(&a1), Some(ThreadStatus::Idle));
+}
+
+// ---- composer state machine ----------------------------------------------------
+
+#[test]
+fn composer_send_requires_selection_and_non_blank_draft() {
+    let mut s = state();
+    assert_eq!(s.composer_action(), ComposerAction::Send { enabled: false });
+    s.set_draft("hello");
+    // No thread selected → nothing to send to.
+    assert_eq!(s.submit_composer(t(10)), None);
+
+    s.select(&ThreadId::new("a1"));
+    s.set_draft("   \n ");
+    assert_eq!(s.composer_action(), ComposerAction::Send { enabled: false });
+    assert_eq!(s.submit_composer(t(10)), None);
+}
+
+#[test]
+fn composer_submit_emits_send_appends_user_message_clears_draft_and_bumps_thread() {
+    let mut s = state();
+    let a1 = ThreadId::new("a1");
+    s.select(&a1);
+    s.set_draft("  fix the bug \n");
+    assert_eq!(s.composer_action(), ComposerAction::Send { enabled: true });
+
+    let cmd = s.submit_composer(t(10)).expect("send");
+    let Command::SendMessage {
+        thread_id,
+        message_id,
+        text,
+        model,
+        runtime_mode,
+    } = cmd
+    else {
+        panic!("expected SendMessage, got {cmd:?}");
+    };
+    assert_eq!(thread_id, a1);
+    assert_eq!(text, "fix the bug");
+    assert_eq!(model.provider, ProviderKind::Codex);
+    assert_eq!(runtime_mode, RuntimeMode::FullAccess);
+
+    assert_eq!(s.draft(), "");
+    let items = s.transcript(&a1).items();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].id, message_id);
+    assert!(matches!(&items[0].kind, ItemKind::UserMessage { text } if text == "fix the bug"));
+    // Bumped to the top of its project.
+    assert_eq!(sidebar_ids(&s)[0].1[0].1, ids(&["a1", "a2"]));
+
+    // Running → the button becomes Stop and Enter does nothing.
+    assert_eq!(s.composer_action(), ComposerAction::Stop);
+    s.set_draft("more");
+    assert_eq!(s.submit_composer(t(11)), None);
+
+    // Backend echo of the optimistic message is deduplicated by id.
+    let out = s.apply(Update::ItemUpserted {
+        thread_id: a1.clone(),
+        item: TranscriptItem {
+            id: message_id,
+            created_at: t(10),
+            kind: ItemKind::UserMessage {
+                text: "fix the bug".into(),
+            },
+        },
+    });
+    assert_eq!(
+        out.transcript_changes,
+        vec![(a1.clone(), TranscriptChange::Updated(0))]
+    );
+}
+
+#[test]
+fn stop_only_when_running() {
+    let mut s = state();
+    let a1 = ThreadId::new("a1");
+    s.select(&a1);
+    assert_eq!(s.stop(), None);
+    let mut running = thread("a1", "a", 3);
+    running.session = Some(SessionStatus::Running);
+    s.apply(Update::ThreadUpserted(running));
+    assert_eq!(s.composer_action(), ComposerAction::Stop);
+    assert_eq!(s.stop(), Some(Command::Stop { thread_id: a1 }));
+}
+
+#[test]
+fn drafts_are_kept_per_thread() {
+    let mut s = state();
+    s.select(&ThreadId::new("a1"));
+    s.set_draft("one");
+    s.select(&ThreadId::new("b1"));
+    assert_eq!(s.draft(), "");
+    s.set_draft("two");
+    s.select(&ThreadId::new("a1"));
+    assert_eq!(s.draft(), "one");
+}
+
+#[test]
+fn composer_model_and_mode_pickers_apply_to_the_next_send() {
+    let mut s = state();
+    s.select(&ThreadId::new("a1"));
+    let claude = ModelSelection {
+        provider: ProviderKind::ClaudeAgent,
+        model: "claude-opus-5-5".into(),
+    };
+    s.set_composer_model(claude.clone());
+    s.set_composer_runtime_mode(RuntimeMode::ApprovalRequired);
+    // A backend shell update must not clobber the user's pick.
+    s.apply(Update::ThreadUpserted(thread("a1", "a", 4)));
+    assert_eq!(s.composer_model(), Some(claude.clone()));
+
+    s.set_draft("go");
+    let Some(Command::SendMessage {
+        model,
+        runtime_mode,
+        ..
+    }) = s.submit_composer(t(10))
+    else {
+        panic!()
+    };
+    assert_eq!(model, claude);
+    assert_eq!(runtime_mode, RuntimeMode::ApprovalRequired);
+}
+
+// ---- new thread --------------------------------------------------------------------
+
+#[test]
+fn new_thread_in_selected_project_is_created_and_selected() {
+    let mut s = state();
+    s.select(&ThreadId::new("b1"));
+    let cmd = s.new_thread(t(20)).expect("create");
+    let Command::CreateThread {
+        thread_id,
+        project_id,
+        ..
+    } = cmd
+    else {
+        panic!()
+    };
+    assert_eq!(project_id, ProjectId::new("b"));
+    assert_eq!(s.selected(), Some(&thread_id));
+    assert_eq!(s.selected_thread().unwrap().title, "New thread");
+    assert_eq!(sidebar_ids(&s)[0].1[1].1[0], thread_id.0);
+}
+
+#[test]
+fn new_thread_without_selection_uses_first_local_project_and_none_without_projects() {
+    let mut s = state();
+    let Some(Command::CreateThread { project_id, .. }) = s.new_thread(t(20)) else {
+        panic!()
+    };
+    assert_eq!(project_id, ProjectId::new("a"));
+
+    let mut empty = AppState::default();
+    assert_eq!(empty.new_thread(t(20)), None);
+}
+
+#[test]
+fn new_thread_expands_a_collapsed_project() {
+    let mut s = state();
+    s.select(&ThreadId::new("a1"));
+    s.toggle_project_collapsed(&ProjectId::new("a"));
+    s.new_thread(t(20)).unwrap();
+    assert!(!s.sidebar()[0].projects[0].collapsed);
+}
+
+#[test]
+fn new_thread_in_a_specific_project_ignores_the_selection() {
+    let mut s = state();
+    s.select(&ThreadId::new("a1"));
+    let Some(Command::CreateThread { project_id, .. }) =
+        s.new_thread_in(&ProjectId::new("r"), t(20))
+    else {
+        panic!()
+    };
+    assert_eq!(project_id, ProjectId::new("r"));
+    assert_eq!(s.selected_thread().unwrap().project_id, ProjectId::new("r"));
+    assert_eq!(s.new_thread_in(&ProjectId::new("nope"), t(20)), None);
+}

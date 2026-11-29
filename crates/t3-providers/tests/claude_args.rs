@@ -67,7 +67,7 @@ fn new_full_access_thread_with_t3_mcp_and_effort() {
             "--tools",
             "default",
             "--mcp-config",
-            r#"{"mcpServers":{"t3-code":{"headers":{"Authorization":"Bearer tok"},"timeout":3900000,"type":"http","url":"http://127.0.0.1:3999/mcp"}}}"#,
+            r#"{"mcpServers":{"t3-code":{"type":"http","url":"http://127.0.0.1:3999/mcp","headers":{"Authorization":"Bearer tok"},"timeout":3900000}}}"#,
             "--permission-mode",
             "bypassPermissions",
             "--allow-dangerously-skip-permissions",
