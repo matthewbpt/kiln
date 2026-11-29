@@ -5,9 +5,10 @@ mod support;
 use serde_json::json;
 use support::*;
 use t3_providers::claude::AUTH_FAILURE_MESSAGE;
-use t3_providers::events::{ApprovalDecision, ProviderEvent, TurnItemKind};
+use t3_providers::events::{ApprovalDecision, ProviderEvent, RequestKind, TurnItemKind};
 use t3_providers::provider::{
-    NativeThread, ProviderAdapter, RuntimeMode, RuntimeRequestResponse, SteerInput, TurnMessage,
+    InteractionMode, NativeThread, ProviderAdapter, RuntimeMode, RuntimePolicy,
+    RuntimeRequestResponse, SteerInput, TurnMessage,
 };
 
 #[tokio::test]
@@ -467,5 +468,109 @@ async fn web_search_and_tool_search_become_typed_tool_items() {
     );
     assert!(lines[lines.len() - 2].starts_with("item assistant_message msg_01Cu2HWhZV3Mp5ukA4H97kP7:text:0 completed: web search fixture complete"));
     assert_eq!(lines.last().unwrap(), "terminal turn-1 completed");
+    session.close().await;
+}
+
+/// Hand-built from the `ClaudeAdapterV2.test.ts` AskUserQuestion / ExitPlanMode cases: no
+/// recorded Claude transcript covers plan mode.
+#[tokio::test]
+async fn plan_mode_questions_withdrawals_and_proposed_plan() {
+    let replay = replay("claude_plan_questions");
+    let input = session_input(
+        NativeThread::Start(replay.native_session_id()),
+        RuntimePolicy {
+            runtime_mode: RuntimeMode::ApprovalRequired,
+            interaction_mode: InteractionMode::Plan,
+        },
+    );
+    let (session, mut events) = adapter(&replay).open_session(input).await.unwrap();
+
+    session
+        .start_turn(turn("turn-1", "msg-1", &replay.prompts()[0]))
+        .await
+        .unwrap();
+    let asked = collect_until(&mut events, is_pending_request).await;
+    let mut answers = serde_json::Map::new();
+    answers.insert(
+        "Choose a deployment target".into(),
+        json!(["Production", "Staging"]),
+    );
+    session
+        .respond_to_runtime_request(RuntimeRequestResponse {
+            request_id: "toolu_question_1".into(),
+            answers: Some(answers),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let rest = collect_turn(&mut events).await;
+
+    let question = asked.iter().find_map(|e| match e {
+        ProviderEvent::RuntimeRequestUpdated { runtime_request } => Some(runtime_request.kind),
+        _ => None,
+    });
+    assert_eq!(question, Some(RequestKind::UserInput));
+    assert_eq!(
+        describe_all(&rest),
+        [
+            "item user_input_request toolu_question_1:request waiting",
+            "request toolu_question_1 user_input resolved",
+            "item user_input_request toolu_question_1:request completed",
+            "item command_execution toolu_bash_1 running: ls deploy/",
+            "request toolu_bash_1 command pending",
+            "item approval_request toolu_bash_1:request waiting: command ls deploy/",
+            // The CLI withdrew the Bash request.
+            "request toolu_bash_1 command cancelled",
+            "item approval_request toolu_bash_1:request cancelled: command ls deploy/",
+            "item proposed_plan toolu_exit_plan_1:plan completed: # Deployment plan\n\nValidate every region before promotion.",
+            "item command_execution toolu_bash_1 completed: ls deploy/",
+            "terminal turn-1 completed",
+        ]
+    );
+    let questions = rest.iter().find_map(|e| match e {
+        ProviderEvent::TurnItemUpdated { turn_item } => match &turn_item.kind {
+            TurnItemKind::UserInputRequest { questions, .. } => Some(questions.clone()),
+            _ => None,
+        },
+        _ => None,
+    });
+    let questions = questions.unwrap();
+    assert_eq!(questions[0].id, "Choose a deployment target");
+    assert_eq!(questions[0].header, "Target");
+    assert!(questions[0].multi_select);
+    assert_eq!(questions[0].options[1].label, "Staging");
+
+    // Leaving plan mode switches Claude's permission mode live.
+    session
+        .apply_runtime_policy(policy(RuntimeMode::ApprovalRequired))
+        .await
+        .unwrap();
+    replay.script.finished().await.unwrap();
+    session.close().await;
+}
+
+#[tokio::test]
+async fn models_come_from_the_initialize_reply() {
+    let replay = replay("simple");
+    let (session, _events) = open(&replay, RuntimeMode::FullAccess).await;
+
+    let models = serde_json::to_value(session.models()).unwrap();
+    // `default` is Claude Code's pointer at its default model and is skipped.
+    assert_eq!(
+        models,
+        json!([
+            {"slug": "opus", "name": "Opus 5.5", "isCustom": false, "capabilities": {"optionDescriptors": [
+                {"type": "select", "id": "effort", "label": "Reasoning", "options": [
+                    {"id": "default", "label": "Default", "isDefault": true},
+                    {"id": "low", "label": "Low"},
+                    {"id": "medium", "label": "Medium"},
+                    {"id": "high", "label": "High"},
+                    {"id": "xhigh", "label": "Extra High"},
+                    {"id": "max", "label": "Max"}
+                ]}
+            ]}},
+            {"slug": "haiku", "name": "Haiku 5.5", "isCustom": false, "capabilities": {"optionDescriptors": []}}
+        ])
+    );
     session.close().await;
 }
