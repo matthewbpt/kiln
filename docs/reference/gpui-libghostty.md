@@ -93,7 +93,8 @@ uses), which needs no Zig and has no FFI. We don't need it: libghostty-vt built 
   `GHOSTTY_SOURCE_DIR`, `GHOSTTY_ZIG_SYSTEM_DIR`, and `ZIG=/path/to/zig`. Cache the Cargo `target/` dir in CI,
   because the Zig build is the slow step.
 
-Linux prerequisites for the VT lib: **Zig 0.17.x** on `PATH`. Use the ziglang.org tarball, `snap install zig --classic --beta`,
+Linux prerequisites for the VT lib: **Zig 0.17.x** on `PATH`. The pinned `vt-1.0.1` sets
+`minimum_zig_version = "0.17.0"`, so the Linux box's 0.17.0 and the Mac's Homebrew 0.17.1 both work. Zig 0.18 is untested. Use the ziglang.org tarball, `snap install zig --classic --beta`,
 or `mise use zig@0.17`, because distro packages are usually too old. Network access is needed on the first build.
 
 ## 3. The spike (`spikes/gpui-terminal/`)
