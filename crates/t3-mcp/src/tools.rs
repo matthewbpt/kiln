@@ -208,8 +208,12 @@ impl Tool {
         caller: &CallerContext,
         arguments: Value,
     ) -> Result<ToolResult, InvalidParams> {
-        let invalid =
-            |reason: String| InvalidParams(format!("Invalid parameters for tool '{}': {reason}", self.name));
+        let invalid = |reason: String| {
+            InvalidParams(format!(
+                "Invalid parameters for tool '{}': {reason}",
+                self.name
+            ))
+        };
         let mut arguments = match arguments {
             Value::Null => Map::new(),
             Value::Object(map) => map,
@@ -256,7 +260,7 @@ impl Tool {
         }
         self.dispatch(api, caller, Value::Object(arguments))
             .await
-            .map_err(|e| invalid(e))
+            .map_err(invalid)
     }
 
     async fn dispatch(
@@ -273,7 +277,8 @@ impl Tool {
         }
         Ok(match self.id {
             ToolId::OrchestratorCapabilities => {
-                api.orchestrator_capabilities(caller, parse(arguments)?).await
+                api.orchestrator_capabilities(caller, parse(arguments)?)
+                    .await
             }
             ToolId::EnvironmentRead => api.environment_read(caller).await,
             ToolId::ProjectList => {
@@ -367,7 +372,11 @@ mod tests {
             ]
         );
         for tool in &registry.tools {
-            assert_eq!(tool.definition["inputSchema"]["type"], "object", "{}", tool.name);
+            assert_eq!(
+                tool.definition["inputSchema"]["type"], "object",
+                "{}",
+                tool.name
+            );
         }
     }
 }

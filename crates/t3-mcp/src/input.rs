@@ -220,10 +220,16 @@ mod tests {
             "delegatedFrom": {"environmentId": "e", "threadId": "t", "title": "p"}
         }))
         .unwrap();
-        assert_eq!(input.model_selection.unwrap().instance_id.as_str(), "claudeAgent");
+        assert_eq!(
+            input.model_selection.unwrap().instance_id.as_str(),
+            "claudeAgent"
+        );
         assert!(matches!(
             input.workspace_strategy,
-            Some(WorkspaceStrategy::Worktree { start_from_origin: Some(true), .. })
+            Some(WorkspaceStrategy::Worktree {
+                start_from_origin: Some(true),
+                ..
+            })
         ));
         assert_eq!(input.runtime_mode, Some(RuntimeMode::Auto));
         assert_eq!(input.delegated_from.unwrap().title, "p");

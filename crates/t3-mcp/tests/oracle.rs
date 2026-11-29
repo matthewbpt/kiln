@@ -39,7 +39,11 @@ struct Reply {
 }
 
 impl Endpoint {
-    async fn send(&self, session: bool, body: Value) -> (reqwest::StatusCode, Option<String>, String) {
+    async fn send(
+        &self,
+        session: bool,
+        body: Value,
+    ) -> (reqwest::StatusCode, Option<String>, String) {
         let mut request = self
             .http
             .post(&self.url)
@@ -62,7 +66,12 @@ impl Endpoint {
     }
 
     async fn start(url: String, token: String) -> Self {
-        let mut endpoint = Endpoint { http: reqwest::Client::new(), url, token, session: None };
+        let mut endpoint = Endpoint {
+            http: reqwest::Client::new(),
+            url,
+            token,
+            session: None,
+        };
         let (status, session, body) = endpoint
             .send(
                 false,
@@ -74,16 +83,25 @@ impl Endpoint {
         assert_eq!(status, 200, "{body}");
         endpoint.session = session;
         endpoint
-            .send(true, json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+            .send(
+                true,
+                json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            )
             .await;
         endpoint
     }
 
     async fn rpc(&self, method: &str, params: Value) -> Reply {
         let (status, _, body) = self
-            .send(true, json!({"jsonrpc": "2.0", "id": 7, "method": method, "params": params}))
+            .send(
+                true,
+                json!({"jsonrpc": "2.0", "id": 7, "method": method, "params": params}),
+            )
             .await;
-        Reply { status: status.as_u16(), body: serde_json::from_str(&body).unwrap_or(Value::String(body)) }
+        Reply {
+            status: status.as_u16(),
+            body: serde_json::from_str(&body).unwrap_or(Value::String(body)),
+        }
     }
 }
 
@@ -100,7 +118,8 @@ async fn tools_list_matches_the_real_server_for_every_tool_we_serve() {
     let theirs = Endpoint::start(url, token).await;
     let (_h, ours) = ours().await;
 
-    let list = |reply: Reply| -> Vec<Value> { reply.body["result"]["tools"].as_array().unwrap().clone() };
+    let list =
+        |reply: Reply| -> Vec<Value> { reply.body["result"]["tools"].as_array().unwrap().clone() };
     let theirs = list(theirs.rpc("tools/list", json!({})).await);
     let ours = list(ours.rpc("tools/list", json!({})).await);
     assert!(!ours.is_empty());
@@ -114,7 +133,10 @@ async fn tools_list_matches_the_real_server_for_every_tool_we_serve() {
             .find(|(_, t)| t["name"] == name)
             .unwrap_or_else(|| panic!("{name} is not advertised upstream"));
         assert_eq!(tool, upstream, "{name} differs from upstream");
-        assert!(index >= last_index, "{name} is listed out of upstream's order");
+        assert!(
+            index >= last_index,
+            "{name} is listed out of upstream's order"
+        );
         last_index = index;
     }
 }
@@ -133,14 +155,38 @@ async fn protocol_replies_match_the_real_server() {
         ("prompts/list", json!({})),
         ("foo/bar", json!({})),
         ("tools/call", json!({"name": "nope", "arguments": {}})),
-        ("tools/call", json!({"name": "t3_worktree_status", "arguments": {}})),
-        ("tools/call", json!({"name": "t3_project_list", "arguments": {"bogus": 1}})),
-        ("tools/call", json!({"name": "t3_project_list", "arguments": [1]})),
-        ("tools/call", json!({"name": "t3_thread_launch", "arguments": {"title": "x"}})),
-        ("tools/call", json!({"name": "t3_thread_wait", "arguments": {"threadId": "nonexistent"}})),
-        ("tools/call", json!({"name": "t3_thread_send", "arguments": {"threadId": "nonexistent", "message": "m"}})),
-        ("tools/call", json!({"name": "t3_project_list", "arguments": {}})),
-        ("tools/call", json!({"name": "t3_project_list", "arguments": {"environmentId": "x"}})),
+        (
+            "tools/call",
+            json!({"name": "t3_worktree_status", "arguments": {}}),
+        ),
+        (
+            "tools/call",
+            json!({"name": "t3_project_list", "arguments": {"bogus": 1}}),
+        ),
+        (
+            "tools/call",
+            json!({"name": "t3_project_list", "arguments": [1]}),
+        ),
+        (
+            "tools/call",
+            json!({"name": "t3_thread_launch", "arguments": {"title": "x"}}),
+        ),
+        (
+            "tools/call",
+            json!({"name": "t3_thread_wait", "arguments": {"threadId": "nonexistent"}}),
+        ),
+        (
+            "tools/call",
+            json!({"name": "t3_thread_send", "arguments": {"threadId": "nonexistent", "message": "m"}}),
+        ),
+        (
+            "tools/call",
+            json!({"name": "t3_project_list", "arguments": {}}),
+        ),
+        (
+            "tools/call",
+            json!({"name": "t3_project_list", "arguments": {"environmentId": "x"}}),
+        ),
     ] {
         let want = theirs.rpc(method, params.clone()).await;
         let got = ours.rpc(method, params.clone()).await;
@@ -160,7 +206,10 @@ async fn http_level_replies_match_the_real_server() {
     let (url, token) = oracle();
     let (h, _) = ours().await;
     let http = reqwest::Client::new();
-    let probe = |base: String, token: Option<String>, method: reqwest::Method, headers: Vec<(&'static str, &'static str)>| {
+    let probe = |base: String,
+                 token: Option<String>,
+                 method: reqwest::Method,
+                 headers: Vec<(&'static str, &'static str)>| {
         let http = http.clone();
         async move {
             let mut request = http.request(method, base);
@@ -172,7 +221,10 @@ async fn http_level_replies_match_the_real_server() {
             }
             let response = request.body("{}").send().await.unwrap();
             let status = response.status().as_u16();
-            let allow = response.headers().get("allow").map(|v| v.to_str().unwrap().to_owned());
+            let allow = response
+                .headers()
+                .get("allow")
+                .map(|v| v.to_str().unwrap().to_owned());
             (status, allow)
         }
     };
@@ -184,13 +236,40 @@ async fn http_level_replies_match_the_real_server() {
         (reqwest::Method::GET, vec![], true),
         (reqwest::Method::PUT, vec![], true),
         (reqwest::Method::OPTIONS, vec![], true),
-        (reqwest::Method::POST, vec![("accept", "application/json, text/event-stream")], true),
-        (reqwest::Method::POST, vec![("content-type", "application/json")], true),
-        (reqwest::Method::POST, vec![("content-type", "application/json"), ("accept", "application/json")], true),
-        (reqwest::Method::POST, vec![("origin", "http://evil.example")], true),
+        (
+            reqwest::Method::POST,
+            vec![("accept", "application/json, text/event-stream")],
+            true,
+        ),
+        (
+            reqwest::Method::POST,
+            vec![("content-type", "application/json")],
+            true,
+        ),
+        (
+            reqwest::Method::POST,
+            vec![
+                ("content-type", "application/json"),
+                ("accept", "application/json"),
+            ],
+            true,
+        ),
+        (
+            reqwest::Method::POST,
+            vec![("origin", "http://evil.example")],
+            true,
+        ),
         (reqwest::Method::POST, json_headers.clone(), false),
-        (reqwest::Method::DELETE, vec![("mcp-session-id", "nope")], true),
-        (reqwest::Method::POST, [json_headers.clone(), vec![("t3-mode-limit", "bogus")]].concat(), true),
+        (
+            reqwest::Method::DELETE,
+            vec![("mcp-session-id", "nope")],
+            true,
+        ),
+        (
+            reqwest::Method::POST,
+            [json_headers.clone(), vec![("t3-mode-limit", "bogus")]].concat(),
+            true,
+        ),
     ] {
         let want = probe(
             url.clone(),

@@ -206,7 +206,11 @@ pub fn mcp_endpoint(addr: std::net::SocketAddr) -> String {
     } else {
         addr.ip()
     };
-    format!("http://{}{}", std::net::SocketAddr::new(ip, addr.port()), crate::MCP_PATH)
+    format!(
+        "http://{}{}",
+        std::net::SocketAddr::new(ip, addr.port()),
+        crate::MCP_PATH
+    )
 }
 
 #[cfg(test)]
@@ -296,16 +300,26 @@ mod tests {
         let issued = tokens.issue(grant("t1", "s1"));
         // The wall clock is stepped back, but the monotonic clock shows 25 hours passed.
         clock.wall.store(1, Ordering::SeqCst);
-        clock
-            .monotonic
-            .store(Duration::from_secs(25 * 3600).as_millis() as u64, Ordering::SeqCst);
+        clock.monotonic.store(
+            Duration::from_secs(25 * 3600).as_millis() as u64,
+            Ordering::SeqCst,
+        );
         assert!(tokens.resolve(&issued.token).is_none());
     }
 
     #[test]
     fn endpoint_uses_loopback_for_an_unspecified_bind() {
-        assert_eq!(mcp_endpoint("0.0.0.0:3774".parse().unwrap()), "http://127.0.0.1:3774/mcp");
-        assert_eq!(mcp_endpoint("[::]:9".parse().unwrap()), "http://[::1]:9/mcp");
-        assert_eq!(mcp_endpoint("192.168.1.2:80".parse().unwrap()), "http://192.168.1.2:80/mcp");
+        assert_eq!(
+            mcp_endpoint("0.0.0.0:3774".parse().unwrap()),
+            "http://127.0.0.1:3774/mcp"
+        );
+        assert_eq!(
+            mcp_endpoint("[::]:9".parse().unwrap()),
+            "http://[::1]:9/mcp"
+        );
+        assert_eq!(
+            mcp_endpoint("192.168.1.2:80".parse().unwrap()),
+            "http://192.168.1.2:80/mcp"
+        );
     }
 }

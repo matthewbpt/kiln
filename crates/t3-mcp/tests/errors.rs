@@ -28,7 +28,14 @@ async fn a_declared_failure_is_an_error_result_whose_text_is_the_failure_json() 
     let h = Harness::start().await;
     let token = h.token();
     let session = h.initialize(&token).await;
-    let body = call_raw(&h, &token, &session, "t3_thread_read", json!({"threadId": "nonexistent"})).await;
+    let body = call_raw(
+        &h,
+        &token,
+        &session,
+        "t3_thread_read",
+        json!({"threadId": "nonexistent"}),
+    )
+    .await;
     assert_eq!(
         body,
         r#"{"jsonrpc":"2.0","id":7,"result":{"content":[{"type":"text","text":"{\"_tag\":\"OrchestratorMcpFailure\",\"code\":\"thread_not_found\",\"message\":\"Thread nonexistent was not found.\"}"}],"isError":true}}"#
@@ -51,7 +58,14 @@ async fn a_success_carries_structured_content_and_its_json_text() {
 async fn an_outside_client_must_name_its_target() {
     let h = Harness::start_with(|s| s.with_client_authenticator(Arc::new(Outsider))).await;
     let session = h.initialize(OUTSIDE_TOKEN).await;
-    let body = call_raw(&h, OUTSIDE_TOKEN, &session, "t3_thread_launch", json!({"title": "x"})).await;
+    let body = call_raw(
+        &h,
+        OUTSIDE_TOKEN,
+        &session,
+        "t3_thread_launch",
+        json!({"title": "x"}),
+    )
+    .await;
     assert_eq!(
         body,
         r#"{"jsonrpc":"2.0","id":7,"result":{"content":[{"type":"text","text":"{\"_tag\":\"OrchestratorMcpFailure\",\"code\":\"target_required\",\"message\":\"Pass projectId: this MCP client is not running inside a T3 thread.\"}"}],"isError":true}}"#
@@ -76,7 +90,9 @@ async fn malformed_calls_are_jsonrpc_invalid_params_not_tool_results() {
     );
     assert_eq!(
         call_raw(&h, &token, &session, "t3_project_list", json!({"bogus": 1})).await,
-        expect("Invalid parameters for tool 't3_project_list': Unknown argument \"bogus\". Accepted arguments: environmentId, cursor, limit.")
+        expect(
+            "Invalid parameters for tool 't3_project_list': Unknown argument \"bogus\". Accepted arguments: environmentId, cursor, limit."
+        )
     );
     assert_eq!(
         call_raw(&h, &token, &session, "t3_project_list", json!([1])).await,
@@ -92,7 +108,12 @@ async fn malformed_calls_are_jsonrpc_invalid_params_not_tool_results() {
     assert_eq!(nameless, expect("Invalid method parameters"));
     // No `arguments` at all is the same as `{}`.
     let no_arguments = h
-        .rpc(&token, &session, "tools/call", json!({"name": "t3_project_list"}))
+        .rpc(
+            &token,
+            &session,
+            "tools/call",
+            json!({"name": "t3_project_list"}),
+        )
         .await
         .text()
         .await
@@ -111,10 +132,19 @@ async fn schema_violations_name_the_tool_and_the_argument() {
         ("t3_thread_read", json!({}), "threadId"),
         ("t3_thread_list", json!({"limit": "x"}), "limit"),
         ("t3_project_list", json!({"limit": 0}), "limit"),
-        ("t3_thread_search", json!({"query": "x", "limit": 51}), "limit"),
-        ("t3_thread_send", json!({"threadId": "t", "message": "m", "mode": "later"}), "mode"),
+        (
+            "t3_thread_search",
+            json!({"query": "x", "limit": 51}),
+            "limit",
+        ),
+        (
+            "t3_thread_send",
+            json!({"threadId": "t", "message": "m", "mode": "later"}),
+            "mode",
+        ),
     ] {
-        let body: Value = serde_json::from_str(&call_raw(&h, &token, &session, tool, arguments).await).unwrap();
+        let body: Value =
+            serde_json::from_str(&call_raw(&h, &token, &session, tool, arguments).await).unwrap();
         assert_eq!(body["error"]["code"], -32602, "{tool}");
         let message = body["error"]["message"].as_str().unwrap();
         assert!(
@@ -123,7 +153,10 @@ async fn schema_violations_name_the_tool_and_the_argument() {
         );
         assert!(message.contains(argument), "{message}");
     }
-    assert!(h.api.calls().is_empty(), "invalid calls never reach the API");
+    assert!(
+        h.api.calls().is_empty(),
+        "invalid calls never reach the API"
+    );
 }
 
 #[tokio::test]

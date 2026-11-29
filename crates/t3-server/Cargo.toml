@@ -33,6 +33,7 @@ qrcode.workspace = true
 serde_urlencoded.workspace = true
 
 [dev-dependencies]
+t3-mcp = { path = "../t3-mcp" }
 tempfile.workspace = true
 tokio-tungstenite.workspace = true
 reqwest.workspace = true

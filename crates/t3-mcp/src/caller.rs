@@ -147,7 +147,15 @@ mod tests {
             Modes::parse_limit(" approval-required/plan "),
             Some(modes(RuntimeMode::ApprovalRequired, InteractionMode::Plan))
         );
-        for bad in ["", "auto", "auto/", "/default", "auto/default/x", "bogus", "bogus/default"] {
+        for bad in [
+            "",
+            "auto",
+            "auto/",
+            "/default",
+            "auto/default/x",
+            "bogus",
+            "bogus/default",
+        ] {
             assert_eq!(Modes::parse_limit(bad), None, "{bad:?}");
         }
     }

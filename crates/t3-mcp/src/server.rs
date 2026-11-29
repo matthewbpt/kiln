@@ -165,7 +165,7 @@ impl Inner {
         }
         let caller = match self.authenticate(&headers) {
             Ok(caller) => caller,
-            Err(response) => return response,
+            Err(response) => return *response,
         };
         match method {
             Method::POST => self.post(&headers, &body, &caller).await,
@@ -180,7 +180,7 @@ impl Inner {
         }
     }
 
-    fn authenticate(&self, headers: &HeaderMap) -> Result<CallerContext, Response> {
+    fn authenticate(&self, headers: &HeaderMap) -> Result<CallerContext, Box<Response>> {
         let token = bearer_token(headers).unwrap_or("");
         let caller = self.tokens.resolve(token).or_else(|| {
             let clients = self.clients.as_ref()?;
@@ -200,19 +200,19 @@ impl Inner {
                 },
                 "rejected MCP request with an unusable credential"
             );
-            return Err(self.unauthorized(headers, token));
+            return Err(Box::new(self.unauthorized(headers, token)));
         };
         // `T3-Mode-Limit` caps this request's modes. It can only narrow. Upstream reads it for
         // outside clients only; applying it to provider tokens too is a harmless extension.
         if let Some(value) = headers.get(MODE_LIMIT_HEADER) {
             let Some(limit) = value.to_str().ok().and_then(Modes::parse_limit) else {
-                return Err(no_store(json_response(
+                return Err(Box::new(no_store(json_response(
                     StatusCode::BAD_REQUEST,
                     json!({
                         "error": "invalid_mode_limit",
                         "message": "T3-Mode-Limit must be <runtimeMode>/<interactionMode>, e.g. auto/default.",
                     }),
-                )));
+                ))));
             };
             caller.limits = caller.limits.narrowed_to(limit);
         }
@@ -222,8 +222,7 @@ impl Inner {
     fn unauthorized(&self, headers: &HeaderMap, token: &str) -> Response {
         let offer_oauth = self.clients.is_some() && !looks_like_provider_token(token);
         let mut parts = Vec::new();
-        if offer_oauth && let Some(host) = headers.get(header::HOST).and_then(|h| h.to_str().ok())
-        {
+        if offer_oauth && let Some(host) = headers.get(header::HOST).and_then(|h| h.to_str().ok()) {
             parts.push(format!(
                 "resource_metadata=\"http://{host}/.well-known/oauth-protected-resource/mcp\""
             ));
@@ -244,7 +243,9 @@ impl Inner {
             }),
         ));
         if let Ok(value) = HeaderValue::from_str(&challenge) {
-            response.headers_mut().insert(header::WWW_AUTHENTICATE, value);
+            response
+                .headers_mut()
+                .insert(header::WWW_AUTHENTICATE, value);
         }
         response
     }

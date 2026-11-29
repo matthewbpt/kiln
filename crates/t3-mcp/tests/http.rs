@@ -97,9 +97,7 @@ async fn idle_token_expires_after_24_hours_and_use_keeps_it_alive() {
     let h = Harness::start().await;
     let token = h.token();
     let session = h.initialize(&token).await;
-    let ping = || async {
-        h.rpc(&token, &session, "ping", json!({})).await.status()
-    };
+    let ping = || async { h.rpc(&token, &session, "ping", json!({})).await.status() };
     // Each use refreshes the idle clock, so 23 h gaps never expire the token.
     h.clock.advance(Duration::from_secs(23 * 3600));
     assert_eq!(ping().await, 200);
@@ -116,7 +114,11 @@ async fn idle_token_expires_after_24_hours_and_use_keeps_it_alive() {
     h.tokens.revoke_thread(&"thr-1".into());
     assert_eq!(ping().await, 401);
     h.tokens.touch_thread(&"thr-1".into());
-    assert_eq!(ping().await, 401, "touch does not resurrect a revoked token");
+    assert_eq!(
+        ping().await,
+        401,
+        "touch does not resurrect a revoked token"
+    );
 }
 
 #[tokio::test]
@@ -164,8 +166,14 @@ async fn delete_ends_the_session() {
     let ended = delete(Some(session.clone()), Some(token.clone())).await;
     assert_eq!(ended.status(), 204);
     // The ended session is gone for requests and for a second DELETE.
-    assert_eq!(h.rpc(&token, &session, "ping", json!({})).await.status(), 404);
-    assert_eq!(delete(Some(session), Some(token.clone())).await.status(), 404);
+    assert_eq!(
+        h.rpc(&token, &session, "ping", json!({})).await.status(),
+        404
+    );
+    assert_eq!(
+        delete(Some(session), Some(token.clone())).await.status(),
+        404
+    );
     // Unknown sessions are 404 too.
     assert_eq!(delete(Some("nope".into()), Some(token)).await.status(), 404);
 }
@@ -232,7 +240,9 @@ async fn envelope_errors_match_upstream() {
                "error": {"code": -32700, "message": "Parse error", "_tag": "ParseError"}})
     );
 
-    let batch = post(r#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#).await.unwrap();
+    let batch = post(r#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#)
+        .await
+        .unwrap();
     assert_eq!(batch.status(), 400, "batches ended with 2025-06-18");
 
     let invalid = post(r#"{"id":8,"method":"ping"}"#).await.unwrap();
@@ -253,7 +263,9 @@ async fn envelope_errors_match_upstream() {
         assert!(accepted.bytes().await.unwrap().is_empty());
     }
 
-    let unknown = post(r#"{"jsonrpc":"2.0","id":3,"method":"foo/bar"}"#).await.unwrap();
+    let unknown = post(r#"{"jsonrpc":"2.0","id":3,"method":"foo/bar"}"#)
+        .await
+        .unwrap();
     assert_eq!(
         unknown.json::<Value>().await.unwrap(),
         json!({"jsonrpc": "2.0", "id": 3,
@@ -334,9 +346,17 @@ async fn small_methods_answer_like_upstream() {
         ("prompts/list", json!({}), json!({"prompts": []})),
     ] {
         let response = h.rpc(&token, &session, method, params).await;
-        assert_eq!(response.headers()["mcp-protocol-version"], PROTOCOL, "{method}");
+        assert_eq!(
+            response.headers()["mcp-protocol-version"],
+            PROTOCOL,
+            "{method}"
+        );
         let body: Value = response.json().await.unwrap();
-        assert_eq!(body, json!({"jsonrpc": "2.0", "id": 7, "result": result}), "{method}");
+        assert_eq!(
+            body,
+            json!({"jsonrpc": "2.0", "id": 7, "result": result}),
+            "{method}"
+        );
     }
 }
 
@@ -375,7 +395,10 @@ async fn tools_list_offers_the_upstream_tools_to_a_thread() {
             "t3_worktree_list",
         ]
     );
-    let wait = tools.iter().find(|t| t["name"] == "t3_thread_wait").unwrap();
+    let wait = tools
+        .iter()
+        .find(|t| t["name"] == "t3_thread_wait")
+        .unwrap();
     // Copied from `t3 serve` 0.1.13.
     assert_eq!(
         wait["description"],
@@ -383,21 +406,27 @@ async fn tools_list_offers_the_upstream_tools_to_a_thread() {
     );
     assert_eq!(wait["title"], "Wait for a T3 thread");
     assert_eq!(wait["inputSchema"]["required"], json!(["threadId"]));
-    assert_eq!(wait["inputSchema"]["properties"]["timeoutMs"], json!({"type": "number"}));
+    assert_eq!(
+        wait["inputSchema"]["properties"]["timeoutMs"],
+        json!({"type": "number"})
+    );
     assert_eq!(
         wait["annotations"],
         json!({"title": "Wait for a T3 thread", "readOnlyHint": true, "destructiveHint": false,
                "idempotentHint": true, "openWorldHint": true})
     );
     // A tool without parameters still advertises a top-level object schema.
-    let status = tools.iter().find(|t| t["name"] == "t3_worktree_status").unwrap();
+    let status = tools
+        .iter()
+        .find(|t| t["name"] == "t3_worktree_status")
+        .unwrap();
     assert_eq!(status["inputSchema"], json!({"type": "object"}));
 }
 
 #[tokio::test]
 async fn tools_that_act_as_the_thread_are_hidden_from_outside_clients() {
-    let h = Harness::start_with(|s| s.with_client_authenticator(std::sync::Arc::new(Outsider)))
-        .await;
+    let h =
+        Harness::start_with(|s| s.with_client_authenticator(std::sync::Arc::new(Outsider))).await;
     let tools = tools_list(&h, OUTSIDE_TOKEN).await;
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(names.len(), 11);
@@ -405,7 +434,9 @@ async fn tools_that_act_as_the_thread_are_hidden_from_outside_clients() {
 
     // Hidden is absent, not forbidden (as upstream answers).
     let session = h.initialize(OUTSIDE_TOKEN).await;
-    let body = h.call(OUTSIDE_TOKEN, &session, "t3_worktree_status", json!({})).await;
+    let body = h
+        .call(OUTSIDE_TOKEN, &session, "t3_worktree_status", json!({}))
+        .await;
     assert_eq!(
         body["error"],
         json!({"code": -32602, "message": "Tool 't3_worktree_status' not found"})
@@ -414,8 +445,8 @@ async fn tools_that_act_as_the_thread_are_hidden_from_outside_clients() {
 
 #[tokio::test]
 async fn oauth_hint_is_offered_only_when_an_authenticator_exists() {
-    let h = Harness::start_with(|s| s.with_client_authenticator(std::sync::Arc::new(Outsider)))
-        .await;
+    let h =
+        Harness::start_with(|s| s.with_client_authenticator(std::sync::Arc::new(Outsider))).await;
     let host = h.base.trim_start_matches("http://").to_owned();
     let challenge = |token: Option<&'static str>| {
         let mut request = h
@@ -434,16 +465,18 @@ async fn oauth_hint_is_offered_only_when_an_authenticator_exists() {
                 .to_owned()
         }
     };
-    let hint = format!(
-        r#"resource_metadata="http://{host}/.well-known/oauth-protected-resource/mcp""#
-    );
+    let hint =
+        format!(r#"resource_metadata="http://{host}/.well-known/oauth-protected-resource/mcp""#);
     assert_eq!(challenge(None).await, format!("Bearer {hint}"));
     assert_eq!(
         challenge(Some("a.b")).await,
         format!(r#"Bearer {hint}, error="invalid_token""#)
     );
     // A token shaped like a provider token never starts a browser flow.
-    assert_eq!(challenge(Some("abc")).await, r#"Bearer error="invalid_token""#);
+    assert_eq!(
+        challenge(Some("abc")).await,
+        r#"Bearer error="invalid_token""#
+    );
 }
 
 // --- tools/call ---------------------------------------------------------------------------
@@ -454,7 +487,12 @@ async fn tools_call_dispatches_to_the_api_with_the_callers_context() {
     let token = h.token();
     let session = h.initialize(&token).await;
     let body = h
-        .call(&token, &session, "t3_thread_list", json!({"limit": 500, "titleContains": "x"}))
+        .call(
+            &token,
+            &session,
+            "t3_thread_list",
+            json!({"limit": 500, "titleContains": "x"}),
+        )
         .await;
 
     let result = &body["result"];
@@ -483,20 +521,34 @@ async fn environment_id_is_routing_and_never_reaches_the_handler() {
     let token = h.token();
     let session = h.initialize(&token).await;
     let own = h
-        .call(&token, &session, "t3_project_list", json!({"environmentId": ENVIRONMENT_ID}))
+        .call(
+            &token,
+            &session,
+            "t3_project_list",
+            json!({"environmentId": ENVIRONMENT_ID}),
+        )
         .await;
     assert_eq!(own["result"]["isError"], false);
     assert!(h.api.last_call().input.get("environmentId").is_none());
 
     let before = h.api.calls().len();
     let other = h
-        .call(&token, &session, "t3_project_list", json!({"environmentId": "someone-else"}))
+        .call(
+            &token,
+            &session,
+            "t3_project_list",
+            json!({"environmentId": "someone-else"}),
+        )
         .await;
     assert_eq!(other["result"]["isError"], true);
     let failure: Value =
         serde_json::from_str(other["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(failure["code"], "capability_denied");
-    assert_eq!(h.api.calls().len(), before, "a remote target never runs locally");
+    assert_eq!(
+        h.api.calls().len(),
+        before,
+        "a remote target never runs locally"
+    );
 }
 
 #[tokio::test]
@@ -513,7 +565,7 @@ async fn thread_wait_timeout_is_defaulted_and_capped() {
         h.call(&token, &session, "t3_thread_wait", arguments).await;
         let timeout = &h.api.last_call().input["timeout"];
         let total_ms = timeout["secs"].as_u64().unwrap() * 1000
-            + u64::from(timeout["nanos"].as_u64().unwrap() / 1_000_000);
+            + timeout["nanos"].as_u64().unwrap() / 1_000_000;
         assert_eq!(total_ms, expected_ms);
     }
 }
@@ -538,7 +590,12 @@ async fn thread_launch_resolves_modes_against_the_callers_limits() {
 
     // Nothing requested: inherit the caller's.
     let inherited = h
-        .call(&token, &session, "t3_thread_launch", json!({"title": "child"}))
+        .call(
+            &token,
+            &session,
+            "t3_thread_launch",
+            json!({"title": "child"}),
+        )
         .await;
     assert_eq!(inherited["result"]["isError"], false);
     let modes = h.api.last_call().modes.unwrap();
@@ -560,7 +617,12 @@ async fn thread_launch_resolves_modes_against_the_callers_limits() {
     // Broader is refused before the API is called.
     let before = h.api.calls().len();
     let denied = h
-        .call(&token, &session, "t3_thread_launch", json!({"title": "c", "runtimeMode": "full-access"}))
+        .call(
+            &token,
+            &session,
+            "t3_thread_launch",
+            json!({"title": "c", "runtimeMode": "full-access"}),
+        )
         .await;
     assert_eq!(denied["result"]["isError"], true);
     let failure: Value =
@@ -604,7 +666,10 @@ async fn mode_limit_header_narrows_and_never_widens() {
 
     // The header applies to one request, not the session.
     h.call(&token, &session, "t3_project_list", json!({})).await;
-    assert_eq!(h.api.last_call().caller.limits.runtime_mode, RuntimeMode::Auto);
+    assert_eq!(
+        h.api.last_call().caller.limits.runtime_mode,
+        RuntimeMode::Auto
+    );
 
     // A malformed value is a 400 with upstream's body, even before the session is checked.
     let malformed = h
@@ -641,13 +706,23 @@ async fn thread_send_refuses_a_target_above_the_callers_modes() {
     ));
 
     let ok = h
-        .call(&token, &session, "t3_thread_send", json!({"threadId": "low", "message": "hi"}))
+        .call(
+            &token,
+            &session,
+            "t3_thread_send",
+            json!({"threadId": "low", "message": "hi"}),
+        )
         .await;
     assert_eq!(ok["result"]["isError"], false);
     assert_eq!(ok["result"]["structuredContent"]["delivery"], "started");
 
     let denied = h
-        .call(&token, &session, "t3_thread_send", json!({"threadId": "high", "message": "hi"}))
+        .call(
+            &token,
+            &session,
+            "t3_thread_send",
+            json!({"threadId": "high", "message": "hi"}),
+        )
         .await;
     let failure: Value =
         serde_json::from_str(denied["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
@@ -665,10 +740,18 @@ async fn capabilities_gate_tools() {
     let failure = |body: Value| -> Value {
         serde_json::from_str(body["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
     };
-    let worktrees = h.call(&token, &session, "t3_worktree_list", json!({})).await;
-    assert_eq!(failure(worktrees)["message"], "This credential cannot inspect worktrees.");
+    let worktrees = h
+        .call(&token, &session, "t3_worktree_list", json!({}))
+        .await;
+    assert_eq!(
+        failure(worktrees)["message"],
+        "This credential cannot inspect worktrees."
+    );
     let threads = h.call(&token, &session, "t3_thread_list", json!({})).await;
-    assert_eq!(failure(threads)["message"], "This credential cannot control threads.");
+    assert_eq!(
+        failure(threads)["message"],
+        "This credential cannot control threads."
+    );
     assert!(h.api.calls().is_empty());
     // Tools without a capability requirement still work.
     let projects = h.call(&token, &session, "t3_project_list", json!({})).await;
@@ -686,7 +769,10 @@ async fn every_tool_result_matches_its_upstream_output_schema() {
         ("orchestrator_capabilities", json!({})),
         ("t3_thread_list", json!({"allProjects": true})),
         ("t3_thread_read", json!({"threadId": "thr-2"})),
-        ("t3_thread_send", json!({"threadId": "thr-2", "message": "hi"})),
+        (
+            "t3_thread_send",
+            json!({"threadId": "thr-2", "message": "hi"}),
+        ),
         ("t3_thread_wait", json!({"threadId": "thr-2"})),
         ("t3_thread_launch", json!({"title": "t", "message": "go"})),
         ("t3_project_list", json!({})),
