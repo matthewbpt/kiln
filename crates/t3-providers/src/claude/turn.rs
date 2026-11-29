@@ -869,6 +869,7 @@ fn user_input_questions(input: &Value) -> Vec<UserInputQuestion> {
                     Some(UserInputOption {
                         label,
                         description,
+                        value: None,
                         preview: o["preview"].as_str().map(String::from),
                     })
                 })
@@ -879,6 +880,8 @@ fn user_input_questions(input: &Value) -> Vec<UserInputQuestion> {
                 question,
                 options,
                 multi_select: q["multiSelect"] == true,
+                allow_custom_answer: None,
+                required: None,
             })
         })
         .collect()

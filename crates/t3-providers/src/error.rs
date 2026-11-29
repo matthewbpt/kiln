@@ -14,6 +14,9 @@ pub enum ProviderError {
     UnknownRuntimeRequest(String),
     #[error("failed to start the provider process: {0}")]
     Spawn(String),
+    /// The provider is installed but not signed in (`requiresSignIn` in the TS adapters).
+    #[error("{0}")]
+    SignInRequired(String),
     #[error("provider protocol error: {0}")]
     Protocol(String),
     #[error("the provider session has closed")]

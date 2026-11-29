@@ -7,7 +7,8 @@
 //! cursor reaches an expectation, which blocks until the adapter writes a matching frame.
 //!
 //! Matching is exact JSON equality, except that the string `"<any>"` in an expected frame
-//! matches any value and `"<optional>"` matches any value or an absent key.
+//! matches any value, `"<optional>"` matches any value or an absent key, and a string that
+//! merely contains `<any>` matches any text in its place (`"a<any>b"`).
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -115,6 +116,9 @@ fn replace_workspace(value: &mut Value, workspace: &str) {
 
 pub type LaunchCheck = Box<dyn Fn(&LaunchSpec) -> std::result::Result<(), String> + Send + Sync>;
 pub type AutoReply = Box<dyn Fn(&Value) -> Option<Value> + Send + Sync>;
+/// Rewrites a recorded inbound frame just before it is emitted (e.g. fills in the id of the
+/// request it answers).
+pub type EmitTransform = Box<dyn Fn(Value) -> Value + Send + Sync>;
 
 /// A provider-neutral replay step over raw wire frames.
 pub enum ReplayStep {
@@ -143,6 +147,7 @@ pub struct ReplayScript {
     state: Arc<Mutex<ReplayState>>,
     progress: watch::Sender<usize>,
     auto_reply: Arc<AutoReply>,
+    emit_transform: Option<Arc<EmitTransform>>,
 }
 
 struct ReplayState {
@@ -167,7 +172,13 @@ impl ReplayScript {
             })),
             progress: watch::channel(0).0,
             auto_reply: Arc::new(auto_reply),
+            emit_transform: None,
         }
+    }
+
+    pub fn with_emit_transform(mut self, transform: EmitTransform) -> Self {
+        self.emit_transform = Some(Arc::new(transform));
+        self
     }
 
     /// Every frame the adapter wrote, in order, across all launches.
@@ -267,6 +278,10 @@ impl ReplayScript {
             };
             match next {
                 Some(Next::Emit(frame, after_ms)) => {
+                    let frame = match &self.emit_transform {
+                        Some(transform) => transform(frame),
+                        None => frame,
+                    };
                     if after_ms > 0 {
                         tokio::time::sleep(Duration::from_millis(after_ms)).await;
                     }
@@ -393,6 +408,7 @@ impl Launcher for ReplayScript {
 pub fn frame_matches(expected: &Value, actual: &Value) -> bool {
     match (expected, actual) {
         (Value::String(s), _) if s == "<any>" || s == "<optional>" => true,
+        (Value::String(e), Value::String(a)) if e.contains("<any>") => text_matches(e, a),
         (Value::Object(e), Value::Object(a)) => {
             e.iter().all(|(key, ev)| match a.get(key) {
                 Some(av) => frame_matches(ev, av),
@@ -404,6 +420,26 @@ pub fn frame_matches(expected: &Value, actual: &Value) -> bool {
         }
         _ => expected == actual,
     }
+}
+
+/// `a<any>b<any>c` matches `a…b…c`: the first literal part is a prefix, the last a suffix,
+/// the others appear in order in between.
+fn text_matches(expected: &str, actual: &str) -> bool {
+    let parts: Vec<&str> = expected.split("<any>").collect();
+    let (first, rest) = parts.split_first().expect("split yields a part");
+    let Some(mut remaining) = actual.strip_prefix(first) else {
+        return false;
+    };
+    let Some((last, middle)) = rest.split_last() else {
+        return remaining.is_empty();
+    };
+    for part in middle {
+        match remaining.find(part) {
+            Some(index) => remaining = &remaining[index + part.len()..],
+            None => return false,
+        }
+    }
+    remaining.ends_with(last)
 }
 
 fn fill_request_id(mut frame: Value, request_id: &Value) -> Value {
@@ -423,6 +459,19 @@ fn fill_request_id(mut frame: Value, request_id: &Value) -> Value {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_wildcard_inside_text_matches_anything_between_the_literal_parts() {
+        let expected = json!({"text": "<head>\n<any>\n</head>\n\nask: hi"});
+        assert!(frame_matches(
+            &expected,
+            &json!({"text": "<head>\nlots\nof stuff\n</head>\n\nask: hi"})
+        ));
+        assert!(!frame_matches(
+            &expected,
+            &json!({"text": "<head>\nx\n</head>\n\nask: bye"})
+        ));
+    }
 
     #[test]
     fn wildcards_match_any_value_and_optional_keys() {

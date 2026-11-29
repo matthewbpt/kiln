@@ -283,6 +283,10 @@ pub struct UserInputQuestion {
     pub question: String,
     pub options: Vec<UserInputOption>,
     pub multi_select: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_custom_answer: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub required: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -290,6 +294,9 @@ pub struct UserInputQuestion {
 pub struct UserInputOption {
     pub label: String,
     pub description: String,
+    /// The value an answer carries when it differs from the label.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preview: Option<String>,
 }

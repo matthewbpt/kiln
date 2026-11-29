@@ -819,12 +819,15 @@ impl ActiveTurn {
                                                 ),
                                                 label,
                                                 preview: None,
+                                                value: None,
                                             }
                                         })
                                         .collect()
                                 })
                                 .unwrap_or_default(),
                             multi_select: false,
+                            allow_custom_answer: None,
+                            required: None,
                         }
                     })
                     .collect()

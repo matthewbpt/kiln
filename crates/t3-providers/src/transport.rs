@@ -55,6 +55,11 @@ impl Transport {
         (self.diagnostics)()
     }
 
+    /// Replaces the diagnostics source (for wrappers that proxy another transport).
+    pub fn set_diagnostics(&mut self, diagnostics: Arc<dyn Fn() -> Option<String> + Send + Sync>) {
+        self.diagnostics = diagnostics;
+    }
+
     /// Splits the connection so a reader task can own the frames while something else keeps
     /// the process alive and its diagnostics reachable.
     pub fn into_parts(self) -> (mpsc::Sender<Value>, mpsc::Receiver<Value>, TransportHandle) {

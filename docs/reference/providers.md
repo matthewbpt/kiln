@@ -559,6 +559,38 @@ Antigravity-specific quirks live in `apps/server/src/provider/acp/Antigravity*.t
   no `acp` subcommand.** `agy acp --help` prints the generic usage, so `acp` is hidden or missing in
   1.4.0 (**UNVERIFIED**). Test against a managed >= 1.5 build.
 
+### 4.1a Verified against `agy` 1.5.19 / `agy acp` 1.5.20 (2026-11-29)
+
+Recorded live by `crates/t3-providers/examples/acp_record.rs` (transcripts in
+`crates/t3-providers/tests/fixtures/antigravity/`); this corrects the 1.4.0 notes above.
+
+- `agy --version` prints `1.5.19`; **`agy acp` exists** (`agy acp --help` lists `--gemini-dir`,
+  `--app-data-dir`, `--login`, `--add-dir`, `--dangerously-skip-permissions`, …). The ACP server
+  reports `agentInfo {name: "Antigravity ACP Server", version: "1.5.20"}`. Invocation used:
+  `agy acp --app-data-dir antigravity-acp` (T3 also passes `--gemini-dir <profile>`; omitted here
+  so agy uses `~/.gemini`, where its sign-in lives).
+- `initialize` takes the "negotiating" request the TS client sends: `protocolVersion: 2`, v2
+  `info`/`capabilities` **and** v1 `clientCapabilities`/`clientInfo`. The answer is v1-shaped
+  (`protocolVersion: 1`, `agentInfo`, `agentCapabilities`). It has **no `mcpCapabilities`** (the
+  1.1.1 fixture had `http`/`sse`), but it accepts `type: "http"` servers in `session/new` and
+  connects to them at once (`POST <url>` with the `Authorization` header, first call `server/discover`,
+  then `GET /.well-known/oauth-protected-resource`), so the Rust adapter injects HTTP regardless of
+  the missing advertisement. `_meta.antigravity.systemPrompt.append: true` is advertised.
+- `authenticate {methodId: "oauth-personal"}` answers `{_meta.antigravity.tier}`.
+- `session/new` returns `models {availableModels, currentModelId}` (legacy ids with the thinking
+  level baked in, e.g. `gemini-3.8-flash-low`), `modes {default, accept-edits, auto, plan}` and
+  `configOptions` `model` (family ids, e.g. `gemini-3.8-flash`), `thought_level` and `mode`. Setting a
+  legacy id through `session/set_config_option {configId: "model"}` works and the agent answers with
+  the family id and a new `thought_level`. The agent then emits a `config_option_update`,
+  `available_commands_update` (every installed skill: huge; the recorder trims it) and
+  `usage_update {used, size}`.
+- Tool calls arrive as `tool_call` (`status: in_progress`, `kind: execute`, `rawInput.CommandLine`),
+  a `tool_call_update` `pending`, then `session/request_permission {toolCall, options: [allow
+  (allow_once), deny (reject_once)]}` (no `allow_always` for commands); `content[]` carries the output
+  and `rawOutput {exit_code, output}`. The `session/prompt` response carries `usage {inputTokens, …}`.
+- `session/cancel` is answered by the prompt response `stopReason: "cancelled"`.
+- `session/resume {sessionId, cwd, mcpServers}` works across processes with no history replay.
+
 ### 4.2 ACP methods used
 
 `effect-acp` is generated from `agentclientprotocol/agent-client-protocol` release
