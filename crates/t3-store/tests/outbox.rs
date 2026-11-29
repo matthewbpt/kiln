@@ -5,8 +5,8 @@ mod common;
 use chrono::Duration;
 use serde_json::json;
 use t3_store::{
-    Clock, CommandReceipt, Commit, EffectCancel, EffectStatus, MAX_ATTEMPTS, NewEffect,
-    REPLAY_SAFE_EFFECT_TYPES, RetryOutcome, AggregateKind, retry_delay,
+    AggregateKind, Clock, CommandReceipt, Commit, EffectCancel, EffectStatus, MAX_ATTEMPTS,
+    NewEffect, REPLAY_SAFE_EFFECT_TYPES, RetryOutcome, retry_delay,
 };
 
 fn effect(id: &str, thread: &str, effect_type: &str) -> NewEffect {
@@ -24,8 +24,15 @@ fn lease() -> Duration {
 
 #[test]
 fn backoff_is_100ms_doubling_capped_at_30s() {
-    let ms: Vec<i64> = (1..=12).map(|n| retry_delay(n).num_milliseconds()).collect();
-    assert_eq!(ms, vec![100, 200, 400, 800, 1600, 3200, 6400, 12800, 25600, 30000, 30000, 30000]);
+    let ms: Vec<i64> = (1..=12)
+        .map(|n| retry_delay(n).num_milliseconds())
+        .collect();
+    assert_eq!(
+        ms,
+        vec![
+            100, 200, 400, 800, 1600, 3200, 6400, 12800, 25600, 30000, 30000, 30000
+        ]
+    );
 }
 
 #[test]
@@ -48,7 +55,9 @@ fn effects_commit_with_their_events_and_claim_in_fifo_order_per_thread() {
         })
         .unwrap();
     // Enqueueing an existing effect id is a no-op.
-    t.store.enqueue_effect(&effect("a1", "a", "provider-turn.start")).unwrap();
+    t.store
+        .enqueue_effect(&effect("a1", "a", "provider-turn.start"))
+        .unwrap();
 
     let first = t.store.claim_next_effect("w1", lease()).unwrap().unwrap();
     assert_eq!(first.effect_id, "a1");
@@ -64,24 +73,50 @@ fn effects_commit_with_their_events_and_claim_in_fifo_order_per_thread() {
     assert!(!t.store.succeed_effect("a1").unwrap(), "already settled");
     let third = t.store.claim_next_effect("w1", lease()).unwrap().unwrap();
     assert_eq!(third.effect_id, "a2");
-    assert_eq!(t.store.effect("a1").unwrap().unwrap().status, EffectStatus::Succeeded);
+    assert_eq!(
+        t.store.effect("a1").unwrap().unwrap().status,
+        EffectStatus::Succeeded
+    );
 }
 
 #[test]
 fn a_failed_attempt_backs_off_and_blocks_its_lane() {
     let t = common::open();
-    for e in [effect("a1", "a", "provider-turn.start"), effect("a2", "a", "checkpoint.capture"), effect("b1", "b", "checkpoint.capture")] {
+    for e in [
+        effect("a1", "a", "provider-turn.start"),
+        effect("a2", "a", "checkpoint.capture"),
+        effect("b1", "b", "checkpoint.capture"),
+    ] {
         t.store.enqueue_effect(&e).unwrap();
     }
     let start = Clock::now(&*t.clock);
     let a1 = t.store.claim_next_effect("w", lease()).unwrap().unwrap();
-    let outcome = t.store.fail_effect_attempt(&a1.effect_id, "boom").unwrap().unwrap();
-    let RetryOutcome::Retrying { available_at } = outcome else { panic!("{outcome:?}") };
-    assert_eq!(available_at.as_datetime(), start + Duration::milliseconds(100));
-    assert_eq!(t.store.effect("a1").unwrap().unwrap().last_error.as_deref(), Some("boom"));
+    let outcome = t
+        .store
+        .fail_effect_attempt(&a1.effect_id, "boom")
+        .unwrap()
+        .unwrap();
+    let RetryOutcome::Retrying { available_at } = outcome else {
+        panic!("{outcome:?}")
+    };
+    assert_eq!(
+        available_at.as_datetime(),
+        start + Duration::milliseconds(100)
+    );
+    assert_eq!(
+        t.store.effect("a1").unwrap().unwrap().last_error.as_deref(),
+        Some("boom")
+    );
 
     // Other lane proceeds; a2 must not overtake the retrying a1.
-    assert_eq!(t.store.claim_next_effect("w", lease()).unwrap().unwrap().effect_id, "b1");
+    assert_eq!(
+        t.store
+            .claim_next_effect("w", lease())
+            .unwrap()
+            .unwrap()
+            .effect_id,
+        "b1"
+    );
     assert!(t.store.claim_next_effect("w", lease()).unwrap().is_none());
     t.clock.advance(Duration::milliseconds(99));
     assert!(t.store.claim_next_effect("w", lease()).unwrap().is_none());
@@ -93,14 +128,26 @@ fn a_failed_attempt_backs_off_and_blocks_its_lane() {
 #[test]
 fn an_effect_fails_for_good_after_five_attempts() {
     let t = common::open();
-    t.store.enqueue_effect(&effect("a1", "a", "provider-turn.start")).unwrap();
-    t.store.enqueue_effect(&effect("a2", "a", "checkpoint.capture")).unwrap();
+    t.store
+        .enqueue_effect(&effect("a1", "a", "provider-turn.start"))
+        .unwrap();
+    t.store
+        .enqueue_effect(&effect("a2", "a", "checkpoint.capture"))
+        .unwrap();
     let mut delays = Vec::new();
     for attempt in 1..=MAX_ATTEMPTS {
         t.clock.advance(Duration::minutes(1));
         let claimed = t.store.claim_next_effect("w", lease()).unwrap().unwrap();
-        assert_eq!((claimed.effect_id.as_str(), claimed.attempt_count), ("a1", attempt));
-        match t.store.fail_effect_attempt("a1", &format!("try {attempt}")).unwrap().unwrap() {
+        assert_eq!(
+            (claimed.effect_id.as_str(), claimed.attempt_count),
+            ("a1", attempt)
+        );
+        match t
+            .store
+            .fail_effect_attempt("a1", &format!("try {attempt}"))
+            .unwrap()
+            .unwrap()
+        {
             RetryOutcome::Retrying { available_at } => {
                 delays.push((available_at.as_datetime() - Clock::now(&*t.clock)).num_milliseconds())
             }
@@ -112,8 +159,18 @@ fn an_effect_fails_for_good_after_five_attempts() {
     assert_eq!(failed.status, EffectStatus::Failed);
     assert_eq!(failed.last_error.as_deref(), Some("try 5"));
     // The lane is free again.
-    assert_eq!(t.store.claim_next_effect("w", lease()).unwrap().unwrap().effect_id, "a2");
-    assert!(t.store.fail_effect_attempt("a1", "late").unwrap().is_none(), "not running any more");
+    assert_eq!(
+        t.store
+            .claim_next_effect("w", lease())
+            .unwrap()
+            .unwrap()
+            .effect_id,
+        "a2"
+    );
+    assert!(
+        t.store.fail_effect_attempt("a1", "late").unwrap().is_none(),
+        "not running any more"
+    );
 }
 
 #[test]
@@ -131,44 +188,101 @@ fn cancelling_a_threads_unsettled_effects() {
     t.store.succeed_effect("a1").unwrap();
 
     let only = ["thread-title.generate".to_owned()];
-    assert_eq!(t.store.cancel_unsettled_effects(&"a".into(), Some(&only)).unwrap(), 1);
-    assert_eq!(t.store.effect("a2").unwrap().unwrap().status, EffectStatus::Cancelled);
-    assert_eq!(t.store.effect("a3").unwrap().unwrap().status, EffectStatus::Pending);
+    assert_eq!(
+        t.store
+            .cancel_unsettled_effects(&"a".into(), Some(&only))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        t.store.effect("a2").unwrap().unwrap().status,
+        EffectStatus::Cancelled
+    );
+    assert_eq!(
+        t.store.effect("a3").unwrap().unwrap().status,
+        EffectStatus::Pending
+    );
 
     // Also from inside a commit.
     t.store
         .commit(Commit {
-            cancel_effects: vec![EffectCancel { thread_id: "a".into(), effect_types: None }],
+            cancel_effects: vec![EffectCancel {
+                thread_id: "a".into(),
+                effect_types: None,
+            }],
             ..Commit::default()
         })
         .unwrap();
-    assert_eq!(t.store.effect("a3").unwrap().unwrap().status, EffectStatus::Cancelled);
-    assert_eq!(t.store.effect("a1").unwrap().unwrap().status, EffectStatus::Succeeded, "settled rows stay");
-    assert_eq!(t.store.effect("b1").unwrap().unwrap().status, EffectStatus::Pending);
+    assert_eq!(
+        t.store.effect("a3").unwrap().unwrap().status,
+        EffectStatus::Cancelled
+    );
+    assert_eq!(
+        t.store.effect("a1").unwrap().unwrap().status,
+        EffectStatus::Succeeded,
+        "settled rows stay"
+    );
+    assert_eq!(
+        t.store.effect("b1").unwrap().unwrap().status,
+        EffectStatus::Pending
+    );
 }
 
 #[test]
 fn reconcile_requeues_replay_safe_effects_and_cancels_process_bound_ones() {
     let t = common::open();
-    t.store.enqueue_effect(&effect("cap", "a", "checkpoint.capture")).unwrap();
-    t.store.enqueue_effect(&effect("start", "b", "provider-turn.start")).unwrap();
-    t.store.enqueue_effect(&effect("waiting", "c", "provider-turn.start")).unwrap();
-    t.store.claim_next_effect("dead-process", lease()).unwrap().unwrap();
-    t.store.claim_next_effect("dead-process", lease()).unwrap().unwrap();
+    t.store
+        .enqueue_effect(&effect("cap", "a", "checkpoint.capture"))
+        .unwrap();
+    t.store
+        .enqueue_effect(&effect("start", "b", "provider-turn.start"))
+        .unwrap();
+    t.store
+        .enqueue_effect(&effect("waiting", "c", "provider-turn.start"))
+        .unwrap();
+    t.store
+        .claim_next_effect("dead-process", lease())
+        .unwrap()
+        .unwrap();
+    t.store
+        .claim_next_effect("dead-process", lease())
+        .unwrap()
+        .unwrap();
 
     let report = t.store.reconcile_outbox(REPLAY_SAFE_EFFECT_TYPES).unwrap();
     assert_eq!((report.requeued, report.cancelled), (1, 1));
-    assert_eq!(t.store.effect("cap").unwrap().unwrap().status, EffectStatus::Pending);
-    assert_eq!(t.store.effect("start").unwrap().unwrap().status, EffectStatus::Cancelled);
-    assert_eq!(t.store.effect("waiting").unwrap().unwrap().status, EffectStatus::Pending);
-    assert_eq!(t.store.claim_next_effect("new", lease()).unwrap().unwrap().effect_id, "cap");
+    assert_eq!(
+        t.store.effect("cap").unwrap().unwrap().status,
+        EffectStatus::Pending
+    );
+    assert_eq!(
+        t.store.effect("start").unwrap().unwrap().status,
+        EffectStatus::Cancelled
+    );
+    assert_eq!(
+        t.store.effect("waiting").unwrap().unwrap().status,
+        EffectStatus::Pending
+    );
+    assert_eq!(
+        t.store
+            .claim_next_effect("new", lease())
+            .unwrap()
+            .unwrap()
+            .effect_id,
+        "cap"
+    );
 }
 
 #[test]
 fn an_expired_lease_is_released_by_the_next_claim() {
     let t = common::open();
-    t.store.enqueue_effect(&effect("a1", "a", "checkpoint.capture")).unwrap();
-    t.store.claim_next_effect("crashed", Duration::seconds(30)).unwrap().unwrap();
+    t.store
+        .enqueue_effect(&effect("a1", "a", "checkpoint.capture"))
+        .unwrap();
+    t.store
+        .claim_next_effect("crashed", Duration::seconds(30))
+        .unwrap()
+        .unwrap();
     assert!(t.store.claim_next_effect("w", lease()).unwrap().is_none());
     t.clock.advance(Duration::seconds(31));
     let again = t.store.claim_next_effect("w", lease()).unwrap().unwrap();

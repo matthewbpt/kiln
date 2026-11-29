@@ -62,7 +62,12 @@ fn committed_events_reflect_in_projection_and_shells() {
     for run in &projection.runs {
         assert_eq!(run, &runs[run.id.as_str()]);
     }
-    assert!(projection.runs.windows(2).all(|w| w[0].ordinal < w[1].ordinal));
+    assert!(
+        projection
+            .runs
+            .windows(2)
+            .all(|w| w[0].ordinal < w[1].ordinal)
+    );
     assert_eq!(projection.messages.len(), messages.len());
     assert_eq!(projection.turn_items.len(), items.len());
     let ordinals: Vec<u64> = projection
@@ -70,7 +75,10 @@ fn committed_events_reflect_in_projection_and_shells() {
         .iter()
         .map(|i| i.known().unwrap().ordinal)
         .collect();
-    assert!(ordinals.windows(2).all(|w| w[0] < w[1]), "ordered by ordinal");
+    assert!(
+        ordinals.windows(2).all(|w| w[0] < w[1]),
+        "ordered by ordinal"
+    );
     assert_eq!(projection.visible_turn_items.len(), items.len());
     for (position, visible) in projection.visible_turn_items.iter().enumerate() {
         assert_eq!(visible.position, position as u64);
@@ -113,7 +121,9 @@ fn project_event(id: &str, title: &str, kind: &str) -> NewEvent {
         body: match kind {
             "created" => ProjectEventBody::Created(Box::new(shell)),
             "updated" => ProjectEventBody::MetaUpdated(Box::new(shell)),
-            _ => ProjectEventBody::Deleted { deleted_at: "2026-11-29T01:00:00.000Z".into() },
+            _ => ProjectEventBody::Deleted {
+                deleted_at: "2026-11-29T01:00:00.000Z".into(),
+            },
         },
     })
 }
@@ -122,9 +132,13 @@ fn project_event(id: &str, title: &str, kind: &str) -> NewEvent {
 fn projects_share_the_sequence_and_show_in_shells() {
     let t = common::open();
     let threads = common::busiest_thread_events();
-    t.store.write_events(vec![project_event("e1", "One", "created")]).unwrap();
+    t.store
+        .write_events(vec![project_event("e1", "One", "created")])
+        .unwrap();
     t.store.write_events(threads).unwrap();
-    t.store.write_events(vec![project_event("e2", "Renamed", "updated")]).unwrap();
+    t.store
+        .write_events(vec![project_event("e2", "Renamed", "updated")])
+        .unwrap();
 
     let snapshot = t.store.shell_snapshot().unwrap();
     assert_eq!(snapshot.projects.len(), 1);
@@ -136,7 +150,9 @@ fn projects_share_the_sequence_and_show_in_shells() {
     assert_eq!(log.last().unwrap().sequence, snapshot.snapshot_sequence);
     assert!(matches!(log[0].event, NewEvent::Project(_)));
 
-    t.store.write_events(vec![project_event("e3", "", "deleted")]).unwrap();
+    t.store
+        .write_events(vec![project_event("e3", "", "deleted")])
+        .unwrap();
     assert!(t.store.shell_snapshot().unwrap().projects.is_empty());
 }
 
@@ -156,6 +172,15 @@ fn events_read_back_equal_what_was_written() {
         NewEvent::Thread(e) => e.thread_id.clone(),
         _ => unreachable!(),
     };
-    assert_eq!(t.store.read_events_after(0, Some(&thread_id), Some(3)).unwrap().len(), 3);
-    assert_eq!(t.store.read_events_after(5, None, None).unwrap()[0].sequence, 6);
+    assert_eq!(
+        t.store
+            .read_events_after(0, Some(&thread_id), Some(3))
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(
+        t.store.read_events_after(5, None, None).unwrap()[0].sequence,
+        6
+    );
 }

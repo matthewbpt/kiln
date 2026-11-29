@@ -22,16 +22,30 @@ pub(crate) fn append(
         NewEvent::Thread(e) => {
             let mut whole = match serde_json::to_value(e)? {
                 Value::Object(map) => map,
-                _ => return Err(StoreError::Corrupt("event did not encode as an object".into())),
+                _ => {
+                    return Err(StoreError::Corrupt(
+                        "event did not encode as an object".into(),
+                    ));
+                }
             };
             let payload = whole.remove("payload").unwrap_or(Value::Null);
             let mut metadata = Map::new();
-            for key in ["runId", "nodeId", "driver", "providerInstanceId", "rawEventId"] {
+            for key in [
+                "runId",
+                "nodeId",
+                "driver",
+                "providerInstanceId",
+                "rawEventId",
+            ] {
                 if let Some(value) = whole.remove(key) {
                     metadata.insert(key.to_owned(), value);
                 }
             }
-            let actor = if e.raw_event_id.is_some() { "provider" } else { "server" };
+            let actor = if e.raw_event_id.is_some() {
+                "provider"
+            } else {
+                "server"
+            };
             (
                 AggregateKind::Thread,
                 e.thread_id.to_string(),
@@ -160,11 +174,10 @@ pub(crate) fn decode(row: &Row<'_>) -> Result<LoggedEvent> {
 }
 
 pub(crate) fn head(conn: &Connection) -> Result<u64> {
-    let head: Option<i64> = conn.query_row(
-        "SELECT MAX(sequence) FROM orchestration_events",
-        [],
-        |r| r.get(0),
-    )?;
+    let head: Option<i64> =
+        conn.query_row("SELECT MAX(sequence) FROM orchestration_events", [], |r| {
+            r.get(0)
+        })?;
     // AUTOINCREMENT never reuses a sequence, even after pruning removed the newest rows.
     let ever: Option<i64> = conn
         .query_row(
@@ -176,7 +189,10 @@ pub(crate) fn head(conn: &Connection) -> Result<u64> {
     Ok(head.unwrap_or(0).max(ever.unwrap_or(0)) as u64)
 }
 
-pub(crate) fn events_for_command(conn: &Connection, command_id: &CommandId) -> Result<Vec<LoggedEvent>> {
+pub(crate) fn events_for_command(
+    conn: &Connection,
+    command_id: &CommandId,
+) -> Result<Vec<LoggedEvent>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT {COLUMNS} FROM orchestration_events WHERE command_id = ?1 ORDER BY sequence"
     ))?;

@@ -146,7 +146,9 @@ impl Store {
             if count > SHELL_REPLAY_MAX_EVENTS || bytes > SHELL_REPLAY_MAX_BYTES {
                 return Ok(ShellResume::Snapshot);
             }
-            Ok(ShellResume::Replay(log::read_after(&tx, after, None, None, None)?))
+            Ok(ShellResume::Replay(log::read_after(
+                &tx, after, None, None, None,
+            )?))
         })
     }
 

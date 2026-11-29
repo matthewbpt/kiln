@@ -37,7 +37,12 @@ fn retrying_a_command_id_returns_the_original_events_and_writes_nothing() {
         })
         .unwrap();
     assert!(!original.replayed);
-    assert!(original.events.iter().all(|e| e.command_id.as_ref().is_some_and(|c| c.as_str() == "cmd-1")));
+    assert!(
+        original
+            .events
+            .iter()
+            .all(|e| e.command_id.as_ref().is_some_and(|c| c.as_str() == "cmd-1"))
+    );
     assert_eq!(original.sequence, 3);
 
     // Another command lands in between, then the client retries cmd-1 (with different events,
@@ -62,7 +67,11 @@ fn retrying_a_command_id_returns_the_original_events_and_writes_nothing() {
     assert!(retry.replayed);
     assert_eq!(retry.sequence, original.sequence);
     assert_eq!(retry.events, original.events);
-    assert_eq!(t.store.head_sequence().unwrap(), head, "nothing new was written");
+    assert_eq!(
+        t.store.head_sequence().unwrap(),
+        head,
+        "nothing new was written"
+    );
 }
 
 #[test]
@@ -83,7 +92,10 @@ fn a_command_without_events_still_gets_a_receipt_at_the_thread_head() {
     assert!(stop.events.is_empty());
     let again = t
         .store
-        .commit(Commit { command_receipt: Some(receipt("stop-1", &thread)), ..Commit::default() })
+        .commit(Commit {
+            command_receipt: Some(receipt("stop-1", &thread)),
+            ..Commit::default()
+        })
         .unwrap();
     assert!(again.replayed);
     assert_eq!(again.sequence, 2);
@@ -103,7 +115,10 @@ fn a_command_id_for_another_aggregate_conflicts() {
         .unwrap();
     let err = t
         .store
-        .commit(Commit { command_receipt: Some(receipt("cmd-1", "other-thread")), ..Commit::default() })
+        .commit(Commit {
+            command_receipt: Some(receipt("cmd-1", "other-thread")),
+            ..Commit::default()
+        })
         .unwrap_err();
     assert!(matches!(err, StoreError::CommandIdConflict { .. }), "{err}");
 }
@@ -113,7 +128,9 @@ fn a_rejected_command_fails_the_same_way_on_retry() {
     let t = common::open();
     let events = common::busiest_thread_events();
     let thread = thread_id(&events);
-    t.store.record_rejected(&receipt("bad-1", &thread), "thread is archived").unwrap();
+    t.store
+        .record_rejected(&receipt("bad-1", &thread), "thread is archived")
+        .unwrap();
 
     let err = t
         .store
@@ -124,7 +141,9 @@ fn a_rejected_command_fails_the_same_way_on_retry() {
         })
         .unwrap_err();
     match err {
-        StoreError::CommandPreviouslyRejected { error, .. } => assert_eq!(error, "thread is archived"),
+        StoreError::CommandPreviouslyRejected { error, .. } => {
+            assert_eq!(error, "thread is archived")
+        }
         other => panic!("{other}"),
     }
     assert_eq!(t.store.head_sequence().unwrap(), 0);

@@ -12,7 +12,10 @@ pub enum StoreError {
     Io(#[from] std::io::Error),
     /// The command id was already recorded as rejected; retrying it fails the same way.
     #[error("command {command_id} was previously rejected: {error}")]
-    CommandPreviouslyRejected { command_id: CommandId, error: String },
+    CommandPreviouslyRejected {
+        command_id: CommandId,
+        error: String,
+    },
     /// The command id belongs to a different aggregate than the retry names.
     #[error("command id {command_id} is already used for {existing_kind} {existing_id}")]
     CommandIdConflict {

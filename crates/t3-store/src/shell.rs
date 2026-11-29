@@ -11,9 +11,8 @@
 
 use rusqlite::{Connection, OptionalExtension, params};
 use t3_protocol::orchestration::{
-    AppThread, LatestVisibleMessage, PendingRuntimeRequestSummary, Run,
-    RunStatus, ShellSnapshot, ShellThreadStatus, ThreadShell, TurnItem, TurnItemBody,
-    KnownTurnItem,
+    AppThread, KnownTurnItem, LatestVisibleMessage, PendingRuntimeRequestSummary, Run, RunStatus,
+    ShellSnapshot, ShellThreadStatus, ThreadShell, TurnItem, TurnItemBody,
 };
 use t3_protocol::time::Timestamp;
 
@@ -45,7 +44,8 @@ fn payloads(conn: &Connection, sql: &str, args: impl rusqlite::Params) -> Result
 }
 
 fn parse_time(text: &str) -> Result<Timestamp> {
-    text.parse().map_err(|e| StoreError::Corrupt(format!("timestamp {text}: {e}")))
+    text.parse()
+        .map_err(|e| StoreError::Corrupt(format!("timestamp {text}: {e}")))
 }
 
 pub(crate) fn derive(conn: &Connection, thread: &AppThread) -> Result<ThreadShell> {
@@ -78,7 +78,11 @@ pub(crate) fn derive(conn: &Connection, thread: &AppThread) -> Result<ThreadShel
         if let Some(json) = items.first() {
             let item: TurnItem = serde_json::from_str(json)
                 .map_err(|e| StoreError::Corrupt(format!("error item: {e}")))?;
-            if let Some(KnownTurnItem { body: TurnItemBody::Error(error), .. }) = item.known() {
+            if let Some(KnownTurnItem {
+                body: TurnItemBody::Error(error),
+                ..
+            }) = item.known()
+            {
                 let failure = &error.failure;
                 last_error = Some(failure.message.clone());
                 last_error_class = Some(failure.class);
@@ -125,12 +129,11 @@ pub(crate) fn derive(conn: &Connection, thread: &AppThread) -> Result<ThreadShel
     .transpose()?
     .map(|m| LatestVisibleMessage { id: m.id, role: m.role, text: m.text, updated_at: m.updated_at });
 
-    let latest_user_message_at: Option<String> = conn
-        .query_row(
-            "SELECT MAX(at) FROM projection_messages WHERE thread_id = ?1 AND kind = 'user'",
-            params![id],
-            |row| row.get(0),
-        )?;
+    let latest_user_message_at: Option<String> = conn.query_row(
+        "SELECT MAX(at) FROM projection_messages WHERE thread_id = ?1 AND kind = 'user'",
+        params![id],
+        |row| row.get(0),
+    )?;
     let latest_user_authored_message_at: Option<String> = conn.query_row(
         "SELECT MAX(at) FROM projection_messages
          WHERE thread_id = ?1 AND kind = 'user' AND json_extract(payload_json, '$.createdBy') = 'user'",
@@ -209,9 +212,15 @@ pub(crate) fn derive(conn: &Connection, thread: &AppThread) -> Result<ThreadShel
         pending_runtime_request: pending_request,
         pending_guest_message_count: None,
         latest_visible_message,
-        latest_user_message_at: latest_user_message_at.as_deref().map(parse_time).transpose()?,
+        latest_user_message_at: latest_user_message_at
+            .as_deref()
+            .map(parse_time)
+            .transpose()?,
         latest_user_authored_message_at: Some(
-            latest_user_authored_message_at.as_deref().map(parse_time).transpose()?,
+            latest_user_authored_message_at
+                .as_deref()
+                .map(parse_time)
+                .transpose()?,
         ),
         has_actionable_proposed_plan,
         pending_background_tasks: Some(pending_background_tasks),
@@ -242,7 +251,10 @@ pub(crate) fn derive(conn: &Connection, thread: &AppThread) -> Result<ThreadShel
 }
 
 /// Rebuilds the stored shell of each touched thread (those that exist).
-pub(crate) fn refresh(conn: &Connection, thread_ids: &std::collections::BTreeSet<String>) -> Result<()> {
+pub(crate) fn refresh(
+    conn: &Connection,
+    thread_ids: &std::collections::BTreeSet<String>,
+) -> Result<()> {
     for thread_id in thread_ids {
         let json: Option<String> = conn
             .query_row(
@@ -291,7 +303,10 @@ impl Store {
     }
 
     /// One thread's shell, as the shell stream would send it (`None` if unknown or deleted).
-    pub fn thread_shell(&self, thread_id: &t3_protocol::ids::ThreadId) -> Result<Option<ThreadShell>> {
+    pub fn thread_shell(
+        &self,
+        thread_id: &t3_protocol::ids::ThreadId,
+    ) -> Result<Option<ThreadShell>> {
         self.read(|conn| {
             let json: Option<Option<String>> = conn
                 .query_row(

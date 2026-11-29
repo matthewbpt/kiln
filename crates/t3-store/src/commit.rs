@@ -147,7 +147,11 @@ fn commit_in_tx(conn: &Connection, commit: &Commit, now: &str) -> Result<Committ
             params![sequence as i64, receipt.command_id.as_str()],
         )?;
     }
-    Ok(Committed { sequence, events: logged, replayed: false })
+    Ok(Committed {
+        sequence,
+        events: logged,
+        replayed: false,
+    })
 }
 
 impl Store {
@@ -170,7 +174,10 @@ impl Store {
 
     /// Provider-ingestion variant: events (and their projections) without a command receipt.
     pub fn write_events(&self, events: Vec<NewEvent>) -> Result<Committed> {
-        self.commit(Commit { events, ..Commit::default() })
+        self.commit(Commit {
+            events,
+            ..Commit::default()
+        })
     }
 
     /// Records a command as rejected, so retrying its id fails the same way. A command that was

@@ -11,6 +11,8 @@ use t3_protocol::orchestration::{DomainEvent, ProjectShell, StoredEvent};
 use t3_protocol::time::Timestamp;
 
 /// An event to append.
+// Events are written and dropped one at a time; boxing would only add noise at call sites.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum NewEvent {
     Thread(DomainEvent),

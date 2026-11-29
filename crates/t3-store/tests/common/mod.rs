@@ -66,21 +66,30 @@ pub struct TestStore {
 
 pub fn open() -> TestStore {
     let dir = tempfile::tempdir().unwrap();
-    let clock = Arc::new(ManualClock::new("2026-11-29T12:00:00.000Z".parse().unwrap()));
+    let clock = Arc::new(ManualClock::new(
+        "2026-11-29T12:00:00.000Z".parse().unwrap(),
+    ));
     let store = Store::open_with_clock(dir.path().join("t3.sqlite"), clock.clone()).unwrap();
     TestStore { store, clock, dir }
 }
 
 /// The thread's `thread.created` plus `n` further `message.updated` events (distinct event ids),
 /// each message carrying `text_bytes` of text. Cheap filler with a realistic payload.
-pub fn thread_with_messages(n: usize, text_bytes: usize) -> (t3_protocol::ids::ThreadId, Vec<NewEvent>) {
+pub fn thread_with_messages(
+    n: usize,
+    text_bytes: usize,
+) -> (t3_protocol::ids::ThreadId, Vec<NewEvent>) {
     let base = busiest_thread_events();
-    let NewEvent::Thread(created) = &base[0] else { unreachable!() };
+    let NewEvent::Thread(created) = &base[0] else {
+        unreachable!()
+    };
     let thread_id = created.thread_id.clone();
     let template = base
         .iter()
         .find_map(|e| match e {
-            NewEvent::Thread(d) if matches!(d.body, EventBody::MessageUpdated(_)) => Some(d.clone()),
+            NewEvent::Thread(d) if matches!(d.body, EventBody::MessageUpdated(_)) => {
+                Some(d.clone())
+            }
             _ => None,
         })
         .expect("a message event");

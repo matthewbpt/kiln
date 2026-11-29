@@ -44,24 +44,136 @@ const fn kind(
     status_key: Option<&'static str>,
     at_key: Option<&'static str>,
 ) -> Kind {
-    Kind { table, run_key, ord_key, kind_key, status_key, at_key }
+    Kind {
+        table,
+        run_key,
+        ord_key,
+        kind_key,
+        status_key,
+        at_key,
+    }
 }
 
-const RUNS: Kind = kind("projection_runs", Some("id"), Some("ordinal"), None, Some("status"), Some("requestedAt"));
-const ATTEMPTS: Kind = kind("projection_run_attempts", Some("runId"), Some("attemptOrdinal"), None, Some("status"), None);
-const NODES: Kind = kind("projection_nodes", Some("runId"), None, Some("kind"), Some("status"), None);
-const SUBAGENTS: Kind = kind("projection_subagents", Some("runId"), None, None, Some("status"), None);
-const SESSIONS: Kind = kind("projection_provider_sessions", None, None, None, Some("status"), None);
-const PROVIDER_THREADS: Kind = kind("projection_provider_threads", None, None, None, Some("status"), None);
-const TURNS: Kind = kind("projection_provider_turns", None, Some("ordinal"), None, Some("status"), None);
-const REQUESTS: Kind = kind("projection_runtime_requests", None, None, None, Some("status"), Some("createdAt"));
-const MESSAGES: Kind = kind("projection_messages", Some("runId"), None, Some("role"), None, Some("createdAt"));
-const PLANS: Kind = kind("projection_plans", Some("runId"), None, Some("kind"), Some("status"), None);
-const ITEMS: Kind = kind("projection_turn_items", Some("runId"), Some("ordinal"), Some("type"), Some("status"), None);
-const SCOPES: Kind = kind("projection_checkpoint_scopes", Some("runId"), Some("ordinalWithinParent"), Some("kind"), None, None);
-const CHECKPOINTS: Kind = kind("projection_checkpoints", Some("runId"), Some("ordinalWithinScope"), None, Some("status"), None);
-const HANDOFFS: Kind = kind("projection_context_handoffs", None, None, None, Some("status"), None);
-const TRANSFERS: Kind = kind("projection_context_transfers", None, None, Some("type"), Some("status"), None);
+const RUNS: Kind = kind(
+    "projection_runs",
+    Some("id"),
+    Some("ordinal"),
+    None,
+    Some("status"),
+    Some("requestedAt"),
+);
+const ATTEMPTS: Kind = kind(
+    "projection_run_attempts",
+    Some("runId"),
+    Some("attemptOrdinal"),
+    None,
+    Some("status"),
+    None,
+);
+const NODES: Kind = kind(
+    "projection_nodes",
+    Some("runId"),
+    None,
+    Some("kind"),
+    Some("status"),
+    None,
+);
+const SUBAGENTS: Kind = kind(
+    "projection_subagents",
+    Some("runId"),
+    None,
+    None,
+    Some("status"),
+    None,
+);
+const SESSIONS: Kind = kind(
+    "projection_provider_sessions",
+    None,
+    None,
+    None,
+    Some("status"),
+    None,
+);
+const PROVIDER_THREADS: Kind = kind(
+    "projection_provider_threads",
+    None,
+    None,
+    None,
+    Some("status"),
+    None,
+);
+const TURNS: Kind = kind(
+    "projection_provider_turns",
+    None,
+    Some("ordinal"),
+    None,
+    Some("status"),
+    None,
+);
+const REQUESTS: Kind = kind(
+    "projection_runtime_requests",
+    None,
+    None,
+    None,
+    Some("status"),
+    Some("createdAt"),
+);
+const MESSAGES: Kind = kind(
+    "projection_messages",
+    Some("runId"),
+    None,
+    Some("role"),
+    None,
+    Some("createdAt"),
+);
+const PLANS: Kind = kind(
+    "projection_plans",
+    Some("runId"),
+    None,
+    Some("kind"),
+    Some("status"),
+    None,
+);
+const ITEMS: Kind = kind(
+    "projection_turn_items",
+    Some("runId"),
+    Some("ordinal"),
+    Some("type"),
+    Some("status"),
+    None,
+);
+const SCOPES: Kind = kind(
+    "projection_checkpoint_scopes",
+    Some("runId"),
+    Some("ordinalWithinParent"),
+    Some("kind"),
+    None,
+    None,
+);
+const CHECKPOINTS: Kind = kind(
+    "projection_checkpoints",
+    Some("runId"),
+    Some("ordinalWithinScope"),
+    None,
+    Some("status"),
+    None,
+);
+const HANDOFFS: Kind = kind(
+    "projection_context_handoffs",
+    None,
+    None,
+    None,
+    Some("status"),
+    None,
+);
+const TRANSFERS: Kind = kind(
+    "projection_context_transfers",
+    None,
+    None,
+    Some("type"),
+    Some("status"),
+    None,
+);
 
 fn text(value: &Value, key: Option<&str>) -> Option<String> {
     value.get(key?)?.as_str().map(str::to_owned)
@@ -101,19 +213,28 @@ fn upsert_value(conn: &Connection, kind: &Kind, thread_id: &str, value: &Value) 
     Ok(())
 }
 
-fn upsert<T: serde::Serialize>(conn: &Connection, kind: &Kind, thread_id: &str, entity: &T) -> Result<()> {
+fn upsert<T: serde::Serialize>(
+    conn: &Connection,
+    kind: &Kind,
+    thread_id: &str,
+    entity: &T,
+) -> Result<()> {
     upsert_value(conn, kind, thread_id, &serde_json::to_value(entity)?)
 }
 
 fn load_value(conn: &Connection, kind: &Kind, thread_id: &str, id: &str) -> Result<Option<Value>> {
     let json: Option<String> = conn
         .query_row(
-            &format!("SELECT payload_json FROM {} WHERE thread_id = ?1 AND id = ?2", kind.table),
+            &format!(
+                "SELECT payload_json FROM {} WHERE thread_id = ?1 AND id = ?2",
+                kind.table
+            ),
             params![thread_id, id],
             |row| row.get(0),
         )
         .optional()?;
-    json.map(|j| serde_json::from_str(&j).map_err(Into::into)).transpose()
+    json.map(|j| serde_json::from_str(&j).map_err(Into::into))
+        .transpose()
 }
 
 /// Copies fields a later run write may omit from the stored run (`preserveRunRecordedFields`).
@@ -121,11 +242,15 @@ fn preserve_run_fields(current: Option<Value>, next: &mut Value) {
     let (Some(Value::Object(current)), Value::Object(next)) = (current, next) else {
         return;
     };
-    for key in ["delegatedCompletion", "restartCancelledBackgroundWork", "explicitQueue"] {
-        if !next.contains_key(key) {
-            if let Some(value) = current.get(key) {
-                next.insert(key.to_owned(), value.clone());
-            }
+    for key in [
+        "delegatedCompletion",
+        "restartCancelledBackgroundWork",
+        "explicitQueue",
+    ] {
+        if !next.contains_key(key)
+            && let Some(value) = current.get(key)
+        {
+            next.insert(key.to_owned(), value.clone());
         }
     }
     // Only a submission sets the output; a lifecycle write carries it as it was when read.
@@ -134,7 +259,13 @@ fn preserve_run_fields(current: Option<Value>, next: &mut Value) {
     }
 }
 
-fn patch_run(conn: &Connection, thread_id: &str, run_id: &str, key: &str, value: Value) -> Result<()> {
+fn patch_run(
+    conn: &Connection,
+    thread_id: &str,
+    run_id: &str,
+    key: &str,
+    value: Value,
+) -> Result<()> {
     if let Some(Value::Object(mut run)) = load_value(conn, &RUNS, thread_id, run_id)? {
         run.insert(key.to_owned(), value);
         upsert_value(conn, &RUNS, thread_id, &Value::Object(run))?;
@@ -144,7 +275,11 @@ fn patch_run(conn: &Connection, thread_id: &str, run_id: &str, key: &str, value:
 
 /// `projection_updated_at`: `Some` sets it, `None` leaves it as it was (a new row starts at the
 /// thread's own `updatedAt`).
-fn put_thread(conn: &Connection, thread: &AppThread, projection_updated_at: Option<&str>) -> Result<()> {
+fn put_thread(
+    conn: &Connection,
+    thread: &AppThread,
+    projection_updated_at: Option<&str>,
+) -> Result<()> {
     let created_at = thread.created_at.to_string();
     conn.execute(
         "INSERT INTO projection_threads (thread_id, project_id, title, created_at, archived_at, deleted_at, projection_updated_at, payload_json)
@@ -179,7 +314,11 @@ fn bump(conn: &Connection, thread_id: &str, occurred_at: &str) -> Result<()> {
     Ok(())
 }
 
-fn apply_thread_event(conn: &Connection, event: &DomainEvent, touched: &mut BTreeSet<String>) -> Result<()> {
+fn apply_thread_event(
+    conn: &Connection,
+    event: &DomainEvent,
+    touched: &mut BTreeSet<String>,
+) -> Result<()> {
     let thread_id = event.thread_id.as_str();
     let at = event.occurred_at.to_string();
     touched.insert(thread_id.to_owned());
@@ -227,7 +366,10 @@ fn apply_entity(conn: &Connection, thread_id: &str, body: &EventBody) -> Result<
     match body {
         EventBody::RunCreated(run) | EventBody::RunUpdated(run) => {
             let mut next = serde_json::to_value(run)?;
-            preserve_run_fields(load_value(conn, &RUNS, thread_id, run.id.as_str())?, &mut next);
+            preserve_run_fields(
+                load_value(conn, &RUNS, thread_id, run.id.as_str())?,
+                &mut next,
+            );
             upsert_value(conn, &RUNS, thread_id, &next)?;
         }
         EventBody::RunBackgroundWorkCancelled(e) => patch_run(
@@ -237,10 +379,16 @@ fn apply_entity(conn: &Connection, thread_id: &str, body: &EventBody) -> Result<
             "restartCancelledBackgroundWork",
             serde_json::to_value(&e.restart_cancelled_background_work)?,
         )?,
-        EventBody::RunOutputSubmitted(e) => {
-            patch_run(conn, thread_id, e.run_id.as_str(), "output", serde_json::to_value(&e.output)?)?
+        EventBody::RunOutputSubmitted(e) => patch_run(
+            conn,
+            thread_id,
+            e.run_id.as_str(),
+            "output",
+            serde_json::to_value(&e.output)?,
+        )?,
+        EventBody::RunAttemptCreated(a) | EventBody::RunAttemptUpdated(a) => {
+            upsert(conn, &ATTEMPTS, thread_id, a)?
         }
-        EventBody::RunAttemptCreated(a) | EventBody::RunAttemptUpdated(a) => upsert(conn, &ATTEMPTS, thread_id, a)?,
         EventBody::NodeUpdated(n) => upsert(conn, &NODES, thread_id, n)?,
         EventBody::SubagentUpdated(s) => upsert(conn, &SUBAGENTS, thread_id, s)?,
         EventBody::ProviderSessionAttached(s) | EventBody::ProviderSessionUpdated(s) => {
@@ -296,14 +444,22 @@ fn apply_project_event(conn: &Connection, event: &ProjectEvent) -> Result<()> {
 }
 
 /// Applies one event to the projections; thread ids it touched collect in `touched`.
-pub(crate) fn apply(conn: &Connection, event: &NewEvent, touched: &mut BTreeSet<String>) -> Result<()> {
+pub(crate) fn apply(
+    conn: &Connection,
+    event: &NewEvent,
+    touched: &mut BTreeSet<String>,
+) -> Result<()> {
     match event {
         NewEvent::Thread(e) => apply_thread_event(conn, e, touched),
         NewEvent::Project(e) => apply_project_event(conn, e),
     }
 }
 
-fn load_all<T: DeserializeOwned>(conn: &Connection, kind: &Kind, thread_id: &str) -> Result<Vec<T>> {
+fn load_all<T: DeserializeOwned>(
+    conn: &Connection,
+    kind: &Kind,
+    thread_id: &str,
+) -> Result<Vec<T>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT payload_json FROM {} WHERE thread_id = ?1 ORDER BY ord, rowid",
         kind.table
@@ -319,7 +475,10 @@ fn load_all<T: DeserializeOwned>(conn: &Connection, kind: &Kind, thread_id: &str
     Ok(out)
 }
 
-pub(crate) fn load_projection(conn: &Connection, thread_id: &str) -> Result<Option<ThreadProjection>> {
+pub(crate) fn load_projection(
+    conn: &Connection,
+    thread_id: &str,
+) -> Result<Option<ThreadProjection>> {
     let row: Option<(String, String)> = conn
         .query_row(
             "SELECT payload_json, projection_updated_at FROM projection_threads WHERE thread_id = ?1",

@@ -243,7 +243,11 @@ impl Store {
 
     /// Records a failed attempt of a running effect: retry with backoff, or fail it for good.
     /// `None` if the effect was not running.
-    pub fn fail_effect_attempt(&self, effect_id: &str, error: &str) -> Result<Option<RetryOutcome>> {
+    pub fn fail_effect_attempt(
+        &self,
+        effect_id: &str,
+        error: &str,
+    ) -> Result<Option<RetryOutcome>> {
         let now = self.now();
         let now_text = stamp(now);
         self.write(|conn| {
@@ -276,7 +280,11 @@ impl Store {
     }
 
     /// Cancels a thread's pending and running effects (optionally only some types).
-    pub fn cancel_unsettled_effects(&self, thread_id: &ThreadId, types: Option<&[String]>) -> Result<u64> {
+    pub fn cancel_unsettled_effects(
+        &self,
+        thread_id: &ThreadId,
+        types: Option<&[String]>,
+    ) -> Result<u64> {
         let now = self.now_text();
         self.write(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
