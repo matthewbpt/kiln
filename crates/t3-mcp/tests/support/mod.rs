@@ -55,10 +55,15 @@ pub fn grant(thread: &str, project: &str, runtime: RuntimeMode) -> TokenGrant {
 
 impl Harness {
     pub async fn start() -> Self {
+        Self::start_with(|server| server).await
+    }
+
+    /// Starts with a server the test configures first.
+    pub async fn start_with(configure: impl FnOnce(McpServer) -> McpServer) -> Self {
         let clock = Arc::new(ManualClock::default());
         let tokens = McpTokens::with_clock(clock.clone());
         let api = Arc::new(FakeT3Api::new(ENVIRONMENT_ID));
-        let server = McpServer::new(api.clone(), tokens.clone());
+        let server = configure(McpServer::new(api.clone(), tokens.clone()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let router = server.router();
@@ -157,5 +162,26 @@ impl Harness {
             .await;
         assert_eq!(response.status(), 200);
         response.json().await.unwrap()
+    }
+}
+
+/// Signs in an "outside client": a caller that runs in no thread (the OAuth seam).
+pub struct Outsider;
+
+pub const OUTSIDE_TOKEN: &str = "payload.signature";
+
+impl t3_mcp::ClientAuthenticator for Outsider {
+    fn authenticate(
+        &self,
+        token: &str,
+        _headers: &axum::http::HeaderMap,
+    ) -> Option<t3_mcp::CallerContext> {
+        (token == OUTSIDE_TOKEN).then(|| t3_mcp::CallerContext {
+            environment_id: ENVIRONMENT_ID.into(),
+            thread: None,
+            limits: Modes::FULL,
+            capabilities: t3_mcp::Capability::defaults(),
+            request_namespace: "outside".into(),
+        })
     }
 }

@@ -108,7 +108,7 @@ impl FakeT3Api {
     fn thread_item(thread: &FakeThread) -> Value {
         json!({
             "threadId": thread.id, "projectId": thread.project_id, "title": thread.title,
-            "createdBy": "user", "creationSource": "user", "status": "idle",
+            "createdBy": "user", "creationSource": "web", "status": "idle",
             "latestRunId": null, "providerInstanceId": "claudeAgent", "model": "claude-sonnet-5-5",
             "runtimeMode": thread.modes.runtime_mode, "interactionMode": thread.modes.interaction_mode,
             "linkedPullRequest": null, "settled": false, "settledAt": null, "snoozed": false,
