@@ -593,3 +593,56 @@ fn new_thread_in_a_specific_project_ignores_the_selection() {
     assert_eq!(s.selected_thread().unwrap().project_id, ProjectId::new("r"));
     assert_eq!(s.new_thread_in(&ProjectId::new("nope"), t(20)), None);
 }
+
+// ---- backend-driven removals and transcript loads ---------------------------
+
+#[test]
+fn removing_an_environment_drops_its_projects_threads_and_selection() {
+    let mut s = state();
+    s.select(&ThreadId::new("r1"));
+    s.apply(Update::EnvironmentRemoved(EnvironmentId::new("remote")));
+    assert_eq!(sidebar_ids(&s).len(), 1);
+    assert!(s.thread(&ThreadId::new("r1")).is_none());
+    assert!(s.project(&ProjectId::new("r")).is_none());
+    assert_eq!(s.selected(), None);
+}
+
+#[test]
+fn removing_a_thread_or_project_clears_selection_and_cascades() {
+    let mut s = state();
+    s.select(&ThreadId::new("a1"));
+    s.apply(Update::ThreadRemoved(ThreadId::new("a1")));
+    assert_eq!(s.selected(), None);
+    assert!(s.thread(&ThreadId::new("a1")).is_none());
+    s.apply(Update::ProjectRemoved(ProjectId::new("a")));
+    assert!(s.thread(&ThreadId::new("a2")).is_none());
+    assert!(s.project(&ProjectId::new("a")).is_none());
+}
+
+#[test]
+fn a_loaded_transcript_replaces_the_old_one_and_resets_the_list() {
+    let mut s = state();
+    s.apply(Update::ItemUpserted {
+        thread_id: ThreadId::new("a1"),
+        item: assistant("old", "stale"),
+    });
+    let outcome = s.apply(Update::TranscriptLoaded {
+        thread_id: ThreadId::new("a1"),
+        items: vec![assistant("m1", "hi"), approval("ap", "req-1")],
+    });
+    assert_eq!(
+        outcome.transcript_changes,
+        vec![(ThreadId::new("a1"), TranscriptChange::Reset)]
+    );
+    let ids: Vec<_> = s
+        .transcript(&ThreadId::new("a1"))
+        .items()
+        .iter()
+        .map(|i| i.id.0.clone())
+        .collect();
+    assert_eq!(ids, ["m1", "ap"]);
+    assert_eq!(
+        s.thread_status(&ThreadId::new("a1")),
+        Some(ThreadStatus::Waiting)
+    );
+}

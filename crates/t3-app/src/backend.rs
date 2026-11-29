@@ -5,11 +5,14 @@
 //! wrap `t3-client`; until then [`DemoBackend`](crate::demo::DemoBackend) fakes a server in
 //! memory.
 
-use crate::model::{Command, Update};
+use crate::model::{Command, ThreadId, Update};
 
 pub trait Backend: 'static {
     /// Opens the update stream. The first update is an [`Update::Snapshot`].
     fn subscribe(&self) -> async_channel::Receiver<Update>;
     /// Forwards a user intent (send, stop, approval response, new thread).
     fn execute(&self, command: Command);
+    /// The thread the UI is showing (or none). A backend that streams thread detail
+    /// subscribes to exactly this one and drops the previous subscription.
+    fn select_thread(&self, _thread: Option<ThreadId>) {}
 }

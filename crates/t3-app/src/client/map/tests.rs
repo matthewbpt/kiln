@@ -1,0 +1,464 @@
+//! Mapping tests on real payloads from `t3-protocol/tests/fixtures`.
+
+use serde_json::{Value, json};
+use t3_protocol::orchestration as wire;
+
+use super::*;
+use crate::model::*;
+
+fn fixture(name: &str) -> Vec<Value> {
+    let path = format!(
+        "{}/../t3-protocol/tests/fixtures/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+/// The two real thread projections (a Claude thread with commands, tools, a failed command).
+fn projections() -> Vec<wire::ThreadProjection> {
+    fixture("thread_snapshots.json")
+        .into_iter()
+        .map(|snapshot| serde_json::from_value(snapshot["projection"].clone()).unwrap())
+        .collect()
+}
+
+/// The real shell snapshot: a codex thread and a delegated claude thread with a pending request.
+fn shell() -> wire::ShellSnapshot {
+    let item: wire::ShellStreamItem =
+        serde_json::from_value(fixture("shell_stream.json").remove(0)).unwrap();
+    match item {
+        wire::ShellStreamItem::Snapshot { snapshot, .. } => *snapshot,
+        other => panic!("{other:?}"),
+    }
+}
+
+// ---- shell -------------------------------------------------------------------------------
+
+#[test]
+fn project_shell_maps_to_a_sidebar_project() {
+    let shell = shell();
+    let project = project(&EnvironmentId::new("env"), &shell.projects[0]);
+    assert_eq!(project.id, ProjectId::new("project-a"));
+    assert_eq!(project.environment_id, EnvironmentId::new("env"));
+    assert_eq!(project.name, "A project");
+    assert_eq!(project.workspace_root, "/workspace/a");
+}
+
+#[test]
+fn thread_shells_map_status_model_mode_and_pending_requests() {
+    let shell = shell();
+    let running = thread_shell(&shell.threads[0], false);
+    assert_eq!(running.session, Some(SessionStatus::Running));
+    assert!(!running.has_pending_approval);
+    assert_eq!(running.status(), ThreadStatus::Running);
+    assert_eq!(running.model.provider, ProviderKind::Codex);
+    assert_eq!(running.model.model, "gpt-5.4");
+    assert_eq!(running.runtime_mode, RuntimeMode::FullAccess);
+
+    let delegated = thread_shell(&shell.threads[1], false);
+    assert!(delegated.has_pending_approval);
+    assert_eq!(delegated.status(), ThreadStatus::Waiting);
+    assert_eq!(delegated.title, "Implement P1");
+    assert_eq!(delegated.model.provider, ProviderKind::ClaudeAgent);
+    assert_eq!(delegated.model.model, "claude-opus-5-5");
+    assert_eq!(delegated.runtime_mode, RuntimeMode::ApprovalRequired);
+    assert_eq!(delegated.branch.as_deref(), Some("t3/9d101190"));
+    assert!(delegated.worktree_path.is_some());
+}
+
+#[test]
+fn archived_threads_are_flagged() {
+    let shell = shell();
+    assert!(thread_shell(&shell.threads[0], true).archived);
+    assert!(!thread_shell(&shell.threads[0], false).archived);
+}
+
+#[test]
+fn shell_status_maps_to_session_status() {
+    use wire::ShellThreadStatus as S;
+    let cases = [
+        (S::Idle, None),
+        (S::Preparing, Some(SessionStatus::Starting)),
+        (S::Starting, Some(SessionStatus::Starting)),
+        (S::Running, Some(SessionStatus::Running)),
+        (S::Completed, Some(SessionStatus::Ready)),
+        (S::Interrupted, Some(SessionStatus::Interrupted)),
+        (S::Failed, Some(SessionStatus::Error)),
+        (S::Cancelled, Some(SessionStatus::Stopped)),
+    ];
+    for (status, expected) in cases {
+        assert_eq!(session_status(status), expected, "{status:?}");
+    }
+}
+
+#[test]
+fn supervisor_states_map_to_connection_states() {
+    use std::time::Duration;
+    use t3_client::supervisor::ConnectionState as S;
+    assert_eq!(connection(&S::Offline), ConnectionState::Disconnected);
+    assert_eq!(
+        connection(&S::Connecting { attempt: 2 }),
+        ConnectionState::Connecting
+    );
+    assert_eq!(connection(&S::Ready), ConnectionState::Connected);
+    assert_eq!(
+        connection(&S::Backoff {
+            attempt: 1,
+            retry_in: Duration::from_secs(1),
+            error: "x".into()
+        }),
+        ConnectionState::Backoff
+    );
+    assert_eq!(
+        connection(&S::AuthFailed { error: "no".into() }),
+        ConnectionState::AuthFailed
+    );
+}
+
+// ---- transcript --------------------------------------------------------------------------
+
+fn kinds(items: &[TranscriptItem]) -> Vec<&'static str> {
+    items
+        .iter()
+        .map(|i| match &i.kind {
+            ItemKind::UserMessage { .. } => "user",
+            ItemKind::AssistantMessage { .. } => "assistant",
+            ItemKind::ToolCall { .. } => "tool",
+            ItemKind::Approval { .. } => "approval",
+            ItemKind::Plan { .. } => "plan",
+            ItemKind::Error { .. } => "error",
+        })
+        .collect()
+}
+
+#[test]
+fn a_real_timeline_maps_to_messages_and_tool_calls_and_hides_reasoning() {
+    let projection = &projections()[0];
+    let items = transcript(projection);
+    let visible: Vec<_> = projection
+        .visible_turn_items
+        .iter()
+        .filter_map(|r| r.item.known())
+        .collect();
+    let reasoning = visible
+        .iter()
+        .filter(|i| matches!(i.body, wire::TurnItemBody::Reasoning(_)))
+        .count();
+    assert!(reasoning > 0, "the fixture has reasoning rows to skip");
+    assert!(items.len() < visible.len());
+    let k = kinds(&items);
+    assert_eq!(k[0], "user");
+    assert!(k.contains(&"assistant") && k.contains(&"tool"));
+    // Timeline order is the projection's position order.
+    assert!(items.windows(2).all(|w| w[0].created_at <= w[1].created_at));
+}
+
+#[test]
+fn messages_are_keyed_by_message_id_so_the_composers_optimistic_item_is_replaced() {
+    let projection = &projections()[0];
+    let items = transcript(projection);
+    let wire::TurnItemBody::UserMessage(user) =
+        &projection.visible_turn_items[0].item.known().unwrap().body
+    else {
+        panic!("first row is the user message");
+    };
+    assert_eq!(items[0].id, ItemId::new(user.message_id.as_str()));
+    assert_ne!(
+        items[0].id.as_str(),
+        projection.visible_turn_items[0].source_item_id.as_str()
+    );
+}
+
+#[test]
+fn commands_become_bash_tool_calls_with_output_and_failures_show_as_failed() {
+    let failed = transcript(&projections()[1])
+        .into_iter()
+        .filter_map(|i| match i.kind {
+            ItemKind::ToolCall {
+                name,
+                status: ToolStatus::Failed,
+                detail,
+                ..
+            } => Some((name, detail)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(failed.len(), 1, "the fixture has one failed command");
+    assert_eq!(failed[0].0, "Bash");
+    assert!(failed[0].1.starts_with("$ "));
+
+    let tools = transcript(&projections()[0])
+        .into_iter()
+        .filter(|i| matches!(&i.kind, ItemKind::ToolCall { name, .. } if name == "ToolSearch"))
+        .count();
+    assert!(tools > 0, "dynamic tools keep their tool name");
+}
+
+/// A projection with one approval row, built from the real fixture plus a hand-written
+/// `approval_request` item (the fixtures have none) and its runtime request.
+fn approval_projection(request_status: &str, decision: Option<&str>) -> wire::ThreadProjection {
+    let mut value = serde_json::to_value(&projections()[0]).unwrap();
+    value["visibleTurnItems"] = json!([]);
+    let mut item = serde_json::to_value(
+        projections()[0]
+            .turn_items
+            .iter()
+            .find_map(|i| {
+                i.known()
+                    .filter(|k| matches!(k.body, wire::TurnItemBody::CommandExecution(_)))
+            })
+            .unwrap(),
+    )
+    .unwrap();
+    let object = item.as_object_mut().unwrap();
+    for key in ["input", "output", "exitCode"] {
+        object.remove(key);
+    }
+    object.extend([
+        ("id".to_owned(), json!("turn-item:runtime-request:req-1")),
+        ("type".to_owned(), json!("approval_request")),
+        ("status".to_owned(), json!("waiting")),
+        ("requestId".to_owned(), json!("req-1")),
+        ("requestKind".to_owned(), json!("command")),
+        ("prompt".to_owned(), json!("Run `cargo test`?")),
+        ("reason".to_owned(), json!("It touches the network")),
+    ]);
+    value["visibleTurnItems"] = json!([{
+        "position": 0, "visibility": "local",
+        "sourceThreadId": item["threadId"], "sourceItemId": item["id"], "item": item,
+    }]);
+    let mut request = serde_json::to_value(wire::RuntimeRequest {
+        id: "req-1".into(),
+        node_id: "node-1".into(),
+        provider_turn_id: None,
+        native_request_ref: None,
+        kind: wire::RuntimeRequestKind::Command,
+        status: wire::RuntimeRequestStatus::Pending,
+        response_capability: wire::ResponseCapability::Message,
+        created_at: "2026-11-28T20:37:23.185Z".parse().unwrap(),
+        resolved_at: None,
+        decision: None,
+        feedback: None,
+        answers: None,
+    })
+    .unwrap();
+    request["status"] = json!(request_status);
+    if let Some(decision) = decision {
+        request["decision"] = json!(decision);
+    }
+    value["runtimeRequests"] = json!([request]);
+    serde_json::from_value(value).unwrap()
+}
+
+#[test]
+fn a_pending_runtime_request_is_a_pending_approval() {
+    let items = transcript(&approval_projection("pending", None));
+    let [item] = items.as_slice() else {
+        panic!("{items:?}")
+    };
+    let ItemKind::Approval {
+        request_id,
+        summary,
+        detail,
+        state,
+    } = &item.kind
+    else {
+        panic!("{item:?}")
+    };
+    assert_eq!(request_id, &RequestId::new("req-1"));
+    assert_eq!(summary, "Run `cargo test`?");
+    assert_eq!(detail, "It touches the network");
+    assert_eq!(*state, ApprovalState::Pending);
+}
+
+#[test]
+fn a_resolved_runtime_request_shows_its_decision() {
+    let state = |status, decision| match &transcript(&approval_projection(status, decision))[0].kind
+    {
+        ItemKind::Approval { state, .. } => *state,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        state("resolved", Some("accept")),
+        ApprovalState::Resolved(ApprovalDecision::Approve)
+    );
+    assert_eq!(
+        state("resolved", Some("acceptForSession")),
+        ApprovalState::Resolved(ApprovalDecision::Approve)
+    );
+    assert_eq!(
+        state("resolved", Some("decline")),
+        ApprovalState::Resolved(ApprovalDecision::Deny)
+    );
+    assert_eq!(
+        state("cancelled", None),
+        ApprovalState::Resolved(ApprovalDecision::Deny)
+    );
+}
+
+// ---- commands ----------------------------------------------------------------------------
+
+fn codex(model: &str) -> ModelSelection {
+    ModelSelection {
+        provider: ProviderKind::Codex,
+        model: model.into(),
+    }
+}
+
+fn as_json(command: &wire::Command) -> Value {
+    serde_json::to_value(command).unwrap()
+}
+
+#[test]
+fn sending_a_message_dispatches_message_dispatch_with_the_composers_model() {
+    let command = Command::SendMessage {
+        thread_id: ThreadId::new("t1"),
+        message_id: ItemId::new("m1"),
+        text: "Fix the build".into(),
+        model: codex("gpt-5.4"),
+        runtime_mode: RuntimeMode::FullAccess,
+    };
+    let wire = dispatch_command(
+        &command,
+        &ThreadFacts {
+            untitled: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let json = as_json(&wire);
+    assert_eq!(json["type"], "message.dispatch");
+    assert_eq!(json["threadId"], "t1");
+    assert_eq!(json["messageId"], "m1");
+    assert_eq!(json["text"], "Fix the build");
+    assert_eq!(json["createdBy"], "user");
+    assert_eq!(json["titleSeed"], "Fix the build");
+    assert_eq!(
+        json["modelSelection"],
+        json!({"instanceId": "codex", "model": "gpt-5.4"})
+    );
+    assert_eq!(json["dispatchMode"], json!({"type": "start_immediately"}));
+    assert_eq!(json["attachments"], json!([]));
+    // Same shape as a real message.dispatch from the fixtures: decodes back as one.
+    let decoded: wire::Command = serde_json::from_value(json).unwrap();
+    assert_eq!(decoded.command_type(), "message.dispatch");
+
+    let titled = dispatch_command(&command, &ThreadFacts::default()).unwrap();
+    assert!(as_json(&titled).get("titleSeed").is_none());
+}
+
+#[test]
+fn an_unchanged_model_keeps_the_servers_selection_and_its_options() {
+    let current: wire::ModelSelection = serde_json::from_value(json!({
+        "instanceId": "claudeAgent", "model": "claude-opus-5-5",
+        "options": [{"id": "fastMode", "value": false}]
+    }))
+    .unwrap();
+    let same = ModelSelection {
+        provider: ProviderKind::ClaudeAgent,
+        model: "claude-opus-5-5".into(),
+    };
+    assert_eq!(wire_model_selection(&same, Some(&current)), current);
+    let other = ModelSelection {
+        provider: ProviderKind::ClaudeAgent,
+        model: "claude-haiku-5-5".into(),
+    };
+    let picked = wire_model_selection(&other, Some(&current));
+    assert_eq!(picked.instance_id.as_str(), "claudeAgent");
+    assert_eq!(picked.model, "claude-haiku-5-5");
+    assert_eq!(picked.options, None);
+}
+
+#[test]
+fn stop_interrupts_the_active_run_and_does_nothing_without_one() {
+    let command = Command::Stop {
+        thread_id: ThreadId::new("t1"),
+    };
+    assert!(dispatch_command(&command, &ThreadFacts::default()).is_none());
+    let facts = ThreadFacts {
+        active_run_id: Some("run-1".into()),
+        ..Default::default()
+    };
+    let json = as_json(&dispatch_command(&command, &facts).unwrap());
+    assert_eq!(json["type"], "run.interrupt");
+    assert_eq!(json["threadId"], "t1");
+    assert_eq!(json["runId"], "run-1");
+}
+
+#[test]
+fn approval_responses_become_runtime_request_respond() {
+    let respond = |decision| {
+        as_json(
+            &dispatch_command(
+                &Command::RespondToApproval {
+                    thread_id: ThreadId::new("t1"),
+                    request_id: RequestId::new("req-1"),
+                    decision,
+                },
+                &ThreadFacts::default(),
+            )
+            .unwrap(),
+        )
+    };
+    let approve = respond(ApprovalDecision::Approve);
+    assert_eq!(approve["type"], "runtime-request.respond");
+    assert_eq!(approve["requestId"], "req-1");
+    assert_eq!(approve["decision"], "accept");
+    assert_eq!(respond(ApprovalDecision::Deny)["decision"], "decline");
+}
+
+#[test]
+fn creating_a_thread_becomes_thread_create_with_the_chosen_id() {
+    let json = as_json(
+        &dispatch_command(
+            &Command::CreateThread {
+                thread_id: ThreadId::new("t9"),
+                project_id: ProjectId::new("p1"),
+                model: codex("gpt-5.4"),
+                runtime_mode: RuntimeMode::ApprovalRequired,
+            },
+            &ThreadFacts::default(),
+        )
+        .unwrap(),
+    );
+    assert_eq!(json["type"], "thread.create");
+    assert_eq!(json["threadId"], "t9");
+    assert_eq!(json["projectId"], "p1");
+    assert_eq!(json["runtimeMode"], "approval-required");
+    assert_eq!(json["interactionMode"], "default");
+    assert_eq!(json["title"], "New thread");
+    assert_eq!(json["branch"], Value::Null);
+    let decoded: wire::Command = serde_json::from_value(json).unwrap();
+    assert_eq!(decoded.command_type(), "thread.create");
+}
+
+#[test]
+fn environment_management_needs_no_dispatch() {
+    let remove = Command::RemoveEnvironment {
+        environment_id: EnvironmentId::new("e"),
+    };
+    assert!(dispatch_command(&remove, &ThreadFacts::default()).is_none());
+}
+
+#[test]
+fn a_changed_composer_mode_is_applied_before_the_message() {
+    let send = Command::SendMessage {
+        thread_id: ThreadId::new("t1"),
+        message_id: ItemId::new("m1"),
+        text: "go".into(),
+        model: codex("gpt-5.4"),
+        runtime_mode: RuntimeMode::ApprovalRequired,
+    };
+    let facts = |mode| ThreadFacts {
+        runtime_mode: mode,
+        ..Default::default()
+    };
+    assert!(
+        runtime_mode_update(&send, &facts(Some(wire::RuntimeMode::ApprovalRequired))).is_none()
+    );
+    assert!(runtime_mode_update(&send, &facts(None)).is_none());
+    let json =
+        as_json(&runtime_mode_update(&send, &facts(Some(wire::RuntimeMode::FullAccess))).unwrap());
+    assert_eq!(json["type"], "thread.runtime-mode.set");
+    assert_eq!(json["runtimeMode"], "approval-required");
+}
