@@ -56,6 +56,9 @@ pub enum EnvironmentHttpError {
         reason: String,
         trace_id: String,
     },
+    /// 400 for a body or parameters that do not decode.
+    #[serde(rename = "EnvironmentHttpBadRequestError")]
+    BadRequest { message: String },
     /// 500, `code: "internal_error"`.
     #[serde(rename = "EnvironmentInternalError", rename_all = "camelCase")]
     Internal {
@@ -108,7 +111,9 @@ impl EnvironmentHttpError {
     /// The HTTP status the error class is sent with.
     pub fn status(&self) -> u16 {
         match self {
-            EnvironmentHttpError::RequestInvalid { .. } => 400,
+            EnvironmentHttpError::RequestInvalid { .. } | EnvironmentHttpError::BadRequest { .. } => {
+                400
+            }
             EnvironmentHttpError::AuthInvalid { .. } => 401,
             EnvironmentHttpError::ScopeRequired { .. } => 403,
             EnvironmentHttpError::ResourceNotFound { .. } => 404,

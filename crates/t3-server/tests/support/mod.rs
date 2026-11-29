@@ -1,0 +1,219 @@
+//! In-process harness: a real server on an ephemeral port with a temp home, driven over real HTTP
+//! and WebSocket.
+
+#![allow(dead_code)]
+
+use std::time::Duration;
+
+use futures::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use t3_protocol::auth::AuthScope;
+use t3_server::auth::{PairingOptions, issue_pairing_credential};
+use t3_server::rpc::Registry;
+use t3_server::{App, RunningServer, ServerOptions};
+use tokio_tungstenite::tungstenite::Message;
+
+pub const TIMEOUT: Duration = Duration::from_secs(5);
+
+pub struct Harness {
+    pub home: tempfile::TempDir,
+    pub server: RunningServer,
+    pub base: String,
+    pub http: reqwest::Client,
+}
+
+pub fn options(home: &std::path::Path) -> ServerOptions {
+    let mut options = ServerOptions::new(home.to_path_buf());
+    options.host = "127.0.0.1".into();
+    options.port = 0;
+    options.heartbeat_interval = Duration::from_millis(300);
+    options
+}
+
+impl Harness {
+    pub async fn start() -> Self {
+        Self::start_with(|_| {}).await
+    }
+
+    /// Starts a server whose registry the test may extend.
+    pub async fn start_with(extend: impl FnOnce(&mut Registry)) -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let server = serve(home.path(), extend).await;
+        let base = format!("http://{}", server.local_addr());
+        Harness {
+            home,
+            server,
+            base,
+            http: reqwest::Client::new(),
+        }
+    }
+
+    pub fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.base)
+    }
+
+    /// Mints a pairing code the way `t3r-server auth pairing create` does.
+    pub fn pair(&self, scopes: Option<Vec<AuthScope>>) -> String {
+        issue_pairing_credential(
+            self.home.path(),
+            PairingOptions {
+                label: Some("test".into()),
+                scopes,
+                ..PairingOptions::default()
+            },
+        )
+        .unwrap()
+        .credential
+    }
+
+    pub async fn exchange_raw(&self, code: &str) -> reqwest::Response {
+        let form = serde_urlencoded::to_string([
+            (
+                "grant_type",
+                "urn:ietf:params:oauth:grant-type:token-exchange",
+            ),
+            ("subject_token", code),
+            (
+                "subject_token_type",
+                "urn:t3:params:oauth:token-type:environment-bootstrap",
+            ),
+            (
+                "requested_token_type",
+                "urn:ietf:params:oauth:token-type:access_token",
+            ),
+            ("client_label", "iPhone"),
+            ("client_device_type", "mobile"),
+            ("client_os", "iOS"),
+        ])
+        .unwrap();
+        self.http
+            .post(self.url("/oauth/token"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(form)
+            .send()
+            .await
+            .unwrap()
+    }
+
+    pub async fn exchange(&self, code: &str) -> String {
+        let response = self.exchange_raw(code).await;
+        assert_eq!(response.status(), 200);
+        let body: Value = response.json().await.unwrap();
+        body["access_token"].as_str().unwrap().to_owned()
+    }
+
+    pub async fn ticket(&self, token: &str) -> String {
+        let response = self
+            .http
+            .post(self.url("/api/auth/websocket-ticket/rpc"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body: Value = response.json().await.unwrap();
+        body["ticket"].as_str().unwrap().to_owned()
+    }
+
+    /// Pairs with the standard scopes and opens `/ws` the way mobile does.
+    pub async fn connect_mobile(&self) -> Ws {
+        let code = self.pair(None);
+        let token = self.exchange(&code).await;
+        let ticket = self.ticket(&token).await;
+        self.connect(&ticket, "").await
+    }
+
+    pub async fn connect(&self, ticket: &str, extra_query: &str) -> Ws {
+        let url = format!(
+            "ws://{}/ws?wsTicket={ticket}&clientSurface=mobile&clientDeviceType=phone&clientOs=iOS&orchestrationProtocol=2&clientCapabilities=settingsSecretReferences,httpUsageLimitSources{extra_query}",
+            self.server.local_addr()
+        );
+        let (socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        Ws { socket }
+    }
+}
+
+pub async fn serve(home: &std::path::Path, extend: impl FnOnce(&mut Registry)) -> RunningServer {
+    let app = App::open(options(home)).unwrap();
+    let mut registry = app.default_registry();
+    extend(&mut registry);
+    app.serve(registry).await.unwrap()
+}
+
+pub struct Ws {
+    pub socket: tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+}
+
+impl Ws {
+    pub async fn send(&mut self, frame: Value) {
+        self.socket
+            .send(Message::text(frame.to_string()))
+            .await
+            .unwrap();
+    }
+
+    /// Next text frame, raw.
+    pub async fn recv_text(&mut self) -> String {
+        loop {
+            let message = tokio::time::timeout(TIMEOUT, self.socket.next())
+                .await
+                .expect("timed out waiting for a frame")
+                .expect("socket closed")
+                .unwrap();
+            if let Message::Text(text) = message {
+                return text.to_string();
+            }
+        }
+    }
+
+    /// Next frame that is not a heartbeat `Pong`.
+    pub async fn recv(&mut self) -> Value {
+        loop {
+            let frame: Value = serde_json::from_str(&self.recv_text().await).unwrap();
+            if frame != json!({"_tag": "Pong"}) {
+                return frame;
+            }
+        }
+    }
+
+    /// Frames (Pongs excluded) that arrive within `window`.
+    pub async fn drain(&mut self, window: Duration) -> Vec<Value> {
+        let mut frames = Vec::new();
+        let deadline = tokio::time::Instant::now() + window;
+        while let Ok(Some(Ok(message))) =
+            tokio::time::timeout_at(deadline, self.socket.next()).await
+        {
+            if let Message::Text(text) = message {
+                let frame: Value = serde_json::from_str(&text).unwrap();
+                if frame != json!({"_tag": "Pong"}) {
+                    frames.push(frame);
+                }
+            }
+        }
+        frames
+    }
+}
+
+pub fn ws_schema_validator(def: &str) -> jsonschema::Validator {
+    let path = format!(
+        "{}/../../docs/reference/schemas/ws-rpc.schema.json",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let doc: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let schema = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$defs": doc["definitions"],
+        "$ref": format!("#/$defs/{def}"),
+    });
+    jsonschema::validator_for(&schema).unwrap()
+}
+
+pub fn fixture(path: &str) -> Value {
+    let path = format!(
+        "{}/../../docs/reference/fixtures/{path}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
