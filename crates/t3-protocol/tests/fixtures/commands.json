@@ -1,0 +1,82 @@
+[
+  {
+    "type": "thread.create", "commandId": "c1", "createdBy": "user", "creationSource": "mobile",
+    "threadId": "thread-1", "projectId": "project-1", "title": "New thread",
+    "modelSelection": { "instanceId": "codex", "model": "gpt-5.4", "options": [{ "id": "reasoningEffort", "value": "xhigh" }] },
+    "runtimeMode": "approval-required", "interactionMode": "plan", "branch": null, "worktreePath": null
+  },
+  {
+    "type": "message.dispatch", "commandId": "c2", "createdBy": "user", "creationSource": "web",
+    "threadId": "thread-1", "messageId": "m2", "text": "Fix the build",
+    "attachments": [{ "type": "image", "id": "att-1", "name": "photo.png", "mimeType": "image/png", "sizeBytes": 1024 }],
+    "titleSeed": "Fix the build",
+    "modelSelection": { "instanceId": "codex", "model": "gpt-5.4" },
+    "sourcePlanRef": { "threadId": "thread-1", "planId": "plan-1" },
+    "freshContext": true,
+    "dispatchMode": { "type": "start_immediately" }
+  },
+  {
+    "type": "message.dispatch", "commandId": "c3", "createdBy": "user", "creationSource": "web",
+    "threadId": "thread-1", "messageId": "m3", "text": "And the tests", "attachments": [],
+    "deliveryIntent": "auto", "dispatchMode": { "type": "start_immediately" }
+  },
+  {
+    "type": "message.dispatch", "commandId": "c4", "threadId": "thread-1", "messageId": "c4",
+    "guestMessageId": "guest-1", "text": "", "attachments": [],
+    "dispatchMode": { "type": "queue_after_active" }, "createdBy": "user", "creationSource": "web"
+  },
+  {
+    "type": "message.dispatch", "commandId": "c5", "createdBy": "agent", "creationSource": "server",
+    "threadId": "thread-1", "messageId": "m5", "text": "/compact", "attachments": [],
+    "idleCompaction": "beforeCacheExpires",
+    "dispatchMode": { "type": "defer_start", "workspaceStrategy": { "type": "worktree", "baseRef": "main", "startFromOrigin": true } }
+  },
+  {
+    "type": "message.dispatch", "commandId": "c6", "createdBy": "user", "creationSource": "mobile",
+    "threadId": "thread-1", "messageId": "m6", "text": "Actually use rust", "attachments": [],
+    "dispatchMode": { "type": "steer_active", "targetRunId": "run:thread:thread-1:ordinal:1" }
+  },
+  { "type": "thread.archive", "commandId": "c7", "threadId": "thread-1" },
+  { "type": "thread.unarchive", "commandId": "c8", "threadId": "thread-1" },
+  { "type": "thread.delete", "commandId": "c9", "threadId": "thread-1", "onlyIfUnused": true },
+  { "type": "thread.settle", "commandId": "c10", "threadId": "thread-1" },
+  { "type": "thread.unsettle", "commandId": "c11", "threadId": "thread-1", "reason": "user", "restoreUnsettledAt": null },
+  { "type": "thread.snooze", "commandId": "c12", "threadId": "thread-1", "snoozedUntil": "2026-06-08T10:00:00.000Z" },
+  { "type": "thread.unsnooze", "commandId": "c13", "threadId": "thread-1", "reason": "user" },
+  { "type": "thread.auto-settle.set", "commandId": "c14", "threadId": "thread-1", "enabled": false },
+  { "type": "thread.pin", "commandId": "c15", "threadId": "thread-1", "orderKey": "a0" },
+  { "type": "thread.unpin", "commandId": "c16", "threadId": "thread-1" },
+  { "type": "thread.pin.reorder", "commandId": "c17", "threadId": "thread-1", "orderKey": "a1" },
+  { "type": "thread.active.reorder", "commandId": "c18", "threadId": "thread-1", "orderKey": "a2" },
+  { "type": "thread.visit", "commandId": "c19", "threadId": "thread-1", "visitedAt": "2026-06-08T10:00:01.000Z", "opened": true, "searchQuery": "build" },
+  { "type": "thread.mark-unread", "commandId": "c20", "threadId": "thread-1" },
+  { "type": "thread.metadata.update", "commandId": "c21", "threadId": "thread-1", "title": "Renamed", "branch": "t3/abc", "worktreePath": null, "expectedEmpty": true },
+  { "type": "thread.model-selection.set", "commandId": "c21:model-selection", "threadId": "thread-1", "modelSelection": { "instanceId": "claudeAgent", "model": "claude-opus-5-5" } },
+  { "type": "thread.runtime-mode.set", "commandId": "c22", "threadId": "thread-1", "runtimeMode": "auto-accept-edits" },
+  { "type": "thread.interaction-mode.set", "commandId": "c23", "threadId": "thread-1", "interactionMode": "default" },
+  { "type": "thread.stop", "commandId": "c24", "threadId": "thread-1" },
+  { "type": "subagent.stop", "commandId": "c25", "threadId": "thread-1", "runId": "run:thread:thread-1:ordinal:1", "subagentId": "node:delegated-task:c0" },
+  { "type": "run.interrupt", "commandId": "c26", "threadId": "thread-1", "runId": "run:thread:thread-1:ordinal:1", "holdQueue": true },
+  { "type": "runtime-request.respond", "commandId": "c27", "threadId": "thread-1", "requestId": "rr-1", "decision": "acceptForSession", "feedback": "ok" },
+  {
+    "type": "runtime-request.respond", "commandId": "c28", "threadId": "thread-1", "requestId": "rr-2",
+    "answers": { "q1": "yes", "q2": ["a", "b"] },
+    "attachmentsByQuestionId": { "q1": [{ "type": "file", "id": "att-2", "name": "notes.txt", "mimeType": "text/plain", "sizeBytes": 12 }] }
+  },
+  { "type": "thread.user-input.dismiss", "commandId": "c29", "threadId": "thread-1", "requestId": "rr-2" },
+  { "type": "checkpoint.rollback", "restoreFiles": true, "commandId": "c30", "threadId": "thread-1", "scopeId": "checkpoint-scope:thread:thread-1:name:root", "checkpointId": "checkpoint:scope:x:name:0" },
+  { "type": "provider-session.detach", "commandId": "c31:detach:s1", "threadId": "thread-1", "providerSessionId": "s1", "reason": "client-requested" },
+  { "type": "thread.fork", "commandId": "c32", "createdBy": "user", "creationSource": "web", "sourceThreadId": "thread-1", "targetThreadId": "thread-2", "sourcePoint": { "type": "run", "runId": "run:thread:thread-1:ordinal:1" }, "title": "Fork" },
+  { "type": "queued-message.promote-to-steer", "commandId": "c33", "threadId": "thread-1", "queuedRunId": "run:thread:thread-1:ordinal:3", "targetRunId": "run:thread:thread-1:ordinal:2" },
+  { "type": "queued-run.cancel", "commandId": "c34", "threadId": "thread-1", "runId": "run:thread:thread-1:ordinal:3" },
+  { "type": "queued-run.start", "commandId": "c35", "threadId": "thread-1", "runId": "run:thread:thread-1:ordinal:3" },
+  { "type": "queued-run.reorder", "commandId": "c36", "threadId": "thread-1", "runId": "run:thread:thread-1:ordinal:3", "beforeRunId": null },
+  { "type": "queued-run.edit", "commandId": "c37", "threadId": "thread-1", "runId": "run:thread:thread-1:ordinal:3", "text": "edited", "attachments": [] },
+  { "type": "queue.resume", "commandId": "c38", "threadId": "thread-1" },
+  { "type": "prepared-run.retry", "commandId": "c39", "threadId": "thread-1", "runId": "run:thread:thread-1:ordinal:1" },
+  { "type": "prepared-run.release", "commandId": "c40", "threadId": "thread-1", "runId": "run:thread:thread-1:ordinal:1" },
+  { "type": "prepared-run.progress", "commandId": "c41", "threadId": "thread-1", "runId": "run:thread:thread-1:ordinal:1", "phase": "setup" },
+  { "type": "prepared-run.fail", "commandId": "c42", "threadId": "thread-1", "runId": "run:thread:thread-1:ordinal:1", "failure": { "class": "unknown", "message": "Setup script failed", "code": "workspace_preparation_failed", "retryable": true } },
+  { "type": "thread.guest-message.dismiss", "commandId": "c43", "threadId": "thread-1", "guestMessageId": "guest-1" },
+  { "type": "thread.pull-request.watch", "commandId": "c44", "threadId": "thread-1", "host": "github.com", "repository": "test/repo", "number": 12, "watching": false }
+]

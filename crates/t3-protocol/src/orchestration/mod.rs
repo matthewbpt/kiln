@@ -5,6 +5,7 @@
 //! Nested structures this build does not interpret are kept as raw [`serde_json::Value`], so
 //! they survive a decode and re-encode unchanged.
 
+mod command;
 mod common;
 mod event;
 mod provider;
@@ -15,6 +16,7 @@ mod stream;
 mod thread;
 mod turn_item;
 
+pub use command::*;
 pub use common::*;
 pub use event::*;
 pub use provider::*;

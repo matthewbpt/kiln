@@ -1,0 +1,527 @@
+//! `OrchestrationV2Command`: what clients send to `orchestration.dispatchCommand`.
+//!
+//! Every command has a client-generated `commandId`, the idempotency key. Integration commands
+//! this build does not interpret (pull requests, issues, title regeneration) keep their fields
+//! as raw JSON. A `type` that is not a public command fails to decode, as upstream rejects it.
+//! The server-only `OrchestrationV2InternalCommand`s are not modelled here.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use super::common::{
+    Actor, ApprovalDecision, ChatAttachment, CompletionWake, CreationSource,
+    DelegatedCompletionRef, IdleCompaction, InteractionMode, LinkOrigin, LinkedThread,
+    ModelSelection, ProviderFailure, RuntimeMode, SourcePlanRef, WorkflowOrigin, WorkspaceStrategy,
+};
+use super::records::Notification;
+use crate::ids::{
+    CheckpointId, CheckpointScopeId, CommandId, GuestMessageId, MessageId, NodeId, ProjectId,
+    ProviderSessionId, RunId, RuntimeRequestId, ScheduledTaskId, ThreadId,
+};
+use crate::serde_util::double_option;
+use crate::time::Timestamp;
+
+macro_rules! commands {
+    ($( $(#[$meta:meta])* $variant:ident = $tag:literal $body:tt ),* $(,)?) => {
+        #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+        #[serde(tag = "type", rename_all_fields = "camelCase")]
+        pub enum Command {
+            $( $(#[$meta])* #[serde(rename = $tag)] $variant $body, )*
+        }
+
+        impl Command {
+            /// The wire `type`, as receipts and dispatch errors name it.
+            pub fn command_type(&self) -> &'static str {
+                match self {
+                    $( Self::$variant { .. } => $tag, )*
+                }
+            }
+        }
+    };
+}
+
+commands! {
+    ThreadStop = "thread.stop" {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        /// False when the caller stops the thread's delegated tasks itself.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stop_delegated_tasks: Option<bool>,
+    },
+    ThreadCreate = "thread.create" {
+        created_by: Actor,
+        creation_source: CreationSource,
+        command_id: CommandId,
+        thread_id: ThreadId,
+        project_id: ProjectId,
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title_renamed: Option<bool>,
+        model_selection: ModelSelection,
+        runtime_mode: RuntimeMode,
+        interaction_mode: InteractionMode,
+        branch: Option<String>,
+        worktree_path: Option<String>,
+        /// Server-only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        link_origin: Option<LinkOrigin>,
+        /// Server-only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delegated_from: Option<LinkedThread>,
+        /// Server-only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workflow_run: Option<WorkflowOrigin>,
+        /// Server-only, kept as sent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        imported_native_thread: Option<Value>,
+        /// Server-only: the first run, committed with the thread. Kept as sent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initial_message: Option<Value>,
+    },
+    ThreadArchive = "thread.archive" { command_id: CommandId, thread_id: ThreadId },
+    ThreadGuestShareClose = "thread.guest-share.close" { command_id: CommandId, thread_id: ThreadId },
+    ThreadGuestMessageDismiss = "thread.guest-message.dismiss" {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        guest_message_id: GuestMessageId,
+    },
+    ThreadUnarchive = "thread.unarchive" { command_id: CommandId, thread_id: ThreadId },
+    ThreadDelete = "thread.delete" {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        /// Delete only a thread with no runs and no messages; otherwise succeed unchanged.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        only_if_unused: Option<bool>,
+    },
+    ThreadSettle = "thread.settle" {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_latest_run_id: Option<RunId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        settled_at: Option<Timestamp>,
+    },
+    ThreadAutoSettle = "thread.auto-settle" {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        snapshot_at: Timestamp,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        settled_at: Option<Timestamp>,
+    },
+    ThreadUnsettle = "thread.unsettle" {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        /// Always `"user"`.
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]
+        restore_unsettled_at: Option<Option<String>>,
+    },
+    ThreadSnooze = "thread.snooze" {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        snoozed_until: String,
+    },
+    ThreadUnsnooze = "thread.unsnooze" {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        /// Always `"user"`.
+        reason: String,
+    },
+    ThreadAutoSettleSet = "thread.auto-settle.set" {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        enabled: bool,
+    },
+    ThreadPin = "thread.pin" {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        order_key: Option<String>,
+    },
+    ThreadUnpin = "thread.unpin" { command_id: CommandId, thread_id: ThreadId },
+    ThreadTagSet = "thread.tag.set" {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        tag: String,
+        tagged: bool,
+    },
+    ThreadPinReorder = "thread.pin.reorder" {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        order_key: String,
+    },
+    ThreadActiveReorder = "thread.active.reorder" {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        order_key: String,
+    },
+    ThreadVisit = "thread.visit" {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        visited_at: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        opened: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        search_query: Option<String>,
+    },
+    ThreadMarkUnread = "thread.mark-unread" { command_id: CommandId, thread_id: ThreadId },
+    ThreadMetadataUpdate = "thread.metadata.update" {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        regenerate_title: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]
+        branch: Option<Option<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]
+        worktree_path: Option<Option<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]
+        expected_worktree_path: Option<Option<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]
+        expected_branch: Option<Option<String>>,
+        /// A message queued in the same commit.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        continuation: Option<Continuation>,
+        /// Reject unless no message or run has landed on the thread.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_empty: Option<bool>,
+        /// `OrchestrationV2LimitRecoveryUpdate`, kept as sent.
+        #[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]
+        limit_recovery: Option<Option<Value>>,
+        /// Link (object) or unlink (null) a pull request, kept as sent.
+        #[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]
+        linked_pull_request: Option<Option<Value>>,
+    },
+    ThreadPullRequestLink = "thread.pull-request.link" (Map<String, Value>),
+    ThreadPullRequestUnlink = "thread.pull-request.unlink" (Map<String, Value>),
+    ThreadPullRequestLinkSync = "thread.pull-request-link.sync" (Map<String, Value>),
+    ThreadIssueLink = "thread.issue.link" (Map<String, Value>),
+    ThreadIssueUnlink = "thread.issue.unlink" (Map<String, Value>),
+    ThreadPullRequestWatch = "thread.pull-request.watch" (Map<String, Value>),
+    ThreadPullRequestSync = "thread.pull-request.sync" (Map<String, Value>),
+    ThreadTitleRegenerationComplete = "thread.title.regeneration.complete" (Map<String, Value>),
+    ThreadRuntimeModeSet = "thread.runtime-mode.set" {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        runtime_mode: RuntimeMode,
+    },
+    ThreadInteractionModeSet = "thread.interaction-mode.set" {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        interaction_mode: InteractionMode,
+    },
+    ThreadModelSelectionSet = "thread.model-selection.set" {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        model_selection: ModelSelection,
+    },
+    ProviderSessionDetach = "provider-session.detach" {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        provider_session_id: ProviderSessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    MessageDispatch = "message.dispatch" (Box<MessageDispatch>),
+    PreparedRunRelease = "prepared-run.release" {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        run_id: RunId,
+    },
+    NotificationDeliveryAccept = "notification.delivery.accept" {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        message_id: MessageId,
+    },
+    PreparedRunProgress = "prepared-run.progress" {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        run_id: RunId,
+        phase: PreparationPhase,
+    },
+    PreparedRunFail = "prepared-run.fail" {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        run_id: RunId,
+        failure: ProviderFailure,
+    },
+    PreparedRunRetry = "prepared-run.retry" {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        run_id: RunId,
+    },
+    SubagentStop = "subagent.stop" {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        run_id: RunId,
+        subagent_id: NodeId,
+    },
+    RunInterrupt = "run.interrupt" {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        run_id: RunId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hold_queue: Option<bool>,
+    },
+    QueuedMessagePromoteToSteer = "queued-message.promote-to-steer" {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        queued_run_id: RunId,
+        target_run_id: RunId,
+    },
+    QueueResume = "queue.resume" { command_id: CommandId, thread_id: ThreadId },
+    QueuedRunStart = "queued-run.start" {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        run_id: RunId,
+    },
+    QueuedRunReorder = "queued-run.reorder" {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        run_id: RunId,
+        before_run_id: Option<RunId>,
+    },
+    QueuedRunCancel = "queued-run.cancel" {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        run_id: RunId,
+    },
+    QueuedRunEdit = "queued-run.edit" {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_selection: Option<ModelSelection>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context: Option<Value>,
+        command_id: CommandId,
+        thread_id: ThreadId,
+        run_id: RunId,
+        text: String,
+        /// Replaces all attachments; absent keeps them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attachments: Option<Vec<ChatAttachment>>,
+    },
+    RuntimeRequestRespond = "runtime-request.respond" {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        request_id: RuntimeRequestId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decision: Option<ApprovalDecision>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        feedback: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answers: Option<Map<String, Value>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attachments_by_question_id: Option<Map<String, Value>>,
+    },
+    ThreadUserInputDismiss = "thread.user-input.dismiss" {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        request_id: RuntimeRequestId,
+    },
+    CheckpointRollback = "checkpoint.rollback" {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        restore_files: Option<bool>,
+        command_id: CommandId,
+        thread_id: ThreadId,
+        scope_id: CheckpointScopeId,
+        checkpoint_id: CheckpointId,
+    },
+    ThreadFork = "thread.fork" {
+        created_by: Actor,
+        creation_source: CreationSource,
+        command_id: CommandId,
+        source_thread_id: ThreadId,
+        target_thread_id: ThreadId,
+        source_point: ForkSourcePoint,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        side_chat: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        created_at: Option<Timestamp>,
+    },
+    ThreadMergeBack = "thread.merge_back" {
+        created_by: Actor,
+        creation_source: CreationSource,
+        command_id: CommandId,
+        source_thread_id: ThreadId,
+        target_thread_id: ThreadId,
+        source_point: ForkSourcePoint,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        created_at: Option<Timestamp>,
+    },
+    DelegatedTaskRequest = "delegated_task.request" {
+        created_by: Actor,
+        creation_source: CreationSource,
+        command_id: CommandId,
+        parent_thread_id: ThreadId,
+        parent_run_id: RunId,
+        parent_node_id: NodeId,
+        task: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        model_selection: ModelSelection,
+        runtime_mode: RuntimeMode,
+        interaction_mode: InteractionMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_strategy: Option<WorkspaceStrategy>,
+        /// Defaults to `settled_only`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        completion_wake: Option<CompletionWake>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        created_at: Option<Timestamp>,
+    },
+    DelegatedTaskWakePolicy = "delegated_task.wake-policy" {
+        command_id: CommandId,
+        parent_thread_id: ThreadId,
+        task_id: NodeId,
+        completion_wake: CompletionWake,
+    },
+    DelegatedTaskCompletionDeliveryAcknowledge = "delegated_task.completion-delivery.acknowledge" {
+        command_id: CommandId,
+        parent_thread_id: ThreadId,
+        task_id: NodeId,
+        observed_by_run_id: Option<RunId>,
+    },
+    DelegatedTaskCompletionDeliveryDispose = "delegated_task.completion-delivery.dispose" {
+        command_id: CommandId,
+        parent_thread_id: ThreadId,
+        task_id: NodeId,
+    },
+    ThreadCreatedRecord = "thread.created.record" {
+        command_id: CommandId,
+        parent_thread_id: ThreadId,
+        parent_run_id: RunId,
+        parent_node_id: NodeId,
+        target_thread_id: ThreadId,
+        target_run_id: Option<RunId>,
+    },
+    ProviderSwitch = "provider.switch" {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        model_selection: ModelSelection,
+    },
+}
+
+/// The payload of `message.dispatch`: a user (or agent) message and how to deliver it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageDispatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification: Option<Notification>,
+    /// Sends this pending guest message; the server uses the guest's text, not `text`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_message_id: Option<GuestMessageId>,
+    pub created_by: Actor,
+    pub creation_source: CreationSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled_task_id: Option<ScheduledTaskId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_thread_id: Option<ThreadId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_sender: Option<LinkedThread>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_compaction: Option<IdleCompaction>,
+    /// Start a new provider session without the thread's earlier context. Never steers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fresh_context: Option<bool>,
+    /// A JSON Schema the run's result must match. Never steers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<Map<String, Value>>,
+    pub command_id: CommandId,
+    pub thread_id: ThreadId,
+    pub message_id: MessageId,
+    pub text: String,
+    /// `OrchestrationMessageContext`, kept as sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<Value>,
+    pub attachments: Vec<ChatAttachment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_seed: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_selection: Option<ModelSelection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_plan_ref: Option<SourcePlanRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_continuation_of_run_id: Option<RunId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_limit_continuation_of_run_id: Option<RunId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_continuation_of_run_id: Option<RunId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steer_follow_up_of_run_id: Option<RunId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steer_follow_up_after_run_ordinal: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_limit_recovery_request_id: Option<CommandId>,
+    /// When set, the server picks the dispatch mode itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_intent: Option<DeliveryIntent>,
+    /// Always `true` when present: the sender asked for a separate turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explicit_queue: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_completion: Option<DelegatedCompletionRef>,
+    pub dispatch_mode: DispatchMode,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum DispatchMode {
+    /// Create the run as `preparing` while its workspace is set up.
+    DeferStart {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_strategy: Option<WorkspaceStrategy>,
+    },
+    SteerActive {
+        target_run_id: RunId,
+    },
+    RestartActive {
+        target_run_id: RunId,
+    },
+    QueueAfterActive,
+    /// Start now if nothing is active, otherwise queue.
+    StartImmediately,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DeliveryIntent {
+    Auto,
+    Steer,
+    Restart,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Continuation {
+    pub message_id: MessageId,
+    pub text: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PreparationPhase {
+    Worktree,
+    Setup,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum ForkSourcePoint {
+    LatestStable,
+    Run { run_id: RunId },
+    Checkpoint { checkpoint_id: CheckpointId },
+}
