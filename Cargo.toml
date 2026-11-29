@@ -18,6 +18,23 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
+url = "2"
+sha2 = "0.10"
+base64 = "0.22"
+rand = "0.9"
+tempfile = "3"
+# Server transport (SV1)
+axum = { version = "0.8", features = ["ws"] }
+tower-http = { version = "0.7", features = ["cors"] }
+futures = "0.3"
+hmac = "0.12"
+rusqlite = { version = "0.43", features = ["bundled"] }
+clap = { version = "4", features = ["derive", "env"] }
+qrcode = { version = "0.15", default-features = false }
+serde_urlencoded = "0.7"
+tokio-tungstenite = "0.30"
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
+jsonschema = { version = "0.63", default-features = false }
 
 [profile.dev.package."*"]
 opt-level = 1
