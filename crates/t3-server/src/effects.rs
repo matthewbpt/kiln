@@ -1,0 +1,743 @@
+//! The effect worker: claims outbox rows (per-thread FIFO, retried with backoff) and runs them.
+//!
+//! [`EffectWorker`] is the generic loop over `t3_store`'s outbox; [`OrchestratorEffects`] is what
+//! runs the effects the domain enqueues: provider turns, steers, interrupts, request answers,
+//! checkpoints and titles. A turn start finishes once the provider has the prompt; the turn's
+//! events then arrive on the session's pump, so the thread's lane is free for an interrupt.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use serde_json::{Value, json};
+use t3_domain::{Effect, ProviderInput, TitleKind, TurnOutcome, TurnStarted};
+use t3_protocol::ids::{self, ProviderTurnId, RunId, ThreadId};
+use t3_protocol::orchestration::{
+    Checkpoint, CheckpointFileSummary, CheckpointStatus, ProviderRef, ProviderSession,
+    ProviderSessionStatus, RunStatus,
+};
+use t3_providers::provider::{
+    McpServerConfig, NativeThread, OpenSessionInput, RuntimePolicy, RuntimeRequestResponse,
+    SteerInput, TurnInput, TurnMessage,
+};
+use t3_store::{EffectRecord, REPLAY_SAFE_EFFECT_TYPES, RetryOutcome, Store};
+use tokio::sync::{Notify, watch};
+
+use crate::orchestrator::{EventMapper, Orchestrator, failure};
+use crate::sessions::LiveSession;
+
+/// How long a claimed effect stays ours before another worker may take it.
+const LEASE_SECONDS: i64 = 120;
+/// How often an idle worker looks at the outbox anyway (a missed wake, a backoff expiring).
+const IDLE_POLL: Duration = Duration::from_millis(250);
+
+#[async_trait]
+pub trait EffectHandler: Send + Sync {
+    /// Runs one effect. `Err` retries it with backoff, up to the store's attempt limit.
+    async fn run(&self, effect: &EffectRecord) -> Result<(), String>;
+    /// Called once an effect has failed for the last time.
+    async fn exhausted(&self, _effect: &EffectRecord, _error: &str) {}
+}
+
+pub struct EffectWorker {
+    store: Store,
+    handler: Arc<dyn EffectHandler>,
+    name: String,
+}
+
+impl EffectWorker {
+    pub fn new(store: Store, handler: Arc<dyn EffectHandler>, name: impl Into<String>) -> Self {
+        EffectWorker {
+            store,
+            handler,
+            name: name.into(),
+        }
+    }
+
+    /// Claims and runs at most one effect. Returns whether there was one.
+    pub async fn step(&self) -> bool {
+        let store = self.store.clone();
+        let name = self.name.clone();
+        let claimed = tokio::task::spawn_blocking(move || {
+            store.claim_next_effect(&name, chrono::Duration::seconds(LEASE_SECONDS))
+        })
+        .await;
+        let record = match claimed {
+            Ok(Ok(Some(record))) => record,
+            Ok(Ok(None)) => return false,
+            Ok(Err(error)) => {
+                tracing::error!(%error, "claiming an effect failed");
+                return false;
+            }
+            Err(error) => {
+                tracing::error!(%error, "claiming an effect panicked");
+                return false;
+            }
+        };
+        let outcome = self.handler.run(&record).await;
+        let store = self.store.clone();
+        match outcome {
+            Ok(()) => {
+                let record = record.clone();
+                let _ = tokio::task::spawn_blocking(move || store.succeed_effect(&record)).await;
+            }
+            Err(error) => {
+                tracing::warn!(effect = %record.effect_id, attempt = record.attempt_count, %error, "effect failed");
+                let (failed, message) = (record.clone(), error.clone());
+                let retry = tokio::task::spawn_blocking(move || {
+                    store.fail_effect_attempt(&failed, &message)
+                })
+                .await;
+                if matches!(retry, Ok(Ok(Some(RetryOutcome::Failed)))) {
+                    self.handler.exhausted(&record, &error).await;
+                }
+            }
+        }
+        true
+    }
+
+    /// Works until shutdown: runs effects back to back, then sleeps until woken or the poll
+    /// interval passes.
+    pub async fn run(self: Arc<Self>, wake: Arc<Notify>, mut shutdown: watch::Receiver<bool>) {
+        loop {
+            if *shutdown.borrow() {
+                return;
+            }
+            let notified = wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.step().await {
+                continue;
+            }
+            tokio::select! {
+                () = &mut notified => {}
+                () = tokio::time::sleep(IDLE_POLL) => {}
+                _ = shutdown.changed() => {}
+            }
+        }
+    }
+}
+
+/// Starts the workers for an orchestrator. Returns their join handles.
+pub(crate) fn spawn_workers(
+    orchestrator: &Orchestrator,
+    shutdown: watch::Receiver<bool>,
+    count: usize,
+) -> Vec<tokio::task::JoinHandle<()>> {
+    let handler: Arc<dyn EffectHandler> = Arc::new(OrchestratorEffects {
+        orchestrator: orchestrator.clone(),
+    });
+    (0..count)
+        .map(|n| {
+            let worker = Arc::new(EffectWorker::new(
+                orchestrator.store().clone(),
+                handler.clone(),
+                format!("worker-{n}"),
+            ));
+            tokio::spawn(worker.run(orchestrator.inner.wake.clone(), shutdown.clone()))
+        })
+        .collect()
+}
+
+/// Startup recovery: requeue replay-safe effects that were running, cancel the process-bound
+/// ones, and interrupt every run whose provider turn died with the old process.
+pub(crate) async fn recover(orchestrator: &Orchestrator) {
+    match orchestrator
+        .blocking(|store| store.reconcile_outbox(REPLAY_SAFE_EFFECT_TYPES))
+        .await
+    {
+        Ok(report) => tracing::info!(requeued = report.requeued, cancelled = report.cancelled, "outbox reconciled"),
+        Err(error) => tracing::error!(%error, "outbox reconciliation failed"),
+    }
+    let Ok(snapshot) = orchestrator.blocking(|store| store.shell_snapshot()).await else {
+        return;
+    };
+    for thread in snapshot.threads {
+        let Some(run_id) = thread.active_run_id else {
+            continue;
+        };
+        let input = ProviderInput::TurnCompleted {
+            run_id: run_id.clone(),
+            outcome: TurnOutcome::Interrupted,
+        };
+        match orchestrator.ingest(&thread.id, input).await {
+            Ok(()) => tracing::info!(thread = %thread.id, run = %run_id, "interrupted an orphaned run"),
+            Err(error) => tracing::warn!(thread = %thread.id, %error, "could not interrupt an orphaned run"),
+        }
+    }
+}
+
+pub(crate) struct OrchestratorEffects {
+    orchestrator: Orchestrator,
+}
+
+fn text(error: impl std::fmt::Display) -> String {
+    error.to_string()
+}
+
+#[async_trait]
+impl EffectHandler for OrchestratorEffects {
+    async fn run(&self, record: &EffectRecord) -> Result<(), String> {
+        let effect: Effect = serde_json::from_value(record.payload.clone()).map_err(text)?;
+        let thread_id = &record.thread_id;
+        match effect {
+            Effect::ProviderTurnStart { run_id } => self.turn_start(thread_id, &run_id).await,
+            Effect::ProviderTurnInterrupt {
+                provider_turn_id, ..
+            } => self.interrupt(thread_id, provider_turn_id).await,
+            Effect::ProviderTurnSteer {
+                provider_turn_id,
+                message_id,
+                ..
+            } => self.steer(thread_id, provider_turn_id, message_id).await,
+            Effect::RuntimeRequestRespond {
+                request_id,
+                decision,
+                feedback,
+                answers,
+                ..
+            } => {
+                let live = self
+                    .orchestrator
+                    .inner
+                    .sessions
+                    .get(thread_id.as_str())
+                    .ok_or("The provider session is gone, so the request cannot be answered.")?;
+                let decision = decision
+                    .and_then(|d| serde_json::to_value(d).ok())
+                    .and_then(|d| serde_json::from_value(d).ok());
+                live.respond(RuntimeRequestResponse {
+                    request_id: request_id.to_string(),
+                    decision,
+                    feedback,
+                    answers,
+                })
+                .await
+                .map_err(text)
+            }
+            Effect::CheckpointCapture { run_id, scope_id } => {
+                self.capture(thread_id, &run_id, &scope_id).await
+            }
+            Effect::ThreadTitleGenerate { kind } => {
+                self.title(thread_id, &record.effect_id, kind).await
+            }
+        }
+    }
+
+    async fn exhausted(&self, record: &EffectRecord, error: &str) {
+        let Ok(Effect::ProviderTurnStart { run_id }) =
+            serde_json::from_value::<Effect>(record.payload.clone())
+        else {
+            return;
+        };
+        // The run never reached its provider: end it, or the thread's queue stalls.
+        self.fail_run(&record.thread_id, run_id, error).await;
+    }
+}
+
+impl OrchestratorEffects {
+    async fn fail_run(&self, thread_id: &ThreadId, run_id: RunId, message: &str) {
+        let input = ProviderInput::TurnCompleted {
+            run_id,
+            outcome: TurnOutcome::Failed(failure(message)),
+        };
+        if let Err(error) = self.orchestrator.ingest(thread_id, input).await {
+            tracing::warn!(%thread_id, %error, "could not fail the run");
+        }
+    }
+
+    async fn turn_start(&self, thread_id: &ThreadId, run_id: &RunId) -> Result<(), String> {
+        let orchestrator = &self.orchestrator;
+        let projection = orchestrator
+            .projection(thread_id)
+            .await
+            .map_err(text)?
+            .ok_or("The thread no longer exists.")?;
+        let Some(run) = projection.runs.iter().find(|r| &r.id == run_id).cloned() else {
+            return Ok(());
+        };
+        if run.status != RunStatus::Starting {
+            return Ok(()); // stopped or replaced before it began
+        }
+        let prompt = projection
+            .messages
+            .iter()
+            .find(|m| m.id == run.user_message_id)
+            .map(|m| m.text.clone())
+            .ok_or("The run's message is missing.")?;
+        let thread = &projection.thread;
+        let project_id = thread.project_id.clone();
+        let root = orchestrator
+            .blocking(move |store| store.project(&project_id))
+            .await
+            .map_err(text)?
+            .map(|p| p.workspace_root)
+            .ok_or("The thread's project no longer exists.")?;
+        let cwd = PathBuf::from(thread.worktree_path.clone().unwrap_or(root));
+
+        let live = self.session_for(&projection, &run, &cwd).await?;
+        let driver = orchestrator
+            .inner
+            .providers
+            .get(&live.instance_id)
+            .map(|s| s.driver.clone())
+            .unwrap_or_default();
+        let provider_turn_id = ids::provider_turn(&driver.as_str().into(), run_id.as_str());
+        live.mapper
+            .lock()
+            .unwrap()
+            .register_turn(provider_turn_id.as_str(), run_id.clone());
+
+        self.capture_baseline(&projection, &run).await;
+
+        let now = orchestrator.now();
+        let spec = orchestrator.inner.providers.get(&live.instance_id);
+        let capabilities = spec
+            .and_then(|s| serde_json::to_value(s.instance.adapter().capabilities()).ok())
+            .and_then(|v| serde_json::from_value(v).ok());
+        let session = capabilities.map(|capabilities| ProviderSession {
+            id: live.provider_session_id.clone(),
+            driver: driver.as_str().into(),
+            provider_instance_id: live.instance_id.as_str().into(),
+            status: ProviderSessionStatus::Running,
+            cwd: cwd.display().to_string(),
+            model: Some(run.model_selection.model.clone()),
+            capabilities,
+            extension_statuses: None,
+            startup_phase: None,
+            startup_phase_thread_id: None,
+            created_at: now,
+            updated_at: now,
+            last_error: None,
+        });
+        orchestrator
+            .ingest(
+                thread_id,
+                ProviderInput::TurnStarted(TurnStarted {
+                    run_id: run_id.clone(),
+                    provider_turn_id: provider_turn_id.clone(),
+                    native_turn_ref: None,
+                    native_thread_ref: Some(ProviderRef {
+                        driver: driver.as_str().into(),
+                        native_id: Some(live.native_thread_id.clone()),
+                        strength: t3_protocol::orchestration::NativeRefStrength::Strong,
+                        fingerprint: None,
+                        ordinal: None,
+                    }),
+                    provider_session: session,
+                }),
+            )
+            .await
+            .map_err(text)?;
+
+        let started = live
+            .start_turn(TurnInput {
+                provider_turn_id: provider_turn_id.to_string(),
+                message: TurnMessage {
+                    message_id: run.user_message_id.to_string(),
+                    text: prompt,
+                },
+            })
+            .await;
+        if let Err(error) = started {
+            // The run is already `running`; retrying the effect would not help it.
+            self.fail_run(thread_id, run_id.clone(), &error.to_string()).await;
+        }
+        Ok(())
+    }
+
+    /// The thread's live session, opening (or reopening) it when needed.
+    async fn session_for(
+        &self,
+        projection: &t3_protocol::orchestration::ThreadProjection,
+        run: &t3_protocol::orchestration::Run,
+        cwd: &std::path::Path,
+    ) -> Result<Arc<LiveSession>, String> {
+        let orchestrator = &self.orchestrator;
+        let thread = &projection.thread;
+        let instance_id = run.provider_instance_id.to_string();
+        if let Some(live) = orchestrator.inner.sessions.get(thread.id.as_str()) {
+            if live.instance_id == instance_id && live.cwd == cwd {
+                return Ok(live);
+            }
+            orchestrator.inner.sessions.remove_if(thread.id.as_str(), &live);
+            live.close().await;
+        }
+        let spec = orchestrator
+            .inner
+            .providers
+            .get(&instance_id)
+            .ok_or_else(|| format!("Provider instance {instance_id} is not available."))?;
+        let provider_session_id = Orchestrator::provider_session_id(&thread.id, &instance_id);
+        let native = projection
+            .provider_threads
+            .iter()
+            .filter(|pt| Some(&pt.id) == run.provider_thread_id.as_ref())
+            .find_map(|pt| pt.native_thread_ref.as_ref()?.native_id.clone())
+            .map(NativeThread::Resume)
+            .unwrap_or_else(NativeThread::start_new);
+        let mcp = orchestrator.inner.mcp_endpoint.get().map(|endpoint| {
+            orchestrator.inner.mcp_tokens.revoke_thread(&thread.id);
+            let issued = orchestrator.inner.mcp_tokens.issue(t3_mcp::TokenGrant::new(
+                orchestrator.environment_id(),
+                t3_mcp::ThreadCaller {
+                    thread_id: thread.id.clone(),
+                    project_id: thread.project_id.clone(),
+                    provider_session_id: provider_session_id.to_string(),
+                },
+                t3_mcp::Modes {
+                    runtime_mode: thread.runtime_mode,
+                    interaction_mode: thread.interaction_mode,
+                },
+            ));
+            McpServerConfig {
+                endpoint: endpoint.clone(),
+                authorization_header: issued.authorization_header,
+            }
+        });
+        let input = OpenSessionInput {
+            thread_id: thread.id.to_string(),
+            cwd: cwd.to_path_buf(),
+            model_selection: provider_model_selection(&run.model_selection),
+            runtime_policy: RuntimePolicy {
+                runtime_mode: runtime_mode(thread.runtime_mode),
+                interaction_mode: interaction_mode(thread.interaction_mode),
+            },
+            native_thread: native,
+            mcp,
+            additional_directories: Vec::new(),
+            append_system_prompt: None,
+            title: Some(thread.title.clone()),
+        };
+        let (session, mut events) = spec
+            .instance
+            .adapter()
+            .open_session(input)
+            .await
+            .map_err(text)?;
+        let mapper = EventMapper::new(
+            thread.id.clone(),
+            spec.driver.as_str().into(),
+            provider_session_id.clone(),
+        );
+        let live = Arc::new(LiveSession::new(
+            instance_id,
+            provider_session_id,
+            cwd.to_path_buf(),
+            session,
+            mapper,
+        ));
+        orchestrator.inner.sessions.insert(thread.id.as_str(), live.clone());
+        let pump = {
+            let (orchestrator, live, thread_id) =
+                (orchestrator.clone(), live.clone(), thread.id.clone());
+            tokio::spawn(async move {
+                while let Some(event) = events.recv().await {
+                    let now = orchestrator.now();
+                    let inputs = live.mapper.lock().unwrap().map(event, now);
+                    for input in inputs {
+                        if let Err(error) = orchestrator.ingest(&thread_id, input).await {
+                            tracing::warn!(%thread_id, %error, "provider input rejected");
+                        }
+                    }
+                }
+                // The session ended: whatever turn it was running ended with it.
+                orchestrator.inner.sessions.remove_if(thread_id.as_str(), &live);
+                let open = live.mapper.lock().unwrap().open_runs();
+                for run_id in open {
+                    let input = ProviderInput::TurnCompleted {
+                        run_id,
+                        outcome: TurnOutcome::Failed(failure(
+                            "The provider session ended before the turn finished.",
+                        )),
+                    };
+                    let _ = orchestrator.ingest(&thread_id, input).await;
+                }
+            })
+        };
+        live.set_pump(pump.abort_handle());
+        Ok(live)
+    }
+
+    async fn interrupt(
+        &self,
+        thread_id: &ThreadId,
+        provider_turn_id: ProviderTurnId,
+    ) -> Result<(), String> {
+        match self.orchestrator.inner.sessions.get(thread_id.as_str()) {
+            Some(live) => live
+                .interrupt_turn(provider_turn_id.to_string())
+                .await
+                .map_err(text),
+            None => {
+                // No process to stop (the server restarted): the run is over.
+                let projection = self.orchestrator.projection(thread_id).await.map_err(text)?;
+                if let Some(run) = projection.and_then(|p| {
+                    p.runs
+                        .into_iter()
+                        .find(|r| matches!(r.status, RunStatus::Running | RunStatus::Starting))
+                }) {
+                    let input = ProviderInput::TurnCompleted {
+                        run_id: run.id,
+                        outcome: TurnOutcome::Interrupted,
+                    };
+                    self.orchestrator.ingest(thread_id, input).await.map_err(text)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    async fn steer(
+        &self,
+        thread_id: &ThreadId,
+        provider_turn_id: ProviderTurnId,
+        message_id: t3_protocol::ids::MessageId,
+    ) -> Result<(), String> {
+        let live = self
+            .orchestrator
+            .inner
+            .sessions
+            .get(thread_id.as_str())
+            .ok_or("The provider session is gone, so the message cannot be delivered.")?;
+        let projection = self
+            .orchestrator
+            .projection(thread_id)
+            .await
+            .map_err(text)?
+            .ok_or("The thread no longer exists.")?;
+        let message = projection
+            .messages
+            .iter()
+            .find(|m| m.id == message_id)
+            .ok_or("The steering message is missing.")?;
+        live.steer_turn(SteerInput {
+            provider_turn_id: provider_turn_id.to_string(),
+            message: TurnMessage {
+                message_id: message_id.to_string(),
+                text: message.text.clone(),
+            },
+        })
+        .await
+        .map_err(text)
+    }
+
+    /// Snapshots the workspace before a run, so the turn's changes can be diffed. Best effort,
+    /// with a short budget: a turn starts without one rather than wait.
+    async fn capture_baseline(
+        &self,
+        projection: &t3_protocol::orchestration::ThreadProjection,
+        run: &t3_protocol::orchestration::Run,
+    ) {
+        let scope_id = ids::checkpoint_scope(&projection.thread.id, "root");
+        let Some(scope) = projection.checkpoint_scopes.iter().find(|s| s.id == scope_id) else {
+            return;
+        };
+        let reference = t3_git::checkpoint::checkpoint_ref(
+            scope_id.as_str(),
+            run.ordinal.saturating_sub(1) as u32,
+        );
+        let cwd = PathBuf::from(&scope.cwd);
+        let capture = t3_git::checkpoint::capture_checkpoint(&cwd, &reference);
+        if let Ok(Err(error)) | Err(error) = tokio::time::timeout(Duration::from_secs(10), capture)
+            .await
+            .map(|r| r.map_err(text))
+            .map_err(|_| "timed out".to_owned())
+            .map(|r| r.map(|_| ()))
+        {
+            tracing::debug!(%error, "no baseline checkpoint");
+        }
+    }
+
+    /// Lands the checkpoint of a finished run. Always lands one, even a failed one: the domain
+    /// starts the next queued run only once it has.
+    async fn capture(
+        &self,
+        thread_id: &ThreadId,
+        run_id: &RunId,
+        scope_id: &t3_protocol::ids::CheckpointScopeId,
+    ) -> Result<(), String> {
+        let orchestrator = &self.orchestrator;
+        let projection = orchestrator
+            .projection(thread_id)
+            .await
+            .map_err(text)?
+            .ok_or("The thread no longer exists.")?;
+        let Some(run) = projection.runs.iter().find(|r| &r.id == run_id) else {
+            return Ok(());
+        };
+        if run.checkpoint_id.is_some() {
+            return Ok(()); // a retry of an effect that already landed
+        }
+        let Some(scope) = projection.checkpoint_scopes.iter().find(|s| &s.id == scope_id) else {
+            return Err("The checkpoint scope is missing.".into());
+        };
+        let ordinal = run.ordinal;
+        let reference = t3_git::checkpoint::checkpoint_ref(scope_id.as_str(), ordinal as u32);
+        let baseline = t3_git::checkpoint::checkpoint_ref(
+            scope_id.as_str(),
+            ordinal.saturating_sub(1) as u32,
+        );
+        let cwd = PathBuf::from(&scope.cwd);
+        let work = async {
+            t3_git::checkpoint::capture_checkpoint(&cwd, &reference).await?;
+            // The baseline may be missing (no repository at the time); then there is no diff.
+            let files = t3_git::checkpoint::diff_checkpoints(&cwd, &baseline, &reference)
+                .await
+                .map(|diff| {
+                    diff.files
+                        .into_iter()
+                        .map(|f| CheckpointFileSummary {
+                            kind: if f.previous_path.is_some() {
+                                "renamed"
+                            } else {
+                                "modified"
+                            }
+                            .to_owned(),
+                            path: f.path,
+                            additions: f.additions,
+                            deletions: f.deletions,
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            Ok::<_, t3_git::GitError>(files)
+        };
+        let captured = tokio::time::timeout(Duration::from_secs(60), work).await;
+        let (status, files) = match captured {
+            Ok(Ok(files)) => (CheckpointStatus::Ready, files),
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "checkpoint capture failed; landing an error checkpoint");
+                (CheckpointStatus::Error, Vec::new())
+            }
+            Err(_) => {
+                tracing::warn!("checkpoint capture timed out; landing an error checkpoint");
+                (CheckpointStatus::Error, Vec::new())
+            }
+        };
+        let parent = projection
+            .checkpoints
+            .iter()
+            .filter(|c| &c.scope_id == scope_id)
+            .max_by_key(|c| c.ordinal_within_scope)
+            .map(|c| c.id.clone());
+        let checkpoint = Checkpoint {
+            id: ids::checkpoint(scope_id, &format!("ordinal-{ordinal}")),
+            thread_id: thread_id.clone(),
+            scope_id: scope_id.clone(),
+            run_id: Some(run_id.clone()),
+            node_id: scope.node_id.clone(),
+            parent_checkpoint_id: parent,
+            ordinal_within_scope: ordinal,
+            app_run_ordinal: Some(ordinal),
+            git_ref: reference.into(),
+            status,
+            files,
+            files_total: None,
+            captured_at: orchestrator.now(),
+        };
+        orchestrator
+            .ingest(
+                thread_id,
+                ProviderInput::CheckpointCaptured {
+                    run_id: run_id.clone(),
+                    checkpoint,
+                },
+            )
+            .await
+            .map_err(text)
+    }
+
+    /// Names a thread after the start of its first message (a stand-in for a model-written title).
+    async fn title(
+        &self,
+        thread_id: &ThreadId,
+        effect_id: &str,
+        kind: TitleKind,
+    ) -> Result<(), String> {
+        let projection = self
+            .orchestrator
+            .projection(thread_id)
+            .await
+            .map_err(text)?
+            .ok_or("The thread no longer exists.")?;
+        let source = match &kind {
+            TitleKind::Initial { message_id } => {
+                projection.messages.iter().find(|m| &m.id == message_id)
+            }
+            TitleKind::Regenerate => projection
+                .messages
+                .iter()
+                .find(|m| m.role == t3_protocol::orchestration::MessageRole::User),
+        };
+        let Some(source) = source else { return Ok(()) };
+        let title = title_from(&source.text);
+        let command: t3_protocol::orchestration::Command = serde_json::from_value(json!({
+            "type": "thread.metadata.update",
+            "commandId": format!("{effect_id}:title"),
+            "threadId": thread_id,
+            "title": title,
+        }))
+        .map_err(text)?;
+        self.orchestrator.dispatch(command).await.map_err(text)?;
+        Ok(())
+    }
+}
+
+/// The first words of a message, as a thread title.
+pub(crate) fn title_from(message: &str) -> String {
+    let words: Vec<&str> = message.split_whitespace().take(8).collect();
+    let mut title = words.join(" ");
+    if title.chars().count() > 60 {
+        title = title.chars().take(57).collect::<String>() + "...";
+    } else if message.split_whitespace().count() > 8 {
+        title.push_str("...");
+    }
+    if title.is_empty() { "New thread".into() } else { title }
+}
+
+fn runtime_mode(mode: t3_protocol::orchestration::RuntimeMode) -> t3_providers::provider::RuntimeMode {
+    use t3_protocol::orchestration::RuntimeMode as Wire;
+    use t3_providers::provider::RuntimeMode as Provider;
+    match mode {
+        Wire::ApprovalRequired => Provider::ApprovalRequired,
+        Wire::AutoAcceptEdits => Provider::AutoAcceptEdits,
+        Wire::Auto => Provider::Auto,
+        Wire::FullAccess => Provider::FullAccess,
+    }
+}
+
+fn interaction_mode(
+    mode: t3_protocol::orchestration::InteractionMode,
+) -> t3_providers::provider::InteractionMode {
+    use t3_protocol::orchestration::InteractionMode as Wire;
+    use t3_providers::provider::InteractionMode as Provider;
+    match mode {
+        Wire::Default => Provider::Default,
+        Wire::Plan => Provider::Plan,
+    }
+}
+
+fn provider_model_selection(
+    selection: &t3_protocol::orchestration::ModelSelection,
+) -> t3_providers::models::ModelSelection {
+    let mut out = t3_providers::models::ModelSelection::new(selection.model.clone());
+    if let Some(Value::Array(options)) = &selection.options {
+        for option in options {
+            let (Some(id), value) = (option["id"].as_str(), &option["value"]) else {
+                continue;
+            };
+            match value {
+                Value::String(v) => {
+                    out = out.with_option(id, t3_providers::models::OptionValue::Text(v.clone()))
+                }
+                Value::Bool(v) => {
+                    out = out.with_option(id, t3_providers::models::OptionValue::Flag(*v))
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}

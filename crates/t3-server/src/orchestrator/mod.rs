@@ -1,0 +1,430 @@
+//! The orchestrator service: commands in, events out.
+//!
+//! Every command takes its thread's lock, answers a retried command id from its receipt, runs the
+//! pure `t3_domain::decide`, commits events, projections, effects and receipt in one
+//! `Store::commit`, then publishes the stored events on one lane so subscribers see sequences in
+//! order. Provider reports ([`Orchestrator::ingest`]) take the same path without a receipt.
+//! See `docs/reference/orchestration.md` §0 and §2.6.
+
+mod ingest_map;
+mod launch;
+mod projects;
+mod streams;
+
+pub(crate) use ingest_map::{EventMapper, failure};
+pub use launch::{InitialMessage, LaunchError, LaunchInput, LaunchOutcome};
+pub use projects::ProjectError;
+pub(crate) use streams::{shell_stream, thread_stream};
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use serde_json::Value;
+use t3_domain::{Caps, IdSource, PendingEffect, Plan, ProviderInput, TurnCaps};
+use t3_mcp::McpTokens;
+use t3_protocol::ids::{ProviderSessionId, ThreadId, encode_part};
+use t3_protocol::orchestration::{Command, ThreadProjection};
+use t3_protocol::server_config::ExecutionEnvironmentDescriptor;
+use t3_protocol::time::Timestamp;
+use t3_store::{
+    AggregateKind, Clock, CommandReceipt, Commit, Committed, EffectCancel, LoggedEvent, NewEffect,
+    NewEvent, Store, StoreError,
+};
+use tokio::sync::{Notify, OwnedMutexGuard, broadcast};
+
+use crate::providers::ProviderRegistry;
+use crate::sessions::Sessions;
+
+/// Why a command did not commit.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum DispatchError {
+    /// The domain (or the receipt of an earlier attempt) refused it; the text goes to the client.
+    #[error("{0}")]
+    Rejected(String),
+    #[error("{0}")]
+    Internal(String),
+}
+
+impl From<StoreError> for DispatchError {
+    fn from(error: StoreError) -> Self {
+        match error {
+            StoreError::CommandPreviouslyRejected { .. } | StoreError::CommandIdConflict { .. } => {
+                DispatchError::Rejected(error.to_string())
+            }
+            other => DispatchError::Internal(other.to_string()),
+        }
+    }
+}
+
+/// The result of a committed (or replayed) command.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Dispatched {
+    pub sequence: u64,
+    pub replayed: bool,
+}
+
+struct UuidIds;
+
+impl IdSource for UuidIds {
+    fn uuid(&mut self) -> String {
+        uuid::Uuid::new_v4().to_string()
+    }
+}
+
+pub(crate) type EventBatch = Arc<Vec<LoggedEvent>>;
+
+pub(crate) struct Inner {
+    pub store: Store,
+    pub clock: Arc<dyn Clock>,
+    pub environment_id: String,
+    pub home: PathBuf,
+    pub worktrees_dir: PathBuf,
+    pub descriptor: ExecutionEnvironmentDescriptor,
+    pub providers: ProviderRegistry,
+    pub sessions: Sessions,
+    pub mcp_tokens: McpTokens,
+    /// Set once the server knows where it listens.
+    pub mcp_endpoint: OnceLock<String>,
+    bus: broadcast::Sender<EventBatch>,
+    /// Commit and publish happen under this, so batches reach the bus in sequence order.
+    lane: Mutex<()>,
+    locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    pub wake: Arc<Notify>,
+}
+
+#[derive(Clone)]
+pub struct Orchestrator {
+    pub(crate) inner: Arc<Inner>,
+}
+
+pub(crate) struct OrchestratorParts {
+    pub store: Store,
+    pub clock: Arc<dyn Clock>,
+    pub environment_id: String,
+    pub home: PathBuf,
+    pub worktrees_dir: PathBuf,
+    pub descriptor: ExecutionEnvironmentDescriptor,
+    pub providers: ProviderRegistry,
+}
+
+impl Orchestrator {
+    pub(crate) fn new(parts: OrchestratorParts) -> Self {
+        let (bus, _) = broadcast::channel(4096);
+        Orchestrator {
+            inner: Arc::new(Inner {
+                store: parts.store,
+                clock: parts.clock,
+                environment_id: parts.environment_id,
+                home: parts.home,
+                worktrees_dir: parts.worktrees_dir,
+                descriptor: parts.descriptor,
+                providers: parts.providers,
+                sessions: Sessions::default(),
+                mcp_tokens: McpTokens::new(),
+                mcp_endpoint: OnceLock::new(),
+                bus,
+                lane: Mutex::new(()),
+                locks: Mutex::new(HashMap::new()),
+                wake: Arc::new(Notify::new()),
+            }),
+        }
+    }
+
+    pub fn store(&self) -> &Store {
+        &self.inner.store
+    }
+
+    pub fn environment_id(&self) -> &str {
+        &self.inner.environment_id
+    }
+
+    pub fn mcp_tokens(&self) -> &McpTokens {
+        &self.inner.mcp_tokens
+    }
+
+    pub(crate) fn now(&self) -> Timestamp {
+        Timestamp::new(self.inner.clock.now())
+    }
+
+    pub(crate) fn subscribe(&self) -> broadcast::Receiver<EventBatch> {
+        self.inner.bus.subscribe()
+    }
+
+    /// Wakes the effect worker.
+    pub(crate) fn wake_effects(&self) {
+        self.inner.wake.notify_waiters();
+    }
+
+    pub(crate) async fn lock_thread(&self, thread_id: &str) -> OwnedMutexGuard<()> {
+        let lock = self
+            .inner
+            .locks
+            .lock()
+            .unwrap()
+            .entry(thread_id.to_owned())
+            .or_default()
+            .clone();
+        lock.lock_owned().await
+    }
+
+    /// Where a thread's provider session is bound: one session id per thread and instance.
+    pub(crate) fn provider_session_id(thread_id: &ThreadId, instance_id: &str) -> ProviderSessionId {
+        ProviderSessionId::new(format!(
+            "provider-session:thread:{}:instance:{}",
+            encode_part(thread_id.as_str()),
+            encode_part(instance_id)
+        ))
+    }
+
+    /// What `decide`/`ingest` need to know about the thread's provider and workspace.
+    pub(crate) fn caps(
+        &self,
+        thread_id: &ThreadId,
+        instance_id: &str,
+        workspace_root: String,
+    ) -> Caps {
+        let (driver, turns) = match self.inner.providers.get(instance_id) {
+            Some(spec) => {
+                let capabilities = spec.instance.adapter().capabilities().clone();
+                let turns = serde_json::to_value(&capabilities.turns)
+                    .ok()
+                    .and_then(|v| {
+                        serde_json::from_value::<t3_protocol::orchestration::TurnCapabilities>(v)
+                            .ok()
+                    })
+                    .map(|t| TurnCaps::from(&t))
+                    .unwrap_or_default();
+                (spec.driver.clone(), turns)
+            }
+            None => ("unknown".to_owned(), TurnCaps::default()),
+        };
+        Caps {
+            driver: driver.into(),
+            provider_session_id: Self::provider_session_id(thread_id, instance_id),
+            workspace_root,
+            turns,
+        }
+    }
+
+    fn workspace_root_of(&self, project_id: &str) -> Result<String, DispatchError> {
+        Ok(self
+            .inner
+            .store
+            .project(&project_id.into())?
+            .map(|p| p.workspace_root)
+            .unwrap_or_default())
+    }
+
+    /// Commits and publishes on the lane (blocking work off the async threads).
+    pub(crate) async fn commit(&self, commit: Commit) -> Result<Committed, DispatchError> {
+        let this = self.clone();
+        let committed = tokio::task::spawn_blocking(move || {
+            let _lane = this.inner.lane.lock().unwrap();
+            let committed = this.inner.store.commit(commit)?;
+            if !committed.replayed && !committed.events.is_empty() {
+                // Nobody listening is fine.
+                let _ = this.inner.bus.send(Arc::new(committed.events.clone()));
+            }
+            Ok::<_, StoreError>(committed)
+        })
+        .await
+        .map_err(|e| DispatchError::Internal(e.to_string()))??;
+        self.wake_effects();
+        Ok(committed)
+    }
+
+    /// Runs a blocking store call off the async threads.
+    pub(crate) async fn blocking<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Store) -> Result<T, StoreError> + Send + 'static,
+    ) -> Result<T, DispatchError> {
+        let store = self.inner.store.clone();
+        tokio::task::spawn_blocking(move || f(&store))
+            .await
+            .map_err(|e| DispatchError::Internal(e.to_string()))?
+            .map_err(DispatchError::from)
+    }
+
+    pub(crate) fn plan_commit(
+        plan: Plan,
+        thread_id: &ThreadId,
+        receipt: Option<CommandReceipt>,
+    ) -> Commit {
+        Commit {
+            command_receipt: receipt,
+            events: plan.events.into_iter().map(NewEvent::Thread).collect(),
+            effects: plan.effects.iter().map(new_effect).collect(),
+            cancel_effects: plan
+                .cancel_unsettled
+                .map(|cancel| {
+                    vec![EffectCancel {
+                        thread_id: thread_id.clone(),
+                        effect_types: Some(
+                            cancel.effect_types.iter().map(|t| (*t).to_owned()).collect(),
+                        ),
+                    }]
+                })
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Decides and commits one public command.
+    pub async fn dispatch(&self, command: Command) -> Result<Dispatched, DispatchError> {
+        let wire = serde_json::to_value(&command).unwrap_or(Value::Null);
+        let command_id = wire["commandId"].as_str().unwrap_or_default().to_owned();
+        let thread_id = ThreadId::new(wire["threadId"].as_str().unwrap_or_default());
+        let receipt = CommandReceipt {
+            command_id: command_id.clone().into(),
+            aggregate_kind: AggregateKind::Thread,
+            aggregate_id: thread_id.to_string(),
+            command_type: command.command_type().to_owned(),
+        };
+        let _guard = self.lock_thread(thread_id.as_str()).await;
+        let replay_receipt = receipt.clone();
+        if let Some(replayed) = self
+            .blocking(move |store| store.replay_command(&replay_receipt))
+            .await?
+        {
+            return Ok(Dispatched {
+                sequence: replayed.sequence,
+                replayed: true,
+            });
+        }
+        let id = thread_id.clone();
+        let projection = self
+            .blocking(move |store| store.thread_projection(&id))
+            .await?;
+        let (instance_id, project_id) = match (&projection, &wire["modelSelection"]) {
+            (Some(p), _) => (
+                p.thread.provider_instance_id.to_string(),
+                p.thread.project_id.to_string(),
+            ),
+            (None, selection) => (
+                selection["instanceId"]
+                    .as_str()
+                    .or(selection["provider"].as_str())
+                    .unwrap_or_default()
+                    .to_owned(),
+                wire["projectId"].as_str().unwrap_or_default().to_owned(),
+            ),
+        };
+        if projection.is_none() && command.command_type() == "thread.create" {
+            if self.inner.providers.get(&instance_id).is_none() {
+                return self
+                    .reject(&receipt, format!("Provider instance {instance_id} is not available."))
+                    .await;
+            }
+            let id: t3_protocol::ids::ProjectId = project_id.as_str().into();
+            if self.blocking(move |store| store.project(&id)).await?.is_none() {
+                return self
+                    .reject(&receipt, format!("Project {project_id} was not found."))
+                    .await;
+            }
+        }
+        let caps = self.caps(&thread_id, &instance_id, self.workspace_root_of(&project_id)?);
+        let plan = t3_domain::decide(
+            &command,
+            projection.as_ref(),
+            &caps,
+            self.now(),
+            &mut UuidIds,
+        );
+        let plan = match plan {
+            Ok(plan) => plan,
+            Err(rejection) => return self.reject(&receipt, rejection.to_string()).await,
+        };
+        let committed = self
+            .commit(Self::plan_commit(plan, &thread_id, Some(receipt)))
+            .await?;
+        Ok(Dispatched {
+            sequence: committed.sequence,
+            replayed: committed.replayed,
+        })
+    }
+
+    async fn reject(
+        &self,
+        receipt: &CommandReceipt,
+        message: String,
+    ) -> Result<Dispatched, DispatchError> {
+        let receipt = receipt.clone();
+        let error = message.clone();
+        self.blocking(move |store| store.record_rejected(&receipt, &error))
+            .await?;
+        Err(DispatchError::Rejected(message))
+    }
+
+    /// Commits what a provider reported (no command, no receipt).
+    pub async fn ingest(
+        &self,
+        thread_id: &ThreadId,
+        input: ProviderInput,
+    ) -> Result<(), DispatchError> {
+        let _guard = self.lock_thread(thread_id.as_str()).await;
+        let id = thread_id.clone();
+        let projection = self
+            .blocking(move |store| store.thread_projection(&id))
+            .await?
+            .ok_or_else(|| DispatchError::Rejected(format!("Thread {thread_id} was not found.")))?;
+        let caps = self.caps(
+            thread_id,
+            projection.thread.provider_instance_id.as_str(),
+            self.workspace_root_of(projection.thread.project_id.as_str())?,
+        );
+        let plan = t3_domain::ingest(&input, &projection, &caps, self.now(), &mut UuidIds)
+            .map_err(|rejection| DispatchError::Rejected(rejection.to_string()))?;
+        if plan.events.is_empty() && plan.effects.is_empty() {
+            return Ok(());
+        }
+        self.commit(Self::plan_commit(plan, thread_id, None)).await?;
+        Ok(())
+    }
+
+    /// The patch between two turn counts of a thread: checkpoint `from` against checkpoint `to`.
+    pub(crate) async fn turn_diff(
+        &self,
+        thread_id: &ThreadId,
+        from: u64,
+        to: u64,
+    ) -> Result<String, String> {
+        let projection = self
+            .projection(thread_id)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or("was not found")?;
+        let scope = projection
+            .checkpoint_scopes
+            .iter()
+            .find(|s| s.kind == t3_protocol::orchestration::CheckpointScopeKind::RootRun)
+            .ok_or("has no checkpoints")?;
+        let reference =
+            |n: u64| t3_git::checkpoint::checkpoint_ref(scope.id.as_str(), n as u32);
+        t3_git::checkpoint::diff_checkpoints(
+            std::path::Path::new(&scope.cwd),
+            &reference(from),
+            &reference(to),
+        )
+        .await
+        .map(|diff| diff.patch)
+        .map_err(|e| format!("could not be diffed: {e}"))
+    }
+
+    pub(crate) async fn projection(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Result<Option<ThreadProjection>, DispatchError> {
+        let id = thread_id.clone();
+        self.blocking(move |store| store.thread_projection(&id)).await
+    }
+}
+
+fn new_effect(effect: &PendingEffect) -> NewEffect {
+    let payload = serde_json::to_value(&effect.request).unwrap_or(Value::Null);
+    NewEffect {
+        effect_id: effect.id.clone(),
+        thread_id: effect.thread_id.clone(),
+        effect_type: payload["type"].as_str().unwrap_or_default().to_owned(),
+        payload,
+    }
+}

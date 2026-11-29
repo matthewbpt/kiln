@@ -1,0 +1,121 @@
+//! Live provider sessions: one per thread, opened by the first turn and reused until the thread's
+//! workspace or provider changes, the session ends, or the server stops.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use t3_protocol::ids::ProviderSessionId;
+use t3_providers::error::{ProviderError, Result};
+use t3_providers::provider::{ProviderSession, RuntimeRequestResponse, SteerInput, TurnInput};
+use tokio::sync::RwLock;
+
+use crate::orchestrator::EventMapper;
+
+pub(crate) struct LiveSession {
+    pub instance_id: String,
+    pub provider_session_id: ProviderSessionId,
+    pub cwd: PathBuf,
+    pub native_thread_id: String,
+    pub mapper: Mutex<EventMapper>,
+    session: RwLock<Option<Box<dyn ProviderSession>>>,
+    pump: Mutex<Option<tokio::task::AbortHandle>>,
+}
+
+impl LiveSession {
+    pub fn new(
+        instance_id: String,
+        provider_session_id: ProviderSessionId,
+        cwd: PathBuf,
+        session: Box<dyn ProviderSession>,
+        mapper: EventMapper,
+    ) -> Self {
+        LiveSession {
+            instance_id,
+            provider_session_id,
+            cwd,
+            native_thread_id: session.native_thread_id().to_owned(),
+            mapper: Mutex::new(mapper),
+            session: RwLock::new(Some(session)),
+            pump: Mutex::new(None),
+        }
+    }
+
+    pub fn set_pump(&self, handle: tokio::task::AbortHandle) {
+        *self.pump.lock().unwrap() = Some(handle);
+    }
+
+    async fn with<R, F>(&self, f: F) -> Result<R>
+    where
+        F: for<'a> FnOnce(
+            &'a dyn ProviderSession,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<R>> + Send + 'a>>,
+    {
+        let guard = self.session.read().await;
+        match guard.as_deref() {
+            Some(session) => f(session).await,
+            None => Err(ProviderError::SessionClosed),
+        }
+    }
+
+    pub async fn start_turn(&self, input: TurnInput) -> Result<()> {
+        self.with(|s| Box::pin(s.start_turn(input))).await
+    }
+
+    pub async fn steer_turn(&self, input: SteerInput) -> Result<()> {
+        self.with(|s| Box::pin(s.steer_turn(input))).await
+    }
+
+    pub async fn interrupt_turn(&self, provider_turn_id: String) -> Result<()> {
+        self.with(|s| Box::pin(async move { s.interrupt_turn(&provider_turn_id).await }))
+            .await
+    }
+
+    pub async fn respond(&self, response: RuntimeRequestResponse) -> Result<()> {
+        self.with(|s| Box::pin(s.respond_to_runtime_request(response)))
+            .await
+    }
+
+    /// Stops the provider process and the event pump.
+    pub async fn close(&self) {
+        if let Some(pump) = self.pump.lock().unwrap().take() {
+            pump.abort();
+        }
+        if let Some(session) = self.session.write().await.take() {
+            session.close().await;
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Sessions {
+    live: Mutex<HashMap<String, Arc<LiveSession>>>,
+}
+
+impl Sessions {
+    pub fn get(&self, thread_id: &str) -> Option<Arc<LiveSession>> {
+        self.live.lock().unwrap().get(thread_id).cloned()
+    }
+
+    pub fn insert(&self, thread_id: &str, session: Arc<LiveSession>) -> Option<Arc<LiveSession>> {
+        self.live
+            .lock()
+            .unwrap()
+            .insert(thread_id.to_owned(), session)
+    }
+
+    /// Removes the thread's session only if it is still `session`.
+    pub fn remove_if(&self, thread_id: &str, session: &Arc<LiveSession>) -> bool {
+        let mut live = self.live.lock().unwrap();
+        if live.get(thread_id).is_some_and(|s| Arc::ptr_eq(s, session)) {
+            live.remove(thread_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn drain(&self) -> Vec<Arc<LiveSession>> {
+        self.live.lock().unwrap().drain().map(|(_, s)| s).collect()
+    }
+}

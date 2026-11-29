@@ -1,0 +1,207 @@
+//! The orchestration RPC methods: commands, launches, the shell and thread streams, projections,
+//! diffs and project mutations. See `docs/reference/rpc-catalogue.md`.
+
+use futures::StreamExt;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use t3_protocol::auth::AuthScope;
+use t3_protocol::ids::ThreadId;
+use t3_protocol::orchestration::{
+    Actor, Command, DispatchCommandResult, SubscribeShellInput, SubscribeThreadInput,
+};
+
+use crate::orchestrator::{DispatchError, Orchestrator, shell_stream, thread_stream};
+use crate::rpc::{Registry, RpcError};
+
+pub(crate) fn register(registry: &mut Registry, orchestrator: &Orchestrator) {
+    let o = orchestrator.clone();
+    registry.register_unary(
+        "orchestration.dispatchCommand",
+        AuthScope::OrchestrationOperate,
+        move |_, command: Command| {
+            let o = o.clone();
+            async move {
+                let wire = serde_json::to_value(&command).unwrap_or(Value::Null);
+                let command_type = command.command_type();
+                match o.dispatch(command).await {
+                    Ok(done) => Ok(DispatchCommandResult {
+                        sequence: done.sequence,
+                    }),
+                    Err(error) => Err(RpcError::Fail(json!({
+                        "_tag": "OrchestrationV2DispatchCommandError",
+                        "commandId": wire["commandId"],
+                        "commandType": command_type,
+                        "message": error.to_string(),
+                    }))),
+                }
+            }
+        },
+    );
+
+    let o = orchestrator.clone();
+    registry.register_stream(
+        "orchestration.subscribeShell",
+        AuthScope::OrchestrationRead,
+        move |_, input: SubscribeShellInput| shell_stream(o.clone(), input),
+    );
+
+    let o = orchestrator.clone();
+    registry.register_stream(
+        "orchestration.subscribeThread",
+        AuthScope::OrchestrationRead,
+        move |_, input: SubscribeThreadInput| thread_stream(o.clone(), input),
+    );
+
+    let o = orchestrator.clone();
+    registry.register_unary(
+        "orchestration.launchThread",
+        AuthScope::OrchestrationOperate,
+        move |_, input: crate::orchestrator::LaunchInput| {
+            let o = o.clone();
+            async move {
+                o.launch(input, Actor::User).await.map_err(|error| {
+                    RpcError::Fail(json!({
+                        "_tag": "OrchestrationV2ThreadLaunchError",
+                        "commandId": error.command_id,
+                        "projectId": error.project_id,
+                        "message": error.message,
+                    }))
+                })
+            }
+        },
+    );
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ThreadInput {
+        thread_id: ThreadId,
+    }
+    let o = orchestrator.clone();
+    registry.register_unary(
+        "orchestration.getThreadProjection",
+        AuthScope::OrchestrationRead,
+        move |_, input: ThreadInput| {
+            let o = o.clone();
+            async move {
+                match o.projection(&input.thread_id).await {
+                    Ok(Some(projection)) => Ok(projection),
+                    Ok(None) => Err(projection_error(&input.thread_id, "was not found")),
+                    Err(error) => Err(projection_error(&input.thread_id, &error.to_string())),
+                }
+            }
+        },
+    );
+
+    let o = orchestrator.clone();
+    registry.register_unary(
+        "orchestration.getArchivedShellSnapshot",
+        AuthScope::OrchestrationRead,
+        move |_, _: Value| {
+            let o = o.clone();
+            async move {
+                let snapshot = o
+                    .blocking(|store| store.shell_snapshot())
+                    .await
+                    .map_err(RpcError::defect)?;
+                Ok(json!({
+                    "schemaVersion": snapshot.schema_version,
+                    "snapshotSequence": snapshot.snapshot_sequence,
+                    "projects": snapshot.projects,
+                    "threads": snapshot.archived_threads,
+                }))
+            }
+        },
+    );
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct TurnItemInput {
+        thread_id: ThreadId,
+        item_id: String,
+    }
+    let o = orchestrator.clone();
+    registry.register_unary(
+        "orchestration.getTurnItem",
+        AuthScope::OrchestrationRead,
+        move |_, input: TurnItemInput| {
+            let o = o.clone();
+            async move {
+                let projection = o.projection(&input.thread_id).await.map_err(RpcError::defect)?;
+                let item = projection.and_then(|p| {
+                    p.turn_items.into_iter().find(|item| {
+                        item.known().is_some_and(|k| k.id.as_str() == input.item_id)
+                    })
+                });
+                match item {
+                    Some(item) => Ok(json!({"item": item})),
+                    None => Err(projection_error(&input.thread_id, "has no such item")),
+                }
+            }
+        },
+    );
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct DiffInput {
+        thread_id: ThreadId,
+        #[serde(default)]
+        from_turn_count: u64,
+        to_turn_count: u64,
+        #[serde(default)]
+        ignore_whitespace: Option<bool>,
+    }
+    for method in ["orchestration.getTurnDiff", "orchestration.getFullThreadDiff"] {
+        let o = orchestrator.clone();
+        let full = method.ends_with("getFullThreadDiff");
+        registry.register_unary(method, AuthScope::OrchestrationRead, move |_, input: DiffInput| {
+            let o = o.clone();
+            async move {
+                let from = if full { 0 } else { input.from_turn_count };
+                let diff = o
+                    .turn_diff(&input.thread_id, from, input.to_turn_count)
+                    .await
+                    .map_err(|m| projection_error(&input.thread_id, &m))?;
+                let _ = input.ignore_whitespace;
+                Ok(json!({
+                    "fromTurnCount": from,
+                    "toTurnCount": input.to_turn_count,
+                    "threadId": input.thread_id,
+                    "diff": diff,
+                }))
+            }
+        });
+    }
+
+    let o = orchestrator.clone();
+    registry.register_unary(
+        "projects.mutate",
+        AuthScope::OrchestrationOperate,
+        move |_, mutation: Value| {
+            let o = o.clone();
+            async move {
+                o.mutate_project(mutation).await.map_err(|error| {
+                    RpcError::Fail(json!({
+                        "_tag": "ProjectMutationError",
+                        "commandId": error.command_id,
+                        "message": error.message,
+                    }))
+                })
+            }
+        },
+    );
+    let _ = futures::stream::empty::<()>().boxed();
+}
+
+fn projection_error(thread_id: &ThreadId, message: &str) -> RpcError {
+    RpcError::Fail(json!({
+        "_tag": "OrchestrationV2GetThreadProjectionError",
+        "threadId": thread_id,
+        "message": format!("Thread {thread_id} {message}"),
+    }))
+}
+
+impl From<DispatchError> for RpcError {
+    fn from(error: DispatchError) -> Self {
+        RpcError::defect(error)
+    }
+}
