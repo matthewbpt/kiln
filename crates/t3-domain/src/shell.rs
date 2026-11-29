@@ -8,10 +8,10 @@
 use t3_protocol::orchestration::{
     ErrorItem, MessageRole, PendingRuntimeRequestSummary, ProviderFailure, ProviderFailureClass,
     ResponseCapability, Run, RunStatus, RuntimeRequest, RuntimeRequestKind, RuntimeRequestStatus,
-    ShellThreadStatus, ThreadProjection, ThreadShell, TurnItemBody,
+    ShellThreadStatus, ThreadProjection, ThreadShell, TurnItemBody, TurnItemVisibility,
 };
 
-use crate::query::latest_executed_run;
+use crate::query::{latest_executed_run, stop_reached};
 
 pub fn thread_shell(projection: &ThreadProjection) -> ThreadShell {
     let thread = &projection.thread;
@@ -76,16 +76,9 @@ pub fn thread_shell(projection: &ThreadProjection) -> ThreadShell {
         latest_run_requested_at: Some(latest_run.map(|run| run.requested_at)),
         latest_run_started_at: Some(latest_run.and_then(|run| run.started_at)),
         latest_run_completed_at: Some(latest_run.and_then(|run| run.completed_at)),
-        latest_run_stop_requested: Some(latest_run.is_some_and(|run| {
-            projection
-                .turn_items
-                .iter()
-                .filter_map(|i| i.known())
-                .any(|item| {
-                    item.run_id.as_ref() == Some(&run.id)
-                        && matches!(item.body, TurnItemBody::RunInterruptRequest(_))
-                })
-        })),
+        latest_run_stop_requested: Some(
+            latest_run.is_some_and(|run| stop_reached(projection, run)),
+        ),
         latest_run_background_wake: Some(false),
         active_run_id: active_run.map(|run| run.id.clone()),
         activity_run_started_at: Some(
@@ -119,9 +112,9 @@ pub fn thread_shell(projection: &ThreadProjection) -> ThreadShell {
                 .and_then(|pt| pt.goal.clone().flatten()),
         ),
         item_count: projection
-            .turn_items
+            .visible_turn_items
             .iter()
-            .filter(|i| i.known().is_some())
+            .filter(|row| row.visibility == TurnItemVisibility::Local)
             .count() as u64,
         visible_item_count: projection.visible_turn_items.len() as u64,
         created_at: thread.created_at,
@@ -168,7 +161,7 @@ fn shell_status(status: RunStatus) -> ShellThreadStatus {
     }
 }
 
-/// The oldest-first rule of the sidebar: approvals before questions, newest first within each.
+/// The sidebar's pick: approvals before questions, newest first within each.
 fn pending_request_summary(requests: &[RuntimeRequest]) -> Option<PendingRuntimeRequestSummary> {
     let request = requests
         .iter()

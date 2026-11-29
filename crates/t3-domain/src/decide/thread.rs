@@ -168,6 +168,10 @@ pub(super) fn delete(ctx: &mut Ctx, only_if_unused: bool) -> Result<(), Rejectio
     }
     super::queue::cancel_all_queued(ctx);
     super::run::interrupt_active_turns(ctx);
+    ctx.cancel_unsettled(
+        vec!["provider-runtime.continue", "thread-title.generate"],
+        format!("Thread {} was deleted.", ctx.projection.thread.id),
+    );
     let now = ctx.now;
     ctx.mutate_thread(ThreadChange::Deleted, |thread| {
         thread.deleted_at = Some(now);

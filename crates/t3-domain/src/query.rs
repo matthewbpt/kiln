@@ -167,3 +167,11 @@ pub(crate) fn is_native_maintenance(message: &ConversationMessage) -> bool {
     message.attachments.is_empty()
         && ["/compact", "/logout"].contains(&message.text.trim().to_lowercase().as_str())
 }
+
+/// The wire spelling of a run status, for messages.
+pub(crate) fn status_name(status: RunStatus) -> String {
+    serde_json::to_value(status)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}

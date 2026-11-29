@@ -167,4 +167,43 @@ fn deleting_a_thread_cancels_its_queue_and_interrupts_the_running_turn() {
     assert_eq!(h.run_status(2), RunStatus::Cancelled);
     assert_eq!(h.run_status(3), RunStatus::Cancelled);
     assert_eq!(effect_types(&plan), ["provider-turn.interrupt"]);
+    let cancelled = plan
+        .cancel_unsettled
+        .expect("pending title and continue effects die");
+    assert!(cancelled.effect_types.contains(&"thread-title.generate"));
+}
+
+#[test]
+fn the_timeline_is_ordered_by_ordinal_even_when_a_row_arrives_late() {
+    let mut h = two_queued();
+    h.ingest(turn_ended(1, TurnOutcome::Interrupted)).unwrap();
+    // Run 2 started after run 1's rows were written, and a late item for run 1 still sorts
+    // before run 2's user message.
+    h.ingest(assistant_item(1, "late", "late reply", false))
+        .unwrap();
+    let ordinals: Vec<u64> = h
+        .projection()
+        .visible_turn_items
+        .iter()
+        .filter_map(|row| row.item.known().map(|item| item.ordinal))
+        .collect();
+    let mut sorted = ordinals.clone();
+    sorted.sort_unstable();
+    assert_eq!(ordinals, sorted);
+}
+
+#[test]
+fn a_steer_whose_turn_already_completed_starts_a_new_turn_instead() {
+    let mut h = running_thread();
+    h.ingest(turn_ended(1, TurnOutcome::Completed)).unwrap();
+    h.ingest(capture_landed(1)).unwrap();
+    let plan = h
+        .dispatch(dispatch_message(
+            "m2",
+            "too late",
+            json!({"type": "steer_active", "targetRunId": run_id(1)}),
+        ))
+        .unwrap();
+    assert_eq!(effect_types(&plan), ["provider-turn.start"]);
+    assert_eq!(h.run_status(2), RunStatus::Starting);
 }

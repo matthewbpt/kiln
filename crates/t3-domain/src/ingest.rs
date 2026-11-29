@@ -16,9 +16,9 @@ use t3_protocol::orchestration::{
 };
 use t3_protocol::time::Timestamp;
 
+use crate::build::run_item;
 use crate::ctx::{Ctx, Meta, Origin};
-use crate::decide::status_name;
-use crate::query::{is_active, next_turn_item_ordinal, running_turn, stop_reached};
+use crate::query::{is_active, next_turn_item_ordinal, running_turn, status_name, stop_reached};
 use crate::{Caps, Effect, IdSource, Plan, Rejection};
 
 /// What a provider adapter reports. Each variant names the run it belongs to.
@@ -314,28 +314,17 @@ fn request_opened(
         started_at: Some(now),
         completed_at: None,
     };
-    let item = KnownTurnItem {
-        deferred_work: None,
-        tool_non_execution_kind: None,
-        tool_surface: None,
-        tool_icon: None,
-        tool_source: None,
-        id: approval_turn_item(&request.id),
-        thread_id: run.thread_id.clone(),
-        run_id: Some(run.id.clone()),
-        node_id: Some(request.node_id.clone()),
-        provider_thread_id: run.provider_thread_id.clone(),
-        provider_turn_id: request.provider_turn_id.clone(),
-        native_item_ref: request.native_request_ref.clone(),
-        parent_item_id: None,
-        ordinal: next_turn_item_ordinal(&ctx.projection, &run),
-        status: ItemStatus::Waiting,
-        title: None,
-        started_at: Some(now),
-        completed_at: None,
-        updated_at: now,
-        body: body.clone(),
-    };
+    let mut item = run_item(
+        &run,
+        approval_turn_item(&request.id),
+        next_turn_item_ordinal(&ctx.projection, &run),
+        ItemStatus::Waiting,
+        now,
+        body.clone(),
+    );
+    item.node_id = Some(request.node_id.clone());
+    item.provider_turn_id = request.provider_turn_id.clone();
+    item.native_item_ref = request.native_request_ref.clone();
     ctx.emit(
         meta.clone(),
         EventBody::RuntimeRequestUpdated(request.clone()),
@@ -475,62 +464,35 @@ fn turn_completed(ctx: &mut Ctx, run_id: &RunId, outcome: &TurnOutcome) -> Resul
         ctx.emit(meta.clone(), EventBody::TurnItemUpdated(item.into()));
     }
 
-    let provider_thread_id = run.provider_thread_id.clone();
     match outcome {
         TurnOutcome::Failed(failure) => {
-            let item = KnownTurnItem {
-                deferred_work: None,
-                tool_non_execution_kind: None,
-                tool_surface: None,
-                tool_icon: None,
-                tool_source: None,
-                id: run_signal_turn_item(&run.id, "failure"),
-                thread_id: run.thread_id.clone(),
-                run_id: Some(run.id.clone()),
-                node_id: Some(root_id.clone()),
-                provider_thread_id: provider_thread_id.clone(),
-                provider_turn_id: None,
-                native_item_ref: None,
-                parent_item_id: None,
-                ordinal: next_turn_item_ordinal(&ctx.projection, &run),
-                status: ItemStatus::Failed,
-                title: None,
-                started_at: Some(now),
-                completed_at: Some(now),
-                updated_at: now,
-                body: TurnItemBody::Error(ErrorItem {
+            let item = run_item(
+                &run,
+                run_signal_turn_item(&run.id, "failure"),
+                next_turn_item_ordinal(&ctx.projection, &run),
+                ItemStatus::Failed,
+                now,
+                TurnItemBody::Error(ErrorItem {
                     failure: failure.clone(),
                     retry: None,
                 }),
-            };
+            );
             ctx.emit(meta.clone(), EventBody::TurnItemUpdated(item.into()));
         }
         TurnOutcome::Interrupted if stop_reached(&ctx.projection, &run) => {
             let request_id = run_signal_turn_item(&run.id, "interrupt-request");
-            let item = KnownTurnItem {
-                deferred_work: None,
-                tool_non_execution_kind: None,
-                tool_surface: None,
-                tool_icon: None,
-                tool_source: None,
-                id: run_signal_turn_item(&run.id, "interrupt-result"),
-                thread_id: run.thread_id.clone(),
-                run_id: Some(run.id.clone()),
-                node_id: Some(root_id.clone()),
-                provider_thread_id: provider_thread_id.clone(),
-                provider_turn_id: None,
-                native_item_ref: None,
-                parent_item_id: Some(request_id),
-                ordinal: next_turn_item_ordinal(&ctx.projection, &run),
-                status: ItemStatus::Interrupted,
-                title: Some("Interrupted".to_owned()),
-                started_at: Some(now),
-                completed_at: Some(now),
-                updated_at: now,
-                body: TurnItemBody::RunInterruptResult(RunInterruptResultItem {
+            let mut item = run_item(
+                &run,
+                run_signal_turn_item(&run.id, "interrupt-result"),
+                next_turn_item_ordinal(&ctx.projection, &run),
+                ItemStatus::Interrupted,
+                now,
+                TurnItemBody::RunInterruptResult(RunInterruptResultItem {
                     message: "Run interrupted".to_owned(),
                 }),
-            };
+            );
+            item.parent_item_id = Some(request_id);
+            item.title = Some("Interrupted".to_owned());
             ctx.emit(meta.clone(), EventBody::TurnItemUpdated(item.into()));
         }
         _ => {}
@@ -599,37 +561,22 @@ fn checkpoint_captured(
     let run = find_run(ctx, run_id)?;
     let now = ctx.now;
     let meta = provider_meta(ctx, &run);
-    let item = KnownTurnItem {
-        deferred_work: None,
-        tool_non_execution_kind: None,
-        tool_surface: None,
-        tool_icon: None,
-        tool_source: None,
-        id: turn_item_from_provider_item(
-            &ctx.caps.driver,
-            &format!("checkpoint:{}", checkpoint.id),
-        ),
-        thread_id: run.thread_id.clone(),
-        run_id: Some(run.id.clone()),
-        node_id: run.root_node_id.clone(),
-        provider_thread_id: run.provider_thread_id.clone(),
-        provider_turn_id: None,
-        native_item_ref: None,
-        parent_item_id: None,
-        ordinal: next_turn_item_ordinal(&ctx.projection, &run),
-        status: ItemStatus::Completed,
-        title: None,
-        started_at: Some(checkpoint.captured_at),
-        completed_at: Some(checkpoint.captured_at),
-        updated_at: now,
-        body: TurnItemBody::Checkpoint(CheckpointItem {
+    let mut item = run_item(
+        &run,
+        turn_item_from_provider_item(&ctx.caps.driver, &format!("checkpoint:{}", checkpoint.id)),
+        next_turn_item_ordinal(&ctx.projection, &run),
+        ItemStatus::Completed,
+        now,
+        TurnItemBody::Checkpoint(CheckpointItem {
             checkpoint_id: checkpoint.id.clone(),
             scope_id: checkpoint.scope_id.clone(),
             files: checkpoint.files.clone(),
             files_total: checkpoint.files_total.clone(),
             files_omitted: None,
         }),
-    };
+    );
+    item.started_at = Some(checkpoint.captured_at);
+    item.completed_at = Some(checkpoint.captured_at);
     ctx.emit(
         meta.clone(),
         EventBody::CheckpointCaptured(checkpoint.clone()),

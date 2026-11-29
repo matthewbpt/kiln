@@ -1,15 +1,16 @@
 //! Stopping work and answering the provider: `run.interrupt`, `thread.stop` and
 //! `runtime-request.respond`.
 
-use t3_protocol::ids::{RunId, run_signal_turn_item};
+use t3_protocol::ids::{MessageId, RunId, run_signal_turn_item};
 use t3_protocol::orchestration::{
-    ApprovalDecision, Command, EventBody, ItemStatus, KnownTurnItem, NodeStatus,
-    ProviderTurnStatus, ResponseCapability, Run, RunAttemptStatus, RunInterruptRequestItem,
-    RunInterruptResultItem, RunStatus, RuntimeRequestKind, RuntimeRequestStatus, ThreadChange,
-    TurnItem, TurnItemBody,
+    Actor, ApprovalDecision, Command, ConversationMessage, CreationSource, EventBody, InputIntent,
+    ItemStatus, MessageRole, NodeStatus, ProviderTurnStatus, ResponseCapability, RunAttemptStatus,
+    RunInterruptRequestItem, RunInterruptResultItem, RunStatus, RuntimeRequestKind,
+    RuntimeRequestStatus, ThreadChange, TurnItem, TurnItemBody,
 };
 
 use crate::Rejection;
+use crate::build::{run_item, user_turn_item};
 use crate::ctx::{Ctx, Meta};
 use crate::effect::Effect;
 use crate::query::{is_active, next_turn_item_ordinal};
@@ -59,21 +60,20 @@ pub(super) fn interrupt(
     let meta = Meta::run(&run);
     let request_id = run_signal_turn_item(&run.id, "interrupt-request");
     let request_ordinal = next_turn_item_ordinal(projection, &run);
-    let request_item = signal_item(
+    let mut request_item = run_item(
         &run,
-        &root_node.id,
-        &provider_thread.id,
-        provider_turn.as_ref().map(|turn| turn.id.clone()),
         request_id.clone(),
         request_ordinal,
-        now,
         ItemStatus::Completed,
-        Some("Interrupt requested"),
+        now,
         TurnItemBody::RunInterruptRequest(RunInterruptRequestItem {
             message: reason.unwrap_or(USER_STOP_REASON).to_owned(),
             unresponsive_at: None,
         }),
     );
+    request_item.title = Some("Interrupt requested".to_owned());
+    request_item.provider_turn_id = provider_turn.as_ref().map(|turn| turn.id.clone());
+    let request_item: TurnItem = request_item.into();
 
     match provider_turn {
         None if matches!(
@@ -88,24 +88,19 @@ pub(super) fn interrupt(
                 .and_then(|id| projection.attempts.iter().find(|a| &a.id == id))
                 .cloned()
                 .ok_or_else(|| Rejection::RunNotInterruptible(run.id.clone()))?;
-            let result_item = signal_item(
+            let mut result_item = run_item(
                 &run,
-                &root_node.id,
-                &provider_thread.id,
-                None,
                 run_signal_turn_item(&run.id, "interrupt-result"),
                 request_ordinal + 1,
-                now,
                 ItemStatus::Interrupted,
-                Some("Interrupted"),
+                now,
                 TurnItemBody::RunInterruptResult(RunInterruptResultItem {
                     message: "Run interrupted before provider start".into(),
                 }),
             );
-            let mut result_item = result_item;
-            if let TurnItem::Known(known) = &mut result_item {
-                known.parent_item_id = Some(request_id);
-            }
+            result_item.parent_item_id = Some(request_id);
+            result_item.title = Some("Interrupted".to_owned());
+            let result_item: TurnItem = result_item.into();
             ctx.emit(meta.clone(), EventBody::TurnItemUpdated(request_item));
             ctx.emit(meta.clone(), EventBody::TurnItemUpdated(result_item));
             let mut attempt = attempt;
@@ -165,44 +160,6 @@ pub(super) fn interrupt(
             Ok(())
         }
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn signal_item(
-    run: &Run,
-    node_id: &t3_protocol::ids::NodeId,
-    provider_thread_id: &t3_protocol::ids::ProviderThreadId,
-    provider_turn_id: Option<t3_protocol::ids::ProviderTurnId>,
-    id: t3_protocol::ids::TurnItemId,
-    ordinal: u64,
-    now: t3_protocol::time::Timestamp,
-    status: ItemStatus,
-    title: Option<&str>,
-    body: TurnItemBody,
-) -> TurnItem {
-    KnownTurnItem {
-        deferred_work: None,
-        tool_non_execution_kind: None,
-        tool_surface: None,
-        tool_icon: None,
-        tool_source: None,
-        id,
-        thread_id: run.thread_id.clone(),
-        run_id: Some(run.id.clone()),
-        node_id: Some(node_id.clone()),
-        provider_thread_id: Some(provider_thread_id.clone()),
-        provider_turn_id,
-        native_item_ref: None,
-        parent_item_id: None,
-        ordinal,
-        status,
-        title: title.map(str::to_owned),
-        started_at: Some(now),
-        completed_at: Some(now),
-        updated_at: now,
-        body,
-    }
-    .into()
 }
 
 /// `thread.stop`: interrupt what runs and hold the queue, so nothing starts behind the stop.
@@ -353,6 +310,55 @@ pub(super) fn respond(ctx: &mut Ctx, command: &Command) -> Result<(), Rejection>
         })
         .unwrap_or_else(|| Meta::default().node(request.node_id.clone()));
 
+    // A decline with feedback is also a reply in the transcript, for every client.
+    if let (Some(text), Some(run)) = (
+        feedback,
+        node.as_ref()
+            .and_then(|node| node.run_id.as_ref())
+            .and_then(|id| ctx.projection.runs.iter().find(|run| &run.id == id))
+            .cloned(),
+    ) {
+        let message = ConversationMessage {
+            notification: None,
+            created_by: Actor::User,
+            creation_source: CreationSource::Server,
+            scheduled_task_id: None,
+            follows_thread_selection: None,
+            sender_thread_id: None,
+            linked_sender: None,
+            idle_compaction: None,
+            workflow_script: None,
+            id: MessageId::new(format!("approval-feedback:{request_id}")),
+            thread_id: run.thread_id.clone(),
+            run_id: Some(run.id.clone()),
+            node_id: Some(request.node_id.clone()),
+            role: MessageRole::User,
+            text: text.clone(),
+            context: None,
+            attachments: vec![],
+            streaming: false,
+            created_at: now,
+            updated_at: now,
+            delegated_completion: None,
+        };
+        let mut item = user_turn_item(
+            &message,
+            &run,
+            run.provider_thread_id.clone(),
+            InputIntent::Steer,
+            next_turn_item_ordinal(&ctx.projection, &run),
+            now,
+        );
+        if let TurnItem::Known(known) = &mut item {
+            known.node_id = Some(request.node_id.clone());
+            known.provider_turn_id = request.provider_turn_id.clone();
+        }
+        ctx.emit(
+            run_meta.clone(),
+            EventBody::MessageUpdated(Box::new(message)),
+        );
+        ctx.emit(run_meta.clone(), EventBody::TurnItemUpdated(item));
+    }
     let mut resolved = request.clone();
     resolved.status = RuntimeRequestStatus::Resolved;
     resolved.resolved_at = Some(now);

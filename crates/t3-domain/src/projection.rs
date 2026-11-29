@@ -258,11 +258,17 @@ pub(crate) fn turn_item_id(item: &TurnItem) -> Option<&str> {
 /// Rows a fork inherited are not modelled yet, so they are dropped like the server's
 /// `withLocalVisibleTurnItems` does.
 fn refresh_visible_turn_items(projection: &mut ThreadProjection) {
-    let rows: Vec<ProjectedTurnItem> = projection
+    // Ordered by ordinal, then id, as the client reducer orders them: a queued run's user row
+    // gets its ordinal when the run starts, so insertion order alone can disagree.
+    let mut visible: Vec<(&TurnItem, &KnownTurnItem)> = projection
         .turn_items
         .iter()
         .filter_map(|item| item.known().map(|known| (item, known)))
         .filter(|(_, known)| is_visible(projection, known))
+        .collect();
+    visible.sort_by(|(_, a), (_, b)| (a.ordinal, a.id.as_str()).cmp(&(b.ordinal, b.id.as_str())));
+    let rows: Vec<ProjectedTurnItem> = visible
+        .into_iter()
         .enumerate()
         .map(|(position, (item, known))| ProjectedTurnItem {
             position: position as u64,

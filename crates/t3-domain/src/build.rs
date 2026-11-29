@@ -3,7 +3,7 @@
 
 use t3_protocol::ids as derive;
 use t3_protocol::ids::{
-    CheckpointScopeId, NodeId, ProviderThreadId, RunAttemptId, RunId, checkpoint_scope,
+    CheckpointScopeId, NodeId, ProviderThreadId, RunAttemptId, RunId, TurnItemId, checkpoint_scope,
 };
 use t3_protocol::orchestration::{
     ConversationMessage, ExecutionNode, InputIntent, ItemStatus, KnownTurnItem, MessageDispatch,
@@ -160,6 +160,44 @@ pub(crate) fn new_message(
     }
 }
 
+/// A turn item of `run` on its root node, in the run's provider thread. Callers adjust the
+/// fields that differ (node, parent, title, native ref) on the returned item.
+pub(crate) fn run_item(
+    run: &Run,
+    id: TurnItemId,
+    ordinal: u64,
+    status: ItemStatus,
+    now: Timestamp,
+    body: TurnItemBody,
+) -> KnownTurnItem {
+    let finished = !matches!(
+        status,
+        ItemStatus::Idle | ItemStatus::Pending | ItemStatus::Running | ItemStatus::Waiting
+    );
+    KnownTurnItem {
+        deferred_work: None,
+        tool_non_execution_kind: None,
+        tool_surface: None,
+        tool_icon: None,
+        tool_source: None,
+        id,
+        thread_id: run.thread_id.clone(),
+        run_id: Some(run.id.clone()),
+        node_id: run.root_node_id.clone(),
+        provider_thread_id: run.provider_thread_id.clone(),
+        provider_turn_id: None,
+        native_item_ref: None,
+        parent_item_id: None,
+        ordinal,
+        status,
+        title: None,
+        started_at: Some(now),
+        completed_at: finished.then_some(now),
+        updated_at: now,
+        body,
+    }
+}
+
 /// The transcript row of a user message in `run`.
 pub(crate) fn user_turn_item(
     message: &ConversationMessage,
@@ -169,27 +207,13 @@ pub(crate) fn user_turn_item(
     ordinal: u64,
     now: Timestamp,
 ) -> TurnItem {
-    KnownTurnItem {
-        deferred_work: None,
-        tool_non_execution_kind: None,
-        tool_surface: None,
-        tool_icon: None,
-        tool_source: None,
-        id: derive::user_turn_item(&message.id),
-        thread_id: message.thread_id.clone(),
-        run_id: Some(run.id.clone()),
-        node_id: run.root_node_id.clone(),
-        provider_thread_id,
-        provider_turn_id: None,
-        native_item_ref: None,
-        parent_item_id: None,
+    let mut item = run_item(
+        run,
+        derive::user_turn_item(&message.id),
         ordinal,
-        status: ItemStatus::Completed,
-        title: None,
-        started_at: Some(now),
-        completed_at: Some(now),
-        updated_at: now,
-        body: TurnItemBody::UserMessage(UserMessageItem {
+        ItemStatus::Completed,
+        now,
+        TurnItemBody::UserMessage(UserMessageItem {
             created_by: message.created_by,
             creation_source: message.creation_source,
             message_id: message.id.clone(),
@@ -206,8 +230,9 @@ pub(crate) fn user_turn_item(
             attachments: message.attachments.clone(),
             model_switch: None,
         }),
-    }
-    .into()
+    );
+    item.provider_thread_id = provider_thread_id;
+    item.into()
 }
 
 /// A provider thread nobody owns yet: it reserves the seat for `run`'s conversation.

@@ -4,8 +4,8 @@
 use t3_protocol::ids::{CommandId, RunId};
 use t3_protocol::orchestration::{
     Actor, CreationSource, DeliveryIntent, DispatchMode, EventBody, InputIntent, MessageDispatch,
-    ProviderThread, Run, RunStatus, SettledOverride, ThreadChange, ThreadProjection,
-    ThreadRelationship,
+    ProviderThread, ProviderTurnStatus, Run, RunStatus, SettledOverride, ThreadChange,
+    ThreadProjection, ThreadRelationship,
 };
 
 use crate::build::{
@@ -16,7 +16,7 @@ use crate::ctx::{Ctx, Meta, minus_millis};
 use crate::effect::{Effect, TitleKind};
 use crate::query::{
     blocking_run, is_native_maintenance, is_slash_command, next_run_ordinal,
-    next_turn_item_ordinal, running_turn, stop_reached,
+    next_turn_item_ordinal, running_turn, status_name, stop_reached,
 };
 use crate::{Caps, Rejection};
 
@@ -145,7 +145,15 @@ fn resolve_mode(
         {
             Mode::Queue
         // The client may still show a running turn while its completion is being projected.
-        } else if target.is_some_and(|run| run.status == RunStatus::Completed) {
+        } else if target.is_some_and(|run| {
+            run.status == RunStatus::Completed
+                || (matches!(run.status, RunStatus::Running | RunStatus::Waiting)
+                    && projection.provider_turns.iter().any(|turn| {
+                        turn.run_attempt_id.is_some()
+                            && turn.run_attempt_id == run.active_attempt_id
+                            && turn.status == ProviderTurnStatus::Completed
+                    }))
+        }) {
             Mode::Start
         } else {
             mode
@@ -601,11 +609,4 @@ fn steer(ctx: &mut Ctx, message: &MessageDispatch, target_id: &RunId) -> Result<
         },
     );
     Ok(())
-}
-
-pub(crate) fn status_name(status: RunStatus) -> String {
-    serde_json::to_value(status)
-        .ok()
-        .and_then(|value| value.as_str().map(str::to_owned))
-        .unwrap_or_default()
 }
