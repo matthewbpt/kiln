@@ -109,6 +109,7 @@ macro_rules! turn_item_bodies {
     ($( $variant:ident($payload:ty) = $tag:literal, )*) => {
         #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
         #[serde(tag = "type")]
+        #[allow(clippy::large_enum_variant)] // wire DTO; boxing would complicate every match
         pub enum TurnItemBody {
             $( #[serde(rename = $tag)] $variant($payload), )*
         }

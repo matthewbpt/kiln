@@ -56,3 +56,10 @@ modules deep and interfaces small. YAGNI.
 - Our dev servers use their own home dir (e.g. `T3R_HOME=$(mktemp -d)`) and ports other than 3773.
 - Never kill processes by pattern (`pkill -f`, etc.). Only kill PIDs you spawned.
 - Never commit secrets.
+
+## Gotchas
+
+- `serde_json` has `preserve_order` enabled workspace-wide (GPUI's deps force it via feature
+  unification anyway). JSON object key order is insertion order — test against that, and run
+  `cargo test --workspace` (not just `-p <crate>`) since feature unification changes behaviour.
+- If `Cargo.lock` conflicts when rebasing/merging, take either side and let cargo regenerate it.
