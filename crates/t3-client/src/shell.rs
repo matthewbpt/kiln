@@ -72,6 +72,27 @@ impl ShellState {
     /// control flow; callers notify observers on every call.
     pub fn apply(&mut self, item: ShellStreamItem) -> Applied {
         match item {
+            ShellStreamItem::Snapshot {
+                snapshot,
+                resolved_repository_identity_roots: Some(resolved),
+            } if self.cursor.is_some() => {
+                // Enrichment: the server follows the authoritative snapshot with one that has
+                // empty thread lists and only newly resolved repository identities. It must not
+                // replace anything (`mergeShellSnapshotProjects` in the TS client).
+                for next in &snapshot.projects {
+                    if let Some(known) = self.projects.get_mut(&next.id)
+                        && known.workspace_root == next.workspace_root
+                        && (resolved.contains(&known.workspace_root)
+                            || known
+                                .repository_identity
+                                .as_ref()
+                                .is_none_or(|i| i.is_none()))
+                        && matches!(next.repository_identity, Some(Some(_)))
+                    {
+                        known.repository_identity = next.repository_identity.clone();
+                    }
+                }
+            }
             ShellStreamItem::Snapshot { snapshot, .. } => {
                 // A snapshot replaces everything, whatever the cursor was.
                 self.cursor = Some(snapshot.snapshot_sequence);
@@ -278,5 +299,37 @@ mod tests {
         );
         state.forget_cursor();
         assert_eq!(state.subscribe_input().after_sequence, None);
+    }
+
+    /// The server's "enrichment" snapshot: empty thread lists, only newly resolved identities.
+    fn enrichment(identity: Value) -> ShellStreamItem {
+        let mut project =
+            serde_json::to_value(snapshot_state().projects.values().next().unwrap()).unwrap();
+        project["repositoryIdentity"] = identity;
+        let root = project["workspaceRoot"].clone();
+        serde_json::from_value(json!({
+            "kind": "snapshot",
+            "snapshot": {
+                "schemaVersion": 1, "snapshotSequence": 0,
+                "threads": [], "archivedThreads": [], "projects": [project],
+            },
+            "resolvedRepositoryIdentityRoots": [root],
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn an_enrichment_snapshot_merges_identities_without_wiping_threads() {
+        let mut state = snapshot_state();
+        state.apply(thread_update(3, "active", "live"));
+        let identity = json!({"canonicalKey": "github.com/acme/app", "locator": {"source": "git-remote", "remoteName": "origin", "remoteUrl": "https://github.com/acme/app"}});
+        state.apply(enrichment(identity.clone()));
+        assert_eq!(state.threads.len(), 1, "threads survive");
+        assert_eq!(state.threads.values().next().unwrap().title, "live");
+        assert_eq!(state.cursor, Some(3), "the cursor does not move");
+        assert_eq!(
+            state.projects.values().next().unwrap().repository_identity,
+            Some(Some(identity))
+        );
     }
 }
