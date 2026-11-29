@@ -1,0 +1,275 @@
+//! Thread creation and the flags a user flips on a thread, against `thread.create` and friends
+//! from the TS command fixtures.
+
+mod support;
+
+use serde_json::json;
+use support::*;
+use t3_domain::Rejection;
+use t3_protocol::orchestration::{EventBody, SettledOverride, ShellThreadStatus, ThreadChange};
+
+fn cmd(kind: &str, extra: serde_json::Value) -> serde_json::Value {
+    let mut command = json!({"type": kind, "commandId": format!("cmd-{kind}"), "threadId": THREAD});
+    for (key, value) in extra.as_object().unwrap() {
+        command[key] = value.clone();
+    }
+    command
+}
+
+#[test]
+fn create_emits_thread_created_with_the_command_fields() {
+    let mut h = Harness::new();
+    let plan = h
+        .dispatch(fixture_command("thread.create", json!({})))
+        .unwrap();
+
+    assert_eq!(event_types(&plan), ["thread.created"]);
+    let EventBody::ThreadCreated(thread) = &plan.events[0].body else {
+        panic!("expected thread.created");
+    };
+    assert_eq!(thread.id.as_str(), THREAD);
+    assert_eq!(thread.project_id.as_str(), "project-1");
+    assert_eq!(thread.provider_instance_id.as_str(), "codex");
+    assert_eq!(thread.lineage.root_thread_id.as_str(), THREAD);
+    assert_eq!(thread.created_at, h.now());
+    assert!(thread.archived_at.is_none() && thread.deleted_at.is_none());
+
+    let shell = h.shell();
+    assert_eq!(shell.status, ShellThreadStatus::Idle);
+    assert_eq!(shell.latest_run_id, None);
+    assert_eq!(shell.item_count, 0);
+}
+
+#[test]
+fn created_thread_round_trips_through_the_wire_encoding() {
+    let mut h = Harness::new();
+    let plan = h
+        .dispatch(fixture_command("thread.create", json!({})))
+        .unwrap();
+    let json = serde_json::to_value(&plan.events[0]).unwrap();
+    let back: t3_protocol::orchestration::DomainEvent =
+        serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(back, plan.events[0]);
+    assert_eq!(json["type"], "thread.created");
+    assert_eq!(json["payload"]["settledOverride"], serde_json::Value::Null);
+    assert!(json["payload"].get("pinnedAt").is_none());
+}
+
+#[test]
+fn creating_an_existing_thread_is_rejected() {
+    let mut h = Harness::with_thread();
+    let error = h
+        .dispatch(fixture_command(
+            "thread.create",
+            json!({"commandId": "again"}),
+        ))
+        .unwrap_err();
+    assert!(matches!(error, Rejection::ThreadAlreadyExists(_)));
+}
+
+#[test]
+fn commands_for_a_missing_thread_are_rejected() {
+    let mut h = Harness::new();
+    let error = h.dispatch(cmd("thread.archive", json!({}))).unwrap_err();
+    assert!(matches!(error, Rejection::ThreadNotFound(_)));
+}
+
+#[test]
+fn archive_and_unarchive_flip_archived_at() {
+    let mut h = Harness::with_thread();
+    let plan = h.dispatch(cmd("thread.archive", json!({}))).unwrap();
+    assert_eq!(event_types(&plan), ["thread.archived"]);
+    assert_eq!(h.shell().archived_at, Some(h.now()));
+
+    let again = h.dispatch(cmd("thread.archive", json!({}))).unwrap_err();
+    assert_eq!(again.to_string(), "Thread thread-1 is already archived.");
+
+    h.dispatch(cmd("thread.unarchive", json!({}))).unwrap();
+    assert_eq!(h.shell().archived_at, None);
+    let again = h.dispatch(cmd("thread.unarchive", json!({}))).unwrap_err();
+    assert!(matches!(again, Rejection::ThreadNotArchived(_)));
+}
+
+#[test]
+fn pin_and_unpin_set_the_flag_and_order_key() {
+    let mut h = Harness::with_thread();
+    let plan = h
+        .dispatch(cmd("thread.pin", json!({"orderKey": "a0"})))
+        .unwrap();
+    assert_eq!(event_types(&plan), ["thread.pinned"]);
+    let shell = h.shell();
+    assert_eq!(shell.pinned_at, Some(Some(h.now())));
+    assert_eq!(shell.pin_order_key, Some(Some("a0".to_owned())));
+
+    h.dispatch(cmd("thread.unpin", json!({}))).unwrap();
+    let shell = h.shell();
+    assert_eq!(shell.pinned_at, Some(None));
+    assert_eq!(shell.pin_order_key, Some(None));
+}
+
+#[test]
+fn settle_then_unsettle_moves_the_override_and_pin_promotes_a_settled_thread() {
+    let mut h = Harness::with_thread();
+    h.dispatch(cmd("thread.pin", json!({}))).unwrap();
+    h.dispatch(cmd("thread.settle", json!({}))).unwrap();
+    let shell = h.shell();
+    assert_eq!(shell.settled_override, Some(SettledOverride::Settled));
+    assert_eq!(shell.settled_at, Some(h.now()));
+    assert_eq!(shell.pinned_at, Some(None), "settling unpins");
+
+    h.dispatch(cmd("thread.pin", json!({}))).unwrap();
+    let shell = h.shell();
+    assert_eq!(shell.settled_override, Some(SettledOverride::Active));
+    assert_eq!(shell.settled_at, None);
+    assert!(shell.pinned_at.flatten().is_some());
+
+    h.dispatch(cmd("thread.unsettle", json!({"reason": "user"})))
+        .unwrap();
+    assert_eq!(h.shell().settled_override, Some(SettledOverride::Active));
+}
+
+#[test]
+fn flag_commands_on_an_archived_thread_are_rejected() {
+    let mut h = Harness::with_thread();
+    h.dispatch(cmd("thread.archive", json!({}))).unwrap();
+    for kind in ["thread.pin", "thread.unpin", "thread.settle"] {
+        let error = h.dispatch(cmd(kind, json!({}))).unwrap_err();
+        assert!(matches!(error, Rejection::ThreadArchived(_)), "{kind}");
+    }
+}
+
+#[test]
+fn visit_records_read_state_only_and_ignores_a_stale_visit() {
+    let mut h = Harness::with_thread();
+    let at = h.now().to_string();
+    let plan = h
+        .dispatch(cmd(
+            "thread.visit",
+            json!({"visitedAt": at, "opened": true}),
+        ))
+        .unwrap();
+    assert_eq!(event_types(&plan), ["thread.visit-recorded"]);
+    let json = serde_json::to_value(&plan.events[0]).unwrap();
+    assert_eq!(json["payload"]["opens"]["score"], 1);
+    assert_eq!(json["payload"]["lastVisitedAt"], at.as_str());
+    assert!(
+        json["payload"].get("title").is_none(),
+        "only read state travels"
+    );
+    let before = h.projection().thread.updated_at;
+
+    let plan = h
+        .dispatch(cmd("thread.visit", json!({"visitedAt": at})))
+        .unwrap();
+    assert!(plan.events.is_empty(), "a stale visit produces no events");
+    assert_eq!(h.projection().thread.updated_at, before);
+    assert_eq!(
+        h.shell().last_visited_at,
+        Some(Some(
+            h.projection().thread.last_visited_at.flatten().unwrap()
+        ))
+    );
+}
+
+#[test]
+fn metadata_update_renames_and_guards_against_races() {
+    let mut h = Harness::with_thread();
+    let plan = h
+        .dispatch(cmd(
+            "thread.metadata.update",
+            json!({"title": "Renamed", "branch": "t3/abc", "worktreePath": "/tmp/wt"}),
+        ))
+        .unwrap();
+    assert_eq!(event_types(&plan), ["thread.metadata-updated"]);
+    let shell = h.shell();
+    assert_eq!(shell.title, "Renamed");
+    assert_eq!(shell.branch.as_deref(), Some("t3/abc"));
+    assert_eq!(h.projection().thread.title_renamed, Some(true));
+
+    let error = h
+        .dispatch(cmd(
+            "thread.metadata.update",
+            json!({"title": "Nope", "expectedBranch": "other"}),
+        ))
+        .unwrap_err();
+    assert!(matches!(error, Rejection::BranchChanged(_)));
+    let error = h
+        .dispatch(cmd(
+            "thread.metadata.update",
+            json!({"expectedWorktreePath": null_string()}),
+        ))
+        .unwrap_err();
+    assert!(matches!(error, Rejection::WorktreeChanged(_)));
+}
+
+fn null_string() -> serde_json::Value {
+    serde_json::Value::String("/somewhere/else".into())
+}
+
+#[test]
+fn mode_and_model_changes_emit_their_own_events() {
+    let mut h = Harness::with_thread();
+    let plan = h
+        .dispatch(cmd(
+            "thread.runtime-mode.set",
+            json!({"runtimeMode": "auto"}),
+        ))
+        .unwrap();
+    assert_eq!(event_types(&plan), ["thread.runtime-mode-updated"]);
+    h.dispatch(cmd(
+        "thread.interaction-mode.set",
+        json!({"interactionMode": "default"}),
+    ))
+    .unwrap();
+    let plan = h
+        .dispatch(cmd(
+            "thread.model-selection.set",
+            json!({"modelSelection": {"instanceId": "codex", "model": "gpt-5.5"}}),
+        ))
+        .unwrap();
+    assert_eq!(event_types(&plan), ["thread.model-selection-updated"]);
+    let shell = h.shell();
+    assert_eq!(shell.model_selection.model, "gpt-5.5");
+
+    let switch = h
+        .dispatch(cmd(
+            "thread.model-selection.set",
+            json!({"modelSelection": {"instanceId": "claudeAgent", "model": "claude-opus-5-5"}}),
+        ))
+        .unwrap_err();
+    assert!(matches!(switch, Rejection::Unsupported(_)));
+}
+
+#[test]
+fn delete_is_soft_and_blocks_every_later_command() {
+    let mut h = Harness::with_thread();
+    let plan = h.dispatch(cmd("thread.delete", json!({}))).unwrap();
+    assert_eq!(event_types(&plan), ["thread.deleted"]);
+    assert!(matches!(
+        &plan.events[0].body,
+        EventBody::ThreadChanged(ThreadChange::Deleted, _)
+    ));
+    assert!(h.shell().deleted_at.is_some());
+
+    let error = h.dispatch(cmd("thread.archive", json!({}))).unwrap_err();
+    assert_eq!(error.to_string(), "Thread thread-1 is deleted.");
+    // Stopping a deleted thread is a quiet no-op.
+    let stop = h.dispatch(cmd("thread.stop", json!({}))).unwrap();
+    assert!(stop.events.is_empty());
+}
+
+#[test]
+fn delete_only_if_unused_leaves_a_used_thread_alone() {
+    let mut h = Harness::with_thread();
+    h.dispatch(dispatch_message(
+        "m1",
+        "hello",
+        json!({"type": "start_immediately"}),
+    ))
+    .unwrap();
+    let plan = h
+        .dispatch(cmd("thread.delete", json!({"onlyIfUnused": true})))
+        .unwrap();
+    assert!(plan.events.is_empty());
+    assert!(h.shell().deleted_at.is_none());
+}
