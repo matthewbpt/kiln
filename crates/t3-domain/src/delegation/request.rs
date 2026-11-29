@@ -53,13 +53,13 @@ pub(crate) fn request(
         .iter()
         .find(|run| &run.id == parent_run_id)
         .filter(|run| is_active(run))
-        .ok_or_else(|| Rejection::Invalid(format!("Parent run {parent_run_id} is not active.")))?;
+        .ok_or_else(|| Rejection::ParentNotActive(parent_run_id.clone()))?;
     if stop_reached(parent, run) {
         return Err(Rejection::Invalid(format!(
             "Parent run {parent_run_id} is stopping."
         )));
     }
-    let node = parent
+    parent
         .nodes
         .iter()
         .find(|node| &node.id == parent_node_id)
@@ -70,7 +70,6 @@ pub(crate) fn request(
                 run.id
             ))
         })?;
-    let _ = node;
 
     let now = created_at.unwrap_or(now);
     let task_node_id = ids::delegated_task_node(command_id);
@@ -180,14 +179,9 @@ pub(crate) fn request(
         ..meta
     };
     let provider_turn = parent
-        .attempts
+        .provider_turns
         .iter()
-        .find(|attempt| Some(&attempt.id) == run.active_attempt_id.as_ref())
-        .and_then(|_| {
-            parent.provider_turns.iter().find(|turn| {
-                turn.run_attempt_id.is_some() && turn.run_attempt_id == run.active_attempt_id
-            })
-        })
+        .find(|turn| turn.run_attempt_id.is_some() && turn.run_attempt_id == run.active_attempt_id)
         .map(|turn| turn.id.clone());
     let ordinal = next_turn_item_ordinal(&parent_ctx.projection, &run);
     let mut item = run_item(

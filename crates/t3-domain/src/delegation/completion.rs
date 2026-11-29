@@ -2,7 +2,7 @@
 //! (`finalizeAppOwnedSubagentTask`, `planDelegatedCompletionDelivery`).
 
 use serde_json::json;
-use t3_protocol::ids::{CommandId, MessageId, NodeId, encode_part};
+use t3_protocol::ids::{CommandId, MessageId, NodeId, RunId, encode_part};
 use t3_protocol::orchestration::{
     CohortDisposition, CompletionDelivery, CompletionDeliveryState, CompletionWake,
     ConversationMessage, DelegatedCompletionCohort, DelegatedCompletionDelivery,
@@ -27,6 +27,7 @@ pub(super) enum Wake {
     /// Queue a wake into the parent.
     Dispatch {
         message_id: MessageId,
+        parent_run_id: RunId,
         generation: u64,
         task_ids: Vec<NodeId>,
     },
@@ -65,15 +66,16 @@ pub(super) fn plan_delivery(
     if matches!(state(&updated), Some(Acknowledged | Delivered | Disposed)) {
         return unchanged(updated);
     }
-    let cohort = parent_run.and_then(|run| run.delegated_completion.as_ref());
-    if parent_run.is_none()
-        || parent.thread.archived_at.is_some()
+    let Some(parent_run) = parent_run else {
+        return unchanged(with_delivery(updated, Disposed));
+    };
+    let cohort = parent_run.delegated_completion.as_ref();
+    if parent.thread.archived_at.is_some()
         || parent.thread.deleted_at.is_some()
         || cohort.is_some_and(|cohort| cohort.disposition != CohortDisposition::Open)
     {
         return unchanged(with_delivery(updated, Disposed));
     }
-    let parent_run = parent_run.expect("checked above");
     // `settled_only` relies on the blocking wait of the spawning turn; once that turn is over
     // the result needs a wake.
     if task.completion_wake.unwrap_or(CompletionWake::SettledOnly) == CompletionWake::SettledOnly
@@ -144,6 +146,7 @@ pub(super) fn plan_delivery(
                 parent_run: Some(with_cohort(next)),
                 wake: Wake::Dispatch {
                     message_id: delivery.message_id.clone(),
+                    parent_run_id: parent_run.id.clone(),
                     generation: delivery.generation,
                     task_ids,
                 },
@@ -173,6 +176,7 @@ pub(super) fn plan_delivery(
         parent_run: Some(with_cohort(next)),
         wake: Wake::Dispatch {
             message_id,
+            parent_run_id: parent_run.id.clone(),
             generation,
             task_ids: vec![task.id.clone()],
         },
@@ -190,19 +194,12 @@ fn with_delivery(task: Subagent, state: CompletionDeliveryState) -> Subagent {
 }
 
 /// Emits a delivery plan's events on the parent, queueing the wake when there is one.
-pub(super) fn emit_delivery(
-    ctx: &mut Ctx,
-    plan: DeliveryPlan,
-    command_id: &CommandId,
-) -> Result<(), Rejection> {
+pub(super) fn emit_delivery(ctx: &mut Ctx, plan: DeliveryPlan) -> Result<(), Rejection> {
     let task = plan.task;
-    let meta = Meta {
-        run_id: task.run_id.clone(),
-        node_id: Some(task.id.clone()),
-        driver: Some(task.driver.clone()),
-        provider_instance_id: Some(task.provider_instance_id.clone()),
-    };
-    ctx.emit(meta, EventBody::SubagentUpdated(Box::new(task)));
+    ctx.emit(
+        super::task_meta(&task),
+        EventBody::SubagentUpdated(Box::new(task)),
+    );
     if let Some(run) = plan.parent_run {
         ctx.update_run(run);
     }
@@ -218,16 +215,10 @@ pub(super) fn emit_delivery(
         }
         Wake::Dispatch {
             message_id,
+            parent_run_id,
             generation,
             task_ids,
         } => {
-            let run_id = ctx
-                .projection
-                .subagents
-                .iter()
-                .find(|task| Some(&task.id) == task_ids.first())
-                .and_then(|task| task.run_id.clone())
-                .expect("a wake is for a task of a parent run");
             let text = wake_text(&task_ids, &ctx.projection.subagents);
             let message: MessageDispatch = serde_json::from_value(json!({
                 "createdBy": "agent",
@@ -241,13 +232,12 @@ pub(super) fn emit_delivery(
                 "attachments": [],
                 "dispatchMode": {"type": "queue_after_active"},
                 "delegatedCompletion": DelegatedCompletionRef {
-                    parent_run_id: run_id,
+                    parent_run_id,
                     generation,
                     task_ids,
                 },
             }))
             .map_err(|error| Rejection::Invalid(error.to_string()))?;
-            let _ = command_id;
             dispatch_message(ctx, &message)?;
         }
     }
@@ -440,6 +430,6 @@ pub fn child_settled(
         };
         ctx.emit(meta, EventBody::TurnItemUpdated(item.into()));
     }
-    emit_delivery(&mut ctx, delivery, &command_id)?;
+    emit_delivery(&mut ctx, delivery)?;
     Ok(ctx.finish())
 }

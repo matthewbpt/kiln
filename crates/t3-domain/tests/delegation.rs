@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use support::{Harness, dispatch_message, turn_started};
 use t3_domain::{
     Caps, Plan, ProviderInput, Rejection, SequentialIds, TurnOutcome, WorkState, apply,
-    child_settled, decide, empty_projection, ingest, work_state,
+    child_settled, decide, empty_projection, ingest, wake_settled, work_state,
 };
 use t3_protocol::ids::{self, CommandId, NodeId, ThreadId};
 use t3_protocol::orchestration::{
@@ -715,4 +715,113 @@ fn the_task_snapshot_reports_status_work_state_and_summary() {
         Some(t3_domain::TaskStatus::Completed)
     );
     assert!(t3_domain::task_snapshot(world.parent(), world.child(), &"nope".into()).is_none());
+}
+
+// --- the wake's own run ending ------------------------------------------------------------------
+
+impl World {
+    fn ingest_parent(&mut self, input: ProviderInput) {
+        self.clock_ms += 1000;
+        let now = self.now();
+        let plan = ingest(
+            &input,
+            &self.threads[&ThreadId::from(PARENT)],
+            &self.caps,
+            now,
+            &mut self.ids,
+        )
+        .expect("parent ingest");
+        self.commit(&plan);
+    }
+
+    fn wake_settled(&mut self, ordinal: u64) -> Plan {
+        self.clock_ms += 1000;
+        let now = self.now();
+        let plan = wake_settled(
+            &self.threads[&ThreadId::from(PARENT)],
+            &ids::run(&ThreadId::from(PARENT), ordinal),
+            &self.caps,
+            now,
+            &mut self.ids,
+        )
+        .unwrap();
+        self.commit(&plan);
+        plan
+    }
+
+    /// The parent's first turn ends and the queued wake becomes its second run, started.
+    fn wake_starts(&mut self) {
+        self.ingest_parent(ProviderInput::TurnCompleted {
+            run_id: parent_run(),
+            outcome: TurnOutcome::Completed,
+        });
+        self.ingest_parent(support::capture_landed(1));
+        assert_eq!(wake_run(self).status, RunStatus::Starting);
+        self.ingest_parent(turn_started(2));
+    }
+}
+
+fn delivery_state(world: &World) -> CompletionDeliveryState {
+    world.parent().subagents[0]
+        .completion_delivery
+        .as_ref()
+        .unwrap()
+        .state
+}
+
+#[test]
+fn a_wake_that_completes_delivers_its_tasks() {
+    let mut world = finished_child("always", "answer");
+    world.settle_child().unwrap();
+    world.wake_starts();
+    // Still running: nothing to settle yet.
+    assert!(world.wake_settled(2).events.is_empty());
+
+    world.ingest_parent(support::turn_ended(2, TurnOutcome::Completed));
+    world.wake_settled(2);
+
+    assert_eq!(delivery_state(&world), CompletionDeliveryState::Delivered);
+    assert!(
+        world.parent().runs[0]
+            .delegated_completion
+            .as_ref()
+            .unwrap()
+            .delivery
+            .is_none()
+    );
+    // Settling again changes nothing, and the task no longer holds its parent's completion.
+    assert!(world.wake_settled(2).events.is_empty());
+}
+
+#[test]
+fn an_interrupted_wake_offers_its_results_again() {
+    let mut world = finished_child("always", "answer");
+    world.settle_child().unwrap();
+    world.wake_starts();
+
+    world.ingest_parent(support::turn_ended(2, TurnOutcome::Interrupted));
+    world.wake_settled(2);
+
+    // The result was not delivered, so it goes into a fresh wake.
+    assert_eq!(delivery_state(&world), CompletionDeliveryState::Claimed);
+    let again = world
+        .parent()
+        .runs
+        .iter()
+        .find(|run| run.ordinal == 3)
+        .expect("a second wake run");
+    assert_eq!(again.status, RunStatus::Starting);
+    let cohort = world.parent().runs[0]
+        .delegated_completion
+        .as_ref()
+        .unwrap();
+    assert_eq!(cohort.delivery.as_ref().unwrap().generation, 2);
+    assert_eq!(cohort.next_generation, 3);
+}
+
+#[test]
+fn an_ordinary_run_ending_settles_nothing() {
+    let mut world = World::with_running_parent();
+    world.ingest_parent_done();
+    assert!(world.wake_settled(1).events.is_empty());
 }

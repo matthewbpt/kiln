@@ -16,11 +16,13 @@ mod completion;
 mod delivery;
 mod progress;
 mod request;
+mod wake;
 
 pub use completion::child_settled;
 pub(crate) use delivery::{acknowledge, dispose, wake_policy};
 pub use progress::{TaskSnapshot, TaskStatus, WorkState, task_snapshot, work_state};
 pub(crate) use request::request;
+pub use wake::wake_settled;
 
 use t3_protocol::ids::NodeId;
 use t3_protocol::orchestration::{ItemStatus, Subagent, SubagentOrigin};
@@ -74,6 +76,16 @@ pub(crate) fn is_terminal(status: ItemStatus) -> bool {
             | ItemStatus::Cancelled
             | ItemStatus::Interrupted
     )
+}
+
+/// The envelope of an event about `task`.
+pub(crate) fn task_meta(task: &Subagent) -> crate::ctx::Meta {
+    crate::ctx::Meta {
+        run_id: task.run_id.clone(),
+        node_id: Some(task.id.clone()),
+        driver: Some(task.driver.clone()),
+        provider_instance_id: Some(task.provider_instance_id.clone()),
+    }
 }
 
 pub(crate) fn app_owned_task<'a>(

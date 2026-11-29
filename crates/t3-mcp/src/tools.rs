@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 
 use crate::access::{self, Access, Visibility};
 use crate::api::{T3Api, ToolResult};
-use crate::caller::{CallerContext, Capability, Modes};
+use crate::caller::{CallerContext, Capability};
 use crate::delegate;
 use crate::error::McpFailure;
 use crate::input::*;
@@ -285,6 +285,17 @@ impl Tool {
                 .map_err(|e| invalid(format!("\"target\" is not valid JSON: {e}")))?;
             arguments.insert("target".into(), parsed);
         }
+        if self.id == ToolId::CreateThreads
+            && let Some(Value::Array(threads)) = arguments.get_mut("threads")
+        {
+            for thread in threads {
+                if let Some(Value::String(text)) = thread.get("target") {
+                    let parsed = serde_json::from_str(text)
+                        .map_err(|e| invalid(format!("\"target\" is not valid JSON: {e}")))?;
+                    thread["target"] = parsed;
+                }
+            }
+        }
         let unknown: Vec<String> = arguments
             .keys()
             .filter(|k| !self.accepted_arguments.contains(k))
@@ -360,18 +371,13 @@ impl Tool {
             ToolId::ThreadSearch => api.thread_search(caller, parse(arguments)?).await,
             ToolId::ThreadLaunch => {
                 let input: ThreadLaunchInput = parse(arguments)?;
-                let modes = match (
-                    access::resolve_runtime_mode(caller.limits.runtime_mode, input.runtime_mode),
-                    access::resolve_interaction_mode(
-                        caller.limits.interaction_mode,
-                        input.interaction_mode,
-                    ),
+                let modes = match access::resolve_modes(
+                    caller.limits,
+                    input.runtime_mode,
+                    input.interaction_mode,
                 ) {
-                    (Ok(runtime_mode), Ok(interaction_mode)) => Modes {
-                        runtime_mode,
-                        interaction_mode,
-                    },
-                    (Err(denied), _) | (_, Err(denied)) => return Ok(Err(denied)),
+                    Ok(modes) => modes,
+                    Err(denied) => return Ok(Err(denied)),
                 };
                 api.thread_launch(caller, input, modes).await
             }

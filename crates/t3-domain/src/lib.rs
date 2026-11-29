@@ -25,7 +25,7 @@ pub use caps::{Caps, TurnCaps};
 pub use decide::decide;
 pub use delegation::{
     TaskSnapshot, TaskStatus, WAKE_INLINE_BYTES, WorkState, child_settled, task_snapshot,
-    wake_text, work_state,
+    wake_settled, wake_text, work_state,
 };
 pub use effect::{Effect, PendingEffect, TitleKind};
 pub use ids::{IdSource, SequentialIds};

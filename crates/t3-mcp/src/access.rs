@@ -113,6 +113,24 @@ pub fn resolve_interaction_mode(
     Ok(resolved)
 }
 
+/// The modes a started agent runs at: each requested one, or the caller's own, never broader.
+pub fn resolve_modes(
+    parent: Modes,
+    runtime_mode: Option<RuntimeMode>,
+    interaction_mode: Option<InteractionMode>,
+) -> Result<Modes, McpFailure> {
+    match (
+        resolve_runtime_mode(parent.runtime_mode, runtime_mode),
+        resolve_interaction_mode(parent.interaction_mode, interaction_mode),
+    ) {
+        (Ok(runtime_mode), Ok(interaction_mode)) => Ok(Modes {
+            runtime_mode,
+            interaction_mode,
+        }),
+        (Err(denied), _) | (_, Err(denied)) => Err(denied),
+    }
+}
+
 /// Refuses a send to a thread that runs above the caller's limits (`assertTargetWithinLimits`).
 pub fn assert_target_within_limits(
     limits: Modes,

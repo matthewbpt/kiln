@@ -11,7 +11,7 @@ use serde_json::Value;
 use t3_protocol::ids::NodeId;
 use t3_protocol::orchestration::{CompletionWake, InteractionMode, RuntimeMode};
 
-use crate::access::{resolve_interaction_mode, resolve_runtime_mode};
+use crate::access;
 use crate::api::{T3Api, ToolResult};
 use crate::caller::{CallerContext, Modes};
 use crate::error::McpFailure;
@@ -21,44 +21,30 @@ use crate::input::{
 };
 
 /// `runtimeMode` / `interactionMode` accept `inherit` besides the real modes.
-pub(crate) fn runtime_choice(value: Option<&str>) -> Result<Option<RuntimeMode>, String> {
+fn choice<T: serde::de::DeserializeOwned>(
+    field: &str,
+    value: Option<&str>,
+) -> Result<Option<T>, String> {
     match value {
         None | Some("inherit") => Ok(None),
         Some(mode) => serde_json::from_value(Value::String(mode.to_owned()))
             .map(Some)
-            .map_err(|_| format!("Unknown runtimeMode \"{mode}\"")),
+            .map_err(|_| format!("Unknown {field} \"{mode}\"")),
     }
 }
 
-pub(crate) fn interaction_choice(value: Option<&str>) -> Result<Option<InteractionMode>, String> {
-    match value {
-        None | Some("inherit") => Ok(None),
-        Some(mode) => serde_json::from_value(Value::String(mode.to_owned()))
-            .map(Some)
-            .map_err(|_| format!("Unknown interactionMode \"{mode}\"")),
-    }
-}
-
-/// The modes a started agent runs at: requested or the caller's own, never broader.
+/// The modes a started agent runs at: requested or the caller's own, never broader. The outer
+/// error is a malformed argument, the inner one a refusal.
 pub(crate) fn resolve_modes(
     caller: &CallerContext,
     runtime_mode: Option<&str>,
     interaction_mode: Option<&str>,
 ) -> Result<Result<Modes, McpFailure>, String> {
-    let runtime = runtime_choice(runtime_mode)?;
-    let interaction = interaction_choice(interaction_mode)?;
-    Ok(
-        match (
-            resolve_runtime_mode(caller.limits.runtime_mode, runtime),
-            resolve_interaction_mode(caller.limits.interaction_mode, interaction),
-        ) {
-            (Ok(runtime_mode), Ok(interaction_mode)) => Ok(Modes {
-                runtime_mode,
-                interaction_mode,
-            }),
-            (Err(denied), _) | (_, Err(denied)) => Err(denied),
-        },
-    )
+    Ok(access::resolve_modes(
+        caller.limits,
+        choice::<RuntimeMode>("runtimeMode", runtime_mode)?,
+        choice::<InteractionMode>("interactionMode", interaction_mode)?,
+    ))
 }
 
 /// A target in another environment needs peer links, which this server does not serve.

@@ -9,7 +9,7 @@ use t3_protocol::orchestration::{
 };
 
 use super::completion::{emit_delivery, plan_delivery};
-use super::{app_owned_task, is_terminal, wake_text};
+use super::{app_owned_task, is_terminal, task_meta, wake_text};
 use crate::Rejection;
 use crate::ctx::{Ctx, Meta};
 use crate::decide::cancel_queued_run_by_id;
@@ -20,15 +20,6 @@ fn not_a_task(task_id: &NodeId, ctx: &Ctx) -> Rejection {
         "Delegated task {task_id} is not an app-owned task of thread {}.",
         ctx.projection.thread.id
     ))
-}
-
-fn task_meta(task: &Subagent) -> Meta {
-    Meta {
-        run_id: task.run_id.clone(),
-        node_id: Some(task.id.clone()),
-        driver: Some(task.driver.clone()),
-        provider_instance_id: Some(task.provider_instance_id.clone()),
-    }
 }
 
 pub(crate) fn acknowledge(ctx: &mut Ctx, command: &Command) -> Result<(), Rejection> {
@@ -210,7 +201,6 @@ pub(crate) fn wake_policy(ctx: &mut Ctx, command: &Command) -> Result<(), Reject
         return Ok(());
     }
     let parent = ctx.projection.clone();
-    let command_id = ctx.command_id().cloned().expect("a command decides this");
     let plan = plan_delivery(
         &parent,
         parent_run.as_ref(),
@@ -218,5 +208,5 @@ pub(crate) fn wake_policy(ctx: &mut Ctx, command: &Command) -> Result<(), Reject
         updated.clone(),
         ctx.ids_mut(),
     );
-    emit_delivery(ctx, plan, &command_id)
+    emit_delivery(ctx, plan)
 }
