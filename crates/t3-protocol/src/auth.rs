@@ -297,6 +297,18 @@ pub enum ClientDeviceType {
     Unknown,
 }
 
+impl ClientDeviceType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ClientDeviceType::Desktop => "desktop",
+            ClientDeviceType::Mobile => "mobile",
+            ClientDeviceType::Tablet => "tablet",
+            ClientDeviceType::Bot => "bot",
+            ClientDeviceType::Unknown => "unknown",
+        }
+    }
+}
+
 /// `POST /oauth/token` form body (RFC 8693 token exchange).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AuthTokenExchangeRequest {

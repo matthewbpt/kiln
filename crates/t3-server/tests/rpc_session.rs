@@ -246,6 +246,12 @@ async fn replays_the_annotated_mobile_session_as_far_as_implemented() {
                     .collect()
             };
             assert_eq!(kinds(&actual), kinds(expected), "{}", entry["note"]);
+            if expected["requestId"] == 3 {
+                let shell = support::ws_schema_validator("OrchestrationV2ShellStreamItem");
+                for item in actual["values"].as_array().unwrap() {
+                    assert!(shell.is_valid(item), "{item}");
+                }
+            }
         }
         if expected["_tag"] == "Exit" {
             assert_eq!(actual["exit"]["_tag"], expected["exit"]["_tag"]);
@@ -258,4 +264,71 @@ async fn replays_the_annotated_mobile_session_as_far_as_implemented() {
     let exit = ws.recv().await;
     assert_eq!(exit["requestId"], 3);
     assert_eq!(exit["exit"]["cause"][0]["_tag"], "Interrupt");
+}
+
+#[tokio::test]
+async fn spurious_acks_do_not_raise_credit_above_eight() {
+    let harness = Harness::start_with(register_count).await;
+    let mut ws = harness.connect_mobile().await;
+    ws.send(request(1, "test.count", json!({"n": 20, "delayMs": 5})))
+        .await;
+    for _ in 0..5 {
+        ws.send(json!({"_tag": "Ack", "requestId": 1})).await;
+    }
+    let held = ws.drain(Duration::from_millis(400)).await;
+    assert_eq!(held.len(), 8, "{held:?}");
+}
+
+#[tokio::test]
+async fn a_finished_stream_exits_without_waiting_for_acks() {
+    let harness = Harness::start_with(register_count).await;
+    let mut ws = harness.connect_mobile().await;
+    ws.send(request(1, "test.count", json!({"n": 8, "delayMs": 5})))
+        .await;
+    let frames = ws.drain(Duration::from_millis(400)).await;
+    assert_eq!(frames.len(), 9, "{frames:?}");
+    assert_eq!(
+        frames[8],
+        json!({"_tag": "Exit", "requestId": 1, "exit": {"_tag": "Success", "value": null}})
+    );
+}
+
+#[tokio::test]
+async fn discarded_requests_are_acknowledged_once_and_notifications_never() {
+    let harness = Harness::start_with(register_count).await;
+    let mut ws = harness.connect_mobile().await;
+    let mut discard = request(1, "test.count", json!({"n": 3, "delayMs": 5}));
+    discard["discard"] = json!(true);
+    ws.send(discard).await;
+    let mut notification = request(2, "test.count", json!({"n": 3, "delayMs": 5}));
+    notification["isNotification"] = json!(true);
+    ws.send(notification).await;
+    let mut unknown = request(3, "no.such.method", json!({}));
+    unknown["isNotification"] = json!(true);
+    ws.send(unknown).await;
+    assert_eq!(
+        ws.drain(Duration::from_millis(300)).await,
+        vec![json!({"_tag": "Exit", "requestId": 1, "exit": {"_tag": "Success", "value": null}})]
+    );
+}
+
+#[tokio::test]
+async fn frames_over_16_mib_close_the_socket_with_1009() {
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    let harness = Harness::start().await;
+    let mut ws = harness.connect_mobile().await;
+    let huge = format!("\"{}\"", "x".repeat(17 * 1024 * 1024));
+    let _ = ws.socket.send(Message::text(huge)).await;
+    let close = loop {
+        match tokio::time::timeout(support::TIMEOUT, ws.socket.next())
+            .await
+            .unwrap()
+        {
+            Some(Ok(Message::Close(frame))) => break frame,
+            Some(Ok(_)) => continue,
+            other => panic!("expected a close frame, got {other:?}"),
+        }
+    };
+    assert_eq!(u16::from(close.unwrap().code), 1009);
 }

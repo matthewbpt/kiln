@@ -31,6 +31,14 @@ pub const BEARER_SESSION_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 pub const WEBSOCKET_TICKET_TTL: Duration = Duration::from_secs(5 * 60);
 
 const SIGNING_SECRET_NAME: &str = "server-signing-key";
+/// `kind` of session-token claims.
+const SESSION_KIND: &str = "session";
+/// `kind` of WS-ticket claims.
+const TICKET_KIND: &str = "websocket";
+/// `method` of the only session kind this server issues.
+const BEARER_METHOD: &str = "bearer-access-token";
+/// `subject` of sessions created from pairing codes.
+const ONE_TIME_TOKEN_SUBJECT: &str = "one-time-token";
 
 #[derive(Debug, thiserror::Error)]
 pub enum AuthError {
@@ -258,7 +266,7 @@ impl AuthStore {
         )?;
         let session = Session {
             id: uuid::Uuid::new_v4().to_string(),
-            subject: "one-time-token".into(),
+            subject: ONE_TIME_TOKEN_SUBJECT.into(),
             scopes,
             expires_at: now + BEARER_SESSION_TTL,
         };
@@ -284,11 +292,11 @@ impl AuthStore {
         tx.commit()?;
         let claims = SessionClaims {
             v: 2,
-            kind: "session".into(),
+            kind: SESSION_KIND.into(),
             sid: session.id.clone(),
             sub: session.subject.clone(),
             scopes: session.scopes.clone(),
-            method: "bearer-access-token".into(),
+            method: BEARER_METHOD.into(),
             iat: now.timestamp_millis(),
             exp: session.expires_at.timestamp_millis(),
         };
@@ -301,7 +309,7 @@ impl AuthStore {
     /// Verifies a bearer access token and that its session is still live.
     pub fn authenticate_access_token(&self, token: &str) -> Result<Session, AuthError> {
         let claims: SessionClaims = self.verify(token)?;
-        if claims.kind != "session" || claims.method != "bearer-access-token" {
+        if claims.kind != SESSION_KIND || claims.method != BEARER_METHOD {
             return Err(AuthError::InvalidCredential);
         }
         self.live_session(&claims.sid)
@@ -316,7 +324,7 @@ impl AuthStore {
         let expires_at = now + WEBSOCKET_TICKET_TTL;
         let claims = TicketClaims {
             v: 1,
-            kind: "websocket".into(),
+            kind: TICKET_KIND.into(),
             sid: session.id.clone(),
             aud,
             iat: now.timestamp_millis(),
@@ -335,7 +343,7 @@ impl AuthStore {
         use_: WebSocketTicketUse,
     ) -> Result<Session, AuthError> {
         let claims: TicketClaims = self.verify(ticket)?;
-        if claims.kind != "websocket" || claims.aud.is_some_and(|aud| aud != use_) {
+        if claims.kind != TICKET_KIND || claims.aud.is_some_and(|aud| aud != use_) {
             return Err(AuthError::InvalidCredential);
         }
         self.live_session(&claims.sid)
@@ -366,9 +374,13 @@ impl AuthStore {
         })
     }
 
+    fn mac(&self) -> Hmac<Sha256> {
+        Hmac::<Sha256>::new_from_slice(&self.secret).expect("HMAC takes any key length")
+    }
+
     fn sign<T: Serialize>(&self, claims: &T) -> String {
         let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims).unwrap());
-        let mut mac = Hmac::<Sha256>::new_from_slice(&self.secret).expect("any key length");
+        let mut mac = self.mac();
         mac.update(payload.as_bytes());
         let signature = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
         format!("{payload}.{signature}")
@@ -383,7 +395,7 @@ impl AuthStore {
         let signature = URL_SAFE_NO_PAD
             .decode(signature)
             .map_err(|_| AuthError::InvalidCredential)?;
-        let mut mac = Hmac::<Sha256>::new_from_slice(&self.secret).expect("any key length");
+        let mut mac = self.mac();
         mac.update(payload.as_bytes());
         mac.verify_slice(&signature)
             .map_err(|_| AuthError::InvalidCredential)?;

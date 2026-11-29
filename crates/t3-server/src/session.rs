@@ -41,8 +41,20 @@ enum Outgoing {
     Close(u16, &'static str),
 }
 
+/// How a request is answered (`effect@4.1.6 src/rpc/RpcServer.ts` `handleRequest`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Reply {
+    /// Chunks and a final `Exit`.
+    Normal,
+    /// `discard: true`: one `Exit Success(null)` once the handler starts, then nothing.
+    Discard,
+    /// `isNotification: true`: nothing, ever.
+    Notification,
+}
+
 struct InFlight {
     abort: AbortHandle,
+    reply: Reply,
     /// Ack credit, for streams.
     credit: Option<Arc<Semaphore>>,
     fiber_id: i64,
@@ -96,7 +108,9 @@ pub(crate) async fn run(
             Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
             Some(Err(error)) => {
                 tracing::debug!(%error, "rpc socket read failed");
-                let _ = out.send(Outgoing::Close(1009, "message too large")).await;
+                if is_capacity_error(&error) {
+                    let _ = out.send(Outgoing::Close(1009, "message too large")).await;
+                }
                 break;
             }
         };
@@ -126,15 +140,21 @@ pub(crate) async fn run(
                         .get(&request_id)
                         .and_then(|f| f.credit.clone())
                     {
-                        credit.add_permits(1);
+                        // Ignore acks for chunks that were never sent.
+                        if credit.available_permits() < STREAM_CREDIT {
+                            credit.add_permits(1);
+                        }
                     }
                 }
                 ClientMessage::Interrupt { request_id } => {
                     let running = in_flight.lock().unwrap().remove(&request_id);
-                    let fiber_id = running.map(|running| {
+                    if let Some(running) = &running {
                         running.abort.abort();
-                        running.fiber_id
-                    });
+                        if running.reply != Reply::Normal {
+                            continue;
+                        }
+                    }
+                    let fiber_id = running.map(|running| running.fiber_id);
                     send(
                         &out,
                         ServerMessage::Exit {
@@ -175,24 +195,33 @@ async fn start_request(
         // Effect drops a request whose id is already in flight.
         return;
     }
-    let reject = |exit| ServerMessage::Exit {
-        request_id: id.clone(),
-        exit,
+    let reply = if request.is_notification == Some(true) {
+        Reply::Notification
+    } else if request.discard == Some(true) {
+        Reply::Discard
+    } else {
+        Reply::Normal
+    };
+    let reject = |exit| {
+        (reply != Reply::Notification).then(|| ServerMessage::Exit {
+            request_id: id.clone(),
+            exit,
+        })
     };
     let Some(method) = registry.get(&request.tag) else {
-        send(out, reject(Exit::die(unknown_request_tag(&request.tag)))).await;
+        send_some(out, reject(Exit::die(unknown_request_tag(&request.tag)))).await;
         return;
     };
     let prepared = match (method.prepare)(request.payload) {
         Ok(prepared) => prepared,
         Err(reason) => {
-            send(out, reject(Exit::die(Value::String(reason)))).await;
+            send_some(out, reject(Exit::die(Value::String(reason)))).await;
             return;
         }
     };
     if !session.has_scope(method.scope) {
         let error = EnvironmentAuthorizationError::missing(method.scope);
-        send(
+        send_some(
             out,
             reject(Exit::fail(serde_json::to_value(error).unwrap())),
         )
@@ -207,6 +236,17 @@ async fn start_request(
         .then(|| Arc::new(Semaphore::new(STREAM_CREDIT)));
     let fiber_id = NEXT_FIBER_ID.fetch_add(1, Ordering::Relaxed);
 
+    if reply == Reply::Discard {
+        send(
+            out,
+            ServerMessage::Exit {
+                request_id: id.clone(),
+                exit: Exit::success(Value::Null),
+            },
+        )
+        .await;
+    }
+
     // Hold the map while spawning so the task cannot finish before it is registered.
     let mut map = in_flight.lock().unwrap();
     let task = {
@@ -216,18 +256,23 @@ async fn start_request(
         let in_flight = in_flight.clone();
         let finished = finished.clone();
         tokio::spawn(async move {
-            let exit = match invocation {
-                Invocation::Unary(future) => match future.await {
+            let exit = match (invocation, reply) {
+                (Invocation::Unary(future), _) => match future.await {
                     Ok(value) => Exit::success(value),
                     Err(error) => error.into_exit(),
                 },
-                Invocation::Stream(stream) => {
+                (Invocation::Stream(stream), Reply::Normal) => {
                     pump(stream, credit.expect("streams have credit"), &out, &id).await
                 }
+                // Silent streams run to completion without sending anything.
+                (Invocation::Stream(stream), _) => {
+                    stream.for_each(|_| async {}).await;
+                    Exit::success(Value::Null)
+                }
             };
-            // An interrupted request was already answered.
+            // An interrupted request was already answered; silent ones never are.
             let still_running = in_flight.lock().unwrap().remove(&id).is_some();
-            if still_running {
+            if still_running && reply == Reply::Normal {
                 send(
                     &out,
                     ServerMessage::Exit {
@@ -244,6 +289,7 @@ async fn start_request(
         id,
         InFlight {
             abort: task.abort_handle(),
+            reply,
             credit,
             fiber_id,
         },
@@ -259,10 +305,6 @@ async fn pump(
 ) -> Exit {
     let mut batches = stream.ready_chunks(MAX_CHUNK_ITEMS);
     loop {
-        match credit.acquire().await {
-            Ok(permit) => permit.forget(),
-            Err(_) => return Exit::interrupt(None),
-        }
         let Some(batch) = batches.next().await else {
             return Exit::success(Value::Null);
         };
@@ -278,6 +320,10 @@ async fn pump(
             }
         }
         if !values.is_empty() {
+            match credit.acquire().await {
+                Ok(permit) => permit.forget(),
+                Err(_) => return Exit::interrupt(None),
+            }
             send(
                 out,
                 ServerMessage::Chunk {
@@ -290,6 +336,19 @@ async fn pump(
         if let Some(exit) = failure {
             return exit;
         }
+    }
+}
+
+/// tungstenite's `Error::Capacity` (frame over [`MAX_FRAME_BYTES`]), which axum does not expose
+/// as a type.
+fn is_capacity_error(error: &axum::Error) -> bool {
+    let text = error.to_string();
+    text.contains("Space limit exceeded") || text.contains("too long")
+}
+
+async fn send_some(out: &mpsc::Sender<Outgoing>, message: Option<ServerMessage>) {
+    if let Some(message) = message {
+        send(out, message).await;
     }
 }
 
