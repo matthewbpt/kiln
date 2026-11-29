@@ -56,7 +56,9 @@ impl TestServer {
 
     /// Stops the server (dropping every socket) and starts a fresh one on the same port and home.
     pub async fn restart(&mut self, extend: impl Fn(&mut Registry)) {
-        self.server.take().unwrap().shutdown().await;
+        if let Some(server) = self.server.take() {
+            server.shutdown().await;
+        }
         let mut last_error = String::new();
         for _ in 0..50 {
             let app = App::open(options(self.home.path(), self.addr.port())).unwrap();
@@ -87,4 +89,63 @@ pub async fn serve(
     let mut registry = app.default_registry();
     extend(&mut registry);
     app.serve(registry).await.unwrap()
+}
+
+use std::sync::Arc;
+
+use serde_json::Value;
+use t3_client::connection::WsConnector;
+use t3_client::credentials::MemoryCredentialStore;
+use t3_client::observable::Observable;
+use t3_client::registry::EnvironmentRegistry;
+use t3_client::supervisor::BackoffPolicy;
+
+/// Fast retries so reconnect tests finish quickly.
+pub fn fast_policy() -> BackoffPolicy {
+    BackoffPolicy {
+        base: Duration::from_millis(10),
+        max: Duration::from_millis(100),
+        stable_after: Duration::from_secs(30),
+        session_loss_delay: Duration::from_millis(20),
+        random: Arc::new(|| 0.0),
+    }
+}
+
+pub fn registry() -> EnvironmentRegistry {
+    EnvironmentRegistry::new(
+        Arc::new(MemoryCredentialStore::default()),
+        Arc::new(WsConnector::default()),
+        fast_policy(),
+    )
+}
+
+/// Waits until `predicate` holds for the observable's value.
+pub async fn wait_for<T>(observable: &Observable<T>, predicate: impl Fn(&T) -> bool) {
+    let mut subscription = observable.subscribe();
+    let wait = async {
+        loop {
+            if predicate(&observable.read()) {
+                return;
+            }
+            if !subscription.changed().await {
+                panic!("observable dropped while waiting");
+            }
+        }
+    };
+    if tokio::time::timeout(Duration::from_secs(10), wait).await.is_err() {
+        panic!("timed out waiting for a condition");
+    }
+}
+
+/// The frames of the checked-in real-server trace.
+pub fn trace_frames() -> Vec<Value> {
+    let path = format!(
+        "{}/../../docs/reference/fixtures/ws/mobile-session.json",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    serde_json::from_str::<Vec<Value>>(&std::fs::read_to_string(path).unwrap())
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry["frame"].clone())
+        .collect()
 }
