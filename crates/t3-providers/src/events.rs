@@ -1,0 +1,320 @@
+//! Provider runtime events: what an adapter session reports on its event stream.
+//!
+//! These mirror `ProviderAdapterV2Event` (`packages/provider-core/src/server/ProviderAdapter.ts`)
+//! at the field level, minus the orchestrator-owned parts (app thread/run/node ids, ordinals,
+//! timestamps). Each event is a full snapshot of the thing it names, so the orchestrator can map
+//! it onto `OrchestrationV2TurnItem` / `RuntimeRequest` / `ProviderTurn` by adding its own ids.
+//! Item ids are derived deterministically from native ids so replays are stable.
+
+use serde::Serialize;
+use serde_json::{Map, Value};
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "type")]
+pub enum ProviderEvent {
+    /// `provider_session.updated`.
+    #[serde(rename = "provider_session.updated")]
+    SessionUpdated { session: ProviderSessionState },
+    /// `provider_turn.updated`.
+    #[serde(rename = "provider_turn.updated")]
+    TurnUpdated { turn: ProviderTurn },
+    /// `turn_item.updated`: a full snapshot of one item; streaming items re-send it per delta.
+    #[serde(rename = "turn_item.updated", rename_all = "camelCase")]
+    TurnItemUpdated { turn_item: TurnItem },
+    /// `runtime_request.updated`: an approval or question opened, answered or withdrawn.
+    #[serde(rename = "runtime_request.updated", rename_all = "camelCase")]
+    RuntimeRequestUpdated { runtime_request: RuntimeRequest },
+    /// `steer.updated`.
+    #[serde(rename = "steer.updated", rename_all = "camelCase")]
+    SteerUpdated {
+        provider_turn_id: String,
+        message_id: String,
+        status: SteerStatus,
+    },
+    /// `turn.terminal`: exactly one per started turn.
+    #[serde(rename = "turn.terminal")]
+    TurnTerminal(TurnTerminal),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderSessionState {
+    pub status: SessionStatus,
+    /// The provider's own thread id (the Claude session uuid).
+    pub native_thread_id: String,
+    pub cwd: String,
+    pub model: Option<String>,
+    /// Free-form startup phase (`"launch"`, `"resume"`, …); `None` once ready.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub startup_phase: Option<String>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionStatus {
+    Starting,
+    Ready,
+    Running,
+    Waiting,
+    Stopped,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderTurn {
+    /// The orchestrator's provider turn id, echoed from `TurnInput`.
+    pub id: String,
+    pub native_thread_id: String,
+    pub status: TurnStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnStatus {
+    Pending,
+    Running,
+    Completed,
+    Interrupted,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SteerStatus {
+    Pending,
+    Completed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnItem {
+    pub id: String,
+    pub provider_turn_id: String,
+    /// The native id this item came from (a Claude message or tool_use id).
+    pub native_item_ref: Option<String>,
+    /// The enclosing item, e.g. the subagent tool call a nested item belongs to.
+    pub parent_item_id: Option<String>,
+    pub status: ItemStatus,
+    pub title: Option<String>,
+    #[serde(flatten)]
+    pub kind: TurnItemKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemStatus {
+    Idle,
+    Pending,
+    Running,
+    Waiting,
+    Completed,
+    Failed,
+    Cancelled,
+    Interrupted,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum TurnItemKind {
+    UserMessage {
+        message_id: String,
+        input_intent: InputIntent,
+        text: String,
+    },
+    AssistantMessage {
+        text: String,
+        streaming: bool,
+    },
+    Reasoning {
+        text: String,
+        streaming: bool,
+    },
+    ProposedPlan {
+        markdown: String,
+        streaming: bool,
+    },
+    TodoList {
+        steps: Vec<PlanStep>,
+    },
+    CommandExecution {
+        input: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
+    },
+    FileChange {
+        file_name: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        old_str: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        new_str: Option<String>,
+    },
+    WebSearch {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        patterns: Option<Vec<String>>,
+    },
+    DynamicTool {
+        tool_name: String,
+        input: Value,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        output: Option<Value>,
+    },
+    ApprovalRequest {
+        request_id: String,
+        request_kind: RequestKind,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        prompt: Option<String>,
+    },
+    UserInputRequest {
+        request_id: String,
+        questions: Vec<UserInputQuestion>,
+    },
+    Error {
+        failure: ProviderFailure,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputIntent {
+    TurnStart,
+    Steer,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanStep {
+    pub id: String,
+    pub text: String,
+    pub status: PlanStepStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanStepStatus {
+    Pending,
+    InProgress,
+    Completed,
+}
+
+/// `ProviderRequestKind` (`packages/contracts/src/providerPolicy.ts`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum RequestKind {
+    #[serde(rename = "command")]
+    Command,
+    #[serde(rename = "file-read")]
+    FileRead,
+    #[serde(rename = "file-change")]
+    FileChange,
+    #[serde(rename = "mcp-elicitation")]
+    McpElicitation,
+    #[serde(rename = "permission")]
+    Permission,
+    #[serde(rename = "user_input")]
+    UserInput,
+}
+
+/// `OrchestrationV2UserInputQuestion`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserInputQuestion {
+    pub id: String,
+    pub header: String,
+    pub question: String,
+    pub options: Vec<UserInputOption>,
+    pub multi_select: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserInputOption {
+    pub label: String,
+    pub description: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+}
+
+/// `OrchestrationV2RuntimeRequest`, minus the orchestrator's node id and timestamps.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeRequest {
+    pub id: String,
+    pub provider_turn_id: String,
+    pub native_request_ref: Option<String>,
+    pub kind: RequestKind,
+    pub status: RuntimeRequestStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision: Option<ApprovalDecision>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answers: Option<Map<String, Value>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeRequestStatus {
+    Pending,
+    Resolved,
+    Expired,
+    Cancelled,
+}
+
+/// `ProviderApprovalDecision` (`providerPolicy.ts:58-64`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ApprovalDecision {
+    Accept,
+    AcceptForSession,
+    AcceptAlways,
+    Decline,
+    Cancel,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnTerminal {
+    pub provider_turn_id: String,
+    pub native_thread_id: String,
+    pub status: TurnStatus,
+    pub failure: Option<ProviderFailure>,
+    pub thread_disposition: ThreadDisposition,
+    /// The provider's raw usage report for the turn, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadDisposition {
+    Reusable,
+    Broken,
+}
+
+/// `OrchestrationV2ProviderFailure`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderFailure {
+    pub class: FailureClass,
+    pub message: String,
+    pub code: Option<String>,
+    pub retryable: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureClass {
+    UsageLimit,
+    ProviderError,
+    TransportError,
+    PermissionError,
+    ValidationError,
+    Unknown,
+}

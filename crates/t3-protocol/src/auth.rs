@@ -3,6 +3,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::time::Timestamp;
+
 /// A permission an environment session can hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum AuthScope {
@@ -269,7 +271,7 @@ pub struct AuthSessionState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<String>,
+    pub expires_at: Option<Timestamp>,
 }
 
 pub const TOKEN_EXCHANGE_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
@@ -349,7 +351,7 @@ pub struct AuthAccessTokenResult {
 #[serde(rename_all = "camelCase")]
 pub struct AuthWebSocketTicketResult {
     pub ticket: String,
-    pub expires_at: String,
+    pub expires_at: Timestamp,
 }
 
 /// What a WS ticket may be used for. Legacy tickets (bare path) carry none and work for both.
@@ -377,7 +379,7 @@ pub struct AuthPairingCredentialResult {
     pub credential: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
-    pub expires_at: String,
+    pub expires_at: Timestamp,
 }
 
 /// The characters of a pairing code (no 0/1/I/O).

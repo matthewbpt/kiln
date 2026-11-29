@@ -7,12 +7,12 @@ use futures::{StreamExt, stream};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use t3_protocol::auth::AuthScope;
-use t3_protocol::http::format_date_time;
 use t3_protocol::server_config::{
     ServerConfig, ServerConfigStreamEvent, ServerLifecycleEvent, ServerLifecycleReady,
     ServerLifecycleStreamEvent, ServerLifecycleWelcome, ServerObservability, ServerProbeResult,
     SubscribeServerConfigInput, default_server_settings,
 };
+use t3_protocol::time::Timestamp;
 
 use crate::ServerState;
 use crate::rpc::{Registry, RpcResult};
@@ -27,7 +27,7 @@ pub(crate) fn register(registry: &mut Registry, state: Arc<ServerState>) {
         AuthScope::OrchestrationRead,
         |_, _: AnyPayload| async {
             Ok(ServerProbeResult {
-                server_time: Some(format_date_time(chrono::Utc::now())),
+                server_time: Some(now()),
             })
         },
     );
@@ -66,7 +66,7 @@ pub(crate) fn register(registry: &mut Registry, state: Arc<ServerState>) {
                 sequence: 2,
                 event: ServerLifecycleEvent::Ready {
                     payload: ServerLifecycleReady {
-                        at: format_date_time(state.started_at),
+                        at: Timestamp::from(state.started_at).to_string(),
                         environment: state.descriptor.clone(),
                         update_outcome: None,
                     },
@@ -77,6 +77,11 @@ pub(crate) fn register(registry: &mut Registry, state: Arc<ServerState>) {
     );
 
     register_shell_stub(registry);
+}
+
+/// The current time as `DateTimeUtc` text.
+fn now() -> String {
+    Timestamp::from(chrono::Utc::now()).to_string()
 }
 
 fn server_config(state: &ServerState) -> ServerConfig {
@@ -98,7 +103,7 @@ fn server_config(state: &ServerState) -> ServerConfig {
             otlp_logs_enabled: false,
         },
         settings: default_server_settings(),
-        server_time: Some(format_date_time(chrono::Utc::now())),
+        server_time: Some(now()),
         other: Default::default(),
     }
 }

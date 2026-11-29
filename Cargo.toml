@@ -19,10 +19,18 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 url = "2"
+regex = "1"
 sha2 = "0.10"
+hex = "0.4"
 base64 = "0.22"
 rand = "0.9"
 tempfile = "3"
+# Terminal: safe bindings to libghostty-vt 1.0.1 (prebuilt on macOS, Zig 0.17 source build on Linux).
+ghostty-vt = "=0.9.0"
+portable-pty = "0.9"
+async-channel = "2"
+async-trait = "0.1"
+libc = "0.2"
 # Server transport (SV1)
 axum = { version = "0.8", features = ["ws"] }
 tower-http = { version = "0.7", features = ["cors"] }

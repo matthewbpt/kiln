@@ -1,0 +1,652 @@
+//! The Claude adapter driven through T3's recorded transcripts (replay transport).
+
+mod support;
+
+use serde_json::json;
+use support::*;
+use t3_providers::claude::AUTH_FAILURE_MESSAGE;
+use t3_providers::events::{ApprovalDecision, ProviderEvent, RequestKind, TurnItemKind};
+use t3_providers::provider::{
+    InteractionMode, NativeThread, ProviderAdapter, RuntimeMode, RuntimePolicy,
+    RuntimeRequestResponse, SteerInput, TurnMessage,
+};
+
+#[tokio::test]
+async fn simple_turn_streams_the_reply_and_completes() {
+    let replay = replay("simple");
+    let (session, mut events) = open(&replay, RuntimeMode::FullAccess).await;
+    let prompt = &replay.prompts()[0];
+
+    session
+        .start_turn(turn("turn-1", "msg-1", prompt))
+        .await
+        .unwrap();
+    let seen = collect_turn(&mut events).await;
+    replay.script.finished().await.unwrap();
+
+    assert_eq!(
+        describe_all(&seen),
+        [
+            "session starting",
+            "session ready",
+            "turn turn-1 running",
+            &format!("item user_message user:msg-1 completed: {prompt}"),
+            "item assistant_message msg_01CM449j71BXKjsRZZpW2z64:text:0 completed: fixture simple ok",
+            "terminal turn-1 completed",
+        ]
+    );
+    let written = replay.script.outbound_frames();
+    assert_eq!(written[0]["type"], "control_request");
+    assert_eq!(
+        written[0]["request"],
+        json!({"subtype": "initialize", "appendSystemPrompt": "T3 runtime instructions", "promptSuggestions": false})
+    );
+    assert_eq!(
+        written[1]["message"],
+        json!({"role": "user", "content": prompt})
+    );
+    assert_eq!(written.len(), 2);
+    session.close().await;
+}
+
+#[tokio::test]
+async fn second_turn_reuses_the_same_process() {
+    let replay = replay("multi_turn");
+    let (session, mut events) = open(&replay, RuntimeMode::FullAccess).await;
+    let prompts = replay.prompts();
+
+    session
+        .start_turn(turn("turn-1", "msg-1", &prompts[0]))
+        .await
+        .unwrap();
+    let first = collect_turn(&mut events).await;
+    session
+        .start_turn(turn("turn-2", "msg-2", &prompts[1]))
+        .await
+        .unwrap();
+    let second = collect_turn(&mut events).await;
+    replay.script.finished().await.unwrap();
+
+    assert_eq!(
+        describe_all(&first)[2..],
+        [
+            "turn turn-1 running".to_string(),
+            format!("item user_message user:msg-1 completed: {}", prompts[0]),
+            "item assistant_message msg_018QDgm81Jgo5XonK3Bm8dEc:text:0 completed: first fixture turn complete".into(),
+            "terminal turn-1 completed".into(),
+        ]
+    );
+    assert_eq!(
+        describe_all(&second),
+        [
+            "turn turn-2 running".to_string(),
+            format!("item user_message user:msg-2 completed: {}", prompts[1]),
+            "item assistant_message msg_01PifXzuLoccLsnMjRC9hXJ8:text:0 completed: second fixture turn complete".into(),
+            "terminal turn-2 completed".into(),
+        ]
+    );
+    assert_eq!(replay.script.launches().len(), 1);
+    session.close().await;
+}
+
+#[tokio::test]
+async fn a_restarted_session_resumes_the_native_thread() {
+    let replay = replay("multi_turn_restart");
+    let prompts = replay.prompts();
+    let session_id = replay.native_session_id();
+
+    let (session, mut events) = open(&replay, RuntimeMode::FullAccess).await;
+    session
+        .start_turn(turn("turn-1", "msg-1", &prompts[0]))
+        .await
+        .unwrap();
+    collect_turn(&mut events).await;
+    // The recorded process exits after the first turn.
+    let exit = collect_until(&mut events, |e| {
+        describe(e).as_deref() == Some("session stopped")
+    })
+    .await;
+    assert_eq!(describe_all(&exit), ["session stopped"]);
+    session.close().await;
+
+    let input = session_input(
+        NativeThread::Resume(session_id.clone()),
+        policy(RuntimeMode::FullAccess),
+    );
+    let (resumed, mut events) = adapter(&replay).open_session(input).await.unwrap();
+    assert_eq!(resumed.native_thread_id(), session_id);
+    resumed
+        .start_turn(turn("turn-2", "msg-2", &prompts[1]))
+        .await
+        .unwrap();
+    let second = collect_turn(&mut events).await;
+    replay.script.finished().await.unwrap();
+
+    assert_eq!(
+        describe_all(&second),
+        [
+            "session starting".to_string(),
+            "session ready".into(),
+            "turn turn-2 running".into(),
+            format!("item user_message user:msg-2 completed: {}", prompts[1]),
+            "item assistant_message msg_01CiTVsN2HCfqr6Ge166z8hv:text:0 completed: second fixture turn complete".into(),
+            "terminal turn-2 completed".into(),
+        ]
+    );
+    let launches = replay.script.launches();
+    assert_eq!(launches.len(), 2);
+    assert!(
+        launches[1]
+            .args
+            .windows(2)
+            .any(|w| w == ["--resume", session_id.as_str()])
+    );
+    assert!(!launches[1].args.iter().any(|a| a == "--session-id"));
+    resumed.close().await;
+}
+
+fn is_pending_request(event: &ProviderEvent) -> bool {
+    describe(event).is_some_and(|d| d.starts_with("request ") && d.ends_with(" pending"))
+}
+
+#[tokio::test]
+async fn declined_write_is_denied_and_the_reply_streams() {
+    let replay = replay("tool_call_denied_write");
+    let (session, mut events) = open(&replay, RuntimeMode::ApprovalRequired).await;
+    let prompt = &replay.prompts()[0];
+
+    session
+        .start_turn(turn("turn-1", "msg-1", prompt))
+        .await
+        .unwrap();
+    let before = collect_until(&mut events, is_pending_request).await;
+    session
+        .respond_to_runtime_request(RuntimeRequestResponse {
+            request_id: "toolu_016StH6rgvnkDxU2MWt46gYE".into(),
+            decision: Some(ApprovalDecision::Decline),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let after = collect_turn(&mut events).await;
+    replay.script.finished().await.unwrap();
+
+    let file = "/tmp/claude-replay-tool_call_denied_write/.claude-denied-write.txt";
+    assert_eq!(
+        describe_all(&before)[2..],
+        [
+            "turn turn-1 running".to_string(),
+            format!("item user_message user:msg-1 completed: {prompt}"),
+            format!("item file_change toolu_016StH6rgvnkDxU2MWt46gYE running: {file}"),
+            "request toolu_016StH6rgvnkDxU2MWt46gYE file-change pending".into(),
+        ]
+    );
+    assert_eq!(
+        describe_all(&after),
+        [
+            "item approval_request toolu_016StH6rgvnkDxU2MWt46gYE:request waiting: file-change .claude-denied-write.txt",
+            "request toolu_016StH6rgvnkDxU2MWt46gYE file-change resolved",
+            "item approval_request toolu_016StH6rgvnkDxU2MWt46gYE:request completed: file-change .claude-denied-write.txt",
+            &format!("item file_change toolu_016StH6rgvnkDxU2MWt46gYE failed: {file}"),
+            "item assistant_message msg_011Cf3qYNcr3jSaN9m685qT7:text:0 completed: write permission denied",
+            "terminal turn-1 completed",
+        ]
+    );
+    // The reply streamed: partial snapshots preceded the completed one.
+    let partials: Vec<String> = after
+        .iter()
+        .filter_map(|e| match e {
+            ProviderEvent::TurnItemUpdated { turn_item } => match &turn_item.kind {
+                TurnItemKind::AssistantMessage {
+                    text,
+                    streaming: true,
+                } => Some(text.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert!(
+        partials.len() > 1,
+        "expected streamed deltas, got {partials:?}"
+    );
+    assert_eq!(partials.last().unwrap(), "write permission denied");
+    session.close().await;
+}
+
+#[tokio::test]
+async fn accepted_write_runs_and_the_turn_completes() {
+    let replay = replay("claude_auto_mode_unavailable");
+    let (session, mut events) = open(&replay, RuntimeMode::Auto).await;
+    let prompt = &replay.prompts()[0];
+
+    session
+        .start_turn(turn("turn-1", "msg-1", prompt))
+        .await
+        .unwrap();
+    collect_until(&mut events, is_pending_request).await;
+    session
+        .respond_to_runtime_request(RuntimeRequestResponse {
+            request_id: "toolu_01Ava4V88jxB18rLpkfqjgqx".into(),
+            decision: Some(ApprovalDecision::Accept),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let after = collect_turn(&mut events).await;
+    replay.script.finished().await.unwrap();
+
+    let lines = describe_all(&after);
+    assert_eq!(
+        lines[1],
+        "request toolu_01Ava4V88jxB18rLpkfqjgqx file-change resolved"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("item file_change toolu_01Ava4V88jxB18rLpkfqjgqx completed: "))
+    );
+    assert_eq!(
+        lines[lines.len() - 2..],
+        [
+            "item assistant_message msg_011ChQYsQW2bEE4DRxsCGeWJ:text:0 completed: auto mode fixture written",
+            "terminal turn-1 completed",
+        ]
+    );
+    let resolved = after.iter().find_map(|e| match e {
+        ProviderEvent::RuntimeRequestUpdated { runtime_request } => Some(runtime_request.clone()),
+        _ => None,
+    });
+    assert_eq!(resolved.unwrap().decision, Some(ApprovalDecision::Accept));
+    session.close().await;
+}
+
+#[tokio::test]
+async fn interrupt_before_any_output_ends_the_turn_interrupted() {
+    let replay = replay("turn_interrupt");
+    let (session, mut events) = open(&replay, RuntimeMode::FullAccess).await;
+
+    session
+        .start_turn(turn("turn-1", "msg-1", &replay.prompts()[0]))
+        .await
+        .unwrap();
+    session.interrupt_turn("turn-1").await.unwrap();
+    let seen = collect_turn(&mut events).await;
+    replay.script.finished().await.unwrap();
+
+    let lines = describe_all(&seen);
+    assert_eq!(lines.last().unwrap(), "terminal turn-1 interrupted");
+    assert_eq!(
+        lines.iter().filter(|l| l.starts_with("terminal")).count(),
+        1
+    );
+    let written = replay.script.outbound_frames();
+    assert_eq!(
+        written.last().unwrap()["request"],
+        json!({"subtype": "interrupt"})
+    );
+    // The recorded process exits after the interrupt, which ends the session.
+    let exit = collect_until(&mut events, |e| {
+        describe(e).as_deref() == Some("session stopped")
+    })
+    .await;
+    assert_eq!(describe_all(&exit), ["session stopped"]);
+    assert_eq!(
+        session
+            .interrupt_turn("turn-1")
+            .await
+            .unwrap_err()
+            .to_string(),
+        "the provider session has closed"
+    );
+    session.close().await;
+}
+
+#[tokio::test]
+async fn interrupt_mid_tool_interrupts_the_running_command() {
+    let replay = replay("turn_interrupt_mid_tool");
+    let (session, mut events) = open(&replay, RuntimeMode::FullAccess).await;
+
+    session
+        .start_turn(turn("turn-1", "msg-1", &replay.prompts()[0]))
+        .await
+        .unwrap();
+    let before = collect_until(&mut events, |e| {
+        describe(e).is_some_and(|d| d.starts_with("item command_execution"))
+    })
+    .await;
+    session.interrupt_turn("turn-1").await.unwrap();
+    let after = collect_turn(&mut events).await;
+    replay.script.finished().await.unwrap();
+
+    let command =
+        r#"node -e "console.log('interrupt fixture tool started'); setTimeout(() => {}, 30000)""#;
+    let before = describe_all(&before);
+    assert!(before[before.len() - 2].starts_with(
+        "item reasoning msg_0134LoSqmeAtmiGfT8XBAnc4:thinking:0 completed: The user wants me to run"
+    ));
+    assert_eq!(
+        before.last().unwrap(),
+        &format!("item command_execution toolu_01FAyzzWN34naNJKvPcD7B1D running: {command}")
+    );
+    assert_eq!(
+        describe_all(&after),
+        [
+            format!("item command_execution toolu_01FAyzzWN34naNJKvPcD7B1D interrupted: {command}"),
+            "terminal turn-1 interrupted".into(),
+        ]
+    );
+    session.close().await;
+}
+
+#[tokio::test]
+async fn steering_joins_the_running_turn() {
+    let replay = replay("message_steering");
+    let (session, mut events) = open(&replay, RuntimeMode::FullAccess).await;
+    let prompts = replay.prompts();
+
+    session
+        .start_turn(turn("turn-1", "msg-1", &prompts[0]))
+        .await
+        .unwrap();
+    session
+        .steer_turn(SteerInput {
+            provider_turn_id: "turn-1".into(),
+            message: TurnMessage {
+                message_id: "msg-2".into(),
+                text: prompts[1].clone(),
+            },
+        })
+        .await
+        .unwrap();
+    let seen = collect_turn(&mut events).await;
+    replay.script.finished().await.unwrap();
+
+    assert_eq!(
+        describe_all(&seen)[2..],
+        [
+            "turn turn-1 running".to_string(),
+            format!("item user_message user:msg-1 completed: {}", prompts[0]),
+            "steer msg-2 pending".into(),
+            format!("item user_message user:msg-2 completed: {}", prompts[1]),
+            // The steer aborts the first reply's stream; Claude carries on in the same turn.
+            // This 0.2.111 recording echoes no prompt uuids, so the steer completes with it.
+            "item assistant_message msg_01Cjp5MnmN6F7wwrzNss9zVW:text:0 completed: steering fixture observed".into(),
+            "steer msg-2 completed".into(),
+            "terminal turn-1 completed".into(),
+        ]
+    );
+    let steer = &replay.script.outbound_frames()[2];
+    assert_eq!(steer["priority"], "next");
+    assert!(steer["uuid"].is_string());
+    session.close().await;
+}
+
+#[tokio::test]
+async fn authentication_error_result_fails_the_turn_and_the_next_one_recovers() {
+    let replay = replay("claude_result_is_error");
+    let (session, mut events) = open(&replay, RuntimeMode::FullAccess).await;
+    let prompts = replay.prompts();
+
+    session
+        .start_turn(turn("turn-1", "msg-1", &prompts[0]))
+        .await
+        .unwrap();
+    let first = collect_turn(&mut events).await;
+    session
+        .start_turn(turn("turn-2", "msg-2", &prompts[1]))
+        .await
+        .unwrap();
+    let second = collect_turn(&mut events).await;
+    replay.script.finished().await.unwrap();
+
+    let failure = first.iter().find_map(|e| match e {
+        ProviderEvent::TurnTerminal(t) => t.failure.clone(),
+        _ => None,
+    });
+    assert_eq!(failure.unwrap().message, AUTH_FAILURE_MESSAGE);
+    let first = describe_all(&first);
+    assert_eq!(
+        first[first.len() - 3..],
+        [
+            "item assistant_message 7f28a402-6d4c-491e-abbb-2b3c231a06f0:text:0 completed: Failed to authenticate. API Error: 401 Invalid authentication credentials",
+            "item error turn-1:error completed: provider_error api_error_401",
+            "terminal turn-1 failed provider_error api_error_401",
+        ]
+    );
+    assert_eq!(
+        describe_all(&second).last().unwrap(),
+        "terminal turn-2 completed"
+    );
+    session.close().await;
+}
+
+#[tokio::test]
+async fn rate_limited_result_is_a_usage_limit_failure() {
+    let replay = replay("usage_limit");
+    let (session, mut events) = open(&replay, RuntimeMode::FullAccess).await;
+
+    session
+        .start_turn(turn("turn-1", "msg-1", &replay.prompts()[0]))
+        .await
+        .unwrap();
+    let seen = collect_turn(&mut events).await;
+    replay.script.finished().await.unwrap();
+
+    let lines = describe_all(&seen);
+    assert_eq!(
+        lines.last().unwrap(),
+        "terminal turn-1 failed usage_limit api_error_429"
+    );
+    assert!(
+        lines.contains(&"item error turn-1:error completed: usage_limit api_error_429".to_string())
+    );
+    session.close().await;
+}
+
+#[tokio::test]
+async fn web_search_and_tool_search_become_typed_tool_items() {
+    let replay = replay("web_search");
+    let (session, mut events) = open(&replay, RuntimeMode::FullAccess).await;
+
+    session
+        .start_turn(turn("turn-1", "msg-1", &replay.prompts()[0]))
+        .await
+        .unwrap();
+    let seen = collect_turn(&mut events).await;
+    replay.script.finished().await.unwrap();
+
+    let lines = describe_all(&seen);
+    assert!(
+        lines.contains(
+            &"item dynamic_tool toolu_01KGz7z4A7CtpkSnPyMCS7EP completed: ToolSearch".to_string()
+        ),
+        "{lines:#?}"
+    );
+    assert!(
+        lines.contains(&"item web_search toolu_011fKbh9ER69cDiCCpp93oRG completed".to_string()),
+        "{lines:#?}"
+    );
+    assert!(lines[lines.len() - 2].starts_with("item assistant_message msg_01Cu2HWhZV3Mp5ukA4H97kP7:text:0 completed: web search fixture complete"));
+    assert_eq!(lines.last().unwrap(), "terminal turn-1 completed");
+    session.close().await;
+}
+
+/// Hand-built from the `ClaudeAdapterV2.test.ts` AskUserQuestion / ExitPlanMode cases: no
+/// recorded Claude transcript covers plan mode.
+#[tokio::test]
+async fn plan_mode_questions_withdrawals_and_proposed_plan() {
+    let replay = replay("claude_plan_questions");
+    let input = session_input(
+        NativeThread::Start(replay.native_session_id()),
+        RuntimePolicy {
+            runtime_mode: RuntimeMode::ApprovalRequired,
+            interaction_mode: InteractionMode::Plan,
+        },
+    );
+    let (session, mut events) = adapter(&replay).open_session(input).await.unwrap();
+
+    session
+        .start_turn(turn("turn-1", "msg-1", &replay.prompts()[0]))
+        .await
+        .unwrap();
+    let asked = collect_until(&mut events, is_pending_request).await;
+    let mut answers = serde_json::Map::new();
+    answers.insert(
+        "Choose a deployment target".into(),
+        json!(["Production", "Staging"]),
+    );
+    session
+        .respond_to_runtime_request(RuntimeRequestResponse {
+            request_id: "toolu_question_1".into(),
+            answers: Some(answers),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let rest = collect_turn(&mut events).await;
+
+    let question = asked.iter().find_map(|e| match e {
+        ProviderEvent::RuntimeRequestUpdated { runtime_request } => Some(runtime_request.kind),
+        _ => None,
+    });
+    assert_eq!(question, Some(RequestKind::UserInput));
+    assert_eq!(
+        describe_all(&rest),
+        [
+            "item user_input_request toolu_question_1:request waiting",
+            "request toolu_question_1 user_input resolved",
+            "item user_input_request toolu_question_1:request completed",
+            "item command_execution toolu_bash_1 running: ls deploy/",
+            "request toolu_bash_1 command pending",
+            "item approval_request toolu_bash_1:request waiting: command ls deploy/",
+            // The CLI withdrew the Bash request.
+            "request toolu_bash_1 command cancelled",
+            "item approval_request toolu_bash_1:request cancelled: command ls deploy/",
+            "item proposed_plan toolu_exit_plan_1:plan completed: # Deployment plan\n\nValidate every region before promotion.",
+            "item command_execution toolu_bash_1 completed: ls deploy/",
+            "terminal turn-1 completed",
+        ]
+    );
+    let questions = rest.iter().find_map(|e| match e {
+        ProviderEvent::TurnItemUpdated { turn_item } => match &turn_item.kind {
+            TurnItemKind::UserInputRequest { questions, .. } => Some(questions.clone()),
+            _ => None,
+        },
+        _ => None,
+    });
+    let questions = questions.unwrap();
+    assert_eq!(questions[0].id, "Choose a deployment target");
+    assert_eq!(questions[0].header, "Target");
+    assert!(questions[0].multi_select);
+    assert_eq!(questions[0].options[1].label, "Staging");
+
+    // Leaving plan mode switches Claude's permission mode live.
+    session
+        .apply_runtime_policy(policy(RuntimeMode::ApprovalRequired))
+        .await
+        .unwrap();
+    replay.script.finished().await.unwrap();
+    session.close().await;
+}
+
+#[tokio::test]
+async fn models_come_from_the_initialize_reply() {
+    let replay = replay("simple");
+    let (session, _events) = open(&replay, RuntimeMode::FullAccess).await;
+
+    let models = serde_json::to_value(session.models()).unwrap();
+    // `default` is Claude Code's pointer at its default model and is skipped.
+    assert_eq!(
+        models,
+        json!([
+            {"slug": "opus", "name": "Opus 5.5", "isCustom": false, "capabilities": {"optionDescriptors": [
+                {"type": "select", "id": "effort", "label": "Reasoning", "options": [
+                    {"id": "default", "label": "Default", "isDefault": true},
+                    {"id": "low", "label": "Low"},
+                    {"id": "medium", "label": "Medium"},
+                    {"id": "high", "label": "High"},
+                    {"id": "xhigh", "label": "Extra High"},
+                    {"id": "max", "label": "Max"}
+                ]}
+            ]}},
+            {"slug": "haiku", "name": "Haiku 5.5", "isCustom": false, "capabilities": {"optionDescriptors": []}}
+        ])
+    );
+    session.close().await;
+}
+
+/// Hand-built: a Cancel answer interrupts Claude, so its `aborted_tools` result must end the
+/// turn even while a steer is still unread.
+#[tokio::test]
+async fn cancelling_an_approval_during_a_steer_ends_the_turn_interrupted() {
+    let replay = replay("claude_steer_then_cancel");
+    let (session, mut events) = open(&replay, RuntimeMode::ApprovalRequired).await;
+    let prompts = replay.prompts();
+
+    session
+        .start_turn(turn("turn-1", "msg-1", &prompts[0]))
+        .await
+        .unwrap();
+    session
+        .steer_turn(SteerInput {
+            provider_turn_id: "turn-1".into(),
+            message: TurnMessage {
+                message_id: "msg-2".into(),
+                text: prompts[1].clone(),
+            },
+        })
+        .await
+        .unwrap();
+    collect_until(&mut events, is_pending_request).await;
+    session
+        .respond_to_runtime_request(RuntimeRequestResponse {
+            request_id: "toolu_cancel_1".into(),
+            decision: Some(ApprovalDecision::Cancel),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let after = collect_turn(&mut events).await;
+    replay.script.finished().await.unwrap();
+
+    assert_eq!(
+        describe_all(&after)[1..],
+        [
+            "request toolu_cancel_1 command resolved",
+            "item approval_request toolu_cancel_1:request completed: command make deploy",
+            "item command_execution toolu_cancel_1 interrupted: make deploy",
+            "steer msg-2 cancelled",
+            "terminal turn-1 interrupted",
+        ]
+    );
+    session.close().await;
+}
+
+/// Hand-built: `terminal_reason` can fail a turn under a `success` envelope (`terminalResultError`).
+#[tokio::test]
+async fn a_failing_terminal_reason_fails_a_success_result() {
+    let replay = replay("claude_prompt_too_long");
+    let (session, mut events) = open(&replay, RuntimeMode::FullAccess).await;
+
+    session
+        .start_turn(turn("turn-1", "msg-1", &replay.prompts()[0]))
+        .await
+        .unwrap();
+    let seen = collect_turn(&mut events).await;
+    replay.script.finished().await.unwrap();
+
+    let Some(ProviderEvent::TurnTerminal(terminal)) = seen.last() else {
+        panic!("no terminal")
+    };
+    let failure = terminal.failure.clone().unwrap();
+    assert_eq!(
+        describe_all(&seen).last().unwrap(),
+        "terminal turn-1 failed provider_error prompt_too_long"
+    );
+    assert_eq!(
+        failure.message,
+        "Claude stopped: the prompt exceeds the model's context window. Run /compact or start a new thread."
+    );
+    session.close().await;
+}

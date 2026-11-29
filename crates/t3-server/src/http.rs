@@ -22,9 +22,9 @@ use t3_protocol::auth::{
 use t3_protocol::http::{
     EnvironmentHttpError, ORCHESTRATION_PROTOCOL_HEADER, ORCHESTRATION_PROTOCOL_QUERY_PARAM,
     ORCHESTRATION_PROTOCOL_VERSION, OrchestrationProtocolIncompatible, WELL_KNOWN_ENVIRONMENT_PATH,
-    format_date_time,
 };
 use t3_protocol::rpc::FRAME_PARTS_QUERY_PARAM;
+use t3_protocol::time::Timestamp;
 use tower_http::cors::{Any, CorsLayer};
 
 use crate::ServerState;
@@ -178,7 +178,7 @@ async fn auth_session(State(state): State<AppState>, headers: HeaderMap) -> Resp
                 permissions: Some(scopes.permissions),
                 session_method: Some(ServerAuthSessionMethod::BearerAccessToken),
                 session_id: Some(session.id),
-                expires_at: Some(format_date_time(session.expires_at)),
+                expires_at: Some(Timestamp::from(session.expires_at)),
             }
         }
         Err(_) => AuthSessionState {
@@ -283,7 +283,7 @@ fn issue_ticket(
     no_store(
         Json(AuthWebSocketTicketResult {
             ticket: ticket.ticket,
-            expires_at: format_date_time(ticket.expires_at),
+            expires_at: Timestamp::from(ticket.expires_at),
         })
         .into_response(),
     )
@@ -333,7 +333,7 @@ async fn pairing_token(
             id: credential.id,
             credential: credential.credential,
             label: credential.label,
-            expires_at: format_date_time(credential.expires_at),
+            expires_at: Timestamp::from(credential.expires_at),
         })
     })();
     no_store(match result {

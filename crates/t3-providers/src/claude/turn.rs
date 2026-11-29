@@ -1,0 +1,1108 @@
+//! One active Claude turn: maps CLI frames to provider events (providers.md §2.6) and holds
+//! the turn's pending approvals/questions. Pure: callers feed frames and get events back.
+
+use std::collections::HashMap;
+
+use serde_json::{Map, Value, json};
+
+use crate::error::{ProviderError, Result};
+use crate::events::{
+    ApprovalDecision, FailureClass, InputIntent, ItemStatus, PlanStep, PlanStepStatus,
+    ProviderEvent, ProviderFailure, ProviderTurn, RequestKind, RuntimeRequest,
+    RuntimeRequestStatus, SteerStatus, ThreadDisposition, TurnItem, TurnItemKind, TurnStatus,
+    TurnTerminal, UserInputOption, UserInputQuestion,
+};
+use crate::pending::PendingRequests;
+use crate::provider::{RuntimeRequestResponse, TurnMessage};
+
+pub(crate) type Events = Vec<ProviderEvent>;
+
+/// Tools T3 intercepts in `can_use_tool`; their runtime requests stand for the tool call.
+const ASK_USER_QUESTION: &str = "AskUserQuestion";
+const EXIT_PLAN_MODE: &str = "ExitPlanMode";
+
+/// What T3 tells Claude when it captures an `ExitPlanMode` plan (`ClaudeAdapterV2.ts:13616`).
+pub const PLAN_CAPTURED_MESSAGE: &str = "The client captured your proposed plan. Stop here and wait for the user's feedback or implementation request in a later turn.";
+
+/// The failure text for a 401 (`claude_result_is_error` fixture output).
+pub const AUTH_FAILURE_MESSAGE: &str = "Claude could not authenticate. For subscription login, run `claude auth login` on this environment's machine, then start a new thread. For API-key authentication, check this instance's configured credentials.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum BlockKind {
+    Text,
+    Thinking,
+}
+
+#[derive(Default)]
+struct BlockCounts {
+    /// Blocks of this kind started (streamed or backfilled) for the message.
+    started: usize,
+    /// Blocks of this kind seen in `assistant` snapshots for the message.
+    snapshotted: usize,
+}
+
+struct PendingPermission {
+    cli_request_id: String,
+    tool_use_id: String,
+    tool_name: String,
+    input: Value,
+    suggestions: Option<Value>,
+    kind: RequestKind,
+    item_id: String,
+}
+
+struct PendingSteer {
+    message_id: String,
+    uuid: String,
+}
+
+pub(crate) struct ActiveTurn {
+    pub turn_id: String,
+    native_thread_id: String,
+    model: Option<String>,
+    items: HashMap<String, TurnItem>,
+    stream_message_id: Option<String>,
+    stream_blocks: HashMap<u64, String>,
+    block_counts: HashMap<(String, BlockKind), BlockCounts>,
+    pending: PendingRequests<PendingPermission>,
+    steers: Vec<PendingSteer>,
+    interrupted: bool,
+}
+
+impl ActiveTurn {
+    pub fn start(
+        turn_id: &str,
+        native_thread_id: &str,
+        model: Option<String>,
+        message: &TurnMessage,
+        out: &mut Events,
+    ) -> Self {
+        let mut turn = Self {
+            turn_id: turn_id.to_string(),
+            native_thread_id: native_thread_id.to_string(),
+            model,
+            items: HashMap::new(),
+            stream_message_id: None,
+            stream_blocks: HashMap::new(),
+            block_counts: HashMap::new(),
+            pending: PendingRequests::default(),
+            steers: Vec::new(),
+            interrupted: false,
+        };
+        out.push(ProviderEvent::TurnUpdated {
+            turn: turn.provider_turn(TurnStatus::Running),
+        });
+        turn.user_message(message, InputIntent::TurnStart, out);
+        turn
+    }
+
+    fn provider_turn(&self, status: TurnStatus) -> ProviderTurn {
+        ProviderTurn {
+            id: self.turn_id.clone(),
+            native_thread_id: self.native_thread_id.clone(),
+            status,
+            model: self.model.clone(),
+        }
+    }
+
+    fn user_message(&mut self, message: &TurnMessage, intent: InputIntent, out: &mut Events) {
+        let item = self.item(
+            format!("user:{}", message.message_id),
+            None,
+            None,
+            ItemStatus::Completed,
+            TurnItemKind::UserMessage {
+                message_id: message.message_id.clone(),
+                input_intent: intent,
+                text: message.text.clone(),
+            },
+        );
+        self.publish(item, out);
+    }
+
+    pub fn steer(&mut self, message: &TurnMessage, uuid: &str, out: &mut Events) {
+        self.steers.push(PendingSteer {
+            message_id: message.message_id.clone(),
+            uuid: uuid.to_string(),
+        });
+        out.push(self.steer_event(&message.message_id, SteerStatus::Pending));
+        self.user_message(message, InputIntent::Steer, out);
+    }
+
+    pub fn mark_interrupted(&mut self) {
+        self.interrupted = true;
+    }
+
+    fn steer_event(&self, message_id: &str, status: SteerStatus) -> ProviderEvent {
+        ProviderEvent::SteerUpdated {
+            provider_turn_id: self.turn_id.clone(),
+            message_id: message_id.to_string(),
+            status,
+        }
+    }
+
+    fn item(
+        &self,
+        id: String,
+        native: Option<&str>,
+        parent: Option<&str>,
+        status: ItemStatus,
+        kind: TurnItemKind,
+    ) -> TurnItem {
+        TurnItem {
+            id,
+            provider_turn_id: self.turn_id.clone(),
+            native_item_ref: native.map(String::from),
+            parent_item_id: parent.map(String::from),
+            status,
+            title: None,
+            kind,
+        }
+    }
+
+    fn publish(&mut self, item: TurnItem, out: &mut Events) {
+        out.push(ProviderEvent::TurnItemUpdated {
+            turn_item: item.clone(),
+        });
+        self.items.insert(item.id.clone(), item);
+    }
+
+    fn update(&mut self, id: &str, out: &mut Events, change: impl FnOnce(&mut TurnItem)) {
+        if let Some(item) = self.items.get_mut(id) {
+            change(item);
+            out.push(ProviderEvent::TurnItemUpdated {
+                turn_item: item.clone(),
+            });
+        }
+    }
+
+    /// Feeds one SDK message (`stream_event`, `assistant`, `user`, `system`, `result`, …).
+    /// Returns the terminal once the turn has ended.
+    pub fn on_message(&mut self, frame: &Value, out: &mut Events) -> Option<TurnTerminal> {
+        let parent = frame["parent_tool_use_id"].as_str();
+        match frame["type"].as_str()? {
+            // Subagent token streams are not surfaced; their snapshots are.
+            "stream_event" if parent.is_none() => self.on_stream_event(&frame["event"], out),
+            "assistant" => self.on_assistant(&frame["message"], parent, out),
+            "user" => self.on_tool_results(frame, out),
+            "result" => return self.on_result(frame, out),
+            _ => {}
+        }
+        None
+    }
+
+    fn on_stream_event(&mut self, event: &Value, out: &mut Events) {
+        match event["type"].as_str().unwrap_or_default() {
+            "message_start" => {
+                self.stream_message_id = event["message"]["id"].as_str().map(String::from);
+                self.stream_blocks.clear();
+            }
+            "content_block_start" => {
+                let Some(message_id) = self.stream_message_id.clone() else {
+                    return;
+                };
+                let block = &event["content_block"];
+                let (kind, text) = match block["type"].as_str() {
+                    Some("text") => (BlockKind::Text, block["text"].as_str()),
+                    Some("thinking") => (BlockKind::Thinking, block["thinking"].as_str()),
+                    _ => return,
+                };
+                let counts = self
+                    .block_counts
+                    .entry((message_id.clone(), kind))
+                    .or_default();
+                let id = block_item_id(&message_id, kind, counts.started);
+                counts.started += 1;
+                if let Some(index) = event["index"].as_u64() {
+                    self.stream_blocks.insert(index, id.clone());
+                }
+                self.append_block_text(&id, &message_id, kind, text.unwrap_or_default(), out);
+            }
+            "content_block_delta" => {
+                let Some(id) = event["index"]
+                    .as_u64()
+                    .and_then(|i| self.stream_blocks.get(&i))
+                    .cloned()
+                else {
+                    return;
+                };
+                let Some(message_id) = self.stream_message_id.clone() else {
+                    return;
+                };
+                let delta = &event["delta"];
+                match delta["type"].as_str() {
+                    Some("text_delta") => self.append_block_text(
+                        &id,
+                        &message_id,
+                        BlockKind::Text,
+                        delta["text"].as_str().unwrap_or_default(),
+                        out,
+                    ),
+                    Some("thinking_delta") => self.append_block_text(
+                        &id,
+                        &message_id,
+                        BlockKind::Thinking,
+                        delta["thinking"].as_str().unwrap_or_default(),
+                        out,
+                    ),
+                    _ => {}
+                }
+            }
+            "content_block_stop" => {
+                let Some(id) = event["index"]
+                    .as_u64()
+                    .and_then(|i| self.stream_blocks.remove(&i))
+                else {
+                    return;
+                };
+                self.update(&id, out, |item| {
+                    item.status = ItemStatus::Completed;
+                    set_streaming(&mut item.kind, false);
+                });
+            }
+            _ => {}
+        }
+    }
+
+    /// Appends streamed text, creating the item on its first non-empty text.
+    fn append_block_text(
+        &mut self,
+        id: &str,
+        message_id: &str,
+        kind: BlockKind,
+        delta: &str,
+        out: &mut Events,
+    ) {
+        if self.items.contains_key(id) {
+            if !delta.is_empty() {
+                self.update(id, out, |item| append_text(&mut item.kind, delta));
+            }
+            return;
+        }
+        if delta.is_empty() {
+            return;
+        }
+        let item_kind = block_kind(kind, delta.to_string(), true);
+        let item = self.item(
+            id.to_string(),
+            Some(message_id),
+            None,
+            ItemStatus::Running,
+            item_kind,
+        );
+        self.publish(item, out);
+    }
+
+    fn on_assistant(&mut self, message: &Value, parent: Option<&str>, out: &mut Events) {
+        let message_id = message["id"].as_str().unwrap_or_default().to_string();
+        for block in message["content"].as_array().into_iter().flatten() {
+            match block["type"].as_str() {
+                Some("text") => self.backfill_block(
+                    &message_id,
+                    BlockKind::Text,
+                    block["text"].as_str(),
+                    parent,
+                    out,
+                ),
+                Some("thinking") => self.backfill_block(
+                    &message_id,
+                    BlockKind::Thinking,
+                    block["thinking"].as_str(),
+                    parent,
+                    out,
+                ),
+                Some("tool_use") => self.start_tool_call(block, parent, out),
+                _ => {}
+            }
+        }
+    }
+
+    /// A snapshot block that did not stream becomes a completed item.
+    fn backfill_block(
+        &mut self,
+        message_id: &str,
+        kind: BlockKind,
+        text: Option<&str>,
+        parent: Option<&str>,
+        out: &mut Events,
+    ) {
+        let counts = self
+            .block_counts
+            .entry((message_id.to_string(), kind))
+            .or_default();
+        let index = counts.snapshotted;
+        counts.snapshotted += 1;
+        if index < counts.started {
+            return;
+        }
+        counts.started = index + 1;
+        let text = text.unwrap_or_default();
+        if text.is_empty() {
+            return;
+        }
+        let item = self.item(
+            block_item_id(message_id, kind, index),
+            Some(message_id),
+            parent,
+            ItemStatus::Completed,
+            block_kind(kind, text.to_string(), false),
+        );
+        self.publish(item, out);
+    }
+
+    fn start_tool_call(&mut self, block: &Value, parent: Option<&str>, out: &mut Events) {
+        let Some(id) = block["id"].as_str() else {
+            return;
+        };
+        let name = block["name"].as_str().unwrap_or_default();
+        self.ensure_tool_call(id, name, &block["input"], parent, out);
+    }
+
+    fn ensure_tool_call(
+        &mut self,
+        id: &str,
+        name: &str,
+        input: &Value,
+        parent: Option<&str>,
+        out: &mut Events,
+    ) {
+        if self.items.contains_key(id) || name == ASK_USER_QUESTION || name == EXIT_PLAN_MODE {
+            return;
+        }
+        let kind = tool_item_kind(name, input);
+        let mut item = self.item(id.to_string(), Some(id), parent, ItemStatus::Running, kind);
+        item.title = Some(name.to_string());
+        self.publish(item, out);
+    }
+
+    fn on_tool_results(&mut self, frame: &Value, out: &mut Events) {
+        for block in frame["message"]["content"].as_array().into_iter().flatten() {
+            if block["type"] != "tool_result" {
+                continue;
+            }
+            let Some(id) = block["tool_use_id"].as_str() else {
+                continue;
+            };
+            let output = tool_result_text(&block["content"]);
+            let failed = block["is_error"] == true;
+            self.update(id, out, |item| {
+                item.status = if failed {
+                    ItemStatus::Failed
+                } else {
+                    ItemStatus::Completed
+                };
+                match &mut item.kind {
+                    TurnItemKind::CommandExecution { output: o, .. } => *o = Some(output),
+                    TurnItemKind::DynamicTool { output: o, .. } => *o = Some(Value::String(output)),
+                    _ => {}
+                }
+            });
+        }
+    }
+
+    fn on_result(&mut self, result: &Value, out: &mut Events) -> Option<TurnTerminal> {
+        let aborted = matches!(
+            result["terminal_reason"].as_str(),
+            Some("aborted_streaming" | "aborted_tools")
+        );
+        // Steers the result echoes were read by Claude (`markSteersAccepted`).
+        let echoed: Vec<&str> = result["user_message_uuids"]
+            .as_array()
+            .map(|u| u.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let mut accepted = Vec::new();
+        self.steers.retain(|steer| {
+            let hit = echoed.contains(&steer.uuid.as_str());
+            if hit {
+                accepted.push(steer.message_id.clone());
+            }
+            !hit
+        });
+        for message_id in accepted {
+            out.push(self.steer_event(&message_id, SteerStatus::Completed));
+        }
+        // A pending steer makes Claude abort the reply in flight and continue in the same turn.
+        if !self.steers.is_empty() && !self.interrupted && aborted {
+            self.settle_open_items(ItemStatus::Interrupted, out);
+            return None;
+        }
+        let failure = failure_from_result(result);
+        let status = if self.interrupted || aborted {
+            TurnStatus::Interrupted
+        } else if result["subtype"] == "success" {
+            if failure.is_some() {
+                TurnStatus::Failed
+            } else {
+                TurnStatus::Completed
+            }
+        } else {
+            let errors = result_errors(result).join("\n").to_lowercase();
+            if errors.contains("interrupt") {
+                TurnStatus::Interrupted
+            } else if errors.contains("cancel") {
+                TurnStatus::Cancelled
+            } else {
+                TurnStatus::Failed
+            }
+        };
+        // A steer this result does not echo will be Claude's next native turn, so the run
+        // continues; without echoes there is no proof that turn will come
+        // (`ClaudeAdapterV2.ts:13186-13194`).
+        if status == TurnStatus::Completed && !self.steers.is_empty() && !echoed.is_empty() {
+            return None;
+        }
+        let failure = (status == TurnStatus::Failed).then(|| {
+            failure.unwrap_or_else(|| ProviderFailure {
+                class: FailureClass::ProviderError,
+                message: "Claude ended the turn with an error.".into(),
+                code: result["subtype"].as_str().map(String::from),
+                retryable: None,
+            })
+        });
+        let usage = result.get("usage").cloned();
+        Some(self.finish(status, failure, ThreadDisposition::Reusable, usage, out))
+    }
+
+    /// The process ended before the turn did.
+    pub fn on_exit(&mut self, diagnostics: Option<String>, out: &mut Events) -> TurnTerminal {
+        if self.interrupted {
+            return self.finish(
+                TurnStatus::Interrupted,
+                None,
+                ThreadDisposition::Reusable,
+                None,
+                out,
+            );
+        }
+        let message = match diagnostics {
+            Some(tail) => format!("Claude Code exited before the turn finished.\n{tail}"),
+            None => "Claude Code exited before the turn finished.".into(),
+        };
+        let failure = ProviderFailure {
+            class: FailureClass::TransportError,
+            message,
+            code: Some("process_exit".into()),
+            retryable: Some(true),
+        };
+        self.finish(
+            TurnStatus::Failed,
+            Some(failure),
+            ThreadDisposition::Broken,
+            None,
+            out,
+        )
+    }
+
+    fn finish(
+        &mut self,
+        status: TurnStatus,
+        failure: Option<ProviderFailure>,
+        thread_disposition: ThreadDisposition,
+        usage: Option<Value>,
+        out: &mut Events,
+    ) -> TurnTerminal {
+        let item_status = match status {
+            TurnStatus::Completed => ItemStatus::Completed,
+            TurnStatus::Interrupted => ItemStatus::Interrupted,
+            TurnStatus::Cancelled => ItemStatus::Cancelled,
+            _ => ItemStatus::Failed,
+        };
+        self.settle_open_items(item_status, out);
+        for (request_id, entry) in self.pending.drain() {
+            self.cancel_request(&request_id, &entry, out);
+        }
+        let steer_status = if status == TurnStatus::Completed {
+            SteerStatus::Completed
+        } else {
+            SteerStatus::Cancelled
+        };
+        for steer in std::mem::take(&mut self.steers) {
+            out.push(self.steer_event(&steer.message_id, steer_status));
+        }
+        if let Some(failure) = &failure {
+            let item = self.item(
+                format!("{}:error", self.turn_id),
+                None,
+                None,
+                ItemStatus::Completed,
+                TurnItemKind::Error {
+                    failure: failure.clone(),
+                },
+            );
+            self.publish(item, out);
+        }
+        TurnTerminal {
+            provider_turn_id: self.turn_id.clone(),
+            native_thread_id: self.native_thread_id.clone(),
+            status,
+            failure,
+            thread_disposition,
+            usage,
+        }
+    }
+
+    /// Items still open when the reply stops (streams cut off, tools never answered).
+    fn settle_open_items(&mut self, status: ItemStatus, out: &mut Events) {
+        let mut open: Vec<String> = self
+            .items
+            .values()
+            .filter(|item| matches!(item.status, ItemStatus::Running | ItemStatus::Pending))
+            .filter(|item| {
+                !matches!(
+                    item.kind,
+                    TurnItemKind::ApprovalRequest { .. } | TurnItemKind::UserInputRequest { .. }
+                )
+            })
+            .map(|item| item.id.clone())
+            .collect();
+        open.sort();
+        for id in open {
+            self.update(&id, out, |item| {
+                item.status = status;
+                set_streaming(&mut item.kind, false);
+            });
+        }
+        self.stream_blocks.clear();
+    }
+
+    /// A `can_use_tool` control request. Returns a response to send at once, or `None` when
+    /// the request now waits for the user.
+    pub fn on_permission_request(
+        &mut self,
+        cli_request_id: &str,
+        request: &Value,
+        out: &mut Events,
+    ) -> Option<Value> {
+        let tool_name = request["tool_name"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let tool_use_id = request["tool_use_id"]
+            .as_str()
+            .unwrap_or(cli_request_id)
+            .to_string();
+        let input = request["input"].clone();
+
+        if tool_name == EXIT_PLAN_MODE {
+            if let Some(markdown) = input["plan"]
+                .as_str()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+            {
+                let item = self.item(
+                    format!("{tool_use_id}:plan"),
+                    Some(&tool_use_id),
+                    None,
+                    ItemStatus::Completed,
+                    TurnItemKind::ProposedPlan {
+                        markdown: markdown.to_string(),
+                        streaming: false,
+                    },
+                );
+                self.publish(item, out);
+            }
+            return Some(json!({
+                "behavior": "deny",
+                "message": PLAN_CAPTURED_MESSAGE,
+                "toolUseID": tool_use_id,
+            }));
+        }
+
+        self.ensure_tool_call(&tool_use_id, &tool_name, &input, None, out);
+        let item_id = format!("{tool_use_id}:request");
+        let (kind, item_kind) = if tool_name == ASK_USER_QUESTION {
+            (
+                RequestKind::UserInput,
+                TurnItemKind::UserInputRequest {
+                    request_id: tool_use_id.clone(),
+                    questions: user_input_questions(&input),
+                },
+            )
+        } else {
+            let kind = classify_tool(&tool_name).request_kind;
+            let prompt = input["command"]
+                .as_str()
+                .filter(|c| !c.trim().is_empty())
+                .or_else(|| request["title"].as_str())
+                .or_else(|| request["description"].as_str())
+                .or_else(|| request["decision_reason"].as_str())
+                .unwrap_or(&tool_name)
+                .to_string();
+            (
+                kind,
+                TurnItemKind::ApprovalRequest {
+                    request_id: tool_use_id.clone(),
+                    request_kind: kind,
+                    prompt: Some(prompt),
+                },
+            )
+        };
+        let entry = PendingPermission {
+            cli_request_id: cli_request_id.to_string(),
+            tool_use_id: tool_use_id.clone(),
+            tool_name: tool_name.clone(),
+            input,
+            suggestions: request.get("permission_suggestions").cloned(),
+            kind,
+            item_id: item_id.clone(),
+        };
+        out.push(self.request_event(
+            &tool_use_id,
+            &entry,
+            RuntimeRequestStatus::Pending,
+            None,
+            None,
+        ));
+        let mut item = self.item(
+            item_id,
+            Some(&tool_use_id),
+            None,
+            ItemStatus::Waiting,
+            item_kind,
+        );
+        item.title = Some(tool_name);
+        self.publish(item, out);
+        self.pending.insert(tool_use_id, entry);
+        None
+    }
+
+    fn request_event(
+        &self,
+        request_id: &str,
+        entry: &PendingPermission,
+        status: RuntimeRequestStatus,
+        decision: Option<ApprovalDecision>,
+        answers: Option<Map<String, Value>>,
+    ) -> ProviderEvent {
+        ProviderEvent::RuntimeRequestUpdated {
+            runtime_request: RuntimeRequest {
+                id: request_id.to_string(),
+                provider_turn_id: self.turn_id.clone(),
+                native_request_ref: Some(entry.cli_request_id.clone()),
+                kind: entry.kind,
+                status,
+                decision,
+                answers,
+            },
+        }
+    }
+
+    /// Answers a pending request. Returns the CLI request id and the `PermissionResult`.
+    pub fn respond(
+        &mut self,
+        response: &RuntimeRequestResponse,
+        out: &mut Events,
+    ) -> Result<(String, Value)> {
+        let entry = self
+            .pending
+            .take(&response.request_id)
+            .ok_or_else(|| ProviderError::UnknownRuntimeRequest(response.request_id.clone()))?;
+        let result = if entry.kind == RequestKind::UserInput {
+            let answers = response.answers.clone().unwrap_or_default();
+            json!({
+                "behavior": "allow",
+                "updatedInput": {
+                    "questions": entry.input["questions"],
+                    "answers": sdk_answers(&answers),
+                },
+                "toolUseID": entry.tool_use_id,
+            })
+        } else {
+            let decision = response.decision.unwrap_or(ApprovalDecision::Decline);
+            if decision == ApprovalDecision::Cancel {
+                self.interrupted = true;
+            }
+            permission_result(&entry, decision, response.feedback.as_deref())
+        };
+        out.push(self.request_event(
+            &response.request_id,
+            &entry,
+            RuntimeRequestStatus::Resolved,
+            response.decision,
+            response.answers.clone(),
+        ));
+        self.update(&entry.item_id, out, |item| {
+            item.status = ItemStatus::Completed
+        });
+        Ok((entry.cli_request_id, result))
+    }
+
+    /// The CLI withdrew a request (`control_cancel_request`).
+    pub fn on_cancel_request(&mut self, cli_request_id: &str, out: &mut Events) {
+        if let Some((request_id, entry)) = self
+            .pending
+            .take_where(|e| e.cli_request_id == cli_request_id)
+        {
+            self.cancel_request(&request_id, &entry, out);
+        }
+    }
+
+    fn cancel_request(&mut self, request_id: &str, entry: &PendingPermission, out: &mut Events) {
+        out.push(self.request_event(
+            request_id,
+            entry,
+            RuntimeRequestStatus::Cancelled,
+            None,
+            None,
+        ));
+        self.update(&entry.item_id, out, |item| {
+            item.status = ItemStatus::Cancelled
+        });
+    }
+}
+
+/// `permissionResultFromDecision` (`ClaudeAdapterV2.ts:4962-5004`).
+fn permission_result(
+    entry: &PendingPermission,
+    decision: ApprovalDecision,
+    feedback: Option<&str>,
+) -> Value {
+    match decision {
+        ApprovalDecision::Accept
+        | ApprovalDecision::AcceptForSession
+        | ApprovalDecision::AcceptAlways => {
+            let permanent = decision != ApprovalDecision::Accept;
+            let mut result = json!({
+                "behavior": "allow",
+                "updatedInput": entry.input,
+                "toolUseID": entry.tool_use_id,
+                "decisionClassification": if permanent { "user_permanent" } else { "user_temporary" },
+            });
+            if permanent {
+                result["updatedPermissions"] =
+                    session_permission_updates(&entry.tool_name, entry.suggestions.as_ref());
+            }
+            result
+        }
+        ApprovalDecision::Decline | ApprovalDecision::Cancel => {
+            let feedback = feedback.map(str::trim).filter(|f| !f.is_empty());
+            let message = match (feedback, decision) {
+                (Some(f), _) => format!("The user declined this tool call and said:\n{f}"),
+                (None, ApprovalDecision::Cancel) => "User cancelled tool execution.".into(),
+                (None, _) => "User declined tool execution.".into(),
+            };
+            let mut result = json!({
+                "behavior": "deny",
+                "message": message,
+                "toolUseID": entry.tool_use_id,
+                "decisionClassification": "user_reject",
+            });
+            if decision == ApprovalDecision::Cancel {
+                result["interrupt"] = json!(true);
+            }
+            result
+        }
+    }
+}
+
+/// `toSessionPermissionUpdates`: the CLI's suggestions re-targeted at the session, or a rule
+/// allowing the tool.
+fn session_permission_updates(tool_name: &str, suggestions: Option<&Value>) -> Value {
+    let updates: Vec<Value> = suggestions
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|s| {
+            let mut s = s.clone();
+            s["destination"] = json!("session");
+            s
+        })
+        .collect();
+    if updates.is_empty() {
+        json!([{"type": "addRules", "rules": [{"toolName": tool_name}], "behavior": "allow", "destination": "session"}])
+    } else {
+        Value::Array(updates)
+    }
+}
+
+/// `claudeSdkUserInputAnswers`: every answer becomes a string; multi-select joins with ", ".
+fn sdk_answers(answers: &Map<String, Value>) -> Value {
+    let mapped: Map<String, Value> = answers
+        .iter()
+        .map(|(question, answer)| {
+            let text = match answer {
+                Value::Array(items) => items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                Value::String(s) => s.clone(),
+                Value::Null => String::new(),
+                other => other.to_string(),
+            };
+            (question.clone(), Value::String(text))
+        })
+        .collect();
+    Value::Object(mapped)
+}
+
+/// `claudeUserInputQuestions`: AskUserQuestion input → questions keyed by their text.
+fn user_input_questions(input: &Value) -> Vec<UserInputQuestion> {
+    let trimmed = |v: &Value| v.as_str().map(str::trim).unwrap_or_default().to_string();
+    input["questions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter_map(|(index, q)| {
+            let question = trimmed(&q["question"]);
+            if question.is_empty() {
+                return None;
+            }
+            let header = Some(trimmed(&q["header"]))
+                .filter(|h| !h.is_empty())
+                .unwrap_or_else(|| format!("Question {}", index + 1));
+            let options = q["options"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|o| {
+                    let label = trimmed(&o["label"]);
+                    if label.is_empty() {
+                        return None;
+                    }
+                    let description = Some(trimmed(&o["description"]))
+                        .filter(|d| !d.is_empty())
+                        .unwrap_or_else(|| label.clone());
+                    Some(UserInputOption {
+                        label,
+                        description,
+                        preview: o["preview"].as_str().map(String::from),
+                    })
+                })
+                .collect();
+            Some(UserInputQuestion {
+                id: question.clone(),
+                header,
+                question,
+                options,
+                multi_select: q["multiSelect"] == true,
+            })
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolItem {
+    Command,
+    FileChange,
+    WebSearch,
+    TodoList,
+    Dynamic,
+}
+
+/// How a native tool is shown and which approval kind it asks for.
+struct ToolClassification {
+    item: ToolItem,
+    request_kind: RequestKind,
+}
+
+/// `CLAUDE_KNOWN_TOOL_CLASSIFICATIONS` (`ClaudeAdapterV2.ts:4168-4192`).
+fn classify_tool(name: &str) -> ToolClassification {
+    let normalized: String = name
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '_' | '-'))
+        .flat_map(char::to_lowercase)
+        .collect();
+    let (item, request_kind) = match normalized.as_str() {
+        "bash" => (ToolItem::Command, RequestKind::Command),
+        "edit" | "multiedit" | "notebookedit" | "write" => {
+            (ToolItem::FileChange, RequestKind::FileChange)
+        }
+        "glob" | "grep" | "ls" | "read" => (ToolItem::Dynamic, RequestKind::FileRead),
+        "webfetch" | "websearch" => (ToolItem::WebSearch, RequestKind::Command),
+        "todowrite" => (ToolItem::TodoList, RequestKind::Command),
+        _ => (ToolItem::Dynamic, RequestKind::Command),
+    };
+    ToolClassification { item, request_kind }
+}
+
+fn tool_item_kind(name: &str, input: &Value) -> TurnItemKind {
+    let text = |key: &str| input[key].as_str().map(String::from);
+    match classify_tool(name).item {
+        ToolItem::Command => TurnItemKind::CommandExecution {
+            input: text("command").unwrap_or_default(),
+            output: None,
+        },
+        ToolItem::FileChange => TurnItemKind::FileChange {
+            file_name: text("file_path")
+                .or_else(|| text("notebook_path"))
+                .unwrap_or_else(|| name.to_string()),
+            old_str: text("old_string"),
+            new_str: text("new_string").or_else(|| text("content")),
+        },
+        ToolItem::WebSearch => TurnItemKind::WebSearch {
+            patterns: text("query").or_else(|| text("url")).map(|p| vec![p]),
+        },
+        ToolItem::TodoList => TurnItemKind::TodoList {
+            steps: todo_steps(input),
+        },
+        ToolItem::Dynamic => TurnItemKind::DynamicTool {
+            tool_name: name.to_string(),
+            input: input.clone(),
+            output: None,
+        },
+    }
+}
+
+/// `claudeTodoSteps`.
+fn todo_steps(input: &Value) -> Vec<PlanStep> {
+    input["todos"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter_map(|(index, todo)| {
+            let text = todo["content"].as_str().map(str::trim).unwrap_or_default();
+            (!text.is_empty()).then(|| PlanStep {
+                id: format!("todo-{index}"),
+                text: text.to_string(),
+                status: match todo["status"].as_str() {
+                    Some("completed") => PlanStepStatus::Completed,
+                    Some("in_progress") => PlanStepStatus::InProgress,
+                    _ => PlanStepStatus::Pending,
+                },
+            })
+        })
+        .collect()
+}
+
+fn tool_result_text(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter_map(|b| b["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+fn block_item_id(message_id: &str, kind: BlockKind, index: usize) -> String {
+    let kind = match kind {
+        BlockKind::Text => "text",
+        BlockKind::Thinking => "thinking",
+    };
+    format!("{message_id}:{kind}:{index}")
+}
+
+fn block_kind(kind: BlockKind, text: String, streaming: bool) -> TurnItemKind {
+    match kind {
+        BlockKind::Text => TurnItemKind::AssistantMessage { text, streaming },
+        BlockKind::Thinking => TurnItemKind::Reasoning { text, streaming },
+    }
+}
+
+fn append_text(kind: &mut TurnItemKind, delta: &str) {
+    if let TurnItemKind::AssistantMessage { text, .. } | TurnItemKind::Reasoning { text, .. } = kind
+    {
+        text.push_str(delta);
+    }
+}
+
+fn set_streaming(kind: &mut TurnItemKind, value: bool) {
+    if let TurnItemKind::AssistantMessage { streaming, .. }
+    | TurnItemKind::Reasoning { streaming, .. }
+    | TurnItemKind::ProposedPlan { streaming, .. } = kind
+    {
+        *streaming = value;
+    }
+}
+
+fn result_errors(result: &Value) -> Vec<&str> {
+    result["errors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect()
+}
+
+const CONTEXT_WINDOW_FULL_ERROR: &str = "Claude stopped: the prompt exceeds the model's context window. Run /compact or start a new thread.";
+
+/// `terminalResultError`: terminal reasons that fail a turn even under a `success` envelope.
+fn terminal_reason_error(reason: Option<&str>) -> Option<&'static str> {
+    Some(match reason? {
+        "api_error" => "Claude gave up after repeated API errors.",
+        "malformed_tool_use_exhausted" => "Claude gave up after repeated malformed tool calls.",
+        "budget_exhausted" => "Claude stopped: the turn's token budget was exhausted.",
+        "structured_output_retry_exhausted" => {
+            "Claude could not produce the requested structured output."
+        }
+        "tool_deferred_unavailable" => {
+            "Claude could not resume a deferred tool call: the tool is no longer available."
+        }
+        "turn_setup_failed" => "Claude could not start the turn.",
+        "blocking_limit" | "prompt_too_long" => CONTEXT_WINDOW_FULL_ERROR,
+        "rapid_refill_breaker" => {
+            "Claude stopped: the context refilled too quickly after compaction."
+        }
+        "image_error" => "Claude stopped: an image in the conversation could not be processed.",
+        "model_error" => "Claude stopped: the model returned an error.",
+        _ => return None,
+    })
+}
+
+/// The turn's failure, if the result reports one (`ClaudeAdapterV2.ts:5380-5452`, without
+/// gateway reset times). As in TS, a `success` result with `is_error` but neither an API
+/// status nor a failing terminal reason is not a failure.
+fn failure_from_result(result: &Value) -> Option<ProviderFailure> {
+    let api_status = result["api_error_status"].as_u64();
+    let terminal_reason = result["terminal_reason"].as_str();
+    let class = if api_status == Some(429) || result["api_error_type"] == "rate_limit_error" {
+        FailureClass::UsageLimit
+    } else {
+        FailureClass::ProviderError
+    };
+    let failure = |message: String, code: String, retryable: Option<bool>| {
+        Some(ProviderFailure {
+            class,
+            message,
+            code: Some(code),
+            retryable,
+        })
+    };
+    if result["subtype"] != "success" {
+        let errors = result_errors(result);
+        let message = errors
+            .iter()
+            .find(|e| !e.starts_with("[ede_diagnostic]"))
+            .map(|e| e.to_string())
+            .or_else(|| terminal_reason_error(terminal_reason).map(String::from))
+            .unwrap_or_else(|| errors.join("\n"));
+        let code = result["subtype"].as_str().unwrap_or("error").to_string();
+        return failure(message, code, None);
+    }
+    let code = match api_status {
+        Some(status) => format!("api_error_{status}"),
+        None => terminal_reason.unwrap_or("sdk_result_error").to_string(),
+    };
+    let result_text = result["result"].as_str().unwrap_or_default();
+    let is_error = result["is_error"] == true;
+    match api_status {
+        Some(529) => {
+            let message = "Claude API is overloaded (529). Try again shortly.";
+            return failure(message.into(), code, Some(true));
+        }
+        Some(429) => {
+            let message = "Claude API rate limit reached. Try again later.";
+            return failure(message.into(), code, Some(true));
+        }
+        Some(401 | 403) if is_error => return failure(AUTH_FAILURE_MESSAGE.into(), code, None),
+        _ => {}
+    }
+    if let Some(message) = terminal_reason_error(terminal_reason) {
+        let message =
+            if terminal_reason == Some("api_error") && result_text.starts_with("API Error:") {
+                result_text.chars().take(500).collect()
+            } else {
+                message.to_string()
+            };
+        return failure(message, code, None);
+    }
+    if is_error && api_status.is_some() {
+        return failure(result_text.to_string(), code, None);
+    }
+    None
+}

@@ -1,14 +1,12 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
-}
+//! Git operations for T3: worktrees, `t3.json`, project scripts, checkpoints and repository
+//! identity. Everything shells out to the `git` CLI.
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+pub mod checkpoint;
+pub mod error;
+mod git;
+pub mod identity;
+pub mod project_file;
+pub mod scripts;
+pub mod worktree;
 
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
-}
+pub use error::{GitError, Result};

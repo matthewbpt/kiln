@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::Context;
 use clap::{Args, Parser, Subcommand};
 use t3_protocol::auth::{AuthScope, build_pairing_app_link, build_pairing_url};
-use t3_protocol::http::format_date_time;
+use t3_protocol::time::Timestamp;
 use url::Url;
 
 use crate::auth::{PairingOptions, issue_pairing_credential};
@@ -173,7 +173,7 @@ fn pairing_create(home: &Path, args: PairingCreateArgs) -> anyhow::Result<String
     out.push_str(&format!("Token: {}\n", credential.credential));
     out.push_str(&format!(
         "Expires: {}\n",
-        format_date_time(credential.expires_at)
+        Timestamp::from(credential.expires_at)
     ));
     for note in notes {
         out.push_str(&format!("\nNote: {note}\n"));

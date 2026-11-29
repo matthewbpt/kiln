@@ -288,7 +288,10 @@ control request carrying `hooks` (callback ids), `sdkMcpServers`, `systemPrompt`
 `--system-prompt-snapshot`, `--autocompact`, `--prompt-suggestions` and `--bare`.
 `--permission-prompt-tool`, `--thinking`, `--thinking-display` and `--resume-session-at` are **not
 listed** in `--help`. They are hidden but used by the SDK. `--permission-prompt-tool stdio` was
-verified to work (see 2.4). The other hidden flags are **UNVERIFIED** on 2.1.332.
+verified to work (see 2.4). `--thinking adaptive --thinking-display summarized` and `--settings
+'{"showThinkingSummaries":true}'` were verified on 2.1.332 by the `t3-providers` live smoke test
+(2026-11-29), as was a stdin user line with a `uuid` and no `session_id`. `--resume-session-at`
+remains **UNVERIFIED**.
 
 ### 2.3 Driving `claude` from Rust (no SDK)
 

@@ -1,7 +1,6 @@
 //! HTTP bodies and constants shared by the environment routes (`packages/contracts/src/environmentHttp.ts`).
 //! See `docs/reference/protocol.md` §1.2.
 
-use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::auth::{AuthScope, scope_required};
@@ -14,11 +13,6 @@ pub const ORCHESTRATION_PROTOCOL_HEADER: &str = "x-t3-orchestration-protocol";
 pub const ORCHESTRATION_PROTOCOL_VERSION: u32 = 2;
 /// `/ws` query parameter that must equal [`ORCHESTRATION_PROTOCOL_VERSION`].
 pub const ORCHESTRATION_PROTOCOL_QUERY_PARAM: &str = "orchestrationProtocol";
-
-/// Formats a timestamp the way `Schema.DateTimeUtc` encodes it: `2026-06-20T00:00:00.000Z`.
-pub fn format_date_time(at: DateTime<Utc>) -> String {
-    at.to_rfc3339_opts(SecondsFormat::Millis, true)
-}
 
 /// The tagged JSON error bodies of the environment HTTP API.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
