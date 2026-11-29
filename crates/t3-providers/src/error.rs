@@ -1,0 +1,23 @@
+/// Errors a provider adapter reports to its caller.
+#[derive(Debug, thiserror::Error)]
+pub enum ProviderError {
+    #[error("{driver} does not support {operation}")]
+    Unsupported {
+        driver: &'static str,
+        operation: &'static str,
+    },
+    #[error("provider turn {0} is not the active turn")]
+    NoActiveTurn(String),
+    #[error("a provider turn is already running")]
+    TurnInProgress,
+    #[error("unknown runtime request {0}")]
+    UnknownRuntimeRequest(String),
+    #[error("failed to start the provider process: {0}")]
+    Spawn(String),
+    #[error("provider protocol error: {0}")]
+    Protocol(String),
+    #[error("the provider session has closed")]
+    SessionClosed,
+}
+
+pub type Result<T> = std::result::Result<T, ProviderError>;

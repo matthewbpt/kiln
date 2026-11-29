@@ -1,14 +1,15 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
-}
+//! Provider core (traits, runtime events, pending requests, NDJSON transport, replay harness,
+//! model catalog types) and the Claude Code adapter. Independent of `t3-protocol`: the
+//! orchestrator maps these events onto wire types.
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+pub mod capabilities;
+pub mod claude;
+pub mod error;
+pub mod events;
+pub mod models;
+pub mod pending;
+pub mod provider;
+pub mod replay;
+pub mod transport;
 
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
-}
+pub use error::{ProviderError, Result};
