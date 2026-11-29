@@ -2,8 +2,13 @@
 //! `statev2.sqlite` (`packages/provider-core/src/server/IdAllocator.ts`).
 
 use t3_protocol::ids::{
-    self, CommandId, MessageId, ProviderInstanceId, RunId, RuntimeRequestId, ThreadId,
+    self, CommandId, MessageId, ProviderDriverKind, ProviderInstanceId, RunId, RuntimeRequestId,
+    ThreadId,
 };
+
+fn claude() -> ProviderDriverKind {
+    ProviderDriverKind::from("claudeAgent")
+}
 
 #[test]
 fn run_id_joins_thread_and_ordinal() {
@@ -40,7 +45,7 @@ fn user_turn_item_is_derived_from_the_client_message_id() {
 #[test]
 fn provider_thread_placeholder_encodes_its_pending_native_id() {
     let id = ids::provider_thread(
-        "claudeAgent",
+        &claude(),
         None,
         "pending:run:thread:021b53f0-315d-4ce3-9b23-d056604a8bbc:ordinal:1",
     );
@@ -50,7 +55,7 @@ fn provider_thread_placeholder_encodes_its_pending_native_id() {
     );
     let instance = ProviderInstanceId::from("claudeWork");
     assert_eq!(
-        ids::provider_thread("claudeAgent", Some(&instance), "abc").as_str(),
+        ids::provider_thread(&claude(), Some(&instance), "abc").as_str(),
         "provider-thread:provider:claudeAgent:provider-instance:claudeWork:native-thread:abc"
     );
 }
@@ -81,15 +86,15 @@ fn encoding_leaves_unreserved_marks_alone_like_encode_uri_component() {
 fn provider_item_ids_share_one_scheme() {
     let native = "msg_011ChUAHJrhT52T18jUP4KHE:text:0";
     assert_eq!(
-        ids::turn_item_from_provider_item("claudeAgent", native).as_str(),
+        ids::turn_item_from_provider_item(&claude(), native).as_str(),
         "turn-item:provider:claudeAgent:native-item:msg_011ChUAHJrhT52T18jUP4KHE%3Atext%3A0"
     );
     assert_eq!(
-        ids::node_from_provider_item("claudeAgent", native).as_str(),
+        ids::node_from_provider_item(&claude(), native).as_str(),
         "node:provider:claudeAgent:native-item:msg_011ChUAHJrhT52T18jUP4KHE%3Atext%3A0"
     );
     assert_eq!(
-        ids::message_from_provider_item("claudeAgent", native).as_str(),
+        ids::message_from_provider_item(&claude(), native).as_str(),
         "message:provider:claudeAgent:native-item:msg_011ChUAHJrhT52T18jUP4KHE%3Atext%3A0"
     );
 }
@@ -123,7 +128,30 @@ fn delegated_task_ids_derive_from_the_requesting_command() {
         format!("node:delegated-task:{encoded}")
     );
     assert_eq!(
+        ids::delegated_task_message(&command).as_str(),
+        format!("message:delegated-task:{encoded}")
+    );
+    assert_eq!(
         ids::delegated_task_turn_item(&command).as_str(),
         format!("turn-item:delegated-task:{encoded}")
+    );
+}
+
+#[test]
+fn a_provider_instance_shares_one_session() {
+    let instance = ProviderInstanceId::from("codex");
+    assert_eq!(
+        ids::shared_provider_session(&instance).as_str(),
+        "provider-session:provider-instance:codex:shared"
+    );
+}
+
+#[test]
+fn a_native_subagent_thread_maps_to_an_app_thread() {
+    // Claude's native subagent ids nest the parent's provider thread id.
+    let native = "provider-thread:provider:claudeAgent:native-thread:pending%3Arun%3Athread%3A35bed2b5-5a61-4fc0-9b02-7fff2942fe0a%3Aordinal%3A1:ab14e8153b756e342";
+    assert_eq!(
+        ids::thread_from_provider_thread(&claude(), None, native).as_str(),
+        "thread:provider:claudeAgent:native-thread:provider-thread%3Aprovider%3AclaudeAgent%3Anative-thread%3Apending%253Arun%253Athread%253A35bed2b5-5a61-4fc0-9b02-7fff2942fe0a%253Aordinal%253A1%3Aab14e8153b756e342"
     );
 }

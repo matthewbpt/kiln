@@ -139,44 +139,78 @@ pub fn user_turn_item(message_id: &MessageId) -> TurnItemId {
     TurnItemId(join("turn-item", &["message", message_id.as_str()]))
 }
 
-pub fn provider_thread(
-    driver: &str,
-    instance: Option<&ProviderInstanceId>,
-    native_thread_id: &str,
-) -> ProviderThreadId {
-    let mut parts = vec!["provider", driver];
+fn native_thread_parts<'a>(
+    driver: &'a ProviderDriverKind,
+    instance: Option<&'a ProviderInstanceId>,
+    native_thread_id: &'a str,
+) -> Vec<&'a str> {
+    let mut parts = vec!["provider", driver.as_str()];
     if let Some(instance) = instance {
         parts.extend(["provider-instance", instance.as_str()]);
     }
     parts.extend(["native-thread", native_thread_id]);
-    ProviderThreadId(join("provider-thread", &parts))
+    parts
 }
 
-pub fn provider_turn(driver: &str, native_turn_id: &str) -> ProviderTurnId {
+pub fn provider_thread(
+    driver: &ProviderDriverKind,
+    instance: Option<&ProviderInstanceId>,
+    native_thread_id: &str,
+) -> ProviderThreadId {
+    ProviderThreadId(join(
+        "provider-thread",
+        &native_thread_parts(driver, instance, native_thread_id),
+    ))
+}
+
+/// The app thread a provider-native conversation maps to (`deriveThreadFromProviderThread`).
+pub fn thread_from_provider_thread(
+    driver: &ProviderDriverKind,
+    instance: Option<&ProviderInstanceId>,
+    native_thread_id: &str,
+) -> ThreadId {
+    ThreadId(join(
+        "thread",
+        &native_thread_parts(driver, instance, native_thread_id),
+    ))
+}
+
+/// The session a provider instance shares across threads.
+pub fn shared_provider_session(instance: &ProviderInstanceId) -> ProviderSessionId {
+    ProviderSessionId(join(
+        "provider-session",
+        &["provider-instance", instance.as_str(), "shared"],
+    ))
+}
+
+pub fn provider_turn(driver: &ProviderDriverKind, native_turn_id: &str) -> ProviderTurnId {
     ProviderTurnId(join(
         "provider-turn",
-        &["provider", driver, "native-turn", native_turn_id],
+        &["provider", driver.as_str(), "native-turn", native_turn_id],
     ))
 }
 
-pub fn node_from_provider_item(driver: &str, native_item_id: &str) -> NodeId {
+pub fn node_from_provider_item(driver: &ProviderDriverKind, native_item_id: &str) -> NodeId {
     NodeId(join(
         "node",
-        &["provider", driver, "native-item", native_item_id],
+        &["provider", driver.as_str(), "native-item", native_item_id],
     ))
 }
 
-pub fn message_from_provider_item(driver: &str, native_item_id: &str) -> MessageId {
+pub fn message_from_provider_item(driver: &ProviderDriverKind, native_item_id: &str) -> MessageId {
     MessageId(join(
         "message",
-        &["provider", driver, "native-item", native_item_id],
+        &["provider", driver.as_str(), "native-item", native_item_id],
     ))
 }
 
-pub fn turn_item_from_provider_item(driver: &str, native_item_id: &str) -> TurnItemId {
+pub fn turn_item_from_provider_item(
+    driver: &ProviderDriverKind,
+    native_item_id: &str,
+) -> TurnItemId {
     TurnItemId(join(
         "turn-item",
-        &["provider", driver, "native-item", native_item_id],
+        &["provider", driver.as_str(), "native-item", native_item_id],
     ))
 }
 
@@ -195,6 +229,10 @@ pub fn delegated_task_thread(command_id: &CommandId) -> ThreadId {
 
 pub fn delegated_task_node(command_id: &CommandId) -> NodeId {
     NodeId(join("node", &["delegated-task", command_id.as_str()]))
+}
+
+pub fn delegated_task_message(command_id: &CommandId) -> MessageId {
+    MessageId(join("message", &["delegated-task", command_id.as_str()]))
 }
 
 pub fn delegated_task_turn_item(command_id: &CommandId) -> TurnItemId {

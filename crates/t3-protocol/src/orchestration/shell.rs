@@ -60,6 +60,8 @@ pub struct ThreadShell {
         skip_serializing_if = "Option::is_none",
         with = "double_option"
     )]
+    // `Schema.optional` upstream, but MCP-launched threads store `null` here at runtime
+    // (`isDelegatedAppThread`), so null is kept apart from absent.
     pub delegated_from: Option<Option<LinkedThread>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_run: Option<WorkflowOrigin>,

@@ -121,3 +121,15 @@ fn a_known_type_must_decode_in_full() {
     });
     assert!(serde_json::from_value::<ThreadStreamItem>(broken_event).is_err());
 }
+
+/// `StoredThreadTags`: a tag list a later tag rule cannot read leaves the thread readable.
+#[test]
+fn unreadable_thread_tags_read_as_empty() {
+    let mut item = items("shell_stream.json")[5].clone();
+    item["thread"]["tags"] = json!([42, { "not": "a tag" }]);
+    let ShellStreamItem::ThreadUpdated { thread, .. } = serde_json::from_value(item).unwrap()
+    else {
+        panic!("expected thread.updated");
+    };
+    assert_eq!(thread.tags, Some(vec![]));
+}

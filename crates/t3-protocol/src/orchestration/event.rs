@@ -136,159 +136,88 @@ impl ThreadChange {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum EventBody {
-    ThreadCreated(Box<AppThread>),
-    /// One of the `thread.*` mutations that carry the full updated thread.
-    ThreadChanged(ThreadChange, Box<AppThread>),
-    /// `ThreadPullRequestLink`, kept as sent.
-    ThreadPullRequestLinkUpdated(Value),
-    ThreadVisitRecorded(ThreadVisit),
-    RunCreated(Box<Run>),
-    RunUpdated(Box<Run>),
-    RunBackgroundWorkCancelled(RunBackgroundWorkCancelled),
-    RunOutputSubmitted(RunOutputSubmitted),
-    RunAttemptCreated(RunAttempt),
-    RunAttemptUpdated(RunAttempt),
-    NodeUpdated(ExecutionNode),
-    SubagentUpdated(Box<Subagent>),
-    ProviderSessionAttached(Box<ProviderSession>),
-    ProviderSessionUpdated(Box<ProviderSession>),
-    ProviderSessionDetached(ProviderSessionDetached),
-    ProviderThreadUpdated(Box<ProviderThread>),
-    ProviderTurnUpdated(Box<ProviderTurn>),
-    RuntimeRequestUpdated(RuntimeRequest),
-    MessageUpdated(Box<ConversationMessage>),
-    TurnItemUpdated(TurnItem),
-    PlanUpdated(PlanArtifact),
-    CheckpointScopeCreated(CheckpointScope),
-    CheckpointCaptured(Checkpoint),
-    CheckpointRollbackRequested(CheckpointRollbackRequest),
-    ContextHandoffUpdated(Box<ContextHandoff>),
-    ContextTransferCreated(Box<ContextTransfer>),
-    ContextTransferUpdated(Box<ContextTransfer>),
-    /// A `type` from a newer server. Never produce one.
-    Unknown {
-        event_type: String,
-        payload: Option<Value>,
-    },
+/// Declares [`EventBody`] from one table of `Variant(Payload) = "type"` rows, so a variant and
+/// its wire `type` cannot drift apart.
+macro_rules! event_bodies {
+    ($( $(#[$meta:meta])* $variant:ident($payload:ty) = $tag:literal, )*) => {
+        #[derive(Clone, Debug, PartialEq)]
+        pub enum EventBody {
+            $( $(#[$meta])* $variant($payload), )*
+            /// One of the `thread.*` mutations that carry the full updated thread.
+            ThreadChanged(ThreadChange, Box<AppThread>),
+            /// A `type` from a newer server. Never produce one.
+            Unknown {
+                event_type: String,
+                payload: Option<Value>,
+            },
+        }
+
+        impl EventBody {
+            pub fn event_type(&self) -> &str {
+                match self {
+                    $( Self::$variant(_) => $tag, )*
+                    Self::ThreadChanged(change, _) => change.event_type(),
+                    Self::Unknown { event_type, .. } => event_type,
+                }
+            }
+
+            fn from_parts(
+                event_type: String,
+                payload: Option<Value>,
+            ) -> Result<Self, serde_json::Error> {
+                if let Some(change) = ThreadChange::from_event_type(&event_type) {
+                    let payload = payload.unwrap_or(Value::Null);
+                    return Ok(Self::ThreadChanged(change, serde_json::from_value(payload)?));
+                }
+                if !matches!(event_type.as_str(), $( $tag )|*) {
+                    return Ok(Self::Unknown { event_type, payload });
+                }
+                let payload = payload.unwrap_or(Value::Null);
+                Ok(match event_type.as_str() {
+                    $( $tag => Self::$variant(serde_json::from_value(payload)?), )*
+                    _ => unreachable!("checked above"),
+                })
+            }
+
+            fn payload(&self) -> Result<Option<Value>, serde_json::Error> {
+                Ok(Some(match self {
+                    $( Self::$variant(payload) => serde_json::to_value(payload)?, )*
+                    Self::ThreadChanged(_, thread) => serde_json::to_value(thread)?,
+                    Self::Unknown { payload, .. } => return Ok(payload.clone()),
+                }))
+            }
+        }
+    };
 }
 
-impl EventBody {
-    pub fn event_type(&self) -> &str {
-        match self {
-            Self::ThreadCreated(_) => "thread.created",
-            Self::ThreadChanged(change, _) => change.event_type(),
-            Self::ThreadPullRequestLinkUpdated(_) => "thread.pull-request-link-updated",
-            Self::ThreadVisitRecorded(_) => "thread.visit-recorded",
-            Self::RunCreated(_) => "run.created",
-            Self::RunUpdated(_) => "run.updated",
-            Self::RunBackgroundWorkCancelled(_) => "run.background-work-cancelled",
-            Self::RunOutputSubmitted(_) => "run.output-submitted",
-            Self::RunAttemptCreated(_) => "run-attempt.created",
-            Self::RunAttemptUpdated(_) => "run-attempt.updated",
-            Self::NodeUpdated(_) => "node.updated",
-            Self::SubagentUpdated(_) => "subagent.updated",
-            Self::ProviderSessionAttached(_) => "provider-session.attached",
-            Self::ProviderSessionUpdated(_) => "provider-session.updated",
-            Self::ProviderSessionDetached(_) => "provider-session.detached",
-            Self::ProviderThreadUpdated(_) => "provider-thread.updated",
-            Self::ProviderTurnUpdated(_) => "provider-turn.updated",
-            Self::RuntimeRequestUpdated(_) => "runtime-request.updated",
-            Self::MessageUpdated(_) => "message.updated",
-            Self::TurnItemUpdated(_) => "turn-item.updated",
-            Self::PlanUpdated(_) => "plan.updated",
-            Self::CheckpointScopeCreated(_) => "checkpoint-scope.created",
-            Self::CheckpointCaptured(_) => "checkpoint.captured",
-            Self::CheckpointRollbackRequested(_) => "checkpoint.rollback-requested",
-            Self::ContextHandoffUpdated(_) => "context-handoff.updated",
-            Self::ContextTransferCreated(_) => "context-transfer.created",
-            Self::ContextTransferUpdated(_) => "context-transfer.updated",
-            Self::Unknown { event_type, .. } => event_type,
-        }
-    }
-
-    fn from_parts(event_type: String, payload: Option<Value>) -> Result<Self, serde_json::Error> {
-        fn decode<T: serde::de::DeserializeOwned>(
-            payload: Option<Value>,
-        ) -> Result<T, serde_json::Error> {
-            serde_json::from_value(payload.unwrap_or(Value::Null))
-        }
-        if let Some(change) = ThreadChange::from_event_type(&event_type) {
-            return Ok(Self::ThreadChanged(change, decode(payload)?));
-        }
-        Ok(match event_type.as_str() {
-            "thread.created" => Self::ThreadCreated(decode(payload)?),
-            "thread.pull-request-link-updated" => {
-                Self::ThreadPullRequestLinkUpdated(decode(payload)?)
-            }
-            "thread.visit-recorded" => Self::ThreadVisitRecorded(decode(payload)?),
-            "run.created" => Self::RunCreated(decode(payload)?),
-            "run.updated" => Self::RunUpdated(decode(payload)?),
-            "run.background-work-cancelled" => Self::RunBackgroundWorkCancelled(decode(payload)?),
-            "run.output-submitted" => Self::RunOutputSubmitted(decode(payload)?),
-            "run-attempt.created" => Self::RunAttemptCreated(decode(payload)?),
-            "run-attempt.updated" => Self::RunAttemptUpdated(decode(payload)?),
-            "node.updated" => Self::NodeUpdated(decode(payload)?),
-            "subagent.updated" => Self::SubagentUpdated(decode(payload)?),
-            "provider-session.attached" => Self::ProviderSessionAttached(decode(payload)?),
-            "provider-session.updated" => Self::ProviderSessionUpdated(decode(payload)?),
-            "provider-session.detached" => Self::ProviderSessionDetached(decode(payload)?),
-            "provider-thread.updated" => Self::ProviderThreadUpdated(decode(payload)?),
-            "provider-turn.updated" => Self::ProviderTurnUpdated(decode(payload)?),
-            "runtime-request.updated" => Self::RuntimeRequestUpdated(decode(payload)?),
-            "message.updated" => Self::MessageUpdated(decode(payload)?),
-            "turn-item.updated" => Self::TurnItemUpdated(decode(payload)?),
-            "plan.updated" => Self::PlanUpdated(decode(payload)?),
-            "checkpoint-scope.created" => Self::CheckpointScopeCreated(decode(payload)?),
-            "checkpoint.captured" => Self::CheckpointCaptured(decode(payload)?),
-            "checkpoint.rollback-requested" => Self::CheckpointRollbackRequested(decode(payload)?),
-            "context-handoff.updated" => Self::ContextHandoffUpdated(decode(payload)?),
-            "context-transfer.created" => Self::ContextTransferCreated(decode(payload)?),
-            "context-transfer.updated" => Self::ContextTransferUpdated(decode(payload)?),
-            _ => Self::Unknown {
-                event_type,
-                payload,
-            },
-        })
-    }
-
-    fn payload(&self) -> Result<Option<Value>, serde_json::Error> {
-        let value = match self {
-            Self::ThreadCreated(thread) | Self::ThreadChanged(_, thread) => {
-                serde_json::to_value(thread)?
-            }
-            Self::ThreadPullRequestLinkUpdated(link) => link.clone(),
-            Self::ThreadVisitRecorded(visit) => serde_json::to_value(visit)?,
-            Self::RunCreated(run) | Self::RunUpdated(run) => serde_json::to_value(run)?,
-            Self::RunBackgroundWorkCancelled(payload) => serde_json::to_value(payload)?,
-            Self::RunOutputSubmitted(payload) => serde_json::to_value(payload)?,
-            Self::RunAttemptCreated(attempt) | Self::RunAttemptUpdated(attempt) => {
-                serde_json::to_value(attempt)?
-            }
-            Self::NodeUpdated(node) => serde_json::to_value(node)?,
-            Self::SubagentUpdated(subagent) => serde_json::to_value(subagent)?,
-            Self::ProviderSessionAttached(session) | Self::ProviderSessionUpdated(session) => {
-                serde_json::to_value(session)?
-            }
-            Self::ProviderSessionDetached(detached) => serde_json::to_value(detached)?,
-            Self::ProviderThreadUpdated(thread) => serde_json::to_value(thread)?,
-            Self::ProviderTurnUpdated(turn) => serde_json::to_value(turn)?,
-            Self::RuntimeRequestUpdated(request) => serde_json::to_value(request)?,
-            Self::MessageUpdated(message) => serde_json::to_value(message)?,
-            Self::TurnItemUpdated(item) => serde_json::to_value(item)?,
-            Self::PlanUpdated(plan) => serde_json::to_value(plan)?,
-            Self::CheckpointScopeCreated(scope) => serde_json::to_value(scope)?,
-            Self::CheckpointCaptured(checkpoint) => serde_json::to_value(checkpoint)?,
-            Self::CheckpointRollbackRequested(request) => serde_json::to_value(request)?,
-            Self::ContextHandoffUpdated(handoff) => serde_json::to_value(handoff)?,
-            Self::ContextTransferCreated(transfer) | Self::ContextTransferUpdated(transfer) => {
-                serde_json::to_value(transfer)?
-            }
-            Self::Unknown { payload, .. } => return Ok(payload.clone()),
-        };
-        Ok(Some(value))
-    }
+event_bodies! {
+    ThreadCreated(Box<AppThread>) = "thread.created",
+    /// `ThreadPullRequestLink`, kept as sent.
+    ThreadPullRequestLinkUpdated(Value) = "thread.pull-request-link-updated",
+    ThreadVisitRecorded(ThreadVisit) = "thread.visit-recorded",
+    RunCreated(Box<Run>) = "run.created",
+    RunUpdated(Box<Run>) = "run.updated",
+    RunBackgroundWorkCancelled(RunBackgroundWorkCancelled) = "run.background-work-cancelled",
+    RunOutputSubmitted(RunOutputSubmitted) = "run.output-submitted",
+    RunAttemptCreated(RunAttempt) = "run-attempt.created",
+    RunAttemptUpdated(RunAttempt) = "run-attempt.updated",
+    NodeUpdated(ExecutionNode) = "node.updated",
+    SubagentUpdated(Box<Subagent>) = "subagent.updated",
+    ProviderSessionAttached(Box<ProviderSession>) = "provider-session.attached",
+    ProviderSessionUpdated(Box<ProviderSession>) = "provider-session.updated",
+    ProviderSessionDetached(ProviderSessionDetached) = "provider-session.detached",
+    ProviderThreadUpdated(Box<ProviderThread>) = "provider-thread.updated",
+    ProviderTurnUpdated(Box<ProviderTurn>) = "provider-turn.updated",
+    RuntimeRequestUpdated(RuntimeRequest) = "runtime-request.updated",
+    MessageUpdated(Box<ConversationMessage>) = "message.updated",
+    TurnItemUpdated(TurnItem) = "turn-item.updated",
+    PlanUpdated(PlanArtifact) = "plan.updated",
+    CheckpointScopeCreated(CheckpointScope) = "checkpoint-scope.created",
+    CheckpointCaptured(Checkpoint) = "checkpoint.captured",
+    CheckpointRollbackRequested(CheckpointRollbackRequest) = "checkpoint.rollback-requested",
+    ContextHandoffUpdated(Box<ContextHandoff>) = "context-handoff.updated",
+    ContextTransferCreated(Box<ContextTransfer>) = "context-transfer.created",
+    ContextTransferUpdated(Box<ContextTransfer>) = "context-transfer.updated",
 }
 
 #[derive(Serialize, Deserialize)]

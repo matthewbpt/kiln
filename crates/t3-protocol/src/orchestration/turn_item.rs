@@ -68,35 +68,6 @@ impl<'de> Deserialize<'de> for TurnItem {
     }
 }
 
-const KNOWN_TYPES: &[&str] = &[
-    "notification",
-    "user_message",
-    "assistant_message",
-    "reasoning",
-    "proposed_plan",
-    "todo_list",
-    "user_input_request",
-    "file_change",
-    "command_execution",
-    "file_search",
-    "web_search",
-    "approval_request",
-    "checkpoint",
-    "run_interrupt_request",
-    "run_interrupt_result",
-    "system_notice",
-    "error",
-    "compaction",
-    "handoff",
-    "fork",
-    "thread_created",
-    "secret_request",
-    "link_request",
-    "feedback_request",
-    "subagent",
-    "dynamic_tool",
-];
-
 /// The fields every turn item has, plus its `type`-specific body.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -132,35 +103,47 @@ pub struct KnownTurnItem {
     pub body: TurnItemBody,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum TurnItemBody {
-    Notification(super::records::Notification),
-    UserMessage(UserMessageItem),
-    AssistantMessage(AssistantMessageItem),
-    Reasoning(ReasoningItem),
-    ProposedPlan(ProposedPlanItem),
-    TodoList(TodoListItem),
-    UserInputRequest(UserInputRequestItem),
-    FileChange(FileChangeItem),
-    CommandExecution(CommandExecutionItem),
-    FileSearch(FileSearchItem),
-    WebSearch(WebSearchItem),
-    ApprovalRequest(ApprovalRequestItem),
-    Checkpoint(CheckpointItem),
-    RunInterruptRequest(RunInterruptRequestItem),
-    RunInterruptResult(RunInterruptResultItem),
-    SystemNotice(SystemNoticeItem),
-    Error(ErrorItem),
-    Compaction(CompactionItem),
-    Handoff(HandoffItem),
-    Fork(ForkItem),
-    ThreadCreated(ThreadCreatedItem),
-    SecretRequest(SecretRequestItem),
-    LinkRequest(LinkRequestItem),
-    FeedbackRequest(FeedbackRequestItem),
-    Subagent(SubagentItem),
-    DynamicTool(DynamicToolItem),
+/// Declares [`TurnItemBody`] and the list of known `type`s from one table, so a new variant
+/// cannot be mistaken for an unknown type.
+macro_rules! turn_item_bodies {
+    ($( $variant:ident($payload:ty) = $tag:literal, )*) => {
+        #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+        #[serde(tag = "type")]
+        pub enum TurnItemBody {
+            $( #[serde(rename = $tag)] $variant($payload), )*
+        }
+
+        const KNOWN_TYPES: &[&str] = &[$( $tag ),*];
+    };
+}
+
+turn_item_bodies! {
+    Notification(super::records::Notification) = "notification",
+    UserMessage(UserMessageItem) = "user_message",
+    AssistantMessage(AssistantMessageItem) = "assistant_message",
+    Reasoning(ReasoningItem) = "reasoning",
+    ProposedPlan(ProposedPlanItem) = "proposed_plan",
+    TodoList(TodoListItem) = "todo_list",
+    UserInputRequest(UserInputRequestItem) = "user_input_request",
+    FileChange(FileChangeItem) = "file_change",
+    CommandExecution(CommandExecutionItem) = "command_execution",
+    FileSearch(FileSearchItem) = "file_search",
+    WebSearch(WebSearchItem) = "web_search",
+    ApprovalRequest(ApprovalRequestItem) = "approval_request",
+    Checkpoint(CheckpointItem) = "checkpoint",
+    RunInterruptRequest(RunInterruptRequestItem) = "run_interrupt_request",
+    RunInterruptResult(RunInterruptResultItem) = "run_interrupt_result",
+    SystemNotice(SystemNoticeItem) = "system_notice",
+    Error(ErrorItem) = "error",
+    Compaction(CompactionItem) = "compaction",
+    Handoff(HandoffItem) = "handoff",
+    Fork(ForkItem) = "fork",
+    ThreadCreated(ThreadCreatedItem) = "thread_created",
+    SecretRequest(SecretRequestItem) = "secret_request",
+    LinkRequest(LinkRequestItem) = "link_request",
+    FeedbackRequest(FeedbackRequestItem) = "feedback_request",
+    Subagent(SubagentItem) = "subagent",
+    DynamicTool(DynamicToolItem) = "dynamic_tool",
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
