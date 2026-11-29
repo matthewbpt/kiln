@@ -42,7 +42,7 @@ impl LaunchOptions {
 /// The running embedded server. Dropping it leaves the server running until the process
 /// exits; [`Launch::shutdown`] stops it gracefully.
 pub struct Launch {
-    pub backend: ClientBackend,
+    pub backend: Arc<ClientBackend>,
     server: Option<RunningServer>,
 }
 
@@ -125,7 +125,7 @@ pub async fn launch(handle: Handle, options: LaunchOptions) -> anyhow::Result<La
         BackoffPolicy::default(),
     ));
     registry.load()?;
-    let backend = ClientBackend::new(handle, registry.clone(), local_id);
+    let backend = Arc::new(ClientBackend::new(handle, registry.clone(), local_id));
     let launch = Launch { backend, server };
 
     if let Some(addr) = launch.local_addr() {

@@ -535,5 +535,20 @@ impl Backend for ClientBackend {
     }
 }
 
+/// Lets the UI and the launcher share one backend.
+impl Backend for Arc<ClientBackend> {
+    fn subscribe(&self) -> async_channel::Receiver<Update> {
+        (**self).subscribe()
+    }
+
+    fn execute(&self, command: Command) {
+        (**self).execute(command)
+    }
+
+    fn select_thread(&self, thread: Option<ThreadId>) {
+        (**self).select_thread(thread)
+    }
+}
+
 #[cfg(test)]
 mod tests;
