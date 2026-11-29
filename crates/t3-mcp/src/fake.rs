@@ -5,7 +5,8 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use t3_protocol::ids::{ProjectId, ThreadId};
+use t3_protocol::ids::{NodeId, ProjectId, ThreadId};
+use t3_protocol::orchestration::CompletionWake;
 
 use crate::access::assert_target_within_limits;
 use crate::api::{T3Api, ToolResult};
@@ -32,7 +33,20 @@ pub struct FakeThread {
     pub modes: Modes,
 }
 
+/// A delegated task the fake tracks.
+#[derive(Clone, Debug)]
+pub struct FakeTask {
+    pub id: NodeId,
+    /// `starting`, `running`, or a terminal status.
+    pub status: String,
+    pub summary: Option<String>,
+    pub wake: CompletionWake,
+    /// A terminal result was read, so it must not wake the parent again.
+    pub delivered: bool,
+}
+
 struct State {
+    tasks: Vec<FakeTask>,
     calls: Vec<Call>,
     threads: Vec<FakeThread>,
     failure: Option<McpFailure>,
@@ -49,6 +63,7 @@ impl FakeT3Api {
         FakeT3Api {
             environment_id: environment_id.into(),
             state: Mutex::new(State {
+                tasks: Vec::new(),
                 calls: Vec::new(),
                 threads: Vec::new(),
                 failure: None,
@@ -64,6 +79,77 @@ impl FakeT3Api {
     /// The next call, whichever tool, fails with `failure`.
     pub fn fail_next(&self, failure: McpFailure) {
         self.state.lock().unwrap().failure = Some(failure);
+    }
+
+    /// The task with `id`, as the fake holds it.
+    pub fn task(&self, id: &str) -> FakeTask {
+        self.state
+            .lock()
+            .unwrap()
+            .tasks
+            .iter()
+            .find(|task| task.id.as_str() == id)
+            .cloned()
+            .unwrap_or_else(|| panic!("no task {id}"))
+    }
+
+    /// The child of a task ends with `status` and `summary`.
+    pub fn finish_task(&self, id: &str, status: &str, summary: &str) {
+        let mut state = self.state.lock().unwrap();
+        let task = state
+            .tasks
+            .iter_mut()
+            .find(|task| task.id.as_str() == id)
+            .unwrap_or_else(|| panic!("no task {id}"));
+        task.status = status.to_owned();
+        task.summary = Some(summary.to_owned());
+    }
+
+    fn task_result(&self, task: &FakeTask, wait_timed_out: bool) -> Value {
+        let terminal = !matches!(task.status.as_str(), "starting" | "running");
+        let child = format!("child-of-{}", task.id);
+        let mut result = json!({
+            "taskId": task.id, "childThreadId": child, "childRunId": format!("run-of-{child}"),
+            "childNodeId": task.id, "status": task.status,
+            "workState": if terminal { "result_available" } else { "working" },
+            "hasPendingChildRuns": false,
+            "latestTerminalRunId": terminal.then(|| format!("run-of-{child}")),
+            "latestTerminalStatus": terminal.then(|| task.status.clone()),
+            "latestTerminalSummary": task.summary.clone().filter(|_| terminal),
+            "latestTerminalResultContextTransferId": null,
+            "providerInstanceId": "claudeAgent", "model": "claude-sonnet-5-5",
+            "summary": task.summary.clone().filter(|_| terminal),
+            "resultContextTransferId": null, "hasPendingQuestion": false, "pendingApproval": null,
+            "waitTimedOut": wait_timed_out,
+            "link": format!("[{child}](t3-thread://v2/{}/{child})", self.environment_id),
+        });
+        if !terminal {
+            result["next"] = json!(
+                "Completion wakes this thread. Do not wait on it or poll it. Continue other work, and end your turn when none is left."
+            );
+        }
+        result
+    }
+
+    fn read_task(&self, id: &NodeId, wait_timed_out: bool) -> Result<Value, McpFailure> {
+        let mut state = self.state.lock().unwrap();
+        let task = state
+            .tasks
+            .iter_mut()
+            .find(|task| &task.id == id)
+            .ok_or_else(|| {
+                McpFailure::new(
+                    crate::FailureCode::TaskNotFound,
+                    format!("Delegated task {id} was not found."),
+                )
+            })?;
+        if !matches!(task.status.as_str(), "starting" | "running") {
+            // Reading a terminal result marks it delivered.
+            task.delivered = true;
+        }
+        let task = task.clone();
+        drop(state);
+        Ok(self.task_result(&task, wait_timed_out))
     }
 
     pub fn calls(&self) -> Vec<Call> {
@@ -103,6 +189,18 @@ impl FakeT3Api {
             .find(|t| &t.id == id)
             .cloned()
             .ok_or_else(|| McpFailure::thread_not_found(format!("Thread {id} was not found.")))
+    }
+
+    /// `threadId`, or the calling thread.
+    fn target_thread(
+        &self,
+        caller: &CallerContext,
+        thread_id: Option<&ThreadId>,
+    ) -> Result<ThreadId, McpFailure> {
+        thread_id
+            .cloned()
+            .or_else(|| caller.thread.as_ref().map(|t| t.thread_id.clone()))
+            .ok_or_else(|| McpFailure::target_required("Pass threadId."))
     }
 
     fn thread_item(thread: &FakeThread) -> Value {
@@ -272,6 +370,172 @@ impl T3Api for FakeT3Api {
         Ok(json!({
             "refs": [{"name": "main", "current": true, "isDefault": true, "worktreePath": null}],
             "isRepo": true, "hasPrimaryRemote": false, "nextCursor": null, "totalCount": 1,
+        }))
+    }
+
+    async fn delegate_task(
+        &self,
+        caller: &CallerContext,
+        request: DelegateTaskRequest,
+    ) -> ToolResult {
+        self.record("delegate_task", caller, &request, Some(request.modes))?;
+        let task = {
+            let mut state = self.state.lock().unwrap();
+            let task = FakeTask {
+                id: NodeId::new(format!("task-{}", state.tasks.len() + 1)),
+                status: "running".into(),
+                summary: None,
+                wake: request.completion_wake,
+                delivered: false,
+            };
+            state.tasks.push(task.clone());
+            task
+        };
+        Ok(self.task_result(&task, false))
+    }
+
+    async fn task_status(&self, caller: &CallerContext, input: TaskStatusInput) -> ToolResult {
+        self.record("task_status", caller, &input, None)?;
+        self.read_task(&input.task_id, false)
+    }
+
+    async fn task_wait(
+        &self,
+        caller: &CallerContext,
+        task_id: &NodeId,
+        timeout: std::time::Duration,
+    ) -> Result<Option<Value>, McpFailure> {
+        self.record(
+            "task_wait",
+            caller,
+            json!({"taskId": task_id, "timeout": timeout}),
+            None,
+        )?;
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let status = self.task(task_id.as_str()).status;
+            if !matches!(status.as_str(), "starting" | "running") {
+                return self.read_task(task_id, false).map(Some);
+            }
+            if std::time::Instant::now() >= deadline {
+                return Ok(None);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn task_wake_always(
+        &self,
+        caller: &CallerContext,
+        task_id: &NodeId,
+    ) -> Result<(), McpFailure> {
+        self.record("task_wake_always", caller, json!({"taskId": task_id}), None)?;
+        let mut state = self.state.lock().unwrap();
+        if let Some(task) = state.tasks.iter_mut().find(|task| &task.id == task_id) {
+            task.wake = CompletionWake::Always;
+        }
+        Ok(())
+    }
+
+    async fn task_cancel(&self, caller: &CallerContext, input: TaskCancelInput) -> ToolResult {
+        self.record("task_cancel", caller, &input, None)?;
+        let mut state = self.state.lock().unwrap();
+        let task = state
+            .tasks
+            .iter_mut()
+            .find(|task| task.id == input.task_id)
+            .ok_or_else(|| {
+                McpFailure::new(
+                    crate::FailureCode::TaskNotFound,
+                    format!("Delegated task {} was not found.", input.task_id),
+                )
+            })?;
+        let status = if matches!(task.status.as_str(), "starting" | "running") {
+            task.status = "cancelled".into();
+            "cancel_requested".to_owned()
+        } else {
+            task.status.clone()
+        };
+        Ok(json!({"taskId": input.task_id, "status": status}))
+    }
+
+    async fn create_threads(
+        &self,
+        caller: &CallerContext,
+        input: CreateThreadsInput,
+    ) -> ToolResult {
+        self.record("create_threads", caller, &input, None)?;
+        let project = caller
+            .thread
+            .as_ref()
+            .map(|t| t.project_id.clone())
+            .expect("a thread-only tool");
+        let mut state = self.state.lock().unwrap();
+        let mut created = Vec::new();
+        for spec in &input.threads {
+            state.launched += 1;
+            let id = ThreadId::new(format!("mcp:launch:{}", state.launched));
+            let title = spec.title.clone().unwrap_or_else(|| "New thread".into());
+            state.threads.push(FakeThread {
+                id: id.clone(),
+                project_id: project.clone(),
+                title: title.clone(),
+                modes: spec.modes,
+            });
+            let started = spec.prompt.is_some();
+            created.push(json!({
+                "threadId": id, "link": format!("[{title}](t3-thread://v2/{}/{id})", self.environment_id),
+                "runId": started.then(|| format!("run-{}", state.launched)),
+                "status": if started { "starting" } else { "idle" },
+                "title": title, "createdBy": "agent", "creationSource": "mcp",
+                "providerInstanceId": "claudeAgent", "model": "claude-sonnet-5-5",
+            }));
+        }
+        Ok(json!({"threads": created}))
+    }
+
+    async fn worktree_handoff(
+        &self,
+        caller: &CallerContext,
+        input: WorktreeHandoffInput,
+    ) -> ToolResult {
+        self.record("t3_worktree_handoff", caller, &input, None)?;
+        Ok(json!({
+            "worktreePath": format!("/work/worktrees/{}", input.branch), "branch": input.branch,
+            "baseRef": input.base_ref.clone().unwrap_or_else(|| "main".into()),
+            "startedFromOrigin": input.start_from_origin.unwrap_or(false),
+            "setupScript": {"status": "no-script"},
+            "continuation": if input.continuation_prompt.is_some() {
+                json!({"status": "scheduled", "delivery": "queued"})
+            } else {
+                json!({"status": "skipped"})
+            },
+            "note": "The thread moved to the new worktree.",
+        }))
+    }
+
+    async fn thread_organize(
+        &self,
+        caller: &CallerContext,
+        input: ThreadOrganizeInput,
+    ) -> ToolResult {
+        self.record("t3_thread_organize", caller, &input, None)?;
+        let id = self.target_thread(caller, input.thread_id.as_ref())?;
+        let target = self.thread(&id)?;
+        assert_target_within_limits(caller.limits, &target.id, target.modes)?;
+        Ok(json!({"commandId": "cmd-organize", "sequence": 1}))
+    }
+
+    async fn thread_update(&self, caller: &CallerContext, input: ThreadUpdateInput) -> ToolResult {
+        self.record("t3_thread_update", caller, &input, None)?;
+        let id = self.target_thread(caller, input.thread_id.as_ref())?;
+        let target = self.thread(&id)?;
+        assert_target_within_limits(caller.limits, &target.id, target.modes)?;
+        Ok(json!({
+            "threadId": id, "action": input.action, "commandId": "cmd-update", "sequence": 1,
+            "title": input.title.unwrap_or(target.title),
+            "titleRegeneration": null, "linkedPullRequest": null,
+            "updatedAt": "2026-01-01T00:00:00.000Z",
         }))
     }
 

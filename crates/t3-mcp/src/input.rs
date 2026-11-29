@@ -4,11 +4,12 @@
 
 use std::time::Duration;
 
+use crate::caller::Modes;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use t3_protocol::ids::{ProjectId, RunId, ThreadId};
+use t3_protocol::ids::{NodeId, ProjectId, RunId, ThreadId};
 use t3_protocol::orchestration::{
-    InteractionMode, LinkedThread, ModelSelection, RuntimeMode, WorkspaceStrategy,
+    CompletionWake, InteractionMode, LinkedThread, ModelSelection, RuntimeMode, WorkspaceStrategy,
 };
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
@@ -183,6 +184,181 @@ pub struct WorktreeListInput {
     pub limit: Option<u64>,
     pub ref_kind: Option<RefKind>,
     pub include_matching_remote_refs: Option<bool>,
+}
+
+/// `target` of `delegate_task` and `create_threads`: where and on what the new agent runs.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskTarget {
+    pub provider_instance_id: Option<String>,
+    pub driver_kind: Option<String>,
+    pub model: Option<String>,
+    /// `[{id, value}]` or `{id: value}`; `[]` or `{}` clears the inherited options.
+    pub options: Option<Value>,
+    pub environment_id: Option<String>,
+    pub project_id: Option<ProjectId>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TaskRole {
+    Implementation,
+    Research,
+    Review,
+    Design,
+    Test,
+    General,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Isolation {
+    Shared,
+    Worktree,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DelegateMode {
+    Async,
+    Wait,
+}
+
+/// The prompt of `delegate_task` and `create_threads` entries (`OMcp` prompt limit).
+pub const MAX_PROMPT_CHARS: usize = 120_000;
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DelegateTaskWire {
+    pub task: String,
+    pub target: Option<TaskTarget>,
+    pub title: Option<String>,
+    pub role: Option<TaskRole>,
+    pub isolation: Option<Isolation>,
+    pub mode: Option<DelegateMode>,
+    pub timeout_ms: Option<f64>,
+    pub client_request_id: Option<String>,
+    pub runtime_mode: Option<String>,
+    pub interaction_mode: Option<String>,
+}
+
+/// One `delegate_task`, validated and resolved.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DelegateTaskRequest {
+    pub task: String,
+    pub target: Option<TaskTarget>,
+    pub title: Option<String>,
+    pub role: Option<TaskRole>,
+    pub isolation: Isolation,
+    pub client_request_id: Option<String>,
+    /// What the child runs at: requested or the caller's own, never broader than the caller's.
+    pub modes: Modes,
+    /// `always` for `async`; `settled_only` for `wait`, whose blocking call delivers the result.
+    pub completion_wake: CompletionWake,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskStatusInput {
+    pub task_id: NodeId,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskCancelInput {
+    pub task_id: NodeId,
+    /// At most 2000 characters.
+    pub reason: Option<String>,
+    pub client_request_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CreateThreadsWire {
+    pub threads: Vec<ThreadSpecWire>,
+    pub client_request_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ThreadSpecWire {
+    pub prompt: Option<String>,
+    pub title: Option<String>,
+    pub target: Option<TaskTarget>,
+    pub runtime_mode: Option<String>,
+    pub interaction_mode: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadSpec {
+    pub prompt: Option<String>,
+    pub title: Option<String>,
+    pub target: Option<TaskTarget>,
+    /// Resolved against the caller's limits.
+    pub modes: Modes,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateThreadsInput {
+    /// 1 to 20.
+    pub threads: Vec<ThreadSpec>,
+    pub client_request_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeHandoffInput {
+    pub branch: String,
+    pub base_ref: Option<String>,
+    pub start_from_origin: Option<bool>,
+    /// Default true.
+    pub run_setup_script: Option<bool>,
+    pub continuation_prompt: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrganizeAction {
+    Pin,
+    Unpin,
+    Snooze,
+    Unsnooze,
+    Settle,
+    Unsettle,
+    Archive,
+    Unarchive,
+    MarkUnread,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadOrganizeInput {
+    /// `None`: the calling thread.
+    pub thread_id: Option<ThreadId>,
+    pub action: OrganizeAction,
+    /// Required by `snooze`.
+    pub snoozed_until: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateAction {
+    Rename,
+    RegenerateTitle,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadUpdateInput {
+    /// `None`: the calling thread.
+    pub thread_id: Option<ThreadId>,
+    pub action: UpdateAction,
+    /// Required by `rename`.
+    pub title: Option<String>,
+    pub client_request_id: Option<String>,
 }
 
 #[cfg(test)]

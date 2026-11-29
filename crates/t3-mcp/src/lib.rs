@@ -20,6 +20,7 @@ pub mod access;
 pub mod api;
 pub mod caller;
 pub mod clock;
+mod delegate;
 pub mod error;
 pub mod fake;
 pub mod input;
