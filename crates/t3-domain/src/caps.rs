@@ -7,6 +7,8 @@ pub struct Caps {
     pub driver: ProviderDriverKind,
     /// The session a new provider thread of this thread binds to.
     pub provider_session_id: ProviderSessionId,
+    /// Where runs execute when the thread has no worktree: the project's workspace root.
+    pub workspace_root: String,
     pub turns: TurnCaps,
 }
 

@@ -8,6 +8,7 @@
 //! - [`ingest`] turns a [`ProviderInput`] (what a provider adapter reports) into a [`Plan`].
 //! - [`thread_shell`] derives the sidebar row from a projection.
 
+mod build;
 mod caps;
 mod ctx;
 mod decide;
@@ -23,7 +24,7 @@ pub use caps::{Caps, TurnCaps};
 pub use decide::decide;
 pub use effect::{Effect, PendingEffect, TitleKind};
 pub use ids::{IdSource, SequentialIds};
-pub use ingest::{ProviderInput, TurnOutcome, ingest};
+pub use ingest::{ProviderInput, TurnOutcome, TurnStarted, ingest};
 pub use projection::{apply, empty_projection};
 pub use rejection::Rejection;
 pub use shell::thread_shell;
@@ -38,4 +39,15 @@ use t3_protocol::orchestration::DomainEvent;
 pub struct Plan {
     pub events: Vec<DomainEvent>,
     pub effects: Vec<PendingEffect>,
+    /// Effects already waiting in the outbox that this plan makes pointless.
+    pub cancel_unsettled: Option<CancelUnsettled>,
+}
+
+/// `cancelUnsettledEffects`: pending or running outbox rows of these types on the thread are
+/// cancelled in the same transaction.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CancelUnsettled {
+    /// Wire names such as `provider-turn.start`.
+    pub effect_types: Vec<&'static str>,
+    pub reason: String,
 }

@@ -59,6 +59,7 @@ pub fn caps(turns: TurnCaps) -> Caps {
     Caps {
         driver: ProviderDriverKind::from("codex"),
         provider_session_id: ProviderSessionId::from("provider-session:codex:thread-1"),
+        workspace_root: "/work/project-1".to_owned(),
         turns,
     }
 }
@@ -237,4 +238,134 @@ pub fn dispatch_message(id: &str, text: &str, mode: Value) -> Value {
         "attachments": [],
         "dispatchMode": mode,
     })
+}
+
+// --- provider-side builders ------------------------------------------------------------
+
+use t3_domain::{TurnOutcome, TurnStarted};
+use t3_protocol::ids::{self, RunId, ThreadId};
+use t3_protocol::orchestration::{ProviderRef, RuntimeRequest, TurnItem};
+
+pub fn run_id(ordinal: u64) -> RunId {
+    ids::run(&ThreadId::from(THREAD), ordinal)
+}
+
+pub fn native_ref(id: &str) -> ProviderRef {
+    serde_json::from_value(json!({"driver": "codex", "nativeId": id, "strength": "strong"}))
+        .unwrap()
+}
+
+pub fn turn_started(ordinal: u64) -> ProviderInput {
+    let driver = ProviderDriverKind::from("codex");
+    ProviderInput::TurnStarted(TurnStarted {
+        run_id: run_id(ordinal),
+        provider_turn_id: ids::provider_turn(&driver, &format!("turn-{ordinal}")),
+        native_turn_ref: Some(native_ref(&format!("turn-{ordinal}"))),
+        native_thread_ref: Some(native_ref("native-thread-1")),
+        provider_session: None,
+    })
+}
+
+pub fn turn_ended(ordinal: u64, outcome: TurnOutcome) -> ProviderInput {
+    ProviderInput::TurnCompleted {
+        run_id: run_id(ordinal),
+        outcome,
+    }
+}
+
+/// An assistant item as an adapter would report it: ordinal 0, to be numbered by the core.
+pub fn assistant_item(ordinal: u64, native_id: &str, text: &str, streaming: bool) -> ProviderInput {
+    let driver = ProviderDriverKind::from("codex");
+    let run = run_id(ordinal);
+    let item: TurnItem = serde_json::from_value(json!({
+        "id": ids::turn_item_from_provider_item(&driver, native_id),
+        "threadId": THREAD,
+        "runId": run,
+        "nodeId": ids::root_node(&run),
+        "providerThreadId": null,
+        "providerTurnId": ids::provider_turn(&driver, &format!("turn-{ordinal}")),
+        "nativeItemRef": null,
+        "parentItemId": null,
+        "ordinal": 0,
+        "status": if streaming { "running" } else { "completed" },
+        "title": null,
+        "startedAt": "2026-11-27T21:42:06.000Z",
+        "completedAt": null,
+        "updatedAt": "2026-11-27T21:42:06.000Z",
+        "type": "assistant_message",
+        "messageId": ids::message_from_provider_item(&driver, native_id),
+        "text": text,
+        "streaming": streaming,
+    }))
+    .unwrap();
+    ProviderInput::ItemUpdated {
+        run_id: run,
+        item,
+        message: None,
+    }
+}
+
+pub fn capture_landed(ordinal: u64) -> ProviderInput {
+    let scope = ids::checkpoint_scope(&ThreadId::from(THREAD), "root");
+    let checkpoint = serde_json::from_value(json!({
+        "id": ids::checkpoint(&scope, &ordinal.to_string()),
+        "threadId": THREAD,
+        "scopeId": scope,
+        "runId": run_id(ordinal),
+        "nodeId": ids::root_node(&run_id(ordinal)),
+        "parentCheckpointId": ids::checkpoint(&scope, &(ordinal - 1).to_string()),
+        "ordinalWithinScope": ordinal,
+        "appRunOrdinal": ordinal,
+        "ref": "refs/t3/orchestration-v2/checkpoints/x/ordinal/1",
+        "status": "ready",
+        "files": [],
+        "capturedAt": "2026-11-27T21:45:59.006Z",
+    }))
+    .unwrap();
+    ProviderInput::CheckpointCaptured {
+        run_id: run_id(ordinal),
+        checkpoint,
+    }
+}
+
+pub fn approval_opened(ordinal: u64, request: &str, capability: serde_json::Value) -> ProviderInput {
+    let request_id = ids::RuntimeRequestId::from(request);
+    let run = run_id(ordinal);
+    let driver = ProviderDriverKind::from("codex");
+    let request: RuntimeRequest = serde_json::from_value(json!({
+        "id": request_id,
+        "nodeId": ids::approval_node(&request_id),
+        "providerTurnId": ids::provider_turn(&driver, &format!("turn-{ordinal}")),
+        "nativeRequestRef": null,
+        "kind": "command",
+        "status": "pending",
+        "responseCapability": capability,
+        "createdAt": "2026-11-27T21:42:10.000Z",
+        "resolvedAt": null,
+    }))
+    .unwrap();
+    ProviderInput::RuntimeRequestOpened {
+        run_id: run,
+        request,
+        body: serde_json::from_value(json!({
+            "type": "approval_request",
+            "requestId": request_id,
+            "requestKind": "command",
+            "prompt": "rm -rf target",
+        }))
+        .unwrap(),
+    }
+}
+
+pub fn live_capability() -> serde_json::Value {
+    json!({"type": "live", "providerSessionId": "provider-session:codex:thread-1", "supportsFeedback": true})
+}
+
+/// A harness with `m1` dispatched and its turn running.
+pub fn running_thread() -> Harness {
+    let mut h = Harness::with_thread();
+    h.dispatch(dispatch_message("m1", "build it", json!({"type": "start_immediately"})))
+        .unwrap();
+    h.ingest(turn_started(1)).unwrap();
+    h
 }

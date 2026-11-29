@@ -1,20 +1,324 @@
-use t3_protocol::ids::RunId;
-use t3_protocol::orchestration::Command;
+//! The queue: runs created `queued` start one at a time, in delivery order, once nothing is
+//! active (`startNextQueuedRunOnce`, `dispatchQueuedRun*`).
 
-use crate::ctx::Ctx;
+use t3_protocol::ids::{CommandId, RunId};
+use t3_protocol::orchestration::{
+    Command, EventBody, InputIntent, ProviderThread, Run, RunAttemptStatus, RunStatus,
+    ThreadProjection, TurnItem, TurnItemBody, NodeStatus,
+};
+
+use crate::build::user_turn_item;
+use crate::ctx::{Ctx, Meta};
+use crate::effect::Effect;
+use crate::query::{
+    blocking_run, next_queued_run, next_run_ordinal, next_turn_item_ordinal, queued_in_delivery_order,
+};
 use crate::Rejection;
 
-pub(crate) fn start_next_queued(_: &mut Ctx) {}
-pub(super) fn cancel(_: &mut Ctx, _: &RunId) -> Result<(), Rejection> {
-    Err(Rejection::Unsupported("queued-run.cancel".into()))
+/// Starts the head of the queue if the thread is free. Called whenever something that could
+/// have been in the way ends or is released.
+pub(crate) fn start_next_queued(ctx: &mut Ctx) {
+    let thread = &ctx.projection.thread;
+    if thread.archived_at.is_some() || thread.deleted_at.is_some() {
+        return;
+    }
+    if blocking_run(&ctx.projection).is_some() {
+        return;
+    }
+    let Some(run) = next_queued_run(&ctx.projection).cloned() else {
+        return;
+    };
+    start_queued_run(ctx, run);
 }
-pub(super) fn start(_: &mut Ctx, _: &RunId) -> Result<(), Rejection> {
-    Err(Rejection::Unsupported("queued-run.start".into()))
+
+/// Holds every queued run: a failure or a stop leaves waiting work for a person to release.
+pub(crate) fn hold_queue(ctx: &mut Ctx) {
+    let held: Vec<Run> = ctx
+        .projection
+        .runs
+        .iter()
+        .filter(|run| run.status == RunStatus::Queued && run.queue_held != Some(true))
+        .cloned()
+        .collect();
+    for mut run in held {
+        run.queue_held = Some(true);
+        ctx.update_run(run);
+    }
 }
-pub(super) fn edit(_: &mut Ctx, _: &Command) -> Result<(), Rejection> {
-    Err(Rejection::Unsupported("queued-run.edit".into()))
+
+fn release_queue(ctx: &mut Ctx) {
+    let queued: Vec<Run> = ctx
+        .projection
+        .runs
+        .iter()
+        .filter(|run| run.status == RunStatus::Queued)
+        .cloned()
+        .collect();
+    for mut run in queued {
+        run.queue_held = Some(false);
+        ctx.update_run(run);
+    }
 }
-pub(super) fn resume(_: &mut Ctx) -> Result<(), Rejection> {
-    Err(Rejection::Unsupported("queue.resume".into()))
+
+fn start_queued_run(ctx: &mut Ctx, queued: Run) {
+    let now = ctx.now;
+    let Some(message) = ctx
+        .projection
+        .messages
+        .iter()
+        .find(|message| message.id == queued.user_message_id)
+        .cloned()
+    else {
+        return;
+    };
+    let Some(provider_thread) = queued
+        .provider_thread_id
+        .as_ref()
+        .and_then(|id| ctx.projection.provider_threads.iter().find(|pt| &pt.id == id))
+        .cloned()
+    else {
+        return;
+    };
+
+    // A message that named no model runs on the thread's pick as it stands now.
+    let model_selection = if message.follows_thread_selection == Some(true) {
+        ctx.projection.thread.model_selection.clone()
+    } else {
+        queued.model_selection.clone()
+    };
+    // Queued runs move past newer runs that started while they waited, to keep transcript and
+    // checkpoint order.
+    let started_ahead = ctx.projection.runs.iter().any(|run| {
+        run.status != RunStatus::Queued
+            && run.ordinal > queued.ordinal
+            && has_user_item(&ctx.projection, run)
+    });
+    let ordinal = if started_ahead {
+        next_run_ordinal(&ctx.projection)
+    } else {
+        queued.ordinal
+    };
+
+    let mut starting = queued.clone();
+    starting.ordinal = ordinal;
+    starting.status = RunStatus::Starting;
+    starting.queue_position = Some(None);
+    starting.queue_held = None;
+    starting.provider_instance_id = model_selection.instance_id.clone();
+    starting.model_selection = model_selection;
+
+    let bound_thread = ProviderThread {
+        provider_session_id: provider_thread
+            .provider_session_id
+            .clone()
+            .or_else(|| Some(ctx.caps.provider_session_id.clone())),
+        first_run_ordinal: provider_thread.first_run_ordinal.or(Some(ordinal)),
+        last_run_ordinal: Some(ordinal),
+        updated_at: now,
+        ..provider_thread
+    };
+    let item_ordinal = next_turn_item_ordinal(&ctx.projection, &starting);
+    let item = user_turn_item(
+        &message,
+        &starting,
+        Some(bound_thread.id.clone()),
+        InputIntent::QueuedTurn,
+        item_ordinal,
+        now,
+    );
+    let meta = Meta::run(&starting);
+    ctx.emit(
+        Meta {
+            provider_instance_id: Some(starting.provider_instance_id.clone()),
+            driver: Some(ctx.caps.driver.clone()),
+            ..Meta::default()
+        },
+        EventBody::ProviderThreadUpdated(Box::new(bound_thread)),
+    );
+    ctx.emit(meta.clone(), EventBody::TurnItemUpdated(item));
+    ctx.emit(meta, EventBody::RunUpdated(Box::new(starting.clone())));
+
+    let command_id = ctx
+        .command_id()
+        .cloned()
+        .unwrap_or_else(|| CommandId::new(format!("command:system:start-queued:{}", starting.id)));
+    ctx.enqueue_as(
+        Some(command_id.clone()),
+        super::message::provider_turn_start_id(&command_id, &starting.id),
+        Effect::ProviderTurnStart { run_id: starting.id },
+    );
 }
-pub(super) fn cancel_all_queued(_: &mut Ctx) {}
+
+fn has_user_item(projection: &ThreadProjection, run: &Run) -> bool {
+    projection.turn_items.iter().filter_map(TurnItem::known).any(|item| {
+        item.run_id.as_ref() == Some(&run.id)
+            && matches!(item.body, TurnItemBody::UserMessage(_) | TurnItemBody::Notification(_))
+    })
+}
+
+fn require_active_thread(ctx: &Ctx) -> Result<(), Rejection> {
+    let thread = &ctx.projection.thread;
+    if thread.archived_at.is_some() || thread.deleted_at.is_some() {
+        return Err(Rejection::ThreadNotActive(thread.id.clone()));
+    }
+    Ok(())
+}
+
+fn queued_run(ctx: &Ctx, run_id: &RunId) -> Result<Run, Rejection> {
+    ctx.projection
+        .runs
+        .iter()
+        .find(|run| &run.id == run_id && run.status == RunStatus::Queued)
+        .cloned()
+        .ok_or_else(|| Rejection::RunNotQueued(run_id.clone()))
+}
+
+/// A queued run that never ran ends `cancelled`, with its attempt and root node
+/// (`queuedRunCancellationEvents`).
+fn cancel_queued_run(ctx: &mut Ctx, run: Run) {
+    let now = ctx.now;
+    let meta = Meta::run(&run);
+    let attempt = run
+        .active_attempt_id
+        .as_ref()
+        .and_then(|id| ctx.projection.attempts.iter().find(|a| &a.id == id))
+        .cloned();
+    let node = run
+        .root_node_id
+        .as_ref()
+        .and_then(|id| ctx.projection.nodes.iter().find(|n| &n.id == id))
+        .cloned();
+    let mut cancelled = run;
+    cancelled.status = RunStatus::Cancelled;
+    cancelled.queue_position = Some(None);
+    cancelled.completed_at = Some(now);
+    ctx.emit(meta.clone(), EventBody::RunUpdated(Box::new(cancelled)));
+    if let (Some(mut attempt), Some(_)) = (attempt, &node) {
+        attempt.status = RunAttemptStatus::Cancelled;
+        attempt.completed_at = Some(now);
+        ctx.emit(meta.clone(), EventBody::RunAttemptUpdated(attempt));
+    }
+    if let Some(mut node) = node {
+        node.status = NodeStatus::Cancelled;
+        node.completed_at = Some(now);
+        ctx.emit(meta, EventBody::NodeUpdated(node));
+    }
+}
+
+pub(super) fn cancel(ctx: &mut Ctx, run_id: &RunId) -> Result<(), Rejection> {
+    let run = queued_run(ctx, run_id)?;
+    cancel_queued_run(ctx, run);
+    Ok(())
+}
+
+pub(crate) fn cancel_all_queued(ctx: &mut Ctx) {
+    let queued: Vec<Run> = queued_in_delivery_order(&ctx.projection)
+        .into_iter()
+        .cloned()
+        .collect();
+    for run in queued {
+        cancel_queued_run(ctx, run);
+    }
+}
+
+/// `queued-run.start`: send one queued message now, while the thread is stopped.
+pub(super) fn start(ctx: &mut Ctx, run_id: &RunId) -> Result<(), Rejection> {
+    require_active_thread(ctx)?;
+    let selected = ctx
+        .projection
+        .runs
+        .iter()
+        .find(|run| &run.id == run_id && run.status == RunStatus::Queued)
+        .cloned();
+    let automatic = selected.as_ref().is_none_or(|run| {
+        ctx.projection
+            .messages
+            .iter()
+            .find(|message| message.id == run.user_message_id)
+            .is_none_or(|message| {
+                message.delegated_completion.is_some() || message.notification.is_some()
+            })
+    });
+    if automatic || blocking_run(&ctx.projection).is_some() {
+        return Err(Rejection::Invalid(
+            "A queued user message can only be sent now while the thread is stopped.".into(),
+        ));
+    }
+    release_queue(ctx);
+    let selected = queued_run(ctx, run_id)?;
+    start_queued_run(ctx, selected);
+    Ok(())
+}
+
+/// `queue.resume`: release every hold and start the head of the queue.
+pub(super) fn resume(ctx: &mut Ctx) -> Result<(), Rejection> {
+    require_active_thread(ctx)?;
+    let any_queued = ctx
+        .projection
+        .runs
+        .iter()
+        .any(|run| run.status == RunStatus::Queued);
+    if any_queued {
+        release_queue(ctx);
+    } else {
+        // The command still needs an event to commit and to reply with a sequence.
+        let now = ctx.now;
+        ctx.mutate_thread(
+            t3_protocol::orchestration::ThreadChange::MetadataUpdated,
+            |thread| thread.updated_at = now,
+        );
+    }
+    start_next_queued(ctx);
+    Ok(())
+}
+
+pub(super) fn edit(ctx: &mut Ctx, command: &Command) -> Result<(), Rejection> {
+    let Command::QueuedRunEdit {
+        run_id,
+        text,
+        attachments,
+        context,
+        model_selection,
+        ..
+    } = command
+    else {
+        unreachable!("edit is called for queued-run.edit");
+    };
+    if text.trim().is_empty() {
+        return Err(Rejection::Invalid(format!(
+            "Queued run {run_id} cannot be edited to an empty message."
+        )));
+    }
+    let run = queued_run(ctx, run_id)?;
+    if model_selection
+        .as_ref()
+        .is_some_and(|selection| selection.instance_id != run.provider_instance_id)
+    {
+        return Err(Rejection::Unsupported("moving a queued run to another provider".into()));
+    }
+    let now = ctx.now;
+    let meta = Meta::run(&run);
+    if let Some(mut message) = ctx
+        .projection
+        .messages
+        .iter()
+        .find(|message| message.id == run.user_message_id)
+        .cloned()
+    {
+        message.text = text.clone();
+        if let Some(attachments) = attachments {
+            message.attachments = attachments.clone();
+        }
+        if let Some(context) = context {
+            message.context = Some(context.clone());
+        }
+        message.updated_at = now;
+        ctx.emit(meta.clone(), EventBody::MessageUpdated(Box::new(message)));
+    }
+    if let Some(selection) = model_selection {
+        let mut edited = run;
+        edited.model_selection = selection.clone();
+        ctx.emit(meta, EventBody::RunUpdated(Box::new(edited)));
+    }
+    Ok(())
+}

@@ -15,7 +15,8 @@ use t3_protocol::time::Timestamp;
 use crate::ctx::{Ctx, Origin};
 use crate::{Caps, IdSource, Plan, Rejection};
 
-pub(crate) use queue::start_next_queued;
+pub(crate) use message::status_name;
+pub(crate) use queue::{hold_queue, start_next_queued};
 
 /// Decides one command against the thread it names.
 ///

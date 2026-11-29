@@ -13,7 +13,7 @@ use t3_protocol::time::Timestamp;
 use crate::effect::{Effect, PendingEffect};
 use crate::ids::IdSource;
 use crate::projection::apply;
-use crate::{Caps, Plan};
+use crate::{Caps, CancelUnsettled, Plan};
 
 /// Who caused the events: a command, or a provider adapter (no command, no receipt).
 #[derive(Clone, Debug)]
@@ -67,6 +67,7 @@ pub(crate) struct Ctx<'a> {
     ids: &'a mut dyn IdSource,
     events: Vec<DomainEvent>,
     effects: Vec<PendingEffect>,
+    cancel_unsettled: Option<CancelUnsettled>,
 }
 
 impl<'a> Ctx<'a> {
@@ -85,6 +86,7 @@ impl<'a> Ctx<'a> {
             ids,
             events: vec![],
             effects: vec![],
+            cancel_unsettled: None,
         }
     }
 
@@ -139,11 +141,22 @@ impl<'a> Ctx<'a> {
     }
 
     pub fn enqueue(&mut self, id: String, request: Effect) {
+        self.enqueue_as(self.command_id().cloned(), id, request);
+    }
+
+    pub fn enqueue_as(&mut self, command_id: Option<CommandId>, id: String, request: Effect) {
         self.effects.push(PendingEffect {
             id,
-            command_id: self.command_id().cloned(),
+            command_id,
             thread_id: self.projection.thread.id.clone(),
             request,
+        });
+    }
+
+    pub fn cancel_unsettled(&mut self, effect_types: Vec<&'static str>, reason: String) {
+        self.cancel_unsettled = Some(CancelUnsettled {
+            effect_types,
+            reason,
         });
     }
 
@@ -151,6 +164,7 @@ impl<'a> Ctx<'a> {
         Plan {
             events: self.events,
             effects: self.effects,
+            cancel_unsettled: self.cancel_unsettled,
         }
     }
 }
