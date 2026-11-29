@@ -37,7 +37,9 @@ impl<T> Observable<T> {
 
     /// Reads the current value. Do not hold the guard across an `.await`.
     pub fn read(&self) -> RwLockReadGuard<'_, T> {
-        self.value.read().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.value
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Mutates the value and notifies subscribers. `f` returns whether anything changed; a

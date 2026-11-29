@@ -144,8 +144,12 @@ impl EnvironmentClient {
     }
 
     /// `orchestration.dispatchCommand`: returns the commit sequence.
-    pub async fn dispatch(&self, command: &Command) -> Result<DispatchCommandResult, MutationError> {
-        let payload = serde_json::to_value(command).map_err(|e| MutationError::Decode(e.to_string()))?;
+    pub async fn dispatch(
+        &self,
+        command: &Command,
+    ) -> Result<DispatchCommandResult, MutationError> {
+        let payload =
+            serde_json::to_value(command).map_err(|e| MutationError::Decode(e.to_string()))?;
         let value = self.call("orchestration.dispatchCommand", payload).await?;
         serde_json::from_value(value).map_err(|e| MutationError::Decode(e.to_string()))
     }
@@ -158,24 +162,17 @@ impl EnvironmentClient {
 
     /// Any unary method on the current session. Fails fast when not connected.
     pub async fn call(&self, tag: &str, payload: Value) -> Result<Value, MutationError> {
-        let session: RpcSession = self
-            .supervisor
-            .session()
-            .borrow()
-            .clone()
-            .filter(|session| !session.is_closed())
-            .ok_or(MutationError::NotConnected)?;
+        let session = self.session().ok_or(MutationError::NotConnected)?;
         Ok(session.call(tag, payload).await?)
     }
 
-    /// The current ready session, for raw calls and tests.
-    #[doc(hidden)]
-    pub fn supervisor_session_for_tests(&self) -> RpcSession {
+    /// The current session, if one is ready (for calls this API does not wrap).
+    pub fn session(&self) -> Option<RpcSession> {
         self.supervisor
             .session()
             .borrow()
             .clone()
-            .expect("a ready session")
+            .filter(|session| !session.is_closed())
     }
 
     /// Retry now (leaves backoff and `AuthFailed`).

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use futures::stream;
 use serde_json::{Value, json};
-use support::{TestServer, registry, trace_frames, wait_for};
+use support::{TestServer, reconnected, registry, trace_frames, wait_for};
 use t3_client::environment::MutationError;
 use t3_client::pairing::{ClientIdentity, PairingTarget};
 use t3_client::shell::SyncStatus;
@@ -18,7 +18,10 @@ use t3_server::rpc::{Registry, RpcResult};
 
 const LONG_STREAM_ITEMS: u64 = 100;
 
-async fn pair_into(registry: &t3_client::registry::EnvironmentRegistry, server: &TestServer) -> Arc<t3_client::environment::EnvironmentClient> {
+async fn pair_into(
+    registry: &t3_client::registry::EnvironmentRegistry,
+    server: &TestServer,
+) -> Arc<t3_client::environment::EnvironmentClient> {
     let target =
         PairingTarget::from_host_and_code(&server.addr.to_string(), &server.pairing_code())
             .unwrap();
@@ -44,24 +47,20 @@ async fn pairs_connects_and_the_shell_subscription_receives_the_snapshot() {
 }
 
 #[tokio::test]
-async fn the_supervisor_reconnects_after_the_server_restarts_and_the_shell_resumes_with_its_cursor() {
-    let seen: Arc<Mutex<Vec<Value>>> = Arc::default();
+async fn the_supervisor_reconnects_after_the_server_restarts_and_the_shell_resumes_with_its_cursor()
+{
     let mut server = TestServer::start().await;
     let registry = registry();
     let client = pair_into(&registry, &server).await;
     wait_for(client.shell(), |s| s.status == SyncStatus::Live).await;
 
+    let old = client.session().unwrap();
     server.restart(|_| {}).await;
-    wait_for(client.connection_state(), |s| {
-        !matches!(s, ConnectionState::Ready)
-    })
-    .await;
     // The restarted server keeps its auth database, so the same token works again.
-    wait_for(client.connection_state(), |s| *s == ConnectionState::Ready).await;
+    reconnected(&client, &old).await;
     wait_for(client.shell(), |s| s.status == SyncStatus::Live).await;
     // The stub answers `afterSequence: 0` with an empty replay, so the state kept its cursor.
     assert_eq!(client.shell().get().cursor, Some(0));
-    drop(seen);
 }
 
 /// Registers thread subscription and command handlers, recording every payload received.
@@ -138,7 +137,14 @@ async fn thread_subscription_projects_events_and_resumes_after_a_reconnect() {
     })
     .await;
     assert_eq!(
-        thread.state().read().projection.as_ref().unwrap().runtime_requests.len(),
+        thread
+            .state()
+            .read()
+            .projection
+            .as_ref()
+            .unwrap()
+            .runtime_requests
+            .len(),
         1,
         "the event was applied to the snapshot"
     );
@@ -153,9 +159,12 @@ async fn thread_subscription_projects_events_and_resumes_after_a_reconnect() {
     assert_eq!(seen.lock().unwrap().len(), 1);
     drop(again);
 
+    let old = client.session().unwrap();
     let extend_seen = seen.clone();
-    server.restart(move |r| orchestration(r, extend_seen.clone())).await;
-    wait_for(thread.state(), |s| s.status == SyncStatus::Disconnected).await;
+    server
+        .restart(move |r| orchestration(r, extend_seen.clone()))
+        .await;
+    reconnected(&client, &old).await;
     wait_for(thread.state(), |s| s.status == SyncStatus::Live).await;
 
     let resumed = seen.lock().unwrap().last().cloned().unwrap();
@@ -166,7 +175,14 @@ async fn thread_subscription_projects_events_and_resumes_after_a_reconnect() {
     );
     // Data survived the reconnect.
     assert_eq!(
-        thread.state().read().projection.as_ref().unwrap().runtime_requests.len(),
+        thread
+            .state()
+            .read()
+            .projection
+            .as_ref()
+            .unwrap()
+            .runtime_requests
+            .len(),
         1
     );
 }
@@ -192,19 +208,38 @@ async fn mutations_report_typed_rejections_and_are_not_replayed_across_reconnect
         only_if_unused: None,
     };
     let error = client.dispatch(&delete).await.unwrap_err();
-    assert!(matches!(&error, MutationError::Rejected { message, .. } if message == "nope"), "{error:?}");
+    assert!(
+        matches!(&error, MutationError::Rejected { message, .. } if message == "nope"),
+        "{error:?}"
+    );
 
     // While the server is down the client does not queue commands for later.
+    let old = client.session().unwrap();
     server.server.take().unwrap().shutdown().await;
     wait_for(client.connection_state(), |s| *s != ConnectionState::Ready).await;
-    assert_eq!(client.dispatch(&archive).await.unwrap_err(), MutationError::NotConnected);
-    let before = seen.lock().unwrap().iter().filter(|(k, _)| k == "dispatchCommand").count();
+    assert_eq!(
+        client.dispatch(&archive).await.unwrap_err(),
+        MutationError::NotConnected
+    );
+    let before = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(k, _)| k == "dispatchCommand")
+        .count();
 
     let extend_seen = seen.clone();
-    server.restart(move |r| orchestration(r, extend_seen.clone())).await;
-    wait_for(client.connection_state(), |s| *s == ConnectionState::Ready).await;
+    server
+        .restart(move |r| orchestration(r, extend_seen.clone()))
+        .await;
+    reconnected(&client, &old).await;
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    let after = seen.lock().unwrap().iter().filter(|(k, _)| k == "dispatchCommand").count();
+    let after = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(k, _)| k == "dispatchCommand")
+        .count();
     assert_eq!(before, after, "no command was replayed after reconnecting");
 }
 
@@ -231,7 +266,7 @@ async fn a_long_stream_is_fully_delivered_because_every_chunk_is_acked() {
     let registry = registry();
     let client = pair_into(&registry, &server).await;
     wait_for(client.connection_state(), |s| *s == ConnectionState::Ready).await;
-    let session = client.supervisor_session_for_tests();
+    let session = client.session().unwrap();
     let mut stream = session.stream("test.longStream", json!({}));
     let mut count = 0;
     while let Some(item) = tokio::time::timeout(std::time::Duration::from_secs(10), stream.next())
@@ -258,7 +293,10 @@ async fn a_revoked_token_lands_in_auth_failed_until_new_credentials_arrive() {
     client.set_record(record.clone());
     let mut server = server;
     server.restart(|_| {}).await;
-    wait_for(client.connection_state(), |s| matches!(s, ConnectionState::AuthFailed { .. })).await;
+    wait_for(client.connection_state(), |s| {
+        matches!(s, ConnectionState::AuthFailed { .. })
+    })
+    .await;
 
     // Re-pairing (here: restoring a good token) recovers without an explicit wake.
     record.token = good;

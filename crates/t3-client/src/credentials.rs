@@ -71,7 +71,13 @@ impl FileCredentialStore {
         // Environment ids are opaque strings; keep the file name safe.
         let name: String = environment_id
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .collect();
         self.dir.join(format!("{name}.json"))
     }
@@ -93,7 +99,9 @@ impl CredentialStore for FileCredentialStore {
             match serde_json::from_slice(&std::fs::read(&path)?) {
                 Ok(record) => records.push(record),
                 // A corrupt record must not hide the others.
-                Err(error) => tracing::warn!(path = %path.display(), %error, "skipping unreadable credential record"),
+                Err(error) => {
+                    tracing::warn!(path = %path.display(), %error, "skipping unreadable credential record")
+                }
             }
         }
         records.sort_by(|a: &EnvironmentRecord, b| a.environment_id.cmp(&b.environment_id));
@@ -114,7 +122,10 @@ impl CredentialStore for FileCredentialStore {
         std::fs::create_dir_all(&self.dir)?;
         let path = self.path(&record.environment_id);
         let tmp = path.with_extension("json.tmp");
-        write_private(&tmp, &serde_json::to_vec_pretty(record).map_err(std::io::Error::other)?)?;
+        write_private(
+            &tmp,
+            &serde_json::to_vec_pretty(record).map_err(std::io::Error::other)?,
+        )?;
         std::fs::rename(tmp, path)
     }
 

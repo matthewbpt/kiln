@@ -27,7 +27,7 @@ pub fn apply_thread_event(projection: &mut ThreadProjection, event: &DomainEvent
         )
     );
     if bumps_updated_at {
-        projection.updated_at = event.occurred_at.clone();
+        projection.updated_at = event.occurred_at;
     }
     match &event.body {
         EventBody::ThreadCreated(thread) => projection.thread = (**thread).clone(),
@@ -39,7 +39,7 @@ pub fn apply_thread_event(projection: &mut ThreadProjection, event: &DomainEvent
                     | ThreadChange::PullRequestSynced
                     | ThreadChange::IssueSynced
             ) {
-                projection.updated_at = thread.updated_at.clone();
+                projection.updated_at = thread.updated_at;
             }
         }
         EventBody::RunCreated(run) | EventBody::RunUpdated(run) => {
@@ -53,13 +53,21 @@ pub fn apply_thread_event(projection: &mut ThreadProjection, event: &DomainEvent
             upsert(&mut projection.runs, run, |r| &r.id);
         }
         EventBody::RunBackgroundWorkCancelled(cancelled) => {
-            if let Some(run) = projection.runs.iter_mut().find(|r| r.id == cancelled.run_id) {
+            if let Some(run) = projection
+                .runs
+                .iter_mut()
+                .find(|r| r.id == cancelled.run_id)
+            {
                 run.restart_cancelled_background_work =
                     Some(cancelled.restart_cancelled_background_work.clone());
             }
         }
         EventBody::RunOutputSubmitted(submitted) => {
-            if let Some(run) = projection.runs.iter_mut().find(|r| r.id == submitted.run_id) {
+            if let Some(run) = projection
+                .runs
+                .iter_mut()
+                .find(|r| r.id == submitted.run_id)
+            {
                 run.output = Some(submitted.output.clone());
             }
         }
@@ -70,8 +78,13 @@ pub fn apply_thread_event(projection: &mut ThreadProjection, event: &DomainEvent
         EventBody::SubagentUpdated(subagent) => {
             upsert(&mut projection.subagents, (**subagent).clone(), |s| &s.id);
         }
-        EventBody::ProviderSessionAttached(session) | EventBody::ProviderSessionUpdated(session) => {
-            upsert(&mut projection.provider_sessions, (**session).clone(), |s| &s.id);
+        EventBody::ProviderSessionAttached(session)
+        | EventBody::ProviderSessionUpdated(session) => {
+            upsert(
+                &mut projection.provider_sessions,
+                (**session).clone(),
+                |s| &s.id,
+            );
         }
         EventBody::ProviderSessionDetached(detached) => projection
             .provider_sessions
@@ -110,11 +123,17 @@ pub fn apply_thread_event(projection: &mut ThreadProjection, event: &DomainEvent
             upsert(&mut projection.checkpoints, checkpoint.clone(), |c| &c.id);
         }
         EventBody::ContextHandoffUpdated(handoff) => {
-            upsert(&mut projection.context_handoffs, (**handoff).clone(), |h| &h.id);
+            upsert(&mut projection.context_handoffs, (**handoff).clone(), |h| {
+                &h.id
+            });
         }
         EventBody::ContextTransferCreated(transfer)
         | EventBody::ContextTransferUpdated(transfer) => {
-            upsert(&mut projection.context_transfers, (**transfer).clone(), |t| &t.id);
+            upsert(
+                &mut projection.context_transfers,
+                (**transfer).clone(),
+                |t| &t.id,
+            );
         }
         // Nothing to show: rollback requests, visit bookkeeping, PR link edits (kept raw) and
         // event types from a newer server. The caller still advances its cursor.
@@ -126,7 +145,10 @@ pub fn apply_thread_event(projection: &mut ThreadProjection, event: &DomainEvent
 }
 
 fn upsert<T, K: PartialEq>(items: &mut Vec<T>, item: T, key: impl Fn(&T) -> &K) {
-    match items.iter().position(|existing| key(existing) == key(&item)) {
+    match items
+        .iter()
+        .position(|existing| key(existing) == key(&item))
+    {
         Some(index) => items[index] = item,
         None => items.push(item),
     }
@@ -149,9 +171,7 @@ fn apply_turn_item(projection: &mut ThreadProjection, item: &TurnItem) {
     }
 
     let rows = &mut projection.visible_turn_items;
-    let existing = rows
-        .iter()
-        .rposition(|row| row.source_item_id == known.id);
+    let existing = rows.iter().rposition(|row| row.source_item_id == known.id);
     if let Some(index) = existing
         && let Some(previous) = rows[index].item.known()
         && rows[index].visibility == TurnItemVisibility::Local
@@ -224,7 +244,10 @@ mod tests {
         let mut event = json!({
             "id": "event-x", "threadId": "thread-v2", "occurredAt": "2026-06-20T00:00:05.000Z",
         });
-        event.as_object_mut().unwrap().extend(body.as_object().unwrap().clone());
+        event
+            .as_object_mut()
+            .unwrap()
+            .extend(body.as_object().unwrap().clone());
         serde_json::from_value(event).unwrap()
     }
 
@@ -257,7 +280,10 @@ mod tests {
     fn unknown_event_types_are_skipped() {
         let mut projection = base_projection();
         let before_items = projection.turn_items.clone();
-        apply_thread_event(&mut projection, &event(json!({"type": "future.thing", "payload": {"a": 1}})));
+        apply_thread_event(
+            &mut projection,
+            &event(json!({"type": "future.thing", "payload": {"a": 1}})),
+        );
         assert_eq!(projection.turn_items, before_items);
     }
 
@@ -276,7 +302,9 @@ mod tests {
             .visible_turn_items
             .iter()
             .map(|row| match row.item.known().map(|k| &k.body) {
-                Some(t3_protocol::orchestration::TurnItemBody::AssistantMessage(m)) => m.text.clone(),
+                Some(t3_protocol::orchestration::TurnItemBody::AssistantMessage(m)) => {
+                    m.text.clone()
+                }
                 other => format!("{other:?}"),
             })
             .collect()
@@ -288,19 +316,27 @@ mod tests {
         for (id, ordinal, text) in [("b", 2, "second"), ("a", 1, "first"), ("b", 2, "second!")] {
             apply_thread_event(
                 &mut projection,
-                &event(json!({"type": "turn-item.updated", "payload": assistant_item(id, ordinal, text)})),
+                &event(
+                    json!({"type": "turn-item.updated", "payload": assistant_item(id, ordinal, text)}),
+                ),
             );
         }
         assert_eq!(texts(&projection), vec!["first", "second!"]);
         assert_eq!(projection.turn_items.len(), 2);
         assert_eq!(
-            projection.visible_turn_items.iter().map(|r| r.position).collect::<Vec<_>>(),
+            projection
+                .visible_turn_items
+                .iter()
+                .map(|r| r.position)
+                .collect::<Vec<_>>(),
             vec![0, 1]
         );
         // A reordered item moves.
         apply_thread_event(
             &mut projection,
-            &event(json!({"type": "turn-item.updated", "payload": assistant_item("a", 3, "first, later")})),
+            &event(
+                json!({"type": "turn-item.updated", "payload": assistant_item("a", 3, "first, later")}),
+            ),
         );
         assert_eq!(texts(&projection), vec!["second!", "first, later"]);
     }
@@ -308,11 +344,14 @@ mod tests {
     #[test]
     fn unknown_turn_item_types_do_not_break_the_timeline() {
         let mut projection = base_projection();
-        let item: TurnItem = serde_json::from_value(json!({"type": "future_item", "id": "z"})).unwrap();
+        let item: TurnItem =
+            serde_json::from_value(json!({"type": "future_item", "id": "z"})).unwrap();
         assert!(item.known().is_none());
         apply_thread_event(
             &mut projection,
-            &event(json!({"type": "turn-item.updated", "payload": {"type": "future_item", "id": "z"}})),
+            &event(
+                json!({"type": "turn-item.updated", "payload": {"type": "future_item", "id": "z"}}),
+            ),
         );
         assert!(projection.visible_turn_items.is_empty());
     }

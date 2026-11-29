@@ -85,10 +85,15 @@ impl PairingTarget {
         } else {
             let bare = host.split(['/', '?', '#']).next().unwrap_or(host);
             let hostname = bare.rsplit_once(':').map_or(bare, |(name, port)| {
-                if port.chars().all(|c| c.is_ascii_digit()) { name } else { bare }
+                if port.chars().all(|c| c.is_ascii_digit()) {
+                    name
+                } else {
+                    bare
+                }
             });
             let hostname = hostname.trim_matches(['[', ']']);
-            let scheme = if hostname.parse::<std::net::IpAddr>().is_ok() || hostname == "localhost" {
+            let scheme = if hostname.parse::<std::net::IpAddr>().is_ok() || hostname == "localhost"
+            {
                 "http"
             } else {
                 "https"
@@ -161,7 +166,7 @@ pub async fn pair(
     target: &PairingTarget,
     identity: &ClientIdentity,
 ) -> Result<EnvironmentRecord, PairingError> {
-    let base = base_url(&target.base_url.to_string());
+    let base = base_url(target.base_url.as_ref());
     let descriptor = fetch_descriptor(http, &base).await?;
     check_descriptor(&descriptor).map_err(|error| PairingError::Incompatible(error.to_string()))?;
 
@@ -209,7 +214,10 @@ async fn fetch_descriptor(
     base: &str,
 ) -> Result<ExecutionEnvironmentDescriptor, PairingError> {
     let response = http
-        .get(format!("{base}{}", WELL_KNOWN_ENVIRONMENT_PATH.trim_start_matches('/')))
+        .get(format!(
+            "{base}{}",
+            WELL_KNOWN_ENVIRONMENT_PATH.trim_start_matches('/')
+        ))
         .send()
         .await
         .map_err(|error| PairingError::Network(error.to_string()))?;
@@ -291,7 +299,13 @@ mod tests {
 
     #[test]
     fn rejects_links_without_a_code_or_with_other_schemes() {
-        for bad in ["", "not a url", "https://h.example/pair", "ftp://h.example/#token=ABC", "t3code://pair"] {
+        for bad in [
+            "",
+            "not a url",
+            "https://h.example/pair",
+            "ftp://h.example/#token=ABC",
+            "t3code://pair",
+        ] {
             assert!(
                 matches!(PairingTarget::parse(bad), Err(PairingError::InvalidLink(_))),
                 "{bad}"
@@ -306,7 +320,10 @@ mod tests {
             ("localhost:3774", "http://localhost:3774/"),
             ("[::1]:3774", "http://[::1]:3774/"),
             ("box.tailnet.ts.net", "https://box.tailnet.ts.net/"),
-            ("box.tailnet.ts.net:3773", "https://box.tailnet.ts.net:3773/"),
+            (
+                "box.tailnet.ts.net:3773",
+                "https://box.tailnet.ts.net:3773/",
+            ),
             ("http://box.local:3773/some/path", "http://box.local:3773/"),
         ];
         for (host, expected) in cases {

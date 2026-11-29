@@ -12,13 +12,13 @@ use t3_client::pairing::{ClientIdentity, PairingError, PairingTarget, pair};
 async fn pairs_with_a_code_then_connects_and_reaches_ready() {
     let server = TestServer::start().await;
     let http = reqwest::Client::new();
-    let target = PairingTarget::from_host_and_code(
-        &server.addr.to_string(),
-        &server.pairing_code(),
-    )
-    .unwrap();
+    let target =
+        PairingTarget::from_host_and_code(&server.addr.to_string(), &server.pairing_code())
+            .unwrap();
 
-    let record = pair(&http, &target, &ClientIdentity::default()).await.unwrap();
+    let record = pair(&http, &target, &ClientIdentity::default())
+        .await
+        .unwrap();
     assert_eq!(record.base_url, server.base_url());
     assert!(!record.token.is_empty());
     assert!(!record.environment_id.is_empty());
@@ -62,11 +62,16 @@ async fn a_used_pairing_code_is_rejected() {
     let code = server.pairing_code();
     let target = PairingTarget::from_host_and_code(&server.addr.to_string(), &code).unwrap();
     let http = reqwest::Client::new();
-    pair(&http, &target, &ClientIdentity::default()).await.unwrap();
+    pair(&http, &target, &ClientIdentity::default())
+        .await
+        .unwrap();
     let error = pair(&http, &target, &ClientIdentity::default())
         .await
         .unwrap_err();
-    assert!(matches!(error, PairingError::Rejected { status: 401, .. }), "{error:?}");
+    assert!(
+        matches!(error, PairingError::Rejected { status: 401, .. }),
+        "{error:?}"
+    );
 }
 
 #[tokio::test]
@@ -76,7 +81,9 @@ async fn a_bad_token_is_an_auth_failure_not_a_network_error() {
         PairingTarget::from_host_and_code(&server.addr.to_string(), &server.pairing_code())
             .unwrap();
     let http = reqwest::Client::new();
-    let mut record = pair(&http, &target, &ClientIdentity::default()).await.unwrap();
+    let mut record = pair(&http, &target, &ClientIdentity::default())
+        .await
+        .unwrap();
     record.token = "not-a-token".into();
     let error = WsConnector::new(http)
         .connect(&record, &Observable::new(None))
@@ -100,5 +107,8 @@ async fn a_different_environment_at_the_address_is_refused() {
         .await
         .err()
         .unwrap();
-    assert!(matches!(error, ConnectError::EnvironmentMismatch { .. }), "{error:?}");
+    assert!(
+        matches!(error, ConnectError::EnvironmentMismatch { .. }),
+        "{error:?}"
+    );
 }

@@ -127,6 +127,9 @@ mod tests {
         assert_eq!(input.request_completion_marker, Some(true));
         // This client never opts into compact wire forms it cannot expand.
         assert_eq!(input.accept_compact_ids, None);
-        assert!(state.projection.is_some(), "stale data stays while disconnected");
+        assert!(
+            state.projection.is_some(),
+            "stale data stays while disconnected"
+        );
     }
 }

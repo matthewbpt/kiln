@@ -120,7 +120,10 @@ pub fn registry() -> EnvironmentRegistry {
 }
 
 /// Waits until `predicate` holds for the observable's value.
-pub async fn wait_for<T>(observable: &Observable<T>, predicate: impl Fn(&T) -> bool) {
+pub async fn wait_for<T: std::fmt::Debug>(
+    observable: &Observable<T>,
+    predicate: impl Fn(&T) -> bool,
+) {
     let mut subscription = observable.subscribe();
     let wait = async {
         loop {
@@ -132,8 +135,15 @@ pub async fn wait_for<T>(observable: &Observable<T>, predicate: impl Fn(&T) -> b
             }
         }
     };
-    if tokio::time::timeout(Duration::from_secs(10), wait).await.is_err() {
-        panic!("timed out waiting for a condition");
+    if tokio::time::timeout(Duration::from_secs(10), wait)
+        .await
+        .is_err()
+    {
+        let value = format!("{:?}", *observable.read());
+        panic!(
+            "timed out waiting for a condition; last value: {}",
+            &value[..value.len().min(1500)]
+        );
     }
 }
 
@@ -148,4 +158,31 @@ pub fn trace_frames() -> Vec<Value> {
         .into_iter()
         .map(|entry| entry["frame"].clone())
         .collect()
+}
+
+/// Waits until the client has dropped `old` and is ready on a new session.
+pub async fn reconnected(
+    client: &t3_client::environment::EnvironmentClient,
+    old: &t3_client::session::RpcSession,
+) {
+    let wait = async {
+        loop {
+            if old.is_closed()
+                && client.connection_state().get() == t3_client::supervisor::ConnectionState::Ready
+                && client.session().is_some()
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    if tokio::time::timeout(Duration::from_secs(60), wait)
+        .await
+        .is_err()
+    {
+        panic!(
+            "never reconnected; state {:?}",
+            client.connection_state().get()
+        );
+    }
 }

@@ -19,7 +19,9 @@ use crate::session::RpcSession;
 pub enum ConnectionState {
     /// Not running (stopped).
     Offline,
-    Connecting { attempt: u32 },
+    Connecting {
+        attempt: u32,
+    },
     /// A session is up and its first config snapshot arrived.
     Ready,
     /// Waiting to retry after a failure or a lost session.
@@ -29,7 +31,9 @@ pub enum ConnectionState {
         error: String,
     },
     /// The token was refused. Nothing retries until [`Supervisor::wake`] or new credentials.
-    AuthFailed { error: String },
+    AuthFailed {
+        error: String,
+    },
 }
 
 /// Retry timing. Defaults are the TS client's.
@@ -431,8 +435,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn auth_failure_waits_for_an_explicit_wakeup() {
-        let connector =
-            FakeConnector::new(vec![Err(ConnectError::Auth("revoked".into())), Ok(())]);
+        let connector = FakeConnector::new(vec![Err(ConnectError::Auth("revoked".into())), Ok(())]);
         let supervisor = Supervisor::spawn(record(), connector.clone(), policy());
         settle().await;
         assert!(matches!(
@@ -451,8 +454,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn new_credentials_end_an_auth_failure() {
-        let connector =
-            FakeConnector::new(vec![Err(ConnectError::Auth("revoked".into())), Ok(())]);
+        let connector = FakeConnector::new(vec![Err(ConnectError::Auth("revoked".into())), Ok(())]);
         let supervisor = Supervisor::spawn(record(), connector.clone(), policy());
         settle().await;
         let mut fresh = record();

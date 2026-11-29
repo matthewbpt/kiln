@@ -135,7 +135,10 @@ impl WsConnector {
     async fn descriptor(&self, base: &str) -> Result<ExecutionEnvironmentDescriptor, ConnectError> {
         let response = self
             .http
-            .get(format!("{base}{}", WELL_KNOWN_ENVIRONMENT_PATH.trim_start_matches('/')))
+            .get(format!(
+                "{base}{}",
+                WELL_KNOWN_ENVIRONMENT_PATH.trim_start_matches('/')
+            ))
             .send()
             .await
             .map_err(|error| ConnectError::Network(error.to_string()))?;
@@ -169,7 +172,9 @@ impl WsConnector {
                 .text()
                 .await
                 .map_err(|error| ConnectError::Network(error.to_string()))?;
-            if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            if status == reqwest::StatusCode::UNAUTHORIZED
+                || status == reqwest::StatusCode::FORBIDDEN
+            {
                 return Err(ConnectError::Auth(error_message(&body)));
             }
             if !status.is_success() {
@@ -360,7 +365,10 @@ mod tests {
         });
         next_request(&mut peer).await;
         peer.to_client
-            .send(json!({"_tag":"Chunk","requestId":0,"values":[config_snapshot("other")]}).to_string())
+            .send(
+                json!({"_tag":"Chunk","requestId":0,"values":[config_snapshot("other")]})
+                    .to_string(),
+            )
             .await
             .unwrap();
         assert_eq!(

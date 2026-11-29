@@ -75,8 +75,16 @@ impl ShellState {
             ShellStreamItem::Snapshot { snapshot, .. } => {
                 // A snapshot replaces everything, whatever the cursor was.
                 self.cursor = Some(snapshot.snapshot_sequence);
-                self.projects = snapshot.projects.into_iter().map(|p| (p.id.clone(), p)).collect();
-                self.threads = snapshot.threads.into_iter().map(|t| (t.id.clone(), t)).collect();
+                self.projects = snapshot
+                    .projects
+                    .into_iter()
+                    .map(|p| (p.id.clone(), p))
+                    .collect();
+                self.threads = snapshot
+                    .threads
+                    .into_iter()
+                    .map(|t| (t.id.clone(), t))
+                    .collect();
                 self.archived_threads = snapshot
                     .archived_threads
                     .into_iter()
@@ -181,7 +189,8 @@ mod tests {
 
     /// A thread-updated item built from the fixture's thread, with another title.
     fn thread_update(sequence: u64, location: &str, title: &str) -> ShellStreamItem {
-        let mut thread = serde_json::to_value(snapshot_state().threads.values().next().unwrap()).unwrap();
+        let mut thread =
+            serde_json::to_value(snapshot_state().threads.values().next().unwrap()).unwrap();
         thread["title"] = json!(title);
         serde_json::from_value(json!({
             "kind": "thread.updated", "sequence": sequence, "location": location, "thread": thread
@@ -254,13 +263,19 @@ mod tests {
         }
         assert_eq!(state.cursor, Some(0));
         assert_eq!(state.status, SyncStatus::Live);
-        assert_eq!(state.threads.values().next().unwrap().title, snapshot_state().threads.values().next().unwrap().title);
+        assert_eq!(
+            state.threads.values().next().unwrap().title,
+            snapshot_state().threads.values().next().unwrap().title
+        );
     }
 
     #[test]
     fn snapshot_required_means_resubscribe_without_a_cursor() {
         let mut state = snapshot_state();
-        assert_eq!(state.apply(ShellStreamItem::SnapshotRequired), Applied::ResubscribeFromScratch);
+        assert_eq!(
+            state.apply(ShellStreamItem::SnapshotRequired),
+            Applied::ResubscribeFromScratch
+        );
         state.forget_cursor();
         assert_eq!(state.subscribe_input().after_sequence, None);
     }
