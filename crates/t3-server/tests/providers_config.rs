@@ -25,7 +25,10 @@ async fn the_config_snapshot_lists_the_providers_and_their_models() {
     assert_eq!(provider["instanceId"], "claudeAgent");
     assert_eq!(provider["driver"], "claudeAgent");
     assert_eq!(provider["models"][0]["slug"], "fake-model");
-    assert!(ws_schema_validator("ServerProvider").is_valid(provider), "{provider}");
+    assert!(
+        ws_schema_validator("ServerProvider").is_valid(provider),
+        "{provider}"
+    );
     assert!(ws_schema_validator("ServerConfigStreamEvent").is_valid(&snapshot));
 
     // The unary forms agree with the stream.
@@ -35,12 +38,18 @@ async fn the_config_snapshot_lists_the_providers_and_their_models() {
         providers[0].as_object_mut().unwrap().remove("checkedAt");
         providers
     };
-    assert_eq!(strip(config["providers"].clone()), strip(snapshot["config"]["providers"].clone()));
+    assert_eq!(
+        strip(config["providers"].clone()),
+        strip(snapshot["config"]["providers"].clone())
+    );
     let refreshed = rpc.ok("server.refreshProviders", json!({})).await;
     assert_eq!(refreshed["providers"][0]["instanceId"], "claudeAgent");
     assert_eq!(
-        rpc.ok("server.getProviderRuntimeModeLimits", json!({"instanceId": "claudeAgent", "cwd": "/"}))
-            .await,
+        rpc.ok(
+            "server.getProviderRuntimeModeLimits",
+            json!({"instanceId": "claudeAgent", "cwd": "/"})
+        )
+        .await,
         json!({"limits": []})
     );
 }
