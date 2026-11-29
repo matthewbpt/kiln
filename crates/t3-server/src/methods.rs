@@ -32,6 +32,44 @@ pub(crate) fn register(registry: &mut Registry, state: Arc<ServerState>) {
         },
     );
 
+    let get_config_state = state.clone();
+    registry.register_unary(
+        "server.getConfig",
+        AuthScope::OrchestrationRead,
+        move |_, _: AnyPayload| {
+            let state = get_config_state.clone();
+            async move { Ok(server_config(&state)) }
+        },
+    );
+
+    // Providers are detected at startup; a refresh re-asks them for their models.
+    let refresh_state = state.clone();
+    registry.register_unary(
+        "server.refreshProviders",
+        AuthScope::OrchestrationRead,
+        move |_, _: AnyPayload| {
+            let state = refresh_state.clone();
+            async move {
+                state
+                    .orchestrator
+                    .inner
+                    .providers
+                    .probe_models(std::path::PathBuf::from(&state.cwd))
+                    .await;
+                Ok(serde_json::json!({
+                    "providers": state.orchestrator.inner.providers.server_providers(&state.home, &now()),
+                }))
+            }
+        },
+    );
+
+    // No instance narrows the runtime modes a provider offers.
+    registry.register_unary(
+        "server.getProviderRuntimeModeLimits",
+        AuthScope::OrchestrationRead,
+        |_, _: AnyPayload| async { Ok(serde_json::json!({"limits": []})) },
+    );
+
     let config_state = state.clone();
     registry.register_stream(
         "subscribeServerConfig",
