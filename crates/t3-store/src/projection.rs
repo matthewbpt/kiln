@@ -1,0 +1,395 @@
+//! Projection writes and the thread snapshot read.
+//!
+//! Every event carries the whole entity it changed, so applying one is an upsert by id. The few
+//! exceptions mirror upstream's `applyToProjection` (`ProjectionStore.ts:1052`): visits and run
+//! background-work/output events patch fields, `provider-session.detached` removes a row, and
+//! some run fields survive a later write that omits them.
+//!
+//! Deliberately not mirrored yet (the pure reducer in `t3-domain` owns full parity): subagent
+//! completion-delivery preservation, provider-thread background-task attribution and the
+//! `activeProviderThreadId` side effect of `provider-thread.updated`, and
+//! `thread.pull-request-link-updated`.
+
+use std::collections::BTreeSet;
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::de::DeserializeOwned;
+use serde_json::{Map, Value};
+use t3_protocol::ids::ThreadId;
+use t3_protocol::orchestration::{
+    AppThread, DomainEvent, EventBody, ProjectShell, ProjectedTurnItem, ThreadChange,
+    ThreadProjection, TurnItemVisibility,
+};
+
+use crate::db::Store;
+use crate::error::{Result, StoreError};
+use crate::event::{NewEvent, ProjectEvent, ProjectEventBody};
+
+/// How one entity kind maps onto the shared table shape.
+struct Kind {
+    table: &'static str,
+    /// Payload key holding the run id (`None`: no run column).
+    run_key: Option<&'static str>,
+    ord_key: Option<&'static str>,
+    kind_key: Option<&'static str>,
+    status_key: Option<&'static str>,
+    at_key: Option<&'static str>,
+}
+
+const fn kind(
+    table: &'static str,
+    run_key: Option<&'static str>,
+    ord_key: Option<&'static str>,
+    kind_key: Option<&'static str>,
+    status_key: Option<&'static str>,
+    at_key: Option<&'static str>,
+) -> Kind {
+    Kind { table, run_key, ord_key, kind_key, status_key, at_key }
+}
+
+const RUNS: Kind = kind("projection_runs", Some("id"), Some("ordinal"), None, Some("status"), Some("requestedAt"));
+const ATTEMPTS: Kind = kind("projection_run_attempts", Some("runId"), Some("attemptOrdinal"), None, Some("status"), None);
+const NODES: Kind = kind("projection_nodes", Some("runId"), None, Some("kind"), Some("status"), None);
+const SUBAGENTS: Kind = kind("projection_subagents", Some("runId"), None, None, Some("status"), None);
+const SESSIONS: Kind = kind("projection_provider_sessions", None, None, None, Some("status"), None);
+const PROVIDER_THREADS: Kind = kind("projection_provider_threads", None, None, None, Some("status"), None);
+const TURNS: Kind = kind("projection_provider_turns", None, Some("ordinal"), None, Some("status"), None);
+const REQUESTS: Kind = kind("projection_runtime_requests", None, None, None, Some("status"), Some("createdAt"));
+const MESSAGES: Kind = kind("projection_messages", Some("runId"), None, Some("role"), None, Some("createdAt"));
+const PLANS: Kind = kind("projection_plans", Some("runId"), None, Some("kind"), Some("status"), None);
+const ITEMS: Kind = kind("projection_turn_items", Some("runId"), Some("ordinal"), Some("type"), Some("status"), None);
+const SCOPES: Kind = kind("projection_checkpoint_scopes", Some("runId"), Some("ordinalWithinParent"), Some("kind"), None, None);
+const CHECKPOINTS: Kind = kind("projection_checkpoints", Some("runId"), Some("ordinalWithinScope"), None, Some("status"), None);
+const HANDOFFS: Kind = kind("projection_context_handoffs", None, None, None, Some("status"), None);
+const TRANSFERS: Kind = kind("projection_context_transfers", None, None, Some("type"), Some("status"), None);
+
+fn text(value: &Value, key: Option<&str>) -> Option<String> {
+    value.get(key?)?.as_str().map(str::to_owned)
+}
+
+fn upsert_value(conn: &Connection, kind: &Kind, thread_id: &str, value: &Value) -> Result<()> {
+    let Some(id) = text(value, Some("id")) else {
+        // An item type this build does not know and that has no id cannot be keyed; the log
+        // still has it.
+        return Ok(());
+    };
+    let ord = kind
+        .ord_key
+        .and_then(|k| value.get(k))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    conn.execute(
+        &format!(
+            "INSERT INTO {} (thread_id, id, run_id, ord, kind, status, at, payload_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(thread_id, id) DO UPDATE SET
+               run_id = excluded.run_id, ord = excluded.ord, kind = excluded.kind,
+               status = excluded.status, at = excluded.at, payload_json = excluded.payload_json",
+            kind.table
+        ),
+        params![
+            thread_id,
+            id,
+            text(value, kind.run_key),
+            ord,
+            text(value, kind.kind_key),
+            text(value, kind.status_key),
+            text(value, kind.at_key),
+            serde_json::to_string(value)?,
+        ],
+    )?;
+    Ok(())
+}
+
+fn upsert<T: serde::Serialize>(conn: &Connection, kind: &Kind, thread_id: &str, entity: &T) -> Result<()> {
+    upsert_value(conn, kind, thread_id, &serde_json::to_value(entity)?)
+}
+
+fn load_value(conn: &Connection, kind: &Kind, thread_id: &str, id: &str) -> Result<Option<Value>> {
+    let json: Option<String> = conn
+        .query_row(
+            &format!("SELECT payload_json FROM {} WHERE thread_id = ?1 AND id = ?2", kind.table),
+            params![thread_id, id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    json.map(|j| serde_json::from_str(&j).map_err(Into::into)).transpose()
+}
+
+/// Copies fields a later run write may omit from the stored run (`preserveRunRecordedFields`).
+fn preserve_run_fields(current: Option<Value>, next: &mut Value) {
+    let (Some(Value::Object(current)), Value::Object(next)) = (current, next) else {
+        return;
+    };
+    for key in ["delegatedCompletion", "restartCancelledBackgroundWork", "explicitQueue"] {
+        if !next.contains_key(key) {
+            if let Some(value) = current.get(key) {
+                next.insert(key.to_owned(), value.clone());
+            }
+        }
+    }
+    // Only a submission sets the output; a lifecycle write carries it as it was when read.
+    if let Some(output) = current.get("output") {
+        next.insert("output".to_owned(), output.clone());
+    }
+}
+
+fn patch_run(conn: &Connection, thread_id: &str, run_id: &str, key: &str, value: Value) -> Result<()> {
+    if let Some(Value::Object(mut run)) = load_value(conn, &RUNS, thread_id, run_id)? {
+        run.insert(key.to_owned(), value);
+        upsert_value(conn, &RUNS, thread_id, &Value::Object(run))?;
+    }
+    Ok(())
+}
+
+/// `projection_updated_at`: `Some` sets it, `None` leaves it as it was (a new row starts at the
+/// thread's own `updatedAt`).
+fn put_thread(conn: &Connection, thread: &AppThread, projection_updated_at: Option<&str>) -> Result<()> {
+    let created_at = thread.created_at.to_string();
+    conn.execute(
+        "INSERT INTO projection_threads (thread_id, project_id, title, created_at, archived_at, deleted_at, projection_updated_at, payload_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, COALESCE(?7, ?8), ?9)
+         ON CONFLICT(thread_id) DO UPDATE SET
+           project_id = excluded.project_id, title = excluded.title, archived_at = excluded.archived_at,
+           deleted_at = excluded.deleted_at, payload_json = excluded.payload_json,
+           projection_updated_at = COALESCE(?7, projection_threads.projection_updated_at)",
+        params![
+            thread.id.as_str(),
+            thread.project_id.as_str(),
+            thread.title,
+            created_at,
+            thread.archived_at.map(|t| t.to_string()),
+            thread.deleted_at.map(|t| t.to_string()),
+            projection_updated_at,
+            thread.updated_at.to_string(),
+            serde_json::to_string(thread)?,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Base rule for every entity event: the thread was active at `occurred_at`.
+fn bump(conn: &Connection, thread_id: &str, occurred_at: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE projection_threads
+         SET payload_json = json_set(payload_json, '$.updatedAt', ?1), projection_updated_at = ?1
+         WHERE thread_id = ?2",
+        params![occurred_at, thread_id],
+    )?;
+    Ok(())
+}
+
+fn apply_thread_event(conn: &Connection, event: &DomainEvent, touched: &mut BTreeSet<String>) -> Result<()> {
+    let thread_id = event.thread_id.as_str();
+    let at = event.occurred_at.to_string();
+    touched.insert(thread_id.to_owned());
+    match &event.body {
+        EventBody::ThreadCreated(thread) => put_thread(conn, thread, Some(&at))?,
+        EventBody::ThreadChanged(change, thread) => match change {
+            ThreadChange::ActiveReordered
+            | ThreadChange::TagsUpdated
+            | ThreadChange::PullRequestSynced
+            | ThreadChange::IssueSynced => {
+                put_thread(conn, thread, Some(&thread.updated_at.to_string()))?
+            }
+            ThreadChange::Visited | ThreadChange::MarkedUnread => put_thread(conn, thread, None)?,
+            _ => put_thread(conn, thread, Some(&at))?,
+        },
+        EventBody::ThreadVisitRecorded(visit) => {
+            if let Value::Object(patch) = serde_json::to_value(visit)? {
+                let stored: Option<String> = conn
+                    .query_row(
+                        "SELECT payload_json FROM projection_threads WHERE thread_id = ?1",
+                        params![thread_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if let Some(json) = stored {
+                    let mut thread: Map<String, Value> = serde_json::from_str(&json)?;
+                    thread.extend(patch);
+                    conn.execute(
+                        "UPDATE projection_threads SET payload_json = ?1 WHERE thread_id = ?2",
+                        params![serde_json::to_string(&thread)?, thread_id],
+                    )?;
+                }
+            }
+        }
+        EventBody::ThreadPullRequestLinkUpdated(_) | EventBody::Unknown { .. } => {}
+        body => {
+            apply_entity(conn, thread_id, body)?;
+            bump(conn, thread_id, &at)?;
+        }
+    }
+    Ok(())
+}
+
+fn apply_entity(conn: &Connection, thread_id: &str, body: &EventBody) -> Result<()> {
+    match body {
+        EventBody::RunCreated(run) | EventBody::RunUpdated(run) => {
+            let mut next = serde_json::to_value(run)?;
+            preserve_run_fields(load_value(conn, &RUNS, thread_id, run.id.as_str())?, &mut next);
+            upsert_value(conn, &RUNS, thread_id, &next)?;
+        }
+        EventBody::RunBackgroundWorkCancelled(e) => patch_run(
+            conn,
+            thread_id,
+            e.run_id.as_str(),
+            "restartCancelledBackgroundWork",
+            serde_json::to_value(&e.restart_cancelled_background_work)?,
+        )?,
+        EventBody::RunOutputSubmitted(e) => {
+            patch_run(conn, thread_id, e.run_id.as_str(), "output", serde_json::to_value(&e.output)?)?
+        }
+        EventBody::RunAttemptCreated(a) | EventBody::RunAttemptUpdated(a) => upsert(conn, &ATTEMPTS, thread_id, a)?,
+        EventBody::NodeUpdated(n) => upsert(conn, &NODES, thread_id, n)?,
+        EventBody::SubagentUpdated(s) => upsert(conn, &SUBAGENTS, thread_id, s)?,
+        EventBody::ProviderSessionAttached(s) | EventBody::ProviderSessionUpdated(s) => {
+            upsert(conn, &SESSIONS, thread_id, s)?
+        }
+        EventBody::ProviderSessionDetached(d) => {
+            conn.execute(
+                "DELETE FROM projection_provider_sessions WHERE thread_id = ?1 AND id = ?2",
+                params![thread_id, d.provider_session_id.as_str()],
+            )?;
+        }
+        EventBody::ProviderThreadUpdated(t) => upsert(conn, &PROVIDER_THREADS, thread_id, t)?,
+        EventBody::ProviderTurnUpdated(t) => upsert(conn, &TURNS, thread_id, t)?,
+        EventBody::RuntimeRequestUpdated(r) => upsert(conn, &REQUESTS, thread_id, r)?,
+        EventBody::MessageUpdated(m) => upsert(conn, &MESSAGES, thread_id, m)?,
+        EventBody::TurnItemUpdated(i) => upsert(conn, &ITEMS, thread_id, i)?,
+        EventBody::PlanUpdated(p) => upsert(conn, &PLANS, thread_id, p)?,
+        EventBody::CheckpointScopeCreated(s) => upsert(conn, &SCOPES, thread_id, s)?,
+        EventBody::CheckpointCaptured(c) => upsert(conn, &CHECKPOINTS, thread_id, c)?,
+        EventBody::ContextHandoffUpdated(h) => upsert(conn, &HANDOFFS, thread_id, h)?,
+        EventBody::ContextTransferCreated(t) | EventBody::ContextTransferUpdated(t) => {
+            upsert(conn, &TRANSFERS, thread_id, t)?
+        }
+        // Bookkeeping only; the bump is the whole effect.
+        EventBody::CheckpointRollbackRequested(_) => {}
+        EventBody::ThreadCreated(_)
+        | EventBody::ThreadChanged(..)
+        | EventBody::ThreadVisitRecorded(_)
+        | EventBody::ThreadPullRequestLinkUpdated(_)
+        | EventBody::Unknown { .. } => unreachable!("handled by the caller"),
+    }
+    Ok(())
+}
+
+fn apply_project_event(conn: &Connection, event: &ProjectEvent) -> Result<()> {
+    match &event.body {
+        ProjectEventBody::Created(project) | ProjectEventBody::MetaUpdated(project) => {
+            conn.execute(
+                "INSERT INTO projection_projects (project_id, created_at, deleted_at, payload_json)
+                 VALUES (?1, ?2, NULL, ?3)
+                 ON CONFLICT(project_id) DO UPDATE SET payload_json = excluded.payload_json, deleted_at = NULL",
+                params![project.id.as_str(), project.created_at, serde_json::to_string(project)?],
+            )?;
+        }
+        ProjectEventBody::Deleted { deleted_at } => {
+            conn.execute(
+                "UPDATE projection_projects SET deleted_at = ?1 WHERE project_id = ?2",
+                params![deleted_at, event.project_id.as_str()],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Applies one event to the projections; thread ids it touched collect in `touched`.
+pub(crate) fn apply(conn: &Connection, event: &NewEvent, touched: &mut BTreeSet<String>) -> Result<()> {
+    match event {
+        NewEvent::Thread(e) => apply_thread_event(conn, e, touched),
+        NewEvent::Project(e) => apply_project_event(conn, e),
+    }
+}
+
+fn load_all<T: DeserializeOwned>(conn: &Connection, kind: &Kind, thread_id: &str) -> Result<Vec<T>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT payload_json FROM {} WHERE thread_id = ?1 ORDER BY ord, rowid",
+        kind.table
+    ))?;
+    let mut rows = stmt.query(params![thread_id])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let json: String = row.get(0)?;
+        out.push(serde_json::from_str(&json).map_err(|e| {
+            StoreError::Corrupt(format!("{} row does not decode: {e}", kind.table))
+        })?);
+    }
+    Ok(out)
+}
+
+pub(crate) fn load_projection(conn: &Connection, thread_id: &str) -> Result<Option<ThreadProjection>> {
+    let row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT payload_json, projection_updated_at FROM projection_threads WHERE thread_id = ?1",
+            params![thread_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((thread_json, updated_at)) = row else {
+        return Ok(None);
+    };
+    let turn_items: Vec<t3_protocol::orchestration::TurnItem> = load_all(conn, &ITEMS, thread_id)?;
+    let visible_turn_items = turn_items
+        .iter()
+        .enumerate()
+        .filter_map(|(position, item)| {
+            let id = text(&serde_json::to_value(item).ok()?, Some("id"))?;
+            Some(ProjectedTurnItem {
+                position: position as u64,
+                visibility: TurnItemVisibility::Local,
+                source_thread_id: ThreadId::new(thread_id),
+                source_item_id: id.into(),
+                item: item.clone(),
+            })
+        })
+        .collect();
+    Ok(Some(ThreadProjection {
+        thread: serde_json::from_str(&thread_json)
+            .map_err(|e| StoreError::Corrupt(format!("thread {thread_id} does not decode: {e}")))?,
+        runs: load_all(conn, &RUNS, thread_id)?,
+        attempts: load_all(conn, &ATTEMPTS, thread_id)?,
+        nodes: load_all(conn, &NODES, thread_id)?,
+        subagents: load_all(conn, &SUBAGENTS, thread_id)?,
+        provider_sessions: load_all(conn, &SESSIONS, thread_id)?,
+        provider_threads: load_all(conn, &PROVIDER_THREADS, thread_id)?,
+        provider_turns: load_all(conn, &TURNS, thread_id)?,
+        runtime_requests: load_all(conn, &REQUESTS, thread_id)?,
+        messages: load_all(conn, &MESSAGES, thread_id)?,
+        plans: load_all(conn, &PLANS, thread_id)?,
+        turn_items,
+        checkpoint_scopes: load_all(conn, &SCOPES, thread_id)?,
+        checkpoints: load_all(conn, &CHECKPOINTS, thread_id)?,
+        context_handoffs: load_all(conn, &HANDOFFS, thread_id)?,
+        context_transfers: load_all(conn, &TRANSFERS, thread_id)?,
+        visible_turn_items,
+        updated_at: updated_at
+            .parse()
+            .map_err(|e| StoreError::Corrupt(format!("thread {thread_id} updatedAt: {e}")))?,
+    }))
+}
+
+pub(crate) fn project_shells(conn: &Connection) -> Result<Vec<ProjectShell>> {
+    let mut stmt = conn.prepare(
+        "SELECT payload_json FROM projection_projects WHERE deleted_at IS NULL ORDER BY created_at, project_id",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let json: String = row.get(0)?;
+        out.push(serde_json::from_str(&json)?);
+    }
+    Ok(out)
+}
+
+impl Store {
+    /// The full snapshot of one thread (`None` if it was never created). A soft-deleted thread
+    /// still has one; its `deletedAt` is set.
+    pub fn thread_projection(&self, thread_id: &ThreadId) -> Result<Option<ThreadProjection>> {
+        self.read(|conn| {
+            let tx = conn.transaction()?;
+            load_projection(&tx, thread_id.as_str())
+        })
+    }
+}
