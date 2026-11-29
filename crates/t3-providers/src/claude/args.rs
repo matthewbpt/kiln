@@ -1,0 +1,167 @@
+//! `claude` CLI argv construction, matching what the Agent SDK's `ProcessTransport` builds from
+//! T3's `makeClaudeQueryOptions` (providers.md §2.1–2.2). Flag order follows the SDK.
+
+use std::path::Path;
+
+use serde_json::{Value, json};
+
+use crate::models::ModelSelection;
+use crate::provider::{
+    InteractionMode, NativeThread, OpenSessionInput, RuntimeMode, RuntimePolicy,
+};
+use crate::transport::LaunchSpec;
+
+/// The name T3's MCP server is registered under, so its tools are `mcp__t3-code__*`.
+pub const T3_MCP_SERVER: &str = "t3-code";
+pub const T3_MCP_TOOL_WILDCARD: &str = "mcp__t3-code__*";
+/// `request_secret` can wait an hour; exceed Claude's default 60 s tool timeout.
+pub const T3_MCP_TOOL_TIMEOUT_MS: u64 = 65 * 60 * 1000;
+
+/// Claude `permissionMode` for a runtime policy (`permissionModeForClaudeRuntimePolicy`).
+pub fn permission_mode(policy: RuntimePolicy) -> &'static str {
+    if policy.interaction_mode == InteractionMode::Plan {
+        return "plan";
+    }
+    match policy.runtime_mode {
+        RuntimeMode::ApprovalRequired => "default",
+        RuntimeMode::AutoAcceptEdits => "acceptEdits",
+        RuntimeMode::Auto => "auto",
+        RuntimeMode::FullAccess => "bypassPermissions",
+    }
+}
+
+/// The `--effort` value for a selection: the manifest's pseudo-efforts map to real ones
+/// (`ultracode` → `xhigh`; `ultrathink` and `default` send none).
+pub fn effort(selection: &ModelSelection) -> Option<&str> {
+    match selection.text_option("effort")? {
+        "default" | "ultrathink" => None,
+        "ultracode" => Some("xhigh"),
+        other => Some(other),
+    }
+}
+
+fn thinking_enabled(selection: &ModelSelection) -> bool {
+    selection.flag_option("thinking") != Some(false)
+}
+
+/// The full argv (without the program) for a session.
+pub fn cli_args(input: &OpenSessionInput) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--input-format",
+        "stream-json",
+    ]
+    .map(String::from)
+    .to_vec();
+    let mut push = |items: &[&str]| args.extend(items.iter().map(|s| s.to_string()));
+
+    let thinking = thinking_enabled(&input.model_selection);
+    if thinking {
+        push(&["--thinking", "adaptive", "--thinking-display", "summarized"]);
+    }
+    if let Some(effort) = effort(&input.model_selection) {
+        push(&["--effort", effort]);
+    }
+    if !input.model_selection.model.is_empty() {
+        push(&["--model", &input.model_selection.model]);
+    }
+    // T3 installs a permission callback in every mode: it must see AskUserQuestion,
+    // ExitPlanMode and the user's ask rules even under bypass.
+    push(&["--permission-prompt-tool", "stdio"]);
+    if let NativeThread::Resume(id) = &input.native_thread {
+        push(&["--resume", id]);
+    }
+    if input.mcp.is_some() {
+        push(&["--allowedTools", T3_MCP_TOOL_WILDCARD]);
+    }
+    push(&["--tools", "default"]);
+    if let Some(mcp) = &input.mcp {
+        let config = json!({
+            "mcpServers": {
+                T3_MCP_SERVER: {
+                    "type": "http",
+                    "url": mcp.endpoint,
+                    "headers": { "Authorization": mcp.authorization_header },
+                    "timeout": T3_MCP_TOOL_TIMEOUT_MS,
+                }
+            }
+        });
+        push(&["--mcp-config", &config.to_string()]);
+    }
+    let mode = permission_mode(input.runtime_policy);
+    push(&["--permission-mode", mode]);
+    if mode == "bypassPermissions" {
+        push(&["--allow-dangerously-skip-permissions"]);
+    }
+    push(&["--include-partial-messages"]);
+    let cwd = input.cwd.to_string_lossy();
+    push(&["--add-dir", &cwd]);
+    for dir in &input.additional_directories {
+        push(&["--add-dir", &dir.to_string_lossy()]);
+    }
+    if let NativeThread::Start(id) = &input.native_thread {
+        push(&["--session-id", id]);
+    }
+    push(&["--settings", &settings(thinking).to_string()]);
+    args
+}
+
+/// Flag settings (`options.settings`): thinking summaries on, or thinking off.
+fn settings(thinking: bool) -> Value {
+    if thinking {
+        json!({ "showThinkingSummaries": true })
+    } else {
+        json!({ "alwaysThinkingEnabled": false })
+    }
+}
+
+/// The process to start for a session.
+pub fn launch_spec(
+    binary: &Path,
+    input: &OpenSessionInput,
+    instance_env: &[(String, String)],
+) -> LaunchSpec {
+    let mut env = vec![
+        // The SDK sets this unless the caller did; Claude Code tailors its behaviour to it.
+        ("CLAUDE_CODE_ENTRYPOINT".to_string(), "sdk-ts".to_string()),
+        ("T3CODE_THREAD_ID".to_string(), input.thread_id.clone()),
+    ];
+    env.extend(instance_env.iter().cloned());
+    LaunchSpec {
+        program: binary.to_path_buf(),
+        args: cli_args(input),
+        cwd: input.cwd.clone(),
+        env,
+        env_remove: vec!["NODE_OPTIONS".into(), "DEBUG".into()],
+    }
+}
+
+/// A handshake-only process for reading the model list; it never persists a session.
+pub fn probe_launch_spec(
+    binary: &Path,
+    cwd: &Path,
+    instance_env: &[(String, String)],
+) -> LaunchSpec {
+    let mut env = vec![("CLAUDE_CODE_ENTRYPOINT".to_string(), "sdk-ts".to_string())];
+    env.extend(instance_env.iter().cloned());
+    LaunchSpec {
+        program: binary.to_path_buf(),
+        args: [
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--input-format",
+            "stream-json",
+            "--permission-prompt-tool",
+            "stdio",
+            "--no-session-persistence",
+        ]
+        .map(String::from)
+        .to_vec(),
+        cwd: cwd.to_path_buf(),
+        env,
+        env_remove: vec!["NODE_OPTIONS".into(), "DEBUG".into()],
+    }
+}
