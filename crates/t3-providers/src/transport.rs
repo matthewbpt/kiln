@@ -88,7 +88,22 @@ pub struct ProcessLauncher;
 
 const STDERR_TAIL_LINES: usize = 40;
 
-struct ChildGuard(#[allow(dead_code)] Mutex<Child>);
+/// Owns the child; dropping it stops the whole process group (the CLI spawns tools and MCP
+/// servers of its own), then the child itself via `kill_on_drop`.
+struct ChildGuard(Mutex<Child>);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.0.get_mut().ok().and_then(|child| child.id()) {
+            // The child leads its own group (`process_group(0)`), so its pid is the group id.
+            // SAFETY: killpg only sends a signal; a stale group id fails harmlessly with ESRCH.
+            unsafe {
+                libc::killpg(pid as libc::pid_t, libc::SIGTERM);
+            }
+        }
+    }
+}
 
 #[async_trait]
 impl Launcher for ProcessLauncher {
