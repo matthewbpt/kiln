@@ -7647,6 +7647,23 @@ dependencies = [
 [[package]]
 name = "t3-mcp"
 version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "hex",
+ "jsonschema",
+ "rand 0.9.5",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "t3-protocol",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+]
 
 [[package]]
 name = "t3-protocol"
@@ -7709,6 +7726,15 @@ dependencies = [
 [[package]]
 name = "t3-store"
 version = "0.1.0"
+dependencies = [
+ "chrono",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "t3-protocol",
+ "tempfile",
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "t3-terminal"
