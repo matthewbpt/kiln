@@ -214,8 +214,12 @@ impl Ws {
 
     /// Next frame that is not a heartbeat `Pong`.
     pub async fn recv(&mut self) -> Value {
+        let deadline = tokio::time::Instant::now() + TIMEOUT;
         loop {
-            let frame: Value = serde_json::from_str(&self.recv_text().await).unwrap();
+            let text = tokio::time::timeout_at(deadline, self.recv_text())
+                .await
+                .expect("timed out waiting for a frame");
+            let frame: Value = serde_json::from_str(&text).unwrap();
             if frame != json!({"_tag": "Pong"}) {
                 return frame;
             }
