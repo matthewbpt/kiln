@@ -1,0 +1,205 @@
+[
+  {
+    "kind": "snapshot",
+    "snapshot": {
+      "schemaVersion": 1,
+      "snapshotSequence": 10,
+      "threads": [
+        {
+          "id": "thread-a",
+          "projectId": "project-a",
+          "title": "Thread",
+          "providerInstanceId": "codex",
+          "modelSelection": { "instanceId": "codex", "model": "gpt-5.4" },
+          "runtimeMode": "full-access",
+          "interactionMode": "default",
+          "worktreePath": null,
+          "activeProviderThreadId": null,
+          "lineage": { "rootThreadId": "thread-a", "parentThreadId": null, "relationshipToParent": null },
+          "forkedFrom": null,
+          "createdBy": "user",
+          "creationSource": "web",
+          "activeRunId": null,
+          "latestVisibleMessage": null,
+          "hasActionableProposedPlan": false,
+          "itemCount": 1,
+          "visibleItemCount": 1,
+          "branch": null,
+          "status": "running",
+          "pendingRuntimeRequest": null,
+          "pendingBackgroundTasks": [],
+          "latestRunId": null,
+          "latestUserMessageAt": null,
+          "createdAt": "2026-10-01T00:00:00.000Z",
+          "updatedAt": "2026-10-01T00:00:00.000Z",
+          "archivedAt": null,
+          "settledOverride": null,
+          "settledAt": null,
+          "deletedAt": null
+        },
+        {
+          "createdBy": "agent",
+          "creationSource": "mcp",
+          "id": "thread:delegated-task:command%3Amcp%3A0cef18cf%3Adelegate-task%3A1556c0a8",
+          "projectId": "project-a",
+          "title": "Implement P1",
+          "providerInstanceId": "claudeAgent",
+          "modelSelection": {
+            "instanceId": "claudeAgent",
+            "model": "claude-opus-5-5",
+            "options": [{ "id": "fastMode", "value": false }]
+          },
+          "runtimeMode": "approval-required",
+          "interactionMode": "plan",
+          "branch": "t3/9d101190",
+          "worktreePath": "/workspace/a/.t3/worktrees/t3-9d101190",
+          "lineage": {
+            "parentThreadId": "thread-a",
+            "relationshipToParent": "subagent",
+            "rootThreadId": "thread-a"
+          },
+          "forkedFrom": null,
+          "activeProviderThreadId": "provider-thread:provider:claudeAgent:native-thread:abc",
+          "historyOrigin": "native",
+          "latestRunId": "run:thread:thread-b:ordinal:2",
+          "latestRunRequestedAt": "2026-10-01T00:01:00.000Z",
+          "latestRunStartedAt": "2026-10-01T00:01:01.000Z",
+          "latestRunCompletedAt": null,
+          "latestRunStopRequested": false,
+          "activeRunId": "run:thread:thread-b:ordinal:2",
+          "activityRunStartedAt": "2026-10-01T00:01:01.000Z",
+          "activityRunStatus": "running",
+          "status": "running",
+          "lastError": null,
+          "lastErrorClass": null,
+          "lastErrorCode": null,
+          "usageLimitResetAt": null,
+          "pendingRuntimeRequest": {
+            "id": "runtime-request:provider:claudeAgent:native-request:toolu_01",
+            "kind": "command",
+            "createdAt": "2026-10-01T00:01:05.000Z",
+            "blocking": true
+          },
+          "latestVisibleMessage": {
+            "id": "message:provider:claudeAgent:native-item:msg_01%3Atext%3A0",
+            "role": "assistant",
+            "text": "Running the tests now.",
+            "updatedAt": "2026-10-01T00:01:04.000Z"
+          },
+          "latestUserMessageAt": "2026-10-01T00:01:00.000Z",
+          "latestUserAuthoredMessageAt": null,
+          "hasActionableProposedPlan": false,
+          "pendingBackgroundTasks": [
+            { "kind": "command", "taskId": "bash-1", "command": "cargo test", "awaited": true },
+            { "kind": "subagent", "taskId": "task-2", "childThreadId": "thread-c", "providerInstanceId": "claudeAgent" }
+          ],
+          "providerInstanceHistory": ["claudeAgent"],
+          "goal": null,
+          "itemCount": 12,
+          "visibleItemCount": 10,
+          "createdAt": "2026-10-01T00:00:30.000Z",
+          "updatedAt": "2026-10-01T00:01:05.000Z",
+          "archivedAt": null,
+          "settledOverride": "active",
+          "settledAt": null,
+          "unsettledAt": "2026-10-01T00:01:00.000Z",
+          "pinnedAt": null,
+          "pinOrderKey": null,
+          "activeOrderKey": "a0",
+          "tags": ["rust"],
+          "lastVisitedAt": "2026-10-01T00:01:02.000Z",
+          "deletedAt": null
+        }
+      ],
+      "archivedThreads": [],
+      "projects": [
+        {
+          "id": "project-a",
+          "title": "A project",
+          "workspaceRoot": "/workspace/a",
+          "repositoryIdentity": null,
+          "defaultModelSelection": null,
+          "scripts": [],
+          "createdAt": "2026-09-01T00:00:00Z",
+          "updatedAt": "2026-09-01T00:00:00Z"
+        }
+      ]
+    },
+    "resolvedRepositoryIdentityRoots": ["/workspace/a"]
+  },
+  { "kind": "synchronized" },
+  { "kind": "snapshot-required" },
+  {
+    "kind": "project.updated",
+    "sequence": 2,
+    "project": {
+      "id": "same",
+      "title": "Before",
+      "hasCustomTitle": true,
+      "workspaceRoot": "/workspace/same",
+      "repositoryIdentity": {
+        "canonicalKey": "github.com/test/repo",
+        "locator": {
+          "source": "git-remote",
+          "remoteName": "origin",
+          "remoteUrl": "https://github.com/test/repo.git"
+        }
+      },
+      "defaultModelSelection": { "instanceId": "codex", "model": "gpt-5.4" },
+      "defaultThreadEnvMode": "worktree",
+      "autoPull": false,
+      "scripts": [
+        {
+          "id": "test",
+          "name": "Test",
+          "command": "cargo test",
+          "icon": "test",
+          "runOnWorktreeCreate": false,
+          "async": true
+        }
+      ],
+      "pinnedAt": null,
+      "createdAt": "2026-09-01T00:00:00Z",
+      "updatedAt": "2026-09-01T00:00:00Z"
+    }
+  },
+  { "kind": "project.removed", "sequence": 3, "projectId": "other" },
+  {
+    "kind": "thread.updated",
+    "sequence": 4,
+    "location": "archive",
+    "thread": {
+      "id": "thread-a",
+      "projectId": "project-a",
+      "title": "Thread",
+      "providerInstanceId": "codex",
+      "modelSelection": { "instanceId": "codex", "model": "gpt-5.4" },
+      "runtimeMode": "full-access",
+      "interactionMode": "default",
+      "worktreePath": null,
+      "activeProviderThreadId": null,
+      "lineage": { "rootThreadId": "thread-a", "parentThreadId": null, "relationshipToParent": null },
+      "forkedFrom": null,
+      "createdBy": "user",
+      "creationSource": "web",
+      "activeRunId": null,
+      "latestVisibleMessage": null,
+      "hasActionableProposedPlan": false,
+      "itemCount": 1,
+      "visibleItemCount": 1,
+      "branch": null,
+      "status": "completed",
+      "pendingRuntimeRequest": null,
+      "pendingBackgroundTasks": [],
+      "latestRunId": null,
+      "latestUserMessageAt": null,
+      "createdAt": "2026-10-01T00:00:00.000Z",
+      "updatedAt": "2026-10-01T00:00:00.000Z",
+      "archivedAt": "2026-10-02T00:00:00.000Z",
+      "settledOverride": null,
+      "settledAt": null,
+      "deletedAt": null
+    }
+  },
+  { "kind": "thread.removed", "sequence": 5, "location": "active", "threadId": "thread-a" }
+]

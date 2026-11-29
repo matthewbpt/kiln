@@ -65,6 +65,12 @@ wire format is JSON. `DateTimeUtc` fields go over the wire as ISO-8601 strings; 
 variants of each schema (from `orchestrationV2.ts:2651`) do the conversion. Nested timestamps in
 workflow agents are epoch milliseconds (`:960`).
 
+Fields with `Schema.withDecodingDefault` (`settledOverride`, `settledAt`, `lastVisitedAt`,
+`pendingBackgroundTasks`, `contextUsage`, `extensionStatuses`, `runtimePolicy`, …) are absent
+from some stored payloads, not just null or empty: the server encodes whatever object it built.
+`t3-protocol` keeps absent and null apart (`Option<Option<T>>`, `Option<Vec<T>>`) so a
+decode and re-encode is lossless.
+
 ### 1.1 Common enums
 
 | Name | Values | Ref |
