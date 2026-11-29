@@ -1,6 +1,7 @@
 //! Git operations for T3: worktrees, `t3.json`, project scripts, checkpoints and repository
 //! identity. Everything shells out to the `git` CLI.
 
+pub mod checkpoint;
 pub mod error;
 mod git;
 pub mod identity;

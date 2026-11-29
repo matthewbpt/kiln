@@ -5,8 +5,8 @@ use std::path::Path;
 use sha2::{Digest, Sha256};
 use support::{git, init_repo, realpath};
 use t3_git::worktree::{
-    CreateWorktree, create_worktree, is_temporary_worktree_branch, list_worktrees,
-    remove_worktree, rename_branch,
+    CreateWorktree, create_worktree, is_temporary_worktree_branch, list_worktrees, remove_worktree,
+    rename_branch,
 };
 
 /// The folder name T3 gives a worktree (`GitVcsDriverCore.ts` createWorktree): branch with `/`→`-`
@@ -37,20 +37,36 @@ async fn creates_temporary_branch_worktree_under_repo_folder() {
     .await
     .unwrap();
 
-    assert!(is_temporary_worktree_branch(&created.branch), "{}", created.branch);
+    assert!(
+        is_temporary_worktree_branch(&created.branch),
+        "{}",
+        created.branch
+    );
     let token = created.branch.strip_prefix("t3/").unwrap();
     assert_eq!(token.len(), 8);
-    assert!(token.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+    assert!(
+        token
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    );
     assert_eq!(
         created.path,
-        worktrees
-            .join("myrepo")
-            .join(expected_leaf(&repo, &format!("t3-{token}"), &created.branch))
+        worktrees.join("myrepo").join(expected_leaf(
+            &repo,
+            &format!("t3-{token}"),
+            &created.branch
+        ))
     );
-    assert_eq!(git(&created.path, &["rev-parse", "--abbrev-ref", "HEAD"]).trim(), created.branch);
+    assert_eq!(
+        git(&created.path, &["rev-parse", "--abbrev-ref", "HEAD"]).trim(),
+        created.branch
+    );
     assert_eq!(git(&created.path, &["rev-parse", "HEAD"]), user_head);
     // The project checkout stays on its branch.
-    assert_eq!(git(&repo, &["rev-parse", "--abbrev-ref", "HEAD"]).trim(), "main");
+    assert_eq!(
+        git(&repo, &["rev-parse", "--abbrev-ref", "HEAD"]).trim(),
+        "main"
+    );
 
     let listed = list_worktrees(&repo).await.unwrap();
     let entry = listed
@@ -86,7 +102,10 @@ async fn truncates_branch_prefix_and_skips_leftover_folders() {
     .await
     .unwrap();
     assert_eq!(created.branch, branch);
-    assert_eq!(created.path, worktrees.join("myrepo").join(format!("{leaf}-2")));
+    assert_eq!(
+        created.path,
+        worktrees.join("myrepo").join(format!("{leaf}-2"))
+    );
 }
 
 #[tokio::test]
@@ -109,7 +128,9 @@ async fn hashes_the_physical_git_dir_when_reached_through_a_symlink() {
     // repoName is the basename of the path given, as in T3; the hash uses the real git dir.
     assert_eq!(
         created.path,
-        worktrees.join("link").join(expected_leaf(&repo, "other", "other"))
+        worktrees
+            .join("link")
+            .join(expected_leaf(&repo, "other", "other"))
     );
     assert!(created.path.join("README.md").exists());
 }
@@ -119,7 +140,15 @@ async fn starts_from_freshly_fetched_origin_branch() {
     let tmp = tempfile::tempdir().unwrap();
     let upstream = init_repo(tmp.path());
     let clone = tmp.path().join("clone");
-    git(tmp.path(), &["clone", "-q", upstream.to_str().unwrap(), clone.to_str().unwrap()]);
+    git(
+        tmp.path(),
+        &[
+            "clone",
+            "-q",
+            upstream.to_str().unwrap(),
+            clone.to_str().unwrap(),
+        ],
+    );
     // Upstream moves on after the clone; the local main is stale.
     std::fs::write(upstream.join("new.txt"), "new\n").unwrap();
     git(&upstream, &["add", "new.txt"]);
@@ -169,9 +198,14 @@ async fn renames_temporary_branch_avoiding_taken_names() {
     .await
     .unwrap();
     git(&repo, &["branch", "fix-login", "main"]);
-    let renamed = rename_branch(&created.path, &created.branch, "fix-login").await.unwrap();
+    let renamed = rename_branch(&created.path, &created.branch, "fix-login")
+        .await
+        .unwrap();
     assert_eq!(renamed, "fix-login-1");
-    assert_eq!(git(&created.path, &["rev-parse", "--abbrev-ref", "HEAD"]).trim(), "fix-login-1");
+    assert_eq!(
+        git(&created.path, &["rev-parse", "--abbrev-ref", "HEAD"]).trim(),
+        "fix-login-1"
+    );
 }
 
 #[test]
@@ -182,10 +216,18 @@ fn recognises_temporary_branches() {
     assert!(is_temporary_worktree_branch("t3/DEADBEEF"));
     assert!(is_temporary_worktree_branch("t3code/deadbeef"));
     assert!(is_temporary_worktree_branch("t3code-deadbeef"));
-    assert!(is_temporary_worktree_branch("t3code/f4ae4e0e-f971-4d48-b4f2-9cf0aa54ab12"));
-    assert!(!is_temporary_worktree_branch("t3/f4ae4e0e-f971-4d48-b4f2-9cf0aa54ab12"));
-    assert!(!is_temporary_worktree_branch("t3code/f4ae4e0e-f971-1d48-b4f2-9cf0aa54ab12"));
-    assert!(!is_temporary_worktree_branch("t3code/f4ae4e0e-f971-4d48-c4f2-9cf0aa54ab12"));
+    assert!(is_temporary_worktree_branch(
+        "t3code/f4ae4e0e-f971-4d48-b4f2-9cf0aa54ab12"
+    ));
+    assert!(!is_temporary_worktree_branch(
+        "t3/f4ae4e0e-f971-4d48-b4f2-9cf0aa54ab12"
+    ));
+    assert!(!is_temporary_worktree_branch(
+        "t3code/f4ae4e0e-f971-1d48-b4f2-9cf0aa54ab12"
+    ));
+    assert!(!is_temporary_worktree_branch(
+        "t3code/f4ae4e0e-f971-4d48-c4f2-9cf0aa54ab12"
+    ));
     assert!(is_temporary_worktree_branch("t3-deadbeef"));
     assert!(!is_temporary_worktree_branch("t3-deadbeef-extra"));
     assert!(!is_temporary_worktree_branch("t3-feature"));

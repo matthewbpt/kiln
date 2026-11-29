@@ -26,7 +26,10 @@ static TEMP_BRANCH: LazyLock<Regex> = LazyLock::new(|| {
 
 /// A fresh temporary branch name, `t3/<8 hex>` (`buildTemporaryWorktreeBranchName`).
 pub fn temporary_worktree_branch_name() -> String {
-    format!("{WORKTREE_BRANCH_PREFIX}/{}", hex::encode(rand::random::<[u8; 4]>()))
+    format!(
+        "{WORKTREE_BRANCH_PREFIX}/{}",
+        hex::encode(rand::random::<[u8; 4]>())
+    )
 }
 
 /// Whether `name` is a generated temporary branch that should be renamed once a real name is
@@ -134,7 +137,11 @@ async fn worktree_base_path(repo: &Path, worktrees_dir: &Path, branch: &str) -> 
 
 async fn remote_names(git: &Git) -> Result<Vec<String>> {
     let out = git.run(["remote"]).await?;
-    let mut names: Vec<String> = out.lines().filter(|l| !l.is_empty()).map(String::from).collect();
+    let mut names: Vec<String> = out
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(String::from)
+        .collect();
     names.sort_by_key(|n| std::cmp::Reverse(n.len()));
     Ok(names)
 }
@@ -194,13 +201,17 @@ async fn fetch_worktree_base(git: &Git, remote: &str, branch: &str) -> Result<Op
         return Err(git.error(args, out));
     }
     let rev = format!("refs/remotes/{remote}/{branch}^{{commit}}");
-    let out = git.output(["rev-parse", "--verify", "--quiet", &rev], None).await?;
+    let out = git
+        .output(["rev-parse", "--verify", "--quiet", &rev], None)
+        .await?;
     Ok(out.success().then(|| out.stdout.trim().to_string()))
 }
 
 fn refuse_option_like(name: &str) -> Result<()> {
     if name.starts_with('-') {
-        return Err(GitError::Invalid(format!("refusing option-like ref name {name:?}")));
+        return Err(GitError::Invalid(format!(
+            "refusing option-like ref name {name:?}"
+        )));
     }
     Ok(())
 }
@@ -285,7 +296,12 @@ pub async fn list_worktrees(repo: &Path) -> Result<Vec<WorktreeEntry>> {
             if let Some(head) = field.strip_prefix("HEAD ") {
                 entry.head = Some(head.to_string());
             } else if let Some(branch) = field.strip_prefix("branch ") {
-                entry.branch = Some(branch.strip_prefix("refs/heads/").unwrap_or(branch).to_string());
+                entry.branch = Some(
+                    branch
+                        .strip_prefix("refs/heads/")
+                        .unwrap_or(branch)
+                        .to_string(),
+                );
             }
         }
     }

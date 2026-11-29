@@ -301,13 +301,17 @@ fn without_remote_url_credentials(url: &str) -> String {
     QUERY.replacen(&without_user, 1, "").into_owned()
 }
 
-fn parse_remote_fetch_urls(stdout: &str, configured: &BTreeMap<String, String>) -> Vec<(String, String)> {
-    static LINE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^(\S+)\t(.+) \((fetch|push)\)(?:\s+\[[^\]]+\])?$").unwrap()
-    });
+fn parse_remote_fetch_urls(
+    stdout: &str,
+    configured: &BTreeMap<String, String>,
+) -> Vec<(String, String)> {
+    static LINE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^(\S+)\t(.+) \((fetch|push)\)(?:\s+\[[^\]]+\])?$").unwrap());
     let mut remotes: Vec<(String, String)> = Vec::new();
     for line in stdout.lines() {
-        let Some(c) = LINE.captures(line) else { continue };
+        let Some(c) = LINE.captures(line) else {
+            continue;
+        };
         let (name, fetch_url, direction) = (&c[1], &c[2], &c[3]);
         let url = match configured.get(name) {
             Some(configured) if recognize_provider(configured).is_some() => configured.as_str(),
@@ -407,7 +411,10 @@ pub async fn resolve_repository_identity(cwd: &Path) -> Option<RepositoryIdentit
 
     let canonical_key = normalize_git_remote_url(&remote_url);
     let repository_path = repository_path_of(&canonical_key, &remote_url);
-    let segments: Vec<&str> = repository_path.split('/').filter(|s| !s.is_empty()).collect();
+    let segments: Vec<&str> = repository_path
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
     let origin = remotes
         .iter()
         .find(|(n, _)| n == "origin")

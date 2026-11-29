@@ -93,7 +93,11 @@ async fn loader_never_fails() {
     assert_eq!(load_t3_project_file(dir.path()).await, None);
     std::fs::write(dir.path().join("t3.json"), r#"{"iconPath": "x.svg"}"#).unwrap();
     assert_eq!(
-        load_t3_project_file(dir.path()).await.unwrap().icon_path.as_deref(),
+        load_t3_project_file(dir.path())
+            .await
+            .unwrap()
+            .icon_path
+            .as_deref(),
         Some("x.svg")
     );
 }

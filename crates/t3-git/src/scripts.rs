@@ -65,7 +65,10 @@ pub fn project_script_runtime_env(ctx: &ScriptContext<'_>) -> BTreeMap<String, S
         ctx.project_root.to_string_lossy().into_owned(),
     )]);
     if let Some(wt) = ctx.worktree_path.filter(|p| !p.as_os_str().is_empty()) {
-        env.insert("T3CODE_WORKTREE_PATH".into(), wt.to_string_lossy().into_owned());
+        env.insert(
+            "T3CODE_WORKTREE_PATH".into(),
+            wt.to_string_lossy().into_owned(),
+        );
     }
     env.extend(ctx.extra_env.clone());
     env
@@ -94,9 +97,15 @@ pub struct ScriptRun {
 }
 
 /// Run `script` to completion and collect its output.
-pub async fn run_project_script(script: &ProjectScript, ctx: &ScriptContext<'_>) -> Result<ScriptRun> {
+pub async fn run_project_script(
+    script: &ProjectScript,
+    ctx: &ScriptContext<'_>,
+) -> Result<ScriptRun> {
     let out = project_script_command(script, ctx).output().await?;
     let mut output = String::from_utf8_lossy(&out.stdout).into_owned();
     output.push_str(&String::from_utf8_lossy(&out.stderr));
-    Ok(ScriptRun { exit_code: out.status.code(), output })
+    Ok(ScriptRun {
+        exit_code: out.status.code(),
+        output,
+    })
 }

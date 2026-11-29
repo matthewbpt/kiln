@@ -51,19 +51,47 @@ pub struct T3ProjectFileScript {
     pub name: String,
     #[serde(deserialize_with = "trimmed")]
     pub command: String,
-    #[serde(default, deserialize_with = "some", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub icon: Option<ProjectScriptIcon>,
-    #[serde(default, deserialize_with = "some", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub run_on_worktree_create: Option<bool>,
-    #[serde(default, deserialize_with = "some", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub run_on_settle: Option<bool>,
-    #[serde(default, deserialize_with = "some", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub stop_on_settle: Option<bool>,
-    #[serde(default, deserialize_with = "some", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub r#async: Option<bool>,
-    #[serde(default, deserialize_with = "some_trimmed", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some_trimmed",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub preview_url: Option<String>,
-    #[serde(default, deserialize_with = "some", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub auto_open_preview: Option<bool>,
 }
 
@@ -91,19 +119,47 @@ pub struct T3ProjectFile {
         skip_serializing_if = "Option::is_none"
     )]
     pub schema: Option<String>,
-    #[serde(default, deserialize_with = "some_trimmed_path", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some_trimmed_path",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub icon_path: Option<String>,
-    #[serde(default, deserialize_with = "some", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub default_thread_env_mode: Option<ThreadEnvMode>,
-    #[serde(default, deserialize_with = "some", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub worktree_submodules: Option<WorktreeSubmodules>,
-    #[serde(default, deserialize_with = "some", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub ignore_repositories: Option<Vec<String>>,
-    #[serde(default, deserialize_with = "some", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub worktree_layout: Option<WorktreeLayout>,
-    #[serde(default, deserialize_with = "some_trimmed_path", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some_trimmed_path",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub worktree_sparse_patterns_path: Option<String>,
-    #[serde(default, deserialize_with = "scripts", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "scripts",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub scripts: Option<Vec<T3ProjectFileScript>>,
 }
 
@@ -161,7 +217,11 @@ fn strip_lenient_json(input: &str) -> String {
         LazyLock::new(|| Regex::new(r#"("(?:[^"\\]|\\.)*")|,(\s*[}\]])"#).unwrap());
     // Whitespace keeps adjacent tokens apart.
     let stripped = COMMENTS.replace_all(input, |c: &Captures| {
-        if c.get(1).is_some() { c[0].to_string() } else { " ".to_string() }
+        if c.get(1).is_some() {
+            c[0].to_string()
+        } else {
+            " ".to_string()
+        }
     });
     TRAILING_COMMAS
         .replace_all(&stripped, |c: &Captures| match (c.get(1), c.get(2)) {
