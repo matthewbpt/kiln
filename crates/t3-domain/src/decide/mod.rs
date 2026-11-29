@@ -1,0 +1,205 @@
+//! `decide`: a public command, the thread's projection and the provider's capabilities in; the
+//! events and effects out, or a [`Rejection`].
+//!
+//! Commands are split by what they act on: `thread` (lifecycle and flags), `message`
+//! (dispatch, run creation, steering), `run` (interrupt, stop, runtime requests) and `queue`.
+
+mod message;
+mod queue;
+mod run;
+mod thread;
+
+use t3_protocol::orchestration::{Command, ThreadProjection};
+use t3_protocol::time::Timestamp;
+
+use crate::ctx::{Ctx, Origin};
+use crate::{Caps, IdSource, Plan, Rejection};
+
+pub(crate) use queue::start_next_queued;
+
+/// Decides one command against the thread it names.
+///
+/// `thread` is `None` only for a thread that does not exist yet; `thread.create` requires it
+/// and every other command rejects it. The projection is not changed: apply the plan's events
+/// with [`crate::apply`] when committing them.
+pub fn decide(
+    command: &Command,
+    thread: Option<&ThreadProjection>,
+    caps: &Caps,
+    now: Timestamp,
+    ids: &mut dyn IdSource,
+) -> Result<Plan, Rejection> {
+    if let Command::ThreadCreate { .. } = command {
+        return thread::create(command, thread, caps, now, ids);
+    }
+    let (command_id, thread_id) = target(command)
+        .ok_or_else(|| Rejection::Unsupported(command.command_type().to_owned()))?;
+    let projection = thread.ok_or_else(|| Rejection::ThreadNotFound(thread_id.clone()))?;
+    if projection.thread.deleted_at.is_some() {
+        // Stopping a deleted thread is a no-op, not an error.
+        if matches!(command, Command::ThreadStop { .. }) {
+            return Ok(Plan::default());
+        }
+        return Err(Rejection::ThreadDeleted(thread_id.clone()));
+    }
+    let mut ctx = Ctx::new(
+        projection.clone(),
+        caps,
+        now,
+        Origin::Command(command_id.clone()),
+        ids,
+    );
+    match command {
+        Command::ThreadArchive { .. } => thread::archive(&mut ctx)?,
+        Command::ThreadUnarchive { .. } => thread::unarchive(&mut ctx)?,
+        Command::ThreadDelete { only_if_unused, .. } => {
+            thread::delete(&mut ctx, only_if_unused.unwrap_or(false))?
+        }
+        Command::ThreadSettle {
+            expected_latest_run_id,
+            settled_at,
+            ..
+        } => thread::settle(&mut ctx, expected_latest_run_id.as_ref(), *settled_at)?,
+        Command::ThreadUnsettle {
+            restore_unsettled_at,
+            ..
+        } => thread::unsettle(&mut ctx, restore_unsettled_at.as_ref())?,
+        Command::ThreadPin { order_key, .. } => thread::pin(&mut ctx, order_key.as_deref())?,
+        Command::ThreadUnpin { .. } => thread::unpin(&mut ctx)?,
+        Command::ThreadVisit {
+            visited_at,
+            opened,
+            ..
+        } => thread::visit(&mut ctx, visited_at, opened.unwrap_or(false))?,
+        Command::ThreadMetadataUpdate { .. } => thread::metadata_update(&mut ctx, command)?,
+        Command::ThreadRuntimeModeSet { runtime_mode, .. } => {
+            thread::set_runtime_mode(&mut ctx, *runtime_mode)?
+        }
+        Command::ThreadInteractionModeSet {
+            interaction_mode, ..
+        } => thread::set_interaction_mode(&mut ctx, *interaction_mode)?,
+        Command::ThreadModelSelectionSet {
+            model_selection, ..
+        } => thread::set_model_selection(&mut ctx, model_selection)?,
+        Command::MessageDispatch(message) => message::dispatch(&mut ctx, message)?,
+        Command::RunInterrupt {
+            run_id,
+            reason,
+            hold_queue,
+            ..
+        } => run::interrupt(&mut ctx, run_id, reason.as_deref(), hold_queue.unwrap_or(false))?,
+        Command::ThreadStop { reason, .. } => run::stop(&mut ctx, reason.as_deref())?,
+        Command::RuntimeRequestRespond { .. } => run::respond(&mut ctx, command)?,
+        Command::QueuedRunCancel { run_id, .. } => queue::cancel(&mut ctx, run_id)?,
+        Command::QueuedRunStart { run_id, .. } => queue::start(&mut ctx, run_id)?,
+        Command::QueuedRunEdit { .. } => queue::edit(&mut ctx, command)?,
+        Command::QueueResume { .. } => queue::resume(&mut ctx)?,
+        other => return Err(Rejection::Unsupported(other.command_type().to_owned())),
+    }
+    Ok(ctx.finish())
+}
+
+/// The idempotency key and thread of the commands this build decides.
+fn target(
+    command: &Command,
+) -> Option<(
+    &t3_protocol::ids::CommandId,
+    &t3_protocol::ids::ThreadId,
+)> {
+    use Command::*;
+    match command {
+        ThreadArchive {
+            command_id,
+            thread_id,
+        }
+        | ThreadUnarchive {
+            command_id,
+            thread_id,
+        }
+        | ThreadDelete {
+            command_id,
+            thread_id,
+            ..
+        }
+        | ThreadSettle {
+            command_id,
+            thread_id,
+            ..
+        }
+        | ThreadUnsettle {
+            command_id,
+            thread_id,
+            ..
+        }
+        | ThreadPin {
+            command_id,
+            thread_id,
+            ..
+        }
+        | ThreadUnpin {
+            command_id,
+            thread_id,
+        }
+        | ThreadVisit {
+            command_id,
+            thread_id,
+            ..
+        }
+        | ThreadMetadataUpdate {
+            command_id,
+            thread_id,
+            ..
+        }
+        | ThreadRuntimeModeSet {
+            command_id,
+            thread_id,
+            ..
+        }
+        | ThreadInteractionModeSet {
+            command_id,
+            thread_id,
+            ..
+        }
+        | ThreadModelSelectionSet {
+            command_id,
+            thread_id,
+            ..
+        }
+        | RunInterrupt {
+            command_id,
+            thread_id,
+            ..
+        }
+        | ThreadStop {
+            command_id,
+            thread_id,
+            ..
+        }
+        | RuntimeRequestRespond {
+            command_id,
+            thread_id,
+            ..
+        }
+        | QueuedRunCancel {
+            command_id,
+            thread_id,
+            ..
+        }
+        | QueuedRunStart {
+            command_id,
+            thread_id,
+            ..
+        }
+        | QueuedRunEdit {
+            command_id,
+            thread_id,
+            ..
+        }
+        | QueueResume {
+            command_id,
+            thread_id,
+        } => Some((command_id, thread_id)),
+        MessageDispatch(message) => Some((&message.command_id, &message.thread_id)),
+        _ => None,
+    }
+}

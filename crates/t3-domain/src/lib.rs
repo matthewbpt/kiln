@@ -1,14 +1,41 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
-}
+//! The pure orchestration core: commands become events, events become projections.
+//!
+//! No I/O, no clock, no randomness. Everything impure comes in through arguments (`now`, an
+//! [`IdSource`], the provider [`Caps`]) so the server and the client share one implementation.
+//!
+//! - [`apply`] is the reducer: an event is an upsert of the entity it carries.
+//! - [`decide`] turns a public [`t3_protocol::orchestration::Command`] into a [`Plan`].
+//! - [`ingest`] turns a [`ProviderInput`] (what a provider adapter reports) into a [`Plan`].
+//! - [`thread_shell`] derives the sidebar row from a projection.
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+mod caps;
+mod ctx;
+mod decide;
+mod effect;
+mod ids;
+mod ingest;
+mod projection;
+mod query;
+mod rejection;
+mod shell;
 
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
+pub use caps::{Caps, TurnCaps};
+pub use decide::decide;
+pub use effect::{Effect, PendingEffect, TitleKind};
+pub use ids::{IdSource, SequentialIds};
+pub use ingest::{ProviderInput, TurnOutcome, ingest};
+pub use projection::{apply, empty_projection};
+pub use rejection::Rejection;
+pub use shell::thread_shell;
+
+use t3_protocol::orchestration::DomainEvent;
+
+/// What a command or provider input decided: events to append and effects to enqueue, in order.
+///
+/// The caller commits both in one transaction, applying `events` to the projection with
+/// [`apply`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Plan {
+    pub events: Vec<DomainEvent>,
+    pub effects: Vec<PendingEffect>,
 }
