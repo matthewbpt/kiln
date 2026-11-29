@@ -23,6 +23,7 @@ use crate::{Caps, Effect, IdSource, Plan, Rejection};
 
 /// What a provider adapter reports. Each variant names the run it belongs to.
 #[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)] // short-lived input value; boxing buys nothing
 pub enum ProviderInput {
     /// The provider accepted the run's prompt and began a turn.
     TurnStarted(TurnStarted),
