@@ -26,7 +26,8 @@ async fn read_stream(
         assert_eq!(frame["_tag"], "Chunk", "{frame}");
         assert_eq!(frame["requestId"], request_id);
         values.extend(frame["values"].as_array().unwrap().iter().cloned());
-        ws.send(json!({"_tag": "Ack", "requestId": request_id})).await;
+        ws.send(json!({"_tag": "Ack", "requestId": request_id}))
+            .await;
         if done(&values) {
             return values;
         }
@@ -63,7 +64,10 @@ async fn the_recorded_mobile_session_replays_against_the_orchestrator() {
     let mut pending = false;
     for _ in 0..100 {
         let projection = setup
-            .ok("orchestration.getThreadProjection", json!({"threadId": "thread-v2"}))
+            .ok(
+                "orchestration.getThreadProjection",
+                json!({"threadId": "thread-v2"}),
+            )
             .await;
         if projection["runtimeRequests"][0]["status"] == "pending" {
             pending = true;
@@ -137,7 +141,8 @@ async fn the_recorded_mobile_session_replays_against_the_orchestrator() {
                     if reply["_tag"] == "Exit" {
                         break reply;
                     }
-                    ws.send(json!({"_tag": "Ack", "requestId": reply["requestId"]})).await;
+                    ws.send(json!({"_tag": "Ack", "requestId": reply["requestId"]}))
+                        .await;
                 };
                 assert_eq!(reply["requestId"], id.unwrap(), "{reply}");
                 assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");

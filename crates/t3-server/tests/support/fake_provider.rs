@@ -24,6 +24,7 @@ pub struct TurnCtx {
 }
 
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum Step {
     Emit(ProviderEvent),
     /// Wait until the test calls [`FakeProvider::release`] with this name.
@@ -83,7 +84,12 @@ impl FakeProvider {
     }
 
     pub fn fail_open_with(&self, message: &str) {
-        self.inner.state.lock().unwrap().fail_open.push_back(message.to_owned());
+        self.inner
+            .state
+            .lock()
+            .unwrap()
+            .fail_open
+            .push_back(message.to_owned());
     }
 
     pub fn opened(&self) -> Vec<OpenSessionInput> {
@@ -422,7 +428,12 @@ pub fn approval_then_reply(ctx: &TurnCtx, request_id: &str, text: &str) -> Vec<S
 pub fn hold_at(ctx: &TurnCtx, gate: &str, text: &str) -> Vec<Step> {
     vec![
         turn_running(ctx),
-        assistant(ctx, &format!("{}:a1", ctx.provider_turn_id), "working", true),
+        assistant(
+            ctx,
+            &format!("{}:a1", ctx.provider_turn_id),
+            "working",
+            true,
+        ),
         Step::Gate(gate.to_owned()),
         assistant(ctx, &format!("{}:a1", ctx.provider_turn_id), text, false),
         terminal(ctx, TurnStatus::Completed),

@@ -137,7 +137,6 @@ impl App {
             store,
             clock: std::sync::Arc::new(t3_store::SystemClock),
             environment_id: environment_id.clone(),
-            home: options.home.clone(),
             worktrees_dir: options.home.join("worktrees"),
             descriptor: environment::descriptor(&environment_id, &label, &options.version),
             providers: ProviderRegistry::new(&options.providers, &options.home),

@@ -563,10 +563,7 @@ impl Store {
 
     /// A thread's projection and the log sequence it is consistent with, read in one
     /// transaction (the `snapshotSequence` of a thread stream's snapshot).
-    pub fn thread_snapshot(
-        &self,
-        thread_id: &ThreadId,
-    ) -> Result<(u64, Option<ThreadProjection>)> {
+    pub fn thread_snapshot(&self, thread_id: &ThreadId) -> Result<(u64, Option<ThreadProjection>)> {
         self.read(|conn| {
             let tx = conn.transaction()?;
             let head = crate::log::head(&tx)?;

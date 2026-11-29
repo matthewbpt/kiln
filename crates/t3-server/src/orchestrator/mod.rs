@@ -78,7 +78,6 @@ pub(crate) struct Inner {
     pub store: Store,
     pub clock: Arc<dyn Clock>,
     pub environment_id: String,
-    pub home: PathBuf,
     pub worktrees_dir: PathBuf,
     pub descriptor: ExecutionEnvironmentDescriptor,
     pub providers: ProviderRegistry,
@@ -102,7 +101,6 @@ pub(crate) struct OrchestratorParts {
     pub store: Store,
     pub clock: Arc<dyn Clock>,
     pub environment_id: String,
-    pub home: PathBuf,
     pub worktrees_dir: PathBuf,
     pub descriptor: ExecutionEnvironmentDescriptor,
     pub providers: ProviderRegistry,
@@ -116,7 +114,6 @@ impl Orchestrator {
                 store: parts.store,
                 clock: parts.clock,
                 environment_id: parts.environment_id,
-                home: parts.home,
                 worktrees_dir: parts.worktrees_dir,
                 descriptor: parts.descriptor,
                 providers: parts.providers,
@@ -169,7 +166,10 @@ impl Orchestrator {
     }
 
     /// Where a thread's provider session is bound: one session id per thread and instance.
-    pub(crate) fn provider_session_id(thread_id: &ThreadId, instance_id: &str) -> ProviderSessionId {
+    pub(crate) fn provider_session_id(
+        thread_id: &ThreadId,
+        instance_id: &str,
+    ) -> ProviderSessionId {
         ProviderSessionId::new(format!(
             "provider-session:thread:{}:instance:{}",
             encode_part(thread_id.as_str()),
@@ -281,9 +281,8 @@ impl Orchestrator {
                 let caps = self.caps_of(&parent);
                 match t3_domain::child_settled(&parent, &child, &caps, self.now(), &mut UuidIds) {
                     Ok(plan) if !plan.events.is_empty() || !plan.effects.is_empty() => {
-                        if let Err(error) = self
-                            .commit(Self::plan_commit(plan, &parent_id, None))
-                            .await
+                        if let Err(error) =
+                            self.commit(Self::plan_commit(plan, &parent_id, None)).await
                         {
                             tracing::warn!(%parent_id, %error, "recording a delegated result failed");
                         }
@@ -317,7 +316,8 @@ impl Orchestrator {
             };
             match t3_domain::wake_settled(&current, &run_id, &caps, self.now(), &mut UuidIds) {
                 Ok(plan) if !plan.events.is_empty() || !plan.effects.is_empty() => {
-                    if let Err(error) = self.commit(Self::plan_commit(plan, thread_id, None)).await {
+                    if let Err(error) = self.commit(Self::plan_commit(plan, thread_id, None)).await
+                    {
                         tracing::warn!(%thread_id, %error, "settling a wake failed");
                     }
                 }
@@ -366,7 +366,11 @@ impl Orchestrator {
                     vec![EffectCancel {
                         thread_id: thread_id.clone(),
                         effect_types: Some(
-                            cancel.effect_types.iter().map(|t| (*t).to_owned()).collect(),
+                            cancel
+                                .effect_types
+                                .iter()
+                                .map(|t| (*t).to_owned())
+                                .collect(),
                         ),
                     }]
                 })
@@ -423,17 +427,28 @@ impl Orchestrator {
         if projection.is_none() && command.command_type() == "thread.create" {
             if self.inner.providers.get(&instance_id).is_none() {
                 return self
-                    .reject(&receipt, format!("Provider instance {instance_id} is not available."))
+                    .reject(
+                        &receipt,
+                        format!("Provider instance {instance_id} is not available."),
+                    )
                     .await;
             }
             let id: t3_protocol::ids::ProjectId = project_id.as_str().into();
-            if self.blocking(move |store| store.project(&id)).await?.is_none() {
+            if self
+                .blocking(move |store| store.project(&id))
+                .await?
+                .is_none()
+            {
                 return self
                     .reject(&receipt, format!("Project {project_id} was not found."))
                     .await;
             }
         }
-        let caps = self.caps(&thread_id, &instance_id, self.workspace_root_of(&project_id)?);
+        let caps = self.caps(
+            &thread_id,
+            &instance_id,
+            self.workspace_root_of(&project_id)?,
+        );
         let plan = t3_domain::decide(
             &command,
             projection.as_ref(),
@@ -488,7 +503,8 @@ impl Orchestrator {
         if plan.events.is_empty() && plan.effects.is_empty() {
             return Ok(());
         }
-        self.commit(Self::plan_commit(plan, thread_id, None)).await?;
+        self.commit(Self::plan_commit(plan, thread_id, None))
+            .await?;
         Ok(())
     }
 
@@ -509,8 +525,7 @@ impl Orchestrator {
             .iter()
             .find(|s| s.kind == t3_protocol::orchestration::CheckpointScopeKind::RootRun)
             .ok_or("has no checkpoints")?;
-        let reference =
-            |n: u64| t3_git::checkpoint::checkpoint_ref(scope.id.as_str(), n as u32);
+        let reference = |n: u64| t3_git::checkpoint::checkpoint_ref(scope.id.as_str(), n as u32);
         t3_git::checkpoint::diff_checkpoints(
             std::path::Path::new(&scope.cwd),
             &reference(from),
@@ -526,7 +541,8 @@ impl Orchestrator {
         thread_id: &ThreadId,
     ) -> Result<Option<ThreadProjection>, DispatchError> {
         let id = thread_id.clone();
-        self.blocking(move |store| store.thread_projection(&id)).await
+        self.blocking(move |store| store.thread_projection(&id))
+            .await
     }
 }
 

@@ -75,7 +75,6 @@ pub(crate) fn register(registry: &mut Registry, state: Arc<ServerState>) {
             stream::iter([RpcResult::Ok(welcome), Ok(ready)]).chain(stream::pending())
         },
     );
-
 }
 
 /// The current time as `DateTimeUtc` text.
@@ -92,7 +91,11 @@ fn server_config(state: &ServerState) -> ServerConfig {
         keybindings_config_path: format!("{home}/keybindings.json"),
         keybindings: Vec::new(),
         issues: Vec::new(),
-        providers: state.orchestrator.inner.providers.server_providers(&state.home, &now()),
+        providers: state
+            .orchestrator
+            .inner
+            .providers
+            .server_providers(&state.home, &now()),
         available_editors: Vec::new(),
         observability: ServerObservability {
             logs_directory_path: format!("{home}/logs"),

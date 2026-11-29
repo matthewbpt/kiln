@@ -12,7 +12,9 @@ use support::{Harness, init_repo};
 use t3_providers::events::TurnStatus;
 
 fn event_type(item: &Value) -> Option<&str> {
-    (item["kind"] == "event").then(|| item["event"]["type"].as_str()).flatten()
+    (item["kind"] == "event")
+        .then(|| item["event"]["type"].as_str())
+        .flatten()
 }
 
 async fn create_project(rpc: &mut Rpc, root: &std::path::Path) -> String {
@@ -63,7 +65,10 @@ async fn a_launched_thread_runs_a_turn_and_streams_it() {
     let mut rpc = harness.rpc().await;
 
     let shell = rpc
-        .subscribe("orchestration.subscribeShell", json!({"requestCompletionMarker": true}))
+        .subscribe(
+            "orchestration.subscribeShell",
+            json!({"requestCompletionMarker": true}),
+        )
         .await;
     let snapshot = rpc.next(shell).await;
     assert_eq!(snapshot["kind"], "snapshot");
@@ -71,7 +76,9 @@ async fn a_launched_thread_runs_a_turn_and_streams_it() {
     assert_eq!(rpc.next(shell).await["kind"], "synchronized");
 
     let project = create_project(&mut rpc, repo.path()).await;
-    let item = rpc.next_matching(shell, |i| i["kind"] == "project.updated").await;
+    let item = rpc
+        .next_matching(shell, |i| i["kind"] == "project.updated")
+        .await;
     assert_eq!(item["project"]["title"], "Demo");
 
     fake.script(|ctx| {
@@ -82,7 +89,12 @@ async fn a_launched_thread_runs_a_turn_and_streams_it() {
             terminal(ctx, TurnStatus::Completed),
         ]
     });
-    let launched = rpc.ok("orchestration.launchThread", launch(&project, "cmd-launch", Some("say hello"))).await;
+    let launched = rpc
+        .ok(
+            "orchestration.launchThread",
+            launch(&project, "cmd-launch", Some("say hello")),
+        )
+        .await;
     let thread = launched["threadId"].as_str().unwrap().to_owned();
     assert_eq!(launched["resumed"], false);
     assert_eq!(launched["projection"]["runs"][0]["status"], "starting");
@@ -92,7 +104,10 @@ async fn a_launched_thread_runs_a_turn_and_streams_it() {
 
     // A thread stream opened now sees the whole turn in its snapshot.
     let stream = rpc
-        .subscribe("orchestration.subscribeThread", json!({"threadId": thread, "requestCompletionMarker": true}))
+        .subscribe(
+            "orchestration.subscribeThread",
+            json!({"threadId": thread, "requestCompletionMarker": true}),
+        )
         .await;
     let first = rpc.next(stream).await;
     assert_eq!(first["kind"], "snapshot");
@@ -108,7 +123,8 @@ async fn a_launched_thread_runs_a_turn_and_streams_it() {
     assert_eq!(rpc.next(stream).await["kind"], "synchronized");
 
     // The checkpoint landed even though the fake never touched a file.
-    rpc.next_matching(stream, |i| event_type(i) == Some("checkpoint.captured")).await;
+    rpc.next_matching(stream, |i| event_type(i) == Some("checkpoint.captured"))
+        .await;
     assert_eq!(fake.turns().len(), 1);
     assert_eq!(fake.turns()[0].text, "say hello");
 }
@@ -123,7 +139,12 @@ async fn a_second_message_queues_behind_the_first_and_runs_after_it() {
 
     fake.script(|ctx| hold_at(ctx, "first", "first done"));
     fake.script(|ctx| reply(ctx, "second done"));
-    let launched = rpc.ok("orchestration.launchThread", launch(&project, "cmd-launch", Some("one"))).await;
+    let launched = rpc
+        .ok(
+            "orchestration.launchThread",
+            launch(&project, "cmd-launch", Some("one")),
+        )
+        .await;
     let thread = launched["threadId"].as_str().unwrap().to_owned();
     let stream = rpc
         .subscribe("orchestration.subscribeThread", json!({"threadId": thread}))
@@ -170,10 +191,17 @@ async fn interrupting_a_running_turn_ends_it_interrupted() {
     let mut rpc = harness.rpc().await;
     let project = create_project(&mut rpc, repo.path()).await;
     fake.script(|ctx| hold_at(ctx, "never", "unreachable"));
-    let launched = rpc.ok("orchestration.launchThread", launch(&project, "cmd-launch", Some("work"))).await;
+    let launched = rpc
+        .ok(
+            "orchestration.launchThread",
+            launch(&project, "cmd-launch", Some("work")),
+        )
+        .await;
     let thread = launched["threadId"].as_str().unwrap().to_owned();
     let run = format!("run:thread:{thread}:ordinal:1");
-    let stream = rpc.subscribe("orchestration.subscribeThread", json!({"threadId": thread})).await;
+    let stream = rpc
+        .subscribe("orchestration.subscribeThread", json!({"threadId": thread}))
+        .await;
     rpc.next(stream).await;
     rpc.next_matching(stream, |i| {
         event_type(i) == Some("run.updated") && i["event"]["payload"]["status"] == "running"
@@ -190,7 +218,8 @@ async fn interrupting_a_running_turn_ends_it_interrupted() {
     })
     .await;
     assert_eq!(fake.interrupts().len(), 1);
-    rpc.next_matching(stream, |i| event_type(i) == Some("checkpoint.captured")).await;
+    rpc.next_matching(stream, |i| event_type(i) == Some("checkpoint.captured"))
+        .await;
 }
 
 #[tokio::test]
@@ -201,9 +230,16 @@ async fn an_approval_request_waits_for_the_answer_and_the_turn_continues() {
     let mut rpc = harness.rpc().await;
     let project = create_project(&mut rpc, repo.path()).await;
     fake.script(|ctx| approval_then_reply(ctx, "req-1", "all done"));
-    let launched = rpc.ok("orchestration.launchThread", launch(&project, "cmd-launch", Some("do it"))).await;
+    let launched = rpc
+        .ok(
+            "orchestration.launchThread",
+            launch(&project, "cmd-launch", Some("do it")),
+        )
+        .await;
     let thread = launched["threadId"].as_str().unwrap().to_owned();
-    let stream = rpc.subscribe("orchestration.subscribeThread", json!({"threadId": thread})).await;
+    let stream = rpc
+        .subscribe("orchestration.subscribeThread", json!({"threadId": thread}))
+        .await;
     rpc.next(stream).await;
     let request = rpc
         .next_matching(stream, |i| event_type(i) == Some("runtime-request.updated"))
@@ -233,9 +269,16 @@ async fn a_thread_subscription_resumes_after_a_disconnect_without_losing_events(
     let mut rpc = harness.rpc().await;
     let project = create_project(&mut rpc, repo.path()).await;
     fake.script(|ctx| reply(ctx, "first reply"));
-    let launched = rpc.ok("orchestration.launchThread", launch(&project, "cmd-launch", Some("one"))).await;
+    let launched = rpc
+        .ok(
+            "orchestration.launchThread",
+            launch(&project, "cmd-launch", Some("one")),
+        )
+        .await;
     let thread = launched["threadId"].as_str().unwrap().to_owned();
-    let stream = rpc.subscribe("orchestration.subscribeThread", json!({"threadId": thread})).await;
+    let stream = rpc
+        .subscribe("orchestration.subscribeThread", json!({"threadId": thread}))
+        .await;
     let snapshot = rpc.next(stream).await;
     let mut cursor = snapshot["snapshotSequence"].as_u64().unwrap();
     // Read until the first turn is over, tracking the cursor like a client.
@@ -251,11 +294,17 @@ async fn a_thread_subscription_resumes_after_a_disconnect_without_losing_events(
     fake.script(|ctx| reply(ctx, "second reply"));
     let mut other = harness.rpc().await;
     other
-        .ok("orchestration.dispatchCommand", dispatch_message(&thread, "cmd-2", "two"))
+        .ok(
+            "orchestration.dispatchCommand",
+            dispatch_message(&thread, "cmd-2", "two"),
+        )
         .await;
     for _ in 0..100 {
         let projection = other
-            .ok("orchestration.getThreadProjection", json!({"threadId": thread}))
+            .ok(
+                "orchestration.getThreadProjection",
+                json!({"threadId": thread}),
+            )
             .await;
         if projection["runs"][1]["checkpointId"].is_string() {
             break;
@@ -294,5 +343,8 @@ async fn a_thread_subscription_resumes_after_a_disconnect_without_losing_events(
         )
         .await;
     let first = other.next(shell).await;
-    assert!(first["kind"] == "project.updated" || first["kind"] == "thread.updated", "{first}");
+    assert!(
+        first["kind"] == "project.updated" || first["kind"] == "thread.updated",
+        "{first}"
+    );
 }

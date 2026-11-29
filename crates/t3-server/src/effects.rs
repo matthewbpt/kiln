@@ -147,7 +147,11 @@ pub(crate) async fn recover(orchestrator: &Orchestrator) {
         .blocking(|store| store.reconcile_outbox(REPLAY_SAFE_EFFECT_TYPES))
         .await
     {
-        Ok(report) => tracing::info!(requeued = report.requeued, cancelled = report.cancelled, "outbox reconciled"),
+        Ok(report) => tracing::info!(
+            requeued = report.requeued,
+            cancelled = report.cancelled,
+            "outbox reconciled"
+        ),
         Err(error) => tracing::error!(%error, "outbox reconciliation failed"),
     }
     let Ok(snapshot) = orchestrator.blocking(|store| store.shell_snapshot()).await else {
@@ -162,8 +166,12 @@ pub(crate) async fn recover(orchestrator: &Orchestrator) {
             outcome: TurnOutcome::Interrupted,
         };
         match orchestrator.ingest(&thread.id, input).await {
-            Ok(()) => tracing::info!(thread = %thread.id, run = %run_id, "interrupted an orphaned run"),
-            Err(error) => tracing::warn!(thread = %thread.id, %error, "could not interrupt an orphaned run"),
+            Ok(()) => {
+                tracing::info!(thread = %thread.id, run = %run_id, "interrupted an orphaned run")
+            }
+            Err(error) => {
+                tracing::warn!(thread = %thread.id, %error, "could not interrupt an orphaned run")
+            }
         }
     }
 }
@@ -342,7 +350,8 @@ impl OrchestratorEffects {
             .await;
         if let Err(error) = started {
             // The run is already `running`; retrying the effect would not help it.
-            self.fail_run(thread_id, run_id.clone(), &error.to_string()).await;
+            self.fail_run(thread_id, run_id.clone(), &error.to_string())
+                .await;
         }
         Ok(())
     }
@@ -361,7 +370,10 @@ impl OrchestratorEffects {
             if live.instance_id == instance_id && live.cwd == cwd {
                 return Ok(live);
             }
-            orchestrator.inner.sessions.remove_if(thread.id.as_str(), &live);
+            orchestrator
+                .inner
+                .sessions
+                .remove_if(thread.id.as_str(), &live);
             live.close().await;
         }
         let spec = orchestrator
@@ -428,7 +440,10 @@ impl OrchestratorEffects {
             session,
             mapper,
         ));
-        orchestrator.inner.sessions.insert(thread.id.as_str(), live.clone());
+        orchestrator
+            .inner
+            .sessions
+            .insert(thread.id.as_str(), live.clone());
         let pump = {
             let (orchestrator, live, thread_id) =
                 (orchestrator.clone(), live.clone(), thread.id.clone());
@@ -443,7 +458,10 @@ impl OrchestratorEffects {
                     }
                 }
                 // The session ended: whatever turn it was running ended with it.
-                orchestrator.inner.sessions.remove_if(thread_id.as_str(), &live);
+                orchestrator
+                    .inner
+                    .sessions
+                    .remove_if(thread_id.as_str(), &live);
                 let open = live.mapper.lock().unwrap().open_runs();
                 for run_id in open {
                     let input = ProviderInput::TurnCompleted {
@@ -472,7 +490,11 @@ impl OrchestratorEffects {
                 .map_err(text),
             None => {
                 // No process to stop (the server restarted): the run is over.
-                let projection = self.orchestrator.projection(thread_id).await.map_err(text)?;
+                let projection = self
+                    .orchestrator
+                    .projection(thread_id)
+                    .await
+                    .map_err(text)?;
                 if let Some(run) = projection.and_then(|p| {
                     p.runs
                         .into_iter()
@@ -482,7 +504,10 @@ impl OrchestratorEffects {
                         run_id: run.id,
                         outcome: TurnOutcome::Interrupted,
                     };
-                    self.orchestrator.ingest(thread_id, input).await.map_err(text)?;
+                    self.orchestrator
+                        .ingest(thread_id, input)
+                        .await
+                        .map_err(text)?;
                 }
                 Ok(())
             }
@@ -531,7 +556,11 @@ impl OrchestratorEffects {
         run: &t3_protocol::orchestration::Run,
     ) {
         let scope_id = ids::checkpoint_scope(&projection.thread.id, "root");
-        let Some(scope) = projection.checkpoint_scopes.iter().find(|s| s.id == scope_id) else {
+        let Some(scope) = projection
+            .checkpoint_scopes
+            .iter()
+            .find(|s| s.id == scope_id)
+        else {
             return;
         };
         let reference = t3_git::checkpoint::checkpoint_ref(
@@ -570,15 +599,17 @@ impl OrchestratorEffects {
         if run.checkpoint_id.is_some() {
             return Ok(()); // a retry of an effect that already landed
         }
-        let Some(scope) = projection.checkpoint_scopes.iter().find(|s| &s.id == scope_id) else {
+        let Some(scope) = projection
+            .checkpoint_scopes
+            .iter()
+            .find(|s| &s.id == scope_id)
+        else {
             return Err("The checkpoint scope is missing.".into());
         };
         let ordinal = run.ordinal;
         let reference = t3_git::checkpoint::checkpoint_ref(scope_id.as_str(), ordinal as u32);
-        let baseline = t3_git::checkpoint::checkpoint_ref(
-            scope_id.as_str(),
-            ordinal.saturating_sub(1) as u32,
-        );
+        let baseline =
+            t3_git::checkpoint::checkpoint_ref(scope_id.as_str(), ordinal.saturating_sub(1) as u32);
         let cwd = PathBuf::from(&scope.cwd);
         let work = async {
             t3_git::checkpoint::capture_checkpoint(&cwd, &reference).await?;
@@ -694,10 +725,16 @@ pub(crate) fn title_from(message: &str) -> String {
     } else if message.split_whitespace().count() > 8 {
         title.push_str("...");
     }
-    if title.is_empty() { "New thread".into() } else { title }
+    if title.is_empty() {
+        "New thread".into()
+    } else {
+        title
+    }
 }
 
-fn runtime_mode(mode: t3_protocol::orchestration::RuntimeMode) -> t3_providers::provider::RuntimeMode {
+fn runtime_mode(
+    mode: t3_protocol::orchestration::RuntimeMode,
+) -> t3_providers::provider::RuntimeMode {
     use t3_protocol::orchestration::RuntimeMode as Wire;
     use t3_providers::provider::RuntimeMode as Provider;
     match mode {

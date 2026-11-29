@@ -155,7 +155,9 @@ async fn shell_init(state: &mut ShellState) -> Result<(), RpcError> {
                 .map(|e| e.sequence)
                 .or(after)
                 .unwrap_or_default();
-            let items = shell_updates(&orchestrator, &events).await.map_err(internal)?;
+            let items = shell_updates(&orchestrator, &events)
+                .await
+                .map_err(internal)?;
             state.queue.extend(items.into_iter().map(Ok));
         }
         ShellResume::Snapshot => {
@@ -219,11 +221,13 @@ async fn shell_updates(
                     .blocking(move |store| store.thread_shell(&id))
                     .await?;
                 items.push(match shell {
-                    Some(thread) if thread.archived_at.is_none() => ShellStreamItem::ThreadUpdated {
-                        sequence,
-                        location: ShellLocation::Active,
-                        thread: Box::new(thread),
-                    },
+                    Some(thread) if thread.archived_at.is_none() => {
+                        ShellStreamItem::ThreadUpdated {
+                            sequence,
+                            location: ShellLocation::Active,
+                            thread: Box::new(thread),
+                        }
+                    }
                     _ => ShellStreamItem::ThreadRemoved {
                         sequence,
                         location: ShellLocation::Active,

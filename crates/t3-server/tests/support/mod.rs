@@ -58,7 +58,10 @@ impl Harness {
     }
 
     /// Like [`Self::start_fake`] on an existing home (a restart).
-    pub async fn start_fake_in(home: tempfile::TempDir, fake: &fake_provider::FakeProvider) -> Self {
+    pub async fn start_fake_in(
+        home: tempfile::TempDir,
+        fake: &fake_provider::FakeProvider,
+    ) -> Self {
         let mut options = options(home.path());
         options.providers = t3_server::providers::ProviderSetup::Explicit(vec![
             t3_server::providers::ProviderInstanceSpec {

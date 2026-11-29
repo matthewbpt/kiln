@@ -112,9 +112,12 @@ impl Orchestrator {
             .map_err(dispatch_failed)?
             .ok_or_else(|| fail(format!("Project {} was not found.", input.project_id)))?;
         let (branch, worktree_path) = self
-            .prepare_workspace(Path::new(&project.workspace_root), &input.workspace_strategy)
+            .prepare_workspace(
+                Path::new(&project.workspace_root),
+                &input.workspace_strategy,
+            )
             .await
-            .map_err(&fail)?;
+            .map_err(fail)?;
 
         let created: Command = serde_json::from_value(json!({
             "type": "thread.create",

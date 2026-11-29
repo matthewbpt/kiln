@@ -1,7 +1,6 @@
 //! The orchestration RPC methods: commands, launches, the shell and thread streams, projections,
 //! diffs and project mutations. See `docs/reference/rpc-catalogue.md`.
 
-use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use t3_protocol::auth::AuthScope;
@@ -126,11 +125,14 @@ pub(crate) fn register(registry: &mut Registry, orchestrator: &Orchestrator) {
         move |_, input: TurnItemInput| {
             let o = o.clone();
             async move {
-                let projection = o.projection(&input.thread_id).await.map_err(RpcError::defect)?;
+                let projection = o
+                    .projection(&input.thread_id)
+                    .await
+                    .map_err(RpcError::defect)?;
                 let item = projection.and_then(|p| {
-                    p.turn_items.into_iter().find(|item| {
-                        item.known().is_some_and(|k| k.id.as_str() == input.item_id)
-                    })
+                    p.turn_items
+                        .into_iter()
+                        .find(|item| item.known().is_some_and(|k| k.id.as_str() == input.item_id))
                 });
                 match item {
                     Some(item) => Ok(json!({"item": item})),
@@ -150,26 +152,33 @@ pub(crate) fn register(registry: &mut Registry, orchestrator: &Orchestrator) {
         #[serde(default)]
         ignore_whitespace: Option<bool>,
     }
-    for method in ["orchestration.getTurnDiff", "orchestration.getFullThreadDiff"] {
+    for method in [
+        "orchestration.getTurnDiff",
+        "orchestration.getFullThreadDiff",
+    ] {
         let o = orchestrator.clone();
         let full = method.ends_with("getFullThreadDiff");
-        registry.register_unary(method, AuthScope::OrchestrationRead, move |_, input: DiffInput| {
-            let o = o.clone();
-            async move {
-                let from = if full { 0 } else { input.from_turn_count };
-                let diff = o
-                    .turn_diff(&input.thread_id, from, input.to_turn_count)
-                    .await
-                    .map_err(|m| projection_error(&input.thread_id, &m))?;
-                let _ = input.ignore_whitespace;
-                Ok(json!({
-                    "fromTurnCount": from,
-                    "toTurnCount": input.to_turn_count,
-                    "threadId": input.thread_id,
-                    "diff": diff,
-                }))
-            }
-        });
+        registry.register_unary(
+            method,
+            AuthScope::OrchestrationRead,
+            move |_, input: DiffInput| {
+                let o = o.clone();
+                async move {
+                    let from = if full { 0 } else { input.from_turn_count };
+                    let diff = o
+                        .turn_diff(&input.thread_id, from, input.to_turn_count)
+                        .await
+                        .map_err(|m| projection_error(&input.thread_id, &m))?;
+                    let _ = input.ignore_whitespace;
+                    Ok(json!({
+                        "fromTurnCount": from,
+                        "toTurnCount": input.to_turn_count,
+                        "threadId": input.thread_id,
+                        "diff": diff,
+                    }))
+                }
+            },
+        );
     }
 
     let o = orchestrator.clone();
@@ -189,7 +198,6 @@ pub(crate) fn register(registry: &mut Registry, orchestrator: &Orchestrator) {
             }
         },
     );
-    let _ = futures::stream::empty::<()>().boxed();
 }
 
 fn projection_error(thread_id: &ThreadId, message: &str) -> RpcError {

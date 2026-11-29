@@ -25,14 +25,19 @@ impl Mcp {
             .header("authorization", authorization)
             .header("content-type", "application/json")
             .header("accept", "application/json, text/event-stream")
-            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            .json(
+                &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
                 "protocolVersion": "2025-06-18", "capabilities": {},
-                "clientInfo": {"name": "agent", "version": "1"}}}))
+                "clientInfo": {"name": "agent", "version": "1"}}}),
+            )
             .send()
             .await
             .unwrap();
         assert_eq!(response.status(), 200);
-        let session = response.headers()["mcp-session-id"].to_str().unwrap().to_owned();
+        let session = response.headers()["mcp-session-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
         Mcp {
             http,
             endpoint: endpoint.to_owned(),
@@ -52,8 +57,10 @@ impl Mcp {
             .header("mcp-session-id", &self.session)
             .header("content-type", "application/json")
             .header("accept", "application/json, text/event-stream")
-            .json(&json!({"jsonrpc": "2.0", "id": self.next, "method": "tools/call",
-                "params": {"name": name, "arguments": arguments}}))
+            .json(
+                &json!({"jsonrpc": "2.0", "id": self.next, "method": "tools/call",
+                "params": {"name": name, "arguments": arguments}}),
+            )
             .send()
             .await
             .unwrap()
@@ -102,7 +109,10 @@ async fn an_agent_launches_reads_and_messages_threads_through_mcp() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let opened = fake.opened();
-    let config = opened[0].mcp.clone().expect("the T3 MCP server is injected");
+    let config = opened[0]
+        .mcp
+        .clone()
+        .expect("the T3 MCP server is injected");
     assert!(config.endpoint.ends_with("/mcp"), "{}", config.endpoint);
     let mut mcp = Mcp::connect(&config.endpoint, &config.authorization_header).await;
 
@@ -119,7 +129,10 @@ async fn an_agent_launches_reads_and_messages_threads_through_mcp() {
     assert!(child["runId"].is_string());
 
     let waited = mcp
-        .tool("t3_thread_wait", json!({"threadId": child_id, "timeoutMs": 10000}))
+        .tool(
+            "t3_thread_wait",
+            json!({"threadId": child_id, "timeoutMs": 10000}),
+        )
         .await
         .expect("wait");
     assert_eq!(waited["status"], "completed");
@@ -145,23 +158,41 @@ async fn an_agent_launches_reads_and_messages_threads_through_mcp() {
 
     fake.script(|ctx| reply(ctx, "follow-up reply"));
     let sent = mcp
-        .tool("t3_thread_send", json!({"threadId": child_id, "message": "again"}))
+        .tool(
+            "t3_thread_send",
+            json!({"threadId": child_id, "message": "again"}),
+        )
         .await
         .expect("send");
     assert_eq!(sent["delivery"], "started");
-    mcp.tool("t3_thread_wait", json!({"threadId": child_id, "timeoutMs": 10000}))
-        .await
-        .expect("wait again");
+    mcp.tool(
+        "t3_thread_wait",
+        json!({"threadId": child_id, "timeoutMs": 10000}),
+    )
+    .await
+    .expect("wait again");
     assert_eq!(fake.turns().last().unwrap().text, "again");
 
-    let projects = mcp.tool("t3_project_list", json!({})).await.expect("projects");
+    let projects = mcp
+        .tool("t3_project_list", json!({}))
+        .await
+        .expect("projects");
     assert_eq!(projects["projects"][0]["id"], "project-1");
-    let status = mcp.tool("t3_worktree_status", json!({})).await.expect("status");
+    let status = mcp
+        .tool("t3_worktree_status", json!({}))
+        .await
+        .expect("status");
     assert_eq!(status["attached"], false);
-    let refs = mcp.tool("t3_worktree_list", json!({})).await.expect("worktrees");
+    let refs = mcp
+        .tool("t3_worktree_list", json!({}))
+        .await
+        .expect("worktrees");
     assert_eq!(refs["isRepo"], true);
     assert_eq!(refs["refs"][0]["name"], "main");
-    let caps = mcp.tool("orchestrator_capabilities", json!({})).await.expect("caps");
+    let caps = mcp
+        .tool("orchestrator_capabilities", json!({}))
+        .await
+        .expect("caps");
     assert_eq!(caps["providers"][0]["providerInstanceId"], "claudeAgent");
 
     // Another thread's token cannot be forged: a wrong bearer is refused.
@@ -215,22 +246,38 @@ async fn a_delegated_task_runs_in_a_child_thread_and_wakes_the_parent_with_its_r
     let config = fake.opened()[0].mcp.clone().unwrap();
     let mut mcp = Mcp::connect(&config.endpoint, &config.authorization_header).await;
     until(async || {
-        rpc.ok("orchestration.getThreadProjection", json!({"threadId": parent})).await["runs"][0]["status"]
+        rpc.ok(
+            "orchestration.getThreadProjection",
+            json!({"threadId": parent}),
+        )
+        .await["runs"][0]["status"]
             == "running"
     })
     .await;
 
     fake.script(|ctx| reply(ctx, "child result"));
     let task = mcp
-        .tool("delegate_task", json!({"task": "do the child work", "mode": "async"}))
+        .tool(
+            "delegate_task",
+            json!({"task": "do the child work", "mode": "async"}),
+        )
         .await
         .expect("delegate");
     let child = task["childThreadId"].as_str().unwrap().to_owned();
-    assert_eq!(task["status"].as_str().map(|s| ["starting", "running"].contains(&s)), Some(true));
+    assert_eq!(
+        task["status"]
+            .as_str()
+            .map(|s| ["starting", "running"].contains(&s)),
+        Some(true)
+    );
 
     // The child runs to completion while the parent is still busy.
     until(async || {
-        rpc.ok("orchestration.getThreadProjection", json!({"threadId": child})).await["runs"][0]["checkpointId"]
+        rpc.ok(
+            "orchestration.getThreadProjection",
+            json!({"threadId": child}),
+        )
+        .await["runs"][0]["checkpointId"]
             .is_string()
     })
     .await;
@@ -239,8 +286,12 @@ async fn a_delegated_task_runs_in_a_child_thread_and_wakes_the_parent_with_its_r
 
     // The parent's turn ends, and the result arrives as a wake message that starts a new turn.
     until(async || {
-        let projection =
-            rpc.ok("orchestration.getThreadProjection", json!({"threadId": parent})).await;
+        let projection = rpc
+            .ok(
+                "orchestration.getThreadProjection",
+                json!({"threadId": parent}),
+            )
+            .await;
         projection["runs"][1]["status"] == "completed"
     })
     .await;

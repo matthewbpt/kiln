@@ -10,8 +10,8 @@ use std::collections::{HashMap, HashSet};
 use serde_json::{Value, json};
 use t3_domain::{ProviderInput, TurnOutcome};
 use t3_protocol::ids::{
-    ProviderDriverKind, ProviderSessionId, RunId, ThreadId, approval_node, message_from_provider_item,
-    root_node, turn_item_from_provider_item,
+    ProviderDriverKind, ProviderSessionId, RunId, ThreadId, approval_node,
+    message_from_provider_item, root_node, turn_item_from_provider_item,
 };
 use t3_protocol::orchestration::{
     ConversationMessage, ProviderFailure, ProviderFailureClass, RuntimeRequest, TurnItem,
@@ -103,7 +103,10 @@ impl EventMapper {
     fn run_of(&self, provider_turn_id: &str) -> Option<RunId> {
         let run = self.runs.get(provider_turn_id).cloned();
         if run.is_none() {
-            tracing::debug!(provider_turn_id, "event for a turn that is not running; dropped");
+            tracing::debug!(
+                provider_turn_id,
+                "event for a turn that is not running; dropped"
+            );
         }
         run
     }
@@ -132,9 +135,13 @@ impl EventMapper {
             }
             body => {
                 let message = match body {
-                    TurnItemBody::AssistantMessage(m) => {
-                        Some(self.assistant_message(known, m.message_id.as_str(), &m.text, m.streaming, now))
-                    }
+                    TurnItemBody::AssistantMessage(m) => Some(self.assistant_message(
+                        known,
+                        m.message_id.as_str(),
+                        &m.text,
+                        m.streaming,
+                        now,
+                    )),
                     _ => None,
                 };
                 vec![ProviderInput::ItemUpdated {
@@ -185,9 +192,10 @@ impl EventMapper {
         let Some(run_id) = self.run_of(&request.provider_turn_id) else {
             return vec![];
         };
-        let native = request.native_request_ref.as_ref().map(|native| {
-            json!({"driver": self.driver, "nativeId": native, "strength": "strong"})
-        });
+        let native = request
+            .native_request_ref
+            .as_ref()
+            .map(|native| json!({"driver": self.driver, "nativeId": native, "strength": "strong"}));
         let wire: Result<RuntimeRequest, _> = serde_json::from_value(json!({
             "id": request.id,
             "nodeId": approval_node(&request.id.as_str().into()),
@@ -239,7 +247,12 @@ impl EventMapper {
     }
 
     /// The protocol turn item for a provider item, or `None` if it does not decode.
-    fn wire_item(&mut self, item: &ProviderItem, run_id: &RunId, now: Timestamp) -> Option<TurnItem> {
+    fn wire_item(
+        &mut self,
+        item: &ProviderItem,
+        run_id: &RunId,
+        now: Timestamp,
+    ) -> Option<TurnItem> {
         let mut value = serde_json::to_value(item).ok()?;
         let object = value.as_object_mut()?;
         let first = *self.first_seen.entry(item.id.clone()).or_insert(now);
@@ -267,7 +280,10 @@ impl EventMapper {
                 | t3_providers::events::ItemStatus::Waiting
         );
         object.insert("startedAt".into(), json!(first));
-        object.insert("completedAt".into(), if open { Value::Null } else { json!(now) });
+        object.insert(
+            "completedAt".into(),
+            if open { Value::Null } else { json!(now) },
+        );
         object.insert("updatedAt".into(), json!(now));
         match object.get("type").and_then(Value::as_str) {
             Some("assistant_message") => {
@@ -306,8 +322,8 @@ pub(crate) fn failure(message: &str) -> ProviderFailure {
 mod tests {
     use super::*;
     use t3_providers::events::{
-        InputIntent, ItemStatus, RequestKind, RuntimeRequestStatus, ThreadDisposition, TurnItemKind,
-        TurnStatus, TurnTerminal,
+        InputIntent, ItemStatus, RequestKind, RuntimeRequestStatus, ThreadDisposition,
+        TurnItemKind, TurnStatus, TurnTerminal,
     };
     use t3_providers::events::{RuntimeRequest as ProviderRequest, TurnItem as ProviderTurnItem};
 
@@ -368,7 +384,10 @@ mod tests {
             known.id.as_str(),
             "turn-item:provider:claudeAgent:native-item:item-1"
         );
-        assert_eq!(known.node_id.as_ref().unwrap().as_str(), "node:run:run-1:root");
+        assert_eq!(
+            known.node_id.as_ref().unwrap().as_str(),
+            "node:run:run-1:root"
+        );
         assert_eq!(message.text, "hi");
         assert!(message.streaming);
         assert_eq!(
@@ -440,13 +459,24 @@ mod tests {
                 usage: None,
             })
         };
-        assert!(mapper.map(terminal("other", TurnStatus::Completed), now()).is_empty());
+        assert!(
+            mapper
+                .map(terminal("other", TurnStatus::Completed), now())
+                .is_empty()
+        );
         let inputs = mapper.map(terminal("turn-1", TurnStatus::Interrupted), now());
         assert!(matches!(
             &inputs[..],
-            [ProviderInput::TurnCompleted { outcome: TurnOutcome::Interrupted, .. }]
+            [ProviderInput::TurnCompleted {
+                outcome: TurnOutcome::Interrupted,
+                ..
+            }]
         ));
-        assert!(mapper.map(terminal("turn-1", TurnStatus::Completed), now()).is_empty());
+        assert!(
+            mapper
+                .map(terminal("turn-1", TurnStatus::Completed), now())
+                .is_empty()
+        );
     }
 
     #[test]

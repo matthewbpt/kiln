@@ -65,14 +65,20 @@ async fn a_real_claude_turn_completes_with_an_assistant_message_and_a_checkpoint
     let mut last = json!(null);
     for _ in 0..240 {
         last = rpc
-            .ok("orchestration.getThreadProjection", json!({"threadId": thread}))
+            .ok(
+                "orchestration.getThreadProjection",
+                json!({"threadId": thread}),
+            )
             .await;
         let run = &last["runs"][0];
         if run["status"] == "completed" && run["checkpointId"].is_string() {
             break;
         }
         assert!(
-            !matches!(run["status"].as_str(), Some("failed" | "interrupted" | "cancelled")),
+            !matches!(
+                run["status"].as_str(),
+                Some("failed" | "interrupted" | "cancelled")
+            ),
             "the run ended badly: {last:#}"
         );
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -85,7 +91,13 @@ async fn a_real_claude_turn_completes_with_an_assistant_message_and_a_checkpoint
         .find(|m| m["role"] == "assistant")
         .expect("an assistant message");
     println!("assistant said: {}", reply["text"]);
-    assert!(reply["text"].as_str().unwrap().to_lowercase().contains("ok"));
+    assert!(
+        reply["text"]
+            .as_str()
+            .unwrap()
+            .to_lowercase()
+            .contains("ok")
+    );
     assert_eq!(last["checkpoints"][0]["status"], "ready");
     harness.stop().await;
 }

@@ -23,7 +23,10 @@ fn launch(project: &str, strategy: Value) -> Value {
 async fn projection_when(rpc: &mut Rpc, thread: &str, ready: impl Fn(&Value) -> bool) -> Value {
     for _ in 0..200 {
         let projection = rpc
-            .ok("orchestration.getThreadProjection", json!({"threadId": thread}))
+            .ok(
+                "orchestration.getThreadProjection",
+                json!({"threadId": thread}),
+            )
             .await;
         if ready(&projection) {
             return projection;
@@ -56,13 +59,22 @@ async fn a_turn_in_a_new_worktree_changes_files_there_and_lands_a_checkpoint_wit
         )
         .await;
     let thread = launched["threadId"].as_str().unwrap().to_owned();
-    let worktree = launched["projection"]["thread"]["worktreePath"].as_str().unwrap().to_owned();
-    let branch = launched["projection"]["thread"]["branch"].as_str().unwrap().to_owned();
+    let worktree = launched["projection"]["thread"]["worktreePath"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let branch = launched["projection"]["thread"]["branch"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     assert!(branch.starts_with("t3"), "{branch}");
     assert!(std::path::Path::new(&worktree).join("README.md").exists());
     assert_ne!(std::path::Path::new(&worktree), repo.path());
 
-    let done = projection_when(&mut rpc, &thread, |p| p["runs"][0]["checkpointId"].is_string()).await;
+    let done = projection_when(&mut rpc, &thread, |p| {
+        p["runs"][0]["checkpointId"].is_string()
+    })
+    .await;
     // The agent worked in the worktree, not in the project checkout.
     assert_eq!(fake.opened()[0].cwd, std::path::PathBuf::from(&worktree));
     assert!(std::path::Path::new(&worktree).join("new.txt").exists());
@@ -102,10 +114,16 @@ async fn a_checkpoint_lands_even_when_the_workspace_is_not_a_git_repository() {
     )
     .await;
     let launched = rpc
-        .ok("orchestration.launchThread", launch("project-1", json!({"type": "root"})))
+        .ok(
+            "orchestration.launchThread",
+            launch("project-1", json!({"type": "root"})),
+        )
         .await;
     let thread = launched["threadId"].as_str().unwrap().to_owned();
-    let done = projection_when(&mut rpc, &thread, |p| p["runs"][0]["checkpointId"].is_string()).await;
+    let done = projection_when(&mut rpc, &thread, |p| {
+        p["runs"][0]["checkpointId"].is_string()
+    })
+    .await;
     assert_eq!(done["checkpoints"][0]["status"], "error");
     assert_eq!(done["runs"][0]["status"], "completed");
 }
@@ -116,7 +134,10 @@ async fn launching_with_a_missing_workspace_or_project_fails_with_a_typed_error(
     let harness = Harness::start_fake(&fake).await;
     let mut rpc = harness.rpc().await;
     let error = rpc
-        .call("orchestration.launchThread", launch("nope", json!({"type": "root"})))
+        .call(
+            "orchestration.launchThread",
+            launch("nope", json!({"type": "root"})),
+        )
         .await
         .unwrap_err();
     assert_eq!(

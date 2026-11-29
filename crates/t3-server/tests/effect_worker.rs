@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use chrono::Duration;
 use serde_json::json;
 use t3_server::effects::{EffectHandler, EffectWorker};
-use t3_store::{EffectRecord, EffectStatus, ManualClock, MAX_ATTEMPTS, NewEffect, Store};
+use t3_store::{EffectRecord, EffectStatus, MAX_ATTEMPTS, ManualClock, NewEffect, Store};
 
 #[derive(Default)]
 struct Recorder {
@@ -33,13 +33,24 @@ impl EffectHandler for Recorder {
     }
 
     async fn exhausted(&self, effect: &EffectRecord, _error: &str) {
-        self.exhausted.lock().unwrap().push(effect.effect_id.clone());
+        self.exhausted
+            .lock()
+            .unwrap()
+            .push(effect.effect_id.clone());
     }
 }
 
-fn setup() -> (Store, Arc<ManualClock>, Arc<Recorder>, EffectWorker, tempfile::TempDir) {
+fn setup() -> (
+    Store,
+    Arc<ManualClock>,
+    Arc<Recorder>,
+    EffectWorker,
+    tempfile::TempDir,
+) {
     let dir = tempfile::tempdir().unwrap();
-    let clock = Arc::new(ManualClock::new("2026-11-29T12:00:00.000Z".parse().unwrap()));
+    let clock = Arc::new(ManualClock::new(
+        "2026-11-29T12:00:00.000Z".parse().unwrap(),
+    ));
     let store = Store::open_with_clock(dir.path().join("t3.sqlite"), clock.clone()).unwrap();
     let recorder = Arc::new(Recorder::default());
     let worker = EffectWorker::new(store.clone(), recorder.clone(), "test");
@@ -84,7 +95,10 @@ async fn a_failing_effect_holds_its_threads_lane_but_not_other_threads() {
     clock.advance(Duration::milliseconds(100));
     drain(&worker).await;
     assert_eq!(*recorder.ran.lock().unwrap(), ["a1", "b1", "a1", "a2"]);
-    assert_eq!(store.effect("a2").unwrap().unwrap().status, EffectStatus::Succeeded);
+    assert_eq!(
+        store.effect("a2").unwrap().unwrap().status,
+        EffectStatus::Succeeded
+    );
 }
 
 #[tokio::test]
@@ -97,6 +111,9 @@ async fn an_effect_that_never_succeeds_is_given_up_on_after_the_attempt_limit() 
         clock.advance(Duration::seconds(60));
     }
     assert_eq!(recorder.ran.lock().unwrap().len(), MAX_ATTEMPTS as usize);
-    assert_eq!(store.effect("a1").unwrap().unwrap().status, EffectStatus::Failed);
+    assert_eq!(
+        store.effect("a1").unwrap().unwrap().status,
+        EffectStatus::Failed
+    );
     assert_eq!(*recorder.exhausted.lock().unwrap(), ["a1"]);
 }

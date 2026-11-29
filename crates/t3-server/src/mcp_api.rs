@@ -117,7 +117,11 @@ impl OrchestratorApi {
             )
         };
         let parent = self.projection(parent_id).await?;
-        let task = parent.subagents.iter().find(|t| &t.id == task_id).ok_or_else(not_found)?;
+        let task = parent
+            .subagents
+            .iter()
+            .find(|t| &t.id == task_id)
+            .ok_or_else(not_found)?;
         let child_id = task.child_thread_id.clone().ok_or_else(not_found)?;
         let child = self.projection(&child_id).await?;
         let snapshot = t3_domain::task_snapshot(&parent, &child, task_id).ok_or_else(not_found)?;
@@ -128,9 +132,10 @@ impl OrchestratorApi {
                 | t3_domain::TaskStatus::Cancelled
                 | t3_domain::TaskStatus::Interrupted
         );
-        let pending = snapshot.pending_approval.as_ref().map(|a| {
-            json!({"requestId": a.request_id, "kind": a.kind, "runId": a.run_id})
-        });
+        let pending = snapshot
+            .pending_approval
+            .as_ref()
+            .map(|a| json!({"requestId": a.request_id, "kind": a.kind, "runId": a.run_id}));
         let mut result = json!({
             "taskId": snapshot.task_id,
             "childThreadId": child_id,
@@ -161,18 +166,25 @@ impl OrchestratorApi {
     }
 
     /// Reading a finished task's result counts as delivering it, so it never wakes the parent.
-    async fn acknowledge_if_terminal(&self, parent_id: &ThreadId, task_id: &NodeId, result: &Value) {
+    async fn acknowledge_if_terminal(
+        &self,
+        parent_id: &ThreadId,
+        task_id: &NodeId,
+        result: &Value,
+    ) {
         if !matches!(
             result["status"].as_str(),
             Some("completed" | "failed" | "cancelled" | "interrupted")
         ) {
             return;
         }
-        let observed = self
-            .projection(parent_id)
-            .await
-            .ok()
-            .and_then(|p| p.runs.iter().rev().find(|r| !terminal(r.status)).map(|r| r.id.clone()));
+        let observed = self.projection(parent_id).await.ok().and_then(|p| {
+            p.runs
+                .iter()
+                .rev()
+                .find(|r| !terminal(r.status))
+                .map(|r| r.id.clone())
+        });
         let command = serde_json::from_value::<Command>(json!({
             "type": "delegated_task.completion-delivery.acknowledge",
             "commandId": format!("mcp:ack:{}:{}", encode_part(task_id.as_str()), uuid::Uuid::new_v4()),
@@ -276,7 +288,8 @@ impl T3Api for OrchestratorApi {
     }
 
     async fn environment_read(&self, _caller: &CallerContext) -> ToolResult {
-        let descriptor = serde_json::to_value(&self.orchestrator.inner.descriptor).unwrap_or(Value::Null);
+        let descriptor =
+            serde_json::to_value(&self.orchestrator.inner.descriptor).unwrap_or(Value::Null);
         Ok(json!({
             "environmentId": descriptor["environmentId"],
             "label": descriptor["label"],
@@ -312,7 +325,9 @@ impl T3Api for OrchestratorApi {
             .blocking(move |store| store.project(&id))
             .await
             .map_err(failure)?
-            .ok_or_else(|| McpFailure::invalid_request(format!("Project {} was not found.", input.project_id)))?;
+            .ok_or_else(|| {
+                McpFailure::invalid_request(format!("Project {} was not found.", input.project_id))
+            })?;
         Ok(self.project_json(&project))
     }
 
@@ -335,7 +350,11 @@ impl T3Api for OrchestratorApi {
             .filter(|t| {
                 input.include_subagents == Some(true) || t.lineage.parent_thread_id.is_none()
             })
-            .filter(|t| needle.as_ref().is_none_or(|n| t.title.to_lowercase().contains(n)))
+            .filter(|t| {
+                needle
+                    .as_ref()
+                    .is_none_or(|n| t.title.to_lowercase().contains(n))
+            })
             .filter(|t| {
                 input.statuses.as_ref().is_none_or(|statuses| {
                     let status = serde_json::to_value(t.status).unwrap_or_default();
@@ -344,7 +363,10 @@ impl T3Api for OrchestratorApi {
             })
             .collect();
         if let Some(want) = input.settled {
-            threads.retain(|t| (t.settled_override == Some(t3_protocol::orchestration::SettledOverride::Settled)) == want);
+            threads.retain(|t| {
+                (t.settled_override == Some(t3_protocol::orchestration::SettledOverride::Settled))
+                    == want
+            });
         }
         threads.reverse(); // newest first
         let total = threads.len();
@@ -360,15 +382,16 @@ impl T3Api for OrchestratorApi {
 
     async fn thread_read(&self, _caller: &CallerContext, input: ThreadReadInput) -> ToolResult {
         let projection = self.projection(&input.thread_id).await?;
-        let shell = self
-            .shell(&input.thread_id)
-            .await?
-            .ok_or_else(|| McpFailure::thread_not_found(format!("Thread {} was not found.", input.thread_id)))?;
+        let shell = self.shell(&input.thread_id).await?.ok_or_else(|| {
+            McpFailure::thread_not_found(format!("Thread {} was not found.", input.thread_id))
+        })?;
         let max_chars = input.max_chars_per_item.unwrap_or(4000).clamp(1, 20_000) as usize;
         let limit = input.limit.unwrap_or(20).clamp(1, 100) as usize;
         let activity = input.view == Some(ThreadView::Activity);
 
-        let describe = |position: u64, item: &t3_protocol::orchestration::TurnItem, offset: usize| {
+        let describe = |position: u64,
+                        item: &t3_protocol::orchestration::TurnItem,
+                        offset: usize| {
             let known = item.known()?;
             let body = serde_json::to_value(item).ok()?;
             let kind = body["type"].as_str()?.to_owned();
@@ -387,11 +410,18 @@ impl T3Api for OrchestratorApi {
                     let end = (offset + max_chars).min(chars.len());
                     let slice: String = chars.get(offset..end).unwrap_or_default().iter().collect();
                     let more = end < chars.len();
-                    (json!(slice), more, more.then(|| json!(end)).unwrap_or(Value::Null))
+                    (
+                        json!(slice),
+                        more,
+                        if more { json!(end) } else { Value::Null },
+                    )
                 }
                 None => (Value::Null, false, Value::Null),
             };
-            let message = projection.messages.iter().find(|m| Some(m.id.as_str()) == body["messageId"].as_str());
+            let message = projection
+                .messages
+                .iter()
+                .find(|m| Some(m.id.as_str()) == body["messageId"].as_str());
             Some(json!({
                 "position": position,
                 "visibility": "local",
@@ -418,30 +448,51 @@ impl T3Api for OrchestratorApi {
             .iter()
             .map(|p| (p.position, &p.item))
             .collect();
-        let (items, has_more, next_position, earlier): (Vec<Value>, bool, Value, Value) = if let Some(id) = &input.item_id {
-            let found = positioned
-                .iter()
-                .find(|(_, item)| item.known().is_some_and(|k| k.id.as_str() == id))
-                .and_then(|(p, item)| describe(*p, item, input.text_offset.unwrap_or(0) as usize));
-            (found.into_iter().collect(), false, Value::Null, Value::Null)
-        } else if let Some(after) = input.after_position {
-            let rest: Vec<_> = positioned.iter().filter(|(p, _)| after < 0 || *p as i64 > after).collect();
-            let described: Vec<Value> = rest.iter().filter_map(|(p, i)| describe(*p, i, 0)).collect();
-            let more = described.len() > limit;
-            let page: Vec<Value> = described.into_iter().take(limit).collect();
-            let next = more.then(|| page.last().map(|v| v["position"].clone())).flatten().unwrap_or(Value::Null);
-            (page, more, next, Value::Null)
-        } else {
-            let before = input.before_position;
-            let described: Vec<Value> = positioned
-                .iter()
-                .filter(|(p, _)| before.is_none_or(|b| *p < b))
-                .filter_map(|(p, i)| describe(*p, i, 0))
-                .collect();
-            let skip = described.len().saturating_sub(limit);
-            let earlier = (skip > 0).then(|| described[skip]["position"].clone()).unwrap_or(Value::Null);
-            (described.into_iter().skip(skip).collect(), false, Value::Null, earlier)
-        };
+        let (items, has_more, next_position, earlier): (Vec<Value>, bool, Value, Value) =
+            if let Some(id) = &input.item_id {
+                let found = positioned
+                    .iter()
+                    .find(|(_, item)| item.known().is_some_and(|k| k.id.as_str() == id))
+                    .and_then(|(p, item)| {
+                        describe(*p, item, input.text_offset.unwrap_or(0) as usize)
+                    });
+                (found.into_iter().collect(), false, Value::Null, Value::Null)
+            } else if let Some(after) = input.after_position {
+                let rest: Vec<_> = positioned
+                    .iter()
+                    .filter(|(p, _)| after < 0 || *p as i64 > after)
+                    .collect();
+                let described: Vec<Value> = rest
+                    .iter()
+                    .filter_map(|(p, i)| describe(*p, i, 0))
+                    .collect();
+                let more = described.len() > limit;
+                let page: Vec<Value> = described.into_iter().take(limit).collect();
+                let next = more
+                    .then(|| page.last().map(|v| v["position"].clone()))
+                    .flatten()
+                    .unwrap_or(Value::Null);
+                (page, more, next, Value::Null)
+            } else {
+                let before = input.before_position;
+                let described: Vec<Value> = positioned
+                    .iter()
+                    .filter(|(p, _)| before.is_none_or(|b| *p < b))
+                    .filter_map(|(p, i)| describe(*p, i, 0))
+                    .collect();
+                let skip = described.len().saturating_sub(limit);
+                let earlier = if skip > 0 {
+                    described[skip]["position"].clone()
+                } else {
+                    Value::Null
+                };
+                (
+                    described.into_iter().skip(skip).collect(),
+                    false,
+                    Value::Null,
+                    earlier,
+                )
+            };
         let run_limit = input.run_limit.unwrap_or(5).clamp(1, 50) as usize;
         let runs: Vec<Value> = projection
             .runs
@@ -476,7 +527,9 @@ impl T3Api for OrchestratorApi {
         modes: Modes,
     ) -> ToolResult {
         if input.scratch == Some(true) {
-            return Err(McpFailure::invalid_request("Scratch threads are not supported by this server."));
+            return Err(McpFailure::invalid_request(
+                "Scratch threads are not supported by this server.",
+            ));
         }
         let caller_thread = match &caller.thread {
             Some(t) => self.shell(&t.thread_id).await?,
@@ -486,25 +539,52 @@ impl T3Api for OrchestratorApi {
             .project_id
             .clone()
             .or_else(|| caller.thread.as_ref().map(|t| t.project_id.clone()))
-            .ok_or_else(|| McpFailure::target_required("Pass projectId: this MCP client is not running inside a T3 thread."))?;
+            .ok_or_else(|| {
+                McpFailure::target_required(
+                    "Pass projectId: this MCP client is not running inside a T3 thread.",
+                )
+            })?;
         let model_selection = match input.model_selection.clone() {
             Some(selection) => selection,
             None => match &caller_thread {
                 Some(shell) => shell.model_selection.clone(),
                 None => {
-                    let spec = self.orchestrator.inner.providers.specs().first().ok_or_else(|| {
-                        McpFailure::new(t3_mcp::FailureCode::ProviderUnavailable, "No provider is available.")
-                    })?;
-                    let model = self.orchestrator.inner.providers.default_model(&spec.instance_id).unwrap_or_default();
+                    let spec = self
+                        .orchestrator
+                        .inner
+                        .providers
+                        .specs()
+                        .first()
+                        .ok_or_else(|| {
+                            McpFailure::new(
+                                t3_mcp::FailureCode::ProviderUnavailable,
+                                "No provider is available.",
+                            )
+                        })?;
+                    let model = self
+                        .orchestrator
+                        .inner
+                        .providers
+                        .default_model(&spec.instance_id)
+                        .unwrap_or_default();
                     serde_json::from_value(json!({"instanceId": spec.instance_id, "model": model}))
                         .map_err(failure)?
                 }
             },
         };
-        if self.orchestrator.inner.providers.get(model_selection.instance_id.as_str()).is_none() {
+        if self
+            .orchestrator
+            .inner
+            .providers
+            .get(model_selection.instance_id.as_str())
+            .is_none()
+        {
             return Err(McpFailure::new(
                 t3_mcp::FailureCode::ProviderUnavailable,
-                format!("Provider instance {} is not available.", model_selection.instance_id),
+                format!(
+                    "Provider instance {} is not available.",
+                    model_selection.instance_id
+                ),
             ));
         }
         let command_id = match &input.client_request_id {
@@ -529,11 +609,13 @@ impl T3Api for OrchestratorApi {
                 .workspace_strategy
                 .clone()
                 .unwrap_or(WorkspaceStrategy::Root { branch: None }),
-            initial_message: input.message.clone().map(|text| crate::orchestrator::InitialMessage {
-                message_id: None,
-                text,
-                context: None,
-                attachments: Vec::new(),
+            initial_message: input.message.clone().map(|text| {
+                crate::orchestrator::InitialMessage {
+                    message_id: None,
+                    text,
+                    context: None,
+                    attachments: Vec::new(),
+                }
             }),
         };
         let outcome = self
@@ -603,13 +685,19 @@ impl T3Api for OrchestratorApi {
             Some(run) => (
                 run.id.clone(),
                 run_status_name(run.status),
-                if run.status == RunStatus::Queued { "queued" } else { "started" },
+                if run.status == RunStatus::Queued {
+                    "queued"
+                } else {
+                    "started"
+                },
             ),
             None => {
                 let active = after.runs.iter().rev().find(|r| !terminal(r.status));
                 (
                     active.map(|r| r.id.clone()).unwrap_or_else(|| "".into()),
-                    active.map(|r| run_status_name(r.status)).unwrap_or(json!("running")),
+                    active
+                        .map(|r| run_status_name(r.status))
+                        .unwrap_or(json!("running")),
                     "steered",
                 )
             }
@@ -634,16 +722,20 @@ impl T3Api for OrchestratorApi {
                 Some(id) => projection.runs.iter().find(|r| &r.id == id),
                 None => projection.runs.last(),
             };
-            if input.run_id.is_some() && run.is_none() {
+            if let (Some(wanted), None) = (&input.run_id, run) {
                 return Err(McpFailure::new(
                     t3_mcp::FailureCode::RunNotFound,
-                    format!("Run {} was not found.", input.run_id.as_ref().unwrap()),
+                    format!("Run {wanted} was not found."),
                 ));
             }
-            // A finished run is settled once its checkpoint has landed (or it has none to land).
-            let settled = run.is_none_or(|r| terminal(r.status) && r.checkpoint_id.is_some() || r.status == RunStatus::Failed);
+            // A finished run is settled once its checkpoint has landed (a failed run lands none).
+            let settled = run.is_none_or(|r| {
+                terminal(r.status) && (r.checkpoint_id.is_some() || r.status == RunStatus::Failed)
+            });
             if settled {
-                let output = run.and_then(|r| r.output.as_ref()).and_then(|o| serde_json::to_value(o).ok());
+                let output = run
+                    .and_then(|r| r.output.as_ref())
+                    .and_then(|o| serde_json::to_value(o).ok());
                 return Ok(json!({
                     "threadId": input.thread_id,
                     "runId": run.map(|r| &r.id),
@@ -655,8 +747,8 @@ impl T3Api for OrchestratorApi {
                 }));
             }
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-            let woke = tokio::time::timeout(left.min(Duration::from_secs(1)), events.recv()).await;
-            if woke.is_err() && left.is_zero() || left.is_zero() {
+            let _ = tokio::time::timeout(left.min(Duration::from_secs(1)), events.recv()).await;
+            if left.is_zero() {
                 return Ok(json!({
                     "threadId": input.thread_id,
                     "runId": run.map(|r| &r.id),
@@ -675,7 +767,11 @@ impl T3Api for OrchestratorApi {
             .thread_id
             .clone()
             .or_else(|| caller.thread.as_ref().map(|t| t.thread_id.clone()))
-            .ok_or_else(|| McpFailure::target_required("Pass threadId: this MCP client is not running inside a T3 thread."))?;
+            .ok_or_else(|| {
+                McpFailure::target_required(
+                    "Pass threadId: this MCP client is not running inside a T3 thread.",
+                )
+            })?;
         let projection = self.projection(&thread_id).await?;
         let project_id = projection.thread.project_id.clone();
         let root = self
@@ -688,17 +784,34 @@ impl T3Api for OrchestratorApi {
         let repo = Path::new(&root);
         let is_repo = git(repo, &["rev-parse", "--git-dir"]).await.is_some();
         if !is_repo {
-            return Ok(json!({"refs": [], "isRepo": false, "hasPrimaryRemote": false, "nextCursor": null, "totalCount": 0}));
+            return Ok(
+                json!({"refs": [], "isRepo": false, "hasPrimaryRemote": false, "nextCursor": null, "totalCount": 0}),
+            );
         }
-        let worktrees = t3_git::worktree::list_worktrees(repo).await.unwrap_or_default();
-        let current = git(repo, &["rev-parse", "--abbrev-ref", "HEAD"]).await.unwrap_or_default();
-        let default = git(repo, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
-            .await
-            .map(|s| s.trim_start_matches("origin/").to_owned())
-            .unwrap_or_else(|| "main".into());
-        let listed = git(repo, &["for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes"])
+        let worktrees = t3_git::worktree::list_worktrees(repo)
             .await
             .unwrap_or_default();
+        let current = git(repo, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .await
+            .unwrap_or_default();
+        let default = git(
+            repo,
+            &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+        )
+        .await
+        .map(|s| s.trim_start_matches("origin/").to_owned())
+        .unwrap_or_else(|| "main".into());
+        let listed = git(
+            repo,
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/heads",
+                "refs/remotes",
+            ],
+        )
+        .await
+        .unwrap_or_default();
         let query = input.query.as_ref().map(|q| q.to_lowercase());
         let kind = input.ref_kind.unwrap_or(RefKind::All);
         let mut refs: Vec<Value> = Vec::new();
@@ -706,17 +819,26 @@ impl T3Api for OrchestratorApi {
             let (name, remote) = match full.strip_prefix("refs/heads/") {
                 Some(local) => (local.to_owned(), None),
                 None => match full.strip_prefix("refs/remotes/") {
-                    Some(r) if !r.ends_with("/HEAD") => (r.to_owned(), r.split('/').next().map(str::to_owned)),
+                    Some(r) if !r.ends_with("/HEAD") => {
+                        (r.to_owned(), r.split('/').next().map(str::to_owned))
+                    }
                     _ => continue,
                 },
             };
-            if (kind == RefKind::Local && remote.is_some()) || (kind == RefKind::Remote && remote.is_none()) {
+            if (kind == RefKind::Local && remote.is_some())
+                || (kind == RefKind::Remote && remote.is_none())
+            {
                 continue;
             }
-            if query.as_ref().is_some_and(|q| !name.to_lowercase().contains(q)) {
+            if query
+                .as_ref()
+                .is_some_and(|q| !name.to_lowercase().contains(q))
+            {
                 continue;
             }
-            let worktree = worktrees.iter().find(|w| w.branch.as_deref() == Some(name.as_str()));
+            let worktree = worktrees
+                .iter()
+                .find(|w| w.branch.as_deref() == Some(name.as_str()));
             refs.push(json!({
                 "name": name,
                 "isRemote": remote.is_some(),
@@ -740,10 +862,9 @@ impl T3Api for OrchestratorApi {
     }
 
     async fn worktree_status(&self, caller: &CallerContext) -> ToolResult {
-        let thread = caller
-            .thread
-            .as_ref()
-            .ok_or_else(|| McpFailure::target_required("This MCP client is not running inside a T3 thread."))?;
+        let thread = caller.thread.as_ref().ok_or_else(|| {
+            McpFailure::target_required("This MCP client is not running inside a T3 thread.")
+        })?;
         let projection = self.projection(&thread.thread_id).await?;
         let project_id = projection.thread.project_id.clone();
         let root = self
@@ -775,7 +896,12 @@ impl T3Api for OrchestratorApi {
             .runs
             .iter()
             .rev()
-            .find(|r| matches!(r.status, RunStatus::Starting | RunStatus::Running | RunStatus::Waiting))
+            .find(|r| {
+                matches!(
+                    r.status,
+                    RunStatus::Starting | RunStatus::Running | RunStatus::Waiting
+                )
+            })
             .ok_or_else(|| {
                 McpFailure::new(
                     FailureCode::ParentNotActive,
@@ -783,7 +909,10 @@ impl T3Api for OrchestratorApi {
                 )
             })?;
         let node = run.root_node_id.clone().ok_or_else(|| {
-            McpFailure::new(FailureCode::ParentNotActive, "The live run has no root node.")
+            McpFailure::new(
+                FailureCode::ParentNotActive,
+                "The live run has no root node.",
+            )
         })?;
         let target = request.target.clone().unwrap_or_default();
         let instance = target
@@ -800,7 +929,11 @@ impl T3Api for OrchestratorApi {
             if instance == parent.thread.provider_instance_id.as_str() {
                 parent.thread.model_selection.model.clone()
             } else {
-                self.orchestrator.inner.providers.default_model(&instance).unwrap_or_default()
+                self.orchestrator
+                    .inner
+                    .providers
+                    .default_model(&instance)
+                    .unwrap_or_default()
             }
         });
         let command_id = match &request.client_request_id {
@@ -832,11 +965,15 @@ impl T3Api for OrchestratorApi {
     }
 
     async fn task_status(&self, caller: &CallerContext, input: TaskStatusInput) -> ToolResult {
-        let thread = caller.thread.as_ref().ok_or_else(|| {
-            McpFailure::target_required("Tasks belong to the calling thread.")
-        })?;
-        let result = self.read_task(&thread.thread_id, &input.task_id, false).await?;
-        self.acknowledge_if_terminal(&thread.thread_id, &input.task_id, &result).await;
+        let thread = caller
+            .thread
+            .as_ref()
+            .ok_or_else(|| McpFailure::target_required("Tasks belong to the calling thread."))?;
+        let result = self
+            .read_task(&thread.thread_id, &input.task_id, false)
+            .await?;
+        self.acknowledge_if_terminal(&thread.thread_id, &input.task_id, &result)
+            .await;
         Ok(result)
     }
 
@@ -846,9 +983,10 @@ impl T3Api for OrchestratorApi {
         task_id: &NodeId,
         timeout: Duration,
     ) -> Result<Option<Value>, McpFailure> {
-        let thread = caller.thread.as_ref().ok_or_else(|| {
-            McpFailure::target_required("Tasks belong to the calling thread.")
-        })?;
+        let thread = caller
+            .thread
+            .as_ref()
+            .ok_or_else(|| McpFailure::target_required("Tasks belong to the calling thread."))?;
         let mut events = self.orchestrator.subscribe();
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
@@ -857,9 +995,13 @@ impl T3Api for OrchestratorApi {
                 result["status"].as_str(),
                 Some("completed" | "failed" | "cancelled" | "interrupted")
             );
-            if terminal || result["hasPendingQuestion"] == true || !result["pendingApproval"].is_null() {
+            if terminal
+                || result["hasPendingQuestion"] == true
+                || !result["pendingApproval"].is_null()
+            {
                 if terminal {
-                    self.acknowledge_if_terminal(&thread.thread_id, task_id, &result).await;
+                    self.acknowledge_if_terminal(&thread.thread_id, task_id, &result)
+                        .await;
                 }
                 return Ok(Some(result));
             }
@@ -876,9 +1018,10 @@ impl T3Api for OrchestratorApi {
         caller: &CallerContext,
         task_id: &NodeId,
     ) -> Result<(), McpFailure> {
-        let thread = caller.thread.as_ref().ok_or_else(|| {
-            McpFailure::target_required("Tasks belong to the calling thread.")
-        })?;
+        let thread = caller
+            .thread
+            .as_ref()
+            .ok_or_else(|| McpFailure::target_required("Tasks belong to the calling thread."))?;
         let command: Command = serde_json::from_value(json!({
             "type": "delegated_task.wake-policy",
             "commandId": format!("mcp:wake:{}:{}", encode_part(task_id.as_str()), uuid::Uuid::new_v4()),
@@ -895,9 +1038,10 @@ impl T3Api for OrchestratorApi {
     }
 
     async fn task_cancel(&self, caller: &CallerContext, input: TaskCancelInput) -> ToolResult {
-        let thread = caller.thread.as_ref().ok_or_else(|| {
-            McpFailure::target_required("Tasks belong to the calling thread.")
-        })?;
+        let thread = caller
+            .thread
+            .as_ref()
+            .ok_or_else(|| McpFailure::target_required("Tasks belong to the calling thread."))?;
         let parent = self.projection(&thread.thread_id).await?;
         let task = parent
             .subagents
@@ -909,9 +1053,14 @@ impl T3Api for OrchestratorApi {
                     format!("Delegated task {} was not found.", input.task_id),
                 )
             })?;
-        let before = self.read_task(&thread.thread_id, &input.task_id, false).await?;
+        let before = self
+            .read_task(&thread.thread_id, &input.task_id, false)
+            .await?;
         let status = before["status"].as_str().unwrap_or("running").to_owned();
-        if matches!(status.as_str(), "completed" | "failed" | "cancelled" | "interrupted") {
+        if matches!(
+            status.as_str(),
+            "completed" | "failed" | "cancelled" | "interrupted"
+        ) {
             return Ok(json!({"taskId": input.task_id, "status": status}));
         }
         let dispose: Command = serde_json::from_value(json!({

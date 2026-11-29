@@ -40,7 +40,10 @@ fn send(thread: &str, command: &str, text: &str, mode: Value) -> Value {
 async fn wait_for(rpc: &mut Rpc, thread: &str, ready: impl Fn(&Value) -> bool) -> Value {
     for _ in 0..200 {
         let projection = rpc
-            .ok("orchestration.getThreadProjection", json!({"threadId": thread}))
+            .ok(
+                "orchestration.getThreadProjection",
+                json!({"threadId": thread}),
+            )
             .await;
         if ready(&projection) {
             return projection;
@@ -58,8 +61,12 @@ async fn a_retried_command_id_replays_and_a_rejected_one_stays_rejected() {
     let mut rpc = harness.rpc().await;
     project(&mut rpc, repo.path()).await;
 
-    let first = rpc.ok("orchestration.dispatchCommand", create_thread("t-1", "c-1")).await;
-    let again = rpc.ok("orchestration.dispatchCommand", create_thread("t-1", "c-1")).await;
+    let first = rpc
+        .ok("orchestration.dispatchCommand", create_thread("t-1", "c-1"))
+        .await;
+    let again = rpc
+        .ok("orchestration.dispatchCommand", create_thread("t-1", "c-1"))
+        .await;
     assert_eq!(first, again);
 
     // A new id for an existing thread is refused with the dispatch error shape.
@@ -76,18 +83,37 @@ async fn a_retried_command_id_replays_and_a_rejected_one_stays_rejected() {
         .call("orchestration.dispatchCommand", create_thread("t-1", "c-2"))
         .await
         .unwrap_err();
-    assert!(retry["cause"][0]["error"]["message"].as_str().unwrap().contains("previously rejected"));
+    assert!(
+        retry["cause"][0]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("previously rejected")
+    );
 
     // Unknown thread, unknown provider.
     let error = rpc
-        .call("orchestration.dispatchCommand", send("nope", "c-3", "hi", json!({"type": "start_immediately"})))
+        .call(
+            "orchestration.dispatchCommand",
+            send("nope", "c-3", "hi", json!({"type": "start_immediately"})),
+        )
         .await
         .unwrap_err();
-    assert_eq!(error["cause"][0]["error"]["message"], "Thread nope was not found.");
+    assert_eq!(
+        error["cause"][0]["error"]["message"],
+        "Thread nope was not found."
+    );
     let mut bad = create_thread("t-2", "c-4");
     bad["modelSelection"]["instanceId"] = json!("nobody");
-    let error = rpc.call("orchestration.dispatchCommand", bad).await.unwrap_err();
-    assert!(error["cause"][0]["error"]["message"].as_str().unwrap().contains("nobody"));
+    let error = rpc
+        .call("orchestration.dispatchCommand", bad)
+        .await
+        .unwrap_err();
+    assert!(
+        error["cause"][0]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("nobody")
+    );
 }
 
 #[tokio::test]
@@ -97,7 +123,8 @@ async fn a_message_to_a_running_turn_is_steered_into_it() {
     let repo = init_repo();
     let mut rpc = harness.rpc().await;
     project(&mut rpc, repo.path()).await;
-    rpc.ok("orchestration.dispatchCommand", create_thread("t-1", "c-1")).await;
+    rpc.ok("orchestration.dispatchCommand", create_thread("t-1", "c-1"))
+        .await;
     fake.script(|ctx| hold_at(ctx, "go", "done"));
     rpc.ok(
         "orchestration.dispatchCommand",
@@ -109,7 +136,12 @@ async fn a_message_to_a_running_turn_is_steered_into_it() {
 
     rpc.ok(
         "orchestration.dispatchCommand",
-        send("t-1", "c-3", "also this", json!({"type": "steer_active", "targetRunId": run})),
+        send(
+            "t-1",
+            "c-3",
+            "also this",
+            json!({"type": "steer_active", "targetRunId": run}),
+        ),
     )
     .await;
     for _ in 0..100 {
@@ -131,7 +163,8 @@ async fn a_failed_session_open_fails_the_run_instead_of_stalling_the_thread() {
     let repo = init_repo();
     let mut rpc = harness.rpc().await;
     project(&mut rpc, repo.path()).await;
-    rpc.ok("orchestration.dispatchCommand", create_thread("t-1", "c-1")).await;
+    rpc.ok("orchestration.dispatchCommand", create_thread("t-1", "c-1"))
+        .await;
     // Every attempt (the effect is tried several times) fails to open.
     for _ in 0..6 {
         fake.fail_open_with("claude: command not found");
@@ -143,8 +176,13 @@ async fn a_failed_session_open_fails_the_run_instead_of_stalling_the_thread() {
     .await;
     let failed = wait_for(&mut rpc, "t-1", |p| p["runs"][0]["status"] == "failed").await;
     let items = failed["turnItems"].as_array().unwrap();
-    assert!(items.iter().any(|i| i["type"] == "error"
-        && i["failure"]["message"].as_str().unwrap().contains("command not found")));
+    assert!(items.iter().any(|i| {
+        i["type"] == "error"
+            && i["failure"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("command not found")
+    }));
 }
 
 #[tokio::test]
@@ -155,7 +193,8 @@ async fn a_restart_interrupts_runs_whose_provider_died_with_the_old_process() {
     let mut rpc = harness.rpc().await;
     project(&mut rpc, repo.path()).await;
     fake.script(|ctx| hold_at(ctx, "never", "unreachable"));
-    rpc.ok("orchestration.dispatchCommand", create_thread("t-1", "c-1")).await;
+    rpc.ok("orchestration.dispatchCommand", create_thread("t-1", "c-1"))
+        .await;
     rpc.ok(
         "orchestration.dispatchCommand",
         send("t-1", "c-2", "work", json!({"type": "start_immediately"})),
@@ -167,7 +206,10 @@ async fn a_restart_interrupts_runs_whose_provider_died_with_the_old_process() {
 
     let harness = Harness::start_fake_in(home, &FakeProvider::new()).await;
     let mut rpc = harness.rpc().await;
-    let recovered = wait_for(&mut rpc, "t-1", |p| p["runs"][0]["checkpointId"].is_string()).await;
+    let recovered = wait_for(&mut rpc, "t-1", |p| {
+        p["runs"][0]["checkpointId"].is_string()
+    })
+    .await;
     assert_eq!(recovered["runs"][0]["status"], "interrupted");
     // The thread is usable again.
     rpc.ok(

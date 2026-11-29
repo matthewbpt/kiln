@@ -4,9 +4,7 @@
 use serde_json::{Value, json};
 use t3_protocol::ids::{EventId, ProjectId};
 use t3_protocol::orchestration::ProjectShell;
-use t3_store::{
-    AggregateKind, CommandReceipt, Commit, NewEvent, ProjectEvent, ProjectEventBody,
-};
+use t3_store::{AggregateKind, CommandReceipt, Commit, NewEvent, ProjectEvent, ProjectEventBody};
 
 use super::{DispatchError, Orchestrator};
 
@@ -36,8 +34,14 @@ fn project_json(shell: &ProjectShell, deleted_at: Option<&str>) -> Value {
 impl Orchestrator {
     /// Applies a `ProjectMutation` and returns the resulting `Project`.
     pub async fn mutate_project(&self, mutation: Value) -> Result<Value, ProjectError> {
-        let command_id = mutation["commandId"].as_str().unwrap_or_default().to_owned();
-        let project_id = mutation["projectId"].as_str().unwrap_or_default().to_owned();
+        let command_id = mutation["commandId"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let project_id = mutation["projectId"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
         let fail = |message: String| error(&command_id, message);
         if command_id.is_empty() || project_id.is_empty() {
             return Err(fail("commandId and projectId are required.".into()));
@@ -78,7 +82,10 @@ impl Orchestrator {
                 if existing.is_some() {
                     return Err(fail(format!("Project {project_id} already exists.")));
                 }
-                let root = mutation["workspaceRoot"].as_str().unwrap_or_default().trim();
+                let root = mutation["workspaceRoot"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .trim();
                 if root.is_empty() {
                     return Err(fail("workspaceRoot is required.".into()));
                 }
@@ -121,7 +128,11 @@ impl Orchestrator {
                     "trackedFolders",
                 ] {
                     match mutation.get(key) {
-                        Some(Value::Null) if matches!(key, "title" | "workspaceRoot" | "scripts" | "autoPull") => {}
+                        Some(Value::Null)
+                            if matches!(
+                                key,
+                                "title" | "workspaceRoot" | "scripts" | "autoPull"
+                            ) => {}
                         Some(present) => {
                             object.insert(key.into(), present.clone());
                         }
@@ -145,7 +156,9 @@ impl Orchestrator {
                 if existing.is_none() {
                     return Err(fail(format!("Project {project_id} was not found.")));
                 }
-                ProjectEventBody::Deleted { deleted_at: stamp.clone() }
+                ProjectEventBody::Deleted {
+                    deleted_at: stamp.clone(),
+                }
             }
             other => return Err(fail(format!("Unknown project mutation {other:?}."))),
         };

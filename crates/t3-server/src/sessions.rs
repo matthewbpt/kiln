@@ -49,7 +49,9 @@ impl LiveSession {
     where
         F: for<'a> FnOnce(
             &'a dyn ProviderSession,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<R>> + Send + 'a>>,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<R>> + Send + 'a>,
+        >,
     {
         let guard = self.session.read().await;
         match guard.as_deref() {
