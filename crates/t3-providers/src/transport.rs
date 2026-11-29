@@ -54,6 +54,31 @@ impl Transport {
     pub fn diagnostics(&self) -> Option<String> {
         (self.diagnostics)()
     }
+
+    /// Splits the connection so a reader task can own the frames while something else keeps
+    /// the process alive and its diagnostics reachable.
+    pub fn into_parts(self) -> (mpsc::Sender<Value>, mpsc::Receiver<Value>, TransportHandle) {
+        (
+            self.outbound,
+            self.inbound,
+            TransportHandle {
+                diagnostics: self.diagnostics,
+                _guard: self._guard,
+            },
+        )
+    }
+}
+
+/// What remains of a [`Transport`] after [`Transport::into_parts`]: dropping it stops the process.
+pub struct TransportHandle {
+    diagnostics: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    _guard: Box<dyn Send + Sync>,
+}
+
+impl TransportHandle {
+    pub fn diagnostics(&self) -> Option<String> {
+        (self.diagnostics)()
+    }
 }
 
 #[async_trait]
