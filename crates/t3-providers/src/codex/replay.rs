@@ -74,8 +74,8 @@ impl CodexReplay {
     }
 }
 
-fn translate(entries: &[TranscriptEntry]) -> Vec<ReplayStep> {
-    let mut steps = vec![ReplayStep::Launch {
+fn launch_step() -> ReplayStep {
+    ReplayStep::Launch {
         label: "codex app-server".into(),
         check: Box::new(|spec| {
             let want = CodexAdapter::launch_args(&Default::default());
@@ -90,11 +90,21 @@ fn translate(entries: &[TranscriptEntry]) -> Vec<ReplayStep> {
                 .then_some(())
                 .ok_or_else(|| "CODEX_INTERNAL_ORIGINATOR_OVERRIDE is not T3 Code".to_string())
         }),
-    }];
-    for entry in entries {
+    }
+}
+
+fn translate(entries: &[TranscriptEntry]) -> Vec<ReplayStep> {
+    let mut steps = vec![launch_step()];
+    for (index, entry) in entries.iter().enumerate() {
         match entry {
             TranscriptEntry::TranscriptStart { .. } => {}
-            TranscriptEntry::RuntimeExit { .. } => steps.push(ReplayStep::Exit),
+            TranscriptEntry::RuntimeExit { .. } => {
+                steps.push(ReplayStep::Exit);
+                // A recording that restarts the runtime continues with a fresh launch.
+                if index + 1 < entries.len() {
+                    steps.push(launch_step());
+                }
+            }
             TranscriptEntry::EmitInbound {
                 label,
                 frame,

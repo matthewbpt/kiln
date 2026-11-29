@@ -1217,3 +1217,59 @@ pub(crate) fn failure_from_error(error: &Value) -> ProviderFailure {
         retryable: None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn class(error: Value) -> FailureClass {
+        failure_from_error(&error).class
+    }
+
+    #[test]
+    fn usage_limits_are_recognised_by_code_or_exhausted_429() {
+        assert_eq!(
+            class(json!({"message": "m", "codexErrorInfo": "usageLimitExceeded"})),
+            FailureClass::UsageLimit
+        );
+        assert_eq!(
+            class(
+                json!({"message": "m", "codexErrorInfo": {"responseTooManyFailedAttempts": {"httpStatusCode": 429}}})
+            ),
+            FailureClass::UsageLimit
+        );
+        assert_eq!(
+            class(
+                json!({"message": "m", "codexErrorInfo": {"responseTooManyFailedAttempts": {"httpStatusCode": 500}}})
+            ),
+            FailureClass::ProviderError
+        );
+    }
+
+    #[test]
+    fn dropped_connections_are_transport_errors_but_http_failures_are_not() {
+        assert_eq!(
+            class(
+                json!({"message": "m", "codexErrorInfo": {"responseStreamDisconnected": {"httpStatusCode": null}}})
+            ),
+            FailureClass::TransportError
+        );
+        assert_eq!(
+            class(
+                json!({"message": "m", "codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": 502}}})
+            ),
+            FailureClass::ProviderError
+        );
+        assert_eq!(class(json!({"message": "m"})), FailureClass::ProviderError);
+    }
+
+    #[test]
+    fn additional_details_replace_the_message_and_the_code_is_the_info_key() {
+        let failure = failure_from_error(&json!({
+            "message": "generic", "additionalDetails": "  the real reason ",
+            "codexErrorInfo": {"badRequest": {}}
+        }));
+        assert_eq!(failure.message, "the real reason");
+        assert_eq!(failure.code.as_deref(), Some("badRequest"));
+    }
+}

@@ -206,6 +206,11 @@ pub mod codex {
         )
     }
 
+    /// A second adapter sharing the replay script, as a restarted server would see it.
+    pub fn adapter_for(replay: &CodexReplay) -> CodexAdapter {
+        adapter(replay)
+    }
+
     /// The session input the recording was made with.
     pub fn session_input(replay: &CodexReplay, runtime_mode: RuntimeMode) -> OpenSessionInput {
         let mut input = super::session_input(NativeThread::start_new(), policy(runtime_mode));
