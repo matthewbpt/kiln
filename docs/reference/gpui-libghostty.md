@@ -210,3 +210,19 @@ Pattern (the same as Zed's `gpui_tokio` crate):
    `cx.background_executor().spawn(..)`, and do I/O on tokio.
 5. Blocking PTY reads use a plain `std::thread` per terminal, as in the spike. A writer thread per terminal
    (bounded channel) prevents a stalled program from blocking the UI when large pastes are written.
+
+## 5. `crates/t3-terminal` (TERM1)
+
+The spike's model, promoted, with no gpui dependency and tested headlessly.
+- `Terminal::new(size, theme)` gives a headless terminal; `feed(bytes) -> Vec<TerminalEvent>` (Title/Cwd/Bell).
+- `Terminal::spawn(SpawnOptions) -> (Terminal, OutputReceiver)`. The receiver is an `async_channel` of
+  `Output::{Data, Exited}`, and `Exited` always comes last. The UI drains it from any executor and calls `handle(out)` for each message.
+  I/O runs on a `std` reader thread (which reaps the child at EOF) and a writer thread. Query replies (`PtyWrite`) are written back by the crate itself.
+- `snapshot() -> Snapshot` holds cells with theme-resolved colors (inverse already applied), `CellWidth::{Narrow, Wide, SpacerTail, SpacerHead}`,
+  the cursor, scroll `{total, offset, visible}` and `alt_screen`. Rows are `Arc<Row>` with a `generation`, and only rows that libghostty
+  marked dirty get rebuilt. Take one snapshot per frame after draining the output, so floods coalesce.
+- Input: `KeyEvent { key: Key, mods, text, repeat }` goes through `encode_key`/`send_key` (the libghostty encoder, using the program's modes).
+  Use `send_text` for IME commits and `encode_paste`/`paste` for pastes (bracketed with mode 2004). Option/Alt always sends ESC-prefixed keys.
+- Selection: `selection_start`/`selection_extend`/`selection_clear` take viewport `Point`s. The anchor is a `TrackedGridRef`.
+  `selection_text()` unwraps soft wraps and trims, matching Ghostty's copy behaviour.
+- Verified `GHOSTTY_VT_FROM_SOURCE=1` (Zig 0.17.1) build + tests on macOS, which is the same path Linux uses.

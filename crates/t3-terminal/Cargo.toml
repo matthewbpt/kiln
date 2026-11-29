@@ -5,3 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+ghostty-vt.workspace = true
+portable-pty.workspace = true
+async-channel.workspace = true
+thiserror.workspace = true
