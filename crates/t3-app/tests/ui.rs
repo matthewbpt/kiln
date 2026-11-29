@@ -56,15 +56,15 @@ fn open(
     (window, workspace, commands)
 }
 
-fn open_with_hooks(
-    cx: &mut TestAppContext,
-) -> (
+type Hooked = (
     WindowHandle<Root>,
     Entity<Workspace>,
     Rc<RefCell<Vec<Command>>>,
     Selections,
     Pushed,
-) {
+);
+
+fn open_with_hooks(cx: &mut TestAppContext) -> Hooked {
     cx.update(t3_app::init);
     let backend = RecordingBackend::default();
     let commands = backend.commands.clone();

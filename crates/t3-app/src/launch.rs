@@ -128,10 +128,10 @@ pub async fn launch(handle: Handle, options: LaunchOptions) -> anyhow::Result<La
     let backend = Arc::new(ClientBackend::new(handle, registry.clone(), local_id));
     let launch = Launch { backend, server };
 
-    if let Some(addr) = launch.local_addr() {
-        if let Err(error) = pair_local(&options.home, addr, &registry).await {
-            tracing::error!("pairing with the embedded server failed: {error:#}");
-        }
+    if let Some(addr) = launch.local_addr()
+        && let Err(error) = pair_local(&options.home, addr, &registry).await
+    {
+        tracing::error!("pairing with the embedded server failed: {error:#}");
     }
     if let Some(link) = &options.pair {
         match PairingTarget::parse(link) {

@@ -401,7 +401,10 @@ async fn mirror_thread(shared: Arc<Shared>, thread_id: ThreadId, subscription: T
 
 pub struct ClientBackend {
     shared: Arc<Shared>,
-    _registry_watcher: JoinHandle<()>,
+    /// Commands run one after another, so a new thread's `thread.create` always reaches the
+    /// server before the first message sent to it.
+    commands: tokio::sync::mpsc::UnboundedSender<Command>,
+    _tasks: [JoinHandle<()>; 2],
 }
 
 impl ClientBackend {
@@ -432,14 +435,20 @@ impl ClientBackend {
                 }
             }
         });
+        let (commands, mut queue) = tokio::sync::mpsc::unbounded_channel();
+        let worker = handle.spawn({
+            let shared = shared.clone();
+            async move {
+                while let Some(command) = queue.recv().await {
+                    run_command(&shared, command).await;
+                }
+            }
+        });
         ClientBackend {
             shared,
-            _registry_watcher: watcher,
+            commands,
+            _tasks: [watcher, worker],
         }
-    }
-
-    pub fn registry(&self) -> &Arc<EnvironmentRegistry> {
-        &self.shared.registry
     }
 
     fn add_environment(&self, target: String, code: Option<String>) {
@@ -465,13 +474,6 @@ impl ClientBackend {
     }
 
     fn dispatch(&self, command: Command) {
-        let thread_id = match &command {
-            Command::SendMessage { thread_id, .. }
-            | Command::Stop { thread_id }
-            | Command::RespondToApproval { thread_id, .. }
-            | Command::CreateThread { thread_id, .. } => thread_id.clone(),
-            Command::AddEnvironment { .. } | Command::RemoveEnvironment { .. } => return,
-        };
         if let Command::CreateThread {
             thread_id,
             project_id,
@@ -484,27 +486,36 @@ impl ClientBackend {
                 hub.thread_env.insert(thread_id.clone(), env);
             }
         }
-        let shared = self.shared.clone();
-        self.shared.handle.spawn(async move {
-            let Some(client) = shared.environment_of(&thread_id) else {
-                shared.report_failure(&thread_id, "Could not send", "environment unavailable");
-                return;
-            };
-            let facts = shared.facts(&thread_id);
-            let mut outgoing = Vec::new();
-            outgoing.extend(map::runtime_mode_update(&command, &facts));
-            outgoing.extend(map::dispatch_command(&command, &facts));
-            for wire_command in outgoing {
-                if let Err(error) = client.dispatch(&wire_command).await {
-                    shared.report_failure(
-                        &thread_id,
-                        &format!("{} failed", wire_command.command_type()),
-                        error,
-                    );
-                    return;
-                }
-            }
-        });
+        let _ = self.commands.send(command);
+    }
+}
+
+/// Maps one thread command to protocol commands and dispatches them in order.
+async fn run_command(shared: &Arc<Shared>, command: Command) {
+    let thread_id = match &command {
+        Command::SendMessage { thread_id, .. }
+        | Command::Stop { thread_id }
+        | Command::RespondToApproval { thread_id, .. }
+        | Command::CreateThread { thread_id, .. } => thread_id.clone(),
+        Command::AddEnvironment { .. } | Command::RemoveEnvironment { .. } => return,
+    };
+    let Some(client) = shared.environment_of(&thread_id) else {
+        shared.report_failure(&thread_id, "Could not send", "environment unavailable");
+        return;
+    };
+    let facts = shared.facts(&thread_id);
+    let mut outgoing = Vec::new();
+    outgoing.extend(map::runtime_mode_update(&command, &facts));
+    outgoing.extend(map::dispatch_command(&command, &facts));
+    for wire_command in outgoing {
+        if let Err(error) = client.dispatch(&wire_command).await {
+            shared.report_failure(
+                &thread_id,
+                &format!("{} failed", wire_command.command_type()),
+                error,
+            );
+            return;
+        }
     }
 }
 
