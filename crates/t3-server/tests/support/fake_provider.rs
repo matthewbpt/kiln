@@ -20,6 +20,7 @@ pub struct TurnCtx {
     pub provider_turn_id: String,
     pub native_thread_id: String,
     pub text: String,
+    pub cwd: PathBuf,
 }
 
 #[derive(Clone, Debug)]
@@ -42,7 +43,7 @@ struct State {
     interrupts: Vec<String>,
     responses: Vec<RuntimeRequestResponse>,
     released: HashMap<String, bool>,
-    fail_open: Option<String>,
+    fail_open: VecDeque<String>,
 }
 
 #[derive(Default)]
@@ -82,7 +83,7 @@ impl FakeProvider {
     }
 
     pub fn fail_open_with(&self, message: &str) {
-        self.inner.state.lock().unwrap().fail_open = Some(message.to_owned());
+        self.inner.state.lock().unwrap().fail_open.push_back(message.to_owned());
     }
 
     pub fn opened(&self) -> Vec<OpenSessionInput> {
@@ -163,7 +164,7 @@ impl ProviderAdapter for FakeAdapter {
         let (events, stream) = mpsc::unbounded_channel();
         {
             let mut state = self.provider.inner.state.lock().unwrap();
-            if let Some(message) = state.fail_open.take() {
+            if let Some(message) = state.fail_open.pop_front() {
                 return Err(ProviderError::Spawn(message));
             }
             state.opened.push(input.clone());
@@ -183,6 +184,7 @@ impl ProviderAdapter for FakeAdapter {
             Box::new(FakeSession {
                 provider: self.provider.clone(),
                 native,
+                cwd: input.cwd.clone(),
                 events,
                 running: Mutex::new(None),
             }),
@@ -194,6 +196,7 @@ impl ProviderAdapter for FakeAdapter {
 struct FakeSession {
     provider: FakeProvider,
     native: String,
+    cwd: PathBuf,
     events: mpsc::UnboundedSender<ProviderEvent>,
     running: Mutex<Option<tokio::task::AbortHandle>>,
 }
@@ -224,6 +227,7 @@ impl ProviderSession for FakeSession {
             provider_turn_id: input.provider_turn_id.clone(),
             native_thread_id: self.native.clone(),
             text: input.message.text.clone(),
+            cwd: self.cwd.clone(),
         };
         let script = {
             let mut state = self.provider.inner.state.lock().unwrap();

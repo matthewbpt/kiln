@@ -54,7 +54,11 @@ impl Harness {
 
     /// A server whose only provider (`claudeAgent`) is the scripted fake.
     pub async fn start_fake(fake: &fake_provider::FakeProvider) -> Self {
-        let home = tempfile::tempdir().unwrap();
+        Self::start_fake_in(tempfile::tempdir().unwrap(), fake).await
+    }
+
+    /// Like [`Self::start_fake`] on an existing home (a restart).
+    pub async fn start_fake_in(home: tempfile::TempDir, fake: &fake_provider::FakeProvider) -> Self {
         let mut options = options(home.path());
         options.providers = t3_server::providers::ProviderSetup::Explicit(vec![
             t3_server::providers::ProviderInstanceSpec {
@@ -76,6 +80,12 @@ impl Harness {
             base,
             http: reqwest::Client::new(),
         }
+    }
+
+    /// Stops the server and returns its home directory.
+    pub async fn stop(self) -> tempfile::TempDir {
+        self.server.shutdown().await;
+        self.home
     }
 
     pub async fn rpc(&self) -> rpc::Rpc {
