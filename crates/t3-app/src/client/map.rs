@@ -233,7 +233,12 @@ fn transcript_item(
             (item.id.as_str(), kind)
         }
         B::FileChange(f) => {
-            let mut summary = f.file_name.clone();
+            let mut summary = f
+                .file_name
+                .rsplit('/')
+                .next()
+                .unwrap_or(&f.file_name)
+                .to_owned();
             if f.additions.is_some() || f.deletions.is_some() {
                 summary.push_str(&format!(
                     "  +{} −{}",
@@ -241,7 +246,7 @@ fn transcript_item(
                     f.deletions.unwrap_or(0)
                 ));
             }
-            let detail = f.diff_str.clone().unwrap_or_default();
+            let detail = f.diff_str.clone().unwrap_or_else(|| f.file_name.clone());
             (item.id.as_str(), tool("Edit", summary, detail))
         }
         B::FileSearch(s) => {

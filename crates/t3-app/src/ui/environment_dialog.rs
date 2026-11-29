@@ -19,7 +19,7 @@ pub(super) struct AddEnvironmentDialog {
 }
 
 impl Workspace {
-    pub(super) fn open_add_environment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_add_environment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.palette_open = false;
         let target = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Pairing link, or host (192.168.1.5:3773)")
@@ -100,6 +100,7 @@ impl Workspace {
         };
         let card = div()
             .id("add-environment")
+            .test_support()
             .flex()
             .flex_col()
             .gap_2()
@@ -171,6 +172,7 @@ impl Workspace {
             .absolute()
             .inset_0()
             .flex()
+            .items_start()
             .justify_center()
             .pt(px(120.))
             .bg(black().opacity(0.25))

@@ -7738,6 +7738,7 @@ dependencies = [
  "chrono",
  "gpui-kit",
  "gpui-pre-platform",
+ "image",
  "serde_json",
  "t3-client",
  "t3-protocol",

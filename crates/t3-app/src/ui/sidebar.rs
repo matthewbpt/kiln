@@ -96,7 +96,9 @@ impl Workspace {
                                 .child(Icon::new(IconName::Close).xsmall()),
                         )
                     })
-                    .child(env_kind),
+                    .when(env.environment.kind == EnvironmentKind::Remote, |d| {
+                        d.child(env_kind)
+                    }),
             );
 
             for project in env.projects {
@@ -260,6 +262,7 @@ impl Workspace {
             .child(
                 div()
                     .id("add-environment-button")
+                    .test_support()
                     .flex()
                     .flex_none()
                     .items_center()

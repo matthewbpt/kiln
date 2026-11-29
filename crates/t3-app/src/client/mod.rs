@@ -243,6 +243,8 @@ impl Shared {
 
     /// Starts the subscription for the wanted thread once its environment's shell knows it.
     fn ensure_subscription(self: &Arc<Self>) {
+        // Called from the UI thread too, and `subscribe_thread` spawns on the ambient runtime.
+        let _runtime = self.handle.enter();
         let mut selection = self.selection.lock().unwrap();
         let Some(wanted) = selection.wanted.clone() else {
             selection.active = None;
