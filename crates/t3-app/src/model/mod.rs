@@ -48,6 +48,10 @@ pub enum Update {
         thread_id: ThreadId,
         item: TranscriptItem,
     },
+    /// The outcome of a [`Command::AddEnvironment`]: `None` on success.
+    AddEnvironmentFinished {
+        error: Option<String>,
+    },
     AssistantDelta {
         thread_id: ThreadId,
         item_id: ItemId,
@@ -95,6 +99,8 @@ pub enum Command {
 #[derive(Debug, Default)]
 pub struct ApplyOutcome {
     pub transcript_changes: Vec<(ThreadId, TranscriptChange)>,
+    /// Set by [`Update::AddEnvironmentFinished`]: `Err` carries the message to show.
+    pub add_environment: Option<Result<(), String>>,
 }
 
 /// The composer's primary button.
@@ -214,6 +220,9 @@ impl AppState {
                     .upsert(item);
                 self.sync_pending_approval(&thread_id);
                 out.transcript_changes.push((thread_id, change));
+            }
+            Update::AddEnvironmentFinished { error } => {
+                out.add_environment = Some(error.map_or(Ok(()), Err));
             }
             Update::AssistantDelta {
                 thread_id,

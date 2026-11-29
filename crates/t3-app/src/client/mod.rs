@@ -1,4 +1,539 @@
-//! The real [`Backend`](crate::backend::Backend): `t3-client` connections to T3 servers (the
-//! embedded one and remote ones) mapped into the view-model.
+//! The real [`Backend`]: `t3-client` connections to T3 servers (the embedded one and remote
+//! ones) mapped into the view-model.
+//!
+//! One watcher task per environment mirrors its connection state and shell into
+//! [`Update`]s (as diffs, so the UI never rebuilds everything); one more task mirrors the
+//! *selected* thread's projection into transcript updates. Commands are mapped to protocol
+//! commands and dispatched on the tokio runtime.
 
 pub mod map;
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use chrono::Utc;
+use t3_client::environment::{EnvironmentClient, ThreadSubscription};
+use t3_client::pairing::{ClientIdentity, PairingTarget};
+use t3_client::registry::EnvironmentRegistry;
+use t3_client::shell::ShellState;
+use t3_protocol::ids as wire_ids;
+use tokio::runtime::Handle;
+use tokio::task::JoinHandle;
+
+use crate::backend::Backend;
+use crate::model::{
+    Command, Environment, EnvironmentId, EnvironmentKind, ItemId, ItemKind, Project, ProjectId,
+    Snapshot, ThreadId, ThreadShell, TranscriptItem, Update,
+};
+
+/// Label of the embedded server's environment.
+pub const LOCAL_LABEL: &str = "Local";
+
+// ---- pure mirroring --------------------------------------------------------------------
+
+/// What the UI has been told about one environment, so a new shell state becomes a diff.
+#[derive(Default)]
+pub struct EnvMirror {
+    environment: Option<Environment>,
+    projects: HashMap<ProjectId, Project>,
+    threads: HashMap<ThreadId, ThreadShell>,
+}
+
+impl EnvMirror {
+    /// The updates that bring the UI from what it last saw to `environment` + `shell`.
+    pub fn sync(&mut self, environment: Environment, shell: &ShellState) -> Vec<Update> {
+        let mut updates = Vec::new();
+        if self.environment.as_ref() != Some(&environment) {
+            self.environment = Some(environment.clone());
+            updates.push(Update::EnvironmentUpserted(environment.clone()));
+        }
+
+        let projects: HashMap<ProjectId, Project> = shell
+            .projects
+            .values()
+            .map(|p| map::project(&environment.id, p))
+            .map(|p| (p.id.clone(), p))
+            .collect();
+        for (id, project) in &projects {
+            if self.projects.get(id) != Some(project) {
+                updates.push(Update::ProjectUpserted(project.clone()));
+            }
+        }
+        for id in self
+            .projects
+            .keys()
+            .filter(|id| !projects.contains_key(*id))
+        {
+            updates.push(Update::ProjectRemoved(id.clone()));
+        }
+        self.projects = projects;
+
+        let threads: HashMap<ThreadId, ThreadShell> = shell
+            .threads
+            .values()
+            .map(|t| map::thread_shell(t, false))
+            .chain(
+                shell
+                    .archived_threads
+                    .values()
+                    .map(|t| map::thread_shell(t, true)),
+            )
+            .map(|t| (t.id.clone(), t))
+            .collect();
+        for (id, thread) in &threads {
+            if self.threads.get(id) != Some(thread) {
+                updates.push(Update::ThreadUpserted(thread.clone()));
+            }
+        }
+        for id in self.threads.keys().filter(|id| !threads.contains_key(*id)) {
+            updates.push(Update::ThreadRemoved(id.clone()));
+        }
+        self.threads = threads;
+        updates
+    }
+}
+
+/// The updates that bring a transcript the UI holds (`prev`) to `next`. The first load and any
+/// re-ordering replace the transcript; otherwise only new and changed items go out.
+pub fn transcript_updates(
+    thread_id: &ThreadId,
+    prev: Option<&[TranscriptItem]>,
+    next: &[TranscriptItem],
+) -> Vec<Update> {
+    let appended_only = prev.is_some_and(|prev| {
+        prev.len() <= next.len() && prev.iter().zip(next).all(|(a, b)| a.id == b.id)
+    });
+    if !appended_only {
+        return vec![Update::TranscriptLoaded {
+            thread_id: thread_id.clone(),
+            items: next.to_vec(),
+        }];
+    }
+    let prev = prev.unwrap_or_default();
+    next.iter()
+        .enumerate()
+        .filter(|(ix, item)| prev.get(*ix) != Some(item))
+        .map(|(_, item)| Update::ItemUpserted {
+            thread_id: thread_id.clone(),
+            item: item.clone(),
+        })
+        .collect()
+}
+
+// ---- the backend -----------------------------------------------------------------------
+
+#[derive(Default)]
+struct Hub {
+    subscribers: Vec<async_channel::Sender<Update>>,
+    /// What a late subscriber needs to see the same world.
+    snapshot: Snapshot,
+    /// Where each known thread lives.
+    thread_env: HashMap<ThreadId, EnvironmentId>,
+    project_env: HashMap<ProjectId, EnvironmentId>,
+}
+
+impl Hub {
+    fn broadcast(&mut self, update: Update) {
+        self.record(&update);
+        self.subscribers
+            .retain(|tx| tx.try_send(update.clone()).is_ok());
+    }
+
+    fn record(&mut self, update: &Update) {
+        let s = &mut self.snapshot;
+        match update {
+            Update::EnvironmentUpserted(env) => {
+                upsert(&mut s.environments, env.clone(), |e| &e.id);
+            }
+            Update::EnvironmentRemoved(id) => {
+                s.environments.retain(|e| &e.id != id);
+                let gone: Vec<ProjectId> = s
+                    .projects
+                    .iter()
+                    .filter(|p| &p.environment_id == id)
+                    .map(|p| p.id.clone())
+                    .collect();
+                for project in gone {
+                    self.forget_project(&project);
+                }
+            }
+            Update::ProjectUpserted(project) => {
+                self.project_env
+                    .insert(project.id.clone(), project.environment_id.clone());
+                upsert(&mut s.projects, project.clone(), |p| &p.id);
+            }
+            Update::ProjectRemoved(id) => self.forget_project(id),
+            Update::ThreadUpserted(shell) => {
+                if let Some(env) = self.project_env.get(&shell.project_id) {
+                    self.thread_env.insert(shell.id.clone(), env.clone());
+                }
+                upsert(&mut s.threads, shell.clone(), |t| &t.id);
+            }
+            Update::ThreadRemoved(id) => {
+                s.threads.retain(|t| &t.id != id);
+                self.thread_env.remove(id);
+            }
+            _ => {}
+        }
+    }
+
+    fn forget_project(&mut self, id: &ProjectId) {
+        self.snapshot.projects.retain(|p| &p.id != id);
+        self.project_env.remove(id);
+        let gone: Vec<ThreadId> = self
+            .snapshot
+            .threads
+            .iter()
+            .filter(|t| &t.project_id == id)
+            .map(|t| t.id.clone())
+            .collect();
+        for thread in gone {
+            self.snapshot.threads.retain(|t| t.id != thread);
+            self.thread_env.remove(&thread);
+        }
+    }
+}
+
+fn upsert<T, K: PartialEq>(items: &mut Vec<T>, item: T, key: impl Fn(&T) -> &K) {
+    match items.iter().position(|e| key(e) == key(&item)) {
+        Some(ix) => items[ix] = item,
+        None => items.push(item),
+    }
+}
+
+/// The thread the UI shows, and the live subscription feeding its transcript.
+#[derive(Default)]
+struct Selection {
+    wanted: Option<ThreadId>,
+    active: Option<ActiveThread>,
+}
+
+struct ActiveThread {
+    thread_id: ThreadId,
+    task: JoinHandle<()>,
+    /// Dropping the last handle interrupts the server stream.
+    _subscription: ThreadSubscription,
+}
+
+impl Drop for ActiveThread {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+struct Shared {
+    handle: Handle,
+    registry: Arc<EnvironmentRegistry>,
+    local_environment_id: Option<String>,
+    identity: ClientIdentity,
+    hub: Mutex<Hub>,
+    selection: Mutex<Selection>,
+    watchers: Mutex<HashMap<String, JoinHandle<()>>>,
+}
+
+impl Shared {
+    fn broadcast(&self, update: Update) {
+        self.hub.lock().unwrap().broadcast(update);
+    }
+
+    fn environment_of(&self, thread_id: &ThreadId) -> Option<Arc<EnvironmentClient>> {
+        let env = self.hub.lock().unwrap().thread_env.get(thread_id)?.clone();
+        self.registry.get(env.as_str())
+    }
+
+    /// Starts the subscription for the wanted thread once its environment's shell knows it.
+    fn ensure_subscription(self: &Arc<Self>) {
+        let mut selection = self.selection.lock().unwrap();
+        let Some(wanted) = selection.wanted.clone() else {
+            selection.active = None;
+            return;
+        };
+        if selection
+            .active
+            .as_ref()
+            .is_some_and(|a| a.thread_id == wanted)
+        {
+            return;
+        }
+        selection.active = None;
+        let Some(client) = self.environment_of(&wanted) else {
+            return;
+        };
+        let wire_id = wire_ids::ThreadId::new(wanted.as_str());
+        let known = {
+            let shell = client.shell().read();
+            shell.threads.contains_key(&wire_id) || shell.archived_threads.contains_key(&wire_id)
+        };
+        if !known {
+            // A thread we just asked the server to create: the shell watcher retries.
+            return;
+        }
+        let subscription = client.subscribe_thread(&wire_id);
+        let task = self.handle.spawn(mirror_thread(
+            self.clone(),
+            wanted.clone(),
+            subscription.clone(),
+        ));
+        selection.active = Some(ActiveThread {
+            thread_id: wanted,
+            task,
+            _subscription: subscription,
+        });
+    }
+
+    /// Starts (or stops) a watcher per registered environment.
+    fn sync_watchers(self: &Arc<Self>) {
+        let current = self.registry.environments().get();
+        let mut watchers = self.watchers.lock().unwrap();
+        let gone: Vec<String> = watchers
+            .keys()
+            .filter(|id| !current.contains_key(*id))
+            .cloned()
+            .collect();
+        for id in gone {
+            if let Some(task) = watchers.remove(&id) {
+                task.abort();
+            }
+            self.broadcast(Update::EnvironmentRemoved(EnvironmentId::new(id)));
+        }
+        for (id, client) in current {
+            watchers
+                .entry(id)
+                .or_insert_with(|| self.handle.spawn(watch_environment(self.clone(), client)));
+        }
+    }
+
+    fn facts(&self, thread_id: &ThreadId) -> map::ThreadFacts {
+        let Some(client) = self.environment_of(thread_id) else {
+            return map::ThreadFacts::default();
+        };
+        let id = wire_ids::ThreadId::new(thread_id.as_str());
+        let shell = client.shell().read();
+        match shell.threads.get(&id) {
+            Some(thread) => map::ThreadFacts {
+                active_run_id: thread.active_run_id.clone(),
+                untitled: thread.title == "New thread",
+                model_selection: Some(thread.model_selection.clone()),
+                runtime_mode: Some(thread.runtime_mode),
+            },
+            None => map::ThreadFacts::default(),
+        }
+    }
+
+    fn report_failure(&self, thread_id: &ThreadId, what: &str, error: impl std::fmt::Display) {
+        tracing::warn!(thread = thread_id.as_str(), "{what}: {error}");
+        self.broadcast(Update::ItemUpserted {
+            thread_id: thread_id.clone(),
+            item: TranscriptItem {
+                id: ItemId::new(format!("error-{}", uuid::Uuid::new_v4())),
+                created_at: Utc::now(),
+                kind: ItemKind::Error {
+                    message: format!("{what}: {error}"),
+                },
+            },
+        });
+        // Re-assert the server's view so a failed send does not leave the thread "running".
+        let known = self
+            .hub
+            .lock()
+            .unwrap()
+            .snapshot
+            .threads
+            .iter()
+            .find(|t| &t.id == thread_id)
+            .cloned();
+        if let Some(shell) = known {
+            self.broadcast(Update::ThreadUpserted(shell));
+        }
+    }
+}
+
+async fn watch_environment(shared: Arc<Shared>, client: Arc<EnvironmentClient>) {
+    let id = client.environment_id();
+    let kind = if shared.local_environment_id.as_deref() == Some(id.as_str()) {
+        EnvironmentKind::Local
+    } else {
+        EnvironmentKind::Remote
+    };
+    let mut connection = client.connection_state().subscribe();
+    let mut shell = client.shell().subscribe();
+    let mut mirror = EnvMirror::default();
+    loop {
+        let label = match kind {
+            EnvironmentKind::Local => LOCAL_LABEL.to_owned(),
+            EnvironmentKind::Remote => client.record().label,
+        };
+        let environment = map::environment(&id, &label, kind, &client.connection_state().get());
+        let updates = {
+            let state = client.shell().read();
+            mirror.sync(environment, &state)
+        };
+        for update in updates {
+            shared.broadcast(update);
+        }
+        shared.ensure_subscription();
+        tokio::select! {
+            more = connection.changed() => if !more { break },
+            more = shell.changed() => if !more { break },
+        }
+    }
+}
+
+async fn mirror_thread(shared: Arc<Shared>, thread_id: ThreadId, subscription: ThreadSubscription) {
+    let state = subscription.state().clone();
+    let mut changes = state.subscribe();
+    let mut prev: Option<Vec<TranscriptItem>> = None;
+    loop {
+        let next = state.read().projection.as_ref().map(map::transcript);
+        if let Some(next) = next {
+            for update in transcript_updates(&thread_id, prev.as_deref(), &next) {
+                shared.broadcast(update);
+            }
+            prev = Some(next);
+        }
+        if !changes.changed().await {
+            break;
+        }
+    }
+}
+
+pub struct ClientBackend {
+    shared: Arc<Shared>,
+    _registry_watcher: JoinHandle<()>,
+}
+
+impl ClientBackend {
+    /// `local_environment_id` is the embedded server's environment, labelled "Local".
+    pub fn new(
+        handle: Handle,
+        registry: Arc<EnvironmentRegistry>,
+        local_environment_id: Option<String>,
+    ) -> Self {
+        let shared = Arc::new(Shared {
+            handle: handle.clone(),
+            registry,
+            local_environment_id,
+            identity: ClientIdentity::default(),
+            hub: Mutex::default(),
+            selection: Mutex::default(),
+            watchers: Mutex::default(),
+        });
+        let watcher = handle.spawn({
+            let shared = shared.clone();
+            async move {
+                let mut changes = shared.registry.environments().subscribe();
+                loop {
+                    shared.sync_watchers();
+                    if !changes.changed().await {
+                        break;
+                    }
+                }
+            }
+        });
+        ClientBackend {
+            shared,
+            _registry_watcher: watcher,
+        }
+    }
+
+    pub fn registry(&self) -> &Arc<EnvironmentRegistry> {
+        &self.shared.registry
+    }
+
+    fn add_environment(&self, target: String, code: Option<String>) {
+        let shared = self.shared.clone();
+        self.shared.handle.spawn(async move {
+            let parsed = match code.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+                Some(code) => PairingTarget::from_host_and_code(&target, code),
+                None => PairingTarget::parse(&target),
+            };
+            let result = match parsed {
+                Ok(target) => shared
+                    .registry
+                    .pair(&target, &shared.identity)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string()),
+                Err(error) => Err(error.to_string()),
+            };
+            shared.broadcast(Update::AddEnvironmentFinished {
+                error: result.err(),
+            });
+        });
+    }
+
+    fn dispatch(&self, command: Command) {
+        let thread_id = match &command {
+            Command::SendMessage { thread_id, .. }
+            | Command::Stop { thread_id }
+            | Command::RespondToApproval { thread_id, .. }
+            | Command::CreateThread { thread_id, .. } => thread_id.clone(),
+            Command::AddEnvironment { .. } | Command::RemoveEnvironment { .. } => return,
+        };
+        if let Command::CreateThread {
+            thread_id,
+            project_id,
+            ..
+        } = &command
+        {
+            // The server hasn't echoed the thread yet; remember where it is going.
+            let mut hub = self.shared.hub.lock().unwrap();
+            if let Some(env) = hub.project_env.get(project_id).cloned() {
+                hub.thread_env.insert(thread_id.clone(), env);
+            }
+        }
+        let shared = self.shared.clone();
+        self.shared.handle.spawn(async move {
+            let Some(client) = shared.environment_of(&thread_id) else {
+                shared.report_failure(&thread_id, "Could not send", "environment unavailable");
+                return;
+            };
+            let facts = shared.facts(&thread_id);
+            let mut outgoing = Vec::new();
+            outgoing.extend(map::runtime_mode_update(&command, &facts));
+            outgoing.extend(map::dispatch_command(&command, &facts));
+            for wire_command in outgoing {
+                if let Err(error) = client.dispatch(&wire_command).await {
+                    shared.report_failure(
+                        &thread_id,
+                        &format!("{} failed", wire_command.command_type()),
+                        error,
+                    );
+                    return;
+                }
+            }
+        });
+    }
+}
+
+impl Backend for ClientBackend {
+    fn subscribe(&self) -> async_channel::Receiver<Update> {
+        let (tx, rx) = async_channel::unbounded();
+        let mut hub = self.shared.hub.lock().unwrap();
+        let _ = tx.try_send(Update::Snapshot(hub.snapshot.clone()));
+        hub.subscribers.push(tx);
+        rx
+    }
+
+    fn execute(&self, command: Command) {
+        match command {
+            Command::AddEnvironment { target, code } => self.add_environment(target, code),
+            Command::RemoveEnvironment { environment_id } => {
+                if self.shared.local_environment_id.as_deref() != Some(environment_id.as_str())
+                    && let Err(error) = self.shared.registry.remove(environment_id.as_str())
+                {
+                    tracing::warn!("removing environment: {error}");
+                }
+            }
+            other => self.dispatch(other),
+        }
+    }
+
+    fn select_thread(&self, thread: Option<ThreadId>) {
+        self.shared.selection.lock().unwrap().wanted = thread;
+        self.shared.ensure_subscription();
+    }
+}
+
+#[cfg(test)]
+mod tests;

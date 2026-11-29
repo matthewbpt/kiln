@@ -434,6 +434,8 @@ pub struct ThreadFacts {
     pub untitled: bool,
     /// The server's own model selection for the thread.
     pub model_selection: Option<wire::ModelSelection>,
+    /// The thread's current runtime mode on the server.
+    pub runtime_mode: Option<wire::RuntimeMode>,
 }
 
 /// The `orchestration.dispatchCommand` payload for a UI intent, or `None` when the intent needs
@@ -529,6 +531,25 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
         }),
         Command::AddEnvironment { .. } | Command::RemoveEnvironment { .. } => None,
     }
+}
+
+/// `message.dispatch` carries no runtime mode, so a composer mode that differs from the
+/// thread's is applied first with `thread.runtime-mode.set`.
+pub fn runtime_mode_update(command: &Command, facts: &ThreadFacts) -> Option<wire::Command> {
+    let Command::SendMessage {
+        thread_id,
+        runtime_mode,
+        ..
+    } = command
+    else {
+        return None;
+    };
+    let wanted = wire_runtime_mode(*runtime_mode);
+    (facts.runtime_mode? != wanted).then(|| wire::Command::ThreadRuntimeModeSet {
+        command_id: wire_ids::CommandId::new(uuid::Uuid::new_v4().to_string()),
+        thread_id: wire_ids::ThreadId::new(thread_id.as_str()),
+        runtime_mode: wanted,
+    })
 }
 
 #[cfg(test)]

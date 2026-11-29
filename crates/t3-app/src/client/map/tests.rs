@@ -439,3 +439,26 @@ fn environment_management_needs_no_dispatch() {
     };
     assert!(dispatch_command(&remove, &ThreadFacts::default()).is_none());
 }
+
+#[test]
+fn a_changed_composer_mode_is_applied_before_the_message() {
+    let send = Command::SendMessage {
+        thread_id: ThreadId::new("t1"),
+        message_id: ItemId::new("m1"),
+        text: "go".into(),
+        model: codex("gpt-5.4"),
+        runtime_mode: RuntimeMode::ApprovalRequired,
+    };
+    let facts = |mode| ThreadFacts {
+        runtime_mode: mode,
+        ..Default::default()
+    };
+    assert!(
+        runtime_mode_update(&send, &facts(Some(wire::RuntimeMode::ApprovalRequired))).is_none()
+    );
+    assert!(runtime_mode_update(&send, &facts(None)).is_none());
+    let json =
+        as_json(&runtime_mode_update(&send, &facts(Some(wire::RuntimeMode::FullAccess))).unwrap());
+    assert_eq!(json["type"], "thread.runtime-mode.set");
+    assert_eq!(json["runtimeMode"], "approval-required");
+}
