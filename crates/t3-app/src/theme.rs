@@ -1,0 +1,244 @@
+//! Theme tokens (light/dark), derived from T3's `apps/web/src/index.css`
+//! (zinc/neutral palette, indigo primary), plus the glue that pushes them into
+//! gpui-component's global theme and follows the system appearance.
+
+use gpui_kit::component::{Theme, ThemeMode};
+use gpui_kit::{App, Global, Hsla, Rgba, Window, WindowAppearance, rgb, rgba};
+
+use crate::model::ThreadStatus;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Appearance {
+    Light,
+    Dark,
+}
+
+impl From<WindowAppearance> for Appearance {
+    fn from(value: WindowAppearance) -> Self {
+        match value {
+            WindowAppearance::Dark | WindowAppearance::VibrantDark => Self::Dark,
+            WindowAppearance::Light | WindowAppearance::VibrantLight => Self::Light,
+        }
+    }
+}
+
+/// Semantic colors the app paints with. Names follow T3's CSS variables.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tokens {
+    pub appearance: Appearance,
+    pub background: Hsla,
+    pub foreground: Hsla,
+    pub card: Hsla,
+    pub popover: Hsla,
+    pub primary: Hsla,
+    pub primary_foreground: Hsla,
+    pub muted: Hsla,
+    pub muted_foreground: Hsla,
+    pub accent: Hsla,
+    pub border: Hsla,
+    pub input: Hsla,
+    pub message_surface: Hsla,
+    pub code_background: Hsla,
+    pub sidebar: Hsla,
+    pub sidebar_foreground: Hsla,
+    pub sidebar_muted_foreground: Hsla,
+    pub sidebar_row_hover: Hsla,
+    pub sidebar_row_selected: Hsla,
+    pub success: Hsla,
+    pub success_foreground: Hsla,
+    pub warning: Hsla,
+    pub warning_foreground: Hsla,
+    pub warning_surface: Hsla,
+    pub error: Hsla,
+    pub error_foreground: Hsla,
+    pub error_surface: Hsla,
+    pub info: Hsla,
+}
+
+fn c(hex: u32) -> Hsla {
+    Rgba::from(rgb(hex)).into()
+}
+
+fn ca(hex_rgba: u32) -> Hsla {
+    rgba(hex_rgba).into()
+}
+
+impl Tokens {
+    pub fn for_appearance(appearance: Appearance) -> Self {
+        match appearance {
+            Appearance::Light => Self::light(),
+            Appearance::Dark => Self::dark(),
+        }
+    }
+
+    pub fn light() -> Self {
+        Self {
+            appearance: Appearance::Light,
+            background: c(0xfcfcfc), // zinc-25
+            foreground: c(0x18181b), // zinc-900
+            card: c(0xffffff),
+            popover: c(0xffffff),
+            primary: c(0x3156d8), // oklch(0.488 0.217 264)
+            primary_foreground: c(0xffffff),
+            muted: c(0xfafafa),            // zinc-50
+            muted_foreground: c(0x71717a), // zinc-500
+            accent: c(0xf4f4f5),           // zinc-100
+            border: c(0xe4e4e7),           // zinc-200
+            input: c(0xd4d4d8),            // zinc-300
+            message_surface: c(0xebebed),
+            code_background: c(0xfdfdfd),
+            sidebar: c(0xfafafa),
+            sidebar_foreground: c(0x18181b),
+            sidebar_muted_foreground: c(0x71717a),
+            sidebar_row_hover: c(0xf4f4f5),
+            sidebar_row_selected: c(0xffffff),
+            success: c(0x10b981),
+            success_foreground: c(0x047857),
+            warning: c(0xf59e0b),
+            warning_foreground: c(0xb45309),
+            warning_surface: ca(0xf59e0b14),
+            error: c(0xef4444),
+            error_foreground: c(0xb91c1c),
+            error_surface: ca(0xef444414),
+            info: c(0x3b82f6),
+        }
+    }
+
+    pub fn dark() -> Self {
+        Self {
+            appearance: Appearance::Dark,
+            background: c(0x000000),
+            foreground: c(0xf5f5f5), // neutral-100
+            card: c(0x111111),       // neutral-950 97% + white
+            popover: c(0x111111),
+            primary: c(0x4d6ff0), // oklch(0.571 0.21 264)
+            primary_foreground: c(0xffffff),
+            muted: ca(0xffffff08),
+            muted_foreground: c(0xa3a3a3), // neutral-400
+            accent: ca(0xffffff0a),
+            border: ca(0xffffff14),
+            input: ca(0xffffff1c),
+            message_surface: c(0x1e1e1e),
+            code_background: c(0x0f0f0f),
+            sidebar: c(0x111111),
+            sidebar_foreground: c(0xf5f5f5),
+            sidebar_muted_foreground: c(0xa3a3a3),
+            sidebar_row_hover: ca(0xffffff0a),
+            sidebar_row_selected: ca(0xffffff12),
+            success: c(0x10b981),
+            success_foreground: c(0x34d399),
+            warning: c(0xf59e0b),
+            warning_foreground: c(0xfbbf24),
+            warning_surface: ca(0xf59e0b29),
+            error: c(0xf05656),
+            error_foreground: c(0xf87171),
+            error_surface: ca(0xef444429),
+            info: c(0x3b82f6),
+        }
+    }
+
+    /// Sidebar dot color; `None` means no dot (idle).
+    pub fn status_color(&self, status: ThreadStatus) -> Option<Hsla> {
+        match status {
+            ThreadStatus::Running => Some(self.info),
+            ThreadStatus::Waiting => Some(self.warning),
+            ThreadStatus::Error => Some(self.error),
+            ThreadStatus::Idle => None,
+        }
+    }
+}
+
+impl Global for Tokens {}
+
+/// Accessor mirroring gpui-component's `cx.theme()`.
+pub trait ActiveTokens {
+    fn tokens(&self) -> &Tokens;
+}
+
+impl ActiveTokens for App {
+    fn tokens(&self) -> &Tokens {
+        self.global::<Tokens>()
+    }
+}
+
+/// Installs the tokens for `appearance` and maps them onto gpui-component's
+/// theme so its widgets (inputs, buttons, menus, scrollbars) match.
+pub fn apply(appearance: Appearance, cx: &mut App) {
+    let tokens = Tokens::for_appearance(appearance);
+    cx.set_global(tokens);
+    Theme::change(
+        match appearance {
+            Appearance::Light => ThemeMode::Light,
+            Appearance::Dark => ThemeMode::Dark,
+        },
+        None,
+        cx,
+    );
+    Theme::update(cx, |theme| {
+        let t = &tokens;
+        theme.background = t.background;
+        theme.foreground = t.foreground;
+        theme.border = t.border;
+        theme.input = t.input;
+        theme.ring = t.primary;
+        theme.caret = t.foreground;
+        theme.muted = t.muted;
+        theme.muted_foreground = t.muted_foreground;
+        theme.accent = t.accent;
+        theme.accent_foreground = t.foreground;
+        theme.popover = t.popover;
+        theme.popover_foreground = t.foreground;
+        theme.primary = t.primary;
+        theme.primary_hover = t.primary.opacity(0.9);
+        theme.primary_active = t.primary.opacity(0.8);
+        theme.primary_foreground = t.primary_foreground;
+        theme.secondary = t.accent;
+        theme.secondary_hover = t.sidebar_row_hover;
+        theme.secondary_foreground = t.foreground;
+        theme.sidebar = t.sidebar;
+        theme.sidebar_foreground = t.sidebar_foreground;
+        theme.sidebar_border = t.border;
+        theme.list_hover = t.sidebar_row_hover;
+        theme.list_active = t.sidebar_row_selected;
+        theme.danger = t.error;
+        theme.success = t.success;
+        theme.warning = t.warning;
+        theme.info = t.info;
+        theme.link = t.primary;
+        theme.radius = gpui_kit::px(8.);
+        theme.radius_lg = gpui_kit::px(12.);
+        theme.font_size = gpui_kit::px(14.);
+    });
+}
+
+/// Applies the window's current appearance and re-applies on every change.
+pub fn follow_system_appearance(window: &mut Window, cx: &mut App) {
+    apply(window.appearance().into(), cx);
+    window
+        .observe_window_appearance(|window, cx| apply(window.appearance().into(), cx))
+        .detach();
+}
+
+/// `T3R_APPEARANCE=light|dark` forces an appearance (screenshots, testing).
+pub fn forced_appearance() -> Option<Appearance> {
+    match std::env::var("T3R_APPEARANCE").ok()?.as_str() {
+        "light" => Some(Appearance::Light),
+        "dark" => Some(Appearance::Dark),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn light_and_dark_differ_and_idle_has_no_dot() {
+        let (l, d) = (Tokens::light(), Tokens::dark());
+        assert_ne!(l.background, d.background);
+        assert!(l.background.l > d.background.l);
+        assert!(l.foreground.l < d.foreground.l);
+        assert_eq!(l.status_color(ThreadStatus::Idle), None);
+        assert_eq!(l.status_color(ThreadStatus::Error), Some(l.error));
+    }
+}

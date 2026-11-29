@@ -1,0 +1,581 @@
+//! The view-model: UI-agnostic application state for the desktop shell.
+//!
+//! A [`Backend`](crate::backend::Backend) streams [`Update`]s in; [`AppState::apply`]
+//! folds them into environments → projects → threads and per-thread
+//! transcripts. User intents (send, stop, approve, new thread) are methods that
+//! update local state optimistically and return the [`Command`] the UI forwards
+//! to the backend. Nothing in here touches GPUI, so it is unit-tested directly.
+
+mod transcript;
+mod types;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::{HashMap, HashSet};
+
+use chrono::{DateTime, Utc};
+
+pub use transcript::{Transcript, TranscriptChange};
+pub use types::*;
+
+/// Everything a backend knows at subscribe time.
+#[derive(Clone, Debug, Default)]
+pub struct Snapshot {
+    pub environments: Vec<Environment>,
+    pub projects: Vec<Project>,
+    pub threads: Vec<ThreadShell>,
+    pub transcripts: Vec<(ThreadId, Vec<TranscriptItem>)>,
+}
+
+/// A change pushed by the backend.
+#[derive(Clone, Debug)]
+pub enum Update {
+    Snapshot(Snapshot),
+    EnvironmentUpserted(Environment),
+    ProjectUpserted(Project),
+    ThreadUpserted(ThreadShell),
+    ItemUpserted {
+        thread_id: ThreadId,
+        item: TranscriptItem,
+    },
+    AssistantDelta {
+        thread_id: ThreadId,
+        item_id: ItemId,
+        delta: String,
+    },
+}
+
+/// An intent for the backend, produced by [`AppState`] methods.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Command {
+    SendMessage {
+        thread_id: ThreadId,
+        /// Client-chosen, like T3's `messageId`, so the echo dedupes.
+        message_id: ItemId,
+        text: String,
+        model: ModelSelection,
+        runtime_mode: RuntimeMode,
+    },
+    Stop {
+        thread_id: ThreadId,
+    },
+    RespondToApproval {
+        thread_id: ThreadId,
+        request_id: RequestId,
+        decision: ApprovalDecision,
+    },
+    CreateThread {
+        /// Client-chosen, like T3's `thread.create` command.
+        thread_id: ThreadId,
+        project_id: ProjectId,
+        model: ModelSelection,
+        runtime_mode: RuntimeMode,
+    },
+}
+
+/// What [`AppState::apply`] changed that a view may need to react to.
+#[derive(Debug, Default)]
+pub struct ApplyOutcome {
+    pub transcript_changes: Vec<(ThreadId, TranscriptChange)>,
+}
+
+/// The composer's primary button.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComposerAction {
+    Send { enabled: bool },
+    Stop,
+}
+
+pub struct SidebarEnvironment<'a> {
+    pub environment: &'a Environment,
+    pub projects: Vec<SidebarProject<'a>>,
+}
+
+pub struct SidebarProject<'a> {
+    pub project: &'a Project,
+    pub collapsed: bool,
+    /// Visible threads, newest first (empty when collapsed).
+    pub threads: Vec<&'a ThreadShell>,
+    /// Archived threads hidden by the archived toggle.
+    pub archived_count: usize,
+}
+
+#[derive(Default)]
+pub struct AppState {
+    environments: Vec<Environment>,
+    projects: Vec<Project>,
+    threads: HashMap<ThreadId, ThreadShell>,
+    transcripts: HashMap<ThreadId, Transcript>,
+    selected: Option<ThreadId>,
+    collapsed: HashSet<ProjectId>,
+    show_archived: bool,
+    expanded_items: HashSet<ItemId>,
+    drafts: HashMap<ThreadId, String>,
+    composer_overrides: HashMap<ThreadId, (ModelSelection, RuntimeMode)>,
+    /// Threads with a send in flight that the backend hasn't reported on yet.
+    pending_send: HashSet<ThreadId>,
+    /// Draft typed with no thread selected.
+    orphan_draft: String,
+    empty_transcript: Transcript,
+}
+
+impl AppState {
+    // ---- backend updates ----------------------------------------------------
+
+    pub fn apply(&mut self, update: Update) -> ApplyOutcome {
+        let mut out = ApplyOutcome::default();
+        match update {
+            Update::Snapshot(snapshot) => {
+                self.environments = snapshot.environments;
+                self.projects = snapshot.projects;
+                self.threads = snapshot
+                    .threads
+                    .into_iter()
+                    .map(|t| (t.id.clone(), t))
+                    .collect();
+                self.transcripts = snapshot
+                    .transcripts
+                    .into_iter()
+                    .map(|(id, items)| (id, Transcript::new(items)))
+                    .collect();
+                self.pending_send.clear();
+                if self
+                    .selected
+                    .as_ref()
+                    .is_some_and(|id| !self.threads.contains_key(id))
+                {
+                    self.selected = None;
+                }
+                for id in self.threads.keys() {
+                    out.transcript_changes
+                        .push((id.clone(), TranscriptChange::Reset));
+                }
+            }
+            Update::EnvironmentUpserted(env) => {
+                match self.environments.iter_mut().find(|e| e.id == env.id) {
+                    Some(existing) => *existing = env,
+                    None => self.environments.push(env),
+                }
+            }
+            Update::ProjectUpserted(project) => {
+                match self.projects.iter_mut().find(|p| p.id == project.id) {
+                    Some(existing) => *existing = project,
+                    None => self.projects.push(project),
+                }
+            }
+            Update::ThreadUpserted(shell) => {
+                self.pending_send.remove(&shell.id);
+                self.threads.insert(shell.id.clone(), shell);
+            }
+            Update::ItemUpserted { thread_id, item } => {
+                let change = self
+                    .transcripts
+                    .entry(thread_id.clone())
+                    .or_default()
+                    .upsert(item);
+                self.sync_pending_approval(&thread_id);
+                out.transcript_changes.push((thread_id, change));
+            }
+            Update::AssistantDelta {
+                thread_id,
+                item_id,
+                delta,
+            } => {
+                if let Some(change) = self
+                    .transcripts
+                    .get_mut(&thread_id)
+                    .and_then(|t| t.append_assistant_delta(&item_id, &delta))
+                {
+                    out.transcript_changes.push((thread_id, change));
+                }
+            }
+        }
+        out
+    }
+
+    fn sync_pending_approval(&mut self, thread_id: &ThreadId) {
+        let pending = self
+            .transcripts
+            .get(thread_id)
+            .is_some_and(Transcript::has_pending_approval);
+        if let Some(shell) = self.threads.get_mut(thread_id) {
+            shell.has_pending_approval = pending;
+        }
+    }
+
+    // ---- reads ----------------------------------------------------------------
+
+    pub fn environments(&self) -> &[Environment] {
+        &self.environments
+    }
+
+    pub fn thread(&self, id: &ThreadId) -> Option<&ThreadShell> {
+        self.threads.get(id)
+    }
+
+    pub fn project(&self, id: &ProjectId) -> Option<&Project> {
+        self.projects.iter().find(|p| &p.id == id)
+    }
+
+    pub fn selected(&self) -> Option<&ThreadId> {
+        self.selected.as_ref()
+    }
+
+    pub fn selected_thread(&self) -> Option<&ThreadShell> {
+        self.selected.as_ref().and_then(|id| self.threads.get(id))
+    }
+
+    pub fn transcript(&self, id: &ThreadId) -> &Transcript {
+        self.transcripts.get(id).unwrap_or(&self.empty_transcript)
+    }
+
+    pub fn show_archived(&self) -> bool {
+        self.show_archived
+    }
+
+    pub fn is_expanded(&self, id: &ItemId) -> bool {
+        self.expanded_items.contains(id)
+    }
+
+    /// The derived status, with the loaded transcript (which sees local
+    /// approval responses first) taking precedence over the shell's flag and
+    /// an in-flight send counting as running.
+    pub fn thread_status(&self, id: &ThreadId) -> Option<ThreadStatus> {
+        let shell = self.threads.get(id)?;
+        let pending_approval = match self.transcripts.get(id) {
+            Some(t) => t.has_pending_approval(),
+            None => shell.has_pending_approval,
+        };
+        if pending_approval {
+            return Some(ThreadStatus::Waiting);
+        }
+        if self.pending_send.contains(id) {
+            return Some(ThreadStatus::Running);
+        }
+        let status = ThreadShell {
+            has_pending_approval: false,
+            ..shell.clone()
+        }
+        .status();
+        Some(status)
+    }
+
+    /// Environments (local first, then in arrival order) → projects → threads.
+    pub fn sidebar(&self) -> Vec<SidebarEnvironment<'_>> {
+        let mut envs: Vec<&Environment> = self.environments.iter().collect();
+        envs.sort_by_key(|e| e.kind != EnvironmentKind::Local);
+        envs.into_iter()
+            .map(|environment| SidebarEnvironment {
+                environment,
+                projects: self
+                    .projects
+                    .iter()
+                    .filter(|p| p.environment_id == environment.id)
+                    .map(|project| self.sidebar_project(project))
+                    .collect(),
+            })
+            .collect()
+    }
+
+    fn sidebar_project<'a>(&'a self, project: &'a Project) -> SidebarProject<'a> {
+        let collapsed = self.collapsed.contains(&project.id);
+        let mut threads: Vec<&ThreadShell> = self
+            .threads
+            .values()
+            .filter(|t| t.project_id == project.id)
+            .collect();
+        let archived_count = if self.show_archived {
+            0
+        } else {
+            let before = threads.len();
+            threads.retain(|t| !t.archived);
+            before - threads.len()
+        };
+        threads.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
+        if collapsed {
+            threads.clear();
+        }
+        SidebarProject {
+            project,
+            collapsed,
+            threads,
+            archived_count,
+        }
+    }
+
+    /// Thread ids in visible sidebar order (keyboard navigation).
+    pub fn navigation_order(&self) -> Vec<ThreadId> {
+        self.sidebar()
+            .into_iter()
+            .flat_map(|e| e.projects)
+            .flat_map(|p| p.threads)
+            .map(|t| t.id.clone())
+            .collect()
+    }
+
+    // ---- sidebar intents -----------------------------------------------------------
+
+    pub fn select(&mut self, id: &ThreadId) {
+        if self.threads.contains_key(id) {
+            self.selected = Some(id.clone());
+        }
+    }
+
+    pub fn select_next(&mut self) {
+        self.select_offset(1);
+    }
+
+    pub fn select_previous(&mut self) {
+        self.select_offset(-1);
+    }
+
+    fn select_offset(&mut self, delta: isize) {
+        let order = self.navigation_order();
+        if order.is_empty() {
+            return;
+        }
+        let current = self
+            .selected
+            .as_ref()
+            .and_then(|id| order.iter().position(|o| o == id));
+        let ix = match current {
+            Some(ix) => ix.saturating_add_signed(delta).min(order.len() - 1),
+            None if delta > 0 => 0,
+            None => order.len() - 1,
+        };
+        self.selected = Some(order[ix].clone());
+    }
+
+    pub fn toggle_project_collapsed(&mut self, id: &ProjectId) {
+        if !self.collapsed.remove(id) {
+            self.collapsed.insert(id.clone());
+        }
+    }
+
+    pub fn toggle_show_archived(&mut self) {
+        self.show_archived = !self.show_archived;
+    }
+
+    pub fn toggle_item_expanded(&mut self, id: &ItemId) {
+        if !self.expanded_items.remove(id) {
+            self.expanded_items.insert(id.clone());
+        }
+    }
+
+    /// Creates a thread in the selected thread's project (else the first
+    /// project, local first) and selects it.
+    pub fn new_thread(&mut self, now: DateTime<Utc>) -> Option<Command> {
+        let project_id = self
+            .selected_thread()
+            .map(|t| t.project_id.clone())
+            .or_else(|| {
+                self.sidebar()
+                    .into_iter()
+                    .flat_map(|e| e.projects)
+                    .map(|p| p.project.id.clone())
+                    .next()
+            })?;
+        let (model, runtime_mode) = self
+            .selected
+            .as_ref()
+            .and_then(|id| self.composer_selection(id))
+            .unwrap_or_else(default_composer_selection);
+        let thread_id = ThreadId::new(uuid::Uuid::new_v4().to_string());
+        self.threads.insert(
+            thread_id.clone(),
+            ThreadShell {
+                id: thread_id.clone(),
+                project_id: project_id.clone(),
+                title: "New thread".into(),
+                session: None,
+                has_pending_approval: false,
+                last_error: None,
+                created_at: now,
+                updated_at: now,
+                branch: None,
+                worktree_path: None,
+                model: model.clone(),
+                runtime_mode,
+                archived: false,
+            },
+        );
+        self.collapsed.remove(&project_id);
+        self.selected = Some(thread_id.clone());
+        Some(Command::CreateThread {
+            thread_id,
+            project_id,
+            model,
+            runtime_mode,
+        })
+    }
+
+    // ---- composer ------------------------------------------------------------------
+
+    pub fn draft(&self) -> &str {
+        match &self.selected {
+            Some(id) => self.drafts.get(id).map_or("", String::as_str),
+            None => &self.orphan_draft,
+        }
+    }
+
+    pub fn set_draft(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        match &self.selected {
+            Some(id) => {
+                self.drafts.insert(id.clone(), text);
+            }
+            None => self.orphan_draft = text,
+        }
+    }
+
+    fn composer_selection(&self, id: &ThreadId) -> Option<(ModelSelection, RuntimeMode)> {
+        self.composer_overrides.get(id).cloned().or_else(|| {
+            self.threads
+                .get(id)
+                .map(|t| (t.model.clone(), t.runtime_mode))
+        })
+    }
+
+    pub fn composer_model(&self) -> Option<ModelSelection> {
+        self.selected
+            .as_ref()
+            .and_then(|id| self.composer_selection(id))
+            .map(|(m, _)| m)
+    }
+
+    pub fn composer_runtime_mode(&self) -> Option<RuntimeMode> {
+        self.selected
+            .as_ref()
+            .and_then(|id| self.composer_selection(id))
+            .map(|(_, r)| r)
+    }
+
+    pub fn set_composer_model(&mut self, model: ModelSelection) {
+        self.edit_composer_selection(|m, _| *m = model);
+    }
+
+    pub fn set_composer_runtime_mode(&mut self, mode: RuntimeMode) {
+        self.edit_composer_selection(|_, r| *r = mode);
+    }
+
+    fn edit_composer_selection(&mut self, edit: impl FnOnce(&mut ModelSelection, &mut RuntimeMode)) {
+        let Some(id) = self.selected.clone() else {
+            return;
+        };
+        let Some((mut model, mut mode)) = self.composer_selection(&id) else {
+            return;
+        };
+        edit(&mut model, &mut mode);
+        self.composer_overrides.insert(id, (model, mode));
+    }
+
+    pub fn composer_action(&self) -> ComposerAction {
+        let running = self
+            .selected
+            .as_ref()
+            .and_then(|id| self.thread_status(id))
+            == Some(ThreadStatus::Running);
+        if running {
+            ComposerAction::Stop
+        } else {
+            ComposerAction::Send {
+                enabled: self.selected.is_some() && !self.draft().trim().is_empty(),
+            }
+        }
+    }
+
+    /// Enter / Send: emits the message, appends it optimistically, clears the
+    /// draft and bumps the thread. `None` when there's nothing to send or a
+    /// turn is already running.
+    pub fn submit_composer(&mut self, now: DateTime<Utc>) -> Option<Command> {
+        if self.composer_action() != (ComposerAction::Send { enabled: true }) {
+            return None;
+        }
+        let thread_id = self.selected.clone()?;
+        let (model, runtime_mode) = self.composer_selection(&thread_id)?;
+        let text = self.draft().trim().to_string();
+        let message_id = ItemId::new(uuid::Uuid::new_v4().to_string());
+
+        self.drafts.remove(&thread_id);
+        self.transcripts
+            .entry(thread_id.clone())
+            .or_default()
+            .upsert(TranscriptItem {
+                id: message_id.clone(),
+                created_at: now,
+                kind: ItemKind::UserMessage { text: text.clone() },
+            });
+        if let Some(shell) = self.threads.get_mut(&thread_id) {
+            shell.updated_at = now;
+        }
+        self.pending_send.insert(thread_id.clone());
+        Some(Command::SendMessage {
+            thread_id,
+            message_id,
+            text,
+            model,
+            runtime_mode,
+        })
+    }
+
+    pub fn stop(&mut self) -> Option<Command> {
+        if self.composer_action() != ComposerAction::Stop {
+            return None;
+        }
+        let thread_id = self.selected.clone()?;
+        Some(Command::Stop { thread_id })
+    }
+
+    // ---- approvals -----------------------------------------------------------------
+
+    /// The first unresolved approval in the selected thread.
+    pub fn pending_approval(&self) -> Option<&TranscriptItem> {
+        let id = self.selected.as_ref()?;
+        self.transcripts
+            .get(id)?
+            .items()
+            .iter()
+            .find(|i| i.is_pending_approval())
+    }
+
+    /// Resolves a pending approval in the selected thread optimistically.
+    pub fn respond_to_approval(
+        &mut self,
+        request: &RequestId,
+        decision: ApprovalDecision,
+    ) -> Option<Command> {
+        let thread_id = self.selected.clone()?;
+        let transcript = self.transcripts.get_mut(&thread_id)?;
+        let item_id = transcript
+            .items()
+            .iter()
+            .find(|i| {
+                matches!(&i.kind, ItemKind::Approval { request_id, state: ApprovalState::Pending, .. } if request_id == request)
+            })?
+            .id
+            .clone();
+        transcript.update_kind(&item_id, |kind| {
+            if let ItemKind::Approval { state, .. } = kind {
+                *state = ApprovalState::Resolved(decision);
+            }
+            true
+        });
+        self.sync_pending_approval(&thread_id);
+        Some(Command::RespondToApproval {
+            thread_id,
+            request_id: request.clone(),
+            decision,
+        })
+    }
+}
+
+fn default_composer_selection() -> (ModelSelection, RuntimeMode) {
+    (
+        ModelSelection {
+            provider: ProviderKind::Codex,
+            model: ProviderKind::Codex.models()[0].to_string(),
+        },
+        RuntimeMode::default(),
+    )
+}

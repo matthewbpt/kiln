@@ -1,0 +1,275 @@
+//! Plain data types of the view-model, kept close to T3's client shell types
+//! (`EnvironmentThreadShell`, orchestration messages/activities) but only with
+//! what the desktop UI renders.
+
+use chrono::{DateTime, Utc};
+
+macro_rules! string_id {
+    ($($(#[$doc:meta])* $name:ident),* $(,)?) => {$(
+        $(#[$doc])*
+        #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        pub struct $name(pub String);
+
+        impl $name {
+            pub fn new(id: impl Into<String>) -> Self {
+                Self(id.into())
+            }
+
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+    )*};
+}
+
+string_id!(
+    /// A T3 environment (a server the client is connected to).
+    EnvironmentId,
+    ProjectId,
+    ThreadId,
+    /// Id of one transcript item (message id, activity id, …).
+    ItemId,
+    /// Id of a pending approval request.
+    RequestId,
+);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnvironmentKind {
+    /// The server embedded in this app.
+    Local,
+    /// A remote T3 server reached over the network.
+    Remote,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectionState {
+    Connected,
+    Connecting,
+    Disconnected,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Environment {
+    pub id: EnvironmentId,
+    pub label: String,
+    pub kind: EnvironmentKind,
+    pub connection: ConnectionState,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Project {
+    pub id: ProjectId,
+    pub environment_id: EnvironmentId,
+    pub name: String,
+    pub workspace_root: String,
+}
+
+/// Provider driver kinds (wire values from `ProviderDriverKind`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ProviderKind {
+    Codex,
+    ClaudeAgent,
+    Antigravity,
+}
+
+impl ProviderKind {
+    pub const ALL: [ProviderKind; 3] = [Self::Codex, Self::ClaudeAgent, Self::Antigravity];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Codex => "Codex",
+            Self::ClaudeAgent => "Claude",
+            Self::Antigravity => "Antigravity",
+        }
+    }
+
+    /// Models offered by the picker for this provider (demo list until the
+    /// server's provider snapshot is wired in).
+    pub fn models(self) -> &'static [&'static str] {
+        match self {
+            Self::Codex => &["gpt-5.5-codex", "gpt-5.5"],
+            Self::ClaudeAgent => &["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],
+            Self::Antigravity => &["gemini-3-pro"],
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelSelection {
+    pub provider: ProviderKind,
+    pub model: String,
+}
+
+/// Wire values from `RuntimeMode` in `packages/contracts/src/providerPolicy.ts`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum RuntimeMode {
+    ApprovalRequired,
+    AutoAcceptEdits,
+    Auto,
+    #[default]
+    FullAccess,
+}
+
+impl RuntimeMode {
+    pub const ALL: [RuntimeMode; 4] = [
+        Self::ApprovalRequired,
+        Self::AutoAcceptEdits,
+        Self::Auto,
+        Self::FullAccess,
+    ];
+
+    pub fn wire(self) -> &'static str {
+        match self {
+            Self::ApprovalRequired => "approval-required",
+            Self::AutoAcceptEdits => "auto-accept-edits",
+            Self::Auto => "auto",
+            Self::FullAccess => "full-access",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ApprovalRequired => "Supervised",
+            Self::AutoAcceptEdits => "Auto-accept edits",
+            Self::Auto => "Auto",
+            Self::FullAccess => "Full access",
+        }
+    }
+}
+
+/// Provider session status of a thread (subset of T3's session statuses).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionStatus {
+    Starting,
+    Running,
+    /// Session alive, turn finished.
+    Ready,
+    Interrupted,
+    Stopped,
+    Error,
+}
+
+/// What the sidebar dot and header show, derived from the shell (see
+/// [`ThreadShell::status`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThreadStatus {
+    /// A turn is running.
+    Running,
+    /// The agent is waiting on the user (approval / input).
+    Waiting,
+    Idle,
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ThreadShell {
+    pub id: ThreadId,
+    pub project_id: ProjectId,
+    pub title: String,
+    pub session: Option<SessionStatus>,
+    pub has_pending_approval: bool,
+    pub last_error: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub branch: Option<String>,
+    pub worktree_path: Option<String>,
+    pub model: ModelSelection,
+    pub runtime_mode: RuntimeMode,
+    pub archived: bool,
+}
+
+impl ThreadShell {
+    /// Status precedence follows T3's `resolveSidebarThreadStatus`: requests
+    /// for the user first, then a running turn, then failures.
+    pub fn status(&self) -> ThreadStatus {
+        if self.has_pending_approval {
+            return ThreadStatus::Waiting;
+        }
+        match self.session {
+            Some(SessionStatus::Starting | SessionStatus::Running) => ThreadStatus::Running,
+            Some(SessionStatus::Error) => ThreadStatus::Error,
+            _ if self.last_error.is_some() => ThreadStatus::Error,
+            _ => ThreadStatus::Idle,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolStatus {
+    Running,
+    Completed,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApprovalDecision {
+    Approve,
+    Deny,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApprovalState {
+    Pending,
+    Resolved(ApprovalDecision),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlanStepStatus {
+    Pending,
+    InProgress,
+    Completed,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlanStep {
+    pub text: String,
+    pub status: PlanStepStatus,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ItemKind {
+    UserMessage {
+        text: String,
+    },
+    AssistantMessage {
+        markdown: String,
+        streaming: bool,
+    },
+    ToolCall {
+        name: String,
+        summary: String,
+        status: ToolStatus,
+        detail: String,
+    },
+    Approval {
+        request_id: RequestId,
+        summary: String,
+        detail: String,
+        state: ApprovalState,
+    },
+    Plan {
+        steps: Vec<PlanStep>,
+    },
+    Error {
+        message: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TranscriptItem {
+    pub id: ItemId,
+    pub created_at: DateTime<Utc>,
+    pub kind: ItemKind,
+}
+
+impl TranscriptItem {
+    pub fn is_pending_approval(&self) -> bool {
+        matches!(
+            self.kind,
+            ItemKind::Approval {
+                state: ApprovalState::Pending,
+                ..
+            }
+        )
+    }
+}
