@@ -231,7 +231,112 @@ impl Orchestrator {
         .await
         .map_err(|e| DispatchError::Internal(e.to_string()))??;
         self.wake_effects();
+        self.after_commit(&committed);
         Ok(committed)
+    }
+
+    /// A run that changed may settle a delegated task or end a wake: look, off the commit path.
+    fn after_commit(&self, committed: &Committed) {
+        use t3_protocol::orchestration::EventBody;
+        if committed.replayed {
+            return;
+        }
+        let triggers: std::collections::BTreeSet<ThreadId> = committed
+            .events
+            .iter()
+            .filter_map(|logged| match &logged.event {
+                NewEvent::Thread(e)
+                    if matches!(
+                        e.body,
+                        EventBody::RunUpdated(_) | EventBody::CheckpointCaptured(_)
+                    ) =>
+                {
+                    Some(e.thread_id.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        if triggers.is_empty() {
+            return;
+        }
+        let this = self.clone();
+        tokio::spawn(async move {
+            for thread_id in triggers {
+                this.settle_delegation(&thread_id).await;
+            }
+        });
+    }
+
+    /// Delegation bookkeeping after a thread's runs changed: a finished child records its result
+    /// on the parent (which wakes it), and a finished wake settles the tasks it delivered.
+    async fn settle_delegation(&self, thread_id: &ThreadId) {
+        let Ok(Some(thread)) = self.projection(thread_id).await else {
+            return;
+        };
+        if let Some(parent_id) = thread.thread.lineage.parent_thread_id.clone() {
+            let _guard = self.lock_thread(parent_id.as_str()).await;
+            let parent = self.projection(&parent_id).await;
+            let child = self.projection(thread_id).await;
+            if let (Ok(Some(parent)), Ok(Some(child))) = (parent, child) {
+                let caps = self.caps_of(&parent);
+                match t3_domain::child_settled(&parent, &child, &caps, self.now(), &mut UuidIds) {
+                    Ok(plan) if !plan.events.is_empty() || !plan.effects.is_empty() => {
+                        if let Err(error) = self
+                            .commit(Self::plan_commit(plan, &parent_id, None))
+                            .await
+                        {
+                            tracing::warn!(%parent_id, %error, "recording a delegated result failed");
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(rejection) => {
+                        tracing::warn!(%parent_id, %rejection, "delegated result rejected")
+                    }
+                }
+            }
+        }
+        let _guard = self.lock_thread(thread_id.as_str()).await;
+        let Ok(Some(thread)) = self.projection(thread_id).await else {
+            return;
+        };
+        let caps = self.caps_of(&thread);
+        let wakes: Vec<_> = thread
+            .runs
+            .iter()
+            .filter(|run| {
+                thread
+                    .messages
+                    .iter()
+                    .any(|m| m.id == run.user_message_id && m.delegated_completion.is_some())
+            })
+            .map(|run| run.id.clone())
+            .collect();
+        for run_id in wakes {
+            let Ok(Some(current)) = self.projection(thread_id).await else {
+                return;
+            };
+            match t3_domain::wake_settled(&current, &run_id, &caps, self.now(), &mut UuidIds) {
+                Ok(plan) if !plan.events.is_empty() || !plan.effects.is_empty() => {
+                    if let Err(error) = self.commit(Self::plan_commit(plan, thread_id, None)).await {
+                        tracing::warn!(%thread_id, %error, "settling a wake failed");
+                    }
+                }
+                Ok(_) => {}
+                Err(rejection) => tracing::warn!(%thread_id, %rejection, "wake settle rejected"),
+            }
+        }
+    }
+
+    /// The domain context for a thread as it stands.
+    fn caps_of(&self, projection: &ThreadProjection) -> Caps {
+        let root = self
+            .workspace_root_of(projection.thread.project_id.as_str())
+            .unwrap_or_default();
+        self.caps(
+            &projection.thread.id,
+            projection.thread.provider_instance_id.as_str(),
+            root,
+        )
     }
 
     /// Runs a blocking store call off the async threads.
@@ -273,7 +378,13 @@ impl Orchestrator {
     pub async fn dispatch(&self, command: Command) -> Result<Dispatched, DispatchError> {
         let wire = serde_json::to_value(&command).unwrap_or(Value::Null);
         let command_id = wire["commandId"].as_str().unwrap_or_default().to_owned();
-        let thread_id = ThreadId::new(wire["threadId"].as_str().unwrap_or_default());
+        // Delegation commands act on the parent thread.
+        let thread_id = ThreadId::new(
+            wire["threadId"]
+                .as_str()
+                .or(wire["parentThreadId"].as_str())
+                .unwrap_or_default(),
+        );
         let receipt = CommandReceipt {
             command_id: command_id.clone().into(),
             aggregate_kind: AggregateKind::Thread,

@@ -176,3 +176,84 @@ async fn an_agent_launches_reads_and_messages_threads_through_mcp() {
         .unwrap();
     assert_eq!(bad.status(), 401);
 }
+
+async fn until(mut ready: impl AsyncFnMut() -> bool) {
+    for _ in 0..200 {
+        if ready().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("timed out");
+}
+
+#[tokio::test]
+async fn a_delegated_task_runs_in_a_child_thread_and_wakes_the_parent_with_its_result() {
+    let fake = FakeProvider::new();
+    let harness = Harness::start_fake(&fake).await;
+    let repo = init_repo();
+    let mut rpc = harness.rpc().await;
+    rpc.ok(
+        "projects.mutate",
+        json!({"type": "project.create", "commandId": "p", "projectId": "project-1",
+               "title": "Demo", "workspaceRoot": repo.path().display().to_string()}),
+    )
+    .await;
+    fake.script(|ctx| hold_at(ctx, "parent", "parent done"));
+    let launched = rpc
+        .ok(
+            "orchestration.launchThread",
+            json!({"commandId": "l", "projectId": "project-1", "title": "Parent",
+                   "modelSelection": {"instanceId": "claudeAgent", "model": "fake-model"},
+                   "runtimeMode": "full-access", "interactionMode": "default",
+                   "workspaceStrategy": {"type": "root"},
+                   "initialMessage": {"text": "parent task", "attachments": []}}),
+        )
+        .await;
+    let parent = launched["threadId"].as_str().unwrap().to_owned();
+    until(async || !fake.opened().is_empty()).await;
+    let config = fake.opened()[0].mcp.clone().unwrap();
+    let mut mcp = Mcp::connect(&config.endpoint, &config.authorization_header).await;
+    until(async || {
+        rpc.ok("orchestration.getThreadProjection", json!({"threadId": parent})).await["runs"][0]["status"]
+            == "running"
+    })
+    .await;
+
+    fake.script(|ctx| reply(ctx, "child result"));
+    let task = mcp
+        .tool("delegate_task", json!({"task": "do the child work", "mode": "async"}))
+        .await
+        .expect("delegate");
+    let child = task["childThreadId"].as_str().unwrap().to_owned();
+    assert_eq!(task["status"].as_str().map(|s| ["starting", "running"].contains(&s)), Some(true));
+
+    // The child runs to completion while the parent is still busy.
+    until(async || {
+        rpc.ok("orchestration.getThreadProjection", json!({"threadId": child})).await["runs"][0]["checkpointId"]
+            .is_string()
+    })
+    .await;
+    fake.script(|ctx| reply(ctx, "noted"));
+    fake.release("parent");
+
+    // The parent's turn ends, and the result arrives as a wake message that starts a new turn.
+    until(async || {
+        let projection =
+            rpc.ok("orchestration.getThreadProjection", json!({"threadId": parent})).await;
+        projection["runs"][1]["status"] == "completed"
+    })
+    .await;
+    let turns = fake.turns();
+    let wake = turns.last().unwrap();
+    assert!(wake.text.contains("child result"), "{}", wake.text);
+    assert!(wake.text.contains("Delegated task"), "{}", wake.text);
+
+    // The task reads as completed, with the child's reply as its result.
+    let status = mcp
+        .tool("task_status", json!({"taskId": task["taskId"]}))
+        .await
+        .expect("status");
+    assert_eq!(status["status"], "completed");
+    assert_eq!(status["summary"], "child result");
+}

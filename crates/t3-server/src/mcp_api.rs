@@ -8,7 +8,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use t3_mcp::input::*;
-use t3_mcp::{CallerContext, McpFailure, Modes, T3Api, ToolResult, assert_target_within_limits};
+use t3_mcp::{
+    CallerContext, FailureCode, McpFailure, Modes, T3Api, ToolResult, assert_target_within_limits,
+};
+use t3_protocol::ids::NodeId;
 use t3_protocol::ids::{ProjectId, ThreadId, encode_part};
 use t3_protocol::orchestration::{
     Actor, Command, CreationSource, ModelSelection, RunStatus, ThreadProjection, ThreadShell,
@@ -96,6 +99,92 @@ impl OrchestratorApi {
             }
         }
         v
+    }
+}
+
+impl OrchestratorApi {
+    /// A task as `delegate_task` and `task_status` report it.
+    async fn read_task(
+        &self,
+        parent_id: &ThreadId,
+        task_id: &NodeId,
+        wait_timed_out: bool,
+    ) -> ToolResult {
+        let not_found = || {
+            McpFailure::new(
+                FailureCode::TaskNotFound,
+                format!("Delegated task {task_id} was not found."),
+            )
+        };
+        let parent = self.projection(parent_id).await?;
+        let task = parent.subagents.iter().find(|t| &t.id == task_id).ok_or_else(not_found)?;
+        let child_id = task.child_thread_id.clone().ok_or_else(not_found)?;
+        let child = self.projection(&child_id).await?;
+        let snapshot = t3_domain::task_snapshot(&parent, &child, task_id).ok_or_else(not_found)?;
+        let terminal = matches!(
+            snapshot.status,
+            t3_domain::TaskStatus::Completed
+                | t3_domain::TaskStatus::Failed
+                | t3_domain::TaskStatus::Cancelled
+                | t3_domain::TaskStatus::Interrupted
+        );
+        let pending = snapshot.pending_approval.as_ref().map(|a| {
+            json!({"requestId": a.request_id, "kind": a.kind, "runId": a.run_id})
+        });
+        let mut result = json!({
+            "taskId": snapshot.task_id,
+            "childThreadId": child_id,
+            "childRunId": snapshot.child_run_id,
+            "childNodeId": snapshot.task_id,
+            "status": snapshot.status,
+            "workState": snapshot.work_state,
+            "hasPendingChildRuns": snapshot.has_pending_child_runs,
+            "latestTerminalRunId": snapshot.latest_terminal_run_id,
+            "latestTerminalStatus": snapshot.latest_terminal_status,
+            "latestTerminalSummary": snapshot.summary,
+            "latestTerminalResultContextTransferId": null,
+            "providerInstanceId": child.thread.provider_instance_id,
+            "model": child.thread.model_selection.model,
+            "summary": snapshot.summary,
+            "resultContextTransferId": null,
+            "hasPendingQuestion": snapshot.has_pending_question,
+            "pendingApproval": pending,
+            "waitTimedOut": wait_timed_out,
+            "link": self.link(child_id.as_str(), &child.thread.title),
+        });
+        if !terminal {
+            result["next"] = json!(
+                "Completion wakes this thread. Do not wait on it or poll it. Continue other work, and end your turn when none is left."
+            );
+        }
+        Ok(result)
+    }
+
+    /// Reading a finished task's result counts as delivering it, so it never wakes the parent.
+    async fn acknowledge_if_terminal(&self, parent_id: &ThreadId, task_id: &NodeId, result: &Value) {
+        if !matches!(
+            result["status"].as_str(),
+            Some("completed" | "failed" | "cancelled" | "interrupted")
+        ) {
+            return;
+        }
+        let observed = self
+            .projection(parent_id)
+            .await
+            .ok()
+            .and_then(|p| p.runs.iter().rev().find(|r| !terminal(r.status)).map(|r| r.id.clone()));
+        let command = serde_json::from_value::<Command>(json!({
+            "type": "delegated_task.completion-delivery.acknowledge",
+            "commandId": format!("mcp:ack:{}:{}", encode_part(task_id.as_str()), uuid::Uuid::new_v4()),
+            "parentThreadId": parent_id,
+            "taskId": task_id,
+            "observedByRunId": observed,
+        }));
+        if let Ok(command) = command
+            && let Err(error) = self.orchestrator.dispatch(command).await
+        {
+            tracing::debug!(%error, "task result not acknowledged");
+        }
     }
 }
 
@@ -671,6 +760,185 @@ impl T3Api for OrchestratorApi {
             "projectWorkspaceRoot": root,
             "defaultStartFromOrigin": true,
         }))
+    }
+
+    async fn delegate_task(
+        &self,
+        caller: &CallerContext,
+        request: DelegateTaskRequest,
+    ) -> ToolResult {
+        let thread = caller.thread.as_ref().ok_or_else(|| {
+            McpFailure::target_required("Delegating needs a calling thread with a live run.")
+        })?;
+        let parent = self.projection(&thread.thread_id).await?;
+        let run = parent
+            .runs
+            .iter()
+            .rev()
+            .find(|r| matches!(r.status, RunStatus::Starting | RunStatus::Running | RunStatus::Waiting))
+            .ok_or_else(|| {
+                McpFailure::new(
+                    FailureCode::ParentNotActive,
+                    "The calling thread has no live run to delegate from.",
+                )
+            })?;
+        let node = run.root_node_id.clone().ok_or_else(|| {
+            McpFailure::new(FailureCode::ParentNotActive, "The live run has no root node.")
+        })?;
+        let target = request.target.clone().unwrap_or_default();
+        let instance = target
+            .provider_instance_id
+            .clone()
+            .unwrap_or_else(|| parent.thread.provider_instance_id.to_string());
+        if self.orchestrator.inner.providers.get(&instance).is_none() {
+            return Err(McpFailure::new(
+                FailureCode::ProviderUnavailable,
+                format!("Provider instance {instance} is not available."),
+            ));
+        }
+        let model = target.model.clone().unwrap_or_else(|| {
+            if instance == parent.thread.provider_instance_id.as_str() {
+                parent.thread.model_selection.model.clone()
+            } else {
+                self.orchestrator.inner.providers.default_model(&instance).unwrap_or_default()
+            }
+        });
+        let command_id = match &request.client_request_id {
+            Some(id) => format!("mcp:{}:delegate:{}", caller.request_namespace, id),
+            None => format!("mcp:delegate:{}", uuid::Uuid::new_v4()),
+        };
+        let command: Command = serde_json::from_value(json!({
+            "type": "delegated_task.request",
+            "createdBy": "agent",
+            "creationSource": "mcp",
+            "commandId": command_id,
+            "parentThreadId": thread.thread_id,
+            "parentRunId": run.id,
+            "parentNodeId": node,
+            "task": request.task,
+            "title": request.title,
+            "modelSelection": {"instanceId": instance, "model": model, "options": target.options},
+            "runtimeMode": request.modes.runtime_mode,
+            "interactionMode": request.modes.interaction_mode,
+            "completionWake": request.completion_wake,
+        }))
+        .map_err(failure)?;
+        self.orchestrator
+            .dispatch(command)
+            .await
+            .map_err(|e| McpFailure::orchestration_error(e.to_string()))?;
+        let task_id = t3_protocol::ids::delegated_task_node(&command_id.as_str().into());
+        self.read_task(&thread.thread_id, &task_id, false).await
+    }
+
+    async fn task_status(&self, caller: &CallerContext, input: TaskStatusInput) -> ToolResult {
+        let thread = caller.thread.as_ref().ok_or_else(|| {
+            McpFailure::target_required("Tasks belong to the calling thread.")
+        })?;
+        let result = self.read_task(&thread.thread_id, &input.task_id, false).await?;
+        self.acknowledge_if_terminal(&thread.thread_id, &input.task_id, &result).await;
+        Ok(result)
+    }
+
+    async fn task_wait(
+        &self,
+        caller: &CallerContext,
+        task_id: &NodeId,
+        timeout: Duration,
+    ) -> Result<Option<Value>, McpFailure> {
+        let thread = caller.thread.as_ref().ok_or_else(|| {
+            McpFailure::target_required("Tasks belong to the calling thread.")
+        })?;
+        let mut events = self.orchestrator.subscribe();
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let result = self.read_task(&thread.thread_id, task_id, false).await?;
+            let terminal = matches!(
+                result["status"].as_str(),
+                Some("completed" | "failed" | "cancelled" | "interrupted")
+            );
+            if terminal || result["hasPendingQuestion"] == true || !result["pendingApproval"].is_null() {
+                if terminal {
+                    self.acknowledge_if_terminal(&thread.thread_id, task_id, &result).await;
+                }
+                return Ok(Some(result));
+            }
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                return Ok(None);
+            }
+            let _ = tokio::time::timeout(left.min(Duration::from_secs(1)), events.recv()).await;
+        }
+    }
+
+    async fn task_wake_always(
+        &self,
+        caller: &CallerContext,
+        task_id: &NodeId,
+    ) -> Result<(), McpFailure> {
+        let thread = caller.thread.as_ref().ok_or_else(|| {
+            McpFailure::target_required("Tasks belong to the calling thread.")
+        })?;
+        let command: Command = serde_json::from_value(json!({
+            "type": "delegated_task.wake-policy",
+            "commandId": format!("mcp:wake:{}:{}", encode_part(task_id.as_str()), uuid::Uuid::new_v4()),
+            "parentThreadId": thread.thread_id,
+            "taskId": task_id,
+            "completionWake": "always",
+        }))
+        .map_err(failure)?;
+        self.orchestrator
+            .dispatch(command)
+            .await
+            .map(|_| ())
+            .map_err(|e| McpFailure::orchestration_error(e.to_string()))
+    }
+
+    async fn task_cancel(&self, caller: &CallerContext, input: TaskCancelInput) -> ToolResult {
+        let thread = caller.thread.as_ref().ok_or_else(|| {
+            McpFailure::target_required("Tasks belong to the calling thread.")
+        })?;
+        let parent = self.projection(&thread.thread_id).await?;
+        let task = parent
+            .subagents
+            .iter()
+            .find(|t| t.id == input.task_id)
+            .ok_or_else(|| {
+                McpFailure::new(
+                    FailureCode::TaskNotFound,
+                    format!("Delegated task {} was not found.", input.task_id),
+                )
+            })?;
+        let before = self.read_task(&thread.thread_id, &input.task_id, false).await?;
+        let status = before["status"].as_str().unwrap_or("running").to_owned();
+        if matches!(status.as_str(), "completed" | "failed" | "cancelled" | "interrupted") {
+            return Ok(json!({"taskId": input.task_id, "status": status}));
+        }
+        let dispose: Command = serde_json::from_value(json!({
+            "type": "delegated_task.completion-delivery.dispose",
+            "commandId": format!("mcp:dispose:{}:{}", encode_part(input.task_id.as_str()), uuid::Uuid::new_v4()),
+            "parentThreadId": thread.thread_id,
+            "taskId": input.task_id,
+        }))
+        .map_err(failure)?;
+        self.orchestrator
+            .dispatch(dispose)
+            .await
+            .map_err(|e| McpFailure::orchestration_error(e.to_string()))?;
+        if let Some(child) = &task.child_thread_id {
+            let stop: Command = serde_json::from_value(json!({
+                "type": "thread.stop",
+                "commandId": format!("mcp:stop:{}:{}", encode_part(child.as_str()), uuid::Uuid::new_v4()),
+                "threadId": child,
+                "reason": input.reason,
+            }))
+            .map_err(failure)?;
+            self.orchestrator
+                .dispatch(stop)
+                .await
+                .map_err(|e| McpFailure::orchestration_error(e.to_string()))?;
+        }
+        Ok(json!({"taskId": input.task_id, "status": "cancel_requested"}))
     }
 }
 
