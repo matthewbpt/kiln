@@ -23,24 +23,24 @@ Status: `todo` / `wip` / `done` (merged to main).
 | ----- | -------------- | ---------------------------------------------------------------------------------------------- | ------ |
 | P1    | t3-protocol    | Orchestration v2 wire types: ids, AppThread/Run/TurnItem/…, commands, events, shell/thread stream items; serde round-trip against TS fixtures | done |
 | P2    | t3-protocol    | RPC framing + method catalogue + auth/HTTP types (folded into SV1)                              | done |
-| D1    | t3-domain      | Pure decide + reducer: thread lifecycle, message.dispatch, run state machine, queue, interrupt, runtime requests | wip |
-| S1    | t3-store       | SQLite: event log, receipts, projections, outbox; one-tx commit                                 | wip |
+| D1    | t3-domain      | Pure decide + reducer: thread lifecycle, message.dispatch, run state machine, queue, interrupt, runtime requests | done |
+| S1    | t3-store       | SQLite: event log, receipts, projections, outbox; one-tx commit                                 | done |
 | G1    | t3-git         | Worktrees (naming, paths, t3.json, setup scripts) + checkpoints (hidden refs) + diffs          | done |
 | PR1   | t3-providers   | Provider traits, NDJSON transport, replay harness; Claude CLI stream-json adapter               | done |
-| PR2   | t3-providers   | Codex app-server adapter (replay fixtures; live test on Linux)                                  | wip |
-| PR3   | t3-providers   | ACP adapter + Antigravity flavour                                                               | wip |
+| PR2   | t3-providers   | Codex app-server adapter (replay fixtures; live test on Linux)                                  | done |
+| PR3   | t3-providers   | ACP adapter + Antigravity flavour                                                               | done |
 | SV1   | t3-server      | axum HTTP + WS, auth/pairing/tickets/DPoP, RPC dispatch, subscriptions                         | done |
 | PR1   | t3-providers   | Provider traits, NDJSON transport, replay harness; Claude CLI stream-json adapter               | wip    |
-| PR2   | t3-providers   | Codex app-server adapter (replay fixtures; live test on Linux)                                  | done   |
-| PR3   | t3-providers   | ACP adapter + Antigravity flavour                                                               | todo   |
-| PR2   | t3-providers   | Codex app-server adapter (replay fixtures; live test on Linux)                                  | todo   |
-| PR3   | t3-providers   | ACP adapter + Antigravity flavour                                                               | done   |
+| PR2   | t3-providers   | Codex app-server adapter (replay fixtures; live test on Linux)                                  | done |
+| PR3   | t3-providers   | ACP adapter + Antigravity flavour                                                               | done |
+| PR2   | t3-providers   | Codex app-server adapter (replay fixtures; live test on Linux)                                  | done |
+| PR3   | t3-providers   | ACP adapter + Antigravity flavour                                                               | done |
 | SV1   | t3-server      | axum HTTP + WS, auth/pairing/tickets/DPoP, RPC dispatch, subscriptions                         | wip    |
-| SV2   | t3-server      | Effect worker + provider ingestion wiring (end-to-end turn with Claude)                        | todo   |
-| MCP1  | t3-mcp         | /mcp streamable HTTP, per-thread tokens, read tools, thread launch/send/read/wait              | done   |
-| MCP2  | t3-mcp         | delegate_task / task_status / task_cancel + parent wake-up; worktree tools                     | todo   |
+| SV2   | t3-server      | Effect worker + provider ingestion wiring (end-to-end turn with Claude)                        | wip |
+| MCP1  | t3-mcp         | /mcp streamable HTTP, per-thread tokens, read tools, thread launch/send/read/wait              | done |
+| MCP2  | t3-mcp         | delegate_task / task_status / task_cancel + parent wake-up; worktree tools                     | wip |
 | PEER1 | t3-server      | Peer links (OAuth client, link codes), forwarded MCP calls, thread relay                       | todo   |
 | CL1   | t3-client      | Connection runtime: connect/pair to any T3 server, shell + thread subscriptions, shared reducer | done |
 | TERM1 | t3-terminal    | PTY + libghostty-vt grid model                                                                 | done |
-| UI1   | t3-app         | GPUI shell: sidebar (envs/projects/threads), thread view, composer                             | wip |
+| UI1   | t3-app         | GPUI shell: sidebar (envs/projects/threads), thread view, composer                             | done |
 | UI2   | t3-app         | Approvals, tool-call rendering, diff view, terminal pane, settings, command palette            | todo   |
