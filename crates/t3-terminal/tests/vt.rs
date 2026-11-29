@@ -1,6 +1,6 @@
 //! Headless VT seam: literal byte sequences in, snapshot out.
 
-use t3_terminal::{CellWidth, Rgb, Size, Terminal, TerminalEvent, Theme};
+use t3_terminal::{CellWidth, Point, Rgb, Size, Terminal, TerminalEvent, Theme};
 
 fn theme() -> Theme {
     let mut palette = [Rgb::new(0, 0, 0); 16];
@@ -171,4 +171,46 @@ fn resize_reflows_soft_wrapped_lines() {
     assert_eq!((s.cols, s.rows.len()), (12, 2));
     assert_eq!(row_text(&mut t, 0), "abcdefghij");
     assert_eq!(row_text(&mut t, 1), "xy");
+}
+
+#[test]
+fn selection_extracts_text_across_wide_chars_and_wraps() {
+    let mut t = term(6, 4);
+    // Row 0-1: "ab中cd" + "efg" soft-wrapped; row 2: "xyz".
+    t.feed("ab中cdefg\r\nxyz".as_bytes());
+    assert_eq!(t.selection_text(), None);
+
+    // Forward selection from 'b' to 'e' (across the wrap): no newline.
+    t.selection_start(Point { col: 1, row: 0 });
+    t.selection_extend(Point { col: 0, row: 1 });
+    assert_eq!(t.selection_text().as_deref(), Some("b中cde"));
+    let s = t.snapshot();
+    assert!(s.rows[0].cells[1].selected);
+    assert!(!s.rows[0].cells[0].selected);
+
+    // Backwards drag into a hard line break: newline kept.
+    t.selection_start(Point { col: 1, row: 2 });
+    t.selection_extend(Point { col: 4, row: 0 });
+    assert_eq!(t.selection_text().as_deref(), Some("cdefg\nxy"));
+
+    // Ending on a wide glyph's spacer tail still includes the glyph.
+    t.selection_start(Point { col: 0, row: 0 });
+    t.selection_extend(Point { col: 3, row: 0 });
+    assert_eq!(t.selection_text().as_deref(), Some("ab中"));
+
+    t.selection_clear();
+    assert_eq!(t.selection_text(), None);
+    assert!(!t.snapshot().rows[0].cells[1].selected);
+}
+
+#[test]
+fn selection_survives_scrolling_the_viewport() {
+    let mut t = term(10, 2);
+    t.feed(b"first\r\nsecond\r\nthird");
+    t.scroll_lines(-1);
+    assert_eq!(row_text(&mut t, 0), "first");
+    t.selection_start(Point { col: 0, row: 0 });
+    t.selection_extend(Point { col: 4, row: 0 });
+    t.scroll_to_bottom();
+    assert_eq!(t.selection_text().as_deref(), Some("first"));
 }

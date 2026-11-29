@@ -5,7 +5,8 @@ use ghostty_vt::{
     key::{Encoder, OptionAsAlt},
     paste,
     screen::Screen,
-    terminal::{Mode, ScrollViewport},
+    selection::{FormatOptions, Selection},
+    terminal::{Mode, Point as VtPoint, PointCoordinate, PointSpace, ScrollViewport},
 };
 
 use crate::{KeyEvent, Result, Scroll, Snapshot, Theme, input, snapshot::SnapshotBuilder};
@@ -19,6 +20,15 @@ pub enum TerminalEvent {
     CwdChanged(String),
     /// BEL.
     Bell,
+}
+
+/// A cell position in the viewport (what the user sees), 0-based.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Point {
+    /// Column.
+    pub col: u16,
+    /// Viewport row.
+    pub row: u16,
 }
 
 /// Grid size in cells.
@@ -39,6 +49,9 @@ pub struct Terminal {
     vt: ghostty_vt::Terminal,
     builder: SnapshotBuilder,
     encoder: Encoder,
+    /// Selection anchor in screen space (scrollback-inclusive), so it stays
+    /// put while the viewport scrolls during a drag.
+    anchor: Option<PointCoordinate>,
     title: String,
     cwd: Option<String>,
 }
@@ -59,6 +72,7 @@ impl Terminal {
             vt,
             builder: SnapshotBuilder::new()?,
             encoder: Encoder::new()?,
+            anchor: None,
             title: String::new(),
             cwd: None,
         })
@@ -116,6 +130,54 @@ impl Terminal {
             Err(_) => buf.clear(),
         }
         buf
+    }
+
+    /// Begin a selection at a viewport cell (e.g. mouse down). Clears any
+    /// existing selection; nothing is selected until [`Self::selection_extend`].
+    pub fn selection_start(&mut self, at: Point) {
+        self.selection_clear();
+        self.anchor = self.to_screen(at);
+    }
+
+    /// Extend the selection from the anchor to a viewport cell (e.g. drag).
+    /// Linear (stream) selection; both ends inclusive, either direction.
+    pub fn selection_extend(&mut self, to: Point) {
+        let (Some(anchor), Some(head)) = (self.anchor, self.to_screen(to)) else {
+            return;
+        };
+        if let (Ok(a), Ok(b)) = (
+            self.vt.grid_ref(VtPoint::Screen(anchor)),
+            self.vt.grid_ref(VtPoint::Screen(head)),
+        ) {
+            let _ = self.vt.set_selection(Some(&Selection::new(a, b, false)));
+            self.builder.invalidate();
+        }
+    }
+
+    /// Drop the selection.
+    pub fn selection_clear(&mut self) {
+        self.anchor = None;
+        let _ = self.vt.set_selection(None);
+        self.builder.invalidate();
+    }
+
+    /// The selected text for copying: soft wraps joined, trailing blanks
+    /// trimmed, wide glyphs once. `None` without a selection.
+    pub fn selection_text(&self) -> Option<String> {
+        let opts = FormatOptions::new().with_unwrap(true).with_trim(true);
+        let bytes = self.vt.format_selection_alloc(opts).ok()??;
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    fn to_screen(&self, p: Point) -> Option<PointCoordinate> {
+        let r = self
+            .vt
+            .grid_ref(VtPoint::Viewport(PointCoordinate {
+                x: p.col,
+                y: p.row.into(),
+            }))
+            .ok()?;
+        self.vt.point_from_grid_ref(&r, PointSpace::Screen).ok()?
     }
 
     /// The grid size in cells.
