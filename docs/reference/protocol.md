@@ -216,8 +216,9 @@ Shapes are from effect@4.1.6 `src/rpc/RpcMessage.ts:76-206`.
 {"_tag":"Eof"}                      // "no more requests": server ends the client after in-flight ones finish; T3 clients do not send it (UNVERIFIED)
 ```
 
-The server rejects a `Request` whose `id` is already in flight on that socket, by interrupting it
-(effect@4.1.6 `src/rpc/RpcServer.ts:267`).
+The server **drops** a `Request` whose `id` is already in flight on that socket: no reply, and the
+running request is unaffected (`handleRequest` returns `Effect.interrupt` for the duplicate,
+effect@4.1.6 `src/rpc/RpcServer.ts:267`).
 
 ### 2.3 Server → client messages
 
