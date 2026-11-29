@@ -243,6 +243,11 @@ impl Actor {
                 message = self.inbound.recv() => match message {
                     Some(message) => self.on_inbound(message).await,
                     None => {
+                        // The prompt response may have raced the end of the stream.
+                        if let Some(Ok(result)) = self.prompt_rx.as_mut().map(|rx| rx.try_recv()) {
+                            self.prompt_rx = None;
+                            self.on_prompt_done(result).await;
+                        }
                         self.on_exit();
                         return;
                     }
@@ -819,6 +824,11 @@ impl Actor {
 
     async fn on_prompt_done(&mut self, result: std::result::Result<Value, CallError>) {
         self.cancel_deadline = None;
+        // The reader routes a response the moment it reads it, but everything the agent sent
+        // before it is already queued: handle that first so no update is lost.
+        while let Ok(message) = self.inbound.try_recv() {
+            self.on_inbound(message).await;
+        }
         let Some(mut turn) = self.turn.take() else {
             return;
         };
