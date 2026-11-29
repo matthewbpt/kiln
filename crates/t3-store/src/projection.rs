@@ -15,7 +15,7 @@ use std::collections::BTreeSet;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
-use t3_protocol::ids::ThreadId;
+use t3_protocol::ids::{ProjectId, ThreadId};
 use t3_protocol::orchestration::{
     AppThread, DomainEvent, EventBody, ProjectShell, ProjectedTurnItem, ThreadChange,
     ThreadProjection, TurnItemVisibility,
@@ -559,5 +559,38 @@ impl Store {
             let tx = conn.transaction()?;
             load_projection(&tx, thread_id.as_str())
         })
+    }
+
+    /// A thread's projection and the log sequence it is consistent with, read in one
+    /// transaction (the `snapshotSequence` of a thread stream's snapshot).
+    pub fn thread_snapshot(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Result<(u64, Option<ThreadProjection>)> {
+        self.read(|conn| {
+            let tx = conn.transaction()?;
+            let head = crate::log::head(&tx)?;
+            Ok((head, load_projection(&tx, thread_id.as_str())?))
+        })
+    }
+
+    /// A live (not deleted) project.
+    pub fn project(&self, project_id: &ProjectId) -> Result<Option<ProjectShell>> {
+        self.read(|conn| {
+            let json: Option<String> = conn
+                .query_row(
+                    "SELECT payload_json FROM projection_projects WHERE project_id = ?1 AND deleted_at IS NULL",
+                    params![project_id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            json.map(|json| serde_json::from_str(&json).map_err(Into::into))
+                .transpose()
+        })
+    }
+
+    /// Every live project, oldest first.
+    pub fn projects(&self) -> Result<Vec<ProjectShell>> {
+        self.read(|conn| project_shells(conn))
     }
 }
