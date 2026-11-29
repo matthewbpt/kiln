@@ -1,0 +1,790 @@
+//! The seam between the UI and wherever threads live.
+//!
+//! [`Backend`] is deliberately tiny: a stream of [`Update`]s (starting with a
+//! [`Snapshot`]) and a sink for [`Command`]s. The real implementation will
+//! wrap `t3-client`; until then [`DemoBackend`] fakes a server in memory.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use tokio::runtime::Handle;
+use tokio::task::JoinHandle;
+
+use crate::model::*;
+
+pub trait Backend: 'static {
+    /// Opens the update stream. The first update is an [`Update::Snapshot`].
+    fn subscribe(&self) -> async_channel::Receiver<Update>;
+    /// Forwards a user intent (send, stop, approval response, new thread).
+    fn execute(&self, command: Command);
+}
+
+/// In-memory backend with seeded demo data and a scripted fake agent.
+/// Async work runs on the tokio runtime behind `handle`.
+pub struct DemoBackend {
+    handle: Handle,
+    inner: Arc<Mutex<DemoInner>>,
+}
+
+#[derive(Default)]
+struct DemoInner {
+    subscribers: Vec<async_channel::Sender<Update>>,
+    snapshot: Snapshot,
+    turns: HashMap<ThreadId, JoinHandle<()>>,
+    /// Approvals the fake agent is blocked on, with the turn's prompt.
+    blocked: HashMap<RequestId, (ThreadId, String)>,
+    next_id: u64,
+}
+
+impl DemoInner {
+    fn broadcast(&mut self, update: Update) {
+        self.record(&update);
+        self.subscribers
+            .retain(|tx| tx.try_send(update.clone()).is_ok());
+    }
+
+    /// Keeps the snapshot current so late subscribers see the same world.
+    fn record(&mut self, update: &Update) {
+        let s = &mut self.snapshot;
+        match update {
+            Update::ThreadUpserted(shell) => {
+                match s.threads.iter_mut().find(|t| t.id == shell.id) {
+                    Some(t) => *t = shell.clone(),
+                    None => s.threads.push(shell.clone()),
+                }
+            }
+            Update::ItemUpserted { thread_id, item } => {
+                let items = transcript_mut(s, thread_id);
+                match items.iter_mut().find(|i| i.id == item.id) {
+                    Some(i) => *i = item.clone(),
+                    None => items.push(item.clone()),
+                }
+            }
+            Update::AssistantDelta {
+                thread_id,
+                item_id,
+                delta,
+            } => {
+                if let Some(ItemKind::AssistantMessage { markdown, .. }) = transcript_mut(s, thread_id)
+                    .iter_mut()
+                    .find(|i| &i.id == item_id)
+                    .map(|i| &mut i.kind)
+                {
+                    markdown.push_str(delta);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn id(&mut self, prefix: &str) -> String {
+        self.next_id += 1;
+        format!("{prefix}-{}", self.next_id)
+    }
+
+    fn shell(&self, id: &ThreadId) -> Option<ThreadShell> {
+        self.snapshot.threads.iter().find(|t| &t.id == id).cloned()
+    }
+
+    fn set_session(&mut self, id: &ThreadId, session: SessionStatus) {
+        if let Some(mut shell) = self.shell(id) {
+            shell.session = Some(session);
+            shell.updated_at = Utc::now();
+            self.broadcast(Update::ThreadUpserted(shell));
+        }
+    }
+}
+
+fn transcript_mut<'a>(s: &'a mut Snapshot, id: &ThreadId) -> &'a mut Vec<TranscriptItem> {
+    let ix = match s.transcripts.iter().position(|(t, _)| t == id) {
+        Some(ix) => ix,
+        None => {
+            s.transcripts.push((id.clone(), Vec::new()));
+            s.transcripts.len() - 1
+        }
+    };
+    &mut s.transcripts[ix].1
+}
+
+impl DemoBackend {
+    pub fn new(handle: Handle) -> Self {
+        Self::with_snapshot(handle, demo_snapshot(Utc::now()))
+    }
+
+    pub fn with_snapshot(handle: Handle, snapshot: Snapshot) -> Self {
+        Self {
+            handle,
+            inner: Arc::new(Mutex::new(DemoInner {
+                snapshot,
+                ..Default::default()
+            })),
+        }
+    }
+
+    fn start_turn(&self, thread_id: ThreadId, prompt: String, runtime_mode: RuntimeMode) {
+        let inner = self.inner.clone();
+        let tid = thread_id.clone();
+        let task = self.handle.spawn(async move {
+            let needs_approval = runtime_mode == RuntimeMode::ApprovalRequired;
+            fake_turn(&inner, &tid, &prompt, needs_approval).await;
+        });
+        if let Some(old) = self.inner.lock().unwrap().turns.insert(thread_id, task) {
+            old.abort();
+        }
+    }
+}
+
+impl Backend for DemoBackend {
+    fn subscribe(&self) -> async_channel::Receiver<Update> {
+        let (tx, rx) = async_channel::unbounded();
+        let mut inner = self.inner.lock().unwrap();
+        let _ = tx.try_send(Update::Snapshot(inner.snapshot.clone()));
+        inner.subscribers.push(tx);
+        rx
+    }
+
+    fn execute(&self, command: Command) {
+        match command {
+            Command::SendMessage {
+                thread_id,
+                message_id,
+                text,
+                runtime_mode,
+                model,
+            } => {
+                {
+                    let mut inner = self.inner.lock().unwrap();
+                    inner.broadcast(Update::ItemUpserted {
+                        thread_id: thread_id.clone(),
+                        item: TranscriptItem {
+                            id: message_id,
+                            created_at: Utc::now(),
+                            kind: ItemKind::UserMessage { text: text.clone() },
+                        },
+                    });
+                    if let Some(mut shell) = inner.shell(&thread_id) {
+                        if shell.title == "New thread" {
+                            shell.title = title_from_prompt(&text);
+                        }
+                        shell.model = model;
+                        shell.runtime_mode = runtime_mode;
+                        shell.session = Some(SessionStatus::Running);
+                        shell.last_error = None;
+                        shell.updated_at = Utc::now();
+                        inner.broadcast(Update::ThreadUpserted(shell));
+                    }
+                }
+                self.start_turn(thread_id, text, runtime_mode);
+            }
+            Command::Stop { thread_id } => {
+                let mut inner = self.inner.lock().unwrap();
+                if let Some(task) = inner.turns.remove(&thread_id) {
+                    task.abort();
+                }
+                let id = inner.id("err");
+                inner.broadcast(Update::ItemUpserted {
+                    thread_id: thread_id.clone(),
+                    item: TranscriptItem {
+                        id: ItemId::new(id),
+                        created_at: Utc::now(),
+                        kind: ItemKind::Error {
+                            message: "Turn interrupted by user.".into(),
+                        },
+                    },
+                });
+                inner.set_session(&thread_id, SessionStatus::Interrupted);
+            }
+            Command::RespondToApproval {
+                thread_id,
+                request_id,
+                decision,
+            } => {
+                let blocked = {
+                    let mut inner = self.inner.lock().unwrap();
+                    resolve_approval(&mut inner, &thread_id, &request_id, decision);
+                    inner.blocked.remove(&request_id)
+                };
+                if let Some((thread_id, prompt)) = blocked {
+                    let inner = self.inner.clone();
+                    let tid = thread_id.clone();
+                    let task = self.handle.spawn(async move {
+                        if decision == ApprovalDecision::Approve {
+                            finish_turn(&inner, &tid, &prompt).await;
+                        } else {
+                            let mut g = inner.lock().unwrap();
+                            let id = g.id("msg");
+                            g.broadcast(Update::ItemUpserted {
+                                thread_id: tid.clone(),
+                                item: TranscriptItem {
+                                    id: ItemId::new(id),
+                                    created_at: Utc::now(),
+                                    kind: ItemKind::AssistantMessage {
+                                        markdown: "Okay — I won't run that. What should I do instead?"
+                                            .into(),
+                                        streaming: false,
+                                    },
+                                },
+                            });
+                            g.set_session(&tid, SessionStatus::Ready);
+                        }
+                    });
+                    self.inner.lock().unwrap().turns.insert(thread_id, task);
+                }
+            }
+            Command::CreateThread {
+                thread_id,
+                project_id,
+                model,
+                runtime_mode,
+            } => {
+                let now = Utc::now();
+                self.inner
+                    .lock()
+                    .unwrap()
+                    .broadcast(Update::ThreadUpserted(ThreadShell {
+                        id: thread_id,
+                        project_id,
+                        title: "New thread".into(),
+                        session: None,
+                        has_pending_approval: false,
+                        last_error: None,
+                        created_at: now,
+                        updated_at: now,
+                        branch: None,
+                        worktree_path: None,
+                        model,
+                        runtime_mode,
+                        archived: false,
+                    }));
+            }
+        }
+    }
+}
+
+fn resolve_approval(
+    inner: &mut DemoInner,
+    thread_id: &ThreadId,
+    request: &RequestId,
+    decision: ApprovalDecision,
+) {
+    let found = inner
+        .snapshot
+        .transcripts
+        .iter()
+        .find(|(t, _)| t == thread_id)
+        .and_then(|(_, items)| {
+            items.iter().find(|i| {
+                matches!(&i.kind, ItemKind::Approval { request_id, .. } if request_id == request)
+            })
+        })
+        .cloned();
+    if let Some(mut item) = found {
+        if let ItemKind::Approval { state, .. } = &mut item.kind {
+            *state = ApprovalState::Resolved(decision);
+        }
+        inner.broadcast(Update::ItemUpserted {
+            thread_id: thread_id.clone(),
+            item,
+        });
+    }
+}
+
+fn title_from_prompt(text: &str) -> String {
+    let line = text.lines().next().unwrap_or_default();
+    let mut title: String = line.chars().take(48).collect();
+    if line.chars().count() > 48 {
+        title.push('…');
+    }
+    title
+}
+
+async fn sleep_ms(ms: u64) {
+    tokio::time::sleep(Duration::from_millis(ms)).await;
+}
+
+async fn fake_turn(
+    inner: &Arc<Mutex<DemoInner>>,
+    thread_id: &ThreadId,
+    prompt: &str,
+    needs_approval: bool,
+) {
+    sleep_ms(400).await;
+    let tool_id = {
+        let mut g = inner.lock().unwrap();
+        let id = g.id("tool");
+        g.broadcast(Update::ItemUpserted {
+            thread_id: thread_id.clone(),
+            item: tool_item(&id, ToolStatus::Running, ""),
+        });
+        id
+    };
+    sleep_ms(700).await;
+    {
+        let mut g = inner.lock().unwrap();
+        g.broadcast(Update::ItemUpserted {
+            thread_id: thread_id.clone(),
+            item: tool_item(
+                &tool_id,
+                ToolStatus::Completed,
+                "Cargo.toml\ncrates/\ndocs/\nspikes/\n",
+            ),
+        });
+    }
+    if needs_approval {
+        let mut g = inner.lock().unwrap();
+        let request = RequestId::new(g.id("req"));
+        let id = g.id("approval");
+        g.blocked
+            .insert(request.clone(), (thread_id.clone(), prompt.to_string()));
+        g.broadcast(Update::ItemUpserted {
+            thread_id: thread_id.clone(),
+            item: TranscriptItem {
+                id: ItemId::new(id),
+                created_at: Utc::now(),
+                kind: ItemKind::Approval {
+                    request_id: request,
+                    summary: "Run command: cargo test --workspace".into(),
+                    detail: "$ cargo test --workspace".into(),
+                    state: ApprovalState::Pending,
+                },
+            },
+        });
+        if let Some(mut shell) = g.shell(thread_id) {
+            shell.has_pending_approval = true;
+            g.broadcast(Update::ThreadUpserted(shell));
+        }
+        return;
+    }
+    finish_turn(inner, thread_id, prompt).await;
+}
+
+async fn finish_turn(inner: &Arc<Mutex<DemoInner>>, thread_id: &ThreadId, prompt: &str) {
+    let reply = format!(
+        "Here's what I found for **{}**:\n\n\
+         - The workspace has `{}` crates wired up.\n\
+         - Nothing needs changing yet.\n\n\
+         ```rust\nfn main() {{\n    println!(\"hello from t3r\");\n}}\n```\n\n\
+         Let me know if you want me to keep going.",
+        title_from_prompt(prompt),
+        10
+    );
+    let msg_id = {
+        let mut g = inner.lock().unwrap();
+        if let Some(mut shell) = g.shell(thread_id) {
+            shell.has_pending_approval = false;
+            g.broadcast(Update::ThreadUpserted(shell));
+        }
+        let id = ItemId::new(g.id("msg"));
+        g.broadcast(Update::ItemUpserted {
+            thread_id: thread_id.clone(),
+            item: TranscriptItem {
+                id: id.clone(),
+                created_at: Utc::now(),
+                kind: ItemKind::AssistantMessage {
+                    markdown: String::new(),
+                    streaming: true,
+                },
+            },
+        });
+        id
+    };
+    let mut chunk = String::new();
+    for word in reply.split_inclusive(' ') {
+        chunk.push_str(word);
+        if chunk.len() > 12 {
+            sleep_ms(35).await;
+            inner.lock().unwrap().broadcast(Update::AssistantDelta {
+                thread_id: thread_id.clone(),
+                item_id: msg_id.clone(),
+                delta: std::mem::take(&mut chunk),
+            });
+        }
+    }
+    let mut g = inner.lock().unwrap();
+    if !chunk.is_empty() {
+        g.broadcast(Update::AssistantDelta {
+            thread_id: thread_id.clone(),
+            item_id: msg_id.clone(),
+            delta: chunk,
+        });
+    }
+    let full = g
+        .snapshot
+        .transcripts
+        .iter()
+        .find(|(t, _)| t == thread_id)
+        .and_then(|(_, items)| items.iter().find(|i| i.id == msg_id))
+        .cloned();
+    if let Some(mut item) = full {
+        if let ItemKind::AssistantMessage { streaming, .. } = &mut item.kind {
+            *streaming = false;
+        }
+        g.broadcast(Update::ItemUpserted {
+            thread_id: thread_id.clone(),
+            item,
+        });
+    }
+    g.turns.remove(thread_id);
+    g.set_session(thread_id, SessionStatus::Ready);
+}
+
+fn tool_item(id: &str, status: ToolStatus, detail: &str) -> TranscriptItem {
+    TranscriptItem {
+        id: ItemId::new(id),
+        created_at: Utc::now(),
+        kind: ItemKind::ToolCall {
+            name: "Bash".into(),
+            summary: "ls".into(),
+            status,
+            detail: detail.into(),
+        },
+    }
+}
+
+// ---- seeded demo data ---------------------------------------------------------
+
+/// A small but representative world: a local environment with two projects
+/// (one with a long thread to exercise the virtualized transcript) and a
+/// remote environment.
+pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
+    let mins = |m: i64| now - chrono::Duration::minutes(m);
+    let codex = ModelSelection {
+        provider: ProviderKind::Codex,
+        model: "gpt-5.5-codex".into(),
+    };
+    let claude = ModelSelection {
+        provider: ProviderKind::ClaudeAgent,
+        model: "claude-opus-5-5".into(),
+    };
+    let shell = |id: &str, project: &str, title: &str, updated: i64, model: &ModelSelection| {
+        ThreadShell {
+            id: ThreadId::new(id),
+            project_id: ProjectId::new(project),
+            title: title.into(),
+            session: Some(SessionStatus::Ready),
+            has_pending_approval: false,
+            last_error: None,
+            created_at: mins(updated + 30),
+            updated_at: mins(updated),
+            branch: None,
+            worktree_path: None,
+            model: model.clone(),
+            runtime_mode: RuntimeMode::FullAccess,
+            archived: false,
+        }
+    };
+
+    let mut sidebar_thread = shell("t-sidebar", "p-t3r", "Port the sidebar to GPUI", 2, &claude);
+    sidebar_thread.branch = Some("t3/ui1-gpui-app-shell".into());
+    sidebar_thread.worktree_path = Some("~/.t3/worktrees/t3-rust/ui1".into());
+    sidebar_thread.runtime_mode = RuntimeMode::ApprovalRequired;
+    sidebar_thread.has_pending_approval = true;
+
+    let mut flaky = shell("t-flaky", "p-t3r", "Fix flaky checkpoint test", 5, &codex);
+    flaky.session = Some(SessionStatus::Running);
+    flaky.branch = Some("t3/fix-flaky-checkpoint".into());
+
+    let mut diff = shell("t-diff", "p-t3r", "Add a side-by-side diff view", 48, &codex);
+    diff.session = Some(SessionStatus::Error);
+    diff.last_error = Some("Provider exited with status 1".into());
+
+    let mut archived = shell("t-old", "p-t3r", "GPUI + libghostty spike", 60 * 26, &claude);
+    archived.archived = true;
+
+    let long = shell("t-long", "p-t3code", "Read through the orchestration engine", 90, &claude);
+    let relay = shell("t-relay", "p-t3code", "Explain the relay pairing flow", 60 * 5, &codex);
+    let mut remote = shell("t-remote", "p-api", "Bump tokio and fix warnings", 15, &codex);
+    remote.branch = Some("chore/tokio-bump".into());
+
+    let item = |id: &str, kind: ItemKind| TranscriptItem {
+        id: ItemId::new(id),
+        created_at: now,
+        kind,
+    };
+
+    let sidebar_items = vec![
+        item(
+            "s1",
+            ItemKind::UserMessage {
+                text: "Build the GPUI app shell: sidebar with environments → projects → threads, \
+                       a transcript and a composer. Keep the view-model pure."
+                    .into(),
+            },
+        ),
+        item(
+            "s2",
+            ItemKind::Plan {
+                steps: vec![
+                    PlanStep {
+                        text: "Define the view-model and backend seam".into(),
+                        status: PlanStepStatus::Completed,
+                    },
+                    PlanStep {
+                        text: "Render sidebar, transcript and composer".into(),
+                        status: PlanStepStatus::InProgress,
+                    },
+                    PlanStep {
+                        text: "Screenshot light and dark themes".into(),
+                        status: PlanStepStatus::Pending,
+                    },
+                ],
+            },
+        ),
+        item(
+            "s3",
+            ItemKind::ToolCall {
+                name: "Read".into(),
+                summary: "crates/t3-app/src/model/mod.rs".into(),
+                status: ToolStatus::Completed,
+                detail: "//! The view-model: UI-agnostic application state for the desktop shell.\n\
+                         pub struct AppState { … }"
+                    .into(),
+            },
+        ),
+        item(
+            "s4",
+            ItemKind::AssistantMessage {
+                markdown: "The view-model is in place. `AppState::apply` folds backend updates \
+                           into environments → projects → threads, and intents return a `Command`:\n\n\
+                           ```rust\nlet cmd = state.submit_composer(Utc::now());\nif let Some(cmd) = cmd {\n    backend.execute(cmd);\n}\n```\n\n\
+                           Next I'll render the **sidebar**. A few notes:\n\n\
+                           1. Threads sort by `updated_at`, newest first.\n\
+                           2. Archived threads hide behind a toggle.\n\
+                           3. Status dots follow T3's precedence: *approval → running → error*."
+                    .into(),
+                streaming: false,
+            },
+        ),
+        item(
+            "s5",
+            ItemKind::ToolCall {
+                name: "Bash".into(),
+                summary: "cargo clippy -p t3-app -- -D warnings".into(),
+                status: ToolStatus::Failed,
+                detail: "error: unused import: `HashSet`\n --> crates/t3-app/src/ui/sidebar.rs:3:24".into(),
+            },
+        ),
+        item(
+            "s6",
+            ItemKind::Approval {
+                request_id: RequestId::new("req-demo"),
+                summary: "Run command: cargo test -p t3-app".into(),
+                detail: "$ cargo test -p t3-app".into(),
+                state: ApprovalState::Pending,
+            },
+        ),
+    ];
+
+    let flaky_items = vec![
+        item(
+            "f1",
+            ItemKind::UserMessage {
+                text: "checkpoint::restore_roundtrip fails ~1 in 20 runs on Linux. Find out why."
+                    .into(),
+            },
+        ),
+        item(
+            "f2",
+            ItemKind::ToolCall {
+                name: "Bash".into(),
+                summary: "for i in $(seq 50); do cargo test -p t3-git restore; done".into(),
+                status: ToolStatus::Running,
+                detail: String::new(),
+            },
+        ),
+    ];
+
+    let diff_items = vec![
+        item(
+            "d1",
+            ItemKind::UserMessage {
+                text: "Add a side-by-side diff view for checkpoints.".into(),
+            },
+        ),
+        item(
+            "d2",
+            ItemKind::Error {
+                message: "Provider exited with status 1: authentication expired. Run `codex login` and retry."
+                    .into(),
+            },
+        ),
+    ];
+
+    let mut long_items = Vec::new();
+    for i in 0..150 {
+        long_items.push(item(
+            &format!("l{i}u"),
+            ItemKind::UserMessage {
+                text: format!("Question {}: what does step {} of the engine do?", i + 1, i + 1),
+            },
+        ));
+        long_items.push(item(
+            &format!("l{i}a"),
+            ItemKind::AssistantMessage {
+                markdown: format!(
+                    "Step {} **decides** the next command, then appends its events. See `decider.ts`.",
+                    i + 1
+                ),
+                streaming: false,
+            },
+        ));
+    }
+
+    Snapshot {
+        environments: vec![
+            Environment {
+                id: EnvironmentId::new("env-local"),
+                label: "This Mac".into(),
+                kind: EnvironmentKind::Local,
+                connection: ConnectionState::Connected,
+            },
+            Environment {
+                id: EnvironmentId::new("env-devbox"),
+                label: "devbox".into(),
+                kind: EnvironmentKind::Remote,
+                connection: ConnectionState::Connected,
+            },
+        ],
+        projects: vec![
+            Project {
+                id: ProjectId::new("p-t3r"),
+                environment_id: EnvironmentId::new("env-local"),
+                name: "t3-rust".into(),
+                workspace_root: "~/Projects/t3-rust".into(),
+            },
+            Project {
+                id: ProjectId::new("p-t3code"),
+                environment_id: EnvironmentId::new("env-local"),
+                name: "t3code".into(),
+                workspace_root: "~/Projects/reference/t3code".into(),
+            },
+            Project {
+                id: ProjectId::new("p-api"),
+                environment_id: EnvironmentId::new("env-devbox"),
+                name: "api-server".into(),
+                workspace_root: "/srv/api-server".into(),
+            },
+        ],
+        threads: vec![sidebar_thread, flaky, diff, archived, long, relay, remote],
+        transcripts: vec![
+            (ThreadId::new("t-sidebar"), sidebar_items),
+            (ThreadId::new("t-flaky"), flaky_items),
+            (ThreadId::new("t-diff"), diff_items),
+            (ThreadId::new("t-long"), long_items),
+        ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rt() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn subscribe_starts_with_a_snapshot() {
+        let rt = rt();
+        let backend = DemoBackend::new(rt.handle().clone());
+        let rx = backend.subscribe();
+        assert!(matches!(rx.try_recv(), Ok(Update::Snapshot(s)) if s.threads.len() == 7));
+    }
+
+    #[test]
+    fn a_sent_message_runs_a_fake_turn_to_ready_through_app_state() {
+        let rt = rt();
+        let backend = DemoBackend::new(rt.handle().clone());
+        let rx = backend.subscribe();
+        let mut state = AppState::default();
+        let drain = |state: &mut AppState| {
+            while let Ok(u) = rx.try_recv() {
+                state.apply(u);
+            }
+        };
+        drain(&mut state);
+        let tid = ThreadId::new("t-relay");
+        state.select(&tid);
+        state.set_draft("hello");
+        let cmd = state.submit_composer(Utc::now()).unwrap();
+        backend.execute(cmd);
+        drain(&mut state);
+        assert_eq!(state.thread_status(&tid), Some(ThreadStatus::Running));
+
+        rt.block_on(async { tokio::time::sleep(Duration::from_secs(30)).await });
+        drain(&mut state);
+        assert_eq!(state.thread_status(&tid), Some(ThreadStatus::Idle));
+        let items = state.transcript(&tid).items();
+        // user message (deduped echo), tool call, assistant reply
+        assert_eq!(items.len(), 3, "{items:#?}");
+        assert!(matches!(&items[2].kind, ItemKind::AssistantMessage { markdown, streaming: false } if markdown.contains("hello from t3r")));
+    }
+
+    #[test]
+    fn approval_required_turn_blocks_until_approved() {
+        let rt = rt();
+        let backend = DemoBackend::new(rt.handle().clone());
+        let rx = backend.subscribe();
+        let mut state = AppState::default();
+        let drain = |state: &mut AppState| {
+            while let Ok(u) = rx.try_recv() {
+                state.apply(u);
+            }
+        };
+        drain(&mut state);
+        let tid = ThreadId::new("t-relay");
+        state.select(&tid);
+        state.set_composer_runtime_mode(RuntimeMode::ApprovalRequired);
+        state.set_draft("run the tests");
+        backend.execute(state.submit_composer(Utc::now()).unwrap());
+        rt.block_on(async { tokio::time::sleep(Duration::from_secs(30)).await });
+        drain(&mut state);
+        assert_eq!(state.thread_status(&tid), Some(ThreadStatus::Waiting));
+
+        let ItemKind::Approval { request_id, .. } = state.pending_approval().unwrap().kind.clone()
+        else {
+            unreachable!()
+        };
+        backend.execute(
+            state
+                .respond_to_approval(&request_id, ApprovalDecision::Approve)
+                .unwrap(),
+        );
+        rt.block_on(async { tokio::time::sleep(Duration::from_secs(30)).await });
+        drain(&mut state);
+        assert_eq!(state.thread_status(&tid), Some(ThreadStatus::Idle));
+    }
+
+    #[test]
+    fn stop_interrupts_a_running_turn() {
+        let rt = rt();
+        let backend = DemoBackend::new(rt.handle().clone());
+        let rx = backend.subscribe();
+        let mut state = AppState::default();
+        let drain = |state: &mut AppState| {
+            while let Ok(u) = rx.try_recv() {
+                state.apply(u);
+            }
+        };
+        drain(&mut state);
+        let tid = ThreadId::new("t-relay");
+        state.select(&tid);
+        state.set_draft("go");
+        backend.execute(state.submit_composer(Utc::now()).unwrap());
+        drain(&mut state);
+        backend.execute(state.stop().unwrap());
+        rt.block_on(async { tokio::time::sleep(Duration::from_secs(30)).await });
+        drain(&mut state);
+        assert_eq!(state.thread_status(&tid), Some(ThreadStatus::Idle));
+        assert!(matches!(
+            state.transcript(&tid).items().last().unwrap().kind,
+            ItemKind::Error { .. }
+        ));
+    }
+}
