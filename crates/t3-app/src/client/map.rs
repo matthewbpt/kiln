@@ -1,0 +1,535 @@
+//! Pure translation between the wire model (`t3-protocol`, what any T3 server speaks) and the
+//! view-model the UI renders. No I/O: every function here is tested with payloads from the
+//! protocol crate's fixtures.
+
+use chrono::{DateTime, Utc};
+use serde_json::Value;
+use t3_client::supervisor::ConnectionState as Supervised;
+use t3_protocol::ids as wire_ids;
+use t3_protocol::orchestration as wire;
+
+use crate::model::{
+    ApprovalDecision, ApprovalState, Command, ConnectionState, Environment, EnvironmentId,
+    EnvironmentKind, ItemId, ItemKind, ModelSelection, PlanStep, PlanStepStatus, Project,
+    ProjectId, ProviderKind, RequestId, RuntimeMode, SessionStatus, ThreadId, ThreadShell,
+    ToolStatus, TranscriptItem,
+};
+
+// ---- environments, projects, threads ---------------------------------------------------
+
+pub fn connection(state: &Supervised) -> ConnectionState {
+    match state {
+        Supervised::Offline => ConnectionState::Disconnected,
+        Supervised::Connecting { .. } => ConnectionState::Connecting,
+        Supervised::Ready => ConnectionState::Connected,
+        Supervised::Backoff { .. } => ConnectionState::Backoff,
+        Supervised::AuthFailed { .. } => ConnectionState::AuthFailed,
+    }
+}
+
+pub fn environment(
+    id: &str,
+    label: &str,
+    kind: EnvironmentKind,
+    state: &Supervised,
+) -> Environment {
+    Environment {
+        id: EnvironmentId::new(id),
+        label: label.to_owned(),
+        kind,
+        connection: connection(state),
+    }
+}
+
+pub fn project(environment_id: &EnvironmentId, shell: &wire::ProjectShell) -> Project {
+    Project {
+        id: ProjectId::new(shell.id.as_str()),
+        environment_id: environment_id.clone(),
+        name: shell.title.clone(),
+        workspace_root: shell.workspace_root.clone(),
+    }
+}
+
+/// The provider a model selection belongs to. Instance ids are user-chosen (`codex`,
+/// `claudeAgent`, `codex_work`, …), so this goes by what the id mentions.
+pub fn provider_kind(instance_id: &str) -> ProviderKind {
+    let id = instance_id.to_ascii_lowercase();
+    if id.contains("claude") {
+        ProviderKind::ClaudeAgent
+    } else if id.contains("antigravity") || id.contains("gemini") {
+        ProviderKind::Antigravity
+    } else {
+        ProviderKind::Codex
+    }
+}
+
+fn default_instance_id(kind: ProviderKind) -> &'static str {
+    match kind {
+        ProviderKind::Codex => "codex",
+        ProviderKind::ClaudeAgent => "claudeAgent",
+        ProviderKind::Antigravity => "antigravity",
+    }
+}
+
+pub fn model_selection(wire: &wire::ModelSelection) -> ModelSelection {
+    ModelSelection {
+        provider: provider_kind(wire.instance_id.as_str()),
+        model: wire.model.clone(),
+    }
+}
+
+/// The wire selection for the composer's choice. When it is the one the thread already has, the
+/// server's own selection (instance id, options) is sent back untouched.
+pub fn wire_model_selection(
+    choice: &ModelSelection,
+    current: Option<&wire::ModelSelection>,
+) -> wire::ModelSelection {
+    if let Some(current) = current
+        && model_selection(current) == *choice
+    {
+        return current.clone();
+    }
+    wire::ModelSelection {
+        instance_id: default_instance_id(choice.provider).into(),
+        model: choice.model.clone(),
+        options: None,
+    }
+}
+
+fn runtime_mode(mode: wire::RuntimeMode) -> RuntimeMode {
+    match mode {
+        wire::RuntimeMode::ApprovalRequired => RuntimeMode::ApprovalRequired,
+        wire::RuntimeMode::AutoAcceptEdits => RuntimeMode::AutoAcceptEdits,
+        wire::RuntimeMode::Auto => RuntimeMode::Auto,
+        wire::RuntimeMode::FullAccess => RuntimeMode::FullAccess,
+    }
+}
+
+fn wire_runtime_mode(mode: RuntimeMode) -> wire::RuntimeMode {
+    match mode {
+        RuntimeMode::ApprovalRequired => wire::RuntimeMode::ApprovalRequired,
+        RuntimeMode::AutoAcceptEdits => wire::RuntimeMode::AutoAcceptEdits,
+        RuntimeMode::Auto => wire::RuntimeMode::Auto,
+        RuntimeMode::FullAccess => wire::RuntimeMode::FullAccess,
+    }
+}
+
+fn session_status(status: wire::ShellThreadStatus) -> Option<SessionStatus> {
+    use wire::ShellThreadStatus as S;
+    match status {
+        S::Idle => None,
+        S::Preparing | S::Queued | S::Starting => Some(SessionStatus::Starting),
+        S::Running | S::Waiting => Some(SessionStatus::Running),
+        S::Completed | S::RolledBack => Some(SessionStatus::Ready),
+        S::Interrupted => Some(SessionStatus::Interrupted),
+        S::Cancelled => Some(SessionStatus::Stopped),
+        S::Failed => Some(SessionStatus::Error),
+    }
+}
+
+fn at(timestamp: t3_protocol::time::Timestamp) -> DateTime<Utc> {
+    timestamp.as_datetime()
+}
+
+pub fn thread_shell(shell: &wire::ThreadShell, archived: bool) -> ThreadShell {
+    ThreadShell {
+        id: ThreadId::new(shell.id.as_str()),
+        project_id: ProjectId::new(shell.project_id.as_str()),
+        title: shell.title.clone(),
+        session: session_status(shell.status),
+        has_pending_approval: shell.pending_runtime_request.is_some(),
+        last_error: shell.last_error.clone().flatten(),
+        created_at: at(shell.created_at),
+        updated_at: at(shell.updated_at),
+        branch: shell.branch.clone(),
+        worktree_path: shell.worktree_path.clone(),
+        model: model_selection(&shell.model_selection),
+        runtime_mode: runtime_mode(shell.runtime_mode),
+        archived: archived || shell.archived_at.is_some(),
+    }
+}
+
+// ---- transcript -------------------------------------------------------------------------
+
+/// The thread's timeline as transcript items, in timeline order. Turn item kinds without a view
+/// (reasoning, checkpoints, bookkeeping) are skipped.
+///
+/// Messages are keyed by their *message id*, not the turn item id: that is the id the composer
+/// picked for a sent message, so the server's echo replaces the optimistic item in place.
+pub fn transcript(projection: &wire::ThreadProjection) -> Vec<TranscriptItem> {
+    let mut rows: Vec<&wire::ProjectedTurnItem> = projection.visible_turn_items.iter().collect();
+    rows.sort_by_key(|row| row.position);
+    rows.into_iter()
+        .filter_map(|row| row.item.known())
+        .filter_map(|item| transcript_item(item, projection))
+        .collect()
+}
+
+fn transcript_item(
+    item: &wire::KnownTurnItem,
+    projection: &wire::ThreadProjection,
+) -> Option<TranscriptItem> {
+    use wire::TurnItemBody as B;
+    let created_at = at(item.started_at.unwrap_or(item.updated_at));
+    let status = tool_status(item.status);
+    let tool = |name: &str, summary: String, detail: String| ItemKind::ToolCall {
+        name: name.to_owned(),
+        summary,
+        status,
+        detail,
+    };
+    let (id, kind) = match &item.body {
+        B::UserMessage(m) => (
+            m.message_id.as_str(),
+            ItemKind::UserMessage {
+                text: m.text.clone(),
+            },
+        ),
+        B::AssistantMessage(m) => {
+            if m.text.is_empty() && !m.streaming {
+                return None;
+            }
+            (
+                m.message_id.as_str(),
+                ItemKind::AssistantMessage {
+                    markdown: m.text.clone(),
+                    streaming: m.streaming,
+                },
+            )
+        }
+        B::ProposedPlan(p) => (
+            item.id.as_str(),
+            ItemKind::AssistantMessage {
+                markdown: format!("**Proposed plan**\n\n{}", p.markdown),
+                streaming: p.streaming,
+            },
+        ),
+        B::TodoList(t) => (
+            item.id.as_str(),
+            ItemKind::Plan {
+                steps: t.steps.iter().map(plan_step).collect(),
+            },
+        ),
+        B::CommandExecution(c) => {
+            let summary = item
+                .title
+                .clone()
+                .unwrap_or_else(|| first_line(&c.input).to_owned());
+            let mut detail = format!("$ {}", c.input);
+            if let Some(output) = c.output.as_deref().filter(|o| !o.is_empty()) {
+                detail.push_str("\n\n");
+                detail.push_str(output);
+            }
+            if let Some(code) = c.exit_code.filter(|code| *code != 0) {
+                detail.push_str(&format!("\n\nexit code {code}"));
+            }
+            let mut kind = tool("Bash", summary, detail);
+            if c.output_indicates_failure == Some(true)
+                && let ItemKind::ToolCall { status, .. } = &mut kind
+                && *status == ToolStatus::Completed
+            {
+                *status = ToolStatus::Failed;
+            }
+            (item.id.as_str(), kind)
+        }
+        B::FileChange(f) => {
+            let mut summary = f.file_name.clone();
+            if f.additions.is_some() || f.deletions.is_some() {
+                summary.push_str(&format!(
+                    "  +{} −{}",
+                    f.additions.unwrap_or(0),
+                    f.deletions.unwrap_or(0)
+                ));
+            }
+            let detail = f.diff_str.clone().unwrap_or_default();
+            (item.id.as_str(), tool("Edit", summary, detail))
+        }
+        B::FileSearch(s) => {
+            let summary = s.pattern.clone().unwrap_or_default();
+            let detail = s
+                .results
+                .iter()
+                .flatten()
+                .map(|r| match r.line {
+                    Some(line) => format!("{}:{line}", r.file_name),
+                    None => r.file_name.clone(),
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            (item.id.as_str(), tool("Search", summary, detail))
+        }
+        B::WebSearch(s) => {
+            let summary = s.patterns.iter().flatten().cloned().collect::<Vec<_>>();
+            let detail = s
+                .results
+                .iter()
+                .flatten()
+                .map(|r| {
+                    format!(
+                        "{} {}",
+                        r.title.as_deref().unwrap_or(""),
+                        r.url.as_deref().unwrap_or("")
+                    )
+                    .trim()
+                    .to_owned()
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            (
+                item.id.as_str(),
+                tool("Web search", summary.join(", "), detail),
+            )
+        }
+        B::DynamicTool(t) => {
+            let name = t.tool_name.as_deref().unwrap_or("Tool");
+            let summary = compact_json(&t.input, 120);
+            let detail = t
+                .output
+                .as_ref()
+                .map(|o| serde_json::to_string_pretty(o).unwrap_or_default())
+                .unwrap_or_default();
+            (item.id.as_str(), tool(name, summary, detail))
+        }
+        B::Subagent(s) => (
+            item.id.as_str(),
+            tool(
+                "Subagent",
+                first_line(&s.prompt).to_owned(),
+                s.result
+                    .clone()
+                    .or_else(|| s.progress.clone())
+                    .unwrap_or_default(),
+            ),
+        ),
+        B::UserInputRequest(r) => {
+            let question = r.questions.first().map_or("", |q| q.question.as_str());
+            (
+                item.id.as_str(),
+                tool("Question", question.to_owned(), String::new()),
+            )
+        }
+        B::ApprovalRequest(a) => {
+            let request = projection
+                .runtime_requests
+                .iter()
+                .find(|r| r.id == a.request_id);
+            let state = match request {
+                Some(r) if r.status == wire::RuntimeRequestStatus::Pending => {
+                    ApprovalState::Pending
+                }
+                Some(r) => ApprovalState::Resolved(match r.decision {
+                    Some(
+                        wire::ApprovalDecision::Accept
+                        | wire::ApprovalDecision::AcceptForSession
+                        | wire::ApprovalDecision::AcceptAlways,
+                    ) => ApprovalDecision::Approve,
+                    _ => ApprovalDecision::Deny,
+                }),
+                // No request record: trust the item's own status.
+                None if matches!(
+                    item.status,
+                    wire::ItemStatus::Waiting
+                        | wire::ItemStatus::Pending
+                        | wire::ItemStatus::Running
+                ) =>
+                {
+                    ApprovalState::Pending
+                }
+                None => ApprovalState::Resolved(ApprovalDecision::Deny),
+            };
+            let summary = a
+                .prompt
+                .clone()
+                .or_else(|| item.title.clone())
+                .unwrap_or_else(|| match a.request_kind {
+                    wire::ProviderRequestKind::Command => "Run a command".to_owned(),
+                    wire::ProviderRequestKind::FileRead => "Read a file".to_owned(),
+                    wire::ProviderRequestKind::FileChange => "Change files".to_owned(),
+                    wire::ProviderRequestKind::McpElicitation => "MCP request".to_owned(),
+                    wire::ProviderRequestKind::Permission => "Permission request".to_owned(),
+                });
+            (
+                item.id.as_str(),
+                ItemKind::Approval {
+                    request_id: RequestId::new(a.request_id.as_str()),
+                    summary,
+                    detail: a.reason.clone().unwrap_or_default(),
+                    state,
+                },
+            )
+        }
+        B::Error(e) => (
+            item.id.as_str(),
+            ItemKind::Error {
+                message: e.failure.message.clone(),
+            },
+        ),
+        B::SystemNotice(n) => {
+            if n.level == Some(wire::NoticeLevel::Info) {
+                return None;
+            }
+            (
+                item.id.as_str(),
+                ItemKind::Error {
+                    message: n.message.clone(),
+                },
+            )
+        }
+        _ => return None,
+    };
+    Some(TranscriptItem {
+        id: ItemId::new(id),
+        created_at,
+        kind,
+    })
+}
+
+fn tool_status(status: wire::ItemStatus) -> ToolStatus {
+    use wire::ItemStatus as S;
+    match status {
+        S::Idle | S::Pending | S::Running | S::Waiting => ToolStatus::Running,
+        S::Completed => ToolStatus::Completed,
+        S::Failed | S::Cancelled | S::Interrupted => ToolStatus::Failed,
+    }
+}
+
+fn plan_step(step: &wire::PlanStep) -> PlanStep {
+    PlanStep {
+        text: step.text.clone(),
+        status: match step.status {
+            wire::PlanStepStatus::Pending => PlanStepStatus::Pending,
+            wire::PlanStepStatus::Running => PlanStepStatus::InProgress,
+            wire::PlanStepStatus::Completed => PlanStepStatus::Completed,
+        },
+    }
+}
+
+fn first_line(text: &str) -> &str {
+    text.lines().next().unwrap_or("")
+}
+
+fn compact_json(value: &Value, max: usize) -> String {
+    let text = match value {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    let text = first_line(&text);
+    if text.chars().count() > max {
+        let cut: String = text.chars().take(max).collect();
+        format!("{cut}…")
+    } else {
+        text.to_owned()
+    }
+}
+
+// ---- UI intents → wire commands ---------------------------------------------------------
+
+/// What the backend knows about the thread a UI command targets.
+#[derive(Clone, Debug, Default)]
+pub struct ThreadFacts {
+    /// The running run, if any (needed to interrupt it).
+    pub active_run_id: Option<wire_ids::RunId>,
+    /// The thread still has the placeholder title, so the first message seeds a real one.
+    pub untitled: bool,
+    /// The server's own model selection for the thread.
+    pub model_selection: Option<wire::ModelSelection>,
+}
+
+/// The `orchestration.dispatchCommand` payload for a UI intent, or `None` when the intent needs
+/// no dispatch (or cannot be carried out, e.g. stopping a thread with no active run).
+pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::Command> {
+    let command_id = || wire_ids::CommandId::new(uuid::Uuid::new_v4().to_string());
+    match command {
+        Command::SendMessage {
+            thread_id,
+            message_id,
+            text,
+            model,
+            runtime_mode: _,
+        } => Some(wire::Command::MessageDispatch(Box::new(
+            wire::MessageDispatch {
+                notification: None,
+                guest_message_id: None,
+                created_by: wire::Actor::User,
+                creation_source: wire::CreationSource::Web,
+                scheduled_task_id: None,
+                sender_thread_id: None,
+                linked_sender: None,
+                idle_compaction: None,
+                fresh_context: None,
+                output_schema: None,
+                command_id: command_id(),
+                thread_id: wire_ids::ThreadId::new(thread_id.as_str()),
+                message_id: wire_ids::MessageId::new(message_id.as_str()),
+                text: text.clone(),
+                context: None,
+                attachments: Vec::new(),
+                title_seed: facts.untitled.then(|| text.clone()),
+                model_selection: Some(wire_model_selection(model, facts.model_selection.as_ref())),
+                source_plan_ref: None,
+                restart_continuation_of_run_id: None,
+                usage_limit_continuation_of_run_id: None,
+                manual_continuation_of_run_id: None,
+                steer_follow_up_of_run_id: None,
+                steer_follow_up_after_run_ordinal: None,
+                usage_limit_recovery_request_id: None,
+                delivery_intent: None,
+                explicit_queue: None,
+                delegated_completion: None,
+                dispatch_mode: wire::DispatchMode::StartImmediately,
+            },
+        ))),
+        Command::Stop { thread_id } => Some(wire::Command::RunInterrupt {
+            command_id: command_id(),
+            thread_id: wire_ids::ThreadId::new(thread_id.as_str()),
+            run_id: facts.active_run_id.clone()?,
+            reason: None,
+            hold_queue: None,
+        }),
+        Command::RespondToApproval {
+            thread_id,
+            request_id,
+            decision,
+        } => Some(wire::Command::RuntimeRequestRespond {
+            command_id: command_id(),
+            thread_id: wire_ids::ThreadId::new(thread_id.as_str()),
+            request_id: wire_ids::RuntimeRequestId::new(request_id.as_str()),
+            decision: Some(match decision {
+                ApprovalDecision::Approve => wire::ApprovalDecision::Accept,
+                ApprovalDecision::Deny => wire::ApprovalDecision::Decline,
+            }),
+            feedback: None,
+            answers: None,
+            attachments_by_question_id: None,
+        }),
+        Command::CreateThread {
+            thread_id,
+            project_id,
+            model,
+            runtime_mode,
+        } => Some(wire::Command::ThreadCreate {
+            created_by: wire::Actor::User,
+            creation_source: wire::CreationSource::Web,
+            command_id: command_id(),
+            thread_id: wire_ids::ThreadId::new(thread_id.as_str()),
+            project_id: wire_ids::ProjectId::new(project_id.as_str()),
+            title: "New thread".to_owned(),
+            title_renamed: None,
+            model_selection: wire_model_selection(model, None),
+            runtime_mode: wire_runtime_mode(*runtime_mode),
+            interaction_mode: wire::InteractionMode::Default,
+            branch: None,
+            worktree_path: None,
+            link_origin: None,
+            delegated_from: None,
+            workflow_run: None,
+            imported_native_thread: None,
+            initial_message: None,
+        }),
+        Command::AddEnvironment { .. } | Command::RemoveEnvironment { .. } => None,
+    }
+}
+
+#[cfg(test)]
+mod tests;

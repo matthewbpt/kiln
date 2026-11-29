@@ -33,7 +33,8 @@ impl Workspace {
             };
             let connection = match env.environment.connection {
                 ConnectionState::Connected => tokens.success,
-                ConnectionState::Connecting => tokens.warning,
+                ConnectionState::Connecting | ConnectionState::Backoff => tokens.warning,
+                ConnectionState::AuthFailed => tokens.error,
                 ConnectionState::Disconnected => tokens.muted_foreground,
             };
             list = list.child(

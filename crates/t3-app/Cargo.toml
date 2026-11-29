@@ -9,11 +9,18 @@ name = "t3r"
 path = "src/main.rs"
 
 [dependencies]
+t3-protocol = { path = "../t3-protocol" }
+t3-client = { path = "../t3-client" }
+t3-server = { path = "../t3-server" }
 gpui-kit.workspace = true
 async-channel.workspace = true
 tokio.workspace = true
 chrono.workspace = true
 uuid.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+anyhow.workspace = true
 
 # gpui-kit only forwards `x11` on Linux. Enable Wayland on the platform crate
 # directly (feature unification turns it on for the whole graph).
@@ -21,5 +28,6 @@ uuid.workspace = true
 gpui_platform = { workspace = true, features = ["wayland", "x11"] }
 
 [dev-dependencies]
+tempfile.workspace = true
 gpui-kit = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
