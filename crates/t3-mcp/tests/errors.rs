@@ -123,8 +123,8 @@ async fn malformed_calls_are_jsonrpc_invalid_params_not_tool_results() {
 
 #[tokio::test]
 async fn schema_violations_name_the_tool_and_the_argument() {
-    // The wording of the reason differs from Effect Schema's ("Missing key at [\"threadId\"]"),
-    // so only the upstream prefix and the argument path are compared.
+    // Only the prefix and the argument are compared here; `tests/oracle.rs` diffs the whole
+    // reason against a real server.
     let h = Harness::start().await;
     let token = h.token();
     let session = h.initialize(&token).await;

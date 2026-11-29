@@ -17,6 +17,8 @@ pub enum Access {
     Reads,
     /// Acts on the calling thread, so an outside client has none (`thread_credential_required`).
     ReadsAsCaller,
+    /// Acts as the calling thread (its run, its tasks): needs an agent inside T3 Code.
+    ActsAsCaller,
     /// Changes existing threads. The implementation checks each target against the caller's
     /// limits ([`assert_target_within_limits`]).
     WritesThreads,
@@ -56,7 +58,7 @@ pub fn check(
             _ => "This credential cannot control threads.",
         }));
     }
-    if access == Access::ReadsAsCaller && caller.thread.is_none() {
+    if matches!(access, Access::ReadsAsCaller | Access::ActsAsCaller) && caller.thread.is_none() {
         return Err(McpFailure::new(
             FailureCode::ThreadCredentialRequired,
             "This tool acts as the calling T3 thread, so it needs an agent running inside T3 Code. This MCP client signed in from outside a thread.",
@@ -109,6 +111,24 @@ pub fn resolve_interaction_mode(
         ));
     }
     Ok(resolved)
+}
+
+/// The modes a started agent runs at: each requested one, or the caller's own, never broader.
+pub fn resolve_modes(
+    parent: Modes,
+    runtime_mode: Option<RuntimeMode>,
+    interaction_mode: Option<InteractionMode>,
+) -> Result<Modes, McpFailure> {
+    match (
+        resolve_runtime_mode(parent.runtime_mode, runtime_mode),
+        resolve_interaction_mode(parent.interaction_mode, interaction_mode),
+    ) {
+        (Ok(runtime_mode), Ok(interaction_mode)) => Ok(Modes {
+            runtime_mode,
+            interaction_mode,
+        }),
+        (Err(denied), _) | (_, Err(denied)) => Err(denied),
+    }
 }
 
 /// Refuses a send to a thread that runs above the caller's limits (`assertTargetWithinLimits`).

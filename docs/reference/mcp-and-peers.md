@@ -943,6 +943,28 @@ Requirements that must match T3, whichever library is used:
 `reqwest`-based `PeerMcpClient` that POSTs `initialize` once per (env, url), caches the session
 id, retries once on `404`, and parses JSON or SSE `data:` lines.
 
+
+**MCP2 notes (delegation as built).**
+
+- Domain (`t3-domain::delegation`): `delegated_task.request` is decided against the *parent*
+  (pass the target provider's `Caps`); it emits the child thread, the parent's node, subagent row
+  and turn item, and the child's first run in one plan. The server then calls `child_settled`
+  after each commit on a delegated child (queues the wake, 16 KB inline), `wake_settled` after a
+  parent run ends (wake run completed -> `delivered`; interrupted -> offered again), and decides
+  `completion-delivery.acknowledge|dispose` / `wake-policy` on the parent. `task_cancel` = dispose
+  + `thread.stop` on the child (+ cancel its queued runs). Not modelled: follow-ups to a finished
+  child, context transfers, worktree isolation (`defer_start`), remote tasks.
+- `T3Api` (`t3-mcp`): the wait loop lives in the tool layer (`delegate.rs`), so an implementation
+  only provides `delegate_task`, `task_status` (read + acknowledge), `task_wait`,
+  `task_wake_always`, `task_cancel`.
+- Thread-only tools (`delegate_task`, `task_*`, `create_threads`, `t3_worktree_*`) are hidden from
+  OAuth clients, so `tools/list` against a stock `t3 serve` omits them. `definitions.json` was
+  captured from a copy of the app bundle patched to show every tool (recipe in
+  `crates/t3-mcp/tests/oracle.rs`); `t3_worktree_status`'s input schema is
+  `{type:"object",additionalProperties:false}`.
+- Argument violations use Effect Schema's wording (`Missing key`, `Expected "a" | "b"`,
+  `at ["x"][0]`), verified by the oracle test; optional fields add ` | null` to type errors.
+
 ### 5.2 Build order
 
 1. **Injected-agent plumbing.**

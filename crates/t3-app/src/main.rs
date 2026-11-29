@@ -1,6 +1,15 @@
 //! `t3r`: the desktop app.
 //!
+//! Starts an embedded t3-server on loopback, pairs with it and shows it as the "Local"
+//! environment next to any saved remote environments.
+//!
+//! Flags:
+//!   --no-embedded-server       don't start the in-process server (remote environments only)
+//!   --pair <link>              pair with a server on startup (pairing link)
 //! Env:
+//!   T3R_HOME=dir               state directory (default ~/.t3r)
+//!   T3R_PORT=N                 embedded server port (default: any free port)
+//!   T3R_DEMO=1                 in-memory demo data instead of real servers
 //!   T3R_APPEARANCE=light|dark  force an appearance instead of following the system
 //!   T3R_EXIT_AFTER=N           quit after N seconds (scripted screenshots)
 
@@ -8,11 +17,41 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::*;
+use t3_app::backend::Backend;
 use t3_app::demo::DemoBackend;
+use t3_app::launch::{Launch, LaunchOptions, launch};
 use t3_app::theme;
 use t3_app::ui::Workspace;
 
+/// Flags and env → how to start. `None` means the demo backend.
+fn launch_options() -> Option<LaunchOptions> {
+    if std::env::var("T3R_DEMO").is_ok_and(|v| !v.is_empty() && v != "0") {
+        return None;
+    }
+    let mut options = LaunchOptions::new(t3_server::default_home());
+    options.port = std::env::var("T3R_PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(0);
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--no-embedded-server" => options.embedded = false,
+            "--pair" => options.pair = args.next(),
+            other => eprintln!("t3r: ignoring unknown argument {other:?}"),
+        }
+    }
+    Some(options)
+}
+
 fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+
     // GPUI's executors aren't tokio; backend I/O runs on this runtime and is
     // bridged back through channels (see docs/reference/gpui-libghostty.md).
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -22,13 +61,26 @@ fn main() {
         .expect("tokio runtime");
     let handle = runtime.handle().clone();
 
+    let (backend, launched): (Rc<dyn Backend>, Option<Launch>) = match launch_options() {
+        None => (Rc::new(DemoBackend::new(handle.clone())), None),
+        Some(options) => match runtime.block_on(launch(handle.clone(), options)) {
+            Ok(launched) => (
+                Rc::new(launched.backend.clone()) as Rc<dyn Backend>,
+                Some(launched),
+            ),
+            Err(error) => {
+                eprintln!("t3r: could not start: {error:#}");
+                std::process::exit(1);
+            }
+        },
+    };
+
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx: &mut App| {
             t3_app::init(cx);
 
             let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
-            let backend = Rc::new(DemoBackend::new(handle));
             gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -67,5 +119,8 @@ fn main() {
                 .detach();
             }
         });
+    if let Some(launched) = launched {
+        runtime.block_on(launched.shutdown());
+    }
     drop(runtime);
 }

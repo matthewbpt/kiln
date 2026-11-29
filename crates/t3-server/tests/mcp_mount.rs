@@ -61,7 +61,7 @@ async fn the_mcp_router_serves_beside_the_built_in_routes() {
         .json()
         .await
         .unwrap();
-    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 12);
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 19);
 
     // The environment's own auth does not apply to `/mcp`, and `/mcp` tokens do not apply to it.
     let descriptor = http

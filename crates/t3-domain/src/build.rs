@@ -156,7 +156,7 @@ pub(crate) fn new_message(
         streaming: false,
         created_at: now,
         updated_at: now,
-        delegated_completion: None,
+        delegated_completion: message.delegated_completion.clone(),
     }
 }
 

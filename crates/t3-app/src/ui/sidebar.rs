@@ -33,11 +33,18 @@ impl Workspace {
             };
             let connection = match env.environment.connection {
                 ConnectionState::Connected => tokens.success,
-                ConnectionState::Connecting => tokens.warning,
+                ConnectionState::Connecting | ConnectionState::Backoff => tokens.warning,
+                ConnectionState::AuthFailed => tokens.error,
                 ConnectionState::Disconnected => tokens.muted_foreground,
             };
+            let remove_id = env.environment.id.clone();
             list = list.child(
                 div()
+                    .id(SharedString::from(format!(
+                        "env-{}",
+                        env.environment.id.as_str()
+                    )))
+                    .group("env-header")
                     .flex()
                     .items_center()
                     .gap_2()
@@ -59,8 +66,39 @@ impl Workspace {
                             .child(env.environment.label.clone()),
                     )
                     .child(div().size(px(6.)).rounded_full().bg(connection))
+                    .when(
+                        env.environment.connection != ConnectionState::Connected,
+                        |d| {
+                            d.child(
+                                div()
+                                    .text_color(connection)
+                                    .child(env.environment.connection.label()),
+                            )
+                        },
+                    )
                     .child(div().flex_1())
-                    .child(env_kind),
+                    .when(env.environment.kind == EnvironmentKind::Remote, |d| {
+                        d.child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "remove-env-{}",
+                                    env.environment.id.as_str()
+                                )))
+                                .invisible()
+                                .group_hover("env-header", |s| s.visible())
+                                .p_0p5()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(tokens.accent))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.remove_environment(&remove_id, cx)
+                                }))
+                                .child(Icon::new(IconName::Close).xsmall()),
+                        )
+                    })
+                    .when(env.environment.kind == EnvironmentKind::Remote, |d| {
+                        d.child(env_kind)
+                    }),
             );
 
             for project in env.projects {
@@ -154,6 +192,17 @@ impl Workspace {
             }
         }
 
+        if self.state.environments().is_empty() {
+            list = list.child(
+                div()
+                    .px_2()
+                    .pt_6()
+                    .text_sm()
+                    .text_color(tokens.sidebar_muted_foreground)
+                    .child("No environments yet. Add one to see its projects and threads."),
+            );
+        }
+
         let archived_total: usize = self
             .state
             .sidebar()
@@ -210,6 +259,28 @@ impl Workspace {
                     ),
             )
             .child(list)
+            .child(
+                div()
+                    .id("add-environment-button")
+                    .test_support()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_2()
+                    .mx_2()
+                    .px_2()
+                    .h(px(30.))
+                    .rounded_md()
+                    .text_xs()
+                    .text_color(tokens.sidebar_muted_foreground)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(tokens.sidebar_row_hover))
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.open_add_environment(window, cx)),
+                    )
+                    .child(Icon::new(IconName::Globe).xsmall())
+                    .child("Add environment"),
+            )
             .child(
                 div()
                     .id("toggle-archived")

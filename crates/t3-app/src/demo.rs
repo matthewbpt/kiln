@@ -252,6 +252,8 @@ impl Backend for DemoBackend {
                         archived: false,
                     }));
             }
+            // The demo world has no servers to pair with.
+            Command::AddEnvironment { .. } | Command::RemoveEnvironment { .. } => {}
         }
     }
 }

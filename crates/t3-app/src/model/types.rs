@@ -45,7 +45,23 @@ pub enum EnvironmentKind {
 pub enum ConnectionState {
     Connected,
     Connecting,
+    /// Waiting to retry after a failure.
+    Backoff,
+    /// The server refused our credentials; nothing retries until re-paired.
+    AuthFailed,
     Disconnected,
+}
+
+impl ConnectionState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Connected => "Connected",
+            Self::Connecting => "Connecting…",
+            Self::Backoff => "Reconnecting…",
+            Self::AuthFailed => "Sign-in failed",
+            Self::Disconnected => "Offline",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

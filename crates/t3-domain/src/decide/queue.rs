@@ -220,7 +220,7 @@ fn cancel_queued_run(ctx: &mut Ctx, run: Run) {
     }
 }
 
-pub(super) fn cancel(ctx: &mut Ctx, run_id: &RunId) -> Result<(), Rejection> {
+pub(crate) fn cancel(ctx: &mut Ctx, run_id: &RunId) -> Result<(), Rejection> {
     let run = queued_run(ctx, run_id)?;
     cancel_queued_run(ctx, run);
     Ok(())

@@ -15,6 +15,8 @@ use t3_protocol::time::Timestamp;
 use crate::ctx::{Ctx, Origin};
 use crate::{Caps, IdSource, Plan, Rejection};
 
+pub(crate) use message::dispatch as dispatch_message;
+pub(crate) use queue::cancel as cancel_queued_run_by_id;
 pub(crate) use queue::{hold_queue, start_next_queued};
 
 /// Decides one command against the thread it names.
@@ -31,6 +33,9 @@ pub fn decide(
 ) -> Result<Plan, Rejection> {
     if let Command::ThreadCreate { .. } = command {
         return thread::create(command, thread, caps, now, ids);
+    }
+    if let Command::DelegatedTaskRequest { .. } = command {
+        return crate::delegation::request(command, thread, caps, now, ids);
     }
     let (command_id, thread_id) =
         target(command).ok_or_else(|| Rejection::Unsupported(command.command_type().to_owned()))?;
@@ -97,6 +102,15 @@ pub fn decide(
         Command::QueuedRunStart { run_id, .. } => queue::start(&mut ctx, run_id)?,
         Command::QueuedRunEdit { .. } => queue::edit(&mut ctx, command)?,
         Command::QueueResume { .. } => queue::resume(&mut ctx)?,
+        Command::DelegatedTaskWakePolicy { .. } => {
+            crate::delegation::wake_policy(&mut ctx, command)?
+        }
+        Command::DelegatedTaskCompletionDeliveryAcknowledge { .. } => {
+            crate::delegation::acknowledge(&mut ctx, command)?
+        }
+        Command::DelegatedTaskCompletionDeliveryDispose { .. } => {
+            crate::delegation::dispose(&mut ctx, command)?
+        }
         other => return Err(Rejection::Unsupported(other.command_type().to_owned())),
     }
     Ok(ctx.finish())
@@ -200,6 +214,21 @@ fn target(
             thread_id,
         } => Some((command_id, thread_id)),
         MessageDispatch(message) => Some((&message.command_id, &message.thread_id)),
+        DelegatedTaskWakePolicy {
+            command_id,
+            parent_thread_id,
+            ..
+        }
+        | DelegatedTaskCompletionDeliveryAcknowledge {
+            command_id,
+            parent_thread_id,
+            ..
+        }
+        | DelegatedTaskCompletionDeliveryDispose {
+            command_id,
+            parent_thread_id,
+            ..
+        } => Some((command_id, parent_thread_id)),
         _ => None,
     }
 }

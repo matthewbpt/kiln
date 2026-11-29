@@ -5,8 +5,11 @@
 //! schema and routed `environmentId`. A method returns the tool's result as JSON in upstream's
 //! output shape (`outputSchema` in `definitions.json`), or a declared [`McpFailure`].
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use serde_json::Value;
+use t3_protocol::ids::NodeId;
 
 use crate::caller::{CallerContext, Modes};
 use crate::error::{FailureCode, McpFailure};
@@ -64,4 +67,100 @@ pub trait T3Api: Send + Sync + 'static {
 
     /// The calling thread's worktree.
     async fn worktree_status(&self, caller: &CallerContext) -> ToolResult;
+
+    // --- delegation and thread management -------------------------------------------------
+    // These have "unsupported" defaults so a server adopts them one at a time.
+
+    /// Starts one child agent for the calling thread's live run. Fails with `parent_not_active`
+    /// when the caller has no live run. Returns the task's result in `delegate_task`'s output
+    /// shape (`status` `starting`/`running`, `taskId`, `childThreadId`, ...).
+    ///
+    /// The request's `modes` are already checked against the caller's limits. With
+    /// `completion_wake` `always`, the child's completion queues a wake message into the
+    /// caller; `settled_only` leaves delivery to the blocking [`T3Api::task_wait`].
+    async fn delegate_task(
+        &self,
+        _caller: &CallerContext,
+        _request: DelegateTaskRequest,
+    ) -> ToolResult {
+        Err(unsupported("Delegating tasks"))
+    }
+
+    /// Reads one task the caller started, in `delegate_task`'s output shape. Reading a
+    /// terminal result marks it delivered, so it is never woken again.
+    async fn task_status(&self, _caller: &CallerContext, _input: TaskStatusInput) -> ToolResult {
+        Err(unsupported("Reading delegated tasks"))
+    }
+
+    /// Waits until the task has a terminal result or a pending question or approval, and
+    /// returns it as [`T3Api::task_status`] would (acknowledging a terminal result). `None`
+    /// when `timeout` passed first. The tool layer also cuts the wait off at `timeout`.
+    async fn task_wait(
+        &self,
+        _caller: &CallerContext,
+        _task_id: &NodeId,
+        _timeout: Duration,
+    ) -> Result<Option<Value>, McpFailure> {
+        Ok(None)
+    }
+
+    /// Makes a task wake its parent when it finishes, even if the parent's run is still live
+    /// (`delegated_task.wake-policy`). Used when a `wait` ends without a result.
+    async fn task_wake_always(
+        &self,
+        _caller: &CallerContext,
+        _task_id: &NodeId,
+    ) -> Result<(), McpFailure> {
+        Ok(())
+    }
+
+    /// Stops one task: disposes its completion delivery, stops its child thread and its
+    /// delegates, and cancels the child's queued turns.
+    async fn task_cancel(&self, _caller: &CallerContext, _input: TaskCancelInput) -> ToolResult {
+        Err(unsupported("Cancelling delegated tasks"))
+    }
+
+    /// Creates top-level threads in the caller's checkout, starting each one that has a prompt.
+    async fn create_threads(
+        &self,
+        _caller: &CallerContext,
+        _input: CreateThreadsInput,
+    ) -> ToolResult {
+        Err(unsupported("Creating threads in a batch"))
+    }
+
+    /// Moves the calling thread into a new git worktree on a new branch.
+    async fn worktree_handoff(
+        &self,
+        _caller: &CallerContext,
+        _input: WorktreeHandoffInput,
+    ) -> ToolResult {
+        Err(unsupported("Worktree handoff"))
+    }
+
+    /// Pins, snoozes, settles, archives or marks a thread unread. The implementation checks the
+    /// target against `caller.limits`.
+    async fn thread_organize(
+        &self,
+        _caller: &CallerContext,
+        _input: ThreadOrganizeInput,
+    ) -> ToolResult {
+        Err(unsupported("Organizing threads"))
+    }
+
+    /// Renames a thread or regenerates its title.
+    async fn thread_update(
+        &self,
+        _caller: &CallerContext,
+        _input: ThreadUpdateInput,
+    ) -> ToolResult {
+        Err(unsupported("Updating threads"))
+    }
+}
+
+fn unsupported(what: &str) -> McpFailure {
+    McpFailure::new(
+        FailureCode::OrchestrationError,
+        format!("{what} is not supported by this server."),
+    )
 }

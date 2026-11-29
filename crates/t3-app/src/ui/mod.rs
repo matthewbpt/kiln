@@ -3,6 +3,7 @@
 //! command palette) as `impl Workspace` blocks.
 
 mod composer;
+mod environment_dialog;
 mod palette;
 mod sidebar;
 mod thread_view;
@@ -17,6 +18,7 @@ use gpui_kit::*;
 use crate::backend::Backend;
 use crate::model::{AppState, Command, ProjectId, ThreadId, TranscriptChange, Update};
 use crate::theme::ActiveTokens as _;
+use environment_dialog::AddEnvironmentDialog;
 
 actions!(
     t3r,
@@ -75,6 +77,9 @@ pub struct Workspace {
     sidebar_width: Pixels,
     resizing_sidebar: bool,
     palette_open: bool,
+    add_environment: Option<AddEnvironmentDialog>,
+    /// The selection the backend was last told about.
+    backend_selection: Option<ThreadId>,
     _updates: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -125,6 +130,8 @@ impl Workspace {
             sidebar_width: px(272.),
             resizing_sidebar: false,
             palette_open: false,
+            add_environment: None,
+            backend_selection: None,
             _updates: updates,
             _subscriptions: subscriptions,
         };
@@ -154,7 +161,11 @@ impl Workspace {
         if is_snapshot && self.state.selected().is_none() {
             self.state.select_next();
         }
+        if let Some(result) = outcome.add_environment {
+            self.finish_add_environment(result);
+        }
         let selected = self.state.selected().cloned();
+        self.sync_backend_selection();
         if selected != self.list_thread {
             self.sync_transcript_list();
             return;
@@ -168,6 +179,15 @@ impl Workspace {
                 TranscriptChange::Inserted(ix) => self.transcript.splice(ix..ix, 1),
                 TranscriptChange::Updated(ix) => self.transcript.remeasure_items(ix..ix + 1),
             }
+        }
+    }
+
+    /// Tells the backend which thread is shown, so it streams that one only.
+    fn sync_backend_selection(&mut self) {
+        let selected = self.state.selected().cloned();
+        if selected != self.backend_selection {
+            self.backend_selection = selected.clone();
+            self.backend.select_thread(selected);
         }
     }
 
@@ -204,6 +224,7 @@ impl Workspace {
 
     /// Call after anything that may have changed the selection.
     fn selection_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_backend_selection();
         if self.state.selected() != self.list_thread.as_ref() {
             self.sync_transcript_list();
             let draft = self.state.draft().to_string();
@@ -261,7 +282,10 @@ impl Workspace {
     }
 
     fn close_overlay(&mut self, _: &CloseOverlay, _: &mut Window, cx: &mut Context<Self>) {
-        if self.palette_open {
+        if self.add_environment.is_some() {
+            self.add_environment = None;
+            cx.notify();
+        } else if self.palette_open {
             self.palette_open = false;
             cx.notify();
         } else {
@@ -377,6 +401,9 @@ impl Render for Workspace {
             .child(main)
             .when(self.palette_open, |d| {
                 d.child(self.render_palette(window, cx))
+            })
+            .when(self.add_environment.is_some(), |d| {
+                d.child(self.render_add_environment(window, cx))
             })
     }
 }
