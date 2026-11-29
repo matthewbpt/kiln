@@ -4,6 +4,7 @@
 
 pub mod capabilities;
 pub mod claude;
+pub mod codex;
 pub mod error;
 pub mod events;
 pub mod jsonrpc;
