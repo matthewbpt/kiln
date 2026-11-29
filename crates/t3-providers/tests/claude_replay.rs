@@ -370,8 +370,9 @@ async fn steering_joins_the_running_turn() {
             "steer msg-2 pending".into(),
             format!("item user_message user:msg-2 completed: {}", prompts[1]),
             // The steer aborts the first reply's stream; Claude carries on in the same turn.
-            "steer msg-2 completed".into(),
+            // This 0.2.111 recording echoes no prompt uuids, so the steer completes with it.
             "item assistant_message msg_01Cjp5MnmN6F7wwrzNss9zVW:text:0 completed: steering fixture observed".into(),
+            "steer msg-2 completed".into(),
             "terminal turn-1 completed".into(),
         ]
     );
@@ -571,6 +572,81 @@ async fn models_come_from_the_initialize_reply() {
             ]}},
             {"slug": "haiku", "name": "Haiku 5.5", "isCustom": false, "capabilities": {"optionDescriptors": []}}
         ])
+    );
+    session.close().await;
+}
+
+/// Hand-built: a Cancel answer interrupts Claude, so its `aborted_tools` result must end the
+/// turn even while a steer is still unread.
+#[tokio::test]
+async fn cancelling_an_approval_during_a_steer_ends_the_turn_interrupted() {
+    let replay = replay("claude_steer_then_cancel");
+    let (session, mut events) = open(&replay, RuntimeMode::ApprovalRequired).await;
+    let prompts = replay.prompts();
+
+    session
+        .start_turn(turn("turn-1", "msg-1", &prompts[0]))
+        .await
+        .unwrap();
+    session
+        .steer_turn(SteerInput {
+            provider_turn_id: "turn-1".into(),
+            message: TurnMessage {
+                message_id: "msg-2".into(),
+                text: prompts[1].clone(),
+            },
+        })
+        .await
+        .unwrap();
+    collect_until(&mut events, is_pending_request).await;
+    session
+        .respond_to_runtime_request(RuntimeRequestResponse {
+            request_id: "toolu_cancel_1".into(),
+            decision: Some(ApprovalDecision::Cancel),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let after = collect_turn(&mut events).await;
+    replay.script.finished().await.unwrap();
+
+    assert_eq!(
+        describe_all(&after)[1..],
+        [
+            "request toolu_cancel_1 command resolved",
+            "item approval_request toolu_cancel_1:request completed: command make deploy",
+            "item command_execution toolu_cancel_1 interrupted: make deploy",
+            "steer msg-2 cancelled",
+            "terminal turn-1 interrupted",
+        ]
+    );
+    session.close().await;
+}
+
+/// Hand-built: `terminal_reason` can fail a turn under a `success` envelope (`terminalResultError`).
+#[tokio::test]
+async fn a_failing_terminal_reason_fails_a_success_result() {
+    let replay = replay("claude_prompt_too_long");
+    let (session, mut events) = open(&replay, RuntimeMode::FullAccess).await;
+
+    session
+        .start_turn(turn("turn-1", "msg-1", &replay.prompts()[0]))
+        .await
+        .unwrap();
+    let seen = collect_turn(&mut events).await;
+    replay.script.finished().await.unwrap();
+
+    let Some(ProviderEvent::TurnTerminal(terminal)) = seen.last() else {
+        panic!("no terminal")
+    };
+    let failure = terminal.failure.clone().unwrap();
+    assert_eq!(
+        describe_all(&seen).last().unwrap(),
+        "terminal turn-1 failed provider_error prompt_too_long"
+    );
+    assert_eq!(
+        failure.message,
+        "Claude stopped: the prompt exceeds the model's context window. Run /compact or start a new thread."
     );
     session.close().await;
 }

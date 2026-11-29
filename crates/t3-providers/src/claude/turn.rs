@@ -17,6 +17,10 @@ use crate::provider::{RuntimeRequestResponse, TurnMessage};
 
 pub(crate) type Events = Vec<ProviderEvent>;
 
+/// Tools T3 intercepts in `can_use_tool`; their runtime requests stand for the tool call.
+const ASK_USER_QUESTION: &str = "AskUserQuestion";
+const EXIT_PLAN_MODE: &str = "ExitPlanMode";
+
 /// What T3 tells Claude when it captures an `ExitPlanMode` plan (`ClaudeAdapterV2.ts:13616`).
 pub const PLAN_CAPTURED_MESSAGE: &str = "The client captured your proposed plan. Stop here and wait for the user's feedback or implementation request in a later turn.";
 
@@ -62,7 +66,6 @@ pub(crate) struct ActiveTurn {
     block_counts: HashMap<(String, BlockKind), BlockCounts>,
     pending: PendingRequests<PendingPermission>,
     steers: Vec<PendingSteer>,
-    steered: bool,
     interrupted: bool,
 }
 
@@ -84,7 +87,6 @@ impl ActiveTurn {
             block_counts: HashMap::new(),
             pending: PendingRequests::default(),
             steers: Vec::new(),
-            steered: false,
             interrupted: false,
         };
         out.push(ProviderEvent::TurnUpdated {
@@ -119,7 +121,6 @@ impl ActiveTurn {
     }
 
     pub fn steer(&mut self, message: &TurnMessage, uuid: &str, out: &mut Events) {
-        self.steered = true;
         self.steers.push(PendingSteer {
             message_id: message.message_id.clone(),
             uuid: uuid.to_string(),
@@ -354,11 +355,20 @@ impl ActiveTurn {
             return;
         };
         let name = block["name"].as_str().unwrap_or_default();
-        // Their runtime requests stand for these tools.
-        if self.items.contains_key(id) || name == "AskUserQuestion" || name == "ExitPlanMode" {
+        self.ensure_tool_call(id, name, &block["input"], parent, out);
+    }
+
+    fn ensure_tool_call(
+        &mut self,
+        id: &str,
+        name: &str,
+        input: &Value,
+        parent: Option<&str>,
+        out: &mut Events,
+    ) {
+        if self.items.contains_key(id) || name == ASK_USER_QUESTION || name == EXIT_PLAN_MODE {
             return;
         }
-        let input = &block["input"];
         let kind = tool_item_kind(name, input);
         let mut item = self.item(id.to_string(), Some(id), parent, ItemStatus::Running, kind);
         item.title = Some(name.to_string());
@@ -391,46 +401,11 @@ impl ActiveTurn {
     }
 
     fn on_result(&mut self, result: &Value, out: &mut Events) -> Option<TurnTerminal> {
-        let terminal_reason = result["terminal_reason"].as_str();
-        let aborted = matches!(terminal_reason, Some("aborted_streaming" | "aborted_tools"));
-        // A steer makes Claude abort the reply in flight and continue in the same turn.
-        if self.steered && !self.interrupted && aborted {
-            self.settle_open_items(ItemStatus::Interrupted, out);
-            for steer in std::mem::take(&mut self.steers) {
-                out.push(self.steer_event(&steer.message_id, SteerStatus::Completed));
-            }
-            return None;
-        }
-        let failure = failure_from_result(result);
-        let status = if self.interrupted || aborted {
-            TurnStatus::Interrupted
-        } else if result["subtype"] == "success" {
-            if failure.is_some() {
-                TurnStatus::Failed
-            } else {
-                TurnStatus::Completed
-            }
-        } else {
-            let errors = result["errors"]
-                .as_array()
-                .map(|e| {
-                    e.iter()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                        .to_lowercase()
-                })
-                .unwrap_or_default();
-            if errors.contains("interrupt") {
-                TurnStatus::Interrupted
-            } else if errors.contains("cancel") {
-                TurnStatus::Cancelled
-            } else {
-                TurnStatus::Failed
-            }
-        };
-        // Steers the result echoes were answered; one it does not echo will be Claude's next
-        // native turn, so the run continues (`ClaudeAdapterV2.ts:13186-13194`).
+        let aborted = matches!(
+            result["terminal_reason"].as_str(),
+            Some("aborted_streaming" | "aborted_tools")
+        );
+        // Steers the result echoes were read by Claude (`markSteersAccepted`).
         let echoed: Vec<&str> = result["user_message_uuids"]
             .as_array()
             .map(|u| u.iter().filter_map(Value::as_str).collect())
@@ -446,21 +421,44 @@ impl ActiveTurn {
         for message_id in accepted {
             out.push(self.steer_event(&message_id, SteerStatus::Completed));
         }
+        // A pending steer makes Claude abort the reply in flight and continue in the same turn.
+        if !self.steers.is_empty() && !self.interrupted && aborted {
+            self.settle_open_items(ItemStatus::Interrupted, out);
+            return None;
+        }
+        let failure = failure_from_result(result);
+        let status = if self.interrupted || aborted {
+            TurnStatus::Interrupted
+        } else if result["subtype"] == "success" {
+            if failure.is_some() {
+                TurnStatus::Failed
+            } else {
+                TurnStatus::Completed
+            }
+        } else {
+            let errors = result_errors(result).join("\n").to_lowercase();
+            if errors.contains("interrupt") {
+                TurnStatus::Interrupted
+            } else if errors.contains("cancel") {
+                TurnStatus::Cancelled
+            } else {
+                TurnStatus::Failed
+            }
+        };
+        // A steer this result does not echo will be Claude's next native turn, so the run
+        // continues; without echoes there is no proof that turn will come
+        // (`ClaudeAdapterV2.ts:13186-13194`).
         if status == TurnStatus::Completed && !self.steers.is_empty() && !echoed.is_empty() {
             return None;
         }
-        let failure = if status == TurnStatus::Failed {
-            failure.or_else(|| {
-                Some(ProviderFailure {
-                    class: FailureClass::ProviderError,
-                    message: "Claude ended the turn with an error.".into(),
-                    code: result["subtype"].as_str().map(String::from),
-                    retryable: None,
-                })
+        let failure = (status == TurnStatus::Failed).then(|| {
+            failure.unwrap_or_else(|| ProviderFailure {
+                class: FailureClass::ProviderError,
+                message: "Claude ended the turn with an error.".into(),
+                code: result["subtype"].as_str().map(String::from),
+                retryable: None,
             })
-        } else {
-            None
-        };
+        });
         let usage = result.get("usage").cloned();
         Some(self.finish(status, failure, ThreadDisposition::Reusable, usage, out))
     }
@@ -511,15 +509,7 @@ impl ActiveTurn {
         };
         self.settle_open_items(item_status, out);
         for (request_id, entry) in self.pending.drain() {
-            out.push(self.request_event(
-                &request_id,
-                &entry,
-                RuntimeRequestStatus::Cancelled,
-                None,
-                None,
-            ));
-            let item_id = entry.item_id.clone();
-            self.update(&item_id, out, |item| item.status = ItemStatus::Cancelled);
+            self.cancel_request(&request_id, &entry, out);
         }
         let steer_status = if status == TurnStatus::Completed {
             SteerStatus::Completed
@@ -593,7 +583,7 @@ impl ActiveTurn {
             .to_string();
         let input = request["input"].clone();
 
-        if tool_name == "ExitPlanMode" {
+        if tool_name == EXIT_PLAN_MODE {
             if let Some(markdown) = input["plan"]
                 .as_str()
                 .map(str::trim)
@@ -618,8 +608,9 @@ impl ActiveTurn {
             }));
         }
 
+        self.ensure_tool_call(&tool_use_id, &tool_name, &input, None, out);
         let item_id = format!("{tool_use_id}:request");
-        let (kind, item_kind) = if tool_name == "AskUserQuestion" {
+        let (kind, item_kind) = if tool_name == ASK_USER_QUESTION {
             (
                 RequestKind::UserInput,
                 TurnItemKind::UserInputRequest {
@@ -628,7 +619,7 @@ impl ActiveTurn {
                 },
             )
         } else {
-            let kind = classify_tool(&tool_name).1;
+            let kind = classify_tool(&tool_name).request_kind;
             let prompt = input["command"]
                 .as_str()
                 .filter(|c| !c.trim().is_empty())
@@ -717,11 +708,11 @@ impl ActiveTurn {
                 "toolUseID": entry.tool_use_id,
             })
         } else {
-            permission_result(
-                &entry,
-                response.decision.unwrap_or(ApprovalDecision::Decline),
-                response.feedback.as_deref(),
-            )
+            let decision = response.decision.unwrap_or(ApprovalDecision::Decline);
+            if decision == ApprovalDecision::Cancel {
+                self.interrupted = true;
+            }
+            permission_result(&entry, decision, response.feedback.as_deref())
         };
         out.push(self.request_event(
             &response.request_id,
@@ -742,17 +733,21 @@ impl ActiveTurn {
             .pending
             .take_where(|e| e.cli_request_id == cli_request_id)
         {
-            out.push(self.request_event(
-                &request_id,
-                &entry,
-                RuntimeRequestStatus::Cancelled,
-                None,
-                None,
-            ));
-            self.update(&entry.item_id, out, |item| {
-                item.status = ItemStatus::Cancelled
-            });
+            self.cancel_request(&request_id, &entry, out);
         }
+    }
+
+    fn cancel_request(&mut self, request_id: &str, entry: &PendingPermission, out: &mut Events) {
+        out.push(self.request_event(
+            request_id,
+            entry,
+            RuntimeRequestStatus::Cancelled,
+            None,
+            None,
+        ));
+        self.update(&entry.item_id, out, |item| {
+            item.status = ItemStatus::Cancelled
+        });
     }
 }
 
@@ -896,14 +891,20 @@ enum ToolItem {
     Dynamic,
 }
 
+/// How a native tool is shown and which approval kind it asks for.
+struct ToolClassification {
+    item: ToolItem,
+    request_kind: RequestKind,
+}
+
 /// `CLAUDE_KNOWN_TOOL_CLASSIFICATIONS` (`ClaudeAdapterV2.ts:4168-4192`).
-fn classify_tool(name: &str) -> (ToolItem, RequestKind) {
+fn classify_tool(name: &str) -> ToolClassification {
     let normalized: String = name
         .chars()
         .filter(|c| !matches!(c, ' ' | '_' | '-'))
         .flat_map(char::to_lowercase)
         .collect();
-    match normalized.as_str() {
+    let (item, request_kind) = match normalized.as_str() {
         "bash" => (ToolItem::Command, RequestKind::Command),
         "edit" | "multiedit" | "notebookedit" | "write" => {
             (ToolItem::FileChange, RequestKind::FileChange)
@@ -912,12 +913,13 @@ fn classify_tool(name: &str) -> (ToolItem, RequestKind) {
         "webfetch" | "websearch" => (ToolItem::WebSearch, RequestKind::Command),
         "todowrite" => (ToolItem::TodoList, RequestKind::Command),
         _ => (ToolItem::Dynamic, RequestKind::Command),
-    }
+    };
+    ToolClassification { item, request_kind }
 }
 
 fn tool_item_kind(name: &str, input: &Value) -> TurnItemKind {
     let text = |key: &str| input[key].as_str().map(String::from);
-    match classify_tool(name).0 {
+    match classify_tool(name).item {
         ToolItem::Command => TurnItemKind::CommandExecution {
             input: text("command").unwrap_or_default(),
             output: None,
@@ -1008,53 +1010,99 @@ fn set_streaming(kind: &mut TurnItemKind, value: bool) {
     }
 }
 
-/// The turn's failure, if the result reports one (`ClaudeAdapterV2.ts:5380-5452`).
+fn result_errors(result: &Value) -> Vec<&str> {
+    result["errors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect()
+}
+
+const CONTEXT_WINDOW_FULL_ERROR: &str = "Claude stopped: the prompt exceeds the model's context window. Run /compact or start a new thread.";
+
+/// `terminalResultError`: terminal reasons that fail a turn even under a `success` envelope.
+fn terminal_reason_error(reason: Option<&str>) -> Option<&'static str> {
+    Some(match reason? {
+        "api_error" => "Claude gave up after repeated API errors.",
+        "malformed_tool_use_exhausted" => "Claude gave up after repeated malformed tool calls.",
+        "budget_exhausted" => "Claude stopped: the turn's token budget was exhausted.",
+        "structured_output_retry_exhausted" => {
+            "Claude could not produce the requested structured output."
+        }
+        "tool_deferred_unavailable" => {
+            "Claude could not resume a deferred tool call: the tool is no longer available."
+        }
+        "turn_setup_failed" => "Claude could not start the turn.",
+        "blocking_limit" | "prompt_too_long" => CONTEXT_WINDOW_FULL_ERROR,
+        "rapid_refill_breaker" => {
+            "Claude stopped: the context refilled too quickly after compaction."
+        }
+        "image_error" => "Claude stopped: an image in the conversation could not be processed.",
+        "model_error" => "Claude stopped: the model returned an error.",
+        _ => return None,
+    })
+}
+
+/// The turn's failure, if the result reports one (`ClaudeAdapterV2.ts:5380-5452`, without
+/// gateway reset times). As in TS, a `success` result with `is_error` but neither an API
+/// status nor a failing terminal reason is not a failure.
 fn failure_from_result(result: &Value) -> Option<ProviderFailure> {
     let api_status = result["api_error_status"].as_u64();
-    let usage_limited = api_status == Some(429) || result["api_error_type"] == "rate_limit_error";
-    let class = if usage_limited {
+    let terminal_reason = result["terminal_reason"].as_str();
+    let class = if api_status == Some(429) || result["api_error_type"] == "rate_limit_error" {
         FailureClass::UsageLimit
     } else {
         FailureClass::ProviderError
     };
-    if result["subtype"] != "success" {
-        let errors: Vec<&str> = result["errors"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .filter(|e| !e.starts_with("[ede_diagnostic]"))
-            .collect();
-        return Some(ProviderFailure {
+    let failure = |message: String, code: String, retryable: Option<bool>| {
+        Some(ProviderFailure {
             class,
-            message: errors.join("\n"),
-            code: result["subtype"].as_str().map(String::from),
-            retryable: None,
-        });
-    }
-    if result["is_error"] != true && !usage_limited {
-        return None;
-    }
-    let message = match api_status {
-        Some(401) => AUTH_FAILURE_MESSAGE.to_string(),
-        Some(429) => "Claude API rate limit reached. Try again later.".to_string(),
-        Some(529) => "Claude API is overloaded (529). Try again shortly.".to_string(),
-        _ => result["result"]
-            .as_str()
-            .unwrap_or("Claude reported an error.")
-            .to_string(),
+            message,
+            code: Some(code),
+            retryable,
+        })
     };
+    if result["subtype"] != "success" {
+        let errors = result_errors(result);
+        let message = errors
+            .iter()
+            .find(|e| !e.starts_with("[ede_diagnostic]"))
+            .map(|e| e.to_string())
+            .or_else(|| terminal_reason_error(terminal_reason).map(String::from))
+            .unwrap_or_else(|| errors.join("\n"));
+        let code = result["subtype"].as_str().unwrap_or("error").to_string();
+        return failure(message, code, None);
+    }
     let code = match api_status {
         Some(status) => format!("api_error_{status}"),
-        None => result["terminal_reason"]
-            .as_str()
-            .unwrap_or("sdk_result_error")
-            .to_string(),
+        None => terminal_reason.unwrap_or("sdk_result_error").to_string(),
     };
-    Some(ProviderFailure {
-        class,
-        message,
-        code: Some(code),
-        retryable: matches!(api_status, Some(429 | 529)).then_some(true),
-    })
+    let result_text = result["result"].as_str().unwrap_or_default();
+    let is_error = result["is_error"] == true;
+    match api_status {
+        Some(529) => {
+            let message = "Claude API is overloaded (529). Try again shortly.";
+            return failure(message.into(), code, Some(true));
+        }
+        Some(429) => {
+            let message = "Claude API rate limit reached. Try again later.";
+            return failure(message.into(), code, Some(true));
+        }
+        Some(401 | 403) if is_error => return failure(AUTH_FAILURE_MESSAGE.into(), code, None),
+        _ => {}
+    }
+    if let Some(message) = terminal_reason_error(terminal_reason) {
+        let message =
+            if terminal_reason == Some("api_error") && result_text.starts_with("API Error:") {
+                result_text.chars().take(500).collect()
+            } else {
+                message.to_string()
+            };
+        return failure(message, code, None);
+    }
+    if is_error && api_status.is_some() {
+        return failure(result_text.to_string(), code, None);
+    }
+    None
 }

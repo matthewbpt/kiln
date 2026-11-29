@@ -62,6 +62,7 @@ impl ClaudeSession {
             next_request: 0,
             turn: None,
             ready: Some(ready_tx),
+            failed: false,
         };
         let initialize = initialize_request(input);
         let actor = tokio::spawn(actor.run(command_rx, initialize));
@@ -159,6 +160,8 @@ struct Actor {
     next_request: u64,
     turn: Option<ActiveTurn>,
     ready: Option<oneshot::Sender<Result<()>>>,
+    /// The handshake failed; the actor stops without reporting a second status.
+    failed: bool,
 }
 
 const INITIALIZE_ID: &str = "t3r_initialize";
@@ -182,7 +185,12 @@ impl Actor {
                     }
                 },
                 frame = self.transport.inbound.recv() => match frame {
-                    Some(frame) => self.on_frame(frame).await,
+                    Some(frame) => {
+                        self.on_frame(frame).await;
+                        if self.failed {
+                            return;
+                        }
+                    }
                     None => {
                         self.on_exit();
                         return;
@@ -260,7 +268,9 @@ impl Actor {
         );
         self.turn = Some(turn);
         self.emit(out);
-        self.write(user_message(&input.message.text, None)).await
+        let uuid = uuid::Uuid::new_v4().to_string();
+        self.write(user_message(&input.message.text, &uuid, false))
+            .await
     }
 
     fn active_turn(&mut self, turn_id: &str) -> Result<&mut ActiveTurn> {
@@ -277,13 +287,16 @@ impl Actor {
             .steer(&input.message, &uuid, &mut out);
         self.emit(out);
         // "now" would cancel tools in flight; T3 steers with "next" (`ClaudeAdapterV2.ts:15308`).
-        self.write(user_message(&input.message.text, Some(&uuid)))
+        self.write(user_message(&input.message.text, &uuid, true))
             .await
     }
 
     async fn interrupt(&mut self, turn_id: &str) -> Result<()> {
+        self.active_turn(turn_id)?;
+        self.control_request(json!({"subtype": "interrupt"}))
+            .await?;
         self.active_turn(turn_id)?.mark_interrupted();
-        self.control_request(json!({"subtype": "interrupt"})).await
+        Ok(())
     }
 
     async fn respond(&mut self, response: RuntimeRequestResponse) -> Result<()> {
@@ -360,6 +373,7 @@ impl Actor {
                 .unwrap_or("initialize failed")
                 .to_string();
             self.session_status(SessionStatus::Error, Some(message.clone()));
+            self.failed = true;
             let _ = ready.send(Err(ProviderError::Protocol(message)));
         }
     }
@@ -421,16 +435,17 @@ impl Actor {
     }
 }
 
-fn user_message(text: &str, steer_uuid: Option<&str>) -> Value {
+/// An `SDKUserMessage` line. The uuid lets results echo which prompts Claude read.
+fn user_message(text: &str, uuid: &str, steer: bool) -> Value {
     let mut message = json!({
         "type": "user",
         "message": {"role": "user", "content": text},
         "parent_tool_use_id": null,
     });
-    if let Some(uuid) = steer_uuid {
+    if steer {
         message["priority"] = json!("next");
-        message["uuid"] = json!(uuid);
     }
+    message["uuid"] = json!(uuid);
     message
 }
 

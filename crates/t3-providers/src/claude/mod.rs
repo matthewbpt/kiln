@@ -124,10 +124,7 @@ impl ProviderAdapter for ClaudeAdapter {
             },
         });
         let spec = args::launch_spec(&self.config.binary_path, &input, &self.config.env);
-        let launched_with_bypass = spec
-            .args
-            .iter()
-            .any(|a| a == "--allow-dangerously-skip-permissions");
+        let launched_with_bypass = args::launches_with_bypass(&input);
         let transport = self.launcher.launch(spec).await?;
         let session =
             session::ClaudeSession::open(&input, transport, events, launched_with_bypass).await?;

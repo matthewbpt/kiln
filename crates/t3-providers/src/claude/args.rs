@@ -30,6 +30,12 @@ pub fn permission_mode(policy: RuntimePolicy) -> &'static str {
     }
 }
 
+/// Whether a session starts with bypass available (`--allow-dangerously-skip-permissions`);
+/// Claude only allows switching to bypass later when it did.
+pub fn launches_with_bypass(input: &OpenSessionInput) -> bool {
+    permission_mode(input.runtime_policy) == "bypassPermissions"
+}
+
 /// The `--effort` value for a selection: the manifest's pseudo-efforts map to real ones
 /// (`ultracode` → `xhigh`; `ultrathink` and `default` send none).
 pub fn effort(selection: &ModelSelection) -> Option<&str> {
@@ -92,7 +98,7 @@ pub fn cli_args(input: &OpenSessionInput) -> Vec<String> {
     }
     let mode = permission_mode(input.runtime_policy);
     push(&["--permission-mode", mode]);
-    if mode == "bypassPermissions" {
+    if launches_with_bypass(input) {
         push(&["--allow-dangerously-skip-permissions"]);
     }
     push(&["--include-partial-messages"]);
