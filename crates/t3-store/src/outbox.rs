@@ -19,6 +19,7 @@ use serde_json::Value;
 use t3_protocol::ids::{CommandId, ThreadId};
 use t3_protocol::time::Timestamp;
 
+use crate::clock::stamp;
 use crate::db::Store;
 use crate::error::{Result, StoreError};
 
@@ -180,10 +181,6 @@ pub(crate) fn cancel_unsettled(
     Ok(cancelled)
 }
 
-fn stamp(at: chrono::DateTime<chrono::Utc>) -> String {
-    Timestamp::new(at).to_string()
-}
-
 impl Store {
     pub fn enqueue_effect(&self, effect: &NewEffect) -> Result<()> {
         let now = self.now_text();
@@ -196,9 +193,15 @@ impl Store {
         let (now_text, expires) = (stamp(now), stamp(now + lease));
         self.write(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            // A lease that ran out belonged to a worker that vanished: that attempt failed.
+            tx.execute(
+                "UPDATE effect_outbox SET status = 'failed', completed_at = ?1, updated_at = ?1, lease_owner = NULL, lease_expires_at = NULL, last_error = 'lease expired'
+                 WHERE status = 'running' AND lease_expires_at <= ?1 AND attempt_count >= ?2",
+                params![now_text, MAX_ATTEMPTS],
+            )?;
             tx.execute(
                 "UPDATE effect_outbox SET status = 'pending', lease_owner = NULL, lease_expires_at = NULL, updated_at = ?1
-                 WHERE status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?1",
+                 WHERE status = 'running' AND lease_expires_at <= ?1",
                 params![now_text],
             )?;
             let id: Option<String> = tx
@@ -214,7 +217,11 @@ impl Store {
                     |row| row.get(0),
                 )
                 .optional()?;
-            let Some(id) = id else { return Ok(None) };
+            let Some(id) = id else {
+                // Keep the lease releases above even when nothing is claimable.
+                tx.commit()?;
+                return Ok(None);
+            };
             tx.execute(
                 "UPDATE effect_outbox SET status = 'running', attempt_count = attempt_count + 1, lease_owner = ?1, lease_expires_at = ?2, updated_at = ?3 WHERE effect_id = ?4",
                 params![worker, expires, now_text, id],
@@ -229,33 +236,36 @@ impl Store {
         })
     }
 
-    /// Marks a running effect done. `false` if it was not running (e.g. cancelled meanwhile).
-    pub fn succeed_effect(&self, effect_id: &str) -> Result<bool> {
+    /// Marks a claimed effect done. `false` if this claim is no longer current: the effect was
+    /// cancelled, or its lease expired and another worker claimed it (each claim is a new
+    /// attempt, so a stale holder cannot settle the newer claim).
+    pub fn succeed_effect(&self, claimed: &EffectRecord) -> Result<bool> {
         let now = self.now_text();
         self.write(|conn| {
             Ok(conn.execute(
                 "UPDATE effect_outbox SET status = 'succeeded', completed_at = ?1, updated_at = ?1, lease_owner = NULL, lease_expires_at = NULL, last_error = NULL
-                 WHERE effect_id = ?2 AND status = 'running'",
-                params![now, effect_id],
+                 WHERE effect_id = ?2 AND status = 'running' AND attempt_count = ?3",
+                params![now, claimed.effect_id, claimed.attempt_count],
             )? > 0)
         })
     }
 
-    /// Records a failed attempt of a running effect: retry with backoff, or fail it for good.
-    /// `None` if the effect was not running.
+    /// Records a failed attempt of a claimed effect: retry with backoff, or fail it for good.
+    /// `None` if this claim is no longer current (see [`Store::succeed_effect`]).
     pub fn fail_effect_attempt(
         &self,
-        effect_id: &str,
+        claimed: &EffectRecord,
         error: &str,
     ) -> Result<Option<RetryOutcome>> {
+        let effect_id = claimed.effect_id.as_str();
         let now = self.now();
         let now_text = stamp(now);
         self.write(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let attempts: Option<i64> = tx
                 .query_row(
-                    "SELECT attempt_count FROM effect_outbox WHERE effect_id = ?1 AND status = 'running'",
-                    params![effect_id],
+                    "SELECT attempt_count FROM effect_outbox WHERE effect_id = ?1 AND status = 'running' AND attempt_count = ?2",
+                    params![effect_id, claimed.attempt_count],
                     |row| row.get(0),
                 )
                 .optional()?;

@@ -223,3 +223,36 @@ fn shell_replay_is_limited_to_1000_events_and_8_mib() {
         ShellResume::Snapshot
     ));
 }
+
+#[test]
+fn pruning_stops_at_the_first_event_that_is_not_old_enough() {
+    let t = common::open();
+    let (_, events) = common::thread_with_messages(4, 10);
+    // Stamp the fourth event recent while the fifth is old again, as out-of-order ingestion would.
+    let events: Vec<NewEvent> = events
+        .into_iter()
+        .enumerate()
+        .map(|(i, e)| match e {
+            NewEvent::Thread(mut d) if i == 3 => {
+                d.occurred_at = "2026-12-06T12:00:00.000Z".parse().unwrap();
+                NewEvent::Thread(d)
+            }
+            other => other,
+        })
+        .collect();
+    t.store.write_events(events).unwrap();
+    t.clock.advance(Duration::days(7));
+    let report = t.store.prune_events_older_than(Duration::days(1)).unwrap();
+    assert_eq!(
+        report.pruned_through, 3,
+        "sequence 4 is recent, so 5 stays too"
+    );
+    let kept: Vec<u64> = t
+        .store
+        .read_events_after(0, None, None)
+        .unwrap()
+        .iter()
+        .map(|e| e.sequence)
+        .collect();
+    assert_eq!(kept, vec![1, 4, 5]);
+}

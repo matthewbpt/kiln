@@ -426,11 +426,20 @@ fn apply_entity(conn: &Connection, thread_id: &str, body: &EventBody) -> Result<
 fn apply_project_event(conn: &Connection, event: &ProjectEvent) -> Result<()> {
     match &event.body {
         ProjectEventBody::Created(project) | ProjectEventBody::MetaUpdated(project) => {
+            // Only `project.created` brings a deleted project back; an update to a deleted one
+            // changes its stored shell and nothing else.
+            let revive = matches!(event.body, ProjectEventBody::Created(_));
             conn.execute(
                 "INSERT INTO projection_projects (project_id, created_at, deleted_at, payload_json)
                  VALUES (?1, ?2, NULL, ?3)
-                 ON CONFLICT(project_id) DO UPDATE SET payload_json = excluded.payload_json, deleted_at = NULL",
-                params![project.id.as_str(), project.created_at, serde_json::to_string(project)?],
+                 ON CONFLICT(project_id) DO UPDATE SET payload_json = excluded.payload_json,
+                   deleted_at = CASE WHEN ?4 THEN NULL ELSE projection_projects.deleted_at END",
+                params![
+                    project.id.as_str(),
+                    project.created_at,
+                    serde_json::to_string(project)?,
+                    revive
+                ],
             )?;
         }
         ProjectEventBody::Deleted { deleted_at } => {

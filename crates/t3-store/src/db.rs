@@ -18,7 +18,6 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OpenFlags};
-use t3_protocol::time::Timestamp;
 
 use crate::clock::{Clock, SystemClock};
 use crate::error::Result;
@@ -84,7 +83,7 @@ impl Store {
     }
 
     pub(crate) fn now_text(&self) -> String {
-        Timestamp::new(self.now()).to_string()
+        crate::clock::stamp(self.now())
     }
 
     pub(crate) fn write<R>(&self, f: impl FnOnce(&mut Connection) -> Result<R>) -> Result<R> {

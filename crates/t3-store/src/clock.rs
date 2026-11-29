@@ -17,6 +17,11 @@ impl Clock for SystemClock {
     }
 }
 
+/// An instant as the log stores it (ISO-8601, UTC, milliseconds), which sorts as text.
+pub(crate) fn stamp(at: DateTime<Utc>) -> String {
+    t3_protocol::time::Timestamp::new(at).to_string()
+}
+
 /// A clock that only moves when told to.
 #[derive(Debug)]
 pub struct ManualClock(Mutex<DateTime<Utc>>);

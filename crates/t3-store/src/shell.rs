@@ -48,7 +48,7 @@ fn parse_time(text: &str) -> Result<Timestamp> {
         .map_err(|e| StoreError::Corrupt(format!("timestamp {text}: {e}")))
 }
 
-pub(crate) fn derive(conn: &Connection, thread: &AppThread) -> Result<ThreadShell> {
+pub(crate) fn derive(conn: &Connection, thread: AppThread) -> Result<ThreadShell> {
     let id = thread.id.as_str();
     let runs: Vec<Run> = decode_all(payloads(
         conn,
@@ -170,7 +170,7 @@ pub(crate) fn derive(conn: &Connection, thread: &AppThread) -> Result<ThreadShel
         |row| row.get::<_, i64>(0),
     )? as u64;
 
-    let t = thread.clone();
+    let t = thread;
     Ok(ThreadShell {
         created_by: t.created_by,
         creation_source: t.creation_source,
@@ -266,7 +266,7 @@ pub(crate) fn refresh(
         let Some(json) = json else { continue };
         let thread: AppThread = serde_json::from_str(&json)
             .map_err(|e| StoreError::Corrupt(format!("thread {thread_id}: {e}")))?;
-        let shell = derive(conn, &thread)?;
+        let shell = derive(conn, thread)?;
         conn.execute(
             "UPDATE projection_threads SET shell_json = ?1 WHERE thread_id = ?2",
             params![serde_json::to_string(&shell)?, thread_id],

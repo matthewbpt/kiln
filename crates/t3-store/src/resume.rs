@@ -99,7 +99,7 @@ impl Store {
             if count > THREAD_REPLAY_MAX_EVENTS || bytes > THREAD_REPLAY_MAX_BYTES {
                 return Ok(ThreadResume::Snapshot);
             }
-            let mut events: Vec<StoredEvent> = log::read_after(&tx, after, None, Some(thread_id), None)?
+            let mut events: Vec<StoredEvent> = log::read_after(&tx, after, Some(thread_id), None)?
                 .into_iter()
                 .filter_map(LoggedEvent::into_stored)
                 .collect();
@@ -147,14 +147,15 @@ impl Store {
                 return Ok(ShellResume::Snapshot);
             }
             Ok(ShellResume::Replay(log::read_after(
-                &tx, after, None, None, None,
+                &tx, after, None, None,
             )?))
         })
     }
 
-    /// Deletes events older than `age`, keeping projections and receipts.
+    /// Deletes events older than `age`, keeping projections and receipts (a receipt replayed
+    /// after its events were pruned returns fewer events, or none).
     ///
-    /// Publishes `pruned_through` (the newest sequence at or below the cutoff) before deleting,
+    /// Publishes `pruned_through` (the end of the log's all-older prefix) before deleting,
     /// in the same transaction. Never deleted: creation events, and the newest event of each
     /// stream (it keeps `stream_version` and the sequence high-water mark). Upstream also keeps
     /// `run.updated` rows with status `running`; we don't yet.
@@ -163,14 +164,20 @@ impl Store {
         let cutoff = t3_protocol::time::Timestamp::new(self.now() - age).to_string();
         self.write(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let through: Option<i64> = tx.query_row(
-                "SELECT MAX(sequence) FROM orchestration_events WHERE occurred_at < ?1",
+            // Only the prefix of the log that is entirely older than the cutoff goes: an event
+            // stamped out of order (provider ingestion) must not drag newer ones with it.
+            let first_recent: Option<i64> = tx.query_row(
+                "SELECT MIN(sequence) FROM orchestration_events WHERE occurred_at >= ?1",
                 params![cutoff],
                 |row| row.get(0),
             )?;
-            let Some(through) = through else {
-                return Ok(PruneReport { deleted: 0, pruned_through: pruned_through(&tx)? });
+            let through = match first_recent {
+                Some(first) => first - 1,
+                None => log::head(&tx)? as i64,
             };
+            if through <= pruned_through(&tx)? as i64 {
+                return Ok(PruneReport { deleted: 0, pruned_through: pruned_through(&tx)? });
+            }
             tx.execute(
                 "INSERT INTO projection_metadata (name, last_sequence, updated_at) VALUES (?1, ?2, ?3)
                  ON CONFLICT(name) DO UPDATE SET last_sequence = MAX(last_sequence, excluded.last_sequence), updated_at = excluded.updated_at",

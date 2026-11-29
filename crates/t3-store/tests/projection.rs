@@ -154,6 +154,16 @@ fn projects_share_the_sequence_and_show_in_shells() {
         .write_events(vec![project_event("e3", "", "deleted")])
         .unwrap();
     assert!(t.store.shell_snapshot().unwrap().projects.is_empty());
+
+    // An update does not undelete; only `project.created` does.
+    t.store
+        .write_events(vec![project_event("e4", "Late edit", "updated")])
+        .unwrap();
+    assert!(t.store.shell_snapshot().unwrap().projects.is_empty());
+    t.store
+        .write_events(vec![project_event("e5", "Back", "created")])
+        .unwrap();
+    assert_eq!(t.store.shell_snapshot().unwrap().projects[0].title, "Back");
 }
 
 #[test]

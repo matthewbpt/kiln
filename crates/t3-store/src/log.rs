@@ -207,18 +207,16 @@ pub(crate) fn events_for_command(
 pub(crate) fn read_after(
     conn: &Connection,
     after: u64,
-    through: Option<u64>,
     thread: Option<&ThreadId>,
     limit: Option<usize>,
 ) -> Result<Vec<LoggedEvent>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT {COLUMNS} FROM orchestration_events
-         WHERE sequence > ?1 AND sequence <= ?2 AND (?3 IS NULL OR (aggregate_kind = 'thread' AND stream_id = ?3))
-         ORDER BY sequence LIMIT ?4"
+         WHERE sequence > ?1 AND (?2 IS NULL OR (aggregate_kind = 'thread' AND stream_id = ?2))
+         ORDER BY sequence LIMIT ?3"
     ))?;
     let mut rows = stmt.query(params![
         after as i64,
-        through.map_or(i64::MAX, |t| t as i64),
         thread.map(ThreadId::as_str),
         limit.map_or(-1, |l| l as i64),
     ])?;
@@ -242,6 +240,6 @@ impl Store {
         thread: Option<&ThreadId>,
         limit: Option<usize>,
     ) -> Result<Vec<LoggedEvent>> {
-        self.read(|conn| read_after(conn, after, None, thread, limit))
+        self.read(|conn| read_after(conn, after, thread, limit))
     }
 }

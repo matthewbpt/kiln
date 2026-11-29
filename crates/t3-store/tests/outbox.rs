@@ -69,8 +69,8 @@ fn effects_commit_with_their_events_and_claim_in_fifo_order_per_thread() {
     assert_eq!(second.effect_id, "b1");
     assert!(t.store.claim_next_effect("w3", lease()).unwrap().is_none());
 
-    assert!(t.store.succeed_effect("a1").unwrap());
-    assert!(!t.store.succeed_effect("a1").unwrap(), "already settled");
+    assert!(t.store.succeed_effect(&first).unwrap());
+    assert!(!t.store.succeed_effect(&first).unwrap(), "already settled");
     let third = t.store.claim_next_effect("w1", lease()).unwrap().unwrap();
     assert_eq!(third.effect_id, "a2");
     assert_eq!(
@@ -91,11 +91,7 @@ fn a_failed_attempt_backs_off_and_blocks_its_lane() {
     }
     let start = Clock::now(&*t.clock);
     let a1 = t.store.claim_next_effect("w", lease()).unwrap().unwrap();
-    let outcome = t
-        .store
-        .fail_effect_attempt(&a1.effect_id, "boom")
-        .unwrap()
-        .unwrap();
+    let outcome = t.store.fail_effect_attempt(&a1, "boom").unwrap().unwrap();
     let RetryOutcome::Retrying { available_at } = outcome else {
         panic!("{outcome:?}")
     };
@@ -135,6 +131,7 @@ fn an_effect_fails_for_good_after_five_attempts() {
         .enqueue_effect(&effect("a2", "a", "checkpoint.capture"))
         .unwrap();
     let mut delays = Vec::new();
+    let mut last = None;
     for attempt in 1..=MAX_ATTEMPTS {
         t.clock.advance(Duration::minutes(1));
         let claimed = t.store.claim_next_effect("w", lease()).unwrap().unwrap();
@@ -144,7 +141,7 @@ fn an_effect_fails_for_good_after_five_attempts() {
         );
         match t
             .store
-            .fail_effect_attempt("a1", &format!("try {attempt}"))
+            .fail_effect_attempt(&claimed, &format!("try {attempt}"))
             .unwrap()
             .unwrap()
         {
@@ -153,6 +150,7 @@ fn an_effect_fails_for_good_after_five_attempts() {
             }
             RetryOutcome::Failed => assert_eq!(attempt, MAX_ATTEMPTS),
         }
+        last = Some(claimed);
     }
     assert_eq!(delays, vec![100, 200, 400, 800]);
     let failed = t.store.effect("a1").unwrap().unwrap();
@@ -168,7 +166,10 @@ fn an_effect_fails_for_good_after_five_attempts() {
         "a2"
     );
     assert!(
-        t.store.fail_effect_attempt("a1", "late").unwrap().is_none(),
+        t.store
+            .fail_effect_attempt(&last.unwrap(), "late")
+            .unwrap()
+            .is_none(),
         "not running any more"
     );
 }
@@ -184,8 +185,8 @@ fn cancelling_a_threads_unsettled_effects() {
     ] {
         t.store.enqueue_effect(&e).unwrap();
     }
-    t.store.claim_next_effect("w", lease()).unwrap();
-    t.store.succeed_effect("a1").unwrap();
+    let a1 = t.store.claim_next_effect("w", lease()).unwrap().unwrap();
+    t.store.succeed_effect(&a1).unwrap();
 
     let only = ["thread-title.generate".to_owned()];
     assert_eq!(
@@ -287,4 +288,52 @@ fn an_expired_lease_is_released_by_the_next_claim() {
     t.clock.advance(Duration::seconds(31));
     let again = t.store.claim_next_effect("w", lease()).unwrap().unwrap();
     assert_eq!((again.effect_id.as_str(), again.attempt_count), ("a1", 2));
+}
+
+#[test]
+fn a_worker_whose_lease_expired_cannot_settle_the_newer_claim() {
+    let t = common::open();
+    t.store
+        .enqueue_effect(&effect("a1", "a", "checkpoint.capture"))
+        .unwrap();
+    let stale = t
+        .store
+        .claim_next_effect("slow", Duration::seconds(30))
+        .unwrap()
+        .unwrap();
+    t.clock.advance(Duration::seconds(31));
+    let fresh = t.store.claim_next_effect("fast", lease()).unwrap().unwrap();
+    assert_eq!(fresh.attempt_count, 2);
+
+    assert!(!t.store.succeed_effect(&stale).unwrap());
+    assert!(
+        t.store
+            .fail_effect_attempt(&stale, "late")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        t.store.effect("a1").unwrap().unwrap().status,
+        EffectStatus::Running
+    );
+    assert!(t.store.succeed_effect(&fresh).unwrap());
+}
+
+#[test]
+fn lease_expiry_counts_towards_the_attempt_cap() {
+    let t = common::open();
+    t.store
+        .enqueue_effect(&effect("a1", "a", "checkpoint.capture"))
+        .unwrap();
+    for _ in 0..MAX_ATTEMPTS {
+        t.store
+            .claim_next_effect("crashy", Duration::seconds(1))
+            .unwrap()
+            .unwrap();
+        t.clock.advance(Duration::seconds(2));
+    }
+    assert!(t.store.claim_next_effect("w", lease()).unwrap().is_none());
+    let effect = t.store.effect("a1").unwrap().unwrap();
+    assert_eq!(effect.status, EffectStatus::Failed);
+    assert_eq!(effect.attempt_count, MAX_ATTEMPTS);
 }
