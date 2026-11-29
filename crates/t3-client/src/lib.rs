@@ -6,4 +6,5 @@ mod http;
 pub mod observable;
 pub mod pairing;
 pub mod session;
+pub mod supervisor;
 pub mod ws;
