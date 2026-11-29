@@ -9,3 +9,6 @@ ghostty-vt.workspace = true
 portable-pty.workspace = true
 async-channel.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+async-channel.workspace = true

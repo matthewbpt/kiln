@@ -10,11 +10,13 @@
 //! blocking reader and a writer), so a stalled program never blocks the UI.
 
 mod input;
+mod pty;
 mod snapshot;
 mod terminal;
 mod theme;
 
 pub use input::{Key, KeyEvent, Modifiers};
+pub use pty::{ExitStatus, Output, OutputReceiver, SpawnOptions};
 pub use snapshot::{Attrs, Cell, CellWidth, Cursor, CursorShape, Row, Scroll, Snapshot, Underline};
 pub use terminal::{Point, Size, Terminal, TerminalEvent};
 pub use theme::{Rgb, Theme};
@@ -25,6 +27,9 @@ pub enum Error {
     /// libghostty-vt reported an error.
     #[error("libghostty-vt: {0}")]
     Vt(#[from] ghostty_vt::Error),
+    /// Opening the PTY or spawning the child failed.
+    #[error("pty: {0}")]
+    Pty(#[source] Box<dyn std::error::Error + Send + Sync>),
 }
 
 /// Result alias for this crate.

@@ -270,7 +270,10 @@ impl SnapshotBuilder {
                         selected: cell.is_selected()?,
                     });
                 }
-                cells.resize_with(cols as usize, Cell::default);
+                cells.resize_with(cols as usize, || Cell {
+                    fg: default_fg.into(),
+                    ..Cell::default()
+                });
                 out.rows[y] = Arc::new(Row {
                     generation: self.next_generation,
                     cells,
@@ -280,7 +283,6 @@ impl SnapshotBuilder {
             }
             y += 1;
         }
-        drop(iter);
         snap.clean()?;
         extra(out);
         Ok(&self.snapshot)

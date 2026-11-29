@@ -9,7 +9,10 @@ use ghostty_vt::{
     terminal::{Mode, Point as VtPoint, PointCoordinate, PointSpace, ScrollViewport},
 };
 
-use crate::{KeyEvent, Result, Scroll, Snapshot, Theme, input, snapshot::SnapshotBuilder};
+use crate::{
+    ExitStatus, KeyEvent, Output, OutputReceiver, Result, Scroll, Snapshot, SpawnOptions, Theme,
+    input, pty::Pty, snapshot::SnapshotBuilder,
+};
 
 /// Something the UI may want to react to, produced by [`Terminal::feed`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,6 +23,8 @@ pub enum TerminalEvent {
     CwdChanged(String),
     /// BEL.
     Bell,
+    /// The child process exited.
+    Exited(ExitStatus),
 }
 
 /// A cell position in the viewport (what the user sees), 0-based.
@@ -54,6 +59,8 @@ pub struct Terminal {
     anchor: Option<PointCoordinate>,
     title: String,
     cwd: Option<String>,
+    pty: Option<Pty>,
+    exit: Option<ExitStatus>,
 }
 
 impl Terminal {
@@ -75,7 +82,60 @@ impl Terminal {
             anchor: None,
             title: String::new(),
             cwd: None,
+            pty: None,
+            exit: None,
         })
+    }
+
+    /// Spawn a program in a new PTY. Drain the receiver (from any thread or
+    /// executor) and pass each message to [`Self::handle`] on the thread that
+    /// owns this terminal. Dropping the terminal kills the child.
+    pub fn spawn(opts: SpawnOptions) -> Result<(Self, OutputReceiver)> {
+        let mut term = Self::new(opts.size, opts.theme)?;
+        let (pty, rx) = Pty::spawn(&opts)?;
+        term.pty = Some(pty);
+        Ok((term, rx))
+    }
+
+    /// Apply one message from the PTY threads.
+    pub fn handle(&mut self, output: Output) -> Vec<TerminalEvent> {
+        match output {
+            Output::Data(bytes) => self.feed(&bytes),
+            Output::Exited(status) => {
+                self.exit = Some(status.clone());
+                vec![TerminalEvent::Exited(status)]
+            }
+        }
+    }
+
+    /// How the child exited, once [`Self::handle`] has seen it.
+    pub fn exit_status(&self) -> Option<&ExitStatus> {
+        self.exit.as_ref()
+    }
+
+    /// Write raw bytes to the child (no-op when headless or exited).
+    pub fn write(&self, bytes: &[u8]) {
+        if self.exit.is_none()
+            && let Some(pty) = &self.pty
+        {
+            pty.write(bytes);
+        }
+    }
+
+    /// Encode and send a key press; snaps the viewport back to the live screen.
+    pub fn send_key(&mut self, event: &KeyEvent) {
+        let bytes = self.encode_key(event);
+        if !bytes.is_empty() {
+            self.scroll_to_bottom();
+            self.write(&bytes);
+        }
+    }
+
+    /// Encode and send pasted text (see [`Self::encode_paste`]).
+    pub fn paste(&mut self, text: &str) {
+        let bytes = self.encode_paste(text);
+        self.scroll_to_bottom();
+        self.write(&bytes);
     }
 
     /// Feed program output (VT bytes) into the terminal.
@@ -95,6 +155,8 @@ impl Terminal {
                     out.push(TerminalEvent::CwdChanged(path));
                 }
                 VtEvent::Bell => out.push(TerminalEvent::Bell),
+                // Query replies (DA, DSR, ...) go straight back to the program.
+                VtEvent::PtyWrite(reply) => self.write(&reply),
                 _ => {}
             }
         }
@@ -197,6 +259,9 @@ impl Terminal {
         }
         let (cw, ch) = cell_px.unwrap_or((0, 0));
         let _ = self.vt.resize(size.cols, size.rows, cw, ch);
+        if let Some(pty) = &self.pty {
+            pty.resize(size, cell_px);
+        }
     }
 
     /// Scroll the viewport by `delta` rows (negative = up, into history).
