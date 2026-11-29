@@ -4,5 +4,6 @@
 pub mod error;
 mod git;
 pub mod identity;
+pub mod worktree;
 
 pub use error::{GitError, Result};

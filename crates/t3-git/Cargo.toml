@@ -20,5 +20,7 @@ percent-encoding = "2"
 rand = "0.9"
 
 [dev-dependencies]
+hex = "0.4"
+sha2 = "0.10"
 tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
