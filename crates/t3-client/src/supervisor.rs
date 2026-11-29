@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::FutureExt;
 use t3_protocol::server_config::ServerConfig;
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
@@ -158,6 +159,10 @@ impl Supervisor {
 
 impl Drop for Supervisor {
     fn drop(&mut self) {
+        // Aborting the task alone would leave the socket (and its config stream) open.
+        if let Some(session) = self.session.borrow().as_ref() {
+            session.close();
+        }
         self.task.abort();
     }
 }
@@ -237,6 +242,8 @@ async fn run(mut run: Run) {
                     error: error.to_string(),
                 });
                 failures = 0;
+                // A wake sent before this failure is stale: it must not skip the wait.
+                let _ = run.control.wake.notified().now_or_never();
                 // Only new credentials or an explicit retry can help.
                 let mut record_changed = run.record.clone();
                 tokio::select! {

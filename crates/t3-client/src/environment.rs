@@ -34,6 +34,8 @@ pub enum MutationError {
     /// The server failed the request with a defect (unknown method, bad payload).
     #[error("server defect: {0}")]
     Defect(Value),
+    #[error("the request was interrupted")]
+    Interrupted,
     #[error("could not decode the server's answer: {0}")]
     Decode(String),
 }
@@ -49,7 +51,7 @@ impl From<RpcError> for MutationError {
                 error,
             },
             RpcError::Die(defect) => MutationError::Defect(defect),
-            RpcError::Interrupted => MutationError::Defect(Value::String("interrupted".into())),
+            RpcError::Interrupted => MutationError::Interrupted,
             RpcError::Disconnected(reason) => MutationError::Disconnected(reason),
         }
     }
@@ -194,5 +196,6 @@ impl EnvironmentClient {
 impl Drop for EnvironmentClient {
     fn drop(&mut self) {
         self.shell_task.abort();
+        self.supervisor.stop();
     }
 }

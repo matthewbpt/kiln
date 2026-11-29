@@ -227,6 +227,7 @@ pub async fn establish(
     // Keep consuming the config stream: that is what acks its chunks, and a later snapshot (the
     // server re-sending its config) replaces ours.
     let sink = config.clone();
+    let watched = session.clone();
     tokio::spawn(async move {
         while let Some(item) = stream.next().await {
             let Ok(item) = item else { break };
@@ -236,9 +237,17 @@ pub async fn establish(
                     ..
                 }) => sink.set(Some(*config)),
                 Ok(_) => {}
-                Err(error) => tracing::warn!(%error, "undecodable server config update"),
+                Err(error) => {
+                    // The TS client drops the session on an undecodable update and reconnects.
+                    tracing::warn!(%error, "undecodable server config update; reconnecting");
+                    watched.close();
+                    return;
+                }
             }
         }
+        // The stream ended while the session may still be up: reconnect rather than serve
+        // a config that will never update. (A no-op when the session is already closed.)
+        watched.close();
     });
     Ok(Connection {
         session,

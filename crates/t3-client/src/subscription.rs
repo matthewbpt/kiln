@@ -139,14 +139,12 @@ pub(crate) fn spawn<P: Projection>(
             if let Some(error) = &failure {
                 tracing::warn!(tag = P::TAG, %error, "stream ended");
             }
-            if restart_from_scratch {
-                continue;
-            }
             if session.is_closed() {
                 // Reconnect: the loop head waits for the supervisor's next session.
                 continue;
             }
-            // The server ended or refused the stream on a healthy session: retry slowly.
+            // The server ended or refused the stream (or cannot resume it) on a healthy session:
+            // retry slowly, so a server that always answers `snapshot-required` cannot spin us.
             tokio::time::sleep(retry).await;
             retry = (retry * 2).min(RETRY_MAX);
         }

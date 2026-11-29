@@ -7760,7 +7760,6 @@ dependencies = [
  "tokio-tungstenite 0.30.0",
  "tracing",
  "url",
- "uuid",
 ]
 
 [[package]]
