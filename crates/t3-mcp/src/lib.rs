@@ -24,6 +24,7 @@ mod delegate;
 pub mod error;
 pub mod fake;
 pub mod input;
+mod schema_errors;
 pub mod server;
 pub mod tokens;
 pub mod tools;

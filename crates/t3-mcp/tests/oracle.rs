@@ -9,6 +9,20 @@
 //! ```
 //!
 //! The oracle's caller is an outside client (no thread), so ours signs in as one too.
+//!
+//! An outside client is not shown the tools that act as the calling thread (`delegate_task`,
+//! `task_status`, `task_cancel`, `create_threads`, `t3_worktree_*`), and a thread token cannot be
+//! minted from outside the server. To diff those definitions too, run a second oracle whose
+//! bundle is patched to show every tool to every caller, and point `T3_ORACLE_ALL_URL` /
+//! `T3_ORACLE_ALL_TOKEN` at it (the patched test skips itself when they are unset):
+//!
+//! ```sh
+//! npx @electron/asar extract '/Applications/T3 Code (Beta).app/Contents/Resources/app.asar' "$APP"
+//! # in $APP/apps/server/dist/runtimeLayer-*.mjs make `hiddenFromOutsideClients` and
+//! # `hiddenWithoutBackgroundWait` return true
+//! ELECTRON_RUN_AS_NODE=1 '/Applications/T3 Code (Beta).app/Contents/MacOS/T3 Code (Beta)' \
+//!   "$APP/apps/server/dist/bin.mjs" serve --base-dir "$REF2" --port 3792 --no-browser
+//! ```
 
 mod support;
 
@@ -286,5 +300,110 @@ async fn http_level_replies_match_the_real_server() {
         )
         .await;
         assert_eq!(got, want, "{method} {headers:?} authed={authed}");
+    }
+}
+
+/// Our tools/list for an agent running in a thread, against an oracle that lists every tool.
+#[tokio::test]
+#[ignore = "needs a patched `t3 serve` oracle (see the module docs)"]
+async fn thread_only_tool_definitions_match_the_real_server() {
+    let (Ok(url), Ok(token)) = (
+        std::env::var("T3_ORACLE_ALL_URL"),
+        std::env::var("T3_ORACLE_ALL_TOKEN"),
+    ) else {
+        eprintln!("T3_ORACLE_ALL_URL / T3_ORACLE_ALL_TOKEN unset: skipped");
+        return;
+    };
+    let theirs = Endpoint::start(url, token).await;
+    let h = Harness::start().await;
+    let ours = Endpoint::start(h.url(), h.token()).await;
+
+    let list =
+        |reply: Reply| -> Vec<Value> { reply.body["result"]["tools"].as_array().unwrap().clone() };
+    let theirs = list(theirs.rpc("tools/list", json!({})).await);
+    let ours = list(ours.rpc("tools/list", json!({})).await);
+
+    let mut last_index = 0;
+    for tool in &ours {
+        let name = tool["name"].as_str().unwrap();
+        let (index, upstream) = theirs
+            .iter()
+            .enumerate()
+            .find(|(_, t)| t["name"] == name)
+            .unwrap_or_else(|| panic!("{name} is not advertised upstream"));
+        assert_eq!(tool, upstream, "{name} differs from upstream");
+        assert!(
+            index >= last_index,
+            "{name} is listed out of upstream's order"
+        );
+        last_index = index;
+    }
+    for name in [
+        "delegate_task",
+        "task_status",
+        "task_cancel",
+        "create_threads",
+        "t3_worktree_handoff",
+        "t3_worktree_status",
+        "t3_thread_organize",
+        "t3_thread_update",
+    ] {
+        assert!(
+            ours.iter().any(|t| t["name"] == name),
+            "{name} is not served"
+        );
+    }
+}
+
+/// Malformed calls to the thread-only tools are answered identically (they fail before the
+/// credential check upstream, so an outside caller sees the same `-32602`s).
+#[tokio::test]
+#[ignore = "needs a patched `t3 serve` oracle (see the module docs)"]
+async fn malformed_thread_tool_calls_are_refused_like_the_real_server() {
+    let (Ok(url), Ok(token)) = (
+        std::env::var("T3_ORACLE_ALL_URL"),
+        std::env::var("T3_ORACLE_ALL_TOKEN"),
+    ) else {
+        eprintln!("T3_ORACLE_ALL_URL / T3_ORACLE_ALL_TOKEN unset: skipped");
+        return;
+    };
+    let theirs = Endpoint::start(url, token).await;
+    let h = Harness::start().await;
+    let ours = Endpoint::start(h.url(), h.token()).await;
+    for (tool, arguments) in [
+        ("delegate_task", json!({})),
+        ("delegate_task", json!({"task": "x", "role": "boss"})),
+        ("delegate_task", json!({"task": "x", "bogus": 1})),
+        ("delegate_task", json!({"task": "x", "mode": "later"})),
+        ("delegate_task", json!({"task": 5})),
+        ("delegate_task", json!({"task": "x", "timeoutMs": "a"})),
+        (
+            "delegate_task",
+            json!({"task": "x", "target": {"model": 3}}),
+        ),
+        (
+            "delegate_task",
+            json!({"task": "x", "mode": "later", "role": "boss"}),
+        ),
+        (
+            "task_cancel",
+            json!({"taskId": "a", "reason": "z".repeat(2001)}),
+        ),
+        ("create_threads", json!({"threads": vec![json!({}); 21]})),
+        ("task_status", json!({})),
+        ("task_cancel", json!({})),
+        ("create_threads", json!({"threads": []})),
+        ("t3_worktree_handoff", json!({})),
+        ("t3_thread_organize", json!({"action": "explode"})),
+        ("t3_thread_update", json!({"action": "rename"})),
+        (
+            "t3_thread_update",
+            json!({"action": "regenerate_title", "title": "x"}),
+        ),
+    ] {
+        let params = json!({"name": tool, "arguments": arguments});
+        let want = theirs.rpc("tools/call", params.clone()).await;
+        let got = ours.rpc("tools/call", params.clone()).await;
+        assert_eq!(got, want, "{params}");
     }
 }

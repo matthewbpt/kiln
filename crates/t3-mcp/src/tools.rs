@@ -16,6 +16,7 @@ use crate::caller::{CallerContext, Capability, Modes};
 use crate::delegate;
 use crate::error::McpFailure;
 use crate::input::*;
+use crate::schema_errors;
 
 const DEFINITIONS: &str = include_str!("definitions.json");
 
@@ -298,20 +299,12 @@ impl Tool {
             )));
         }
         let arguments_value = Value::Object(arguments.clone());
-        if let Some(error) = self.validator.iter_errors(&arguments_value).next() {
-            let path = error.instance_path().to_string();
-            let location = path
-                .trim_start_matches('/')
-                .split('/')
-                .filter(|s| !s.is_empty())
-                .map(|s| format!("\"{s}\""))
-                .collect::<Vec<_>>()
-                .join("][");
-            return Err(invalid(if location.is_empty() {
-                error.to_string()
-            } else {
-                format!("{error}\n  at [{location}]")
-            }));
+        if let Some(reason) = schema_errors::describe(
+            &self.validator,
+            &self.definition["inputSchema"],
+            &arguments_value,
+        ) {
+            return Err(invalid(reason));
         }
         // `environmentId` is routing. The handler never sees it, so it cannot leak into what
         // it writes. Another environment needs peer links, which this server does not serve.
@@ -435,17 +428,17 @@ impl Tool {
                 let input: ThreadOrganizeInput = parse(arguments)?;
                 if input.action == OrganizeAction::Snooze && input.snoozed_until.is_none() {
                     return Ok(Err(McpFailure::invalid_request(
-                        "`snooze` needs `snoozedUntil`.",
+                        "snooze requires snoozedUntil.",
                     )));
                 }
                 api.thread_organize(caller, input).await
             }
             ToolId::ThreadUpdate => {
                 let input: ThreadUpdateInput = parse(arguments)?;
-                if input.action == UpdateAction::Rename
-                    && input.title.as_deref().is_none_or(|t| t.trim().is_empty())
-                {
-                    return Ok(Err(McpFailure::invalid_request("`rename` needs `title`.")));
+                if (input.action == UpdateAction::Rename) != input.title.is_some() {
+                    return Err(
+                        "rename requires title; regenerate_title does not accept one.".into(),
+                    );
                 }
                 api.thread_update(caller, input).await
             }

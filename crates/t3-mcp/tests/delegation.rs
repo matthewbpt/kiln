@@ -536,7 +536,7 @@ async fn organize_and_update_default_to_the_calling_thread_and_check_their_argum
         .await;
     let declared = failure(&body);
     assert_eq!(declared["code"], "invalid_request");
-    assert_eq!(declared["message"], "`snooze` needs `snoozedUntil`.");
+    assert_eq!(declared["message"], "snooze requires snoozedUntil.");
 
     let body = h
         .call(
@@ -547,15 +547,19 @@ async fn organize_and_update_default_to_the_calling_thread_and_check_their_argum
         )
         .await;
     assert_eq!(structured(&body)["title"], "Better title");
-    let body = h
-        .call(
-            &token,
-            &session,
-            "t3_thread_update",
-            json!({"action": "rename"}),
-        )
-        .await;
-    assert_eq!(failure(&body)["code"], "invalid_request");
+    for arguments in [
+        json!({"action": "rename"}),
+        json!({"action": "regenerate_title", "title": "x"}),
+    ] {
+        let message = invalid_params(
+            &h.call(&token, &session, "t3_thread_update", arguments)
+                .await,
+        );
+        assert_eq!(
+            message,
+            "Invalid parameters for tool 't3_thread_update': rename requires title; regenerate_title does not accept one."
+        );
+    }
     let message = invalid_params(
         &h.call(
             &token,
