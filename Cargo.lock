@@ -1745,6 +1745,8 @@ dependencies = [
  "jsonschema",
  "serde",
  "serde_json",
+ "serde_urlencoded",
+ "url",
 ]
 
 [[package]]
