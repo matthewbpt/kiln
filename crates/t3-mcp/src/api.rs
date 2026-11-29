@@ -148,6 +148,22 @@ pub trait T3Api: Send + Sync + 'static {
         Err(unsupported("Organizing threads"))
     }
 
+    /// The calling thread's title, sent with calls forwarded to a linked environment
+    /// (`T3-Sender-Thread`) so the peer can name where a message came from.
+    async fn thread_title(&self, _caller: &CallerContext) -> Option<String> {
+        None
+    }
+
+    /// `t3_environment_link`: puts a card in the calling thread asking the user to link another
+    /// machine. Returns `{status:"pending", turnItemId}`; the outcome arrives as a message.
+    async fn environment_link(
+        &self,
+        _caller: &CallerContext,
+        _input: EnvironmentLinkInput,
+    ) -> ToolResult {
+        Err(unsupported("Asking the user to link an environment"))
+    }
+
     /// Renames a thread or regenerates its title.
     async fn thread_update(
         &self,

@@ -26,6 +26,18 @@ pub struct ProjectListInput {
     pub limit: Option<u64>,
 }
 
+/// `t3_environment_link`. Here `environmentId` is the machine to link, not routing.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentLinkInput {
+    pub environment_id: Option<String>,
+    pub url: Option<String>,
+    pub hint: Option<String>,
+    pub reason: Option<String>,
+    pub requested_access: Option<t3_protocol::peer::McpClientAccess>,
+    pub client_request_id: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectReadInput {

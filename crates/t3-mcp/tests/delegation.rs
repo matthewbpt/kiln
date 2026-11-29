@@ -227,6 +227,9 @@ async fn the_task_tools_act_as_the_calling_thread() {
     let outside = t3_mcp::CallerContext {
         environment_id: ENVIRONMENT_ID.into(),
         thread: None,
+        client: None,
+        link_origin: None,
+        links_enabled: false,
         limits: Modes::FULL,
         capabilities: t3_mcp::Capability::defaults(),
         request_namespace: "n".into(),

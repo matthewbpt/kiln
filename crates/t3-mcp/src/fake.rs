@@ -6,12 +6,13 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use t3_protocol::ids::{NodeId, ProjectId, ThreadId};
-use t3_protocol::orchestration::CompletionWake;
+use t3_protocol::orchestration::{CompletionWake, LinkOrigin};
 
 use crate::access::assert_target_within_limits;
 use crate::api::{T3Api, ToolResult};
 use crate::caller::{CallerContext, Modes};
 use crate::error::McpFailure;
+use crate::fence::assert_same_link;
 use crate::input::*;
 
 /// One call the fake received.
@@ -46,6 +47,8 @@ pub struct FakeTask {
 }
 
 struct State {
+    /// The link that started a thread, when one did (`linkOrigin`).
+    link_origins: std::collections::HashMap<ThreadId, LinkOrigin>,
     tasks: Vec<FakeTask>,
     calls: Vec<Call>,
     threads: Vec<FakeThread>,
@@ -63,6 +66,7 @@ impl FakeT3Api {
         FakeT3Api {
             environment_id: environment_id.into(),
             state: Mutex::new(State {
+                link_origins: Default::default(),
                 tasks: Vec::new(),
                 calls: Vec::new(),
                 threads: Vec::new(),
@@ -74,6 +78,35 @@ impl FakeT3Api {
 
     pub fn add_thread(&self, thread: FakeThread) {
         self.state.lock().unwrap().threads.push(thread);
+    }
+
+    /// The thread was started through a peer link.
+    pub fn set_link_origin(&self, thread: &str, origin: LinkOrigin) {
+        self.state
+            .lock()
+            .unwrap()
+            .link_origins
+            .insert(thread.into(), origin);
+    }
+
+    /// The `linkOrigin` a thread was stamped with.
+    pub fn link_origin(&self, thread: &str) -> Option<LinkOrigin> {
+        self.state
+            .lock()
+            .unwrap()
+            .link_origins
+            .get(&ThreadId::from(thread))
+            .cloned()
+    }
+
+    /// Refuses a fenced caller's change to a thread its link did not start.
+    fn assert_same_link(
+        &self,
+        caller: &CallerContext,
+        target: &ThreadId,
+    ) -> Result<(), McpFailure> {
+        let state = self.state.lock().unwrap();
+        assert_same_link(caller, state.link_origins.get(target))
     }
 
     /// The next call, whichever tool, fails with `failure`.
@@ -332,6 +365,9 @@ impl T3Api for FakeT3Api {
         let mut state = self.state.lock().unwrap();
         state.launched += 1;
         let id = ThreadId::new(format!("mcp:launch:{}", state.launched));
+        if let Some(origin) = caller.link_origin() {
+            state.link_origins.insert(id.clone(), origin);
+        }
         state.threads.push(FakeThread {
             id: id.clone(),
             project_id: project.clone(),
@@ -353,6 +389,7 @@ impl T3Api for FakeT3Api {
         self.record("t3_thread_send", caller, &input, None)?;
         let target = self.thread(&input.thread_id)?;
         assert_target_within_limits(caller.limits, &target.id, target.modes)?;
+        self.assert_same_link(caller, &target.id)?;
         Ok(json!({
             "threadId": target.id, "link": null, "messageId": "msg-1", "runId": "run-1",
             "taskId": null, "status": "starting", "delivery": "started",
@@ -514,6 +551,11 @@ impl T3Api for FakeT3Api {
         }))
     }
 
+    async fn thread_title(&self, caller: &CallerContext) -> Option<String> {
+        let id = &caller.thread.as_ref()?.thread_id;
+        self.thread(id).ok().map(|t| t.title)
+    }
+
     async fn thread_organize(
         &self,
         caller: &CallerContext,
@@ -523,6 +565,7 @@ impl T3Api for FakeT3Api {
         let id = self.target_thread(caller, input.thread_id.as_ref())?;
         let target = self.thread(&id)?;
         assert_target_within_limits(caller.limits, &target.id, target.modes)?;
+        self.assert_same_link(caller, &target.id)?;
         Ok(json!({"commandId": "cmd-organize", "sequence": 1}))
     }
 
@@ -531,6 +574,7 @@ impl T3Api for FakeT3Api {
         let id = self.target_thread(caller, input.thread_id.as_ref())?;
         let target = self.thread(&id)?;
         assert_target_within_limits(caller.limits, &target.id, target.modes)?;
+        self.assert_same_link(caller, &target.id)?;
         Ok(json!({
             "threadId": id, "action": input.action, "commandId": "cmd-update", "sequence": 1,
             "title": input.title.unwrap_or(target.title),

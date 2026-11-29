@@ -13,6 +13,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 use t3_protocol::ids::{EnvironmentId, ThreadId};
+use t3_protocol::orchestration::LinkOrigin;
 
 use crate::caller::{CallerContext, Capability, Modes, ThreadCaller};
 use crate::clock::{Clock, SystemClock};
@@ -28,6 +29,8 @@ pub struct TokenGrant {
     /// The broadest modes this agent may act at (its thread's modes when the token is minted).
     pub limits: Modes,
     pub capabilities: BTreeSet<Capability>,
+    /// The link that started the thread, when one did: the agent is fenced by it too.
+    pub link_origin: Option<LinkOrigin>,
 }
 
 impl TokenGrant {
@@ -42,7 +45,14 @@ impl TokenGrant {
             thread,
             limits,
             capabilities: Capability::defaults(),
+            link_origin: None,
         }
+    }
+
+    /// The thread was started by a peer link; its agent stays within that link's fence.
+    pub fn with_link_origin(mut self, origin: LinkOrigin) -> Self {
+        self.link_origin = Some(origin);
+        self
     }
 
     pub fn with_capability(mut self, capability: Capability) -> Self {
@@ -105,6 +115,9 @@ impl McpTokens {
         let context = CallerContext {
             environment_id: grant.environment_id,
             thread: Some(grant.thread),
+            client: None,
+            link_origin: grant.link_origin,
+            links_enabled: false,
             limits: grant.limits,
             capabilities: grant.capabilities,
             request_namespace: provider_session_id.clone(),
