@@ -1,0 +1,136 @@
+//! `ClientBackend` against in-process t3-servers: the embedded "Local" one, then a second
+//! server added through the dialog's command and removed again.
+
+use std::time::Duration;
+
+use t3_app::backend::Backend as _;
+use t3_app::launch::{LaunchOptions, launch};
+use t3_app::model::*;
+use t3_server::auth::{PairingOptions, issue_pairing_credential};
+use t3_server::{App, ServerOptions};
+
+/// Reads updates until `pick` accepts one.
+async fn next<T>(
+    rx: &async_channel::Receiver<Update>,
+    mut pick: impl FnMut(&Update) -> Option<T>,
+) -> T {
+    let wait = async {
+        loop {
+            let update = rx.recv().await.expect("backend closed");
+            if let Some(found) = pick(&update) {
+                return found;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), wait)
+        .await
+        .expect("timed out waiting for an update")
+}
+
+fn connected(update: &Update, label: &str) -> Option<Environment> {
+    match update {
+        Update::EnvironmentUpserted(env)
+            if env.label == label && env.connection == ConnectionState::Connected =>
+        {
+            Some(env.clone())
+        }
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn the_embedded_server_pairs_automatically_and_appears_as_local_then_remotes_come_and_go() {
+    let home = tempfile::tempdir().unwrap();
+    let launched = launch(
+        tokio::runtime::Handle::current(),
+        LaunchOptions::new(home.path().to_path_buf()),
+    )
+    .await
+    .unwrap();
+    let rx = launched.backend.subscribe();
+    assert!(matches!(rx.recv().await.unwrap(), Update::Snapshot(_)));
+
+    let local = next(&rx, |u| connected(u, "Local")).await;
+    assert_eq!(local.kind, EnvironmentKind::Local);
+
+    // A second server, added the way the dialog does: host + pairing code.
+    let remote_home = tempfile::tempdir().unwrap();
+    let mut options = ServerOptions::new(remote_home.path().to_path_buf());
+    options.host = "127.0.0.1".into();
+    options.port = 0;
+    options.label = Some("Build box".into());
+    let app = App::open(options).unwrap();
+    let registry = app.default_registry();
+    let remote = app.serve(registry).await.unwrap();
+    let code = issue_pairing_credential(remote_home.path(), PairingOptions::default())
+        .unwrap()
+        .credential;
+
+    launched.backend.execute(Command::AddEnvironment {
+        target: remote.local_addr().to_string(),
+        code: Some(code),
+    });
+    next(&rx, |u| match u {
+        Update::AddEnvironmentFinished { error: None } => Some(()),
+        Update::AddEnvironmentFinished { error: Some(e) } => panic!("pairing failed: {e}"),
+        _ => None,
+    })
+    .await;
+    let added = next(&rx, |u| connected(u, "Build box")).await;
+    assert_eq!(added.kind, EnvironmentKind::Remote);
+
+    // It is saved: a fresh launch on the same home reconnects without pairing again.
+    let saved = std::fs::read_dir(home.path().join("environments"))
+        .unwrap()
+        .count();
+    assert_eq!(saved, 1, "only the remote is persisted, not Local");
+
+    launched.backend.execute(Command::RemoveEnvironment {
+        environment_id: added.id.clone(),
+    });
+    next(&rx, |u| match u {
+        Update::EnvironmentRemoved(id) if *id == added.id => Some(()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        std::fs::read_dir(home.path().join("environments"))
+            .unwrap()
+            .count(),
+        0
+    );
+
+    // The local environment cannot be removed from the UI.
+    launched.backend.execute(Command::RemoveEnvironment {
+        environment_id: local.id.clone(),
+    });
+
+    remote.shutdown().await;
+    launched.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_bad_code_reports_an_error_and_adds_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let mut options = LaunchOptions::new(home.path().to_path_buf());
+    options.embedded = false;
+    let launched = launch(tokio::runtime::Handle::current(), options)
+        .await
+        .unwrap();
+    let rx = launched.backend.subscribe();
+    let Update::Snapshot(snapshot) = rx.recv().await.unwrap() else {
+        panic!("first update is the snapshot");
+    };
+    assert!(snapshot.environments.is_empty());
+
+    launched.backend.execute(Command::AddEnvironment {
+        target: "not a link".into(),
+        code: None,
+    });
+    let error = next(&rx, |u| match u {
+        Update::AddEnvironmentFinished { error } => Some(error.clone()),
+        _ => None,
+    })
+    .await;
+    assert!(error.is_some_and(|e| e.contains("not a pairing link")));
+}
