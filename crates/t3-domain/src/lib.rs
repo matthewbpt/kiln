@@ -12,6 +12,7 @@ mod build;
 mod caps;
 mod ctx;
 mod decide;
+mod delegation;
 mod effect;
 mod ids;
 mod ingest;
@@ -22,6 +23,10 @@ mod shell;
 
 pub use caps::{Caps, TurnCaps};
 pub use decide::decide;
+pub use delegation::{
+    TaskSnapshot, TaskStatus, WAKE_INLINE_BYTES, WorkState, child_settled, task_snapshot,
+    wake_text, work_state,
+};
 pub use effect::{Effect, PendingEffect, TitleKind};
 pub use ids::{IdSource, SequentialIds};
 pub use ingest::{ProviderInput, TurnOutcome, TurnStarted, ingest};

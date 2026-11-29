@@ -1,0 +1,718 @@
+//! Delegation lifecycle: `delegate_task` creates a linked child thread; the child's terminal run
+//! becomes a completion record on the parent and a queued wake message carrying the result;
+//! reading the result acknowledges it (no duplicate wake); cancelling stops the child.
+//! Scenarios read given (events applied) / when (command or provider input) / then.
+
+mod support;
+
+use std::collections::HashMap;
+
+use serde_json::{Value, json};
+use support::{Harness, dispatch_message, turn_started};
+use t3_domain::{
+    Caps, Plan, ProviderInput, Rejection, SequentialIds, TurnOutcome, WorkState, apply,
+    child_settled, decide, empty_projection, ingest, work_state,
+};
+use t3_protocol::ids::{self, CommandId, NodeId, ThreadId};
+use t3_protocol::orchestration::{
+    Command, CompletionDeliveryState, CompletionWake, EventBody, ItemStatus, MessageRole,
+    RunStatus, ThreadProjection, ThreadRelationship, TurnItemBody,
+};
+use t3_protocol::time::Timestamp;
+
+const PARENT: &str = "thread-1";
+const TASK_COMMAND: &str = "c-delegate";
+
+/// Several threads at once: events are routed to the projection their `threadId` names.
+struct World {
+    threads: HashMap<ThreadId, ThreadProjection>,
+    caps: Caps,
+    ids: SequentialIds,
+    clock_ms: i64,
+}
+
+impl World {
+    /// A parent thread whose first run is running.
+    fn with_running_parent() -> Self {
+        let mut parent = Harness::with_thread();
+        parent
+            .dispatch(dispatch_message(
+                "m1",
+                "build it",
+                json!({"type": "start_immediately"}),
+            ))
+            .unwrap();
+        parent.ingest(turn_started(1)).unwrap();
+        let mut threads = HashMap::new();
+        let projection = parent.projection().clone();
+        threads.insert(projection.thread.id.clone(), projection);
+        World {
+            threads,
+            caps: parent.caps.clone(),
+            ids: SequentialIds::new(),
+            clock_ms: parent.clock_ms,
+        }
+    }
+
+    fn now(&self) -> Timestamp {
+        Timestamp::new(chrono::DateTime::from_timestamp_millis(self.clock_ms).unwrap())
+    }
+
+    fn commit(&mut self, plan: &Plan) {
+        for event in &plan.events {
+            if let EventBody::ThreadCreated(thread) = &event.body {
+                self.threads.insert(
+                    thread.id.clone(),
+                    empty_projection((**thread).clone(), event.occurred_at),
+                );
+            }
+            let projection = self
+                .threads
+                .get_mut(&event.thread_id)
+                .unwrap_or_else(|| panic!("event for unknown thread {}", event.thread_id));
+            apply(projection, event);
+        }
+    }
+
+    fn thread(&self, id: &str) -> &ThreadProjection {
+        &self.threads[&ThreadId::from(id)]
+    }
+
+    fn parent(&self) -> &ThreadProjection {
+        self.thread(PARENT)
+    }
+
+    fn child(&self) -> &ThreadProjection {
+        self.thread(child_id().as_str())
+    }
+
+    /// Decides a command against the thread it names (or its parent, for delegation).
+    fn dispatch(&mut self, command: Value) -> Result<Plan, Rejection> {
+        let command: Command = serde_json::from_value(command).expect("command decodes");
+        self.clock_ms += 1000;
+        let thread_id = match &command {
+            Command::DelegatedTaskRequest {
+                parent_thread_id, ..
+            }
+            | Command::DelegatedTaskWakePolicy {
+                parent_thread_id, ..
+            }
+            | Command::DelegatedTaskCompletionDeliveryAcknowledge {
+                parent_thread_id, ..
+            }
+            | Command::DelegatedTaskCompletionDeliveryDispose {
+                parent_thread_id, ..
+            } => parent_thread_id.clone(),
+            Command::ThreadStop { thread_id, .. } => thread_id.clone(),
+            other => panic!("unexpected {}", other.command_type()),
+        };
+        let plan = decide(
+            &command,
+            self.threads.get(&thread_id),
+            &self.caps,
+            self.now(),
+            &mut self.ids,
+        )?;
+        self.commit(&plan);
+        Ok(plan)
+    }
+
+    fn ingest_child(&mut self, input: ProviderInput) -> Plan {
+        self.clock_ms += 1000;
+        let now = self.now();
+        let plan = ingest(
+            &input,
+            &self.threads[&child_id()],
+            &self.caps,
+            now,
+            &mut self.ids,
+        )
+        .expect("child ingest");
+        self.commit(&plan);
+        plan
+    }
+
+    /// The server's hook after committing events on a delegated child.
+    fn settle_child(&mut self) -> Result<Plan, Rejection> {
+        self.clock_ms += 1000;
+        let now = self.now();
+        let plan = child_settled(
+            &self.threads[&ThreadId::from(PARENT)],
+            &self.threads[&child_id()],
+            &self.caps,
+            now,
+            &mut self.ids,
+        )?;
+        self.commit(&plan);
+        Ok(plan)
+    }
+}
+
+fn child_id() -> ThreadId {
+    ids::delegated_task_thread(&CommandId::from(TASK_COMMAND))
+}
+
+fn task_id() -> NodeId {
+    ids::delegated_task_node(&CommandId::from(TASK_COMMAND))
+}
+
+fn parent_run() -> t3_protocol::ids::RunId {
+    ids::run(&ThreadId::from(PARENT), 1)
+}
+
+fn delegate_command(wake: Option<&str>) -> Value {
+    let mut command = json!({
+        "type": "delegated_task.request",
+        "commandId": TASK_COMMAND,
+        "createdBy": "agent",
+        "creationSource": "mcp",
+        "parentThreadId": PARENT,
+        "parentRunId": parent_run(),
+        "parentNodeId": ids::root_node(&parent_run()),
+        "task": "find the bug",
+        "title": "Bug hunt",
+        "modelSelection": {"instanceId": "codex", "model": "gpt-5.4"},
+        "runtimeMode": "approval-required",
+        "interactionMode": "plan",
+    });
+    if let Some(wake) = wake {
+        command["completionWake"] = json!(wake);
+    }
+    command
+}
+
+fn child_started(world: &mut World) {
+    let child = child_id();
+    let driver = world.caps.driver.clone();
+    world.ingest_child(ProviderInput::TurnStarted(t3_domain::TurnStarted {
+        run_id: ids::run(&child, 1),
+        provider_turn_id: ids::provider_turn(&driver, "child-turn-1"),
+        native_turn_ref: None,
+        native_thread_ref: None,
+        provider_session: None,
+    }));
+}
+
+fn child_says(world: &mut World, text: &str) {
+    let child = child_id();
+    let driver = world.caps.driver.clone();
+    let run = ids::run(&child, 1);
+    let item = serde_json::from_value(json!({
+        "id": ids::turn_item_from_provider_item(&driver, "child-answer"),
+        "threadId": child, "runId": run, "nodeId": ids::root_node(&run),
+        "providerThreadId": null,
+        "providerTurnId": ids::provider_turn(&driver, "child-turn-1"),
+        "nativeItemRef": null, "parentItemId": null, "ordinal": 0, "status": "completed",
+        "title": null, "startedAt": "2026-11-27T21:42:06.000Z", "completedAt": null,
+        "updatedAt": "2026-11-27T21:42:06.000Z",
+        "type": "assistant_message",
+        "messageId": ids::message_from_provider_item(&driver, "child-answer"),
+        "text": text, "streaming": false,
+    }))
+    .unwrap();
+    world.ingest_child(ProviderInput::ItemUpdated {
+        run_id: run,
+        item,
+        message: None,
+    });
+}
+
+fn child_finishes(world: &mut World, outcome: TurnOutcome) {
+    let run_id = ids::run(&child_id(), 1);
+    world.ingest_child(ProviderInput::TurnCompleted { run_id, outcome });
+}
+
+// --- slice 1: delegating creates a linked child thread -----------------------------------
+
+#[test]
+fn delegating_creates_a_child_thread_linked_to_the_parent_run_and_node() {
+    let mut world = World::with_running_parent();
+
+    let plan = world.dispatch(delegate_command(Some("always"))).unwrap();
+
+    // Ids follow the protocol derivations from the command id.
+    assert_eq!(child_id().as_str(), "thread:delegated-task:c-delegate");
+    let child = world.child();
+    let lineage = &child.thread.lineage;
+    assert_eq!(lineage.parent_thread_id.as_ref().unwrap().as_str(), PARENT);
+    assert_eq!(
+        lineage.relationship_to_parent,
+        Some(ThreadRelationship::Subagent)
+    );
+    assert_eq!(lineage.root_thread_id.as_str(), PARENT);
+    assert_eq!(child.thread.title, "Bug hunt");
+    assert_eq!(
+        child.thread.runtime_mode,
+        t3_protocol::orchestration::RuntimeMode::ApprovalRequired
+    );
+    assert_eq!(
+        child.thread.interaction_mode,
+        t3_protocol::orchestration::InteractionMode::Plan
+    );
+    assert_eq!(child.thread.project_id.as_str(), "project-1");
+    assert!(matches!(
+        &child.thread.forked_from,
+        Some(t3_protocol::orchestration::ThreadForkedFrom::Node { node_id }) if *node_id == task_id()
+    ));
+
+    // The child's first run is the task, started at once, with the task as its user message.
+    assert_eq!(child.runs.len(), 1);
+    assert_eq!(child.runs[0].status, RunStatus::Starting);
+    let message = &child.messages[0];
+    assert_eq!(
+        message.id,
+        ids::delegated_task_message(&CommandId::from(TASK_COMMAND))
+    );
+    assert_eq!(message.text, "find the bug");
+    assert_eq!(message.role, MessageRole::User);
+    assert_eq!(message.sender_thread_id.as_ref().unwrap().as_str(), PARENT);
+    assert!(plan
+        .effects
+        .iter()
+        .any(|e| matches!(&e.request, t3_domain::Effect::ProviderTurnStart { run_id } if *run_id == child.runs[0].id)));
+
+    // The parent records the task as an app-owned subagent of its run, plus its node and item.
+    let parent = world.parent();
+    let task = &parent.subagents[0];
+    assert_eq!(task.id, task_id());
+    assert_eq!(task.run_id.as_ref(), Some(&parent_run()));
+    assert_eq!(task.parent_node_id, ids::root_node(&parent_run()));
+    assert_eq!(task.child_thread_id.as_ref(), Some(&child_id()));
+    assert_eq!(task.status, ItemStatus::Running);
+    assert_eq!(task.completion_wake, Some(CompletionWake::Always));
+    assert_eq!(task.prompt, "find the bug");
+    assert_eq!(task.title.as_deref(), Some("Bug hunt"));
+    assert_eq!(task.model.as_deref(), Some("gpt-5.4"));
+    assert!(task.result.is_none());
+    assert!(
+        parent
+            .nodes
+            .iter()
+            .any(|n| n.id == task_id() && n.kind == t3_protocol::orchestration::NodeKind::Subagent)
+    );
+    let item = parent
+        .turn_items
+        .iter()
+        .filter_map(|i| i.known())
+        .find(|i| matches!(i.body, TurnItemBody::Subagent(_)))
+        .expect("a subagent turn item");
+    assert_eq!(item.node_id.as_ref(), Some(&task_id()));
+}
+
+#[test]
+fn delegating_from_a_run_that_is_not_active_is_rejected() {
+    let mut world = World::with_running_parent();
+    world.ingest_parent_done();
+    let rejection = world.dispatch(delegate_command(None)).unwrap_err();
+    assert_eq!(
+        rejection.to_string(),
+        format!("Parent run {} is not active.", parent_run())
+    );
+}
+
+impl World {
+    fn ingest_parent_done(&mut self) {
+        self.clock_ms += 1000;
+        let now = self.now();
+        let plan = ingest(
+            &ProviderInput::TurnCompleted {
+                run_id: parent_run(),
+                outcome: TurnOutcome::Completed,
+            },
+            &self.threads[&ThreadId::from(PARENT)],
+            &self.caps,
+            now,
+            &mut self.ids,
+        )
+        .unwrap();
+        self.commit(&plan);
+    }
+}
+
+#[test]
+fn work_state_of_a_fresh_child_is_working() {
+    let mut world = World::with_running_parent();
+    world.dispatch(delegate_command(Some("always"))).unwrap();
+    assert_eq!(work_state(world.child()), WorkState::Working);
+}
+
+// --- slice 2: the child finishes, the parent gets the result and a queued wake ---------------
+
+fn finished_child(wake: &str, answer: &str) -> World {
+    let mut world = World::with_running_parent();
+    world.dispatch(delegate_command(Some(wake))).unwrap();
+    child_started(&mut world);
+    child_says(&mut world, answer);
+    child_finishes(&mut world, TurnOutcome::Completed);
+    world
+}
+
+fn wake_run(world: &World) -> &t3_protocol::orchestration::Run {
+    world
+        .parent()
+        .runs
+        .iter()
+        .find(|run| run.ordinal == 2)
+        .expect("a wake run")
+}
+
+#[test]
+fn a_finished_child_records_its_result_and_queues_a_wake_with_the_result_inline() {
+    let mut world = finished_child("always", "the bug is in foo.rs");
+    assert_eq!(work_state(world.child()), WorkState::ResultAvailable);
+
+    let plan = world.settle_child().unwrap();
+    assert!(!plan.events.is_empty());
+
+    let parent = world.parent();
+    let task = &parent.subagents[0];
+    assert_eq!(task.status, ItemStatus::Completed);
+    assert_eq!(task.result.as_deref(), Some("the bug is in foo.rs"));
+    assert_eq!(
+        task.completion_delivery.as_ref().unwrap().state,
+        CompletionDeliveryState::Claimed
+    );
+    let item = parent
+        .turn_items
+        .iter()
+        .filter_map(|i| i.known())
+        .find_map(|i| match &i.body {
+            TurnItemBody::Subagent(s) => Some((i.status, s.result.clone())),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        item,
+        (ItemStatus::Completed, Some("the bug is in foo.rs".into()))
+    );
+
+    // The spawning run is still live, so the wake queues behind it.
+    let wake = wake_run(&world);
+    assert_eq!(wake.status, RunStatus::Queued);
+    let message = parent
+        .messages
+        .iter()
+        .find(|m| m.id == wake.user_message_id)
+        .unwrap();
+    assert_eq!(
+        message.text,
+        format!(
+            "Delegated task {} (Bug hunt) in child thread {} [completed]:\nthe bug is in foo.rs",
+            task_id(),
+            child_id()
+        )
+    );
+    let reference = message.delegated_completion.as_ref().unwrap();
+    assert_eq!(reference.parent_run_id, parent_run());
+    assert_eq!(reference.generation, 1);
+    assert_eq!(reference.task_ids, vec![task_id()]);
+
+    // The cohort on the spawning run names the pending delivery.
+    let cohort = world.parent().runs[0]
+        .delegated_completion
+        .as_ref()
+        .unwrap();
+    assert_eq!(cohort.next_generation, 2);
+    let delivery = cohort.delivery.as_ref().unwrap();
+    assert_eq!(delivery.message_id, message.id);
+    assert_eq!(delivery.task_ids, vec![task_id()]);
+
+    // Settling twice does not wake twice.
+    assert!(world.settle_child().unwrap().events.is_empty());
+}
+
+#[test]
+fn an_idle_parent_starts_a_run_for_the_wake() {
+    let mut world = World::with_running_parent();
+    world.dispatch(delegate_command(Some("always"))).unwrap();
+    child_started(&mut world);
+    child_says(&mut world, "done");
+    child_finishes(&mut world, TurnOutcome::Completed);
+    // The parent's own turn ends first and its checkpoint lands.
+    world.ingest_parent_done();
+    let now = world.now();
+    let plan = ingest(
+        &support::capture_landed(1),
+        &world.threads[&ThreadId::from(PARENT)],
+        &world.caps,
+        now,
+        &mut world.ids,
+    )
+    .unwrap();
+    world.commit(&plan);
+
+    let plan = world.settle_child().unwrap();
+    let wake = wake_run(&world);
+    assert_eq!(wake.status, RunStatus::Starting);
+    assert!(plan
+        .effects
+        .iter()
+        .any(|e| matches!(&e.request, t3_domain::Effect::ProviderTurnStart { run_id } if *run_id == wake.id)));
+}
+
+#[test]
+fn a_long_result_is_replaced_by_a_pointer_past_16kb() {
+    let big = "x".repeat(17_000);
+    let mut world = finished_child("always", &big);
+    world.settle_child().unwrap();
+    let wake = wake_run(&world);
+    let message = world
+        .parent()
+        .messages
+        .iter()
+        .find(|m| m.id == wake.user_message_id)
+        .unwrap();
+    assert_eq!(
+        message.text,
+        format!(
+            "Delegated task {id} (Bug hunt) in child thread {child} [completed]. Use task_status with taskId {id} to read the result.",
+            id = task_id(),
+            child = child_id()
+        )
+    );
+    // The result itself is still on the task.
+    assert_eq!(
+        world.parent().subagents[0].result.as_deref(),
+        Some(big.as_str())
+    );
+}
+
+#[test]
+fn results_share_the_16kb_budget_in_order() {
+    let tasks: Vec<_> = (0..2)
+        .map(|n| t3_protocol::orchestration::Subagent {
+            result: Some("y".repeat(9_000)),
+            id: format!("task-{n}").into(),
+            status: ItemStatus::Completed,
+            ..sample_task()
+        })
+        .collect();
+    let text = t3_domain::wake_text(&["task-0".into(), "task-1".into()], &tasks);
+    assert!(text.starts_with("Delegated task task-0 (Bug hunt) in child thread "));
+    assert!(text.contains("[completed]:\nyyy"));
+    assert!(text.ends_with("[completed]. Use task_status with taskId task-1 to read the result."));
+    assert_eq!(t3_domain::WAKE_INLINE_BYTES, 16_000);
+}
+
+fn sample_task() -> t3_protocol::orchestration::Subagent {
+    let world = {
+        let mut w = World::with_running_parent();
+        w.dispatch(delegate_command(Some("always"))).unwrap();
+        w
+    };
+    world.parent().subagents[0].clone()
+}
+
+#[test]
+fn a_settled_only_task_does_not_wake_while_the_spawning_run_is_live() {
+    let mut world = finished_child("settled_only", "quiet");
+    let plan = world.settle_child().unwrap();
+    assert!(!plan.events.is_empty());
+    assert_eq!(world.parent().runs.len(), 1, "no wake run");
+    let task = &world.parent().subagents[0];
+    assert_eq!(task.status, ItemStatus::Completed);
+    assert!(task.completion_delivery.is_none());
+    assert!(world.parent().runs[0].delegated_completion.is_none());
+}
+
+#[test]
+fn switching_a_finished_task_to_always_wakes_the_parent() {
+    let mut world = finished_child("settled_only", "late");
+    world.settle_child().unwrap();
+    world
+        .dispatch(json!({
+            "type": "delegated_task.wake-policy", "commandId": "c-wake",
+            "parentThreadId": PARENT, "taskId": task_id(), "completionWake": "always",
+        }))
+        .unwrap();
+    assert_eq!(wake_run(&world).status, RunStatus::Queued);
+    assert_eq!(
+        world.parent().subagents[0].completion_wake,
+        Some(CompletionWake::Always)
+    );
+}
+
+#[test]
+fn a_failed_child_reports_its_failure() {
+    let mut world = World::with_running_parent();
+    world.dispatch(delegate_command(Some("always"))).unwrap();
+    child_started(&mut world);
+    child_finishes(
+        &mut world,
+        TurnOutcome::Failed(t3_protocol::orchestration::ProviderFailure {
+            class: t3_protocol::orchestration::ProviderFailureClass::Unknown,
+            message: "boom".into(),
+            code: None,
+            retryable: None,
+            reset_at: None,
+            verification_url: None,
+        }),
+    );
+    world.settle_child().unwrap();
+    let task = &world.parent().subagents[0];
+    assert_eq!(task.status, ItemStatus::Failed);
+    assert!(
+        task.result
+            .as_deref()
+            .unwrap()
+            .contains("Child task ended with status failed")
+            || task.result.as_deref().unwrap().contains("boom")
+    );
+}
+
+// --- slice 3: reading the result acknowledges it ---------------------------------------------
+
+fn ack_command(id: &str) -> Value {
+    json!({
+        "type": "delegated_task.completion-delivery.acknowledge", "commandId": id,
+        "parentThreadId": PARENT, "taskId": task_id(), "observedByRunId": null,
+    })
+}
+
+#[test]
+fn reading_the_result_cancels_the_queued_wake_so_it_never_duplicates() {
+    let mut world = finished_child("always", "answer");
+    world.settle_child().unwrap();
+    assert_eq!(wake_run(&world).status, RunStatus::Queued);
+
+    world.dispatch(ack_command("c-ack")).unwrap();
+
+    let task = &world.parent().subagents[0];
+    assert_eq!(
+        task.completion_delivery.as_ref().unwrap().state,
+        CompletionDeliveryState::Acknowledged
+    );
+    assert_eq!(wake_run(&world).status, RunStatus::Cancelled);
+    let cohort = world.parent().runs[0]
+        .delegated_completion
+        .as_ref()
+        .unwrap();
+    assert!(cohort.delivery.is_none());
+    // Reading again is a harmless no-op.
+    world.dispatch(ack_command("c-ack-2")).unwrap();
+    assert_eq!(
+        world.parent().subagents[0]
+            .completion_delivery
+            .as_ref()
+            .unwrap()
+            .state,
+        CompletionDeliveryState::Acknowledged
+    );
+}
+
+#[test]
+fn acknowledging_a_finished_settled_only_task_leaves_no_wake_for_later() {
+    let mut world = finished_child("settled_only", "x");
+    world.settle_child().unwrap();
+    world.dispatch(ack_command("c-ack")).unwrap();
+    // A later switch to always finds nothing to deliver.
+    world
+        .dispatch(json!({
+            "type": "delegated_task.wake-policy", "commandId": "c-wake",
+            "parentThreadId": PARENT, "taskId": task_id(), "completionWake": "always",
+        }))
+        .unwrap();
+    assert_eq!(world.parent().runs.len(), 1);
+}
+
+#[test]
+fn acknowledging_an_unknown_task_is_rejected() {
+    let mut world = World::with_running_parent();
+    let rejection = world.dispatch(ack_command("c-ack")).unwrap_err();
+    assert!(
+        rejection
+            .to_string()
+            .contains("is not an app-owned task of thread thread-1")
+    );
+}
+
+// --- slice 4: cancelling stops the child, with no wake -----------------------------------------
+
+#[test]
+fn cancelling_stops_the_child_and_the_parent_is_not_woken() {
+    let mut world = World::with_running_parent();
+    world.dispatch(delegate_command(Some("always"))).unwrap();
+    child_started(&mut world);
+
+    // task_cancel: dispose the delivery, then stop the child.
+    world
+        .dispatch(json!({
+            "type": "delegated_task.completion-delivery.dispose", "commandId": "c-dispose",
+            "parentThreadId": PARENT, "taskId": task_id(),
+        }))
+        .unwrap();
+    let plan = world
+        .dispatch(json!({"type": "thread.stop", "commandId": "c-stop", "threadId": child_id()}))
+        .unwrap();
+    assert!(
+        plan.effects
+            .iter()
+            .any(|e| matches!(e.request, t3_domain::Effect::ProviderTurnInterrupt { .. }))
+    );
+
+    // The provider confirms the interrupt.
+    child_finishes(&mut world, TurnOutcome::Interrupted);
+    world.settle_child().unwrap();
+
+    let task = &world.parent().subagents[0];
+    assert_eq!(task.status, ItemStatus::Interrupted);
+    assert_eq!(
+        task.completion_delivery.as_ref().unwrap().state,
+        CompletionDeliveryState::Disposed
+    );
+    assert_eq!(world.parent().runs.len(), 1, "no wake run");
+}
+
+// --- slice 5: waiting_for_children ---------------------------------------------------------------
+
+#[test]
+fn a_finished_child_with_live_grandchild_work_waits_for_children_and_wakes_nobody() {
+    let mut world = finished_child("always", "partial");
+    // The child itself delegated and that task is still running.
+    let mut grandchild = sample_task();
+    grandchild.id = NodeId::from("grandchild-task");
+    grandchild.status = ItemStatus::Running;
+    let child = world.threads.get_mut(&child_id()).unwrap();
+    child.subagents.push(grandchild);
+
+    assert_eq!(work_state(world.child()), WorkState::WaitingForChildren);
+    assert!(world.settle_child().unwrap().events.is_empty());
+    assert!(world.parent().subagents[0].result.is_none());
+
+    // Once the grandchild is done the child's result is available again.
+    world.threads.get_mut(&child_id()).unwrap().subagents[0].status = ItemStatus::Completed;
+    assert_eq!(work_state(world.child()), WorkState::ResultAvailable);
+    world.settle_child().unwrap();
+    assert_eq!(world.parent().subagents[0].status, ItemStatus::Completed);
+}
+
+#[test]
+fn the_task_snapshot_reports_status_work_state_and_summary() {
+    let mut world = World::with_running_parent();
+    world.dispatch(delegate_command(Some("always"))).unwrap();
+    let snapshot = t3_domain::task_snapshot(world.parent(), world.child(), &task_id()).unwrap();
+    assert_eq!(snapshot.status, t3_domain::TaskStatus::Starting);
+    assert_eq!(snapshot.work_state, WorkState::Working);
+    assert_eq!(snapshot.child_run_id, Some(ids::run(&child_id(), 1)));
+    assert!(snapshot.summary.is_none());
+
+    child_started(&mut world);
+    assert_eq!(
+        t3_domain::task_snapshot(world.parent(), world.child(), &task_id())
+            .unwrap()
+            .status,
+        t3_domain::TaskStatus::Running
+    );
+    child_says(&mut world, "ok");
+    child_finishes(&mut world, TurnOutcome::Completed);
+    world.settle_child().unwrap();
+    let snapshot = t3_domain::task_snapshot(world.parent(), world.child(), &task_id()).unwrap();
+    assert_eq!(snapshot.status, t3_domain::TaskStatus::Completed);
+    assert_eq!(snapshot.work_state, WorkState::ResultAvailable);
+    assert_eq!(snapshot.summary.as_deref(), Some("ok"));
+    assert_eq!(
+        snapshot.latest_terminal_status,
+        Some(t3_domain::TaskStatus::Completed)
+    );
+    assert!(t3_domain::task_snapshot(world.parent(), world.child(), &"nope".into()).is_none());
+}
