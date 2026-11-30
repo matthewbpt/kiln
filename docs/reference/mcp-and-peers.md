@@ -1115,3 +1115,29 @@ id, retries once on `404`, and parses JSON or SSE `data:` lines.
   showed `Reachable`, and the link token got `403 not_a_full_access_link` from the pairing route and
   `404 thread_not_found` from the history route across the network. No agent CLI was installed, so
   no thread ran there; the delegate flow is covered by the in-process and oracle tests.
+
+**SV5 notes (peer-link review fixes).**
+
+- **`peerLinks.pairLink` scopes.** `clientRpcRequiredScopes` (`clientRpcPermissions.ts:133-136`)
+  requires `[access:write, ...mcpClientScopes(input.access)]`: handing out access takes holding it.
+  The handler calls `RpcContext::require_scopes(input.access.scopes())` and fails with the same
+  `EnvironmentAuthorizationError` as the method-level check (`requiredPermission` names the first
+  missing scope). `require_scopes` is the hook for any payload-dependent rule.
+- **Other payload-dependent rules.** In `clientRpcPermissions.ts` the rest (`git.preparePullRequestThread`,
+  `git.runStackedAction`, `guestShare.create`, `server.checkSecretSource`) name methods this server does
+  not have yet: add them with `require_scopes` when the methods land. `RpcAuthorization.ts` adds more,
+  **not built**: `projects.mutate` with `scripts` also needs `settings:write`
+  (`requiredScopesForProjectMutation`), a `/logout` prompt (`message.dispatch`, `launchThread`'s
+  `initialMessage`, `queued-run.edit`, `delegated_task.request`) also needs `providers:manage`,
+  `server.updateSettings` (by patch key), `secrets.answerRequest` with a reference answer, and
+  `assets.createUrl` / `server.retryResourceTelemetry`.
+- **Restart replay.** `settle_delegations_after_restart` also visits the parents of remote tasks that
+  have a result but are not `delivered`/`disposed` (`Store::threads_with_finished_remote_tasks`), so a
+  wake that ended as the process died is marked delivered without a second wake.
+- **Deferred: `peerLinks.answerRequest`** (`rpc.ts:612`). It is the answer half of the agent-initiated
+  link card (§3.4), which needs the missing half first: the `t3_environment_link` MCP tool, a
+  `link_request.record` command and `link_request` turn item (card id
+  `turn-item:link-request:<thread>:<namespace>:<clientRequestId>`), the answer outcomes (`link` →
+  `PeerLinks.link`, `use-existing`, `decline`; errors `PeerLinkRequestError` `load_failed | not_found |
+  already_answered | record_failed`), and the `background_task` wake with the outcome summary
+  (`PeerLinkRequests.ts`, ~500 lines). Not a small addition, so it is built as one ticket.

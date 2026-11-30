@@ -594,6 +594,27 @@ impl Store {
         })
     }
 
+    /// The threads that hold a task delegated to a linked environment with a result, whose
+    /// result may not have been delivered yet: what a restarted server must settle again.
+    pub fn threads_with_finished_remote_tasks(&self) -> Result<Vec<ThreadId>> {
+        self.read(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT thread_id FROM projection_subagents
+                 WHERE json_extract(payload_json, '$.remoteChild') IS NOT NULL
+                   AND json_extract(payload_json, '$.result') IS NOT NULL
+                   AND COALESCE(json_extract(payload_json, '$.completionDelivery.state'), '')
+                       NOT IN ('delivered', 'disposed')
+                 ORDER BY thread_id",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push(ThreadId::new(row.get::<_, String>(0)?));
+            }
+            Ok(out)
+        })
+    }
+
     /// A live (not deleted) project.
     pub fn project(&self, project_id: &ProjectId) -> Result<Option<ProjectShell>> {
         self.read(|conn| {

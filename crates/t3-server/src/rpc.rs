@@ -14,7 +14,7 @@ use futures::{FutureExt, Stream, StreamExt};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use t3_protocol::auth::AuthScope;
+use t3_protocol::auth::{AuthScope, EnvironmentAuthorizationError};
 use t3_protocol::rpc::Exit;
 
 use crate::auth::Session;
@@ -51,6 +51,21 @@ pub struct RpcContext {
     /// The WebSocket this request arrived on. Unique per connection, so a handler can tell two
     /// clients of one auth session apart (T3's `metadata.client.id`).
     pub connection_id: u64,
+}
+
+impl RpcContext {
+    /// Payload-dependent scopes (`clientRpcRequiredScopes`): the session must hold every one of
+    /// `scopes`, checked in order. Fails with the `EnvironmentAuthorizationError` naming the
+    /// first it lacks, as the method-level scope check does.
+    pub fn require_scopes(&self, scopes: &[AuthScope]) -> RpcResult<()> {
+        match scopes.iter().find(|scope| !self.session.has_scope(**scope)) {
+            None => Ok(()),
+            Some(scope) => Err(RpcError::Fail(
+                serde_json::to_value(EnvironmentAuthorizationError::missing(*scope))
+                    .expect("an authorization error encodes"),
+            )),
+        }
+    }
 }
 
 pub(crate) enum Invocation {

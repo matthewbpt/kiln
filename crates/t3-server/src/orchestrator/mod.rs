@@ -368,6 +368,13 @@ impl Orchestrator {
                 threads.insert(parent.clone());
             }
         }
+        // A parent whose delegated tasks are all remote has no local child to lead it here.
+        if let Ok(parents) = self
+            .blocking(|store| store.threads_with_finished_remote_tasks())
+            .await
+        {
+            threads.extend(parents);
+        }
         for thread_id in threads {
             self.settle_delegation(&thread_id).await;
         }
