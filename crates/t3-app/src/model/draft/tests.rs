@@ -1128,6 +1128,43 @@ fn typing_in_the_search_box_asks_the_machine_for_matching_refs() {
 }
 
 #[test]
+fn a_late_page_failure_does_not_disturb_a_search_in_flight() {
+    let mut s = worktree_drafting_with(page(&["main", "a"], Some(2), 6));
+    s.load_more_draft_refs();
+    s.set_draft_branch_query("fea");
+    loaded(&mut s, "", 2, Err("late".into()));
+    let picker = s.draft_branch_picker().unwrap();
+    assert!(picker.loading, "the search is still awaited");
+    assert_eq!(picker.error, None);
+}
+
+#[test]
+fn clearing_the_search_keeps_the_project_lists_own_page_awaited() {
+    let mut s = worktree_drafting_with(page(&["main", "a"], Some(2), 6));
+    s.load_more_draft_refs();
+    s.set_draft_branch_query("fea");
+    s.set_draft_branch_query("");
+    assert_eq!(s.load_more_draft_refs(), None, "no duplicate page");
+    loaded(&mut s, "", 2, Ok(page(&["b", "c"], Some(4), 6)));
+    assert_eq!(s.draft_branch_picker().unwrap().choices.len(), 4);
+}
+
+#[test]
+fn a_kept_draft_comes_back_with_nothing_awaited_and_its_search_cleared() {
+    let mut s = worktree_drafting_with(page(&["main", "a"], Some(2), 6));
+    s.set_draft("x");
+    s.set_draft_branch_query("fea");
+    s.select(&ThreadId::new("n1"));
+    s.start_draft(DraftTarget::Project(ProjectId::new("rust")));
+    let draft = s.new_thread_draft().unwrap();
+    assert_eq!(
+        (draft.refs_pending.clone(), draft.branch_search.clone()),
+        (vec![], None)
+    );
+    assert!(s.load_more_draft_refs().is_some(), "paging works again");
+}
+
+#[test]
 fn a_late_answer_to_an_older_search_is_ignored() {
     let mut s = worktree_drafting_with(page(&["main"], None, 1));
     s.set_draft_branch_query("fe");

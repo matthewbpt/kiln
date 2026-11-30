@@ -134,14 +134,30 @@ pub struct NewThreadDraft {
     pub refs: Option<RefList>,
     /// What is typed in the branch picker's search box (empty: the project's own refs).
     pub branch_search: Option<BranchSearch>,
-    /// The refs page asked for and not yet answered: `(query, cursor)`.
-    pub refs_pending: Option<(String, u64)>,
+    /// The refs pages asked for and not yet answered: `(query, cursor)`.
+    pub refs_pending: Vec<(String, u64)>,
     /// Why the last search or page failed.
     pub refs_error: Option<String>,
     /// The thread being created for the message just sent.
     pub launching: Option<ThreadId>,
     /// Why the last send failed.
     pub error: Option<String>,
+}
+
+impl NewThreadDraft {
+    /// Whether a page of the list the picker shows (the search's, or the project's) is awaited.
+    fn is_loading_refs(&self) -> bool {
+        let shown = self.branch_search.as_ref().map_or("", |s| s.query.as_str());
+        self.refs_pending.iter().any(|(q, _)| q == shown)
+    }
+
+    /// A page was answered: it is no longer awaited. `false` if it was not (a stale answer).
+    fn finish_refs(&mut self, query: &str, cursor: u64) -> bool {
+        let before = self.refs_pending.len();
+        self.refs_pending
+            .retain(|(q, c)| !(q == query && *c == cursor));
+        self.refs_pending.len() != before
+    }
 }
 
 /// A row of the workspace picker.
@@ -486,7 +502,7 @@ impl AppState {
             }
         };
         let key = self.draft_key(&environment_id, project_id.as_ref());
-        if self.new_draft.as_ref().and_then(|d| self.key_of(d)) == Some(key.clone()) {
+        if self.new_draft.as_ref().map(|d| self.key_of(d)) == Some(key.clone()) {
             // Already on it.
             return self.refs_command();
         }
@@ -523,20 +539,18 @@ impl AppState {
             start_from_origin: true,
             refs: None,
             branch_search: None,
-            refs_pending: None,
+            refs_pending: Vec::new(),
             refs_error: None,
             launching: None,
             error: None,
         });
         // A remembered previous worktree may be gone by now.
-        if !self
+        let allowed = self
             .draft_workspace_options()
             .iter()
-            .any(|o| o.mode == workspace)
-        {
-            if let Some(draft) = &mut self.new_draft {
-                draft.workspace = WorkspaceMode::CurrentCheckout;
-            }
+            .any(|o| o.mode == workspace);
+        if !allowed && let Some(draft) = &mut self.new_draft {
+            draft.workspace = WorkspaceMode::CurrentCheckout;
         }
         self.refs_command()
     }
@@ -550,22 +564,25 @@ impl AppState {
         }
     }
 
-    fn key_of(&self, draft: &NewThreadDraft) -> Option<String> {
-        Some(self.draft_key(&draft.environment_id, draft.project_id.as_ref()))
+    fn key_of(&self, draft: &NewThreadDraft) -> String {
+        self.draft_key(&draft.environment_id, draft.project_id.as_ref())
     }
 
     /// Sets the draft aside (when it holds a message) as the user leaves it for a thread or
     /// another project; it comes back with [`AppState::start_draft`].
     pub(super) fn stash_draft(&mut self) {
-        let Some(draft) = self.new_draft.take() else {
+        let Some(mut draft) = self.new_draft.take() else {
             return;
         };
         if draft.text.trim().is_empty() && draft.launching.is_none() {
             return;
         }
-        if let Some(key) = self.key_of(&draft) {
-            self.stashed_drafts.insert(key, draft);
-        }
+        // Answers that arrive while it is set aside are dropped, so nothing may stay awaited; the
+        // picker's search starts over.
+        draft.refs_pending.clear();
+        draft.branch_search = None;
+        let key = self.key_of(&draft);
+        self.stashed_drafts.insert(key, draft);
     }
 
     /// How many unsent drafts are set aside.
@@ -835,7 +852,7 @@ impl AppState {
                     start_from_origin: draft.start_from_origin,
                     query,
                     has_more: shown.is_some_and(|l| l.next_cursor.is_some()),
-                    loading: draft.refs_pending.is_some(),
+                    loading: draft.is_loading_refs(),
                     total: shown.map(|l| l.total_count),
                     error: draft.refs_error.clone(),
                 })
@@ -868,14 +885,15 @@ impl AppState {
         draft.refs_error = None;
         if query.is_empty() {
             draft.branch_search = None;
-            draft.refs_pending = None;
+            // A search's answers are no longer wanted; the project list's own page stays awaited.
+            draft.refs_pending.retain(|(q, _)| q.is_empty());
             return None;
         }
         draft.branch_search = Some(BranchSearch {
             query: query.to_owned(),
             results: None,
         });
-        draft.refs_pending = Some((query.to_owned(), 0));
+        draft.refs_pending.push((query.to_owned(), 0));
         Some(Command::LoadRefs {
             environment_id,
             cwd,
@@ -895,7 +913,7 @@ impl AppState {
             return None;
         };
         let draft = self.new_draft.as_mut()?;
-        if draft.refs_pending.is_some() {
+        if draft.is_loading_refs() {
             return None;
         }
         let (query, list) = match &draft.branch_search {
@@ -903,7 +921,7 @@ impl AppState {
             None => (String::new(), draft.refs.as_ref()?),
         };
         let cursor = list.next_cursor?;
-        draft.refs_pending = Some((query.clone(), cursor));
+        draft.refs_pending.push((query.clone(), cursor));
         draft.refs_error = None;
         Some(Command::LoadRefs {
             environment_id,
@@ -959,14 +977,14 @@ impl AppState {
                 // A folder the machine cannot read refs from is treated as no repository.
                 Err(_) if cursor == 0 => RefList::default(),
                 Err(message) => {
-                    draft.refs_error = Some(message);
-                    draft.refs_pending = None;
+                    // Only the list on show has anything to say about it.
+                    if draft.finish_refs(query, cursor) && draft.branch_search.is_none() {
+                        draft.refs_error = Some(message);
+                    }
                     return;
                 }
             };
-            if draft.refs_pending == Some((String::new(), cursor)) {
-                draft.refs_pending = None;
-            }
+            draft.finish_refs(query, cursor);
             if cursor == 0 {
                 if !page.is_repo {
                     draft.workspace = WorkspaceMode::CurrentCheckout;
@@ -986,9 +1004,7 @@ impl AppState {
                 list.append(page);
             }
         } else if searching == Some(query) {
-            if draft.refs_pending == Some((query.to_owned(), cursor)) {
-                draft.refs_pending = None;
-            }
+            draft.finish_refs(query, cursor);
             match result {
                 Ok(page) => {
                     if let Some(search) = &mut draft.branch_search {
