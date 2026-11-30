@@ -436,3 +436,21 @@ pub async fn pull_current_branch(cwd: &Path) -> Result<PullOutcome> {
         upstream_ref: Some(upstream_ref),
     })
 }
+
+/// What a git invocation printed and how it ended.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GitOutput {
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Runs `git <args>` in `cwd`, whatever the exit code.
+pub async fn run_git(cwd: &Path, args: &[&str]) -> Result<GitOutput> {
+    let out = Git::new(cwd).output(args, None).await?;
+    Ok(GitOutput {
+        code: out.code,
+        stdout: out.stdout,
+        stderr: out.stderr,
+    })
+}

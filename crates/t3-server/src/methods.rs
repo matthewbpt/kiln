@@ -144,8 +144,26 @@ fn server_config(state: &ServerState) -> ServerConfig {
         },
         settings: default_server_settings(),
         server_time: Some(now()),
-        other: Default::default(),
+        other: managed_roots(&state.orchestrator),
     }
+}
+
+/// Where "No project" threads and new projects live, so clients can offer them.
+fn managed_roots(
+    orchestrator: &crate::orchestrator::Orchestrator,
+) -> std::collections::BTreeMap<String, Value> {
+    let mut other = std::collections::BTreeMap::new();
+    if let Some(scratch) = orchestrator.known_scratch_root() {
+        other.insert(
+            "scratchWorkspaceRoot".to_owned(),
+            Value::from(scratch.display().to_string()),
+        );
+    }
+    other.insert(
+        "newProjectsRoot".to_owned(),
+        Value::from(orchestrator.new_projects_root().display().to_string()),
+    );
+    other
 }
 
 fn project_name(cwd: &str) -> String {

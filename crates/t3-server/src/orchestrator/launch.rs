@@ -129,11 +129,31 @@ impl Orchestrator {
             .await
             .map_err(dispatch_failed)?
             .ok_or_else(|| fail(format!("Project {} was not found.", input.project_id)))?;
+        // A "No project" thread works in a folder of its own, never in a worktree.
+        let mut strategy = input.workspace_strategy.clone();
+        if self.is_scratch_project(&project.id).await {
+            if matches!(strategy, WorkspaceStrategy::Worktree { .. }) {
+                strategy = WorkspaceStrategy::Root { branch: None };
+            }
+            if matches!(strategy, WorkspaceStrategy::Root { .. }) {
+                let text = input
+                    .initial_message
+                    .as_ref()
+                    .map_or(input.title.as_str(), |m| m.text.as_str());
+                if let Some(folder) = self
+                    .folder_for_thread(&project.id, &thread_id, text)
+                    .await
+                    .map_err(&fail)?
+                {
+                    strategy = WorkspaceStrategy::ExistingWorktree {
+                        worktree_path: folder.display().to_string(),
+                        branch: None,
+                    };
+                }
+            }
+        }
         let (branch, worktree_path) = self
-            .prepare_workspace(
-                Path::new(&project.workspace_root),
-                &input.workspace_strategy,
-            )
+            .prepare_workspace(Path::new(&project.workspace_root), &strategy)
             .await
             .map_err(fail)?;
 
@@ -157,7 +177,7 @@ impl Orchestrator {
             Ok(done) => done.sequence,
             Err(error) => {
                 // The thread never existed, so the worktree made for it must not outlive the call.
-                if matches!(input.workspace_strategy, WorkspaceStrategy::Worktree { .. })
+                if matches!(strategy, WorkspaceStrategy::Worktree { .. })
                     && let Some(path) = &worktree_path
                 {
                     let _ = t3_git::worktree::remove_worktree(

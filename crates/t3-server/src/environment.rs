@@ -74,7 +74,12 @@ pub fn descriptor(
             connection_probe: Some(true),
             // No DPoP yet, so no `accessTokenRenewal`: mobile pairs with bearer tokens.
             access_token_renewal: None,
-            other: Default::default(),
+            other: [(
+                "threadProjectFromScratch".to_owned(),
+                serde_json::Value::Bool(true),
+            )]
+            .into_iter()
+            .collect(),
         },
     }
 }

@@ -139,6 +139,7 @@ impl App {
             clock: std::sync::Arc::new(t3_store::SystemClock),
             environment_id: environment_id.clone(),
             worktrees_dir: options.home.join("worktrees"),
+            home: options.home.clone(),
             descriptor: environment::descriptor(&environment_id, &label, &options.version),
             providers: ProviderRegistry::new(&options.providers, &options.home),
         });
@@ -212,6 +213,8 @@ impl App {
             .inner
             .mcp_endpoint
             .set(t3_mcp::mcp_endpoint(addr));
+        // Learn up front whether scratch threads are possible; configs read the answer.
+        let _ = orchestrator.scratch_workspace_root().await;
         // Settled before the first request can start a run for recovery to interrupt.
         effects::recover(&orchestrator).await;
         let mcp = t3_mcp::McpServer::new(

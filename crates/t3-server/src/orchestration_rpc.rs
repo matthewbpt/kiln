@@ -13,6 +13,7 @@ use crate::orchestrator::{DispatchError, Orchestrator, shell_stream, thread_stre
 use crate::rpc::{Registry, RpcError};
 
 pub(crate) fn register(registry: &mut Registry, orchestrator: &Orchestrator) {
+    register_project_flows(registry, orchestrator);
     let o = orchestrator.clone();
     registry.register_unary(
         "orchestration.dispatchCommand",
@@ -195,6 +196,71 @@ pub(crate) fn register(registry: &mut Registry, orchestrator: &Orchestrator) {
                         "message": error.message,
                     }))
                 })
+            }
+        },
+    );
+}
+
+/// The three managed-folder methods mobile's project flows call.
+fn register_project_flows(registry: &mut Registry, orchestrator: &Orchestrator) {
+    let failed = |message: String| {
+        RpcError::Fail(json!({"_tag": "OrchestrationDispatchCommandError", "message": message}))
+    };
+    let o = orchestrator.clone();
+    registry.register_unary(
+        "projects.ensureScratch",
+        AuthScope::OrchestrationOperate,
+        move |_, _: Value| {
+            let o = o.clone();
+            async move {
+                let project_id = o.ensure_scratch_project().await.map_err(failed)?;
+                Ok(json!({"projectId": project_id}))
+            }
+        },
+    );
+    #[derive(Deserialize)]
+    struct NewProject {
+        name: String,
+    }
+    let o = orchestrator.clone();
+    registry.register_unary(
+        "projects.createNew",
+        AuthScope::OrchestrationOperate,
+        move |_, input: NewProject| {
+            let o = o.clone();
+            async move {
+                let created = o
+                    .create_named_project(input.name.trim())
+                    .await
+                    .map_err(failed)?;
+                let mut result = json!({
+                    "projectId": created.project_id,
+                    "workspaceRoot": created.workspace_root.display().to_string(),
+                });
+                if let Some(commit_error) = created.commit_error {
+                    result["commitError"] = json!(commit_error);
+                }
+                Ok(result)
+            }
+        },
+    );
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct FromThread {
+        thread_id: ThreadId,
+    }
+    let o = orchestrator.clone();
+    registry.register_unary(
+        "projects.createFromThread",
+        AuthScope::OrchestrationOperate,
+        move |_, input: FromThread| {
+            let o = o.clone();
+            async move {
+                let project_id = o
+                    .promote_scratch_thread(&input.thread_id)
+                    .await
+                    .map_err(failed)?;
+                Ok(json!({"projectId": project_id}))
             }
         },
     );

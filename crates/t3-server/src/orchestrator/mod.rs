@@ -9,6 +9,7 @@
 mod ingest_map;
 mod launch;
 mod locks;
+mod managed;
 mod projects;
 mod streams;
 
@@ -79,12 +80,16 @@ pub(crate) struct Inner {
     pub clock: Arc<dyn Clock>,
     pub environment_id: String,
     pub worktrees_dir: PathBuf,
+    /// The server's state directory: scratch folders and new projects live under it.
+    pub home: PathBuf,
     pub descriptor: ExecutionEnvironmentDescriptor,
     pub providers: ProviderRegistry,
     pub sessions: Sessions,
     pub mcp_tokens: McpTokens,
     /// Set once the server knows where it listens.
     pub mcp_endpoint: OnceLock<String>,
+    /// Whether this home may hold scratch folders (it must not sit inside a git work tree).
+    pub scratch_available: OnceLock<bool>,
     bus: broadcast::Sender<EventBatch>,
     /// Commit and publish happen under this, so batches reach the bus in sequence order.
     lane: Mutex<()>,
@@ -102,6 +107,7 @@ pub(crate) struct OrchestratorParts {
     pub clock: Arc<dyn Clock>,
     pub environment_id: String,
     pub worktrees_dir: PathBuf,
+    pub home: PathBuf,
     pub descriptor: ExecutionEnvironmentDescriptor,
     pub providers: ProviderRegistry,
 }
@@ -115,11 +121,13 @@ impl Orchestrator {
                 clock: parts.clock,
                 environment_id: parts.environment_id,
                 worktrees_dir: parts.worktrees_dir,
+                home: parts.home,
                 descriptor: parts.descriptor,
                 providers: parts.providers,
                 sessions: Sessions::default(),
                 mcp_tokens: McpTokens::new(),
                 mcp_endpoint: OnceLock::new(),
+                scratch_available: OnceLock::new(),
                 bus,
                 lane: Mutex::new(()),
                 locks: locks::KeyedLocks::default(),
