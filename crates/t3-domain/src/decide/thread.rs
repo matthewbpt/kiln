@@ -384,6 +384,34 @@ pub(super) fn visit(ctx: &mut Ctx, visited_at: &str, opened: bool) -> Result<(),
     Ok(())
 }
 
+/// Moves the thread to `project_id`, which must be rooted at the folder the thread already
+/// works in (the server checks that), so its cwd does not change.
+pub(super) fn adopt_folder(
+    ctx: &mut Ctx,
+    project_id: &t3_protocol::ids::ProjectId,
+) -> Result<(), Rejection> {
+    let id = ctx.projection.thread.id.clone();
+    let working = ctx.projection.runs.iter().any(is_active)
+        || ctx
+            .projection
+            .runtime_requests
+            .iter()
+            .any(|request| request.status == RuntimeRequestStatus::Pending);
+    if working {
+        return Err(Rejection::ThreadBusy(
+            id,
+            "still has work in progress. Finish or stop it first.",
+        ));
+    }
+    let now = ctx.now;
+    ctx.mutate_thread(ThreadChange::MetadataUpdated, |thread| {
+        thread.project_id = project_id.clone();
+        thread.worktree_path = None;
+        thread.updated_at = now;
+    });
+    Ok(())
+}
+
 pub(super) fn metadata_update(ctx: &mut Ctx, command: &Command) -> Result<(), Rejection> {
     let Command::ThreadMetadataUpdate {
         command_id,

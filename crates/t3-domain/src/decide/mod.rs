@@ -75,6 +75,9 @@ pub fn decide(
             visited_at, opened, ..
         } => thread::visit(&mut ctx, visited_at, opened.unwrap_or(false))?,
         Command::ThreadMetadataUpdate { .. } => thread::metadata_update(&mut ctx, command)?,
+        Command::ThreadProjectAdoptFolder { project_id, .. } => {
+            thread::adopt_folder(&mut ctx, project_id)?
+        }
         Command::ThreadRuntimeModeSet { runtime_mode, .. } => {
             thread::set_runtime_mode(&mut ctx, *runtime_mode)?
         }
@@ -155,6 +158,11 @@ fn target(
             thread_id,
         }
         | ThreadVisit {
+            command_id,
+            thread_id,
+            ..
+        }
+        | ThreadProjectAdoptFolder {
             command_id,
             thread_id,
             ..

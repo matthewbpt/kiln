@@ -273,3 +273,40 @@ fn delete_only_if_unused_leaves_a_used_thread_alone() {
     assert!(plan.events.is_empty());
     assert!(h.shell().deleted_at.is_none());
 }
+
+#[test]
+fn adopting_a_folder_moves_the_thread_to_the_project_and_clears_its_worktree() {
+    let mut h = Harness::with_thread();
+    h.dispatch(cmd(
+        "thread.metadata.update",
+        json!({"worktreePath": "/work/folder"}),
+    ))
+    .unwrap();
+    let plan = h
+        .dispatch(cmd(
+            "thread.project.adopt-folder",
+            json!({"projectId": "project-2"}),
+        ))
+        .unwrap();
+    assert_eq!(event_types(&plan), ["thread.metadata-updated"]);
+    let thread = &h.projection().thread;
+    assert_eq!(thread.project_id.as_str(), "project-2");
+    assert_eq!(thread.worktree_path, None);
+}
+
+#[test]
+fn a_thread_with_a_run_in_progress_cannot_adopt_a_folder() {
+    let mut h = Harness::with_thread();
+    h.dispatch(dispatch_message("a", "work", json!({"type": "start_immediately"})))
+        .unwrap();
+    let refused = h
+        .dispatch(cmd(
+            "thread.project.adopt-folder",
+            json!({"projectId": "project-2"}),
+        ))
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("still has work in progress"),
+        "{refused}"
+    );
+}
