@@ -194,3 +194,33 @@ fn events_read_back_equal_what_was_written() {
         6
     );
 }
+
+#[test]
+fn a_project_and_a_thread_snapshot_can_be_read_by_id() {
+    let t = common::open();
+    assert!(t.store.project(&"project-1".into()).unwrap().is_none());
+    t.store
+        .write_events(vec![project_event("e1", "One", "created")])
+        .unwrap();
+    assert_eq!(
+        t.store.project(&"project-1".into()).unwrap().unwrap().title,
+        "One"
+    );
+    assert_eq!(t.store.projects().unwrap().len(), 1);
+    t.store
+        .write_events(vec![project_event("e2", "", "deleted")])
+        .unwrap();
+    assert!(t.store.project(&"project-1".into()).unwrap().is_none());
+
+    let events = common::busiest_thread_events();
+    let NewEvent::Thread(created) = &events[0] else {
+        unreachable!()
+    };
+    let thread_id = created.thread_id.clone();
+    let (head, none) = t.store.thread_snapshot(&"nope".into()).unwrap();
+    assert!((head, none.is_none()) == (t.store.head_sequence().unwrap(), true));
+    t.store.write_events(events).unwrap();
+    let (head, projection) = t.store.thread_snapshot(&thread_id).unwrap();
+    assert_eq!(head, t.store.head_sequence().unwrap());
+    assert_eq!(projection.unwrap().thread.id, thread_id);
+}

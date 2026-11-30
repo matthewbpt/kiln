@@ -30,11 +30,26 @@ Status: `todo` / `wip` / `done` (merged to main).
 | PR2   | t3-providers   | Codex app-server adapter (replay fixtures; live test on Linux)                                  | done |
 | PR3   | t3-providers   | ACP adapter + Antigravity flavour                                                               | done |
 | SV1   | t3-server      | axum HTTP + WS, auth/pairing/tickets/DPoP, RPC dispatch, subscriptions                         | done |
-| SV2   | t3-server      | Effect worker + provider ingestion wiring (end-to-end turn with Claude)                        | wip |
+| SV2   | t3-server      | Orchestrator service, effect worker, provider ingestion, orchestration RPC, /mcp backed by it, delegation wiring (end-to-end turn with Claude) | done |
 | MCP1  | t3-mcp         | /mcp streamable HTTP, per-thread tokens, read tools, thread launch/send/read/wait              | done |
-| MCP2  | t3-mcp         | delegate_task / task_status / task_cancel + parent wake-up; worktree tools                     | wip |
-| PEER1 | t3-server      | Peer links (OAuth client, link codes), forwarded MCP calls, thread relay                       | todo   |
+| MCP2  | t3-mcp         | delegate_task / task_status / task_cancel + parent wake-up; worktree tools                     | done |
+| PEER1 | t3-server      | Peer links (OAuth client, link codes), forwarded MCP calls, thread relay                       | wip |
 | CL1   | t3-client      | Connection runtime: connect/pair to any T3 server, shell + thread subscriptions, shared reducer | done |
 | TERM1 | t3-terminal    | PTY + libghostty-vt grid model                                                                 | done |
 | UI1   | t3-app         | GPUI shell: sidebar (envs/projects/threads), thread view, composer                             | done |
-| UI2   | t3-app         | Approvals, tool-call rendering, diff view, terminal pane, settings, command palette            | todo   |
+| UI2   | t3-app         | Approvals, tool-call rendering, diff view, terminal pane, settings, command palette            | wip |
+
+
+## Paused work (weekly usage limit hit 2026-11-30 ~03:00; resets 2026-12-02 08:00 CET)
+
+In-flight branches were checkpointed as `WIP:` commits and pushed to origin (may not build):
+
+| Ticket | Branch | Notes |
+| ------ | ------ | ----- |
+| SV3 (review SV2 + mobile parity: projects.createNew/ensureScratch, fs/vcs pickers, worktree setup scripts + branch rename, provider status/usage limits, /api/orchestration HTTP snapshots, remaining delegation tools) | `t3/sv3-orchestration-hardening-parity` | 4 commits + WIP |
+| PEER1 (peer links, OAuth /oauth/mcp/*, forwarding, thread relay, oracle compat both ways) | `t3/peer-links-peer1` | 1 commit + WIP |
+| UI2 (terminal drawer, server model picker, question cards, diff panel, palette, settings) | `t3/ui2-terminal-picker-diff-palette` | 4 commits + WIP |
+| Linux e2e verification (build/clippy/test + live codex/claude/agy + app on Wayland) | none yet | rerun on matthew-yoga |
+
+To resume: re-send each agent's thread "continue" (their worktrees still exist), or start a fresh
+agent on the branch with the original ticket brief.

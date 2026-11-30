@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use futures::{StreamExt, stream};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use t3_protocol::auth::AuthScope;
 use t3_protocol::server_config::{
     ServerConfig, ServerConfigStreamEvent, ServerLifecycleEvent, ServerLifecycleReady,
@@ -30,6 +30,44 @@ pub(crate) fn register(registry: &mut Registry, state: Arc<ServerState>) {
                 server_time: Some(now()),
             })
         },
+    );
+
+    let get_config_state = state.clone();
+    registry.register_unary(
+        "server.getConfig",
+        AuthScope::OrchestrationRead,
+        move |_, _: AnyPayload| {
+            let state = get_config_state.clone();
+            async move { Ok(server_config(&state)) }
+        },
+    );
+
+    // Providers are detected at startup; a refresh re-asks them for their models.
+    let refresh_state = state.clone();
+    registry.register_unary(
+        "server.refreshProviders",
+        AuthScope::OrchestrationRead,
+        move |_, _: AnyPayload| {
+            let state = refresh_state.clone();
+            async move {
+                state
+                    .orchestrator
+                    .inner
+                    .providers
+                    .probe_models(std::path::PathBuf::from(&state.cwd))
+                    .await;
+                Ok(serde_json::json!({
+                    "providers": state.orchestrator.inner.providers.server_providers(&state.home, &now()),
+                }))
+            }
+        },
+    );
+
+    // No instance narrows the runtime modes a provider offers.
+    registry.register_unary(
+        "server.getProviderRuntimeModeLimits",
+        AuthScope::OrchestrationRead,
+        |_, _: AnyPayload| async { Ok(serde_json::json!({"limits": []})) },
     );
 
     let config_state = state.clone();
@@ -75,8 +113,6 @@ pub(crate) fn register(registry: &mut Registry, state: Arc<ServerState>) {
             stream::iter([RpcResult::Ok(welcome), Ok(ready)]).chain(stream::pending())
         },
     );
-
-    register_shell_stub(registry);
 }
 
 /// The current time as `DateTimeUtc` text.
@@ -93,7 +129,11 @@ fn server_config(state: &ServerState) -> ServerConfig {
         keybindings_config_path: format!("{home}/keybindings.json"),
         keybindings: Vec::new(),
         issues: Vec::new(),
-        providers: Vec::new(),
+        providers: state
+            .orchestrator
+            .inner
+            .providers
+            .server_providers(&state.home, &now()),
         available_editors: Vec::new(),
         observability: ServerObservability {
             logs_directory_path: format!("{home}/logs"),
@@ -113,51 +153,4 @@ fn project_name(cwd: &str) -> String {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| cwd.to_owned())
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SubscribeShellInput {
-    #[serde(default)]
-    after_sequence: Option<u64>,
-    #[serde(default)]
-    http_snapshot_fallback: Option<bool>,
-    #[serde(default)]
-    request_completion_marker: Option<bool>,
-}
-
-/// STUB until orchestration is wired (another ticket replaces this registration): an empty
-/// project/thread list at sequence 0, so the mobile home screen loads instead of erroring.
-fn register_shell_stub(registry: &mut Registry) {
-    registry.register_stream(
-        "orchestration.subscribeShell",
-        AuthScope::OrchestrationRead,
-        |_, input: SubscribeShellInput| {
-            let mut items = Vec::new();
-            match input.after_sequence {
-                // Nothing has happened since sequence 0: an empty replay.
-                Some(0) => {}
-                // A cursor this server never issued.
-                Some(_) if input.http_snapshot_fallback == Some(true) => {
-                    items.push(json!({"kind": "snapshot-required"}));
-                }
-                _ => items.push(json!({
-                    "kind": "snapshot",
-                    "snapshot": {
-                        "schemaVersion": 1,
-                        "snapshotSequence": 0,
-                        "threads": [],
-                        "archivedThreads": [],
-                        "projects": [],
-                    },
-                })),
-            }
-            if input.request_completion_marker == Some(true)
-                && !items.iter().any(|i| i["kind"] == "snapshot-required")
-            {
-                items.push(json!({"kind": "synchronized"}));
-            }
-            stream::iter(items.into_iter().map(RpcResult::Ok)).chain(stream::pending())
-        },
-    );
 }

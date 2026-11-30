@@ -7853,6 +7853,7 @@ name = "t3-server"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "base64 0.22.1",
  "chrono",
@@ -7868,8 +7869,12 @@ dependencies = [
  "serde_json",
  "serde_urlencoded",
  "sha2 0.10.9",
+ "t3-domain",
+ "t3-git",
  "t3-mcp",
  "t3-protocol",
+ "t3-providers",
+ "t3-store",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

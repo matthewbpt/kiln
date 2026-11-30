@@ -1,12 +1,9 @@
-//! `t3-mcp`'s router mounted into the real server app at `/mcp`.
+//! `t3-mcp`'s router mounted into the real server app at `/mcp`, served by the real orchestrator.
 
 mod support;
 
-use std::sync::Arc;
-
 use serde_json::{Value, json};
-use t3_mcp::fake::FakeT3Api;
-use t3_mcp::{McpServer, McpTokens, Modes, ThreadCaller, TokenGrant, mcp_endpoint};
+use t3_mcp::{Modes, ThreadCaller, TokenGrant, mcp_endpoint};
 use t3_server::App;
 
 #[tokio::test]
@@ -14,14 +11,9 @@ async fn the_mcp_router_serves_beside_the_built_in_routes() {
     let home = tempfile::tempdir().unwrap();
     let app = App::open(support::options(home.path())).unwrap();
     let environment_id = app.environment().environment_id.clone();
-    let tokens = McpTokens::new();
-    let mcp = McpServer::new(Arc::new(FakeT3Api::new(&environment_id)), tokens.clone());
+    let tokens = app.orchestrator().mcp_tokens().clone();
     let registry = app.default_registry();
-    let server = app
-        .merge_routes(mcp.router())
-        .serve(registry)
-        .await
-        .unwrap();
+    let server = app.serve(registry).await.unwrap();
     let addr = server.local_addr();
 
     // What the server hands to a provider session for a thread.

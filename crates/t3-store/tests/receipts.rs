@@ -148,3 +148,45 @@ fn a_rejected_command_fails_the_same_way_on_retry() {
     }
     assert_eq!(t.store.head_sequence().unwrap(), 0);
 }
+
+#[test]
+fn a_known_command_can_be_looked_up_without_writing() {
+    let t = common::open();
+    let events = common::busiest_thread_events();
+    let thread = thread_id(&events);
+    assert!(
+        t.store
+            .replay_command(&receipt("cmd-1", &thread))
+            .unwrap()
+            .is_none()
+    );
+    // Looking up must not reserve the id.
+    let original = t
+        .store
+        .commit(Commit {
+            command_receipt: Some(receipt("cmd-1", &thread)),
+            events: events[..3].to_vec(),
+            ..Commit::default()
+        })
+        .unwrap();
+    let replay = t
+        .store
+        .replay_command(&receipt("cmd-1", &thread))
+        .unwrap()
+        .unwrap();
+    assert!(replay.replayed);
+    assert_eq!(replay.sequence, original.sequence);
+    assert_eq!(replay.events, original.events);
+
+    assert!(matches!(
+        t.store.replay_command(&receipt("cmd-1", "other-thread")),
+        Err(StoreError::CommandIdConflict { .. })
+    ));
+    t.store
+        .record_rejected(&receipt("cmd-2", &thread), "nope")
+        .unwrap();
+    assert!(matches!(
+        t.store.replay_command(&receipt("cmd-2", &thread)),
+        Err(StoreError::CommandPreviouslyRejected { .. })
+    ));
+}
