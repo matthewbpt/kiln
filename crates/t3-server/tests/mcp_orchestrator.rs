@@ -308,3 +308,69 @@ async fn a_delegated_task_runs_in_a_child_thread_and_wakes_the_parent_with_its_r
     assert_eq!(status["status"], "completed");
     assert_eq!(status["summary"], "child result");
 }
+
+#[tokio::test]
+async fn a_task_delegated_to_another_provider_is_recorded_under_that_providers_driver() {
+    let fake = FakeProvider::new();
+    let harness =
+        Harness::start_fakes(&fake, &[("claudeAgent", "claudeAgent"), ("codex", "codex")]).await;
+    let repo = init_repo();
+    let mut rpc = harness.rpc().await;
+    rpc.ok(
+        "projects.mutate",
+        json!({"type": "project.create", "commandId": "p", "projectId": "project-1",
+               "title": "Demo", "workspaceRoot": repo.path().display().to_string()}),
+    )
+    .await;
+    fake.script(|ctx| hold_at(ctx, "parent", "parent done"));
+    let launched = rpc
+        .ok(
+            "orchestration.launchThread",
+            json!({"commandId": "l", "projectId": "project-1", "title": "Parent",
+                   "modelSelection": {"instanceId": "claudeAgent", "model": "fake-model"},
+                   "runtimeMode": "full-access", "interactionMode": "default",
+                   "workspaceStrategy": {"type": "root"},
+                   "initialMessage": {"text": "parent task", "attachments": []}}),
+        )
+        .await;
+    let parent = launched["threadId"].as_str().unwrap().to_owned();
+    until(async || !fake.opened().is_empty()).await;
+    let config = fake.opened()[0].mcp.clone().unwrap();
+    let mut mcp = Mcp::connect(&config.endpoint, &config.authorization_header).await;
+    until(async || {
+        rpc.ok(
+            "orchestration.getThreadProjection",
+            json!({"threadId": parent}),
+        )
+        .await["runs"][0]["status"]
+            == "running"
+    })
+    .await;
+    fake.script(|ctx| reply(ctx, "child result"));
+    let task = mcp
+        .tool(
+            "delegate_task",
+            json!({"task": "work", "mode": "async", "target": {"providerInstanceId": "codex"}}),
+        )
+        .await
+        .expect("delegate");
+    let child = task["childThreadId"].as_str().unwrap().to_owned();
+    let projection = rpc
+        .ok(
+            "orchestration.getThreadProjection",
+            json!({"threadId": child}),
+        )
+        .await;
+    assert_eq!(projection["thread"]["providerInstanceId"], "codex");
+    let drivers: Vec<&Value> = projection["providerThreads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| &t["driver"])
+        .collect();
+    assert!(
+        !drivers.is_empty() && drivers.iter().all(|d| **d == "codex"),
+        "{drivers:?}"
+    );
+    fake.release("parent");
+}

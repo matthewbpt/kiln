@@ -1145,9 +1145,44 @@ What runs today, and where it differs from upstream.
   arrived; the provider's own `user_message` items are dropped.
 - **Recovery** (`effects::recover`): reconcile the outbox, then end every run that was active as
   `interrupted` (which lands its checkpoint and starts any queued run).
-- **Launch**: `orchestration.launchThread` makes the worktree *before* `thread.create`, so the
-  first run starts `starting` rather than upstream's `preparing` → `prepared-run.release` flow.
-  No setup script, no `t3.json` scripts, no branch rename after a generated title.
+- **Launch**: a launch with a message into a `worktree` strategy creates the thread bound to a
+  temporary `t3/<hex>` branch and dispatches the message `defer_start`: the run is `preparing`
+  (a `workspace-preparation:<run>` command-execution row shows it) and `orchestrator/prepare.rs`
+  prepares it in the background (`after_commit` sees the `run.created`): `prepared-run.progress`
+  (`worktree`) → `t3_git::worktree::create_worktree` → `thread.metadata.update` (branch, worktree
+  path) → the branch is renamed from the first message (`rename_branch`; the name is the first
+  five words, not an LLM) → `progress` (`setup`) → the setup script (project script with
+  `runOnWorktreeCreate`, else `t3.json`'s) run to completion with `T3CODE_PROJECT_ROOT` /
+  `T3CODE_WORKTREE_PATH` → `prepared-run.release` (which creates the checkpoint scope and the
+  `provider-turn.start` effect). A failure ends the run `failed` with `workspace_preparation_failed`
+  (`TurnCompleted(Failed)`) and removes a worktree no thread was told about. Launches without a
+  message, and `root`/`existing_worktree` strategies, still bind the workspace before
+  `thread.create`. A retried launch re-sends its first message (its own idempotency key).
+  `prepared-run.retry` is not implemented; no async setup tracking (`subscribeWorktreeSetup`).
+- **Managed folders** (`orchestrator/managed.rs`): `projects.ensureScratch` (a "No project" project
+  at `<home>/scratch`, created once, lucide icon), `projects.createNew` (a git repository under
+  `<home>/projects/<slug>` with README, `assets/icon.svg` and an "Initial commit"; contents match a
+  real T3 server byte for byte), `projects.createFromThread` (`thread.project.adopt-folder`).
+  A launch into the scratch project gets a folder per thread (`<date>-<words>-<id8>`); a `worktree`
+  strategy there becomes that folder. `server.getConfig` carries `scratchWorkspaceRoot` and
+  `newProjectsRoot`; the descriptor advertises `threadProjectFromScratch` and `vcsBranchStatus`.
+- **Workspace and VCS RPCs** (`workspace.rs`, `vcs_rpc.rs`, `t3-git::repo`): `filesystem.browse` /
+  `getMetadata`, `projects.listEntries` / `searchEntries` / `readFile` / `writeFile`, `vcs.listRefs` /
+  `refreshStatus` / `refreshBranch` / `createRef` / `switchRef` / `createWorktree` /
+  `removeWorktree` / `init` / `pull`, and the `subscribeVcsBranch` / `subscribeVcsStatus` streams
+  (polled every 2 s). Checked against a real server in `docs/reference/fixtures/ws/oracle/`. Reads
+  are not gated by workspace (the scope covers the account); writes need the folder to be a project,
+  tracked folder, managed worktree or thread worktree. Search ranking is simpler than T3's fuzzy
+  scorer; `branchChanges` is always zero and `pr` null.
+- **Provider sessions**: the session record is attached on the first turn and updated from the
+  adapter's own `provider_session.updated` events (status, `startupPhase`, `lastError`) and when the
+  session ends or is replaced (`stopped`, or `error` if a turn was open). Provider usage windows
+  (`usage_limits.updated`) merge by id into `server.getConfig` providers' `usageLimits` and are
+  pushed on `subscribeServerConfig` as `providerStatuses`.
+- **HTTP snapshots**: `/api/orchestration/shell`, `/threads/:id`, `/threads/:id/bounded` and
+  `/threads/:id/history` need `orchestration:read` and `x-t3-orchestration-protocol: 2`; bounded
+  answers are whole projections with `hasMoreHistory: false`; history pages are empty; a missing
+  thread is the structured 404. `/transcript` is still 501.
 - **MCP** (`mcp_api.rs`): `T3Api` over the orchestrator, including delegation. After any commit
   that touches a run, `settle_delegation` calls `child_settled` (child → parent) and
   `wake_settled` (a finished wake run).
@@ -1156,8 +1191,13 @@ What runs today, and where it differs from upstream.
   `<home>/settings.json`; `enabled: false` turns one off). Models start from a static list and are
   replaced by the provider's own list after a background probe at startup (or `server.refreshProviders`).
 
-**Deferred**: `prepared-run.*`/`defer_start`, steer-restart, `provider.switch`, forks, rollback,
-`projects.createNew`/`ensureScratch`/`createFromThread`, filesystem/vcs/workspace RPCs the mobile
-project picker uses, provider session status updates after attach, usage limits, `create_threads`,
-`worktree_handoff`, `thread_organize`, `thread_update`, peer links, `/api/orchestration/*` HTTP
-snapshots (still 501).
+- **Projects** (`projects.rs`): one live project per workspace root, `project.delete` deletes its
+  threads first and a replay answers with the deleted project, a repeated pin or archive keeps
+  its first time. Rejections are not recorded as receipts (so a retry after the cause is fixed works).
+- **Thread locks** (`orchestrator/locks.rs`) are dropped when idle.
+
+**Deferred**: `prepared-run.retry`, steer-restart, `provider.switch`, forks, rollback,
+usage-limit recovery (`limitRecovery`), `projects.listIgnoredFiles`, `workspace.*` task folders,
+`subscribeWorktreeSetup`, peer links, `/api/orchestration/threads/:id/transcript`, and a few
+crash-safety gaps: delegation settlement is not replayed on restart, pending process-bound outbox
+rows survive a restart, and a stale `interrupt` effect can end a newer run.

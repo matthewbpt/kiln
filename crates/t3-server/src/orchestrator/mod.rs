@@ -457,6 +457,13 @@ impl Orchestrator {
             .blocking(move |store| store.thread_projection(&id))
             .await?;
         let (instance_id, project_id) = match (&projection, &wire["modelSelection"]) {
+            // A delegated child runs on the provider the request names, not its parent's.
+            (Some(p), selection) if command.command_type() == "delegated_task.request" => (
+                selection["instanceId"]
+                    .as_str()
+                    .map_or_else(|| p.thread.provider_instance_id.to_string(), str::to_owned),
+                p.thread.project_id.to_string(),
+            ),
             (Some(p), _) => (
                 p.thread.provider_instance_id.to_string(),
                 p.thread.project_id.to_string(),

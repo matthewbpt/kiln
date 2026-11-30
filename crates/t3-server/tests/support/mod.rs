@@ -57,6 +57,38 @@ impl Harness {
         Self::start_fake_in(tempfile::tempdir().unwrap(), fake).await
     }
 
+    /// A server with one scripted fake per `(instance id, driver)`.
+    pub async fn start_fakes(
+        fake: &fake_provider::FakeProvider,
+        instances: &[(&str, &str)],
+    ) -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let mut options = options(home.path());
+        options.providers = t3_server::providers::ProviderSetup::Explicit(
+            instances
+                .iter()
+                .map(|(id, driver)| t3_server::providers::ProviderInstanceSpec {
+                    instance_id: (*id).into(),
+                    driver: (*driver).into(),
+                    display_name: (*id).into(),
+                    instance: fake.instance(id),
+                    models: fake_provider::FakeProvider::models(),
+                    version: None,
+                })
+                .collect(),
+        );
+        let app = App::open(options).unwrap();
+        let registry = app.default_registry();
+        let server = app.serve(registry).await.unwrap();
+        let base = format!("http://{}", server.local_addr());
+        Harness {
+            home,
+            server,
+            base,
+            http: reqwest::Client::new(),
+        }
+    }
+
     /// Like [`Self::start_fake`] on an existing home (a restart).
     pub async fn start_fake_in(
         home: tempfile::TempDir,
