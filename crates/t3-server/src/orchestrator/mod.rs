@@ -16,6 +16,7 @@ mod streams;
 
 pub(crate) use ingest_map::{EventMapper, failure};
 pub use launch::{InitialMessage, LaunchError, LaunchInput, LaunchOutcome};
+pub(crate) use prepare::setup_script;
 pub use projects::ProjectError;
 pub(crate) use streams::{shell_stream, thread_stream};
 

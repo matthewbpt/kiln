@@ -16,6 +16,7 @@ pub mod effects;
 pub mod environment;
 mod http;
 mod mcp_api;
+mod mcp_manage;
 mod methods;
 mod orchestration_rpc;
 pub mod orchestrator;

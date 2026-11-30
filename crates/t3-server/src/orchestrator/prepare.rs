@@ -226,7 +226,7 @@ impl Orchestrator {
 }
 
 /// The script that runs when a worktree is created: the project's own, or `t3.json`'s.
-async fn setup_script(
+pub(crate) async fn setup_script(
     root: &Path,
     project: &t3_protocol::orchestration::ProjectShell,
 ) -> Option<ProjectScript> {

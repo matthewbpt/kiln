@@ -392,7 +392,9 @@ pub(super) fn snooze(ctx: &mut Ctx, until: &str) -> Result<(), Rejection> {
         .map_err(|_| Rejection::Invalid(format!("{until} is not a valid timestamp.")))?;
     let now = ctx.now;
     if until.as_datetime() <= now.as_datetime() {
-        return Err(Rejection::Invalid("snoozedUntil must be in the future.".into()));
+        return Err(Rejection::Invalid(
+            "snoozedUntil must be in the future.".into(),
+        ));
     }
     if ctx
         .projection
