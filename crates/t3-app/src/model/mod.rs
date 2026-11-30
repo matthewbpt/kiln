@@ -15,6 +15,7 @@ pub mod palette;
 pub mod prefs;
 pub mod projects;
 pub mod question;
+pub mod sidebar;
 mod transcript;
 mod types;
 
@@ -32,8 +33,9 @@ pub use draft::{
 };
 pub use links::{LinkAccess, LinkStatus, LinkedEnvironment};
 pub use manage::{Confirmation, ConfirmedAction};
-pub use prefs::{Preferences, ThemePreference};
+pub use prefs::{Preferences, SidebarListMode, ThemePreference};
 pub use projects::AddProject;
+pub use sidebar::{GroupKey, SidebarGroup, SidebarList, SidebarRow, SidebarShelf};
 pub use transcript::{Transcript, TranscriptChange};
 pub use types::*;
 
@@ -158,6 +160,19 @@ pub enum Command {
     },
     UnarchiveThread {
         thread_id: ThreadId,
+    },
+    /// `thread.visit`: the user opened the thread (or a run finished while they were on it), so
+    /// what finished before `visited_at` is read (clears the *Done* tag).
+    VisitThread {
+        thread_id: ThreadId,
+        visited_at: DateTime<Utc>,
+        /// The user opened the thread, as opposed to new activity on an open one.
+        opened: bool,
+    },
+    /// `thread.settle` / `thread.unsettle`.
+    SetThreadSettled {
+        thread_id: ThreadId,
+        settled: bool,
     },
     /// Permanently delete a thread and its history (`thread.delete`).
     DeleteThread {
@@ -302,23 +317,6 @@ pub enum ComposerAction {
     Stop,
 }
 
-pub struct SidebarEnvironment<'a> {
-    pub environment: &'a Environment,
-    /// Archived projects are left out unless archived items are shown.
-    pub projects: Vec<SidebarProject<'a>>,
-    /// Archived projects hidden by the archived toggle.
-    pub archived_projects: usize,
-}
-
-pub struct SidebarProject<'a> {
-    pub project: &'a Project,
-    pub collapsed: bool,
-    /// Visible threads, newest first (empty when collapsed).
-    pub threads: Vec<&'a ThreadShell>,
-    /// Archived threads hidden by the archived toggle.
-    pub archived_count: usize,
-}
-
 #[derive(Default)]
 pub struct AppState {
     environments: Vec<Environment>,
@@ -326,8 +324,15 @@ pub struct AppState {
     threads: HashMap<ThreadId, ThreadShell>,
     transcripts: HashMap<ThreadId, Transcript>,
     selected: Option<ThreadId>,
-    collapsed: HashSet<ProjectId>,
+    /// Groups of the thread list the user closed.
+    collapsed: HashSet<GroupKey>,
     show_archived: bool,
+    list_mode: SidebarListMode,
+    /// The Working and Settled shelves, closed unless the user opens them.
+    working_expanded: bool,
+    settled_expanded: bool,
+    /// The thread whose opening the server has been told about.
+    visit_opened: Option<ThreadId>,
     expanded_items: HashSet<ItemId>,
     drafts: HashMap<ThreadId, String>,
     composer_overrides: HashMap<ThreadId, (ModelSelection, RuntimeMode)>,
@@ -521,7 +526,6 @@ impl AppState {
 
     fn remove_project(&mut self, id: &ProjectId) {
         self.projects.retain(|p| &p.id != id);
-        self.collapsed.remove(id);
         let gone: Vec<ThreadId> = self
             .threads
             .values()
@@ -648,69 +652,6 @@ impl AppState {
         Some(status)
     }
 
-    /// Environments (local first, then in arrival order) → projects → threads.
-    pub fn sidebar(&self) -> Vec<SidebarEnvironment<'_>> {
-        let mut envs: Vec<&Environment> = self.environments.iter().collect();
-        envs.sort_by_key(|e| e.kind != EnvironmentKind::Local);
-        envs.into_iter()
-            .map(|environment| {
-                let own = || {
-                    self.projects
-                        .iter()
-                        .filter(|p| p.environment_id == environment.id)
-                };
-                SidebarEnvironment {
-                    environment,
-                    projects: own()
-                        .filter(|p| self.show_archived || !p.archived)
-                        .map(|project| self.sidebar_project(project))
-                        .collect(),
-                    archived_projects: if self.show_archived {
-                        0
-                    } else {
-                        own().filter(|p| p.archived).count()
-                    },
-                }
-            })
-            .collect()
-    }
-
-    fn sidebar_project<'a>(&'a self, project: &'a Project) -> SidebarProject<'a> {
-        let collapsed = self.collapsed.contains(&project.id);
-        let mut threads: Vec<&ThreadShell> = self
-            .threads
-            .values()
-            .filter(|t| t.project_id == project.id)
-            .collect();
-        let archived_count = if self.show_archived {
-            0
-        } else {
-            let before = threads.len();
-            threads.retain(|t| !t.archived);
-            before - threads.len()
-        };
-        threads.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
-        if collapsed {
-            threads.clear();
-        }
-        SidebarProject {
-            project,
-            collapsed,
-            threads,
-            archived_count,
-        }
-    }
-
-    /// Thread ids in visible sidebar order (keyboard navigation).
-    pub fn navigation_order(&self) -> Vec<ThreadId> {
-        self.sidebar()
-            .into_iter()
-            .flat_map(|e| e.projects)
-            .flat_map(|p| p.threads)
-            .map(|t| t.id.clone())
-            .collect()
-    }
-
     /// Where a terminal for `id` runs: the thread's worktree, else its project's workspace
     /// root. In this machine's environment that is a local PTY; in any other, the server's.
     pub fn terminal_target(&self, id: &ThreadId) -> TerminalTarget {
@@ -771,12 +712,6 @@ impl AppState {
         };
         self.selected = Some(order[ix].clone());
         self.new_draft = None;
-    }
-
-    pub fn toggle_project_collapsed(&mut self, id: &ProjectId) {
-        if !self.collapsed.remove(id) {
-            self.collapsed.insert(id.clone());
-        }
     }
 
     pub fn toggle_show_archived(&mut self) {

@@ -391,12 +391,13 @@ async fn orchestration_shell(State(state): State<AppState>, headers: HeaderMap) 
     json_or(
         async {
             orchestration_guard(&state, &headers)?;
-            let snapshot = state
+            let mut snapshot = state
                 .server
                 .orchestrator
                 .blocking(|store| store.shell_snapshot())
                 .await
                 .map_err(|e| orchestration_failure("orchestration_snapshot_failed", e))?;
+            crate::repository_identity::enrich(&mut snapshot.projects).await;
             serde_json::to_value(snapshot)
                 .map_err(|e| orchestration_failure("orchestration_snapshot_failed", e))
         }

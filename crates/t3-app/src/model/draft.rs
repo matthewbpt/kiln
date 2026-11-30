@@ -350,7 +350,7 @@ impl AppState {
         };
         let (model, runtime_mode) = self.initial_selection(project_id.as_ref(), &environment_id);
         if let Some(project) = &project_id {
-            self.collapsed.remove(project);
+            self.expand_project_group(project);
         }
         self.selected = None;
         self.new_draft = Some(NewThreadDraft {
@@ -690,7 +690,7 @@ impl AppState {
             return None;
         }
         self.new_draft = None;
-        self.collapsed.remove(&shell.project_id);
+        self.expand_project_group(&shell.project_id);
         self.selected = Some(shell.id.clone());
         Some(shell.id.clone())
     }

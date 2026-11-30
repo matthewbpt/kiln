@@ -1,4 +1,5 @@
-//! Left sidebar: environment headers → collapsible projects → thread rows.
+//! Left sidebar: the thread list in one of three layouts (merged, by machine, by project), with
+//! the Working and Settled shelves under it. What goes where is [`crate::model::sidebar`].
 
 use chrono::{DateTime, Utc};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -7,18 +8,40 @@ use gpui_kit::component::{Icon, IconName, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::manage::{ThreadMenu, project_menu, thread_menu};
+use super::manage::{ProjectMenu, project_group_menu, thread_menu};
 use super::{NewThread, NewThreadInCurrentProject, Workspace};
-use crate::model::{ConnectionState, EnvironmentId, EnvironmentKind, ThreadShell, ThreadStatus};
+use crate::model::{
+    ConnectionState, EnvironmentId, EnvironmentKind, GroupKey, SidebarGroup, SidebarListMode,
+    SidebarRow, SidebarShelf, ThreadId,
+};
 use crate::theme::{ActiveTokens as _, Tokens};
 
 /// Height reserved for the macOS traffic lights / titlebar drag area.
 pub(crate) const TITLEBAR_HEIGHT: f32 = 52.;
 
 impl Workspace {
+    pub fn set_list_mode(&mut self, mode: SidebarListMode, cx: &mut Context<Self>) {
+        self.state.set_list_mode(mode);
+        self.save_preferences(cx);
+        cx.notify();
+    }
+
+    /// Opens the Working and Settled shelves (they start closed).
+    pub fn open_shelves(&mut self, cx: &mut Context<Self>) {
+        if !self.state.working_expanded() {
+            self.state.toggle_working_expanded();
+        }
+        if !self.state.settled_expanded() {
+            self.state.toggle_settled_expanded();
+        }
+        cx.notify();
+    }
+
     pub(super) fn render_sidebar(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Div {
         let tokens = *cx.tokens();
         let selected = self.state.selected().cloned();
+        let sidebar = self.state.sidebar_list();
+        let mode = sidebar.mode;
         let mut list = div()
             .id("sidebar-scroll")
             .flex()
@@ -29,217 +52,99 @@ impl Workspace {
             .px_2()
             .pb_2();
 
-        for env in self.state.sidebar() {
-            let env_kind = match env.environment.kind {
-                EnvironmentKind::Local => "Local",
-                EnvironmentKind::Remote => "Remote",
-            };
-            let connection = match env.environment.connection {
-                ConnectionState::Connected => tokens.success,
-                ConnectionState::Connecting | ConnectionState::Backoff => tokens.warning,
-                ConnectionState::AuthFailed => tokens.error,
-                ConnectionState::Disconnected => tokens.muted_foreground,
-            };
-            let remove_id = env.environment.id.clone();
-            list = list.child(
-                div()
-                    .id(SharedString::from(format!(
-                        "env-{}",
-                        env.environment.id.as_str()
-                    )))
-                    .group("env-header")
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_2()
-                    .pt_4()
-                    .pb_1()
-                    .text_xs()
-                    .text_color(tokens.sidebar_muted_foreground)
-                    .child(
-                        Icon::new(match env.environment.kind {
-                            EnvironmentKind::Local => IconName::HardDrive,
-                            EnvironmentKind::Remote => IconName::Globe,
-                        })
-                        .xsmall(),
-                    )
-                    .child(
-                        div()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(env.environment.label.clone()),
-                    )
-                    .child(div().size(px(6.)).rounded_full().bg(connection))
-                    .when(
-                        env.environment.connection != ConnectionState::Connected,
-                        |d| {
-                            d.child(
-                                div()
-                                    .text_color(connection)
-                                    .child(env.environment.connection.label()),
-                            )
-                        },
-                    )
-                    .child(div().flex_1())
-                    .when(env.environment.kind == EnvironmentKind::Remote, |d| {
-                        d.child(
-                            div()
-                                .id(SharedString::from(format!(
-                                    "remove-env-{}",
-                                    env.environment.id.as_str()
-                                )))
-                                .invisible()
-                                .group_hover("env-header", |s| s.visible())
-                                .p_0p5()
-                                .rounded_sm()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(tokens.accent))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.remove_environment(&remove_id, cx)
-                                }))
-                                .child(Icon::new(IconName::Close).xsmall()),
-                        )
-                    })
-                    .when(env.environment.kind == EnvironmentKind::Remote, |d| {
-                        d.child(env_kind)
-                    }),
-            );
-
-            let env_id = env.environment.id.clone();
-            let no_projects = env.projects.is_empty();
-            if env.archived_projects > 0 {
+        // The machine headers carry the connection state; the other layouts only say so when a
+        // machine is not reachable.
+        if mode != SidebarListMode::ByMachine {
+            for env in self
+                .state
+                .environments()
+                .iter()
+                .filter(|e| e.connection != ConnectionState::Connected)
+            {
                 list = list.child(
                     div()
+                        .id(SharedString::from(format!(
+                            "env-notice-{}",
+                            env.id.as_str()
+                        )))
                         .px_2()
-                        .pb_1()
+                        .pt_2()
                         .text_xs()
                         .text_color(tokens.sidebar_muted_foreground)
-                        .child(format!(
-                            "{} archived — use Show archived below",
-                            env.archived_projects
-                        )),
+                        .child(format!("{} · {}", env.label, env.connection.label())),
                 );
             }
-            for project in env.projects {
-                let pid = project.project.id.clone();
-                let pid_new = pid.clone();
-                let menu_info = self.project_menu_info(&pid);
-                let entity = cx.entity();
-                let row = div()
-                    .id(SharedString::from(format!("project-{}", pid.as_str())))
-                    .test_support()
-                    .group("project-row")
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .h(px(30.))
-                    .px_2()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .text_sm()
-                    .text_color(tokens.sidebar_foreground)
-                    .when(project.project.archived, |d| d.opacity(0.6))
-                    .hover(|s| s.bg(tokens.sidebar_row_hover))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.state.toggle_project_collapsed(&pid);
-                        cx.notify();
-                    }))
-                    .child(
-                        Icon::new(if project.collapsed {
-                            IconName::ChevronRight
-                        } else {
-                            IconName::ChevronDown
-                        })
-                        .xsmall()
-                        .text_color(tokens.sidebar_muted_foreground),
-                    )
-                    .child(
-                        Icon::new(if project.collapsed {
-                            IconName::FolderClosed
-                        } else {
-                            IconName::FolderOpen
-                        })
-                        .small()
-                        .text_color(tokens.sidebar_muted_foreground),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(project.project.name.clone()),
-                    )
-                    .when_some(menu_info.clone(), |d, info| {
-                        d.child(
-                            div()
-                                .id(SharedString::from(format!(
-                                    "project-menu-{}",
-                                    info.id.as_str()
-                                )))
-                                .test_support()
-                                .invisible()
-                                .group_hover("project-row", |s| s.visible())
-                                .on_click(|_, _, cx| cx.stop_propagation())
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "project-menu-button-{}",
-                                        info.id.as_str()
-                                    )))
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::Ellipsis)
-                                    .tooltip("Project actions")
-                                    .dropdown_menu(project_menu(entity.clone(), info)),
-                                ),
-                        )
-                    })
-                    .child(
-                        div()
-                            .id(SharedString::from(format!(
-                                "new-thread-{}",
-                                pid_new.as_str()
-                            )))
-                            .invisible()
-                            .group_hover("project-row", |s| s.visible())
-                            .p_0p5()
-                            .rounded_sm()
-                            .hover(|s| s.bg(tokens.accent))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.new_thread_in(&pid_new, window, cx);
-                            }))
-                            .child(
-                                Icon::new(IconName::Plus)
-                                    .xsmall()
-                                    .text_color(tokens.sidebar_muted_foreground),
-                            ),
-                    );
-                match menu_info {
-                    Some(info) => list = list.child(row.context_menu(project_menu(entity, info))),
-                    None => list = list.child(row),
-                }
+        }
 
-                for thread in &project.threads {
-                    let status = self
-                        .state
-                        .thread_status(&thread.id)
-                        .unwrap_or(ThreadStatus::Idle);
-                    let is_selected = selected.as_ref() == Some(&thread.id);
-                    let menu = self.thread_menu_info(&thread.id);
-                    list = list.child(thread_row(thread, status, is_selected, menu, &tokens, cx));
-                }
-                if !project.collapsed && project.threads.is_empty() {
-                    list = list.child(
-                        div()
-                            .pl(px(30.))
-                            .py_1()
-                            .text_xs()
-                            .text_color(tokens.sidebar_muted_foreground)
-                            .child("No threads yet"),
-                    );
+        for group in &sidebar.groups {
+            match &group.key {
+                GroupKey::All => {}
+                GroupKey::Machine(_) => list = list.child(machine_header(group, &tokens, cx)),
+                GroupKey::Project(_) => {
+                    list = list.child(self.project_group_header(group, &tokens, cx))
                 }
             }
-            list = list.child(add_project_entry(&env_id, no_projects, &tokens, cx));
+            let indent = group.key != GroupKey::All;
+            for row in &group.rows {
+                list = list.child(self.thread_row(row, selected.as_ref(), indent, &tokens, cx));
+            }
+            if indent && !group.collapsed && group.rows.is_empty() {
+                list = list.child(
+                    div()
+                        .pl(px(30.))
+                        .py_1()
+                        .text_xs()
+                        .text_color(tokens.sidebar_muted_foreground)
+                        .child("No threads yet"),
+                );
+            }
+            if let (GroupKey::Machine(env_id), false) = (&group.key, group.collapsed) {
+                if group.archived_projects > 0 {
+                    list = list.child(
+                        div()
+                            .px_2()
+                            .pb_1()
+                            .text_xs()
+                            .text_color(tokens.sidebar_muted_foreground)
+                            .child(format!(
+                                "{} archived — use Show archived below",
+                                group.archived_projects
+                            )),
+                    );
+                }
+                list = list.child(add_project_entry(
+                    Some(env_id),
+                    group.projects.is_empty(),
+                    &tokens,
+                    cx,
+                ));
+            }
+        }
+        if mode != SidebarListMode::ByMachine {
+            // A machine with no project at all says how to add one; otherwise one quiet row.
+            for env in self.state.environments() {
+                if !self.state.has_projects_on(&env.id) {
+                    list = list.child(add_project_entry(Some(&env.id), true, &tokens, cx));
+                }
+            }
+            if self.state.has_projects() {
+                list = list.child(add_project_entry(None, false, &tokens, cx));
+            }
+            if mode == SidebarListMode::Merged
+                && self.state.has_projects()
+                && sidebar.groups[0].rows.is_empty()
+                && sidebar.working.count + sidebar.settled.count == 0
+            {
+                list = list.child(
+                    div()
+                        .id("no-threads")
+                        .px_2()
+                        .pt_2()
+                        .text_xs()
+                        .text_color(tokens.sidebar_muted_foreground)
+                        .child("No threads yet. Start one with New thread."),
+                );
+            }
         }
 
         if self.state.environments().is_empty() {
@@ -253,15 +158,31 @@ impl Workspace {
             );
         }
 
-        let archived_total: usize = self
-            .state
-            .sidebar()
-            .iter()
-            .map(|e| {
-                e.archived_projects + e.projects.iter().map(|p| p.archived_count).sum::<usize>()
-            })
-            .sum();
+        let archived_total = sidebar.archived_hidden;
         let show_archived = self.state.show_archived();
+        // Working and Settled sit under the list, whatever the layout, so what is running (and
+        // what was put away) is always one click away.
+        let shelves = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .px_2()
+            .child(self.shelf(
+                "working",
+                "Working",
+                &sidebar.working,
+                selected.as_ref(),
+                &tokens,
+                cx,
+            ))
+            .child(self.shelf(
+                "settled",
+                "Settled",
+                &sidebar.settled,
+                selected.as_ref(),
+                &tokens,
+                cx,
+            ));
 
         div()
             .flex()
@@ -320,6 +241,7 @@ impl Workspace {
                     ),
             )
             .child(list)
+            .child(shelves)
             .when_some(self.info.clone(), |d, info| {
                 d.child(
                     div()
@@ -437,22 +359,20 @@ impl Workspace {
     }
 }
 
-/// The way to add a project on one environment: a quiet row under its projects, or, when it
-/// has none, an explanation with a button.
+/// The way to add a project: a quiet row under the projects, or, when `empty`, an explanation
+/// with a button. `environment` is the machine it adds to (else the first reachable one).
 fn add_project_entry(
-    environment_id: &EnvironmentId,
+    environment: Option<&EnvironmentId>,
     empty: bool,
     tokens: &Tokens,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
-    let id = environment_id.clone();
+    let suffix = environment.map_or(String::new(), |e| format!("-{}", e.as_str()));
+    let target = environment.cloned();
     let open =
-        cx.listener(move |this, _, window, cx| this.open_add_project(Some(id.clone()), window, cx));
+        cx.listener(move |this, _, window, cx| this.open_add_project(target.clone(), window, cx));
     let button = div()
-        .id(SharedString::from(format!(
-            "add-project-{}",
-            environment_id.as_str()
-        )))
+        .id(SharedString::from(format!("add-project{suffix}")))
         .test_support()
         .flex()
         .items_center()
@@ -472,10 +392,7 @@ fn add_project_entry(
         .child("Add project");
     if empty {
         div()
-            .id(SharedString::from(format!(
-                "no-projects-{}",
-                environment_id.as_str()
-            )))
+            .id(SharedString::from(format!("no-projects{suffix}")))
             .test_support()
             .flex()
             .flex_col()
@@ -487,16 +404,16 @@ fn add_project_entry(
                 div()
                     .text_xs()
                     .text_color(tokens.sidebar_muted_foreground)
-                    .child("No projects yet. Add a folder to start your first thread."),
+                    .child(match environment {
+                        Some(_) => "No projects yet. Add a folder to start your first thread.",
+                        None => "No projects yet.",
+                    }),
             )
             .child(button.border_1().border_color(tokens.border).px_2p5())
             .into_any_element()
     } else {
         div()
-            .id(SharedString::from(format!(
-                "add-project-row-{}",
-                environment_id.as_str()
-            )))
+            .id(SharedString::from(format!("add-project-row{suffix}")))
             .flex()
             .flex_col()
             .child(button)
@@ -504,103 +421,434 @@ fn add_project_entry(
     }
 }
 
-fn thread_row(
-    thread: &ThreadShell,
-    status: ThreadStatus,
-    selected: bool,
-    menu: Option<ThreadMenu>,
+/// A machine's header in the by-machine list: connection state, a count, and a chevron that
+/// folds its threads away.
+fn machine_header(
+    group: &SidebarGroup<'_>,
     tokens: &Tokens,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
-    let id = thread.id.clone();
-    let dot = tokens.status_color(status);
-    let entity = cx.entity();
-    let row = div()
-        .id(SharedString::from(format!("thread-{}", thread.id.as_str())))
+    let Some(environment) = group.environment else {
+        return div().into_any_element();
+    };
+    let key = group.key.clone();
+    let connection = match environment.connection {
+        ConnectionState::Connected => tokens.success,
+        ConnectionState::Connecting | ConnectionState::Backoff => tokens.warning,
+        ConnectionState::AuthFailed => tokens.error,
+        ConnectionState::Disconnected => tokens.muted_foreground,
+    };
+    let remote = environment.kind == EnvironmentKind::Remote;
+    let remove_id = environment.id.clone();
+    div()
+        .id(SharedString::from(format!(
+            "env-{}",
+            environment.id.as_str()
+        )))
         .test_support()
-        .group("thread-row")
+        .group("env-header")
         .flex()
         .items_center()
         .gap_2()
-        .h(px(30.))
-        .pl(px(30.))
-        .pr_2()
-        .rounded_md()
+        .px_2()
+        .pt_4()
+        .pb_1()
+        .text_xs()
         .cursor_pointer()
-        .text_sm()
-        .when(selected, |d| {
-            d.bg(tokens.sidebar_row_selected)
-                .shadow_xs()
-                .text_color(tokens.foreground)
-        })
-        .when(!selected, |d| {
-            d.text_color(tokens.sidebar_foreground.opacity(0.85))
-                .hover(|s| s.bg(tokens.sidebar_row_hover))
-        })
-        .when(thread.archived, |d| d.opacity(0.6))
-        .on_click(cx.listener(move |this, _, window, cx| {
-            this.select_thread(&id, window, cx);
-            this.focus.focus(window, cx);
+        .text_color(tokens.sidebar_muted_foreground)
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.state.toggle_group_collapsed(&key);
+            cx.notify();
         }))
         .child(
-            div()
-                .flex_none()
-                .size(px(7.))
-                .rounded_full()
-                .when_some(dot, |d, c| d.bg(c)),
+            Icon::new(if group.collapsed {
+                IconName::ChevronRight
+            } else {
+                IconName::ChevronDown
+            })
+            .xsmall(),
+        )
+        .child(
+            Icon::new(match environment.kind {
+                EnvironmentKind::Local => IconName::HardDrive,
+                EnvironmentKind::Remote => IconName::Globe,
+            })
+            .xsmall(),
         )
         .child(
             div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .child(thread.title.clone()),
+                .font_weight(FontWeight::MEDIUM)
+                .child(environment.label.clone()),
         )
-        .child(
-            // The age gives way to the actions button while the row is hovered.
-            div()
-                .relative()
-                .flex_none()
-                .child(
+        .child(div().size(px(6.)).rounded_full().bg(connection))
+        .when(environment.connection != ConnectionState::Connected, |d| {
+            d.child(
+                div()
+                    .text_color(connection)
+                    .child(environment.connection.label()),
+            )
+        })
+        .when(group.collapsed && group.thread_count > 0, |d| {
+            d.child(format!("{}", group.thread_count))
+        })
+        .child(div().flex_1())
+        .when(remote, |d| {
+            d.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "remove-env-{}",
+                        environment.id.as_str()
+                    )))
+                    .invisible()
+                    .group_hover("env-header", |s| s.visible())
+                    .p_0p5()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(tokens.accent))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.remove_environment(&remove_id, cx)
+                    }))
+                    .child(Icon::new(IconName::Close).xsmall()),
+            )
+            .child("Remote")
+        })
+        .into_any_element()
+}
+
+impl Workspace {
+    /// A project's header in the by-project list. The group may stand for the same repository on
+    /// several machines; its menu then has each machine's copy in turn.
+    fn project_group_header(
+        &self,
+        group: &SidebarGroup<'_>,
+        tokens: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let key = group.key.clone();
+        let new_in = group.projects.first().map(|p| p.id.clone());
+        let members: Vec<(String, ProjectMenu)> = group
+            .projects
+            .iter()
+            .filter_map(|p| {
+                let machine = self
+                    .state
+                    .environments()
+                    .iter()
+                    .find(|e| e.id == p.environment_id)
+                    .map_or_else(String::new, |e| e.label.clone());
+                Some((machine, self.project_menu_info(&p.id)?))
+            })
+            .collect();
+        let entity = cx.entity();
+        let anchor = group.projects.first().map(|p| p.id.as_str()).unwrap_or("");
+        let row = div()
+            .id(SharedString::from(format!("project-{anchor}")))
+            .test_support()
+            .group("project-row")
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .h(px(30.))
+            .mt_2()
+            .px_2()
+            .rounded_md()
+            .cursor_pointer()
+            .text_sm()
+            .text_color(tokens.sidebar_foreground)
+            .hover(|s| s.bg(tokens.sidebar_row_hover))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.state.toggle_group_collapsed(&key);
+                cx.notify();
+            }))
+            .child(
+                Icon::new(if group.collapsed {
+                    IconName::ChevronRight
+                } else {
+                    IconName::ChevronDown
+                })
+                .xsmall()
+                .text_color(tokens.sidebar_muted_foreground),
+            )
+            .child(
+                Icon::new(if group.collapsed {
+                    IconName::FolderClosed
+                } else {
+                    IconName::FolderOpen
+                })
+                .small()
+                .text_color(tokens.sidebar_muted_foreground),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(group.label.clone()),
+            )
+            .when(group.collapsed && group.thread_count > 0, |d| {
+                d.child(
                     div()
                         .text_xs()
                         .text_color(tokens.sidebar_muted_foreground)
-                        .group_hover("thread-row", |s| s.invisible())
-                        .child(relative_time(thread.updated_at, Utc::now())),
+                        .child(format!("{}", group.thread_count)),
                 )
-                .when_some(menu.clone(), |d, info| {
-                    d.child(
-                        div()
-                            .id(SharedString::from(format!(
-                                "thread-menu-{}",
-                                info.id.as_str()
+            })
+            .when(!members.is_empty(), |d| {
+                d.child(
+                    div()
+                        .id(SharedString::from(format!("project-menu-{anchor}")))
+                        .test_support()
+                        .invisible()
+                        .group_hover("project-row", |s| s.visible())
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(
+                            Button::new(SharedString::from(format!(
+                                "project-menu-button-{anchor}"
                             )))
-                            .test_support()
-                            .absolute()
-                            .top(px(-6.))
-                            .right(px(-4.))
-                            .invisible()
-                            .group_hover("thread-row", |s| s.visible())
-                            .on_click(|_, _, cx| cx.stop_propagation())
-                            .child(
-                                Button::new(SharedString::from(format!(
-                                    "thread-menu-button-{}",
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Ellipsis)
+                            .tooltip("Project actions")
+                            .dropdown_menu(project_group_menu(entity.clone(), members.clone())),
+                        ),
+                )
+            })
+            .when_some(new_in, |d, project| {
+                d.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "new-thread-{}",
+                            project.as_str()
+                        )))
+                        .invisible()
+                        .group_hover("project-row", |s| s.visible())
+                        .p_0p5()
+                        .rounded_sm()
+                        .hover(|s| s.bg(tokens.accent))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.new_thread_in(&project, window, cx);
+                        }))
+                        .child(
+                            Icon::new(IconName::Plus)
+                                .xsmall()
+                                .text_color(tokens.sidebar_muted_foreground),
+                        ),
+                )
+            });
+        if members.is_empty() {
+            row.into_any_element()
+        } else {
+            row.context_menu(project_group_menu(entity, members))
+                .into_any_element()
+        }
+    }
+
+    /// The Working or Settled shelf: a header with the count, and the rows when open (or the
+    /// open thread alone, so it stays in sight).
+    fn shelf(
+        &self,
+        id: &'static str,
+        title: &'static str,
+        shelf: &SidebarShelf<'_>,
+        selected: Option<&ThreadId>,
+        tokens: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let expanded = shelf.expanded;
+        div()
+            .id(SharedString::from(format!("{id}-shelf")))
+            .test_support()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .child(
+                div()
+                    .id(SharedString::from(format!("{id}-header")))
+                    .test_support()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .h(px(30.))
+                    .px_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(tokens.sidebar_muted_foreground)
+                    .hover(|s| s.bg(tokens.sidebar_row_hover))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if id == "working" {
+                            this.state.toggle_working_expanded();
+                        } else {
+                            this.state.toggle_settled_expanded();
+                        }
+                        cx.notify();
+                    }))
+                    .child(div().font_weight(FontWeight::MEDIUM).child(title))
+                    .child(div().flex_1())
+                    .child(format!("{}", shelf.count))
+                    .child(
+                        Icon::new(if expanded {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronUp
+                        })
+                        .xsmall(),
+                    ),
+            )
+            .when(!shelf.rows.is_empty(), |d| {
+                d.child(
+                    div()
+                        .id(SharedString::from(format!("{id}-rows")))
+                        .flex()
+                        .flex_col()
+                        .max_h(px(260.))
+                        .overflow_y_scroll()
+                        .children(
+                            shelf
+                                .rows
+                                .iter()
+                                .map(|row| self.thread_row(row, selected, false, tokens, cx)),
+                        ),
+                )
+            })
+    }
+
+    /// One thread: status dot, title and "project · machine" under it, then the *Done* tag and
+    /// the age (which gives way to the actions button while the row is hovered).
+    fn thread_row(
+        &self,
+        row: &SidebarRow<'_>,
+        selected: Option<&ThreadId>,
+        indent: bool,
+        tokens: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let thread = row.thread;
+        let id = thread.id.clone();
+        let is_selected = selected == Some(&thread.id);
+        let menu = self.thread_menu_info(&thread.id);
+        let dot = tokens.status_color(row.status);
+        let entity = cx.entity();
+        let element = div()
+            .id(SharedString::from(format!("thread-{}", thread.id.as_str())))
+            .test_support()
+            .group("thread-row")
+            .flex()
+            .items_center()
+            .gap_2()
+            .min_h(px(40.))
+            .py_1()
+            .pl(px(if indent { 30. } else { 10. }))
+            .pr_2()
+            .rounded_md()
+            .cursor_pointer()
+            .text_sm()
+            .when(is_selected, |d| {
+                d.bg(tokens.sidebar_row_selected)
+                    .shadow_xs()
+                    .text_color(tokens.foreground)
+            })
+            .when(!is_selected, |d| {
+                d.text_color(tokens.sidebar_foreground.opacity(0.85))
+                    .hover(|s| s.bg(tokens.sidebar_row_hover))
+            })
+            .when(thread.archived, |d| d.opacity(0.6))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.select_thread(&id, window, cx);
+                this.focus.focus(window, cx);
+            }))
+            .child(
+                div()
+                    .flex_none()
+                    .size(px(7.))
+                    .rounded_full()
+                    .when_some(dot, |d, c| d.bg(c)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().truncate().child(thread.title.clone()))
+                    .when(!row.subtitle.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "thread-subtitle-{}",
+                                    thread.id.as_str()
+                                )))
+                                .test_support()
+                                .truncate()
+                                .text_xs()
+                                .text_color(tokens.sidebar_muted_foreground)
+                                .child(row.subtitle.clone()),
+                        )
+                    }),
+            )
+            .when(row.done, |d| {
+                d.child(
+                    div()
+                        .id(SharedString::from(format!("done-{}", thread.id.as_str())))
+                        .test_support()
+                        .flex_none()
+                        .px_1p5()
+                        .rounded_full()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .bg(tokens.success.opacity(0.15))
+                        .text_color(tokens.success_foreground)
+                        .child("Done"),
+                )
+            })
+            .child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(tokens.sidebar_muted_foreground)
+                            .group_hover("thread-row", |s| s.invisible())
+                            .child(relative_time(thread.updated_at, Utc::now())),
+                    )
+                    .when_some(menu.clone(), |d, info| {
+                        d.child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "thread-menu-{}",
                                     info.id.as_str()
                                 )))
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::Ellipsis)
-                                .tooltip("Thread actions")
-                                .dropdown_menu(thread_menu(entity.clone(), info)),
-                            ),
-                    )
-                }),
-        );
-    match menu {
-        Some(info) => row
-            .context_menu(thread_menu(entity, info))
-            .into_any_element(),
-        None => row.into_any_element(),
+                                .test_support()
+                                .absolute()
+                                .top(px(-6.))
+                                .right(px(-4.))
+                                .invisible()
+                                .group_hover("thread-row", |s| s.visible())
+                                .on_click(|_, _, cx| cx.stop_propagation())
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "thread-menu-button-{}",
+                                        info.id.as_str()
+                                    )))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Ellipsis)
+                                    .tooltip("Thread actions")
+                                    .dropdown_menu(thread_menu(entity.clone(), info)),
+                                ),
+                        )
+                    }),
+            );
+        match menu {
+            Some(info) => element
+                .context_menu(thread_menu(entity, info))
+                .into_any_element(),
+            None => element.into_any_element(),
+        }
     }
 }
 

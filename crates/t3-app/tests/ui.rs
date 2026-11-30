@@ -24,6 +24,12 @@ struct RecordingBackend {
     updates: Rc<RefCell<Option<async_channel::Sender<Update>>>>,
 }
 
+thread_local! {
+    /// The `thread.visit`s a test's backend was asked for. They are bookkeeping that every
+    /// click on a thread causes, so they stay out of the command list tests compare.
+    static VISITS: RefCell<Vec<Command>> = const { RefCell::new(Vec::new()) };
+}
+
 impl Backend for RecordingBackend {
     fn subscribe(&self) -> async_channel::Receiver<Update> {
         let (tx, rx) = async_channel::unbounded();
@@ -38,7 +44,11 @@ impl Backend for RecordingBackend {
     }
 
     fn execute(&self, command: Command) {
-        self.commands.borrow_mut().push(command);
+        if matches!(command, Command::VisitThread { .. }) {
+            VISITS.with(|v| v.borrow_mut().push(command));
+        } else {
+            self.commands.borrow_mut().push(command);
+        }
     }
 }
 
@@ -761,6 +771,7 @@ fn a_new_thread_with_no_projects_opens_the_folder_picker_and_the_picked_folder_b
         name: "app".into(),
         workspace_root: "/Users/me/code/app".into(),
         archived: false,
+        repository_key: None,
     }))
     .unwrap();
     cx.run_until_parked();
@@ -1058,7 +1069,11 @@ fn project_and_thread_rows_offer_an_actions_button_and_archiving_a_project_hides
 ) {
     let (window, workspace, commands, _, pushed) = open_with_hooks(cx);
     let project = t3_app::model::ProjectId::new("p-t3code");
+    // Project headers (and their menus) are what the by-project layout is made of.
     step_in(cx, window, &|window, cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.set_list_mode(t3_app::model::SidebarListMode::ByProject, cx)
+        });
         window.render_frame(cx);
         assert!(window.try_find("project-menu-p-t3code").is_some());
         assert!(window.try_find("thread-menu-t-relay").is_some());
@@ -1454,4 +1469,143 @@ fn or_start_without_a_project_switches_the_draft_to_no_project(cx: &mut TestAppC
             .unwrap();
         assert_eq!(draft.project_id, None);
     });
+}
+
+// ---- the thread list --------------------------------------------------------------------------
+
+#[gpui_kit::test]
+fn the_list_layout_is_a_setting_that_is_saved_with_the_preferences(cx: &mut TestAppContext) {
+    use t3_app::model::{Preferences, SidebarListMode};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ui-preferences.json");
+    let (window, workspace, _) = open(cx);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        workspace.update(cx, |ws, cx| {
+            ws.set_preferences_file(path.clone(), window, cx)
+        });
+        window.render_frame(cx);
+        // Merged: one list, each row saying its project and machine; no group headers.
+        assert!(window.try_find("thread-subtitle-t-sidebar").is_some());
+        assert!(window.try_find("env-env-local").is_none());
+        assert!(window.try_find("project-p-t3r").is_none());
+
+        window.click("open-settings", cx);
+        window.render_frame(cx);
+        window.click("list-mode-byMachine", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("env-env-local").is_some());
+        assert!(window.try_find("env-env-devbox").is_some());
+        assert!(
+            window.try_find("project-p-t3r").is_none(),
+            "projects are merged inside a machine"
+        );
+
+        window.click("list-mode-byProject", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("project-p-t3r").is_some());
+        assert!(window.try_find("env-env-local").is_none());
+    })
+    .unwrap();
+    assert_eq!(
+        Preferences::load(&path).sidebar_mode,
+        SidebarListMode::ByProject
+    );
+}
+
+#[gpui_kit::test]
+fn working_and_settled_are_collapsed_shelves_under_the_list_that_open_on_a_click(
+    cx: &mut TestAppContext,
+) {
+    let (window, workspace, _, _, pushed) = open_with_hooks(cx);
+    let tx = pushed.borrow().clone().unwrap();
+    let edit = |cx: &mut TestAppContext, id: &str, f: &dyn Fn(&mut t3_app::model::ThreadShell)| {
+        let mut shell = workspace.read_with(cx, |ws, _| {
+            ws.state().thread(&ThreadId::new(id)).unwrap().clone()
+        });
+        f(&mut shell);
+        tx.try_send(Update::ThreadUpserted(shell)).unwrap();
+        cx.run_until_parked();
+    };
+    // `t-relay` starts a run and `t-long` is put away.
+    edit(cx, "t-relay", &|t| {
+        t.session = Some(t3_app::model::SessionStatus::Running)
+    });
+    edit(cx, "t-long", &|t| {
+        t.activity.settled = true;
+        t.activity.settled_at = Some(Utc::now());
+    });
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        // Both shelves are closed: only their headers show, not the threads.
+        assert!(window.try_find("working-header").is_some());
+        assert!(window.try_find("settled-header").is_some());
+        assert!(window.try_find("thread-t-relay").is_none());
+        assert!(window.try_find("thread-t-long").is_none());
+        {
+            let state = workspace.read(cx).state();
+            let list = state.sidebar_list();
+            // The demo has one of each already (`t-bench`, `t-rename`).
+            assert_eq!((list.working.count, list.settled.count), (2, 2));
+        }
+
+        window.click("working-header", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("thread-t-relay").is_some());
+        assert!(window.try_find("thread-t-long").is_none());
+        window.click("settled-header", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("thread-t-long").is_some());
+        window.click("working-header", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("thread-t-relay").is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn a_run_that_finishes_unseen_moves_its_thread_to_the_top_with_done_until_it_is_opened(
+    cx: &mut TestAppContext,
+) {
+    let (window, workspace, _, _, pushed) = open_with_hooks(cx);
+    let tx = pushed.borrow().clone().unwrap();
+    // `t-long` finishes a run while `t-sidebar` is the open thread.
+    let mut shell = workspace.read_with(cx, |ws, _| {
+        ws.state().thread(&ThreadId::new("t-long")).unwrap().clone()
+    });
+    let now = Utc::now();
+    shell.session = Some(t3_app::model::SessionStatus::Ready);
+    shell.activity.run_requested_at = Some(now - chrono::Duration::minutes(5));
+    shell.activity.run_completed_at = Some(now);
+    shell.activity.last_visited_at = Some(now - chrono::Duration::minutes(6));
+    tx.try_send(Update::ThreadUpserted(shell)).unwrap();
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("done-t-long").is_some());
+        let first = workspace.read(cx).state().sidebar_list().groups[0].rows[0]
+            .thread
+            .id
+            .clone();
+        assert_eq!(first, ThreadId::new("t-long"), "on top of the list");
+
+        // Opening it reads it: the tag goes and the server is told.
+        window.click("thread-t-long", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("done-t-long").is_none());
+    });
+    let visits: Vec<_> = VISITS.with(|v| {
+        v.borrow()
+            .iter()
+            .filter_map(|c| match c {
+                Command::VisitThread {
+                    thread_id, opened, ..
+                } => Some((thread_id.clone(), *opened)),
+                _ => None,
+            })
+            .collect()
+    });
+    assert!(
+        visits.contains(&(ThreadId::new("t-long"), true)),
+        "{visits:?}"
+    );
 }

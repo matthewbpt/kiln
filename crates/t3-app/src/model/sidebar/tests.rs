@@ -1,0 +1,533 @@
+use chrono::{DateTime, TimeZone, Utc};
+
+use crate::model::sidebar::project_group_key;
+use crate::model::*;
+
+fn t(min: i64) -> DateTime<Utc> {
+    Utc.timestamp_opt(1_790_000_000 + min * 60, 0).unwrap()
+}
+
+fn env(id: &str, kind: EnvironmentKind) -> Environment {
+    Environment {
+        id: EnvironmentId::new(id),
+        label: id.to_string(),
+        kind,
+        connection: ConnectionState::Connected,
+        scratch_root: None,
+    }
+}
+
+fn project(id: &str, env: &str, name: &str, repo: Option<&str>) -> Project {
+    Project {
+        id: ProjectId::new(id),
+        environment_id: EnvironmentId::new(env),
+        name: name.to_string(),
+        workspace_root: format!("/src/{id}"),
+        archived: false,
+        repository_key: repo.map(str::to_owned),
+    }
+}
+
+/// A thread created at minute 0 that has never run.
+fn thread(id: &str, project: &str) -> ThreadShell {
+    ThreadShell {
+        id: ThreadId::new(id),
+        project_id: ProjectId::new(project),
+        title: id.to_string(),
+        session: None,
+        has_pending_approval: false,
+        last_error: None,
+        created_at: t(0),
+        updated_at: t(0),
+        branch: None,
+        worktree_path: None,
+        model: ModelSelection::new(ProviderKind::Codex, "gpt-5.5-codex"),
+        runtime_mode: RuntimeMode::FullAccess,
+        archived: false,
+        activity: ThreadActivity::default(),
+    }
+}
+
+/// A thread whose latest run was requested at `from` and finished at `to`.
+fn finished(id: &str, project: &str, from: i64, to: i64) -> ThreadShell {
+    let mut shell = thread(id, project);
+    shell.session = Some(SessionStatus::Ready);
+    shell.activity.run_requested_at = Some(t(from));
+    shell.activity.run_completed_at = Some(t(to));
+    shell.activity.last_visited_at = Some(t(to));
+    shell
+}
+
+fn working(id: &str, project: &str, sent: i64) -> ThreadShell {
+    let mut shell = thread(id, project);
+    shell.session = Some(SessionStatus::Running);
+    shell.activity.run_requested_at = Some(t(sent));
+    shell.activity.last_user_message_at = Some(t(sent));
+    shell
+}
+
+fn settled(id: &str, project: &str, at: i64) -> ThreadShell {
+    let mut shell = finished(id, project, 1, 2);
+    shell.activity.settled = true;
+    shell.activity.settled_at = Some(t(at));
+    shell
+}
+
+/// Local machine with projects `app` (repository `acme/app`) and `docs` (no repository);
+/// remote machine `yoga` with another copy of `app` and its own `notes`.
+fn world(threads: Vec<ThreadShell>) -> AppState {
+    let mut s = AppState::default();
+    s.apply(Update::Snapshot(Snapshot {
+        environments: vec![
+            env("yoga", EnvironmentKind::Remote),
+            env("mac", EnvironmentKind::Local),
+        ],
+        projects: vec![
+            project("app-mac", "mac", "app", Some("github.com/acme/app")),
+            project("docs", "mac", "docs", None),
+            project(
+                "app-yoga",
+                "yoga",
+                "app-checkout",
+                Some("github.com/acme/app"),
+            ),
+            project("notes", "yoga", "notes", None),
+        ],
+        threads,
+        ..Default::default()
+    }));
+    s
+}
+
+fn row_ids(rows: &[SidebarRow<'_>]) -> Vec<String> {
+    rows.iter().map(|r| r.thread.id.0.clone()).collect()
+}
+
+fn group_ids(s: &AppState) -> Vec<(String, Vec<String>)> {
+    s.sidebar_list()
+        .groups
+        .iter()
+        .map(|g| (g.label.clone(), row_ids(&g.rows)))
+        .collect()
+}
+
+fn ids(v: &[&str]) -> Vec<String> {
+    v.iter().map(|s| s.to_string()).collect()
+}
+
+// ---- modes -------------------------------------------------------------------------------
+
+#[test]
+fn merged_is_one_list_across_machines_newest_return_first_with_project_and_machine() {
+    let s = world(vec![
+        finished("old", "app-mac", 1, 5),
+        finished("new", "notes", 6, 9),
+        finished("mid", "docs", 2, 7),
+    ]);
+    let list = s.sidebar_list();
+    assert_eq!(list.mode, SidebarListMode::Merged);
+    assert_eq!(list.groups.len(), 1);
+    assert_eq!(list.groups[0].key, GroupKey::All);
+    assert_eq!(row_ids(&list.groups[0].rows), ids(&["new", "mid", "old"]));
+    let subtitles: Vec<_> = list.groups[0]
+        .rows
+        .iter()
+        .map(|r| r.subtitle.as_str())
+        .collect();
+    assert_eq!(subtitles, ["notes · yoga", "docs · mac", "app · mac"]);
+}
+
+#[test]
+fn by_machine_groups_machines_local_first_with_projects_merged_inside() {
+    let mut s = world(vec![
+        finished("a", "app-mac", 1, 5),
+        finished("b", "docs", 1, 8),
+        finished("c", "notes", 1, 6),
+    ]);
+    s.set_list_mode(SidebarListMode::ByMachine);
+    assert_eq!(
+        group_ids(&s),
+        vec![
+            ("mac".into(), ids(&["b", "a"])),
+            ("yoga".into(), ids(&["c"])),
+        ]
+    );
+    let list = s.sidebar_list();
+    assert_eq!(
+        list.groups[0].key,
+        GroupKey::Machine(EnvironmentId::new("mac"))
+    );
+    assert_eq!(list.groups[0].projects.len(), 2);
+    // The machine group already says the machine, so a row only adds its project.
+    assert_eq!(list.groups[0].rows[0].subtitle, "docs");
+}
+
+#[test]
+fn by_machine_collapsing_hides_the_rows_but_not_the_count() {
+    let mut s = world(vec![
+        finished("a", "app-mac", 1, 5),
+        finished("b", "docs", 1, 8),
+    ]);
+    s.set_list_mode(SidebarListMode::ByMachine);
+    s.toggle_group_collapsed(&GroupKey::Machine(EnvironmentId::new("mac")));
+    let list = s.sidebar_list();
+    assert!(list.groups[0].collapsed);
+    assert!(list.groups[0].rows.is_empty());
+    assert_eq!(list.groups[0].thread_count, 2);
+    assert!(s.navigation_order().is_empty());
+    s.toggle_group_collapsed(&GroupKey::Machine(EnvironmentId::new("mac")));
+    assert_eq!(
+        s.navigation_order(),
+        vec![ThreadId::new("b"), ThreadId::new("a")]
+    );
+}
+
+#[test]
+fn by_project_matches_projects_across_machines_by_repository_and_falls_back_to_the_title() {
+    let mut s = world(vec![
+        finished("mac-1", "app-mac", 1, 5),
+        finished("yoga-1", "app-yoga", 1, 9),
+        finished("d", "docs", 1, 3),
+    ]);
+    // A project with no repository on the other machine, titled like `docs`.
+    s.apply(Update::ProjectUpserted(project(
+        "docs-yoga",
+        "yoga",
+        "Docs",
+        None,
+    )));
+    s.apply(Update::ThreadUpserted(finished(
+        "docs-yoga-1",
+        "docs-yoga",
+        1,
+        4,
+    )));
+    s.set_list_mode(SidebarListMode::ByProject);
+
+    let list = s.sidebar_list();
+    let labels: Vec<_> = list.groups.iter().map(|g| g.label.as_str()).collect();
+    // The repository's group is named after this computer's copy; the rest by title.
+    assert_eq!(labels, ["app", "docs", "notes"]);
+    assert_eq!(group_ids(&s)[0].1, ids(&["yoga-1", "mac-1"]));
+    assert_eq!(group_ids(&s)[1].1, ids(&["docs-yoga-1", "d"]));
+    assert_eq!(list.groups[0].projects.len(), 2);
+    assert_eq!(
+        list.groups[0].projects[0].id,
+        ProjectId::new("app-mac"),
+        "local first"
+    );
+    // The group says the project; a row adds the machine.
+    assert_eq!(list.groups[0].rows[0].subtitle, "yoga");
+}
+
+#[test]
+fn different_repositories_with_the_same_title_stay_apart() {
+    let mut s = world(vec![]);
+    s.apply(Update::ProjectUpserted(project(
+        "app-other",
+        "yoga",
+        "app",
+        Some("github.com/someone/app"),
+    )));
+    s.set_list_mode(SidebarListMode::ByProject);
+    let apps = s
+        .sidebar_list()
+        .groups
+        .iter()
+        .filter(|g| g.label == "app")
+        .count();
+    assert_eq!(apps, 2);
+}
+
+#[test]
+fn by_project_keeps_empty_projects_and_collapses_per_group() {
+    let mut s = world(vec![finished("a", "app-mac", 1, 5)]);
+    s.set_list_mode(SidebarListMode::ByProject);
+    assert_eq!(s.sidebar_list().groups.len(), 3, "app, docs and notes");
+    let key = GroupKey::Project(project_group_key(&project(
+        "x",
+        "mac",
+        "app",
+        Some("github.com/acme/app"),
+    )));
+    s.toggle_group_collapsed(&key);
+    assert!(s.sidebar_list().groups[0].collapsed);
+    assert!(s.navigation_order().is_empty());
+    // Starting a thread in a project opens its group.
+    s.start_draft(DraftTarget::Project(ProjectId::new("app-yoga")));
+    assert!(!s.sidebar_list().groups[0].collapsed);
+}
+
+// ---- Working and Settled shelves ---------------------------------------------------------
+
+#[test]
+fn running_threads_leave_the_list_for_a_collapsed_working_shelf() {
+    let mut s = world(vec![
+        working("w1", "app-mac", 5),
+        working("w2", "notes", 8),
+        finished("idle", "docs", 1, 2),
+    ]);
+    let list = s.sidebar_list();
+    assert_eq!(row_ids(&list.groups[0].rows), ids(&["idle"]));
+    assert_eq!(list.working.count, 2);
+    assert!(!list.working.expanded);
+    assert!(list.working.rows.is_empty(), "collapsed by default");
+    assert_eq!(s.navigation_order(), vec![ThreadId::new("idle")]);
+
+    s.toggle_working_expanded();
+    let list = s.sidebar_list();
+    // Newest send first; both rows name project and machine in any mode.
+    assert_eq!(row_ids(&list.working.rows), ids(&["w2", "w1"]));
+    assert_eq!(list.working.rows[0].subtitle, "notes · yoga");
+    assert_eq!(
+        s.navigation_order(),
+        vec![
+            ThreadId::new("idle"),
+            ThreadId::new("w2"),
+            ThreadId::new("w1")
+        ]
+    );
+}
+
+#[test]
+fn a_collapsed_shelf_still_shows_the_open_thread() {
+    let mut s = world(vec![working("w1", "app-mac", 5), working("w2", "notes", 8)]);
+    s.select(&ThreadId::new("w1"));
+    let list = s.sidebar_list();
+    assert_eq!(list.working.count, 2);
+    assert_eq!(row_ids(&list.working.rows), ids(&["w1"]));
+}
+
+#[test]
+fn a_thread_waiting_on_the_user_is_not_working() {
+    let mut waiting = working("ask", "app-mac", 5);
+    waiting.has_pending_approval = true;
+    let mut failed = working("bad", "docs", 5);
+    failed.session = Some(SessionStatus::Error);
+    let s = world(vec![waiting, failed]);
+    let list = s.sidebar_list();
+    assert_eq!(list.working.count, 0);
+    assert_eq!(row_ids(&list.groups[0].rows).len(), 2);
+}
+
+#[test]
+fn settled_threads_collect_in_their_own_collapsed_shelf_newest_settle_first() {
+    let mut s = world(vec![
+        settled("s-old", "app-mac", 10),
+        settled("s-new", "notes", 20),
+        finished("live", "docs", 1, 2),
+    ]);
+    let list = s.sidebar_list();
+    assert_eq!(row_ids(&list.groups[0].rows), ids(&["live"]));
+    assert_eq!(list.settled.count, 2);
+    assert!(list.settled.rows.is_empty());
+    s.toggle_settled_expanded();
+    assert_eq!(
+        row_ids(&s.sidebar_list().settled.rows),
+        ids(&["s-new", "s-old"])
+    );
+}
+
+#[test]
+fn settled_wins_over_working_and_archived_threads_stay_in_the_list() {
+    let mut both = working("both", "app-mac", 5);
+    both.activity.settled = true;
+    let mut old = finished("old", "docs", 1, 2);
+    old.archived = true;
+    let mut s = world(vec![both, old]);
+    s.toggle_show_archived();
+    let list = s.sidebar_list();
+    assert_eq!(list.settled.count, 1);
+    assert_eq!(list.working.count, 0);
+    assert_eq!(row_ids(&list.groups[0].rows), ids(&["old"]));
+}
+
+#[test]
+fn settling_asks_the_server_and_is_refused_for_what_is_already_so() {
+    let s = world(vec![finished("a", "docs", 1, 2), settled("b", "docs", 5)]);
+    assert_eq!(
+        s.set_thread_settled(&ThreadId::new("a"), true),
+        Some(Command::SetThreadSettled {
+            thread_id: ThreadId::new("a"),
+            settled: true
+        })
+    );
+    assert_eq!(s.set_thread_settled(&ThreadId::new("a"), false), None);
+    assert_eq!(
+        s.set_thread_settled(&ThreadId::new("b"), false),
+        Some(Command::SetThreadSettled {
+            thread_id: ThreadId::new("b"),
+            settled: false
+        })
+    );
+    assert_eq!(s.set_thread_settled(&ThreadId::new("nope"), true), None);
+}
+
+#[test]
+fn bringing_a_thread_back_from_settled_puts_it_at_the_top() {
+    let mut back = settled("back", "app-mac", 3);
+    let mut s = world(vec![back.clone(), finished("fresh", "docs", 10, 12)]);
+    back.activity.settled = false;
+    back.activity.settled_at = None;
+    back.activity.unsettled_at = Some(t(30));
+    s.apply(Update::ThreadUpserted(back));
+    assert_eq!(
+        row_ids(&s.sidebar_list().groups[0].rows),
+        ids(&["back", "fresh"])
+    );
+}
+
+// ---- Done --------------------------------------------------------------------------------
+
+#[test]
+fn finishing_moves_a_thread_to_the_top_with_a_done_tag() {
+    let mut s = world(vec![
+        finished("a", "app-mac", 1, 10),
+        working("b", "docs", 5),
+    ]);
+    assert!(s.sidebar_list().groups[0].rows.iter().all(|r| !r.done));
+
+    // `b`'s run finishes at minute 20; nobody has looked since minute 6.
+    let mut b = finished("b", "docs", 5, 20);
+    b.activity.last_visited_at = Some(t(6));
+    s.apply(Update::ThreadUpserted(b));
+    let list = s.sidebar_list();
+    assert_eq!(list.working.count, 0);
+    assert_eq!(row_ids(&list.groups[0].rows), ids(&["b", "a"]));
+    assert!(list.groups[0].rows[0].done);
+    assert!(!list.groups[0].rows[1].done);
+}
+
+#[test]
+fn only_a_clean_finish_nobody_saw_is_done() {
+    let unseen = |f: &dyn Fn(&mut ThreadShell)| {
+        let mut shell = finished("x", "docs", 1, 10);
+        shell.activity.last_visited_at = Some(t(5));
+        f(&mut shell);
+        shell.has_unseen_completion()
+    };
+    assert!(unseen(&|_| {}));
+    assert!(
+        !unseen(&|s| s.activity.last_visited_at = Some(t(10))),
+        "seen"
+    );
+    assert!(
+        !unseen(&|s| s.activity.last_visited_at = None),
+        "server keeps no visits"
+    );
+    assert!(
+        !unseen(&|s| s.activity.run_completed_at = None),
+        "never finished"
+    );
+    assert!(!unseen(&|s| s.session = Some(SessionStatus::Interrupted)));
+    assert!(!unseen(&|s| s.session = Some(SessionStatus::Stopped)));
+
+    // Failed, waiting and running threads show their own status instead.
+    let mut failed = finished("f", "docs", 1, 10);
+    failed.activity.last_visited_at = Some(t(5));
+    failed.session = Some(SessionStatus::Error);
+    let mut asking = finished("q", "docs", 1, 10);
+    asking.activity.last_visited_at = Some(t(5));
+    asking.has_pending_approval = true;
+    let s = world(vec![failed, asking]);
+    assert!(s.sidebar_list().groups[0].rows.iter().all(|r| !r.done));
+}
+
+#[test]
+fn opening_a_thread_reads_it_and_the_tag_clears() {
+    let mut done = finished("a", "docs", 1, 10);
+    done.activity.last_visited_at = Some(t(5));
+    let mut s = world(vec![done]);
+    assert!(s.sidebar_list().groups[0].rows[0].done);
+
+    s.select(&ThreadId::new("a"));
+    let visit = s.pending_visit(t(40));
+    assert_eq!(
+        visit,
+        Some(Command::VisitThread {
+            thread_id: ThreadId::new("a"),
+            visited_at: t(40),
+            opened: true
+        })
+    );
+    assert!(!s.sidebar_list().groups[0].rows[0].done, "cleared at once");
+    assert_eq!(s.pending_visit(t(41)), None, "told once");
+}
+
+#[test]
+fn a_run_that_finishes_on_the_open_thread_is_read_right_away() {
+    let mut s = world(vec![working("a", "docs", 5)]);
+    s.select(&ThreadId::new("a"));
+    s.pending_visit(t(6));
+
+    let mut finished = finished("a", "docs", 5, 20);
+    finished.activity.last_visited_at = Some(t(6));
+    s.apply(Update::ThreadUpserted(finished));
+    assert!(s.sidebar_list().groups[0].rows[0].done);
+    assert_eq!(
+        s.pending_visit(t(21)),
+        Some(Command::VisitThread {
+            thread_id: ThreadId::new("a"),
+            visited_at: t(21),
+            opened: false
+        })
+    );
+    assert!(!s.sidebar_list().groups[0].rows[0].done);
+}
+
+#[test]
+fn a_server_clock_ahead_of_ours_cannot_leave_the_thread_unread() {
+    let mut ahead = finished("a", "docs", 1, 50);
+    ahead.activity.last_visited_at = Some(t(5));
+    let mut s = world(vec![ahead]);
+    s.select(&ThreadId::new("a"));
+    assert_eq!(
+        s.pending_visit(t(10)),
+        Some(Command::VisitThread {
+            thread_id: ThreadId::new("a"),
+            visited_at: t(50),
+            opened: true
+        })
+    );
+    assert!(!s.sidebar_list().groups[0].rows[0].done);
+}
+
+#[test]
+fn the_draft_page_and_deselecting_report_nothing_and_reopening_reports_again() {
+    let mut s = world(vec![finished("a", "docs", 1, 2)]);
+    assert_eq!(s.pending_visit(t(3)), None, "nothing open");
+    s.select(&ThreadId::new("a"));
+    assert!(s.pending_visit(t(3)).is_some());
+    s.start_draft(DraftTarget::Project(ProjectId::new("docs")));
+    assert_eq!(s.pending_visit(t(4)), None);
+    s.select(&ThreadId::new("a"));
+    assert!(matches!(
+        s.pending_visit(t(5)),
+        Some(Command::VisitThread { opened: true, .. })
+    ));
+}
+
+// ---- hidden archived ---------------------------------------------------------------------
+
+#[test]
+fn archived_projects_and_threads_are_counted_until_shown() {
+    let mut archived = finished("old", "docs", 1, 2);
+    archived.archived = true;
+    let mut s = world(vec![archived, finished("a", "app-mac", 1, 2)]);
+    let mut gone = project("notes", "yoga", "notes", None);
+    gone.archived = true;
+    s.apply(Update::ProjectUpserted(gone));
+
+    let list = s.sidebar_list();
+    assert_eq!(list.archived_hidden, 2);
+    assert_eq!(row_ids(&list.groups[0].rows), ids(&["a"]));
+
+    s.set_list_mode(SidebarListMode::ByMachine);
+    let list = s.sidebar_list();
+    assert_eq!(list.groups[1].archived_projects, 1, "yoga's notes");
+
+    s.toggle_show_archived();
+    let list = s.sidebar_list();
+    assert_eq!(list.archived_hidden, 0);
+    assert_eq!(row_ids(&list.groups[0].rows).len(), 2);
+}

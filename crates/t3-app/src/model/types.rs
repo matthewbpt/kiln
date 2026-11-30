@@ -86,6 +86,10 @@ pub struct Project {
     pub workspace_root: String,
     /// Archived projects leave the sidebar (and every picker); their threads and files are kept.
     pub archived: bool,
+    /// What the same repository is called on every machine (T3's `repositoryGroupingKeyOf`: the
+    /// canonical key of the fork's origin, else of the repository). `None` when the server did
+    /// not resolve one (no git remote, or a server that never does).
+    pub repository_key: Option<String>,
 }
 
 /// The folders a server found under a partly typed path (`filesystem.browse`).
@@ -245,6 +249,26 @@ pub enum ThreadStatus {
     Error,
 }
 
+/// The shell timestamps and flags that place a thread in the sidebar (T3's `Sidebar.logic.ts`
+/// and `threadSort.ts` read the same fields).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ThreadActivity {
+    pub run_requested_at: Option<DateTime<Utc>>,
+    pub run_started_at: Option<DateTime<Utc>>,
+    /// When the latest run reached a terminal status.
+    pub run_completed_at: Option<DateTime<Utc>>,
+    /// What the user last wrote (agent-authored "user" messages excluded when the server says).
+    pub last_user_message_at: Option<DateTime<Utc>>,
+    /// The read watermark: a completion newer than this is unseen. `None` on servers that never
+    /// record visits, which then never show a thread as done.
+    pub last_visited_at: Option<DateTime<Utc>>,
+    /// `settledOverride == "settled"`: the thread sits in the Settled section.
+    pub settled: bool,
+    pub settled_at: Option<DateTime<Utc>>,
+    /// When the user last brought the thread back from Settled (it re-enters the list there).
+    pub unsettled_at: Option<DateTime<Utc>>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ThreadShell {
     pub id: ThreadId,
@@ -260,6 +284,7 @@ pub struct ThreadShell {
     pub model: ModelSelection,
     pub runtime_mode: RuntimeMode,
     pub archived: bool,
+    pub activity: ThreadActivity,
 }
 
 impl ThreadShell {
@@ -274,6 +299,22 @@ impl ThreadShell {
             Some(SessionStatus::Error) => ThreadStatus::Error,
             _ if self.last_error.is_some() => ThreadStatus::Error,
             _ => ThreadStatus::Idle,
+        }
+    }
+
+    /// A run finished that the user has not looked at yet (T3's `hasUnseenCompletion`): the
+    /// latest run completed after the read watermark. Interrupted and stopped runs never count.
+    pub fn has_unseen_completion(&self) -> bool {
+        let a = &self.activity;
+        if matches!(
+            self.session,
+            Some(SessionStatus::Interrupted | SessionStatus::Stopped)
+        ) {
+            return false;
+        }
+        match (a.run_completed_at, a.last_visited_at) {
+            (Some(completed), Some(visited)) => completed > visited,
+            _ => false,
         }
     }
 }
