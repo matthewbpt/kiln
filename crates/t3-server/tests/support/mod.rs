@@ -5,6 +5,9 @@
 
 use std::time::Duration;
 
+pub mod fake_provider;
+pub mod rpc;
+
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use t3_protocol::auth::AuthScope;
@@ -27,6 +30,7 @@ pub fn options(home: &std::path::Path) -> ServerOptions {
     options.host = "127.0.0.1".into();
     options.port = 0;
     options.heartbeat_interval = Duration::from_millis(300);
+    options.providers = t3_server::providers::ProviderSetup::Explicit(Vec::new());
     options
 }
 
@@ -46,6 +50,49 @@ impl Harness {
             base,
             http: reqwest::Client::new(),
         }
+    }
+
+    /// A server whose only provider (`claudeAgent`) is the scripted fake.
+    pub async fn start_fake(fake: &fake_provider::FakeProvider) -> Self {
+        Self::start_fake_in(tempfile::tempdir().unwrap(), fake).await
+    }
+
+    /// Like [`Self::start_fake`] on an existing home (a restart).
+    pub async fn start_fake_in(
+        home: tempfile::TempDir,
+        fake: &fake_provider::FakeProvider,
+    ) -> Self {
+        let mut options = options(home.path());
+        options.providers = t3_server::providers::ProviderSetup::Explicit(vec![
+            t3_server::providers::ProviderInstanceSpec {
+                instance_id: "claudeAgent".into(),
+                driver: "claudeAgent".into(),
+                display_name: "Fake".into(),
+                instance: fake.instance("claudeAgent"),
+                models: fake_provider::FakeProvider::models(),
+                version: None,
+            },
+        ]);
+        let app = App::open(options).unwrap();
+        let registry = app.default_registry();
+        let server = app.serve(registry).await.unwrap();
+        let base = format!("http://{}", server.local_addr());
+        Harness {
+            home,
+            server,
+            base,
+            http: reqwest::Client::new(),
+        }
+    }
+
+    /// Stops the server and returns its home directory.
+    pub async fn stop(self) -> tempfile::TempDir {
+        self.server.shutdown().await;
+        self.home
+    }
+
+    pub async fn rpc(&self) -> rpc::Rpc {
+        rpc::Rpc::new(self.connect_mobile().await)
     }
 
     pub fn url(&self, path: &str) -> String {
@@ -170,8 +217,12 @@ impl Ws {
 
     /// Next frame that is not a heartbeat `Pong`.
     pub async fn recv(&mut self) -> Value {
+        let deadline = tokio::time::Instant::now() + TIMEOUT;
         loop {
-            let frame: Value = serde_json::from_str(&self.recv_text().await).unwrap();
+            let text = tokio::time::timeout_at(deadline, self.recv_text())
+                .await
+                .expect("timed out waiting for a frame");
+            let frame: Value = serde_json::from_str(&text).unwrap();
             if frame != json!({"_tag": "Pong"}) {
                 return frame;
             }
@@ -216,4 +267,25 @@ pub fn fixture(path: &str) -> Value {
         env!("CARGO_MANIFEST_DIR")
     );
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+/// A git repository with one commit, as a project workspace.
+pub fn init_repo() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir.path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.email", "t@example.com"]);
+    git(&["config", "user.name", "Test"]);
+    std::fs::write(dir.path().join("README.md"), "hello\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "init"]);
+    dir
 }

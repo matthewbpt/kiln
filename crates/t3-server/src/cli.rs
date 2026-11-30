@@ -106,6 +106,14 @@ async fn serve(home: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
     let app = App::open(options)?;
     let environment_id = app.environment().environment_id.clone();
     let registry = app.default_registry();
+    let providers: Vec<String> = app
+        .orchestrator()
+        .inner
+        .providers
+        .specs()
+        .iter()
+        .map(|spec| spec.instance_id.clone())
+        .collect();
     let server = app.serve(registry).await?;
     println!(
         "t3r-server {} listening on {} (environment {environment_id}, home {})",
@@ -113,6 +121,11 @@ async fn serve(home: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
         server.local_addr(),
         home.display()
     );
+    if providers.is_empty() {
+        println!("No agent CLIs found on PATH (claude, codex, agy): threads cannot run turns.");
+    } else {
+        println!("Providers: {}", providers.join(", "));
+    }
     println!("Pair a device: t3r-server auth pairing create");
     tokio::signal::ctrl_c().await?;
     server.shutdown().await;

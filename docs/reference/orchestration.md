@@ -1113,3 +1113,51 @@ id table, older-settled trimming, task folders (multi-repository), `restart_acti
 - Derive ids exactly like upstream for runs, attempts, root nodes and user turn items. Clients
   sometimes predict them. **UNVERIFIED** which ones the mobile app predicts; at least
   `turn-item:message:<messageId>` is likely, because the client generates `messageId`.
+
+---
+
+## 8. As built in `t3-server` (SV2)
+
+What runs today, and where it differs from upstream.
+
+- **Orchestrator** (`crates/t3-server/src/orchestrator/`): per-thread tokio lock → receipt replay
+  (`Store::replay_command`) → `t3_domain::decide` → `Store::commit` → publish on a `broadcast`
+  lane (commit and send happen under one mutex) → wake the effect workers. Rejections are recorded
+  as rejected receipts. Projects lock on `project:<id>` and are their own aggregate
+  (`projects.mutate`). Provider reports take the same path without a receipt (`Orchestrator::ingest`).
+- **Streams**: shell and thread streams subscribe to the bus *before* reading the store; a lagging
+  subscriber re-reads the log, never skips. Shell updates are coalesced over 50 ms / 512 events and
+  re-read each touched thread's `ThreadShell`. Resume uses `Store::shell_resume` / `thread_resume`.
+  No `accept*` opt-in is honoured; snapshots are always full.
+- **Effects** (`effects.rs`): `EffectWorker` is a generic loop over the store's outbox
+  (`EffectHandler` trait; tested with a manual clock). `provider-turn.start` returns once the
+  provider has the prompt, so the thread's lane stays free for an interrupt; the turn's events
+  arrive on the session's pump. A turn whose session cannot be opened is retried with the store's
+  backoff and, once exhausted, ends the run `failed`. `checkpoint.capture` always lands a
+  checkpoint (`error` status if git fails). The baseline for run *n* is ref ordinal *n-1*, taken
+  before the turn (10 s budget); turn counts in `getTurnDiff` are those ordinals.
+- **Sessions** (`sessions.rs`): one live provider session per thread, reopened when the working
+  directory or instance changes, resumed (`NativeThread::Resume`) from the stored native thread
+  after a restart. The T3 MCP token is minted per session and passed as `McpServerConfig`.
+- **Ingestion mapping** (`orchestrator/ingest_map.rs`): provider item ids become
+  `turn-item:provider:<driver>:native-item:<id>`; assistant items also write the
+  `ConversationMessage`; a runtime request opens once both its record and its approval item have
+  arrived; the provider's own `user_message` items are dropped.
+- **Recovery** (`effects::recover`): reconcile the outbox, then end every run that was active as
+  `interrupted` (which lands its checkpoint and starts any queued run).
+- **Launch**: `orchestration.launchThread` makes the worktree *before* `thread.create`, so the
+  first run starts `starting` rather than upstream's `preparing` → `prepared-run.release` flow.
+  No setup script, no `t3.json` scripts, no branch rename after a generated title.
+- **MCP** (`mcp_api.rs`): `T3Api` over the orchestrator, including delegation. After any commit
+  that touches a run, `settle_delegation` calls `child_settled` (child → parent) and
+  `wake_settled` (a finished wake run).
+- **Providers** (`providers.rs`): `Detect` enables `claudeAgent`, `codex`, `antigravity` when
+  `claude` / `codex` / `agy` are on `PATH` (or `providers.<driver>.binaryPath` in
+  `<home>/settings.json`; `enabled: false` turns one off). Models start from a static list and are
+  replaced by the provider's own list after a background probe at startup (or `server.refreshProviders`).
+
+**Deferred**: `prepared-run.*`/`defer_start`, steer-restart, `provider.switch`, forks, rollback,
+`projects.createNew`/`ensureScratch`/`createFromThread`, filesystem/vcs/workspace RPCs the mobile
+project picker uses, provider session status updates after attach, usage limits, `create_threads`,
+`worktree_handoff`, `thread_organize`, `thread_update`, peer links, `/api/orchestration/*` HTTP
+snapshots (still 501).

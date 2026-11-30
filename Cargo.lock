@@ -6614,6 +6614,7 @@ dependencies = [
  "rustls-platform-verifier",
  "serde",
  "serde_json",
+ "serde_urlencoded",
  "sync_wrapper",
  "tokio",
  "tokio-rustls",
@@ -7733,11 +7734,20 @@ dependencies = [
 name = "t3-app"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "async-channel",
  "chrono",
  "gpui-kit",
  "gpui-pre-platform",
+ "image",
+ "serde_json",
+ "t3-client",
+ "t3-protocol",
+ "t3-server",
+ "tempfile",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 
@@ -7860,8 +7870,12 @@ dependencies = [
  "serde_json",
  "serde_urlencoded",
  "sha2 0.10.9",
+ "t3-domain",
+ "t3-git",
  "t3-mcp",
  "t3-protocol",
+ "t3-providers",
+ "t3-store",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

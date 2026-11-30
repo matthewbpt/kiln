@@ -33,11 +33,24 @@ pub struct Snapshot {
 pub enum Update {
     Snapshot(Snapshot),
     EnvironmentUpserted(Environment),
+    /// Drops the environment with everything under it (projects, threads).
+    EnvironmentRemoved(EnvironmentId),
     ProjectUpserted(Project),
+    ProjectRemoved(ProjectId),
     ThreadUpserted(ThreadShell),
+    ThreadRemoved(ThreadId),
+    /// Replaces a whole transcript (first load of a thread, or a re-ordering).
+    TranscriptLoaded {
+        thread_id: ThreadId,
+        items: Vec<TranscriptItem>,
+    },
     ItemUpserted {
         thread_id: ThreadId,
         item: TranscriptItem,
+    },
+    /// The outcome of a [`Command::AddEnvironment`]: `None` on success.
+    AddEnvironmentFinished {
+        error: Option<String>,
     },
     AssistantDelta {
         thread_id: ThreadId,
@@ -72,12 +85,22 @@ pub enum Command {
         model: ModelSelection,
         runtime_mode: RuntimeMode,
     },
+    /// Pair with a server: `target` is a pairing link, or a host when `code` is given.
+    AddEnvironment {
+        target: String,
+        code: Option<String>,
+    },
+    RemoveEnvironment {
+        environment_id: EnvironmentId,
+    },
 }
 
 /// What [`AppState::apply`] changed that a view may need to react to.
 #[derive(Debug, Default)]
 pub struct ApplyOutcome {
     pub transcript_changes: Vec<(ThreadId, TranscriptChange)>,
+    /// Set by [`Update::AddEnvironmentFinished`]: `Err` carries the message to show.
+    pub add_environment: Option<Result<(), String>>,
 }
 
 /// The composer's primary button.
@@ -158,15 +181,36 @@ impl AppState {
                     None => self.environments.push(env),
                 }
             }
+            Update::EnvironmentRemoved(id) => {
+                self.environments.retain(|e| e.id != id);
+                let gone: Vec<ProjectId> = self
+                    .projects
+                    .iter()
+                    .filter(|p| p.environment_id == id)
+                    .map(|p| p.id.clone())
+                    .collect();
+                for project in gone {
+                    self.remove_project(&project);
+                }
+            }
             Update::ProjectUpserted(project) => {
                 match self.projects.iter_mut().find(|p| p.id == project.id) {
                     Some(existing) => *existing = project,
                     None => self.projects.push(project),
                 }
             }
+            Update::ProjectRemoved(id) => self.remove_project(&id),
             Update::ThreadUpserted(shell) => {
                 self.pending_send.remove(&shell.id);
                 self.threads.insert(shell.id.clone(), shell);
+            }
+            Update::ThreadRemoved(id) => self.remove_thread(&id),
+            Update::TranscriptLoaded { thread_id, items } => {
+                self.transcripts
+                    .insert(thread_id.clone(), Transcript::new(items));
+                self.sync_pending_approval(&thread_id);
+                out.transcript_changes
+                    .push((thread_id, TranscriptChange::Reset));
             }
             Update::ItemUpserted { thread_id, item } => {
                 let change = self
@@ -176,6 +220,9 @@ impl AppState {
                     .upsert(item);
                 self.sync_pending_approval(&thread_id);
                 out.transcript_changes.push((thread_id, change));
+            }
+            Update::AddEnvironmentFinished { error } => {
+                out.add_environment = Some(error.map_or(Ok(()), Err));
             }
             Update::AssistantDelta {
                 thread_id,
@@ -192,6 +239,31 @@ impl AppState {
             }
         }
         out
+    }
+
+    fn remove_project(&mut self, id: &ProjectId) {
+        self.projects.retain(|p| &p.id != id);
+        self.collapsed.remove(id);
+        let gone: Vec<ThreadId> = self
+            .threads
+            .values()
+            .filter(|t| &t.project_id == id)
+            .map(|t| t.id.clone())
+            .collect();
+        for thread in gone {
+            self.remove_thread(&thread);
+        }
+    }
+
+    fn remove_thread(&mut self, id: &ThreadId) {
+        self.threads.remove(id);
+        self.transcripts.remove(id);
+        self.drafts.remove(id);
+        self.composer_overrides.remove(id);
+        self.pending_send.remove(id);
+        if self.selected.as_ref() == Some(id) {
+            self.selected = None;
+        }
     }
 
     fn sync_pending_approval(&mut self, thread_id: &ThreadId) {

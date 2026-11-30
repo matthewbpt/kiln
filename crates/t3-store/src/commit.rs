@@ -68,6 +68,33 @@ fn find_receipt(conn: &Connection, command_id: &CommandId) -> Result<Option<Stor
         .optional()?)
 }
 
+/// What an earlier attempt of the command left behind (`None`: the id is new).
+fn existing_outcome(conn: &Connection, receipt: &CommandReceipt) -> Result<Option<Committed>> {
+    let Some(existing) = find_receipt(conn, &receipt.command_id)? else {
+        return Ok(None);
+    };
+    if existing.status == "rejected" {
+        return Err(StoreError::CommandPreviouslyRejected {
+            command_id: receipt.command_id.clone(),
+            error: existing.error.unwrap_or_default(),
+        });
+    }
+    if existing.aggregate_kind != receipt.aggregate_kind.as_str()
+        || existing.aggregate_id != receipt.aggregate_id
+    {
+        return Err(StoreError::CommandIdConflict {
+            command_id: receipt.command_id.clone(),
+            existing_kind: existing.aggregate_kind,
+            existing_id: existing.aggregate_id,
+        });
+    }
+    Ok(Some(Committed {
+        sequence: existing.result_sequence,
+        events: log::events_for_command(conn, &receipt.command_id)?,
+        replayed: true,
+    }))
+}
+
 fn aggregate_head(conn: &Connection, kind: AggregateKind, id: &str) -> Result<u64> {
     let head: Option<i64> = conn.query_row(
         "SELECT MAX(sequence) FROM orchestration_events WHERE aggregate_kind = ?1 AND stream_id = ?2",
@@ -80,27 +107,8 @@ fn aggregate_head(conn: &Connection, kind: AggregateKind, id: &str) -> Result<u6
 fn commit_in_tx(conn: &Connection, commit: &Commit, now: &str) -> Result<Committed> {
     let receipt = commit.command_receipt.as_ref();
     if let Some(receipt) = receipt {
-        if let Some(existing) = find_receipt(conn, &receipt.command_id)? {
-            if existing.status == "rejected" {
-                return Err(StoreError::CommandPreviouslyRejected {
-                    command_id: receipt.command_id.clone(),
-                    error: existing.error.unwrap_or_default(),
-                });
-            }
-            if existing.aggregate_kind != receipt.aggregate_kind.as_str()
-                || existing.aggregate_id != receipt.aggregate_id
-            {
-                return Err(StoreError::CommandIdConflict {
-                    command_id: receipt.command_id.clone(),
-                    existing_kind: existing.aggregate_kind,
-                    existing_id: existing.aggregate_id,
-                });
-            }
-            return Ok(Committed {
-                sequence: existing.result_sequence,
-                events: log::events_for_command(conn, &receipt.command_id)?,
-                replayed: true,
-            });
+        if let Some(replayed) = existing_outcome(conn, receipt)? {
+            return Ok(replayed);
         }
         conn.execute(
             "INSERT INTO orchestration_command_receipts (command_id, aggregate_kind, aggregate_id, command_type, accepted_at, result_sequence, status)
@@ -155,6 +163,13 @@ fn commit_in_tx(conn: &Connection, commit: &Commit, now: &str) -> Result<Committ
 }
 
 impl Store {
+    /// What an earlier attempt of this command left behind, without writing anything: `None` for
+    /// a command id never seen, the stored events for an accepted one, an error for one that was
+    /// rejected or belongs to another aggregate.
+    pub fn replay_command(&self, receipt: &CommandReceipt) -> Result<Option<Committed>> {
+        self.read(|conn| existing_outcome(conn, receipt))
+    }
+
     /// Writes a command's whole outcome in one transaction, or nothing at all.
     ///
     /// With a receipt, a retry of the same command id writes nothing and returns the stored

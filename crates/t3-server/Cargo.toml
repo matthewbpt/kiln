@@ -10,7 +10,12 @@ path = "src/bin/t3r-server.rs"
 
 [dependencies]
 t3-protocol = { path = "../t3-protocol" }
+t3-domain = { path = "../t3-domain" }
+t3-store = { path = "../t3-store" }
+t3-providers = { path = "../t3-providers" }
+t3-git = { path = "../t3-git" }
 t3-mcp = { path = "../t3-mcp" }
+async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
@@ -32,8 +37,7 @@ rusqlite.workspace = true
 clap.workspace = true
 qrcode.workspace = true
 serde_urlencoded.workspace = true
-reqwest.workspace = true
-async-trait.workspace = true
+reqwest = { workspace = true, features = ["form"] }
 hex.workspace = true
 
 [dev-dependencies]

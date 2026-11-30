@@ -1,0 +1,224 @@
+//! `orchestration.launchThread`: a new thread in a workspace (the project checkout, an existing
+//! worktree, or a worktree made for it), optionally with its first message.
+//!
+//! Upstream creates the run `preparing` and releases it once the worktree is ready. Here the
+//! worktree is made first and the thread is created already bound to it, so the first run starts
+//! normally; clients see the same thread, branch and worktree path.
+
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use t3_protocol::ids::ThreadId;
+use t3_protocol::orchestration::{
+    Actor, ChatAttachment, Command, CreationSource, InteractionMode, LinkOrigin, ModelSelection,
+    RuntimeMode, ThreadProjection, WorkspaceStrategy,
+};
+use t3_store::{AggregateKind, CommandReceipt};
+
+use super::{DispatchError, Orchestrator};
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchInput {
+    pub command_id: String,
+    pub creation_source: Option<CreationSource>,
+    pub thread_id: Option<String>,
+    pub reuse_existing_thread: Option<bool>,
+    pub project_id: String,
+    pub title: String,
+    pub generate_title: Option<bool>,
+    pub model_selection: ModelSelection,
+    pub runtime_mode: RuntimeMode,
+    pub interaction_mode: InteractionMode,
+    pub workspace_strategy: WorkspaceStrategy,
+    pub initial_message: Option<InitialMessage>,
+    /// The peer link that started this thread, stamped once and never changed.
+    #[serde(default)]
+    pub link_origin: Option<LinkOrigin>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InitialMessage {
+    pub message_id: Option<String>,
+    pub text: String,
+    pub context: Option<Value>,
+    #[serde(default)]
+    pub attachments: Vec<ChatAttachment>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchOutcome {
+    pub thread_id: ThreadId,
+    pub projection: ThreadProjection,
+    pub resumed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sequence: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+#[error("{message}")]
+pub struct LaunchError {
+    pub command_id: String,
+    pub project_id: String,
+    pub message: String,
+}
+
+impl Orchestrator {
+    pub async fn launch(
+        &self,
+        input: LaunchInput,
+        created_by: Actor,
+    ) -> Result<LaunchOutcome, LaunchError> {
+        let fail = |message: String| LaunchError {
+            command_id: input.command_id.clone(),
+            project_id: input.project_id.clone(),
+            message,
+        };
+        let dispatch_failed = |e: DispatchError| fail(e.to_string());
+        let thread_id = ThreadId::new(
+            input
+                .thread_id
+                .clone()
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+        );
+        let receipt = CommandReceipt {
+            command_id: input.command_id.as_str().into(),
+            aggregate_kind: AggregateKind::Thread,
+            aggregate_id: thread_id.to_string(),
+            command_type: "thread.create".into(),
+        };
+        // A retry (or a reused thread) must not make a second worktree.
+        let replay = receipt.clone();
+        let replayed = self
+            .blocking(move |store| store.replay_command(&replay))
+            .await
+            .map_err(dispatch_failed)?;
+        let existing = self.projection(&thread_id).await.map_err(dispatch_failed)?;
+        if let Some(existing) = existing
+            && (replayed.is_some() || input.reuse_existing_thread == Some(true))
+        {
+            return Ok(LaunchOutcome {
+                thread_id,
+                projection: existing,
+                resumed: true,
+                sequence: None,
+            });
+        }
+
+        let project_id: t3_protocol::ids::ProjectId = input.project_id.as_str().into();
+        let project = self
+            .blocking(move |store| store.project(&project_id))
+            .await
+            .map_err(dispatch_failed)?
+            .ok_or_else(|| fail(format!("Project {} was not found.", input.project_id)))?;
+        let (branch, worktree_path) = self
+            .prepare_workspace(
+                Path::new(&project.workspace_root),
+                &input.workspace_strategy,
+            )
+            .await
+            .map_err(fail)?;
+
+        let created: Command = serde_json::from_value(json!({
+            "type": "thread.create",
+            "createdBy": created_by,
+            "creationSource": input.creation_source.unwrap_or(CreationSource::Web),
+            "commandId": input.command_id,
+            "threadId": thread_id,
+            "projectId": input.project_id,
+            "title": input.title,
+            "titleRenamed": (input.generate_title == Some(false)).then_some(true),
+            "modelSelection": input.model_selection,
+            "runtimeMode": input.runtime_mode,
+            "interactionMode": input.interaction_mode,
+            "branch": branch,
+            "worktreePath": worktree_path,
+            "linkOrigin": input.link_origin,
+        }))
+        .map_err(|e| fail(e.to_string()))?;
+        let mut sequence = self
+            .dispatch(created)
+            .await
+            .map_err(dispatch_failed)?
+            .sequence;
+
+        if let Some(message) = &input.initial_message {
+            let seed = (input.generate_title == Some(true))
+                .then(|| crate::effects::title_from(&message.text));
+            let dispatch: Command = serde_json::from_value(json!({
+                "type": "message.dispatch",
+                "createdBy": created_by,
+                "creationSource": input.creation_source.unwrap_or(CreationSource::Web),
+                "commandId": format!("{}:message", input.command_id),
+                "threadId": thread_id,
+                "messageId": message.message_id.clone()
+                    .unwrap_or_else(|| format!("message:{}", uuid::Uuid::new_v4())),
+                "text": message.text,
+                "context": message.context,
+                "attachments": message.attachments,
+                "titleSeed": seed,
+                "dispatchMode": {"type": "start_immediately"},
+            }))
+            .map_err(|e| fail(e.to_string()))?;
+            sequence = self
+                .dispatch(dispatch)
+                .await
+                .map_err(dispatch_failed)?
+                .sequence;
+        }
+        let projection = self
+            .projection(&thread_id)
+            .await
+            .map_err(dispatch_failed)?
+            .ok_or_else(|| fail("The thread was not created.".into()))?;
+        Ok(LaunchOutcome {
+            thread_id,
+            projection,
+            resumed: false,
+            sequence: Some(sequence),
+        })
+    }
+
+    /// The branch and worktree path a thread is bound to.
+    async fn prepare_workspace(
+        &self,
+        root: &Path,
+        strategy: &WorkspaceStrategy,
+    ) -> Result<(Option<String>, Option<String>), String> {
+        match strategy {
+            WorkspaceStrategy::Root { branch } => Ok((branch.clone(), None)),
+            WorkspaceStrategy::ExistingWorktree {
+                worktree_path,
+                branch,
+            } => {
+                if !Path::new(worktree_path).is_dir() {
+                    return Err(format!("Worktree {worktree_path} does not exist."));
+                }
+                Ok((branch.clone(), Some(worktree_path.clone())))
+            }
+            WorkspaceStrategy::Worktree {
+                base_ref,
+                branch,
+                start_from_origin,
+                ..
+            } => {
+                let created = t3_git::worktree::create_worktree(t3_git::worktree::CreateWorktree {
+                    repo: root,
+                    base_ref,
+                    branch: branch.as_deref(),
+                    worktrees_dir: &self.inner.worktrees_dir,
+                    start_from_origin: start_from_origin.unwrap_or(false),
+                })
+                .await
+                .map_err(|e| format!("Could not create a worktree: {e}"))?;
+                Ok((
+                    Some(created.branch),
+                    Some(created.path.display().to_string()),
+                ))
+            }
+        }
+    }
+}

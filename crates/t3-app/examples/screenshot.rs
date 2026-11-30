@@ -1,0 +1,112 @@
+//! Renders the real app (embedded server + saved environments) to a PNG without needing screen
+//! recording permission: `GPUI Window::render_to_image`.
+//!
+//!   cargo run -p t3-app --example screenshot -- out.png [--pair LINK] [--select TITLE]
+//!       [--dialog] [--wait SECS] [--dark] [--no-embedded-server]
+//! Env: T3R_HOME (use a temp dir!).
+
+use std::rc::Rc;
+use std::time::Duration;
+
+use gpui_kit::*;
+use t3_app::backend::Backend;
+use t3_app::launch::{LaunchOptions, launch};
+use t3_app::theme;
+use t3_app::ui::Workspace;
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let out = args.next().expect("output path");
+    let mut options = LaunchOptions::new(t3_server::default_home());
+    let (mut select, mut dialog, mut wait, mut dark) = (None, false, 4u64, false);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--pair" => options.pair = args.next(),
+            "--select" => select = args.next(),
+            "--dialog" => dialog = true,
+            "--wait" => wait = args.next().and_then(|s| s.parse().ok()).unwrap_or(wait),
+            "--dark" => dark = true,
+            "--no-embedded-server" => options.embedded = false,
+            other => panic!("unknown argument {other}"),
+        }
+    }
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let launched = runtime
+        .block_on(launch(runtime.handle().clone(), options))
+        .expect("launch");
+    let backend: Rc<dyn Backend> = Rc::new(launched.backend.clone());
+
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(move |cx: &mut App| {
+            t3_app::init(cx);
+            theme::apply(
+                if dark {
+                    theme::Appearance::Dark
+                } else {
+                    theme::Appearance::Light
+                },
+                cx,
+            );
+            let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
+            let (window, view) = gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| cx.new(|cx| Workspace::new(backend, window, cx)),
+            )
+            .expect("window");
+            cx.activate(true);
+            cx.spawn(async move |cx| {
+                cx.background_executor()
+                    .timer(Duration::from_secs(wait))
+                    .await;
+                {
+                    let _ = window.update(cx, |_, window, cx| {
+                        view.update(cx, |ws, cx| {
+                            if let Some(title) = &select {
+                                let id = ws
+                                    .state()
+                                    .sidebar()
+                                    .into_iter()
+                                    .flat_map(|e| e.projects)
+                                    .flat_map(|p| p.threads)
+                                    .find(|t| t.title.contains(title.as_str()))
+                                    .map(|t| t.id.clone());
+                                if let Some(id) = id {
+                                    ws.select_thread(&id, window, cx);
+                                }
+                            }
+                            if dialog {
+                                ws.open_add_environment(window, cx);
+                            }
+                        });
+                    });
+                }
+                cx.background_executor().timer(Duration::from_secs(3)).await;
+                let image = window.update(cx, |_, window, cx| {
+                    // The window may not be ticking frames while unfocused: draw explicitly.
+                    let needed = window.draw(cx);
+                    needed.clear(cx);
+                    window.render_to_image()
+                });
+                match image {
+                    Ok(Ok(image)) => {
+                        image.save(&out).expect("save png");
+                        eprintln!("saved {out}");
+                    }
+                    other => eprintln!("render_to_image failed: {other:?}"),
+                }
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    drop(runtime);
+}

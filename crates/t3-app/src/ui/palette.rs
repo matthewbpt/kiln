@@ -83,6 +83,14 @@ impl Workspace {
             )
             .child(
                 row(
+                    "palette-add-environment".into(),
+                    IconName::Globe,
+                    "Add environment…".into(),
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.open_add_environment(window, cx))),
+            )
+            .child(
+                row(
                     "palette-archived".into(),
                     IconName::Inbox,
                     archived_label.into(),

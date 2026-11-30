@@ -353,10 +353,13 @@ mod tests {
         let store = LinkStore::open(home.path()).unwrap();
         let original = link("e1", "B");
         store.upsert(&original, "peer-link-aa").unwrap();
-        let later = original.expires_at.as_datetime() + chrono::Duration::days(1);
+        let later = Timestamp::from(original.expires_at.as_datetime() + chrono::Duration::days(1)).as_datetime();
         store.record_expiry("e1", later);
         store.record_expiry("e1", original.expires_at.as_datetime());
-        assert_eq!(store.get("e1").unwrap().unwrap().link.expires_at, Timestamp::from(later));
+        assert_eq!(
+            store.get("e1").unwrap().unwrap().link.expires_at.to_string(),
+            Timestamp::from(later).to_string()
+        );
         store.record_outcome("e1", Some("boom"));
         assert_eq!(store.get("e1").unwrap().unwrap().link.last_error.as_deref(), Some("boom"));
         store.record_outcome("e1", None);

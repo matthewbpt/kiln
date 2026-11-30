@@ -142,10 +142,6 @@ impl PeerLinks {
         &self.http
     }
 
-    pub(crate) fn store(&self) -> &LinkStore {
-        &self.store
-    }
-
     /// Whether Linked environments is on here.
     pub fn enabled(&self) -> bool {
         self.enabled.load(Ordering::SeqCst)
@@ -513,9 +509,11 @@ impl PeerLinks {
         } else if link.urls.is_empty() {
             PeerLinkStatus::Unreachable
         } else {
-            let probes = link.urls.iter().map(|url| {
-                Box::pin(async move { self.answers_as(url, &link.environment_id).await })
-            });
+            let id = link.environment_id.as_str();
+            let probes = link
+                .urls
+                .iter()
+                .map(|url| Box::pin(async move { self.answers_as(url, id).await }));
             match tokio::time::timeout(LIST_PROBE_TIMEOUT, first_some(probes)).await {
                 Ok(Some(peer)) => {
                     // A peer's label follows its machine name.
@@ -749,6 +747,7 @@ mod tests {
     #[test]
     fn a_peer_must_advertise_the_limits_it_enforces() {
         let mut peer = crate::environment::descriptor("e", "L", "1");
+        peer.capabilities.other.clear();
         assert!(!link_limits_hold(&peer));
         peer.capabilities.other.insert("mcpModeLimitHeader".into(), Value::Bool(true));
         assert!(!link_limits_hold(&peer));

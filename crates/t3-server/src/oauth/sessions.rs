@@ -242,7 +242,8 @@ impl AuthStore {
         expires_at: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> Result<DateTime<Utc>, AuthError> {
-        let renewed = now + MCP_CLIENT_SESSION_TTL;
+        // Stored with millisecond precision; answer with what is stored.
+        let renewed = millis((now + MCP_CLIENT_SESSION_TTL).timestamp_millis())?;
         let step = chrono::Duration::from_std(PEER_LINK_RENEWAL_STEP).unwrap();
         if renewed - expires_at < step {
             return Ok(expires_at);
@@ -440,7 +441,7 @@ mod tests {
                 params![(twenty_days_ago + chrono::Duration::days(30)).timestamp_millis(), issued.session_id],
             )
             .unwrap();
-        let before = Utc::now() + MCP_CLIENT_SESSION_TTL;
+        let before = Utc::now() + MCP_CLIENT_SESSION_TTL - chrono::Duration::milliseconds(1);
         let used = store.authenticate_mcp_client(&issued.token).unwrap();
         assert!(used.peer_link);
         let renewed = used.link_expires_at.unwrap();
