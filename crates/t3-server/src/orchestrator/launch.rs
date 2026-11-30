@@ -5,7 +5,7 @@
 //! worktree is made first and the thread is created already bound to it, so the first run starts
 //! normally; clients see the same thread, branch and worktree path.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -139,6 +139,8 @@ impl Orchestrator {
             .ok_or_else(|| fail(format!("Project {} was not found.", input.project_id)))?;
         // A "No project" thread works in a folder of its own, never in a worktree.
         let mut strategy = input.workspace_strategy.clone();
+        // The folder claimed for a scratch thread, until the thread exists to own it.
+        let mut claimed_folder: Option<PathBuf> = None;
         if self.is_scratch_project(&project.id).await {
             if matches!(strategy, WorkspaceStrategy::Worktree { .. }) {
                 strategy = WorkspaceStrategy::Root { branch: None };
@@ -157,6 +159,7 @@ impl Orchestrator {
                         worktree_path: folder.display().to_string(),
                         branch: None,
                     };
+                    claimed_folder = Some(folder);
                 }
             }
         }
@@ -177,9 +180,16 @@ impl Orchestrator {
                 None,
             )
         } else {
-            self.prepare_workspace(Path::new(&project.workspace_root), &strategy)
+            match self
+                .prepare_workspace(Path::new(&project.workspace_root), &strategy)
                 .await
-                .map_err(fail)?
+            {
+                Ok(bound) => bound,
+                Err(message) => {
+                    release_claimed_folder(claimed_folder.as_deref()).await;
+                    return Err(fail(message));
+                }
+            }
         };
 
         let created: Command = serde_json::from_value(json!({
@@ -202,6 +212,7 @@ impl Orchestrator {
         let mut sequence = match self.dispatch(created).await {
             Ok(done) => done.sequence,
             Err(error) => {
+                release_claimed_folder(claimed_folder.as_deref()).await;
                 // The thread never existed, so the worktree made for it must not outlive the call.
                 if matches!(strategy, WorkspaceStrategy::Worktree { .. })
                     && let Some(path) = &worktree_path
@@ -315,5 +326,13 @@ impl Orchestrator {
                 ))
             }
         }
+    }
+}
+
+/// Gives back a scratch folder claimed for a thread that was never created. Only an empty folder
+/// goes (a plain `remove_dir`): nothing has run in it yet, and anything else is not ours to delete.
+async fn release_claimed_folder(folder: Option<&Path>) {
+    if let Some(folder) = folder {
+        let _ = tokio::fs::remove_dir(folder).await;
     }
 }
