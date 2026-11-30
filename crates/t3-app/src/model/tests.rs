@@ -1625,8 +1625,20 @@ fn a_thread_archived_here_stays_when_the_server_drops_it_from_the_live_stream() 
     // Deleting an archived thread does remove it.
     s.archive_thread(&tid("a1"));
     s.confirmed(&ConfirmedAction::DeleteThread(tid("a1")));
-    s.apply(Update::ThreadRemoved(tid("a1")));
-    assert!(s.thread(&tid("a1")).is_none());
+    assert!(
+        s.thread(&tid("a1")).is_none(),
+        "gone at once: the live stream will not report an archived thread"
+    );
+
+    // A refused delete does not make a later archive-removal count as a deletion.
+    s.confirmed(&ConfirmedAction::DeleteThread(tid("b1")));
+    s.apply(Update::ActionFailed {
+        message: "no".into(),
+    });
+    s.archive_thread(&tid("b1"));
+    s.apply(Update::ThreadRemoved(tid("b1")));
+    assert!(s.thread(&tid("b1")).unwrap().archived);
+    s.unarchive_thread(&tid("b1"));
     // A live thread's removal is always a removal.
     s.apply(Update::ThreadRemoved(tid("b1")));
     assert!(s.thread(&tid("b1")).is_none());

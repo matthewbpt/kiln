@@ -395,7 +395,11 @@ impl AppState {
                     out.add_project_error = Some(message);
                 }
             }
-            Update::ActionFailed { message } => out.action_error = Some(message),
+            Update::ActionFailed { message } => {
+                // A refused delete leaves its thread where it was.
+                self.deleting.clear();
+                out.action_error = Some(message);
+            }
             Update::DirectoryBrowsed {
                 environment_id,
                 partial_path,

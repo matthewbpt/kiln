@@ -125,6 +125,12 @@ pub fn transcript_updates(
 
 // ---- the backend -----------------------------------------------------------------------
 
+/// What a refused command was about, so the server's view of it can be shown again.
+enum Failed<'a> {
+    Thread(&'a ThreadId),
+    Project(&'a ProjectId),
+}
+
 #[derive(Default)]
 struct Hub {
     subscribers: Vec<async_channel::Sender<Update>>,
@@ -133,6 +139,9 @@ struct Hub {
     /// Where each known thread lives.
     thread_env: HashMap<ThreadId, EnvironmentId>,
     project_env: HashMap<ProjectId, EnvironmentId>,
+    /// Threads the live stream dropped because they were archived (T3 lists those separately),
+    /// as archived shells: what to show again when un-archiving one fails.
+    dropped: HashMap<ThreadId, ThreadShell>,
 }
 
 impl Hub {
@@ -171,9 +180,14 @@ impl Hub {
                 if let Some(env) = self.project_env.get(&shell.project_id) {
                     self.thread_env.insert(shell.id.clone(), env.clone());
                 }
+                self.dropped.remove(&shell.id);
                 upsert(&mut s.threads, shell.clone(), |t| &t.id);
             }
             Update::ThreadRemoved(id) => {
+                if let Some(mut shell) = s.threads.iter().find(|t| &t.id == id).cloned() {
+                    shell.archived = true;
+                    self.dropped.insert(id.clone(), shell);
+                }
                 s.threads.retain(|t| &t.id != id);
                 // Kept: an archived thread leaves the live stream but can still be unarchived
                 // or deleted, and those commands go to its environment.
@@ -336,28 +350,35 @@ impl Shared {
 
     /// A thread or project command the server refused: tell the user, and re-assert the
     /// server's view of the thread so an optimistic change does not stay on screen.
-    fn report_action_failure(
-        &self,
-        thread_id: Option<&ThreadId>,
-        title: &str,
-        error: impl std::fmt::Display,
-    ) {
+    fn report_action_failure(&self, what: Failed<'_>, title: &str, error: impl std::fmt::Display) {
         tracing::warn!("{title}: {error}");
         self.broadcast(Update::ActionFailed {
             message: format!("{title}: {error}"),
         });
-        let known = thread_id.and_then(|id| {
-            self.hub
-                .lock()
-                .unwrap()
-                .snapshot
-                .threads
-                .iter()
-                .find(|t| &t.id == id)
-                .cloned()
-        });
-        if let Some(shell) = known {
-            self.broadcast(Update::ThreadUpserted(shell));
+        match what {
+            Failed::Thread(id) => {
+                let known = {
+                    let hub = self.hub.lock().unwrap();
+                    hub.snapshot
+                        .threads
+                        .iter()
+                        .find(|t| &t.id == id)
+                        .or_else(|| hub.dropped.get(id))
+                        .cloned()
+                };
+                if let Some(shell) = known {
+                    self.broadcast(Update::ThreadUpserted(shell));
+                }
+            }
+            Failed::Project(id) => {
+                let known = {
+                    let hub = self.hub.lock().unwrap();
+                    hub.snapshot.projects.iter().find(|p| &p.id == id).cloned()
+                };
+                if let Some(project) = known {
+                    self.broadcast(Update::ProjectUpserted(project));
+                }
+            }
         }
     }
 
@@ -624,7 +645,7 @@ impl ClientBackend {
                     .map(|error| map::project_error(&error)),
             };
             if let Some(message) = failure {
-                shared.report_action_failure(None, title, message);
+                shared.report_action_failure(Failed::Project(&project_id), title, message);
             }
         });
     }
@@ -812,7 +833,9 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
     for wire_command in outgoing {
         if let Err(error) = client.dispatch(&wire_command).await {
             match map::action_failure_title(&command) {
-                Some(title) => shared.report_action_failure(Some(&thread_id), title, error),
+                Some(title) => {
+                    shared.report_action_failure(Failed::Thread(&thread_id), title, error)
+                }
                 None => shared.report_failure(
                     &thread_id,
                     &format!("{} failed", wire_command.command_type()),

@@ -1,9 +1,10 @@
 //! Managing what the sidebar lists: renaming, archiving and removing projects and threads, with
 //! the confirmations T3's web client asks for (`Sidebar.tsx`, `ProjectSettingsPanel.tsx`).
 //!
-//! Project changes wait for the server's answer (it arrives as a project update); thread
-//! archiving and unarchiving are shown at once, as before. Deleting only moves the selection
-//! away: the row goes when the server says the thread is gone.
+//! Renames, archiving a project and removing things wait for the server's answer (it arrives
+//! through the shell stream); archiving or unarchiving a thread, and unarchiving a project by
+//! adding its folder again, are shown at once and put back if the server refuses. Deleting a
+//! live thread only moves the selection away: the row goes when the server says it is gone.
 
 use super::{AppState, Command, EnvironmentId, ProjectId, ThreadId};
 
@@ -143,10 +144,15 @@ impl AppState {
     }
 
     fn delete_thread(&mut self, id: &ThreadId) -> Option<Command> {
-        self.threads.get(id)?;
-        self.deleting.insert(id.clone());
+        let archived = self.threads.get(id)?.archived;
         if self.selected.as_ref() == Some(id) {
             self.selected = self.neighbour_of(id, |_| true);
+        }
+        if archived {
+            // The live stream no longer lists it, so it will not report its removal.
+            self.remove_thread(id);
+        } else {
+            self.deleting.insert(id.clone());
         }
         Some(Command::DeleteThread {
             thread_id: id.clone(),
