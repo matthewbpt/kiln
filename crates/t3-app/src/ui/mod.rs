@@ -156,7 +156,14 @@ impl Workspace {
                 .auto_grow(1, 10)
                 .placeholder("Ask anything, @tag files, / for commands")
         });
-        let subscriptions = vec![cx.subscribe_in(&composer, window, Self::on_composer_event)];
+        let subscriptions = vec![
+            cx.subscribe_in(&composer, window, Self::on_composer_event),
+            // Coming back to the window reads what finished while it was in the background.
+            cx.observe_window_activation(window, |this, window, cx| {
+                this.flush_visits(window, false);
+                cx.notify();
+            }),
+        ];
 
         let rx = backend.subscribe();
         // Whatever the backend already has (the snapshot) goes into the very
@@ -179,6 +186,7 @@ impl Workspace {
                     if std::mem::take(&mut this.launched) {
                         this.draft_launched(window, cx);
                     }
+                    this.flush_visits(window, false);
                     cx.notify();
                 });
                 if applied.is_err() {
@@ -340,9 +348,22 @@ impl Workspace {
         }
     }
 
+    /// Tells the server about the thread on screen: opened, or finished while it is shown.
+    /// `by_user` is for a thread the user just picked (that is a visit whatever the window
+    /// says); otherwise only while the window is the one in front, so a run that ends while the
+    /// app is in the background stays *Done*.
+    fn flush_visits(&mut self, window: &Window, by_user: bool) {
+        if (by_user || window.is_window_active())
+            && let Some(command) = self.state.pending_visit(chrono::Utc::now())
+        {
+            self.backend.execute(command);
+        }
+    }
+
     /// Call after anything that may have changed the selection.
     fn selection_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_backend_selection();
+        self.flush_visits(window, true);
         if self.state.selected() != self.list_thread.as_ref() {
             self.sync_transcript_list();
             let draft = self.state.draft().to_string();

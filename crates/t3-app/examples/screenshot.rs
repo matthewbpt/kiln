@@ -4,6 +4,7 @@
 //!   cargo run -p t3-app --example screenshot -- out.png [--pair LINK] [--select TITLE]
 //!       [--dialog] [--wait SECS] [--dark] [--no-embedded-server] [--demo]
 //!       [--terminal SCRIPT] [--palette [QUERY]] [--settings] [--diff]
+//!       [--list-mode merged|byMachine|byProject] [--open-shelves]
 //! Env: T3R_HOME (use a temp dir!).
 
 use std::rc::Rc;
@@ -23,6 +24,7 @@ fn main() {
     let (mut select, mut dialog, mut wait, mut dark) = (None, false, 4u64, false);
     let (mut demo, mut terminal, mut diff) = (false, None::<String>, false);
     let (mut palette, mut settings) = (None::<String>, false);
+    let (mut list_mode, mut open_shelves) = (None::<String>, false);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--pair" => options.pair = args.next(),
@@ -35,6 +37,8 @@ fn main() {
             "--settings" => settings = true,
             "--palette" => palette = Some(args.next().unwrap_or_default()),
             "--terminal" => terminal = args.next(),
+            "--list-mode" => list_mode = args.next(),
+            "--open-shelves" => open_shelves = true,
             "--no-embedded-server" => options.embedded = false,
             other => panic!("unknown argument {other}"),
         }
@@ -84,15 +88,21 @@ fn main() {
                 {
                     let _ = window.update(cx, |_, window, cx| {
                         view.update(cx, |ws, cx| {
+                            if let Some(mode) = list_mode
+                                .as_deref()
+                                .and_then(t3_app::model::SidebarListMode::parse)
+                            {
+                                ws.set_list_mode(mode, cx);
+                            }
+                            if open_shelves {
+                                ws.open_shelves(cx);
+                            }
                             if let Some(title) = &select {
-                                let id = ws
-                                    .state()
-                                    .sidebar()
-                                    .into_iter()
-                                    .flat_map(|e| e.projects)
-                                    .flat_map(|p| p.threads)
-                                    .find(|t| t.title.contains(title.as_str()))
-                                    .map(|t| t.id.clone());
+                                let id = ws.state().navigation_order().into_iter().find(|id| {
+                                    ws.state()
+                                        .thread(id)
+                                        .is_some_and(|t| t.title.contains(title.as_str()))
+                                });
                                 if let Some(id) = id {
                                     ws.select_thread(&id, window, cx);
                                 }

@@ -1213,3 +1213,27 @@ usage-limit recovery (`limitRecovery`), `projects.listIgnoredFiles`, `workspace.
 `subscribeWorktreeSetup`, settled-row pruning of the outbox, the separate `thread-title.generate`
 lane, and re-running a `preparing` run's workspace preparation after a restart (recovery interrupts
 it).
+
+## Sidebar read state, settle and repository identity (UI6)
+
+What the desktop sidebar (`crates/t3-app/src/model/sidebar.rs`) takes from the shell, after
+`apps/web/src/components/Sidebar.logic.ts` and `packages/client-runtime/src/state/{threadInbox,threadSort}.ts`:
+
+- **Working** = a run is going (`status` preparing/queued/starting/running/waiting) and nothing waits on the
+  user. T3 also holds a thread there for 2 s after it stops (an orchestrator run can end just before its
+  continuation); we do not.
+- **Settled** = `settledOverride == "settled"`; ordered by `settledAt` desc. `thread.settle` (refused while a
+  run is going, a request is pending or a message is queued) and `thread.unsettle {reason:"user"}` are the
+  user's commands. The *server* settles on its own (`ThreadSettlementService`): after
+  `sidebarAutoSettleAfterDays` (default 7) of inactivity or when the thread's pull request merges/closes;
+  `thread.auto-settle` is its command. Our server does not auto-settle yet. A new user message clears the override.
+- **Done** = latest run completed (not interrupted/cancelled) after `lastVisitedAt`, and the row shows no
+  other status. The client clears it by sending `thread.visit {visitedAt, opened}` when the user opens the
+  thread (and when a run finishes on the open thread in the front window); `visitedAt` is raised to the
+  run's `completedAt` so clock skew cannot leave it unread. `thread.mark-unread` rewinds the watermark.
+- **List order** = `max(createdAt, unsettledAt, latestRunRequestedAt, latestRunCompletedAt)` desc, so a
+  finished run moves its thread to the top.
+- **Repository identity**: `ProjectShell.repositoryIdentity` (`canonicalKey`, `origin?`); clients group by
+  `origin.canonicalKey ?? canonicalKey`. Our server resolves it from the folder's git remotes (30 s cache)
+  into the initial snapshot, HTTP snapshot and `project.updated` items, and advertises
+  `capabilities.repositoryIdentity`. It does not send T3's second "enrichment" snapshot.

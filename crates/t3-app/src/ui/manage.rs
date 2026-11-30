@@ -43,6 +43,8 @@ pub(super) struct ThreadMenu {
     pub archived: bool,
     /// A running thread cannot be archived (as in T3).
     pub running: bool,
+    /// The thread is in the Settled section.
+    pub settled: bool,
     /// The thread's worktree, else its project's folder.
     pub path: Option<String>,
 }
@@ -57,47 +59,75 @@ fn file_manager_label() -> &'static str {
     }
 }
 
-/// The items of a project's menu.
-pub(super) fn project_menu(workspace: Entity<Workspace>, info: ProjectMenu) -> MenuBuilder {
-    Box::new(move |menu, _, _| {
-        let item = |label: &'static str, run: fn(&mut Workspace, &ProjectMenu, &mut Window, &mut Context<Workspace>)| {
+/// One project's entries of a menu: its path, folder, rename, archive and removal.
+fn project_items(
+    mut menu: PopupMenu,
+    workspace: &Entity<Workspace>,
+    info: &ProjectMenu,
+    new_thread: bool,
+) -> PopupMenu {
+    let item =
+        |label: &'static str,
+         run: fn(&mut Workspace, &ProjectMenu, &mut Window, &mut Context<Workspace>)| {
             let (workspace, info) = (workspace.clone(), info.clone());
             PopupMenuItem::new(label).on_click(move |_, window, cx| {
                 let info = info.clone();
                 workspace.update(cx, |this, cx| run(this, &info, window, cx));
             })
         };
-        let mut menu = menu
-            .item(item("New thread", |this, info, window, cx| {
-                this.new_thread_in(&info.id, window, cx)
-            }))
-            .item(item("Copy path", |this, info, _, cx| {
-                this.copy_text(&info.path, "Path copied", cx)
-            }));
-        if info.local {
-            menu = menu.item(item(file_manager_label(), |this, info, _, cx| {
-                cx.reveal_path(std::path::Path::new(&info.path));
-                this.info = None;
-                cx.notify();
-            }));
-        }
-        menu.separator()
-            .item(item("Rename project…", |this, info, window, cx| {
-                this.open_rename_project(&info.id, window, cx)
-            }))
-            .item(if info.archived {
-                item("Unarchive project", |this, info, window, cx| {
-                    this.set_project_archived(&info.id, false, window, cx)
-                })
-            } else {
-                item("Archive project", |this, info, window, cx| {
-                    this.set_project_archived(&info.id, true, window, cx)
-                })
+    if new_thread {
+        menu = menu.item(item("New thread", |this, info, window, cx| {
+            this.new_thread_in(&info.id, window, cx)
+        }));
+    }
+    menu = menu.item(item("Copy path", |this, info, _, cx| {
+        this.copy_text(&info.path, "Path copied", cx)
+    }));
+    if info.local {
+        menu = menu.item(item(file_manager_label(), |this, info, _, cx| {
+            cx.reveal_path(std::path::Path::new(&info.path));
+            this.info = None;
+            cx.notify();
+        }));
+    }
+    menu.separator()
+        .item(item("Rename project…", |this, info, window, cx| {
+            this.open_rename_project(&info.id, window, cx)
+        }))
+        .item(if info.archived {
+            item("Unarchive project", |this, info, window, cx| {
+                this.set_project_archived(&info.id, false, window, cx)
             })
-            .separator()
-            .item(item("Remove project…", |this, info, _, cx| {
-                this.ask_remove_project(&info.id, cx)
-            }))
+        } else {
+            item("Archive project", |this, info, window, cx| {
+                this.set_project_archived(&info.id, true, window, cx)
+            })
+        })
+        .separator()
+        .item(item("Remove project…", |this, info, _, cx| {
+            this.ask_remove_project(&info.id, cx)
+        }))
+}
+
+/// The menu of a group of the by-project list. The group stands for the same repository on
+/// several machines, so each machine's copy gets its own entries under the machine's name; the
+/// first (this computer's) takes new threads.
+pub(super) fn project_group_menu(
+    workspace: Entity<Workspace>,
+    members: Vec<(String, ProjectMenu)>,
+) -> MenuBuilder {
+    Box::new(move |mut menu, _, _| {
+        let several = members.len() > 1;
+        for (ix, (machine, info)) in members.iter().enumerate() {
+            if several {
+                if ix > 0 {
+                    menu = menu.separator();
+                }
+                menu = menu.item(PopupMenuItem::new(machine.clone()).disabled(true));
+            }
+            menu = project_items(menu, &workspace, info, ix == 0);
+        }
+        menu
     })
 }
 
@@ -124,6 +154,18 @@ pub(super) fn thread_menu(workspace: Entity<Workspace>, info: ThreadMenu) -> Men
             })
             .disabled(info.running)
         });
+        if !info.archived {
+            menu = menu.item(if info.settled {
+                item("Unsettle", |this, info, _, cx| {
+                    this.set_thread_settled(&info.id, false, cx)
+                })
+            } else {
+                item("Settle", |this, info, _, cx| {
+                    this.set_thread_settled(&info.id, true, cx)
+                })
+                .disabled(info.running)
+            });
+        }
         menu = menu.separator();
         if info.path.is_some() {
             menu = menu.item(item("Copy path", |this, info, _, cx| {
@@ -171,6 +213,7 @@ impl Workspace {
             id: id.clone(),
             archived: thread.archived,
             running,
+            settled: thread.activity.settled,
             path,
         })
     }
@@ -187,6 +230,14 @@ impl Workspace {
         let command = self.state.archive_thread(id);
         self.execute(command);
         self.selection_changed(window, cx);
+    }
+
+    /// Moves a thread to Settled, or back. It moves when the server says so (it refuses a
+    /// running thread, or one waiting on the user).
+    pub fn set_thread_settled(&mut self, id: &ThreadId, settled: bool, cx: &mut Context<Self>) {
+        let command = self.state.set_thread_settled(id, settled);
+        self.execute(command);
+        cx.notify();
     }
 
     pub fn unarchive_thread(&mut self, id: &ThreadId, _: &mut Window, cx: &mut Context<Self>) {

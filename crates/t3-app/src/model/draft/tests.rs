@@ -24,6 +24,7 @@ fn project(id: &str, name: &str, env: &str, root: &str) -> Project {
         name: name.to_owned(),
         workspace_root: root.to_owned(),
         archived: false,
+        repository_key: None,
     }
 }
 
@@ -42,6 +43,7 @@ fn thread(id: &str, project: &str, updated: i64) -> ThreadShell {
         model: ModelSelection::new(ProviderKind::Codex, "gpt-5.5-codex"),
         runtime_mode: RuntimeMode::FullAccess,
         archived: false,
+        activity: ThreadActivity::default(),
     }
 }
 

@@ -859,6 +859,8 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::LoadDiff { thread_id, .. }
         | Command::ArchiveThread { thread_id }
         | Command::UnarchiveThread { thread_id }
+        | Command::VisitThread { thread_id, .. }
+        | Command::SetThreadSettled { thread_id, .. }
         | Command::DeleteThread { thread_id }
         | Command::RenameThread { thread_id, .. } => thread_id.clone(),
         Command::AddEnvironment { .. }
@@ -899,6 +901,10 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
     outgoing.extend(map::dispatch_command(&command, &facts));
     for wire_command in outgoing {
         if let Err(error) = client.dispatch(&wire_command).await {
+            // Reading a thread is bookkeeping: a refusal is nothing to tell the user.
+            if matches!(command, Command::VisitThread { .. }) {
+                return;
+            }
             match map::action_failure_title(&command) {
                 Some(title) => {
                     shared.report_action_failure(Failed::Thread(&thread_id), title, error)

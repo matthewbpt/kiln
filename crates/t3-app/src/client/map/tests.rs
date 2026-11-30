@@ -918,3 +918,135 @@ fn thread_management_commands_dispatch_the_orchestration_commands() {
     assert_eq!(delete["type"], "thread.delete");
     assert_eq!(delete["threadId"], "t");
 }
+
+// ---- the sidebar's view of a shell --------------------------------------------------------
+
+#[test]
+fn a_projects_repository_key_is_the_forks_origin_else_the_repositorys_own() {
+    let mut shell = shell().projects[0].clone();
+    let key =
+        |shell: &wire::ProjectShell| project(&EnvironmentId::new("env"), shell).repository_key;
+    assert_eq!(key(&shell), None, "the fixture has no repository");
+
+    shell.repository_identity = Some(Some(json!({
+        "canonicalKey": "github.com/acme/app",
+        "locator": {"source": "git-remote", "remoteName": "origin", "remoteUrl": "git@github.com:acme/app.git"},
+    })));
+    assert_eq!(key(&shell).as_deref(), Some("github.com/acme/app"));
+
+    shell.repository_identity = Some(Some(json!({
+        "canonicalKey": "github.com/me/app",
+        "locator": {"source": "git-remote", "remoteName": "me", "remoteUrl": "git@github.com:me/app.git"},
+        "origin": {"canonicalKey": "github.com/acme/app"},
+    })));
+    assert_eq!(
+        key(&shell).as_deref(),
+        Some("github.com/acme/app"),
+        "a fork groups with its origin"
+    );
+
+    shell.repository_identity = Some(None);
+    assert_eq!(key(&shell), None);
+}
+
+#[test]
+fn a_thread_shell_carries_what_places_it_in_the_sidebar() {
+    let at = |s: &str| s.parse::<t3_protocol::time::Timestamp>().unwrap();
+    let mut shell = shell().threads[0].clone();
+    shell.latest_run_requested_at = Some(Some(at("2026-01-01T10:00:00.000Z")));
+    shell.latest_run_completed_at = Some(Some(at("2026-01-01T10:05:00.000Z")));
+    shell.last_visited_at = Some(Some(at("2026-01-01T10:01:00.000Z")));
+    shell.latest_user_message_at = Some(at("2026-01-01T09:59:00.000Z"));
+    shell.settled_override = Some(wire::SettledOverride::Settled);
+    shell.settled_at = Some(at("2026-01-02T00:00:00.000Z"));
+
+    let mapped = thread_shell(&shell, false);
+    let a = &mapped.activity;
+    assert_eq!(
+        a.run_requested_at,
+        Some(at("2026-01-01T10:00:00.000Z").as_datetime())
+    );
+    assert_eq!(
+        a.run_completed_at,
+        Some(at("2026-01-01T10:05:00.000Z").as_datetime())
+    );
+    assert_eq!(
+        a.last_visited_at,
+        Some(at("2026-01-01T10:01:00.000Z").as_datetime())
+    );
+    assert_eq!(
+        a.last_user_message_at,
+        Some(at("2026-01-01T09:59:00.000Z").as_datetime())
+    );
+    assert!(a.settled);
+    assert_eq!(
+        a.settled_at,
+        Some(at("2026-01-02T00:00:00.000Z").as_datetime())
+    );
+
+    // The server can say which user messages the user wrote; those win.
+    shell.latest_user_authored_message_at = Some(None);
+    assert_eq!(
+        thread_shell(&shell, false).activity.last_user_message_at,
+        None
+    );
+
+    // `"active"` is the user bringing a thread back: not settled.
+    shell.settled_override = Some(wire::SettledOverride::Active);
+    assert!(!thread_shell(&shell, false).activity.settled);
+    // Servers that keep no visits leave the watermark unset.
+    shell.last_visited_at = None;
+    assert_eq!(thread_shell(&shell, false).activity.last_visited_at, None);
+}
+
+#[test]
+fn visiting_dispatches_thread_visit_and_flags_only_a_real_open() {
+    let visit = |opened| {
+        as_json(
+            &dispatch_command(
+                &Command::VisitThread {
+                    thread_id: ThreadId::new("t1"),
+                    visited_at: "2026-01-01T10:05:00.123Z".parse().unwrap(),
+                    opened,
+                },
+                &ThreadFacts::default(),
+            )
+            .unwrap(),
+        )
+    };
+    let opened = visit(true);
+    assert_eq!(opened["type"], "thread.visit");
+    assert_eq!(opened["threadId"], "t1");
+    assert_eq!(opened["visitedAt"], "2026-01-01T10:05:00.123Z");
+    assert_eq!(opened["opened"], true);
+    assert!(visit(false).get("opened").is_none());
+}
+
+#[test]
+fn settling_dispatches_thread_settle_and_unsettling_thread_unsettle_for_the_user() {
+    let settle = |settled| {
+        as_json(
+            &dispatch_command(
+                &Command::SetThreadSettled {
+                    thread_id: ThreadId::new("t1"),
+                    settled,
+                },
+                &ThreadFacts::default(),
+            )
+            .unwrap(),
+        )
+    };
+    let on = settle(true);
+    assert_eq!(on["type"], "thread.settle");
+    assert_eq!(on["threadId"], "t1");
+    let off = settle(false);
+    assert_eq!(off["type"], "thread.unsettle");
+    assert_eq!(off["reason"], "user");
+    assert_eq!(
+        action_failure_title(&Command::SetThreadSettled {
+            thread_id: ThreadId::new("t1"),
+            settled: true
+        }),
+        Some("Failed to settle thread")
+    );
+}

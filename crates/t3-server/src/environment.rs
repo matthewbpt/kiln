@@ -70,7 +70,7 @@ pub fn descriptor(
         orchestration_protocol_version: Some(ORCHESTRATION_PROTOCOL_VERSION),
         database_migration: None,
         capabilities: EnvironmentCapabilities {
-            repository_identity: false,
+            repository_identity: true,
             connection_probe: Some(true),
             // No DPoP yet, so no `accessTokenRenewal`: mobile pairs with bearer tokens.
             access_token_renewal: None,

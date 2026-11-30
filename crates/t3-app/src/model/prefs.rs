@@ -50,9 +50,46 @@ impl ThemePreference {
     }
 }
 
+/// How the sidebar lists threads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SidebarListMode {
+    /// One list across every machine and project; rows say which they belong to (as T3).
+    #[default]
+    Merged,
+    /// Collapsible machine groups, projects merged inside each.
+    ByMachine,
+    /// Collapsible project groups (matched across machines), machines merged inside each.
+    ByProject,
+}
+
+impl SidebarListMode {
+    pub const ALL: [SidebarListMode; 3] = [Self::Merged, Self::ByMachine, Self::ByProject];
+
+    pub fn wire(self) -> &'static str {
+        match self {
+            Self::Merged => "merged",
+            Self::ByMachine => "byMachine",
+            Self::ByProject => "byProject",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Merged => "Merged",
+            Self::ByMachine => "By machine",
+            Self::ByProject => "By project",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| m.wire() == value)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Preferences {
     pub theme: ThemePreference,
+    pub sidebar_mode: SidebarListMode,
     pub default_model: Option<ModelSelection>,
     /// Project id → the model last picked there.
     pub last_models: BTreeMap<String, ModelSelection>,
@@ -117,6 +154,7 @@ impl Preferences {
     pub fn to_json(&self) -> Value {
         json!({
             "theme": self.theme.wire(),
+            "sidebarListMode": self.sidebar_mode.wire(),
             "defaultModel": self.default_model.as_ref().map(model_json),
             "lastModels": self.last_models.iter()
                 .map(|(project, model)| (project.clone(), model_json(model)))
@@ -130,6 +168,11 @@ impl Preferences {
                 .get("theme")
                 .and_then(Value::as_str)
                 .and_then(ThemePreference::parse)
+                .unwrap_or_default(),
+            sidebar_mode: value
+                .get("sidebarListMode")
+                .and_then(Value::as_str)
+                .and_then(SidebarListMode::parse)
                 .unwrap_or_default(),
             default_model: value.get("defaultModel").and_then(model_from_json),
             last_models: value
@@ -182,6 +225,7 @@ mod tests {
     fn preferences_round_trip_through_json_and_the_file() {
         let prefs = Preferences {
             theme: ThemePreference::Dark,
+            sidebar_mode: SidebarListMode::ByProject,
             default_model: Some(model(
                 "claudeAgent",
                 "claude-opus-5-5",
@@ -221,6 +265,9 @@ mod tests {
             "lastModels": {"p": {"instanceId": "codex", "model": "m"}, "q": 3}
         }));
         assert_eq!(partial.theme, ThemePreference::System);
+        assert_eq!(partial.sidebar_mode, SidebarListMode::Merged);
+        let unknown = Preferences::from_json(&json!({"sidebarListMode": "grid"}));
+        assert_eq!(unknown.sidebar_mode, SidebarListMode::Merged);
         assert_eq!(partial.default_model, None);
         assert_eq!(partial.last_models.len(), 1);
         assert_eq!(partial.last_models["p"].provider, ProviderKind::Codex);

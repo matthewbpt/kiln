@@ -1,0 +1,63 @@
+//! Fills `repositoryIdentity` into project shells, as the real server's shell stream does
+//! (`enrichProjectShells` in `apps/server/src/ws.ts`): clients match the same repository across
+//! machines by it (the sidebar's by-project grouping, pull-request project assignment).
+//!
+//! Identities come from the project folder's git remotes ([`t3_git::identity`]) and are cached
+//! briefly, so subscribing (or a burst of project updates) does not run git for every project
+//! every time. A folder with no usable remote has none (`null`).
+
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use futures::StreamExt as _;
+use serde_json::Value;
+use t3_protocol::orchestration::ProjectShell;
+
+/// How long a resolved (or absent) identity is reused.
+const TTL: Duration = Duration::from_secs(30);
+/// A folder that makes git hang must not hold up the shell stream.
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
+const CONCURRENCY: usize = 16;
+
+type Cache = Mutex<HashMap<String, (Instant, Option<Value>)>>;
+
+fn cache() -> &'static Cache {
+    static CACHE: OnceLock<Cache> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+async fn identity_of(root: &str) -> Option<Value> {
+    if let Some((at, found)) = cache().lock().unwrap().get(root)
+        && at.elapsed() < TTL
+    {
+        return found.clone();
+    }
+    let path = crate::workspace::expand_home(root);
+    let found = tokio::time::timeout(
+        RESOLVE_TIMEOUT,
+        t3_git::identity::resolve_repository_identity(&path),
+    )
+    .await
+    .ok()
+    .flatten()
+    .and_then(|identity| serde_json::to_value(identity).ok());
+    cache()
+        .lock()
+        .unwrap()
+        .insert(root.to_owned(), (Instant::now(), found.clone()));
+    found
+}
+
+/// Sets each project's `repositoryIdentity` (to `null` when its folder has none).
+pub(crate) async fn enrich(projects: &mut [ProjectShell]) {
+    let roots: Vec<String> = projects.iter().map(|p| p.workspace_root.clone()).collect();
+    let identities: Vec<Option<Value>> = futures::stream::iter(roots)
+        .map(|root| async move { identity_of(&root).await })
+        .buffered(CONCURRENCY)
+        .collect()
+        .await;
+    for (project, identity) in projects.iter_mut().zip(identities) {
+        project.repository_identity = Some(identity);
+    }
+}

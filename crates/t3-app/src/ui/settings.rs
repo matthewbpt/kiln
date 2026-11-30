@@ -12,7 +12,7 @@ use gpui_kit::*;
 use super::Workspace;
 use crate::model::{
     Command, ConnectionState, EnvironmentId, EnvironmentKind, LinkAccess, LinkStatus,
-    LinkedEnvironment, ModelSelection, Preferences, ThemePreference,
+    LinkedEnvironment, ModelSelection, Preferences, SidebarListMode, ThemePreference,
 };
 use crate::theme::{self, ActiveTokens as _};
 
@@ -48,6 +48,7 @@ impl Workspace {
         let prefs = Preferences::load(&path);
         self.preferences_path = Some(path);
         self.state.set_default_model(prefs.default_model);
+        self.state.set_list_mode(prefs.sidebar_mode);
         self.state.restore_last_models(
             prefs
                 .last_models
@@ -65,6 +66,7 @@ impl Workspace {
         };
         let prefs = Preferences {
             theme: theme::preference(cx),
+            sidebar_mode: self.state.list_mode(),
             default_model: self.state.default_model().cloned(),
             last_models: self
                 .state
@@ -273,6 +275,26 @@ impl Workspace {
                         this.set_theme_preference(option, window, cx)
                     }));
                 if selected {
+                    button.primary()
+                } else {
+                    button.outline()
+                }
+            }));
+
+        // Sidebar layout: a segmented choice too.
+        let list_mode = self.state.list_mode();
+        let list_mode_row = div()
+            .flex()
+            .gap_1()
+            .children(SidebarListMode::ALL.into_iter().map(|option| {
+                let button =
+                    Button::new(SharedString::from(format!("list-mode-{}", option.wire())))
+                        .small()
+                        .label(option.label())
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.set_list_mode(option, cx)),
+                        );
+                if option == list_mode {
                     button.primary()
                 } else {
                     button.outline()
@@ -533,6 +555,17 @@ impl Workspace {
                         .gap_2()
                         .child(section("Appearance"))
                         .child(theme_row),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(section("Thread list"))
+                        .child(div().text_xs().text_color(tokens.muted_foreground).child(
+                            "Merged shows every thread in one list; the others group it by machine or by project.",
+                        ))
+                        .child(list_mode_row),
                 )
                 .child(
                     div()

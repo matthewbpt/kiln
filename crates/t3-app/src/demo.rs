@@ -327,6 +327,7 @@ impl Backend for DemoBackend {
                         model: model.clone(),
                         runtime_mode,
                         archived: false,
+                        activity: Default::default(),
                     }));
                 self.execute(Command::SendMessage {
                     thread_id,
@@ -378,6 +379,7 @@ impl Backend for DemoBackend {
                         name: title,
                         workspace_root,
                         archived: false,
+                        repository_key: None,
                     }));
             }
             Command::BrowseDirectory {
@@ -430,6 +432,31 @@ impl Backend for DemoBackend {
                 let mut inner = self.inner.lock().unwrap();
                 if let Some(mut shell) = inner.shell(&thread_id) {
                     shell.archived = false;
+                    inner.broadcast(Update::ThreadUpserted(shell));
+                }
+            }
+            Command::VisitThread {
+                thread_id,
+                visited_at,
+                ..
+            } => {
+                let mut inner = self.inner.lock().unwrap();
+                if let Some(mut shell) = inner.shell(&thread_id)
+                    && shell
+                        .activity
+                        .last_visited_at
+                        .is_none_or(|v| v < visited_at)
+                {
+                    shell.activity.last_visited_at = Some(visited_at);
+                    inner.broadcast(Update::ThreadUpserted(shell));
+                }
+            }
+            Command::SetThreadSettled { thread_id, settled } => {
+                let mut inner = self.inner.lock().unwrap();
+                if let Some(mut shell) = inner.shell(&thread_id) {
+                    shell.activity.settled = settled;
+                    shell.activity.settled_at = settled.then(Utc::now);
+                    shell.activity.unsettled_at = (!settled).then(Utc::now);
                     inner.broadcast(Update::ThreadUpserted(shell));
                 }
             }
@@ -683,6 +710,7 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
             model: model.clone(),
             runtime_mode: RuntimeMode::FullAccess,
             archived: false,
+            activity: ThreadActivity::default(),
         };
 
     let mut sidebar_thread = shell("t-sidebar", "p-t3r", "Port the sidebar to GPUI", 2, &claude);
@@ -713,6 +741,40 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
         &claude,
     );
     archived.archived = true;
+
+    // What the sidebar's shelves and *Done* tag are for: a run in progress, a finished run nobody
+    // has looked at, and a thread put away.
+    let mut bench = shell("t-bench", "p-t3r", "Benchmark the diff parser", 3, &codex);
+    bench.session = Some(SessionStatus::Running);
+    bench.activity.run_requested_at = Some(mins(3));
+    bench.activity.last_user_message_at = Some(mins(3));
+    let mut review = shell(
+        "t-review",
+        "p-t3r",
+        "Review the migration plan",
+        12,
+        &claude,
+    );
+    review.activity.run_requested_at = Some(mins(14));
+    review.activity.run_completed_at = Some(mins(1));
+    review.activity.last_visited_at = Some(mins(14));
+    let mut put_away = shell(
+        "t-rename",
+        "p-t3code",
+        "Rename the store crate",
+        60 * 30,
+        &codex,
+    );
+    put_away.activity.settled = true;
+    put_away.activity.settled_at = Some(mins(60 * 29));
+    // The same repository checked out on the other machine.
+    let on_devbox = shell(
+        "t-box",
+        "p-t3r-box",
+        "Linux: verify GPUI spike",
+        40,
+        &claude,
+    );
 
     let long = shell(
         "t-long",
@@ -951,6 +1013,7 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
                 name: "t3-rust".into(),
                 workspace_root: "~/Projects/t3-rust".into(),
                 archived: false,
+                repository_key: Some("github.com/acme/t3-rust".into()),
             },
             Project {
                 id: ProjectId::new("p-t3code"),
@@ -958,6 +1021,15 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
                 name: "t3code".into(),
                 workspace_root: "~/Projects/reference/t3code".into(),
                 archived: false,
+                repository_key: None,
+            },
+            Project {
+                id: ProjectId::new("p-t3r-box"),
+                environment_id: EnvironmentId::new("env-devbox"),
+                name: "t3-rust".into(),
+                workspace_root: "/srv/t3-rust".into(),
+                archived: false,
+                repository_key: Some("github.com/acme/t3-rust".into()),
             },
             Project {
                 id: ProjectId::new("p-api"),
@@ -965,9 +1037,22 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
                 name: "api-server".into(),
                 workspace_root: "/srv/api-server".into(),
                 archived: false,
+                repository_key: None,
             },
         ],
-        threads: vec![sidebar_thread, flaky, diff, archived, long, relay, remote],
+        threads: vec![
+            sidebar_thread,
+            flaky,
+            bench,
+            review,
+            put_away,
+            on_devbox,
+            diff,
+            archived,
+            long,
+            relay,
+            remote,
+        ],
         transcripts: vec![
             (ThreadId::new("t-sidebar"), sidebar_items),
             (ThreadId::new("t-flaky"), flaky_items),
