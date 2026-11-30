@@ -23,7 +23,7 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Json, Redirect, Response};
+use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -743,6 +743,11 @@ fn redirect_for_error(
     )
 }
 
+/// `302 Found`, as upstream redirects.
+fn found(location: &str) -> Response {
+    (StatusCode::FOUND, [(header::LOCATION, location.to_owned())]).into_response()
+}
+
 async fn authorize(
     State(oauth): Oauth,
     headers: HeaderMap,
@@ -761,7 +766,7 @@ async fn authorize(
         resource: params.get("resource").cloned(),
     };
     let mut response = match oauth.validate_authorization(&urls, &request) {
-        Ok(_) => Redirect::temporary(&format!("{APPROVAL_PAGE_PATH}?{query}")).into_response(),
+        Ok(_) => found(&format!("{APPROVAL_PAGE_PATH}?{query}")),
         Err(AuthorizationFailure::Page(description)) => {
             let mut page = (
                 StatusCode::BAD_REQUEST,
@@ -776,14 +781,13 @@ async fn authorize(
             description,
             redirect_uri,
             state,
-        }) => Redirect::temporary(&redirect_for_error(
+        }) => found(&redirect_for_error(
             error,
             &description,
             &redirect_uri,
             &state,
             &urls.issuer,
-        ))
-        .into_response(),
+        )),
     };
     response
         .headers_mut()
