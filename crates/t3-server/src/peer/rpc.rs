@@ -105,9 +105,12 @@ pub(crate) fn register(registry: &mut Registry, links: Arc<PeerLinks>) {
     registry.register_unary(
         "peerLinks.pairLink",
         AuthScope::AccessWrite,
-        move |_, input: PairLinkInput| {
+        move |ctx, input: PairLinkInput| {
             let links = pair_link.clone();
             async move {
+                // Handing out access takes holding it: the caller gets back a credential it can
+                // spend itself.
+                ctx.require_scopes(input.access.scopes())?;
                 links
                     .request_pairing(
                         &input.environment_id,

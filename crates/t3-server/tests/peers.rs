@@ -6,8 +6,10 @@ mod support;
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use support::Rpc;
 use support::fake_provider::*;
 use support::peers::*;
+use t3_protocol::auth::AuthScope;
 use t3_protocol::peer::McpClientAccess;
 
 #[tokio::test]
@@ -759,4 +761,48 @@ async fn a_full_access_link_pairs_a_client_and_links_a_third_environment() {
         unknown["cause"][0]["error"]["reason"], "unknown_link",
         "{unknown}"
     );
+}
+
+#[tokio::test]
+async fn pair_link_hands_out_only_the_access_the_caller_holds() {
+    let mut a = Env::start("project-a").await;
+    let b = Env::start("project-b").await;
+    let linked = link(&mut a, &b, McpClientAccess::FullAccess).await;
+    let b_env = linked["environmentId"].as_str().unwrap().to_owned();
+
+    // A session that manages access and operates threads, but cannot write settings.
+    let code = a.harness.pair(Some(vec![
+        AuthScope::AccessWrite,
+        AuthScope::OrchestrationRead,
+        AuthScope::OrchestrationOperate,
+        AuthScope::SourceControlWrite,
+    ]));
+    let token = a.harness.exchange(&code).await;
+    let ticket = a.harness.ticket(&token).await;
+    let mut limited = Rpc::new(a.harness.connect(&ticket, "").await);
+
+    // Full access includes settings:write, which this session lacks.
+    let denied = limited
+        .call(
+            "peerLinks.pairLink",
+            json!({"environmentId": b_env, "access": "full-access"}),
+        )
+        .await
+        .unwrap_err();
+    let error = &denied["cause"][0]["error"];
+    assert_eq!(error["_tag"], "EnvironmentAuthorizationError", "{denied}");
+    assert_eq!(error["requiredPermission"], "settings:write", "{denied}");
+    assert_eq!(
+        error["message"],
+        "The authenticated token is missing required scope: settings:write."
+    );
+
+    // An access level within what it holds is handed out.
+    let granted = limited
+        .ok(
+            "peerLinks.pairLink",
+            json!({"environmentId": b_env, "access": "auto"}),
+        )
+        .await;
+    assert_eq!(granted["type"], "credential", "{granted}");
 }

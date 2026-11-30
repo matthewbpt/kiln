@@ -7,10 +7,12 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use support::fake_provider::*;
+use support::peers::{Env, link};
 use support::rpc::Rpc;
 use support::{Harness, init_repo};
 use t3_domain::{ProviderInput, TurnOutcome};
 use t3_protocol::ids::{RunId, ThreadId};
+use t3_protocol::peer::McpClientAccess;
 use t3_store::{EffectStatus, NewEffect, NewEvent, Store};
 
 async fn project(rpc: &mut Rpc, root: &std::path::Path) {
@@ -312,4 +314,70 @@ async fn a_child_that_finished_as_the_server_died_is_settled_on_the_next_boot() 
         woken["subagents"][0]["completionDelivery"]["state"],
         "delivered"
     );
+}
+
+#[tokio::test]
+async fn a_remote_task_delivered_as_the_server_died_is_marked_delivered_on_the_next_boot() {
+    let mut a = Env::start("project-a").await;
+    let b = Env::start("project-b").await;
+    let b_env = link(&mut a, &b, McpClientAccess::Auto).await["environmentId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    a.fake.script(|ctx| hold_at(ctx, "parent", "parent done"));
+    let (mut agent, parent) = a.agent_thread("project-a", "full-access").await;
+    a.until(&parent, |p| p["runs"][0]["status"] == "running")
+        .await;
+    b.fake.script(|ctx| reply(ctx, "remote result"));
+    agent
+        .tool(
+            "delegate_task",
+            json!({"task": "do the remote work", "mode": "async",
+                   "target": {"environmentId": b_env, "projectId": "project-b"}}),
+        )
+        .await
+        .expect("delegate");
+    a.until(&parent, |p| p["subagents"][0]["result"] == "remote result")
+        .await;
+
+    // The parent's turn ends and the result wakes it; the wake is still running ...
+    a.fake.script(|ctx| hold_at(ctx, "wake", "noted"));
+    a.fake.release("parent");
+    let waking = a
+        .until(&parent, |p| p["runs"][1]["status"] == "running")
+        .await;
+    let wake_run = RunId::new(waking["runs"][1]["id"].as_str().unwrap());
+    let turns = a.fake.turns().len();
+
+    // ... when the process dies, right after the wake's run ended and before the task was marked.
+    let child = parent.clone();
+    let mut a = a
+        .restart_with(|home| {
+            commit_as_crashed_process(
+                &store_of(home),
+                &child,
+                ProviderInput::TurnCompleted {
+                    run_id: wake_run,
+                    outcome: TurnOutcome::Completed,
+                },
+            );
+        })
+        .await;
+
+    // Nothing offers the parent's only task again; the restart marks it delivered.
+    let settled = a
+        .until(&parent, |p| {
+            p["subagents"][0]["completionDelivery"]["state"] == "delivered"
+        })
+        .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(a.fake.turns().len(), turns, "no second wake");
+    assert_eq!(
+        a.projection(&parent).await["runs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(settled["runs"][1]["status"], "completed");
 }

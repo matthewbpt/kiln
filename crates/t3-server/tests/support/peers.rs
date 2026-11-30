@@ -157,6 +157,12 @@ impl Env {
 
     /// Stops this server and starts it again on the same home, with the same scripted provider.
     pub async fn restart(self) -> Env {
+        self.restart_with(|_| {}).await
+    }
+
+    /// Like [`Self::restart`], with `while_stopped` run on the home directory in between: what a
+    /// process that died mid-way would have left in the store.
+    pub async fn restart_with(self, while_stopped: impl FnOnce(&std::path::Path)) -> Env {
         let Env {
             harness,
             fake,
@@ -165,6 +171,7 @@ impl Env {
         } = self;
         drop(rpc);
         let home = harness.stop().await;
+        while_stopped(home.path());
         let harness = Harness::start_fake_in(home, &fake).await;
         let rpc = harness.rpc().await;
         Env {
