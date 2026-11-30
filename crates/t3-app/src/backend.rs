@@ -5,7 +5,8 @@
 //! wrap `t3-client`; until then [`DemoBackend`](crate::demo::DemoBackend) fakes a server in
 //! memory.
 
-use crate::model::{Command, ThreadId, Update};
+use crate::model::{Command, EnvironmentId, ThreadId, Update};
+use crate::terminal::remote::RemoteLink;
 
 pub trait Backend: 'static {
     /// Opens the update stream. The first update is an [`Update::Snapshot`].
@@ -15,4 +16,20 @@ pub trait Backend: 'static {
     /// The thread the UI is showing (or none). A backend that streams thread detail
     /// subscribes to exactly this one and drops the previous subscription.
     fn select_thread(&self, _thread: Option<ThreadId>) {}
+    /// Attaches to a terminal that runs on a server (starting it in `request.cwd` if needed).
+    /// `None` when this backend has no servers to run one on.
+    fn open_terminal(&self, _request: TerminalRequest) -> Option<RemoteLink> {
+        None
+    }
+}
+
+/// A server-side terminal to attach to: a thread's terminal, `term-N`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalRequest {
+    pub environment_id: EnvironmentId,
+    pub thread_id: ThreadId,
+    pub terminal_id: String,
+    pub cwd: String,
+    pub cols: u16,
+    pub rows: u16,
 }

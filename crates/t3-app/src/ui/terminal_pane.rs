@@ -11,13 +11,14 @@ use std::rc::Rc;
 
 use gpui_kit::*;
 use t3_terminal::{
-    CellWidth, CursorShape, Output, OutputReceiver, Point as GridPoint, Rgb, Size, SpawnOptions,
+    CellWidth, CursorShape, InputReceiver, Output, OutputReceiver, Point as GridPoint, Rgb, Size, SpawnOptions,
     Terminal, TerminalEvent, Underline as CellUnderline,
 };
 
 use crate::terminal::boxdraw;
 use crate::terminal::keys::{KeyAction, classify};
 use crate::terminal::paint::{RenderCache, RowPaint};
+use crate::terminal::remote::{RemoteCommand, RemoteLink, apply as apply_remote};
 use crate::terminal::select::word_range;
 use crate::terminal::theme::{paint_style, terminal_theme};
 use crate::theme::Appearance;
@@ -61,7 +62,17 @@ pub struct TerminalPane {
     /// Where the canvas was last painted, for mapping the mouse to cells.
     bounds: Rc<StdCell<Bounds<Pixels>>>,
     scroll_remainder: f32,
+    /// Set for a terminal whose process runs on a server.
+    remote: Option<RemoteSide>,
     _reader: Task<()>,
+    _input: Option<Task<()>>,
+}
+
+/// The connection behind a server-side terminal.
+struct RemoteSide {
+    commands: async_channel::Sender<RemoteCommand>,
+    /// The size last asked of the server, so a repaint at the same size asks nothing.
+    requested: Option<Size>,
 }
 
 impl EventEmitter<PaneEvent> for TerminalPane {}
@@ -127,10 +138,79 @@ impl TerminalPane {
             moved_while_selecting: false,
             bounds: Rc::default(),
             scroll_remainder: 0.,
+            remote: None,
             _reader: reader,
+            _input: None,
         };
         pane.refresh();
         pane
+    }
+
+    /// The VT for a terminal that runs on a server; hand the result to [`Self::new_remote`].
+    pub fn start_remote(appearance: Appearance) -> anyhow::Result<(Terminal, InputReceiver)> {
+        Terminal::remote(DEFAULT_SIZE, terminal_theme(appearance))
+            .map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
+    /// A pane for a terminal that runs on a server. The server's grid is the one drawn; this
+    /// side reports how many cells fit and forwards input.
+    pub fn new_remote(
+        (term, input): (Terminal, InputReceiver),
+        link: RemoteLink,
+        appearance: Appearance,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        // The local reader has nothing to read: events arrive on the link instead.
+        let (_unused, idle) = async_channel::unbounded::<Output>();
+        let mut pane = Self::new((term, idle), appearance, window, cx);
+        let RemoteLink { events, commands } = link;
+        pane._reader = cx.spawn(async move |this, cx| {
+            while let Ok(first) = events.recv().await {
+                let mut batch = vec![first];
+                while let Ok(more) = events.try_recv() {
+                    batch.push(more);
+                }
+                if this
+                    .update(cx, |pane, cx| pane.handle_remote(batch, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let forward = commands.clone();
+        pane._input = Some(cx.spawn(async move |_, _| {
+            while let Ok(input) = input.recv().await {
+                let command = match input {
+                    t3_terminal::Input::Typed(bytes) => RemoteCommand::Write(bytes),
+                    t3_terminal::Input::Reply(bytes) => RemoteCommand::Reply(bytes),
+                };
+                if forward.send(command).await.is_err() {
+                    break;
+                }
+            }
+        }));
+        pane.remote = Some(RemoteSide {
+            commands,
+            requested: None,
+        });
+        pane
+    }
+
+    /// Stops a server-side terminal's shell (closing its tab). Local panes end with the pane.
+    pub fn close_remote(&self) {
+        if let Some(remote) = &self.remote {
+            let _ = remote.commands.try_send(RemoteCommand::Close);
+        }
+    }
+
+    fn handle_remote(&mut self, batch: Vec<t3_protocol::terminal::TerminalAttachStreamEvent>, cx: &mut Context<Self>) {
+        let mut events = Vec::new();
+        for event in &batch {
+            events.extend(apply_remote(&mut self.term, event));
+        }
+        self.process(events, cx);
     }
 
     pub fn title(&self) -> &str {
@@ -202,6 +282,10 @@ impl TerminalPane {
         for output in batch {
             events.extend(self.term.handle(output));
         }
+        self.process(events, cx);
+    }
+
+    fn process(&mut self, events: Vec<TerminalEvent>, cx: &mut Context<Self>) {
         for event in events {
             match event {
                 TerminalEvent::TitleChanged(title) => {
@@ -228,6 +312,17 @@ impl TerminalPane {
     }
 
     fn resize(&mut self, size: Size) {
+        if let Some(remote) = &mut self.remote {
+            // The server's grid is drawn; it answers with the size it settled on.
+            if remote.requested != Some(size) && size.cols > 0 && size.rows > 0 {
+                remote.requested = Some(size);
+                let _ = remote.commands.try_send(RemoteCommand::Resize {
+                    cols: size.cols,
+                    rows: size.rows,
+                });
+            }
+            return;
+        }
         if size == self.term.size() || size.cols == 0 || size.rows == 0 {
             return;
         }

@@ -165,6 +165,29 @@ impl TerminalClient {
         Ok(())
     }
 
+    /// Writes raw bytes: as text when they are UTF-8, else one byte per code unit with
+    /// `binary: true`. Input over the per-call limit is split. `reply` marks a renderer's answer
+    /// to a query (the server passes on only one viewer's).
+    pub async fn write_bytes(
+        &self,
+        terminal: &TerminalRef,
+        bytes: &[u8],
+        reply: bool,
+    ) -> Result<(), TerminalClientError> {
+        for (data, binary) in write_chunks(bytes) {
+            let mut payload = terminal.payload();
+            payload["data"] = json!(data);
+            if binary {
+                payload["binary"] = json!(true);
+            }
+            if reply {
+                payload["reply"] = json!(true);
+            }
+            self.session.call("terminal.write", payload).await?;
+        }
+        Ok(())
+    }
+
     /// `terminal.resize`.
     pub async fn resize(
         &self,
@@ -246,6 +269,37 @@ impl MetadataEvents {
     }
 }
 
+/// `TERMINAL_WRITE_MAX_LENGTH`, in UTF-16 code units.
+const WRITE_LIMIT: usize = 65_536;
+
+/// `(data, binary)` pieces of `bytes`, each within one write's limit and never splitting a
+/// character.
+fn write_chunks(bytes: &[u8]) -> Vec<(String, bool)> {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => {
+            let mut chunks = Vec::new();
+            let mut current = String::new();
+            let mut units = 0;
+            for c in text.chars() {
+                if units + c.len_utf16() > WRITE_LIMIT {
+                    chunks.push((std::mem::take(&mut current), false));
+                    units = 0;
+                }
+                current.push(c);
+                units += c.len_utf16();
+            }
+            if !current.is_empty() {
+                chunks.push((current, false));
+            }
+            chunks
+        }
+        Err(_) => bytes
+            .chunks(WRITE_LIMIT)
+            .map(|chunk| (chunk.iter().map(|b| char::from(*b)).collect(), true))
+            .collect(),
+    }
+}
+
 fn decode<T: serde::de::DeserializeOwned>(
     item: Option<Result<Value, RpcError>>,
 ) -> Option<Result<T, TerminalClientError>> {
@@ -253,4 +307,20 @@ fn decode<T: serde::de::DeserializeOwned>(
         Ok(value) => serde_json::from_value(value).map_err(|e| TerminalClientError::Decode(e.to_string())),
         Err(error) => Err(error.into()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writes_are_split_at_the_limit_and_binary_when_not_utf8() {
+        assert_eq!(write_chunks(b"ls\r"), vec![("ls\r".to_owned(), false)]);
+        let long = "é".repeat(WRITE_LIMIT + 1);
+        let chunks = write_chunks(long.as_bytes());
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].0.chars().count(), WRITE_LIMIT);
+        assert_eq!(write_chunks(&[0x1b, 0xff]), vec![("\u{1b}\u{ff}".to_owned(), true)]);
+        assert!(write_chunks(b"").is_empty());
+    }
 }

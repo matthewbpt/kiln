@@ -9,6 +9,7 @@ use t3_terminal::SpawnOptions;
 
 use super::terminal_pane::{PaneEvent, TerminalPane};
 use super::{NewTerminal, ToggleTerminal, Workspace};
+use crate::backend::TerminalRequest;
 use crate::model::{TerminalTarget, ThreadId};
 use crate::theme::{ActiveTokens as _, Tokens};
 
@@ -132,34 +133,53 @@ impl Workspace {
 
     fn spawn_terminal(&mut self, thread: &ThreadId, window: &mut Window, cx: &mut Context<Self>) {
         let target = self.state.terminal_target(thread);
-        let entry = self.terminals.entry(thread.clone()).or_default();
-        let TerminalTarget::Local { cwd } = target else {
-            entry.notice = Some(
-                "Terminals for remote environments aren't available yet: they need the \
-                 server's terminal RPCs."
-                    .into(),
-            );
-            return;
-        };
-        let mut options = match &self.terminal_command {
-            Some((program, args)) => {
-                let mut o = SpawnOptions::command(program.clone());
-                o.args = args.clone();
-                o
-            }
-            None => SpawnOptions::login_shell(),
-        };
-        options.cwd = resolve_cwd(&cwd, home_dir());
         let appearance = cx.tokens().appearance;
-        let started = match TerminalPane::start(options, appearance) {
-            Ok(started) => started,
-            Err(error) => {
-                self.terminals.entry(thread.clone()).or_default().notice =
-                    Some(format!("Could not start a shell: {error}"));
+        let next_serial = self.terminals.entry(thread.clone()).or_default().serial + 1;
+        let created = match target {
+            TerminalTarget::Local { cwd } => {
+                let mut options = match &self.terminal_command {
+                    Some((program, args)) => {
+                        let mut o = SpawnOptions::command(program.clone());
+                        o.args = args.clone();
+                        o
+                    }
+                    None => SpawnOptions::login_shell(),
+                };
+                options.cwd = resolve_cwd(&cwd, home_dir());
+                TerminalPane::start(options, appearance)
+                    .map(|started| cx.new(|cx| TerminalPane::new(started, appearance, window, cx)))
+                    .map_err(|error| format!("Could not start a shell: {error}"))
+            }
+            // The shell runs on the thread's server; the id is stable, so reopening the drawer
+            // (or the app) reattaches to what is still running there.
+            TerminalTarget::Remote {
+                environment_id,
+                cwd,
+            } => self
+                .backend
+                .open_terminal(TerminalRequest {
+                    environment_id,
+                    thread_id: thread.clone(),
+                    terminal_id: format!("term-{next_serial}"),
+                    cwd,
+                    cols: 80,
+                    rows: 24,
+                })
+                .ok_or_else(|| "This environment isn't connected.".to_owned())
+                .and_then(|link| {
+                    let started = TerminalPane::start_remote(appearance)
+                        .map_err(|error| format!("Could not start a terminal: {error}"))?;
+                    Ok(cx.new(|cx| TerminalPane::new_remote(started, link, appearance, window, cx)))
+                }),
+            TerminalTarget::Unsupported => Err("There is no terminal for this thread.".to_owned()),
+        };
+        let pane = match created {
+            Ok(pane) => pane,
+            Err(notice) => {
+                self.terminals.entry(thread.clone()).or_default().notice = Some(notice);
                 return;
             }
         };
-        let pane = cx.new(|cx| TerminalPane::new(started, appearance, window, cx));
         let subscription = cx.subscribe_in(&pane, window, {
             let thread = thread.clone();
             let pane = pane.downgrade();
@@ -193,6 +213,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        pane.read(cx).close_remote();
         let Some(entry) = self.terminals.get_mut(thread) else {
             return;
         };
