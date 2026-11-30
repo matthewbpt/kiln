@@ -11,6 +11,7 @@ pub mod diff;
 pub mod links;
 pub mod palette;
 pub mod prefs;
+pub mod projects;
 pub mod question;
 mod transcript;
 mod types;
@@ -25,6 +26,7 @@ use chrono::{DateTime, Utc};
 pub use catalog::Catalog;
 pub use links::{LinkAccess, LinkStatus, LinkedEnvironment};
 pub use prefs::{Preferences, ThemePreference};
+pub use projects::AddProject;
 pub use transcript::{Transcript, TranscriptChange};
 pub use types::*;
 
@@ -82,6 +84,18 @@ pub enum Update {
         thread_id: ThreadId,
         item_id: ItemId,
         delta: String,
+    },
+    /// A [`Command::CreateProject`] the server refused (or could not be asked). Success needs no
+    /// update of its own: the project arrives as a [`Update::ProjectUpserted`].
+    ProjectCreateFailed {
+        project_id: ProjectId,
+        message: String,
+    },
+    /// The server's answer to a [`Command::BrowseDirectory`].
+    DirectoryBrowsed {
+        environment_id: EnvironmentId,
+        partial_path: String,
+        result: Result<DirectoryListing, String>,
     },
     /// The links this computer's server holds to other environments (`peerLinks.list`).
     LinksLoaded(Vec<LinkedEnvironment>),
@@ -145,6 +159,21 @@ pub enum Command {
         model: ModelSelection,
         runtime_mode: RuntimeMode,
     },
+    /// Register a folder on an environment's machine as a project (`projects.mutate`
+    /// `project.create`). The project shows up as an [`Update::ProjectUpserted`].
+    CreateProject {
+        environment_id: EnvironmentId,
+        /// Client-chosen, like T3's `newProjectId()`.
+        project_id: ProjectId,
+        title: String,
+        workspace_root: String,
+    },
+    /// List the folders matching `partial_path` on an environment's machine
+    /// (`filesystem.browse`); answered by [`Update::DirectoryBrowsed`].
+    BrowseDirectory {
+        environment_id: EnvironmentId,
+        partial_path: String,
+    },
     /// Pair with a server: `target` is a pairing link, or a host when `code` is given.
     AddEnvironment {
         target: String,
@@ -179,6 +208,12 @@ pub struct ApplyOutcome {
     pub link_environment: Option<Result<(), String>>,
     /// Threads whose turn count changed (an open diff should refresh).
     pub turns_changed: Vec<ThreadId>,
+    /// The project a [`Command::CreateProject`] made has arrived: open it.
+    pub added_project: Option<ProjectId>,
+    /// Set by [`Update::ProjectCreateFailed`]: the message to show.
+    pub add_project_error: Option<String>,
+    /// Set by [`Update::DirectoryBrowsed`]: what was asked, and what came back.
+    pub directory_listing: Option<(EnvironmentId, String, Result<DirectoryListing, String>)>,
 }
 
 /// Where a terminal for a thread can run.
@@ -242,6 +277,8 @@ pub struct AppState {
     default_model: Option<ModelSelection>,
     /// The machines this computer's server is linked to, in the order it lists them.
     linked_environments: Vec<LinkedEnvironment>,
+    /// A project we asked the server to create and will open once it shows up.
+    pending_project: Option<ProjectId>,
 }
 
 fn fallback_catalog() -> &'static Catalog {
@@ -270,6 +307,7 @@ impl AppState {
                     .collect();
                 self.catalogs = snapshot.catalogs.into_iter().collect();
                 self.pending_send.clear();
+                out.added_project = self.take_pending_project_if_present();
                 if self
                     .selected
                     .as_ref()
@@ -306,7 +344,22 @@ impl AppState {
                     Some(existing) => *existing = project,
                     None => self.projects.push(project),
                 }
+                out.added_project = self.take_pending_project_if_present();
             }
+            Update::ProjectCreateFailed {
+                project_id,
+                message,
+            } => {
+                if self.pending_project.as_ref() == Some(&project_id) {
+                    self.pending_project = None;
+                }
+                out.add_project_error = Some(message);
+            }
+            Update::DirectoryBrowsed {
+                environment_id,
+                partial_path,
+                result,
+            } => out.directory_listing = Some((environment_id, partial_path, result)),
             Update::ProjectRemoved(id) => self.remove_project(&id),
             Update::ThreadUpserted(shell) => {
                 self.pending_send.remove(&shell.id);
@@ -441,6 +494,10 @@ impl AppState {
         Command::UnlinkEnvironment {
             linked_environment_id: linked_environment_id.to_owned(),
         }
+    }
+
+    pub fn has_projects(&self) -> bool {
+        !self.projects.is_empty()
     }
 
     pub fn thread(&self, id: &ThreadId) -> Option<&ThreadShell> {
@@ -903,6 +960,19 @@ impl AppState {
                 "Toggle diff panel",
                 &shortcut("D"),
             ));
+        }
+        let connected = self.connected_environments();
+        if connected.len() > 1 {
+            for environment in connected {
+                items.push(PaletteItem {
+                    group: PaletteGroup::Action,
+                    title: format!("Add project on {}…", environment.label),
+                    subtitle: String::new(),
+                    target: PaletteTarget::AddProjectIn(environment.id.clone()),
+                });
+            }
+        } else {
+            items.push(PaletteItem::action(A::AddProject, "Add project…", ""));
         }
         items.push(PaletteItem::action(
             A::AddEnvironment,

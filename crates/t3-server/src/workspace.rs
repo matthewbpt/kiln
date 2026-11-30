@@ -458,9 +458,13 @@ async fn browse(o: &Orchestrator, input: BrowseInput) -> Result<Value, (BrowseIn
     }
 }
 
-fn expand_home(path: &str) -> PathBuf {
+pub(crate) fn expand_home(path: &str) -> PathBuf {
+    expand_home_in(path, std::env::home_dir().as_deref())
+}
+
+fn expand_home_in(path: &str, home: Option<&Path>) -> PathBuf {
     if (path == "~" || path.starts_with("~/"))
-        && let Some(home) = std::env::home_dir()
+        && let Some(home) = home
     {
         return home.join(path.trim_start_matches('~').trim_start_matches('/'));
     }
@@ -796,4 +800,24 @@ fn search(entries: &[Value], query: &str, limit: usize, kind: Option<&str>) -> (
 fn is_subsequence(needle: &str, haystack: &str) -> bool {
     let mut chars = haystack.chars();
     needle.chars().all(|n| chars.any(|h| h == n))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::expand_home_in;
+
+    #[test]
+    fn a_leading_tilde_means_the_home_folder() {
+        let home = Some(Path::new("/home/me"));
+        assert_eq!(expand_home_in("~", home), Path::new("/home/me"));
+        assert_eq!(
+            expand_home_in("~/code/app", home),
+            Path::new("/home/me/code/app")
+        );
+        assert_eq!(expand_home_in("/srv/app", home), Path::new("/srv/app"));
+        assert_eq!(expand_home_in("~other/app", home), Path::new("~other/app"));
+        assert_eq!(expand_home_in("~/app", None), Path::new("~/app"));
+    }
 }

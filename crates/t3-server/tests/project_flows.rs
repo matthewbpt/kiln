@@ -235,3 +235,51 @@ async fn a_scratch_launch_that_fails_leaves_no_folder_behind() {
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
 }
+
+#[tokio::test]
+async fn add_project_round_trips_through_the_protocol_types() {
+    use t3_protocol::ids::{CommandId, ProjectId};
+    use t3_protocol::project::{
+        FILESYSTEM_BROWSE, FilesystemBrowseInput, FilesystemBrowseResult, PROJECTS_MUTATE,
+        ProjectCreate,
+    };
+
+    let harness = Harness::start().await;
+    let mut rpc = harness.rpc().await;
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().join("fresh-app").display().to_string();
+
+    // Exactly what the desktop client sends: the folder does not exist yet and is created.
+    let create = ProjectCreate {
+        command_id: CommandId::new("cmd-add"),
+        project_id: ProjectId::new("project-add"),
+        title: "fresh-app".into(),
+        workspace_root: root.clone(),
+        create_workspace_root_if_missing: Some(true),
+        default_model_selection: None,
+    };
+    let project = rpc
+        .ok(PROJECTS_MUTATE, serde_json::to_value(&create).unwrap())
+        .await;
+    assert_eq!(project["id"], "project-add");
+    assert_eq!(project["title"], "fresh-app");
+    assert_eq!(project["workspaceRoot"], root);
+    assert!(std::path::Path::new(&root).is_dir());
+
+    let partial = format!("{}/fre", folder.path().display());
+    let listing: FilesystemBrowseResult = serde_json::from_value(
+        rpc.ok(
+            FILESYSTEM_BROWSE,
+            serde_json::to_value(FilesystemBrowseInput {
+                partial_path: partial,
+                cwd: None,
+            })
+            .unwrap(),
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(listing.entries.len(), 1);
+    assert_eq!(listing.entries[0].name, "fresh-app");
+    assert_eq!(listing.entries[0].full_path, root);
+}

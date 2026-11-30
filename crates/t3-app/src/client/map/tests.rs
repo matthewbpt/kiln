@@ -703,3 +703,69 @@ fn a_link_the_server_refuses_reads_as_its_own_message() {
         "This server does not support linked environments."
     );
 }
+
+// ---- add project ----------------------------------------------------------------------------
+
+#[test]
+fn adding_a_project_becomes_the_project_create_mutation_t3s_web_client_sends() {
+    use t3_protocol::project::ProjectCreate;
+
+    let mutation = create_project_mutation(&ProjectId::new("p-9"), "app", "/Users/me/code/app");
+    let json = serde_json::to_value(&mutation).unwrap();
+    assert_eq!(json["type"], "project.create");
+    assert_eq!(json["projectId"], "p-9");
+    assert_eq!(json["title"], "app");
+    assert_eq!(json["workspaceRoot"], "/Users/me/code/app");
+    assert_eq!(json["createWorkspaceRootIfMissing"], true);
+    // Explicit null, like `defaultModelSelection: null` in T3's `buildProjectCreateCommand`.
+    assert_eq!(json["defaultModelSelection"], Value::Null);
+    assert!(json["commandId"].as_str().is_some_and(|id| !id.is_empty()));
+
+    let decoded: ProjectCreate = serde_json::from_value(json).unwrap();
+    assert_eq!(decoded, mutation);
+}
+
+#[test]
+fn browsing_sends_the_partial_path_and_reads_the_servers_folder_listing() {
+    use t3_protocol::project::FilesystemBrowseResult;
+
+    let input = serde_json::to_value(browse_input("~/co")).unwrap();
+    assert_eq!(input, json!({"partialPath": "~/co"}));
+
+    // The shape of a real server's `filesystem.browse` answer.
+    let result: FilesystemBrowseResult = serde_json::from_value(json!({
+        "parentPath": "/Users/me",
+        "entries": [
+            {"name": "code", "fullPath": "/Users/me/code"},
+            {"name": "Config", "fullPath": "/Users/me/Config"},
+        ],
+    }))
+    .unwrap();
+    assert_eq!(
+        directory_listing(&result),
+        DirectoryListing {
+            parent_path: "/Users/me".into(),
+            entries: vec![
+                DirectoryEntry {
+                    name: "code".into(),
+                    full_path: "/Users/me/code".into()
+                },
+                DirectoryEntry {
+                    name: "Config".into(),
+                    full_path: "/Users/me/Config".into()
+                },
+            ],
+        }
+    );
+}
+
+#[test]
+fn project_commands_need_no_thread_dispatch() {
+    let create = Command::CreateProject {
+        environment_id: EnvironmentId::new("e"),
+        project_id: ProjectId::new("p"),
+        title: "app".into(),
+        workspace_root: "/app".into(),
+    };
+    assert!(dispatch_command(&create, &ThreadFacts::default()).is_none());
+}

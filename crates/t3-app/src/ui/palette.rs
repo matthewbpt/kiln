@@ -186,10 +186,14 @@ impl Workspace {
         match target {
             PaletteTarget::Thread(id) => self.select_thread(&id, window, cx),
             PaletteTarget::NewThreadIn(project) => self.new_thread_in(&project, window, cx),
+            PaletteTarget::AddProjectIn(environment) => {
+                self.open_add_project(Some(environment), window, cx)
+            }
             PaletteTarget::Action(action) => match action {
                 PaletteAction::NewThread => self.new_thread(&NewThread, window, cx),
                 PaletteAction::ToggleTerminal => self.toggle_terminal(&ToggleTerminal, window, cx),
                 PaletteAction::ToggleDiff => self.toggle_diff(&ToggleDiff, window, cx),
+                PaletteAction::AddProject => self.open_add_project(None, window, cx),
                 PaletteAction::AddEnvironment => self.open_add_environment(window, cx),
                 PaletteAction::ArchiveThread => {
                     if let Some(id) = self.state.selected().cloned() {

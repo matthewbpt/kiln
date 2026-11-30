@@ -1,0 +1,185 @@
+//! "Add project": turning a typed or picked folder into a project on an environment, the way
+//! T3's web client does (`CommandPalette.tsx` `handleAddProjectForEnvironment`): the folder's
+//! name becomes the title, a folder that already is a project opens that project instead, and
+//! the new project is opened with a fresh thread once the server reports it.
+
+use chrono::{DateTime, Utc};
+
+use super::{
+    AppState, Command, ConnectionState, EnvironmentId, EnvironmentKind, Project, ProjectId,
+};
+
+/// What adding a folder did.
+#[derive(Debug, PartialEq)]
+pub enum AddProject {
+    /// The folder already is a project here: its latest thread is selected, or `command`
+    /// starts a new one when it has none.
+    Existing { command: Option<Command> },
+    /// Send this command. The project opens (with a new thread) once the server reports it.
+    Creating(Command),
+}
+
+impl AppState {
+    /// The connected environments, this computer's first.
+    pub fn connected_environments(&self) -> Vec<&super::Environment> {
+        let mut envs: Vec<&super::Environment> = self
+            .environments
+            .iter()
+            .filter(|e| e.connection == ConnectionState::Connected)
+            .collect();
+        envs.sort_by_key(|e| e.kind != EnvironmentKind::Local);
+        envs
+    }
+
+    /// Where "Add project" goes when the user has not said: the first connected environment.
+    pub fn add_project_target(&self) -> Option<EnvironmentId> {
+        self.connected_environments().first().map(|e| e.id.clone())
+    }
+
+    /// Adds the folder `raw_path` (as typed or picked) to `environment_id`.
+    ///
+    /// `Err` carries what to tell the user. A relative `./` or `../` path is resolved against
+    /// the selected thread's project when it is in the same environment, as T3 does.
+    pub fn add_project(
+        &mut self,
+        environment_id: &EnvironmentId,
+        raw_path: &str,
+        now: DateTime<Utc>,
+    ) -> Result<AddProject, String> {
+        let Some(environment) = self.environments.iter().find(|e| &e.id == environment_id) else {
+            return Err("The selected environment is not connected.".into());
+        };
+        if environment.connection != ConnectionState::Connected {
+            return Err(format!("{} is not connected.", environment.label));
+        }
+        let current_root = self
+            .selected_thread()
+            .and_then(|t| self.project(&t.project_id))
+            .filter(|p| &p.environment_id == environment_id)
+            .map(|p| p.workspace_root.as_str());
+        let path = resolve_project_path(raw_path, current_root)?;
+
+        if let Some(existing) = self.find_project_by_path(environment_id, &path) {
+            let project_id = existing.id.clone();
+            let latest = self
+                .threads
+                .values()
+                .filter(|t| t.project_id == project_id && !t.archived)
+                .max_by(|a, b| a.updated_at.cmp(&b.updated_at).then(b.id.cmp(&a.id)))
+                .map(|t| t.id.clone());
+            let command = match latest {
+                Some(thread) => {
+                    self.collapsed.remove(&project_id);
+                    self.selected = Some(thread);
+                    None
+                }
+                None => self.new_thread_in(&project_id, now),
+            };
+            return Ok(AddProject::Existing { command });
+        }
+
+        let project_id = ProjectId::new(uuid::Uuid::new_v4().to_string());
+        self.pending_project = Some(project_id.clone());
+        Ok(AddProject::Creating(Command::CreateProject {
+            environment_id: environment_id.clone(),
+            project_id,
+            title: project_title(&path),
+            workspace_root: path,
+        }))
+    }
+
+    /// The project on `environment_id` whose folder is `path`.
+    pub fn find_project_by_path(
+        &self,
+        environment_id: &EnvironmentId,
+        path: &str,
+    ) -> Option<&Project> {
+        let wanted = comparable(path);
+        self.projects
+            .iter()
+            .filter(|p| &p.environment_id == environment_id)
+            .find(|p| comparable(&p.workspace_root) == wanted)
+    }
+
+    /// Clears the pending project once it is in the list, handing back its id.
+    pub(super) fn take_pending_project_if_present(&mut self) -> Option<ProjectId> {
+        let pending = self.pending_project.as_ref()?;
+        if self.projects.iter().any(|p| &p.id == pending) {
+            self.pending_project.take()
+        } else {
+            None
+        }
+    }
+}
+
+fn is_separator(c: char) -> bool {
+    c == '/' || c == '\\'
+}
+
+/// `path` without trailing separators (a bare root stays as it is).
+fn trim_trailing_separators(path: &str) -> &str {
+    let trimmed = path.trim_end_matches(is_separator);
+    if trimmed.is_empty() && !path.is_empty() {
+        &path[..1]
+    } else {
+        trimmed
+    }
+}
+
+fn comparable(path: &str) -> String {
+    trim_trailing_separators(path.trim()).to_owned()
+}
+
+/// A folder's name: the last non-empty segment of its path (T3's `inferProjectTitleFromPath`).
+pub fn project_title(path: &str) -> String {
+    let path = trim_trailing_separators(path.trim());
+    path.rsplit(is_separator)
+        .find(|segment| !segment.is_empty())
+        .unwrap_or(path)
+        .to_owned()
+}
+
+fn is_windows_absolute(path: &str) -> bool {
+    let mut chars = path.chars();
+    let drive = chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.next() == Some(':')
+        && chars.next().is_some_and(is_separator);
+    drive || path.starts_with("\\\\")
+}
+
+fn is_explicit_relative(path: &str) -> bool {
+    matches!(path, "." | "..")
+        || path.starts_with("./")
+        || path.starts_with("../")
+        || path.starts_with(".\\")
+        || path.starts_with("..\\")
+}
+
+/// The path to send for what the user typed: absolute (or `~`-relative, which the server
+/// expands), without trailing separators. `./` and `../` resolve against `current_root`.
+pub fn resolve_project_path(raw: &str, current_root: Option<&str>) -> Result<String, String> {
+    let path = raw.trim();
+    if path.is_empty() {
+        return Err("Enter the path of a folder.".into());
+    }
+    if is_explicit_relative(path) {
+        let Some(root) = current_root.filter(|r| r.starts_with('/')) else {
+            return Err("Relative paths require an active project.".into());
+        };
+        let mut segments: Vec<&str> = root.split('/').filter(|s| !s.is_empty()).collect();
+        for segment in path.split(is_separator).filter(|s| !s.is_empty()) {
+            match segment {
+                "." => {}
+                ".." => {
+                    segments.pop();
+                }
+                other => segments.push(other),
+            }
+        }
+        return Ok(format!("/{}", segments.join("/")));
+    }
+    if path.starts_with('/') || path == "~" || path.starts_with("~/") || is_windows_absolute(path) {
+        return Ok(trim_trailing_separators(path).to_owned());
+    }
+    Err("Enter an absolute path, or one starting with ~/.".into())
+}

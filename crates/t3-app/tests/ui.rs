@@ -676,3 +676,255 @@ fn the_last_model_pick_is_remembered_per_project_in_the_preferences_file(cx: &mu
         vec![("fastMode".to_owned(), OptionValue::Flag(true))]
     );
 }
+
+// ---- add project ------------------------------------------------------------------------------
+
+fn environment(id: &str, kind: t3_app::model::EnvironmentKind) -> t3_app::model::Environment {
+    t3_app::model::Environment {
+        id: t3_app::model::EnvironmentId::new(id),
+        label: id.to_owned(),
+        kind,
+        connection: t3_app::model::ConnectionState::Connected,
+    }
+}
+
+/// A world with machines but no projects: what a fresh install looks like.
+fn empty_world(
+    cx: &mut TestAppContext,
+    machines: &[(&str, t3_app::model::EnvironmentKind)],
+) -> (Hooked, async_channel::Sender<Update>) {
+    let hooked = open_with_hooks(cx);
+    let tx = hooked.4.borrow().clone().unwrap();
+    tx.try_send(Update::Snapshot(t3_app::model::Snapshot {
+        environments: machines
+            .iter()
+            .map(|(id, kind)| environment(id, *kind))
+            .collect(),
+        ..Default::default()
+    }))
+    .unwrap();
+    cx.run_until_parked();
+    (hooked, tx)
+}
+
+#[gpui_kit::test]
+fn a_new_thread_with_no_projects_opens_the_folder_picker_and_the_picked_folder_becomes_a_project(
+    cx: &mut TestAppContext,
+) {
+    use t3_app::model::EnvironmentKind::Local;
+    let ((window, workspace, commands, selections, _), tx) = empty_world(cx, &[("local", Local)]);
+    let step = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+        cx.update_window(window.into(), |_, window, cx| f(window, cx))
+            .unwrap();
+    };
+
+    // The sidebar says there is nothing yet and offers the way forward.
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("no-projects-local").is_some());
+        assert!(window.try_find("add-project-local").is_some());
+        // "New thread" used to do nothing here.
+        window.press("secondary-n", cx);
+    });
+    assert!(cx.did_prompt_for_paths(), "the native folder picker opens");
+    cx.simulate_path_prompt_response(|options| {
+        assert!(options.directories && !options.files && !options.multiple);
+        Some(vec!["/Users/me/code/app/".into()])
+    });
+    cx.run_until_parked();
+    let created = match commands.borrow().as_slice() {
+        [
+            Command::CreateProject {
+                environment_id,
+                project_id,
+                title,
+                workspace_root,
+            },
+        ] => {
+            assert_eq!(environment_id.as_str(), "local");
+            assert_eq!(title, "app", "named after the folder");
+            assert_eq!(workspace_root, "/Users/me/code/app");
+            project_id.clone()
+        }
+        other => panic!("{other:?}"),
+    };
+
+    // The server reports the project: it is opened with a new thread in it.
+    tx.try_send(Update::ProjectUpserted(t3_app::model::Project {
+        id: created.clone(),
+        environment_id: t3_app::model::EnvironmentId::new("local"),
+        name: "app".into(),
+        workspace_root: "/Users/me/code/app".into(),
+    }))
+    .unwrap();
+    cx.run_until_parked();
+    let thread = match commands.borrow().last().unwrap() {
+        Command::CreateThread {
+            thread_id,
+            project_id,
+            ..
+        } => {
+            assert_eq!(*project_id, created);
+            thread_id.clone()
+        }
+        other => panic!("{other:?}"),
+    };
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(workspace.read(cx).state().selected(), Some(&thread));
+        assert!(window.try_find("no-projects-local").is_none());
+    });
+    assert_eq!(selections.borrow().last(), Some(&Some(thread)));
+}
+
+#[gpui_kit::test]
+fn cancelling_the_folder_picker_changes_nothing(cx: &mut TestAppContext) {
+    use t3_app::model::EnvironmentKind::Local;
+    let ((window, _workspace, commands, ..), _tx) = empty_world(cx, &[("local", Local)]);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("add-project-local", cx);
+    })
+    .unwrap();
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| None);
+    cx.run_until_parked();
+    assert!(commands.borrow().is_empty());
+}
+
+#[gpui_kit::test]
+fn a_remote_environment_gets_a_path_dialog_that_completes_folders_from_its_server(
+    cx: &mut TestAppContext,
+) {
+    use t3_app::model::{DirectoryEntry, DirectoryListing, EnvironmentId, EnvironmentKind::*};
+    let ((window, workspace, commands, _, _), tx) =
+        empty_world(cx, &[("local", Local), ("build-box", Remote)]);
+    let step = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+        cx.update_window(window.into(), |_, window, cx| f(window, cx))
+            .unwrap();
+    };
+    let remote = EnvironmentId::new("build-box");
+
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        window.click("add-project-build-box", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("add-project").is_some(), "dialog opens");
+    });
+    assert!(
+        !cx.did_prompt_for_paths(),
+        "no native picker for a remote machine"
+    );
+    assert_eq!(
+        commands.borrow().last(),
+        Some(&Command::BrowseDirectory {
+            environment_id: remote.clone(),
+            partial_path: "~/".into()
+        })
+    );
+
+    // The server's folders show up as suggestions; picking one fills the field.
+    tx.try_send(Update::DirectoryBrowsed {
+        environment_id: remote.clone(),
+        partial_path: "~/".into(),
+        result: Ok(DirectoryListing {
+            parent_path: "/home/me".into(),
+            entries: vec![DirectoryEntry {
+                name: "code".into(),
+                full_path: "/home/me/code".into(),
+            }],
+        }),
+    })
+    .unwrap();
+    cx.run_until_parked();
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            workspace.read(cx).add_project_suggestions(),
+            ["/home/me/code"]
+        );
+        window.click("add-project-suggestion-0", cx);
+    });
+    assert_eq!(
+        commands.borrow().last(),
+        Some(&Command::BrowseDirectory {
+            environment_id: remote.clone(),
+            partial_path: "/home/me/code/".into()
+        })
+    );
+
+    // Enter adds the folder; a refusal is shown in the dialog, which stays open.
+    step(cx, &|window, cx| window.press("enter", cx));
+    let project_id = match commands.borrow().last().unwrap() {
+        Command::CreateProject {
+            environment_id,
+            project_id,
+            title,
+            workspace_root,
+        } => {
+            assert_eq!(*environment_id, remote);
+            assert_eq!(title, "code");
+            assert_eq!(workspace_root, "/home/me/code");
+            project_id.clone()
+        }
+        other => panic!("{other:?}"),
+    };
+    tx.try_send(Update::ProjectCreateFailed {
+        project_id,
+        message: "Workspace root /home/me/code is not a directory.".into(),
+    })
+    .unwrap();
+    cx.run_until_parked();
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("add-project").is_some(), "stays open");
+    });
+}
+
+#[gpui_kit::test]
+fn the_palette_adds_a_project_and_a_failed_add_is_reported_in_the_sidebar(cx: &mut TestAppContext) {
+    use t3_app::model::EnvironmentKind::Local;
+    let ((window, workspace, commands, ..), tx) = empty_world(cx, &[("local", Local)]);
+    let step = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+        cx.update_window(window.into(), |_, window, cx| f(window, cx))
+            .unwrap();
+    };
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        window.press("secondary-k", cx);
+        window.render_frame(cx);
+        assert!(
+            workspace
+                .read(cx)
+                .palette_titles(cx)
+                .contains(&"Add project…".to_owned())
+        );
+        window.input("add proj", cx);
+    });
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        window.press("enter", cx);
+    });
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec!["/srv/app".into()]));
+    cx.run_until_parked();
+    let project_id = match commands.borrow().last().unwrap() {
+        Command::CreateProject { project_id, .. } => project_id.clone(),
+        other => panic!("{other:?}"),
+    };
+
+    // No dialog is open for the native picker, so the failure lands in the sidebar.
+    tx.try_send(Update::ProjectCreateFailed {
+        project_id,
+        message: "boom".into(),
+    })
+    .unwrap();
+    cx.run_until_parked();
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("sidebar-notice").is_some());
+        window.click("sidebar-notice", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("sidebar-notice").is_none(), "dismissed");
+    });
+}

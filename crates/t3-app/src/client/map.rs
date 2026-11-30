@@ -7,14 +7,15 @@ use serde_json::Value;
 use t3_client::supervisor::ConnectionState as Supervised;
 use t3_protocol::ids as wire_ids;
 use t3_protocol::orchestration as wire;
+use t3_protocol::project as wire_project;
 
 use crate::model::diff::DiffRequest;
 use crate::model::question::answers_to_json;
 use crate::model::{
-    ApprovalDecision, ApprovalState, Command, ConnectionState, Environment, EnvironmentId,
-    EnvironmentKind, ItemId, ItemKind, ModelSelection, PlanStep, PlanStepStatus, Project,
-    ProjectId, ProviderKind, Question, QuestionOption, QuestionState, RequestId, RuntimeMode,
-    SessionStatus, ThreadId, ThreadShell, ToolStatus, TranscriptItem,
+    ApprovalDecision, ApprovalState, Command, ConnectionState, DirectoryEntry, DirectoryListing,
+    Environment, EnvironmentId, EnvironmentKind, ItemId, ItemKind, ModelSelection, PlanStep,
+    PlanStepStatus, Project, ProjectId, ProviderKind, Question, QuestionOption, QuestionState,
+    RequestId, RuntimeMode, SessionStatus, ThreadId, ThreadShell, ToolStatus, TranscriptItem,
 };
 
 // ---- environments, projects, threads ---------------------------------------------------
@@ -628,6 +629,8 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
             thread_id: wire_ids::ThreadId::new(thread_id.as_str()),
         }),
         Command::AddEnvironment { .. }
+        | Command::CreateProject { .. }
+        | Command::BrowseDirectory { .. }
         | Command::RemoveEnvironment { .. }
         | Command::RenameEnvironment { .. }
         | Command::ReconnectEnvironment { .. }
@@ -736,6 +739,55 @@ pub fn peer_link_error(error: &t3_client::environment::MutationError) -> String 
     match error {
         E::Defect(_) => "This server does not support linked environments.".to_owned(),
         E::NotConnected => "Not connected to the server.".to_owned(),
+        other => other.to_string(),
+    }
+}
+
+/// The `projects.mutate` payload that registers a folder as a project, as T3's web client sends
+/// it: the folder is created when missing and no default model is chosen.
+pub fn create_project_mutation(
+    project_id: &ProjectId,
+    title: &str,
+    workspace_root: &str,
+) -> wire_project::ProjectCreate {
+    wire_project::ProjectCreate {
+        command_id: wire_ids::CommandId::new(uuid::Uuid::new_v4().to_string()),
+        project_id: wire_ids::ProjectId::new(project_id.as_str()),
+        title: title.to_owned(),
+        workspace_root: workspace_root.to_owned(),
+        create_workspace_root_if_missing: Some(true),
+        default_model_selection: None,
+    }
+}
+
+/// The `filesystem.browse` payload for a partly typed folder path.
+pub fn browse_input(partial_path: &str) -> wire_project::FilesystemBrowseInput {
+    wire_project::FilesystemBrowseInput {
+        partial_path: partial_path.to_owned(),
+        cwd: None,
+    }
+}
+
+pub fn directory_listing(result: &wire_project::FilesystemBrowseResult) -> DirectoryListing {
+    DirectoryListing {
+        parent_path: result.parent_path.clone(),
+        entries: result
+            .entries
+            .iter()
+            .map(|entry| DirectoryEntry {
+                name: entry.name.clone(),
+                full_path: entry.full_path.clone(),
+            })
+            .collect(),
+    }
+}
+
+/// What to tell the user when a request to add a project or browse folders failed.
+pub fn project_error(error: &t3_client::environment::MutationError) -> String {
+    use t3_client::environment::MutationError as E;
+    match error {
+        E::NotConnected => "Not connected to the server.".to_owned(),
+        E::Defect(_) => "This server could not complete the request.".to_owned(),
         other => other.to_string(),
     }
 }

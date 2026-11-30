@@ -100,6 +100,25 @@ fn transcript_mut<'a>(s: &'a mut Snapshot, id: &ThreadId) -> &'a mut Vec<Transcr
     &mut s.transcripts[ix].1
 }
 
+/// A made-up home folder to browse: the demo has no real machine behind it.
+fn demo_listing(partial_path: &str) -> DirectoryListing {
+    let (parent, prefix) = match partial_path.rfind('/') {
+        Some(ix) => (&partial_path[..=ix], &partial_path[ix + 1..]),
+        None => ("~/", partial_path),
+    };
+    DirectoryListing {
+        parent_path: parent.to_owned(),
+        entries: ["code", "Documents", "Downloads", "notes"]
+            .into_iter()
+            .filter(|name| name.to_lowercase().starts_with(&prefix.to_lowercase()))
+            .map(|name| DirectoryEntry {
+                name: name.to_owned(),
+                full_path: format!("{parent}{name}"),
+            })
+            .collect(),
+    }
+}
+
 impl DemoBackend {
     pub fn new(handle: Handle) -> Self {
         Self::with_snapshot(handle, demo_snapshot(Utc::now()))
@@ -251,6 +270,36 @@ impl Backend for DemoBackend {
                         runtime_mode,
                         archived: false,
                     }));
+            }
+            Command::CreateProject {
+                environment_id,
+                project_id,
+                title,
+                workspace_root,
+            } => {
+                self.inner
+                    .lock()
+                    .unwrap()
+                    .broadcast(Update::ProjectUpserted(Project {
+                        id: project_id,
+                        environment_id,
+                        name: title,
+                        workspace_root,
+                    }));
+            }
+            Command::BrowseDirectory {
+                environment_id,
+                partial_path,
+            } => {
+                let result = Ok(demo_listing(&partial_path));
+                self.inner
+                    .lock()
+                    .unwrap()
+                    .broadcast(Update::DirectoryBrowsed {
+                        environment_id,
+                        partial_path,
+                        result,
+                    });
             }
             // The demo world has no servers to pair with.
             Command::AddEnvironment { .. }

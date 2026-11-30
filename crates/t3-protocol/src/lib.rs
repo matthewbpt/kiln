@@ -5,6 +5,7 @@ pub mod http;
 pub mod ids;
 pub mod orchestration;
 pub mod peer;
+pub mod project;
 pub mod rpc;
 pub mod serde_util;
 pub mod server_config;
