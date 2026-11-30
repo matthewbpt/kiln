@@ -69,14 +69,10 @@ pub struct IssuedMcpSession {
 /// The code as stored: pairing codes are upper case without separators; approval codes keep
 /// their `LEVEL-` prefix (`PairingGrantStore.consume`).
 fn canonical_code(code: &str) -> String {
-    let normalized = normalize_pairing_code(code);
-    if normalized != code && normalized.len() < code.len() + 1 && !is_mcp_approval_code(code) {
-        return normalized;
-    }
     if is_mcp_approval_code(code) {
         return code.trim().to_ascii_uppercase();
     }
-    normalized
+    normalize_pairing_code(code)
 }
 
 fn millis(at: i64) -> Result<DateTime<Utc>, AuthError> {

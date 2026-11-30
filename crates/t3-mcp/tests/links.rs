@@ -675,3 +675,49 @@ async fn a_thread_a_fenced_link_started_is_fenced_too() {
     );
     assert!(peer.calls().is_empty());
 }
+
+#[tokio::test]
+async fn forwarding_does_not_widen_what_the_credential_may_do_here() {
+    let (h, peer) = start(FakePeer::default(), true).await;
+    let mut restricted = grant("thr-1", "proj-1", RuntimeMode::FullAccess);
+    restricted.capabilities.remove(&Capability::Worktree);
+    let token = h.tokens.issue(restricted).token;
+    let session = h.initialize(&token).await;
+    let denied = failure(
+        &h.call(
+            &token,
+            &session,
+            "t3_worktree_list",
+            json!({"environmentId": PEER}),
+        )
+        .await,
+    );
+    assert_eq!(denied["code"], "capability_denied");
+    assert!(peer.calls().is_empty());
+}
+
+#[tokio::test]
+async fn asking_for_a_link_needs_a_full_access_caller() {
+    let (h, _peer) = start(FakePeer::default(), true).await;
+    let token = h
+        .tokens
+        .issue(grant("thr-1", "proj-1", RuntimeMode::Auto))
+        .token;
+    let session = h.initialize(&token).await;
+    let denied = failure(
+        &h.call(
+            &token,
+            &session,
+            "t3_environment_link",
+            json!({"hint": "vps"}),
+        )
+        .await,
+    );
+    assert_eq!(denied["code"], "capability_denied");
+    assert!(
+        denied["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("Changing projects or environment settings needs")
+    );
+}

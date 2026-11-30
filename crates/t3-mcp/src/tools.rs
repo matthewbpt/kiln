@@ -354,7 +354,7 @@ impl Tool {
             if !forwarder.is_some_and(|f| f.enabled()) {
                 return Ok(Err(McpFailure::capability_denied(LINKED_ENVIRONMENTS_OFF)));
             }
-            if let Err(denied) = access::check(caller, self.access, None) {
+            if let Err(denied) = access::check(caller, self.access, self.capability) {
                 return Ok(Err(denied));
             }
             if self.id == ToolId::ThreadLaunch {
@@ -417,6 +417,10 @@ impl Tool {
                 }
             }
             ToolId::EnvironmentLink => {
+                // Linking changes the environment: the caller must be full access and unfenced.
+                if let Err(denied) = access::check(caller, Access::WritesEnvironment, None) {
+                    return Ok(Err(denied));
+                }
                 let input: EnvironmentLinkInput = parse(arguments)?;
                 // A machine that is already linked needs no card.
                 let linked = match (&input.environment_id, forwarder) {

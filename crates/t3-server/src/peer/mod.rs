@@ -107,7 +107,8 @@ impl PeerSupport {
         &self.links
     }
 
-    /// Turns Linked environments on or off (it is a setting; off by upstream's default).
+    /// Turns Linked environments on or off. Upstream ships it off; `ServerOptions::linked_environments`
+    /// turns it on from the start here, since this server has no settings screen for it yet.
     pub fn set_enabled(&self, on: bool) {
         self.enabled.set(on);
     }

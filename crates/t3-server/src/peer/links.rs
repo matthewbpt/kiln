@@ -26,6 +26,11 @@ use url::Url;
 
 use super::store::{LinkStore, StoredLink};
 
+/// A peer cannot make a link live longer than the 30 days it issues.
+const MAX_LINK_LIFETIME_SECS: u64 = 30 * 24 * 60 * 60;
+/// Sign-in steps against a peer that stops answering.
+const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// What a link's session is called in the peer's Connections, before this environment's label.
 pub const LINK_CLIENT_NAME_PREFIX: &str = "T3 Code · ";
 
@@ -134,6 +139,7 @@ impl PeerLinks {
         let http = reqwest::Client::builder()
             // Credentials must never follow a redirect to another origin, or to plain http.
             .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
             .build()
             .expect("an HTTP client builds");
         PeerLinks {
@@ -257,6 +263,7 @@ impl PeerLinks {
         let registered = self
             .http
             .post(format!("{origin}/oauth/mcp/register"))
+            .timeout(SIGN_IN_TIMEOUT)
             .json(&json!({
                 "client_name": client_name,
                 "redirect_uris": [LINK_REDIRECT_URI],
@@ -292,6 +299,7 @@ impl PeerLinks {
         let decided = self
             .http
             .post(format!("{origin}/oauth/mcp/decision"))
+            .timeout(SIGN_IN_TIMEOUT)
             .json(&json!({
                 "authorization": {
                     "response_type": "code", "client_id": client_id,
@@ -334,6 +342,7 @@ impl PeerLinks {
         let exchanged = self
             .http
             .post(format!("{origin}/oauth/mcp/token"))
+            .timeout(SIGN_IN_TIMEOUT)
             .form(&[
                 ("grant_type", "authorization_code"),
                 ("code", code.as_str()),
@@ -434,7 +443,19 @@ impl PeerLinks {
             .collect::<Result<Vec<_>, _>>()?;
         let primary = origins[0].clone();
         let peer = self.probe(&primary).await?;
-        Ok((primary, peer, origins))
+        // The token later goes to every kept address, so each must answer as this peer now.
+        let mut kept = vec![primary.clone()];
+        for origin in origins.iter().skip(1) {
+            if !kept.contains(origin)
+                && self
+                    .answers_as(origin, &peer.environment_id)
+                    .await
+                    .is_some()
+            {
+                kept.push(origin.clone());
+            }
+        }
+        Ok((primary, peer, kept))
     }
 
     fn stored_unexpired(&self, environment_id: &str) -> Result<Option<StoredLink>, PeerLinkError> {
@@ -515,7 +536,9 @@ impl PeerLinks {
             urls: origins,
             access: input.access,
             linked_at: Timestamp::from(now),
-            expires_at: Timestamp::from(now + chrono::Duration::seconds(expires_in as i64)),
+            expires_at: Timestamp::from(
+                now + chrono::Duration::seconds(expires_in.min(MAX_LINK_LIFETIME_SECS) as i64),
+            ),
             last_reached_at: Some(Timestamp::from(now)),
             last_error: None,
         };

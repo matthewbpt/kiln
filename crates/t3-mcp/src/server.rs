@@ -304,8 +304,15 @@ impl Inner {
         let offer_oauth = self.clients.is_some() && !looks_like_provider_token(token);
         let mut parts = Vec::new();
         if offer_oauth && let Some(host) = headers.get(header::HOST).and_then(|h| h.to_str().ok()) {
+            let scheme = match headers
+                .get("x-forwarded-proto")
+                .and_then(|h| h.to_str().ok())
+            {
+                Some("https") => "https",
+                _ => "http",
+            };
             parts.push(format!(
-                "resource_metadata=\"http://{host}/.well-known/oauth-protected-resource/mcp\""
+                "resource_metadata=\"{scheme}://{host}/.well-known/oauth-protected-resource/mcp\""
             ));
         }
         if !token.is_empty() {
@@ -547,6 +554,9 @@ fn percent_decode(part: &str) -> Option<String> {
     while i < bytes.len() {
         if bytes[i] == b'%' {
             let hex = part.get(i + 1..i + 3)?;
+            if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
             out.push(u8::from_str_radix(hex, 16).ok()?);
             i += 3;
         } else {

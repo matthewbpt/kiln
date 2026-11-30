@@ -235,7 +235,9 @@ impl PeerMcpClient {
         if let Some(sender) = &call.sender {
             headers.push((SENDER_THREAD_HEADER, sender_header(sender)));
         }
-        let key = format!("{} {}", call.environment_id, resolved.url);
+        // A relinked peer has a new token (and maybe a new access level): never reuse its old session.
+        let tail: String = resolved.token.chars().rev().take(16).collect();
+        let key = format!("{} {} {tail}", call.environment_id, resolved.url);
         let existing = self.sessions.lock().unwrap().get(&key).cloned();
         let session = match existing {
             Some(session) => session,

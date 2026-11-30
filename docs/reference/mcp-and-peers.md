@@ -1047,8 +1047,11 @@ id, retries once on `404`, and parses JSON or SSE `data:` lines.
   revoke, resolve), `LinkStore` (`peer-links.sqlite` + `secrets/peer-link-<hex>`, mode 0600),
   `PeerMcpClient` (a `t3_mcp::PeerForwarder`), `PeerThreadRelay` (`peerLinks.subscribeThread`,
   `.threadHistoryPage`, `.threadItem`) and the `peerLinks.{list,names,link,unlink}` RPCs. Forwarding
-  rules live in `t3-mcp/src/forward.rs`. `reqwest` has no TLS feature yet: only http (loopback,
-  tailnet) peers work; https peers need a TLS feature on the workspace `reqwest`.
+  rules live in `t3-mcp/src/forward.rs`. https peers work through
+  `reqwest`'s `rustls` feature (enabled on t3-server only); plain http is for loopback and tailnet hosts.
+- **Review follow-ups not done:** `T3-Sender-Thread` is parsed into `ClientCaller.sender_thread` but the
+  orchestrator does not yet credit the sending thread; `linkedEnvironmentsEnabled` is a
+  `ServerOptions` flag (default on), not a persisted setting.
 - **Not built:** the `t3_environment_link` card and `peerLinks.answerRequest`, `peerLinks.pairClient`/
   `pairLink`, `POST /api/peer-link/client-pairing`, remote `delegate_task` (§3.7) and its follower,
   `linkOrigin` inheritance by delegated children, `/api/links/thread/history` data (orchestrator has
