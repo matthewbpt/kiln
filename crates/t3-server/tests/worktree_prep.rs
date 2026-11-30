@@ -1,0 +1,153 @@
+//! Launching into a new worktree: the run is `preparing` while the worktree is made, its branch
+//! gets a name from the first message, the project's setup script runs, then the run starts.
+
+mod support;
+
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use support::fake_provider::*;
+use support::rpc::Rpc;
+use support::{Harness, init_repo};
+
+fn launch(message: &str) -> Value {
+    json!({
+        "commandId": "cmd-launch", "projectId": "project-1", "title": "Work", "generateTitle": false,
+        "modelSelection": {"instanceId": "claudeAgent", "model": "fake-model"},
+        "runtimeMode": "full-access", "interactionMode": "default",
+        "workspaceStrategy": {"type": "worktree", "baseRef": "main"},
+        "initialMessage": {"text": message, "attachments": []},
+    })
+}
+
+async fn projection_when(rpc: &mut Rpc, thread: &str, ready: impl Fn(&Value) -> bool) -> Value {
+    for _ in 0..300 {
+        let p = rpc
+            .ok(
+                "orchestration.getThreadProjection",
+                json!({"threadId": thread}),
+            )
+            .await;
+        if ready(&p) {
+            return p;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the thread never reached the expected state");
+}
+
+async fn project(rpc: &mut Rpc, repo: &std::path::Path, scripts: Value) {
+    rpc.ok(
+        "projects.mutate",
+        json!({"type": "project.create", "commandId": "p", "projectId": "project-1",
+               "title": "Demo", "workspaceRoot": repo.display().to_string(), "scripts": scripts}),
+    )
+    .await;
+}
+
+fn done(p: &Value) -> bool {
+    p["runs"][0]["status"] == "completed"
+}
+
+#[tokio::test]
+async fn the_branch_is_renamed_from_the_first_message_before_the_agent_starts() {
+    let fake = FakeProvider::new();
+    let harness = Harness::start_fake(&fake).await;
+    let repo = init_repo();
+    let mut rpc = harness.rpc().await;
+    project(&mut rpc, repo.path(), json!([])).await;
+    fake.script(|ctx| reply(ctx, "ok"));
+    let launched = rpc
+        .ok("orchestration.launchThread", launch("Fix the login bug"))
+        .await;
+    let thread = launched["threadId"].as_str().unwrap().to_owned();
+    assert_eq!(launched["projection"]["runs"][0]["status"], "preparing");
+    let finished = projection_when(&mut rpc, &thread, done).await;
+    assert_eq!(finished["thread"]["branch"], "fix-the-login-bug");
+    let branches = std::process::Command::new("git")
+        .args(["branch", "--format=%(refname:short)"])
+        .current_dir(repo.path())
+        .output()
+        .unwrap();
+    let branches = String::from_utf8_lossy(&branches.stdout);
+    assert!(
+        branches.lines().any(|b| b == "fix-the-login-bug"),
+        "{branches}"
+    );
+    assert!(!branches.contains("t3/"), "{branches}");
+}
+
+#[tokio::test]
+async fn a_projects_setup_script_runs_in_the_worktree_with_the_t3_environment() {
+    let fake = FakeProvider::new();
+    let harness = Harness::start_fake(&fake).await;
+    let repo = init_repo();
+    let mut rpc = harness.rpc().await;
+    project(
+        &mut rpc,
+        repo.path(),
+        json!([{"id": "setup", "name": "Setup", "icon": "configure", "runOnWorktreeCreate": true,
+                "command": "echo \"$T3CODE_PROJECT_ROOT|$T3CODE_WORKTREE_PATH\" > setup.out"}]),
+    )
+    .await;
+    fake.script(|ctx| reply(ctx, "ok"));
+    let launched = rpc.ok("orchestration.launchThread", launch("work")).await;
+    let thread = launched["threadId"].as_str().unwrap().to_owned();
+    let finished = projection_when(&mut rpc, &thread, done).await;
+    let worktree = finished["thread"]["worktreePath"].as_str().unwrap();
+    let out = std::fs::read_to_string(format!("{worktree}/setup.out")).unwrap();
+    assert_eq!(out.trim(), format!("{}|{worktree}", repo.path().display()));
+    // The agent only started once the script was done.
+    assert_eq!(fake.opened()[0].cwd, std::path::PathBuf::from(worktree));
+}
+
+#[tokio::test]
+async fn t3_json_supplies_the_setup_script_when_the_project_has_none() {
+    let fake = FakeProvider::new();
+    let harness = Harness::start_fake(&fake).await;
+    let repo = init_repo();
+    std::fs::write(
+        repo.path().join("t3.json"),
+        r#"{ "scripts": [ { "name": "Setup", "command": "touch from-t3-json", "runOnWorktreeCreate": true } ] }"#,
+    )
+    .unwrap();
+    let mut rpc = harness.rpc().await;
+    project(&mut rpc, repo.path(), json!([])).await;
+    fake.script(|ctx| reply(ctx, "ok"));
+    let launched = rpc.ok("orchestration.launchThread", launch("work")).await;
+    let thread = launched["threadId"].as_str().unwrap().to_owned();
+    let finished = projection_when(&mut rpc, &thread, done).await;
+    let worktree = finished["thread"]["worktreePath"].as_str().unwrap();
+    assert!(std::path::Path::new(&format!("{worktree}/from-t3-json")).exists());
+}
+
+#[tokio::test]
+async fn a_failing_setup_script_fails_the_run_without_starting_the_agent() {
+    let fake = FakeProvider::new();
+    let harness = Harness::start_fake(&fake).await;
+    let repo = init_repo();
+    let mut rpc = harness.rpc().await;
+    project(
+        &mut rpc,
+        repo.path(),
+        json!([{"id": "setup", "name": "Setup", "icon": "configure", "runOnWorktreeCreate": true,
+                "command": "echo nope >&2; exit 3"}]),
+    )
+    .await;
+    let launched = rpc.ok("orchestration.launchThread", launch("work")).await;
+    let thread = launched["threadId"].as_str().unwrap().to_owned();
+    let failed = projection_when(&mut rpc, &thread, |p| p["runs"][0]["status"] == "failed").await;
+    let error = failed["turnItems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["type"] == "error")
+        .unwrap();
+    assert_eq!(error["failure"]["code"], "workspace_preparation_failed");
+    let message = error["failure"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("Setup script exited with 3") && message.contains("nope"),
+        "{message}"
+    );
+    assert!(fake.opened().is_empty(), "the agent never started");
+}

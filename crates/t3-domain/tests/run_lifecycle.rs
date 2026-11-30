@@ -726,7 +726,11 @@ fn a_deferred_message_makes_a_preparing_run_that_waits_for_its_workspace() {
     )));
     // Preparing counts as active: a second message queues behind it.
     let queued = h
-        .dispatch(dispatch_message("m2", "more", json!({"type": "start_immediately"})))
+        .dispatch(dispatch_message(
+            "m2",
+            "more",
+            json!({"type": "start_immediately"}),
+        ))
         .unwrap();
     assert!(queued.effects.is_empty());
     assert_eq!(h.run_status(2), RunStatus::Queued);
@@ -736,7 +740,11 @@ fn a_deferred_message_makes_a_preparing_run_that_waits_for_its_workspace() {
 fn releasing_a_prepared_run_starts_it_and_progress_retitles_the_row() {
     let mut h = Harness::with_thread();
     h.dispatch(deferred("m1")).unwrap();
-    h.dispatch(prepared("prepared-run.progress", json!({"phase": "worktree"}))).unwrap();
+    h.dispatch(prepared(
+        "prepared-run.progress",
+        json!({"phase": "worktree"}),
+    ))
+    .unwrap();
     let title = |h: &Harness| {
         h.turn_items()
             .into_iter()
@@ -746,10 +754,13 @@ fn releasing_a_prepared_run_starts_it_and_progress_retitles_the_row() {
             .clone()
     };
     assert_eq!(title(&h).as_deref(), Some("Preparing worktree"));
-    h.dispatch(prepared("prepared-run.progress", json!({"phase": "setup"}))).unwrap();
+    h.dispatch(prepared("prepared-run.progress", json!({"phase": "setup"})))
+        .unwrap();
     assert_eq!(title(&h).as_deref(), Some("Starting setup script"));
 
-    let plan = h.dispatch(prepared("prepared-run.release", json!({}))).unwrap();
+    let plan = h
+        .dispatch(prepared("prepared-run.release", json!({})))
+        .unwrap();
     assert_eq!(effect_types(&plan), ["provider-turn.start"]);
     assert_eq!(h.run_status(1), RunStatus::Starting);
     assert!(
@@ -763,8 +774,15 @@ fn releasing_a_prepared_run_starts_it_and_progress_retitles_the_row() {
         .unwrap();
     assert_eq!(item.status, ItemStatus::Completed);
     // Released twice is refused: it is no longer preparing.
-    let again = h.dispatch(prepared("prepared-run.release", json!({}))).unwrap_err();
-    assert!(again.to_string().contains("not awaiting workspace preparation"), "{again}");
+    let again = h
+        .dispatch(prepared("prepared-run.release", json!({})))
+        .unwrap_err();
+    assert!(
+        again
+            .to_string()
+            .contains("not awaiting workspace preparation"),
+        "{again}"
+    );
 }
 
 #[test]
@@ -779,7 +797,8 @@ fn a_preparing_run_can_fail_and_the_failure_closes_the_row() {
         reset_at: None,
         verification_url: None,
     };
-    h.ingest(turn_ended(1, TurnOutcome::Failed(failure))).unwrap();
+    h.ingest(turn_ended(1, TurnOutcome::Failed(failure)))
+        .unwrap();
     assert_eq!(h.run_status(1), RunStatus::Failed);
     let item = h
         .turn_items()

@@ -99,7 +99,7 @@ pub(crate) fn register(registry: &mut Registry, orchestrator: &Orchestrator) {
                     "directoryPath": input.directory_path, "message": message,
                 }))
             };
-            let root = readable_workspace(&input.cwd).await.map_err(&list_error)?;
+            let root = readable_workspace(&input.cwd).await.map_err(list_error)?;
             let directory = input.directory_path.clone();
             let entries = tokio::task::spawn_blocking(move || match directory {
                 Some(directory) => list_directory(&root, &directory),
@@ -107,7 +107,7 @@ pub(crate) fn register(registry: &mut Registry, orchestrator: &Orchestrator) {
             })
             .await
             .map_err(RpcError::defect)?
-            .map_err(&list_error)?;
+            .map_err(list_error)?;
             Ok(json!({"entries": entries, "truncated": false}))
         },
     );
@@ -425,10 +425,10 @@ async fn browse(o: &Orchestrator, input: BrowseInput) -> Result<Value, (BrowseIn
 }
 
 fn expand_home(path: &str) -> PathBuf {
-    if path == "~" || path.starts_with("~/") {
-        if let Some(home) = std::env::home_dir() {
-            return home.join(path.trim_start_matches('~').trim_start_matches('/'));
-        }
+    if (path == "~" || path.starts_with("~/"))
+        && let Some(home) = std::env::home_dir()
+    {
+        return home.join(path.trim_start_matches('~').trim_start_matches('/'));
     }
     PathBuf::from(path)
 }

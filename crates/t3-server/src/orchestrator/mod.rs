@@ -10,6 +10,7 @@ mod ingest_map;
 mod launch;
 mod locks;
 mod managed;
+mod prepare;
 mod projects;
 mod streams;
 
@@ -207,7 +208,10 @@ impl Orchestrator {
         }
     }
 
-    async fn workspace_root_of(&self, project_id: &str) -> Result<String, DispatchError> {
+    pub(crate) async fn workspace_root_of(
+        &self,
+        project_id: &str,
+    ) -> Result<String, DispatchError> {
         let id: t3_protocol::ids::ProjectId = project_id.into();
         Ok(self
             .blocking(move |store| store.project(&id))
@@ -241,6 +245,25 @@ impl Orchestrator {
         use t3_protocol::orchestration::EventBody;
         if committed.replayed {
             return;
+        }
+        // A run created `preparing` is waiting for its workspace: prepare it.
+        let preparing: Vec<(ThreadId, t3_protocol::ids::RunId)> = committed
+            .events
+            .iter()
+            .filter_map(|logged| match &logged.event {
+                NewEvent::Thread(e) => match &e.body {
+                    EventBody::RunCreated(run)
+                        if run.status == t3_protocol::orchestration::RunStatus::Preparing =>
+                    {
+                        Some((e.thread_id.clone(), run.id.clone()))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        if !preparing.is_empty() {
+            self.schedule_preparations(preparing);
         }
         let triggers: std::collections::BTreeSet<ThreadId> = committed
             .events

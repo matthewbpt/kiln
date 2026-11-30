@@ -194,10 +194,10 @@ impl Orchestrator {
                     mutation["createWorkspaceRootIfMissing"] == json!(true),
                 )
                 .await
-                .map_err(&fail)?;
+                .map_err(fail)?;
                 self.require_workspace_available(root, &id)
                     .await
-                    .map_err(&fail)?;
+                    .map_err(fail)?;
                 let shell: ProjectShell = serde_json::from_value(json!({
                     "id": project_id,
                     "title": mutation["title"],
@@ -226,7 +226,7 @@ impl Orchestrator {
                 if let Some(root) = mutation["workspaceRoot"].as_str() {
                     self.require_workspace_available(root, &id)
                         .await
-                        .map_err(&fail)?;
+                        .map_err(fail)?;
                 }
                 let mut value = serde_json::to_value(&shell).unwrap_or(Value::Null);
                 let object = value.as_object_mut().expect("a project is an object");
@@ -275,7 +275,7 @@ impl Orchestrator {
                 }
                 self.delete_threads_of(&id, &command_id)
                     .await
-                    .map_err(&fail)?;
+                    .map_err(fail)?;
                 ProjectEventBody::Deleted {
                     deleted_at: stamp.clone(),
                 }
