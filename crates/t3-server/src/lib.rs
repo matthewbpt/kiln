@@ -277,7 +277,15 @@ impl RunningServer {
         for worker in self.workers {
             let _ = worker.await;
         }
-        for session in self.orchestrator.inner.sessions.drain() {
+        for (thread_id, session) in self.orchestrator.inner.sessions.drain() {
+            self.orchestrator
+                .record_session_end(
+                    &t3_protocol::ids::ThreadId::new(thread_id),
+                    &session,
+                    t3_protocol::orchestration::ProviderSessionStatus::Stopped,
+                    None,
+                )
+                .await;
             session.close().await;
         }
     }

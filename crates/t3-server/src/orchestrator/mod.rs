@@ -364,6 +364,26 @@ impl Orchestrator {
         )
     }
 
+    /// Records that a provider session is over (or failed), so clients stop showing it running.
+    pub(crate) async fn record_session_end(
+        &self,
+        thread_id: &ThreadId,
+        live: &crate::sessions::LiveSession,
+        status: t3_protocol::orchestration::ProviderSessionStatus,
+        error: Option<String>,
+    ) {
+        let input = live
+            .mapper
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ended_session(status, error, self.now());
+        if let Some(input) = input
+            && let Err(error) = self.ingest(thread_id, input).await
+        {
+            tracing::debug!(%thread_id, %error, "could not record a provider session's end");
+        }
+    }
+
     /// Runs a blocking store call off the async threads.
     pub(crate) async fn blocking<T: Send + 'static>(
         &self,

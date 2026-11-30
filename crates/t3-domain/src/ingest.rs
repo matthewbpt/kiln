@@ -43,6 +43,8 @@ pub enum ProviderInput {
     },
     /// The turn ended.
     TurnCompleted { run_id: RunId, outcome: TurnOutcome },
+    /// The provider session's own state changed (its phase, a failure, or its end).
+    SessionUpdated(Box<ProviderSession>),
     /// The `checkpoint.capture` effect landed a checkpoint for a finished run.
     CheckpointCaptured {
         run_id: RunId,
@@ -97,8 +99,29 @@ pub fn ingest(
         ProviderInput::CheckpointCaptured { run_id, checkpoint } => {
             checkpoint_captured(&mut ctx, run_id, checkpoint)?
         }
+        ProviderInput::SessionUpdated(session) => session_updated(&mut ctx, session),
     }
     Ok(ctx.finish())
+}
+
+/// A session the thread has not seen attaches; one it has is updated.
+fn session_updated(ctx: &mut Ctx, session: &ProviderSession) {
+    let known = ctx
+        .projection
+        .provider_sessions
+        .iter()
+        .any(|s| s.id == session.id);
+    let meta = Meta {
+        provider_instance_id: Some(session.provider_instance_id.clone()),
+        driver: Some(session.driver.clone()),
+        ..Meta::default()
+    };
+    let body = if known {
+        EventBody::ProviderSessionUpdated(Box::new(session.clone()))
+    } else {
+        EventBody::ProviderSessionAttached(Box::new(session.clone()))
+    };
+    ctx.emit(meta, body);
 }
 
 fn find_run(ctx: &Ctx, run_id: &RunId) -> Result<Run, Rejection> {

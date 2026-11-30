@@ -807,3 +807,53 @@ fn a_preparing_run_can_fail_and_the_failure_closes_the_row() {
         .unwrap();
     assert_eq!(item.status, ItemStatus::Failed);
 }
+
+fn session(
+    status: &str,
+    phase: Option<&str>,
+    last_error: Option<&str>,
+) -> t3_protocol::orchestration::ProviderSession {
+    serde_json::from_value(json!({
+        "id": "provider-session:codex:thread-1", "driver": "codex", "providerInstanceId": "codex",
+        "status": status, "cwd": "/work", "model": "m",
+        "capabilities": live_capability_set(),
+        "startupPhase": phase,
+        "createdAt": "2026-01-01T00:00:00.000Z", "updatedAt": "2026-01-01T00:00:00.000Z",
+        "lastError": last_error,
+    }))
+    .unwrap()
+}
+
+fn live_capability_set() -> Value {
+    fixture("stored_events.json")
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["event"]["type"] == "provider-session.attached")
+        .map(|e| e["event"]["payload"]["capabilities"].clone())
+        .expect("a captured session carries its capabilities")
+}
+
+#[test]
+fn a_session_update_attaches_then_updates_the_sessions_record() {
+    let mut h = Harness::with_thread();
+    let attached = h
+        .ingest(ProviderInput::SessionUpdated(Box::new(session(
+            "starting",
+            Some("launch"),
+            None,
+        ))))
+        .unwrap();
+    assert_eq!(event_types(&attached), ["provider-session.attached"]);
+    let updated = h
+        .ingest(ProviderInput::SessionUpdated(Box::new(session(
+            "error",
+            None,
+            Some("it died"),
+        ))))
+        .unwrap();
+    assert_eq!(event_types(&updated), ["provider-session.updated"]);
+    let record = &h.projection().provider_sessions[0];
+    assert_eq!(serde_json::to_value(record.status).unwrap(), "error");
+    assert_eq!(record.last_error.as_deref(), Some("it died"));
+}

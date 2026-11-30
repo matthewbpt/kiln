@@ -117,7 +117,7 @@ impl Sessions {
         }
     }
 
-    pub fn drain(&self) -> Vec<Arc<LiveSession>> {
-        self.live.lock().unwrap().drain().map(|(_, s)| s).collect()
+    pub fn drain(&self) -> Vec<(String, Arc<LiveSession>)> {
+        self.live.lock().unwrap().drain().collect()
     }
 }

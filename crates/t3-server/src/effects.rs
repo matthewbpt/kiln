@@ -185,6 +185,38 @@ pub(crate) async fn recover(orchestrator: &Orchestrator) {
     }
 }
 
+/// A provider session's record, as attached to a thread.
+#[allow(clippy::too_many_arguments)]
+fn session_record(
+    instance: &dyn t3_providers::provider::ProviderInstance,
+    driver: &str,
+    id: &t3_protocol::ids::ProviderSessionId,
+    instance_id: &str,
+    cwd: &std::path::Path,
+    model: &str,
+    status: ProviderSessionStatus,
+    now: t3_protocol::time::Timestamp,
+) -> Option<ProviderSession> {
+    let capabilities = serde_json::to_value(instance.adapter().capabilities())
+        .ok()
+        .and_then(|v| serde_json::from_value(v).ok())?;
+    Some(ProviderSession {
+        id: id.clone(),
+        driver: driver.into(),
+        provider_instance_id: instance_id.into(),
+        status,
+        cwd: cwd.display().to_string(),
+        model: Some(model.to_owned()),
+        capabilities,
+        extension_statuses: None,
+        startup_phase: None,
+        startup_phase_thread_id: None,
+        created_at: now,
+        updated_at: now,
+        last_error: None,
+    })
+}
+
 pub(crate) struct OrchestratorEffects {
     orchestrator: Orchestrator,
 }
@@ -318,25 +350,22 @@ impl OrchestratorEffects {
         self.capture_baseline(&projection, &run).await;
 
         let now = orchestrator.now();
-        let spec = orchestrator.inner.providers.get(&live.instance_id);
-        let capabilities = spec
-            .and_then(|s| serde_json::to_value(s.instance.adapter().capabilities()).ok())
-            .and_then(|v| serde_json::from_value(v).ok());
-        let session = capabilities.map(|capabilities| ProviderSession {
-            id: live.provider_session_id.clone(),
-            driver: driver.as_str().into(),
-            provider_instance_id: live.instance_id.as_str().into(),
-            status: ProviderSessionStatus::Running,
-            cwd: cwd.display().to_string(),
-            model: Some(run.model_selection.model.clone()),
-            capabilities,
-            extension_statuses: None,
-            startup_phase: None,
-            startup_phase_thread_id: None,
-            created_at: now,
-            updated_at: now,
-            last_error: None,
-        });
+        let session = orchestrator
+            .inner
+            .providers
+            .get(&live.instance_id)
+            .and_then(|spec| {
+                session_record(
+                    spec.instance.as_ref(),
+                    &spec.driver,
+                    &live.provider_session_id,
+                    &live.instance_id,
+                    &cwd,
+                    &run.model_selection.model,
+                    ProviderSessionStatus::Running,
+                    now,
+                )
+            });
         orchestrator
             .ingest(
                 thread_id,
@@ -392,6 +421,9 @@ impl OrchestratorEffects {
                 .inner
                 .sessions
                 .remove_if(thread.id.as_str(), &live);
+            orchestrator
+                .record_session_end(&thread.id, &live, ProviderSessionStatus::Stopped, None)
+                .await;
             live.close().await;
         }
         let spec = orchestrator
@@ -451,6 +483,19 @@ impl OrchestratorEffects {
             spec.driver.as_str().into(),
             provider_session_id.clone(),
         );
+        let mut mapper = mapper;
+        if let Some(record) = session_record(
+            spec.instance.as_ref(),
+            &spec.driver,
+            &provider_session_id,
+            &instance_id,
+            cwd,
+            &run.model_selection.model,
+            ProviderSessionStatus::Starting,
+            orchestrator.now(),
+        ) {
+            mapper.set_session(record);
+        }
         let live = Arc::new(LiveSession::new(
             instance_id,
             provider_session_id,
@@ -468,6 +513,15 @@ impl OrchestratorEffects {
             tokio::spawn(async move {
                 while let Some(event) = events.recv().await {
                     let now = orchestrator.now();
+                    if let t3_providers::events::ProviderEvent::UsageLimitsUpdated { windows } =
+                        &event
+                    {
+                        orchestrator.inner.providers.record_usage(
+                            &live.instance_id,
+                            windows,
+                            &now.to_string(),
+                        );
+                    }
                     let inputs = live.mapper.lock().unwrap().map(event, now);
                     for input in inputs {
                         if let Err(error) = orchestrator.ingest(&thread_id, input).await {
@@ -481,6 +535,17 @@ impl OrchestratorEffects {
                     .sessions
                     .remove_if(thread_id.as_str(), &live);
                 let open = live.mapper.lock().unwrap().open_runs();
+                let (status, last_error) = if open.is_empty() {
+                    (ProviderSessionStatus::Stopped, None)
+                } else {
+                    (
+                        ProviderSessionStatus::Error,
+                        Some("The provider session ended before the turn finished.".to_owned()),
+                    )
+                };
+                orchestrator
+                    .record_session_end(&thread_id, &live, status, last_error)
+                    .await;
                 for run_id in open {
                     let input = ProviderInput::TurnCompleted {
                         run_id,

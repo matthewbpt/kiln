@@ -8,9 +8,9 @@ use serde::Deserialize;
 use serde_json::Value;
 use t3_protocol::auth::AuthScope;
 use t3_protocol::server_config::{
-    ServerConfig, ServerConfigStreamEvent, ServerLifecycleEvent, ServerLifecycleReady,
-    ServerLifecycleStreamEvent, ServerLifecycleWelcome, ServerObservability, ServerProbeResult,
-    SubscribeServerConfigInput, default_server_settings,
+    ServerConfig, ServerConfigEvent, ServerConfigStreamEvent, ServerLifecycleEvent,
+    ServerLifecycleReady, ServerLifecycleStreamEvent, ServerLifecycleWelcome, ServerObservability,
+    ServerProbeResult, SubscribeServerConfigInput, default_server_settings,
 };
 use t3_protocol::time::Timestamp;
 
@@ -75,9 +75,29 @@ pub(crate) fn register(registry: &mut Registry, state: Arc<ServerState>) {
         "subscribeServerConfig",
         AuthScope::OrchestrationRead,
         move |_, _: SubscribeServerConfigInput| {
-            // Opt-ins only enable extra event kinds, none of which this server emits yet.
+            // Opt-ins only enable extra event kinds; provider statuses are sent to everyone.
             let snapshot = ServerConfigStreamEvent::snapshot(server_config(&config_state));
-            stream::iter([RpcResult::Ok(snapshot)]).chain(stream::pending())
+            let state = config_state.clone();
+            let changes = state.orchestrator.inner.providers.changes();
+            let updates = stream::unfold(changes, |mut changes| async move {
+                changes.changed().await.ok().map(|()| ((), changes))
+            })
+            .map(move |()| {
+                let providers = state
+                    .orchestrator
+                    .inner
+                    .providers
+                    .server_providers(&state.home, &now());
+                RpcResult::Ok(ServerConfigStreamEvent {
+                    version: 1,
+                    event: ServerConfigEvent::ProviderStatuses {
+                        payload: serde_json::json!({"providers": providers}),
+                    },
+                })
+            });
+            stream::iter([RpcResult::Ok(snapshot)])
+                .chain(updates)
+                .chain(stream::pending())
         },
     );
 
