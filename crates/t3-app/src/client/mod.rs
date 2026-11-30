@@ -333,6 +333,33 @@ impl Shared {
         }
     }
 
+    /// A thread or project command the server refused: tell the user, and re-assert the
+    /// server's view of the thread so an optimistic change does not stay on screen.
+    fn report_action_failure(
+        &self,
+        thread_id: Option<&ThreadId>,
+        title: &str,
+        error: impl std::fmt::Display,
+    ) {
+        tracing::warn!("{title}: {error}");
+        self.broadcast(Update::ActionFailed {
+            message: format!("{title}: {error}"),
+        });
+        let known = thread_id.and_then(|id| {
+            self.hub
+                .lock()
+                .unwrap()
+                .snapshot
+                .threads
+                .iter()
+                .find(|t| &t.id == id)
+                .cloned()
+        });
+        if let Some(shell) = known {
+            self.broadcast(Update::ThreadUpserted(shell));
+        }
+    }
+
     fn report_failure(&self, thread_id: &ThreadId, what: &str, error: impl std::fmt::Display) {
         tracing::warn!(thread = thread_id.as_str(), "{what}: {error}");
         self.broadcast(Update::ItemUpserted {
@@ -564,6 +591,43 @@ impl ClientBackend {
         });
     }
 
+    /// Sends a project command (rename, archive, remove); the shell stream brings the change
+    /// back. A refusal is reported to the user.
+    fn mutate_project(&self, command: Command) {
+        let (Some(title), Some(payload)) = (
+            map::action_failure_title(&command),
+            map::project_mutation(&command),
+        ) else {
+            return;
+        };
+        let project_id = match &command {
+            Command::RenameProject { project_id, .. }
+            | Command::SetProjectArchived { project_id, .. }
+            | Command::DeleteProject { project_id } => project_id.clone(),
+            _ => return,
+        };
+        let shared = self.shared.clone();
+        let client = {
+            let hub = shared.hub.lock().unwrap();
+            hub.project_env
+                .get(&project_id)
+                .and_then(|env| shared.registry.get(env.as_str()))
+        };
+        self.shared.handle.spawn(async move {
+            let failure = match client {
+                None => Some("The environment is not available.".to_owned()),
+                Some(client) => client
+                    .call(t3_protocol::project::PROJECTS_MUTATE, payload)
+                    .await
+                    .err()
+                    .map(|error| map::project_error(&error)),
+            };
+            if let Some(message) = failure {
+                shared.report_action_failure(None, title, message);
+            }
+        });
+    }
+
     /// Lists the folders on an environment's machine under a partly typed path.
     fn browse_directory(&self, environment_id: EnvironmentId, partial_path: String) {
         let shared = self.shared.clone();
@@ -706,9 +770,15 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::DismissQuestion { thread_id, .. }
         | Command::LoadDiff { thread_id, .. }
         | Command::ArchiveThread { thread_id }
+        | Command::UnarchiveThread { thread_id }
+        | Command::DeleteThread { thread_id }
+        | Command::RenameThread { thread_id, .. }
         | Command::CreateThread { thread_id, .. } => thread_id.clone(),
         Command::AddEnvironment { .. }
         | Command::CreateProject { .. }
+        | Command::RenameProject { .. }
+        | Command::SetProjectArchived { .. }
+        | Command::DeleteProject { .. }
         | Command::BrowseDirectory { .. }
         | Command::RemoveEnvironment { .. }
         | Command::RenameEnvironment { .. }
@@ -740,11 +810,14 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
     outgoing.extend(map::dispatch_command(&command, &facts));
     for wire_command in outgoing {
         if let Err(error) = client.dispatch(&wire_command).await {
-            shared.report_failure(
-                &thread_id,
-                &format!("{} failed", wire_command.command_type()),
-                error,
-            );
+            match map::action_failure_title(&command) {
+                Some(title) => shared.report_action_failure(Some(&thread_id), title, error),
+                None => shared.report_failure(
+                    &thread_id,
+                    &format!("{} failed", wire_command.command_type()),
+                    error,
+                ),
+            }
             return;
         }
     }
@@ -797,6 +870,9 @@ impl Backend for ClientBackend {
                 environment_id,
                 partial_path,
             } => self.browse_directory(environment_id, partial_path),
+            command @ (Command::RenameProject { .. }
+            | Command::SetProjectArchived { .. }
+            | Command::DeleteProject { .. }) => self.mutate_project(command),
             other => self.dispatch(other),
         }
     }

@@ -50,6 +50,7 @@ pub fn project(environment_id: &EnvironmentId, shell: &wire::ProjectShell) -> Pr
         environment_id: environment_id.clone(),
         name: shell.title.clone(),
         workspace_root: shell.workspace_root.clone(),
+        archived: matches!(&shell.archived_at, Some(Some(_))),
     }
 }
 
@@ -628,8 +629,34 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
             command_id: command_id(),
             thread_id: wire_ids::ThreadId::new(thread_id.as_str()),
         }),
+        Command::UnarchiveThread { thread_id } => Some(wire::Command::ThreadUnarchive {
+            command_id: command_id(),
+            thread_id: wire_ids::ThreadId::new(thread_id.as_str()),
+        }),
+        Command::DeleteThread { thread_id } => Some(wire::Command::ThreadDelete {
+            command_id: command_id(),
+            thread_id: wire_ids::ThreadId::new(thread_id.as_str()),
+            only_if_unused: None,
+        }),
+        Command::RenameThread { thread_id, title } => Some(wire::Command::ThreadMetadataUpdate {
+            command_id: command_id(),
+            thread_id: wire_ids::ThreadId::new(thread_id.as_str()),
+            title: Some(title.clone()),
+            regenerate_title: None,
+            branch: None,
+            worktree_path: None,
+            expected_worktree_path: None,
+            expected_branch: None,
+            continuation: None,
+            expected_empty: None,
+            limit_recovery: None,
+            linked_pull_request: None,
+        }),
         Command::AddEnvironment { .. }
         | Command::CreateProject { .. }
+        | Command::RenameProject { .. }
+        | Command::SetProjectArchived { .. }
+        | Command::DeleteProject { .. }
         | Command::BrowseDirectory { .. }
         | Command::RemoveEnvironment { .. }
         | Command::RenameEnvironment { .. }
@@ -758,6 +785,57 @@ pub fn create_project_mutation(
         create_workspace_root_if_missing: Some(true),
         default_model_selection: None,
     }
+}
+
+/// The `projects.mutate` payload for a project command: a rename, archiving or bringing back,
+/// or removal (with its threads, as T3's "Remove project" does). `None` for other commands.
+pub fn project_mutation(command: &Command) -> Option<serde_json::Value> {
+    let command_id = wire_ids::CommandId::new(uuid::Uuid::new_v4().to_string());
+    let value = match command {
+        Command::RenameProject { project_id, title } => {
+            serde_json::to_value(wire_project::ProjectUpdate {
+                command_id,
+                project_id: wire_ids::ProjectId::new(project_id.as_str()),
+                title: Some(title.clone()),
+                archived: None,
+            })
+        }
+        Command::SetProjectArchived {
+            project_id,
+            archived,
+        } => serde_json::to_value(wire_project::ProjectUpdate {
+            command_id,
+            project_id: wire_ids::ProjectId::new(project_id.as_str()),
+            title: None,
+            archived: Some(*archived),
+        }),
+        Command::DeleteProject { project_id } => {
+            serde_json::to_value(wire_project::ProjectDelete {
+                command_id,
+                project_id: wire_ids::ProjectId::new(project_id.as_str()),
+                force: Some(true),
+            })
+        }
+        _ => return None,
+    };
+    value.ok()
+}
+
+/// What to say when a thread or project command was refused.
+pub fn action_failure_title(command: &Command) -> Option<&'static str> {
+    Some(match command {
+        Command::RenameThread { .. } => "Failed to rename thread",
+        Command::ArchiveThread { .. } => "Failed to archive thread",
+        Command::UnarchiveThread { .. } => "Failed to unarchive thread",
+        Command::DeleteThread { .. } => "Failed to delete thread",
+        Command::RenameProject { .. } => "Failed to rename project",
+        Command::SetProjectArchived { archived: true, .. } => "Failed to archive project",
+        Command::SetProjectArchived {
+            archived: false, ..
+        } => "Failed to unarchive project",
+        Command::DeleteProject { .. } => "Failed to remove project",
+        _ => return None,
+    })
 }
 
 /// The `filesystem.browse` payload for a partly typed folder path.

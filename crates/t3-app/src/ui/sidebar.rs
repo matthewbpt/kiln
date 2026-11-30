@@ -1,10 +1,13 @@
 //! Left sidebar: environment headers → collapsible projects → thread rows.
 
 use chrono::{DateTime, Utc};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _};
 use gpui_kit::component::{Icon, IconName, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::manage::{ThreadMenu, project_menu, thread_menu};
 use super::{NewThread, Workspace};
 use crate::model::{ConnectionState, EnvironmentId, EnvironmentKind, ThreadShell, ThreadStatus};
 use crate::theme::{ActiveTokens as _, Tokens};
@@ -103,75 +106,118 @@ impl Workspace {
 
             let env_id = env.environment.id.clone();
             let no_projects = env.projects.is_empty();
+            if env.archived_projects > 0 {
+                list = list.child(
+                    div()
+                        .px_2()
+                        .pb_1()
+                        .text_xs()
+                        .text_color(tokens.sidebar_muted_foreground)
+                        .child(format!(
+                            "{} archived — use Show archived below",
+                            env.archived_projects
+                        )),
+                );
+            }
             for project in env.projects {
                 let pid = project.project.id.clone();
                 let pid_new = pid.clone();
-                list = list.child(
-                    div()
-                        .id(SharedString::from(format!("project-{}", pid.as_str())))
-                        .group("project-row")
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .h(px(30.))
-                        .px_2()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .text_sm()
-                        .text_color(tokens.sidebar_foreground)
-                        .hover(|s| s.bg(tokens.sidebar_row_hover))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.state.toggle_project_collapsed(&pid);
-                            cx.notify();
-                        }))
-                        .child(
-                            Icon::new(if project.collapsed {
-                                IconName::ChevronRight
-                            } else {
-                                IconName::ChevronDown
-                            })
-                            .xsmall()
-                            .text_color(tokens.sidebar_muted_foreground),
-                        )
-                        .child(
-                            Icon::new(if project.collapsed {
-                                IconName::FolderClosed
-                            } else {
-                                IconName::FolderOpen
-                            })
-                            .small()
-                            .text_color(tokens.sidebar_muted_foreground),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(project.project.name.clone()),
-                        )
-                        .child(
+                let menu_info = self.project_menu_info(&pid);
+                let entity = cx.entity();
+                let row = div()
+                    .id(SharedString::from(format!("project-{}", pid.as_str())))
+                    .test_support()
+                    .group("project-row")
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .h(px(30.))
+                    .px_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_sm()
+                    .text_color(tokens.sidebar_foreground)
+                    .when(project.project.archived, |d| d.opacity(0.6))
+                    .hover(|s| s.bg(tokens.sidebar_row_hover))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.toggle_project_collapsed(&pid);
+                        cx.notify();
+                    }))
+                    .child(
+                        Icon::new(if project.collapsed {
+                            IconName::ChevronRight
+                        } else {
+                            IconName::ChevronDown
+                        })
+                        .xsmall()
+                        .text_color(tokens.sidebar_muted_foreground),
+                    )
+                    .child(
+                        Icon::new(if project.collapsed {
+                            IconName::FolderClosed
+                        } else {
+                            IconName::FolderOpen
+                        })
+                        .small()
+                        .text_color(tokens.sidebar_muted_foreground),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(project.project.name.clone()),
+                    )
+                    .when_some(menu_info.clone(), |d, info| {
+                        d.child(
                             div()
                                 .id(SharedString::from(format!(
-                                    "new-thread-{}",
-                                    pid_new.as_str()
+                                    "project-menu-{}",
+                                    info.id.as_str()
                                 )))
+                                .test_support()
                                 .invisible()
                                 .group_hover("project-row", |s| s.visible())
-                                .p_0p5()
-                                .rounded_sm()
-                                .hover(|s| s.bg(tokens.accent))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.new_thread_in(&pid_new, window, cx);
-                                }))
+                                .on_click(|_, _, cx| cx.stop_propagation())
                                 .child(
-                                    Icon::new(IconName::Plus)
-                                        .xsmall()
-                                        .text_color(tokens.sidebar_muted_foreground),
+                                    Button::new(SharedString::from(format!(
+                                        "project-menu-button-{}",
+                                        info.id.as_str()
+                                    )))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Ellipsis)
+                                    .tooltip("Project actions")
+                                    .dropdown_menu(project_menu(entity.clone(), info)),
                                 ),
-                        ),
-                );
+                        )
+                    })
+                    .child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "new-thread-{}",
+                                pid_new.as_str()
+                            )))
+                            .invisible()
+                            .group_hover("project-row", |s| s.visible())
+                            .p_0p5()
+                            .rounded_sm()
+                            .hover(|s| s.bg(tokens.accent))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.new_thread_in(&pid_new, window, cx);
+                            }))
+                            .child(
+                                Icon::new(IconName::Plus)
+                                    .xsmall()
+                                    .text_color(tokens.sidebar_muted_foreground),
+                            ),
+                    );
+                match menu_info {
+                    Some(info) => list = list.child(row.context_menu(project_menu(entity, info))),
+                    None => list = list.child(row),
+                }
 
                 for thread in &project.threads {
                     let status = self
@@ -179,7 +225,8 @@ impl Workspace {
                         .thread_status(&thread.id)
                         .unwrap_or(ThreadStatus::Idle);
                     let is_selected = selected.as_ref() == Some(&thread.id);
-                    list = list.child(thread_row(thread, status, is_selected, &tokens, cx));
+                    let menu = self.thread_menu_info(&thread.id);
+                    list = list.child(thread_row(thread, status, is_selected, menu, &tokens, cx));
                 }
                 if !project.collapsed && project.threads.is_empty() {
                     list = list.child(
@@ -210,8 +257,9 @@ impl Workspace {
             .state
             .sidebar()
             .iter()
-            .flat_map(|e| &e.projects)
-            .map(|p| p.archived_count)
+            .map(|e| {
+                e.archived_projects + e.projects.iter().map(|p| p.archived_count).sum::<usize>()
+            })
             .sum();
         let show_archived = self.state.show_archived();
 
@@ -262,6 +310,28 @@ impl Workspace {
                     ),
             )
             .child(list)
+            .when_some(self.info.clone(), |d, info| {
+                d.child(
+                    div()
+                        .id("sidebar-info")
+                        .test_support()
+                        .flex_none()
+                        .mx_2()
+                        .mb_1()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .text_xs()
+                        .cursor_pointer()
+                        .bg(tokens.accent)
+                        .text_color(tokens.foreground)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.info = None;
+                            cx.notify();
+                        }))
+                        .child(info),
+                )
+            })
             .when_some(self.notice.clone(), |d, notice| {
                 d.child(
                     div()
@@ -428,14 +498,17 @@ fn thread_row(
     thread: &ThreadShell,
     status: ThreadStatus,
     selected: bool,
+    menu: Option<ThreadMenu>,
     tokens: &Tokens,
     cx: &mut Context<Workspace>,
-) -> impl IntoElement {
+) -> AnyElement {
     let id = thread.id.clone();
     let dot = tokens.status_color(status);
-    div()
+    let entity = cx.entity();
+    let row = div()
         .id(SharedString::from(format!("thread-{}", thread.id.as_str())))
         .test_support()
+        .group("thread-row")
         .flex()
         .items_center()
         .gap_2()
@@ -474,12 +547,51 @@ fn thread_row(
                 .child(thread.title.clone()),
         )
         .child(
+            // The age gives way to the actions button while the row is hovered.
             div()
+                .relative()
                 .flex_none()
-                .text_xs()
-                .text_color(tokens.sidebar_muted_foreground)
-                .child(relative_time(thread.updated_at, Utc::now())),
-        )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(tokens.sidebar_muted_foreground)
+                        .group_hover("thread-row", |s| s.invisible())
+                        .child(relative_time(thread.updated_at, Utc::now())),
+                )
+                .when_some(menu.clone(), |d, info| {
+                    d.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "thread-menu-{}",
+                                info.id.as_str()
+                            )))
+                            .test_support()
+                            .absolute()
+                            .top(px(-6.))
+                            .right(px(-4.))
+                            .invisible()
+                            .group_hover("thread-row", |s| s.visible())
+                            .on_click(|_, _, cx| cx.stop_propagation())
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "thread-menu-button-{}",
+                                    info.id.as_str()
+                                )))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Ellipsis)
+                                .tooltip("Thread actions")
+                                .dropdown_menu(thread_menu(entity.clone(), info)),
+                            ),
+                    )
+                }),
+        );
+    match menu {
+        Some(info) => row
+            .context_menu(thread_menu(entity, info))
+            .into_any_element(),
+        None => row.into_any_element(),
+    }
 }
 
 /// Compact relative timestamp like T3's sidebar ("now", "5m", "3h", "2d").

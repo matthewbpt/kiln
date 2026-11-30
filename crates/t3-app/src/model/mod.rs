@@ -9,6 +9,7 @@
 pub mod catalog;
 pub mod diff;
 pub mod links;
+pub mod manage;
 pub mod palette;
 pub mod prefs;
 pub mod projects;
@@ -25,6 +26,7 @@ use chrono::{DateTime, Utc};
 
 pub use catalog::Catalog;
 pub use links::{LinkAccess, LinkStatus, LinkedEnvironment};
+pub use manage::{Confirmation, ConfirmedAction};
 pub use prefs::{Preferences, ThemePreference};
 pub use projects::AddProject;
 pub use transcript::{Transcript, TranscriptChange};
@@ -91,6 +93,11 @@ pub enum Update {
         project_id: ProjectId,
         message: String,
     },
+    /// A project or thread command the server refused (or could not be asked): the message to
+    /// show. Success needs no update of its own; the change arrives through the shell stream.
+    ActionFailed {
+        message: String,
+    },
     /// The server's answer to a [`Command::BrowseDirectory`].
     DirectoryBrowsed {
         environment_id: EnvironmentId,
@@ -131,6 +138,31 @@ pub enum Command {
     },
     ArchiveThread {
         thread_id: ThreadId,
+    },
+    UnarchiveThread {
+        thread_id: ThreadId,
+    },
+    /// Permanently delete a thread and its history (`thread.delete`).
+    DeleteThread {
+        thread_id: ThreadId,
+    },
+    RenameThread {
+        thread_id: ThreadId,
+        title: String,
+    },
+    /// `project.update` with a new title.
+    RenameProject {
+        project_id: ProjectId,
+        title: String,
+    },
+    /// `project.update` archiving (or bringing back) a project; threads and files are kept.
+    SetProjectArchived {
+        project_id: ProjectId,
+        archived: bool,
+    },
+    /// `project.delete` with `force`: the project's threads go with it. Files on disk stay.
+    DeleteProject {
+        project_id: ProjectId,
     },
     /// Rename an environment locally (the server's own name is untouched).
     RenameEnvironment {
@@ -212,6 +244,8 @@ pub struct ApplyOutcome {
     pub added_project: Option<ProjectId>,
     /// Set by [`Update::ProjectCreateFailed`]: the message to show.
     pub add_project_error: Option<String>,
+    /// Set by [`Update::ActionFailed`]: the message to show.
+    pub action_error: Option<String>,
     /// Set by [`Update::DirectoryBrowsed`]: what was asked, and what came back.
     pub directory_listing: Option<(EnvironmentId, String, Result<DirectoryListing, String>)>,
 }
@@ -239,7 +273,10 @@ pub enum ComposerAction {
 
 pub struct SidebarEnvironment<'a> {
     pub environment: &'a Environment,
+    /// Archived projects are left out unless archived items are shown.
     pub projects: Vec<SidebarProject<'a>>,
+    /// Archived projects hidden by the archived toggle.
+    pub archived_projects: usize,
 }
 
 pub struct SidebarProject<'a> {
@@ -356,6 +393,7 @@ impl AppState {
                     out.add_project_error = Some(message);
                 }
             }
+            Update::ActionFailed { message } => out.action_error = Some(message),
             Update::DirectoryBrowsed {
                 environment_id,
                 partial_path,
@@ -557,14 +595,24 @@ impl AppState {
         let mut envs: Vec<&Environment> = self.environments.iter().collect();
         envs.sort_by_key(|e| e.kind != EnvironmentKind::Local);
         envs.into_iter()
-            .map(|environment| SidebarEnvironment {
-                environment,
-                projects: self
-                    .projects
-                    .iter()
-                    .filter(|p| p.environment_id == environment.id)
-                    .map(|project| self.sidebar_project(project))
-                    .collect(),
+            .map(|environment| {
+                let own = || {
+                    self.projects
+                        .iter()
+                        .filter(|p| p.environment_id == environment.id)
+                };
+                SidebarEnvironment {
+                    environment,
+                    projects: own()
+                        .filter(|p| self.show_archived || !p.archived)
+                        .map(|project| self.sidebar_project(project))
+                        .collect(),
+                    archived_projects: if self.show_archived {
+                        0
+                    } else {
+                        own().filter(|p| p.archived).count()
+                    },
+                }
             })
             .collect()
     }
@@ -691,8 +739,8 @@ impl AppState {
                 self.sidebar()
                     .into_iter()
                     .flat_map(|e| e.projects)
+                    .find(|p| !p.project.archived)
                     .map(|p| p.project.id.clone())
-                    .next()
             })?;
         self.new_thread_in(&project_id, now)
     }
@@ -987,6 +1035,20 @@ impl AppState {
                 "",
             ));
         }
+        if let Some(thread) = self.selected_thread().filter(|t| t.archived) {
+            items.push(PaletteItem::action(
+                A::UnarchiveThread,
+                &format!("Unarchive thread: {}", thread.title),
+                "",
+            ));
+        }
+        if let Some(thread) = self.selected_thread() {
+            items.push(PaletteItem::action(
+                A::RenameThread,
+                &format!("Rename thread: {}", thread.title),
+                "",
+            ));
+        }
         items.push(PaletteItem::action(
             A::ToggleArchived,
             if self.show_archived {
@@ -1036,7 +1098,7 @@ impl AppState {
                 target: PaletteTarget::Thread(thread.id.clone()),
             });
         }
-        for project in &self.projects {
+        for project in self.projects.iter().filter(|p| !p.archived) {
             items.push(PaletteItem {
                 group: PaletteGroup::Project,
                 title: format!("New thread in {}", project.name),

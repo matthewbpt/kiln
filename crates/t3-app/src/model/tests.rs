@@ -21,6 +21,7 @@ fn project(id: &str, env: &str) -> Project {
         environment_id: EnvironmentId::new(env),
         name: id.to_string(),
         workspace_root: format!("/src/{id}"),
+        archived: false,
     }
 }
 
@@ -1107,6 +1108,7 @@ fn adding_a_folder_names_the_project_after_it_and_opens_it_with_a_new_thread_onc
         environment_id: local(),
         name: "t3-rust".into(),
         workspace_root: root,
+        archived: false,
     }));
     assert_eq!(out.added_project, Some(project_id.clone()));
     let command = s.new_thread_in(&project_id, t(1));
@@ -1126,7 +1128,13 @@ fn a_folder_that_already_is_a_project_opens_its_latest_thread_instead_of_adding_
     let mut s = state();
     // `a` is /src/a, with threads a1 (older) and a2 (newer); a trailing slash is the same folder.
     let added = s.add_project(&local(), "/src/a/", t(9)).unwrap();
-    assert_eq!(added, AddProject::Existing { command: None });
+    assert_eq!(
+        added,
+        AddProject::Existing {
+            unarchive: None,
+            command: None
+        }
+    );
     assert_eq!(s.selected(), Some(&ThreadId::new("a2")));
 
     // Archived threads do not count; with none left, a new thread starts.
@@ -1136,7 +1144,8 @@ fn a_folder_that_already_is_a_project_opens_its_latest_thread_instead_of_adding_
     assert!(matches!(
         added,
         AddProject::Existing {
-            command: Some(Command::CreateThread { .. })
+            command: Some(Command::CreateThread { .. }),
+            ..
         }
     ));
 
@@ -1210,6 +1219,7 @@ fn a_refused_create_reports_the_error_and_stops_waiting_for_the_project() {
         environment_id: local(),
         name: "nope".into(),
         workspace_root: "/nope".into(),
+        archived: false,
     }));
     assert_eq!(out.added_project, None);
 }
@@ -1312,7 +1322,268 @@ fn closing_the_dialog_stops_the_project_from_opening_itself_and_hides_its_stale_
         environment_id: local(),
         name: "a".into(),
         workspace_root: "/a".into(),
+        archived: false,
     }));
     assert_eq!(out.added_project, None, "it still joins the sidebar");
     assert!(s.has_projects());
+}
+
+// ---- manage projects and threads ------------------------------------------------------------
+
+fn pid(id: &str) -> ProjectId {
+    ProjectId::new(id)
+}
+
+fn tid(id: &str) -> ThreadId {
+    ThreadId::new(id)
+}
+
+#[test]
+fn renaming_a_project_trims_the_title_and_refuses_an_empty_one() {
+    let s = state();
+    assert_eq!(
+        s.rename_project(&pid("a"), "  Shiny  "),
+        Ok(Some(Command::RenameProject {
+            project_id: pid("a"),
+            title: "Shiny".into()
+        }))
+    );
+    assert_eq!(s.rename_project(&pid("a"), "a"), Ok(None), "unchanged");
+    assert_eq!(
+        s.rename_project(&pid("a"), "   "),
+        Err("Project title cannot be empty.".into())
+    );
+    assert!(s.rename_project(&pid("gone"), "x").is_err());
+}
+
+#[test]
+fn renaming_a_thread_trims_the_title_and_refuses_an_empty_one() {
+    let s = state();
+    assert_eq!(
+        s.rename_thread(&tid("a1"), " Plan "),
+        Ok(Some(Command::RenameThread {
+            thread_id: tid("a1"),
+            title: "Plan".into()
+        }))
+    );
+    assert_eq!(s.rename_thread(&tid("a1"), "a1"), Ok(None));
+    assert_eq!(
+        s.rename_thread(&tid("a1"), ""),
+        Err("Thread title cannot be empty.".into())
+    );
+}
+
+#[test]
+fn an_archived_project_leaves_the_sidebar_until_archived_items_are_shown() {
+    let mut s = state();
+    // Selecting a thread of the project, then archiving it, moves the selection away.
+    s.select(&tid("a2"));
+    let command = s.set_project_archived(&pid("a"), true);
+    assert_eq!(
+        command,
+        Some(Command::SetProjectArchived {
+            project_id: pid("a"),
+            archived: true
+        })
+    );
+    assert!(
+        s.selected()
+            .is_some_and(|t| t != &tid("a1") && t != &tid("a2")),
+        "{:?}",
+        s.selected()
+    );
+
+    // The server's answer is what removes it from the list.
+    let mut shell = project("a", "local");
+    shell.archived = true;
+    s.apply(Update::ProjectUpserted(shell));
+    let local_projects = |s: &AppState| -> Vec<String> {
+        s.sidebar()
+            .into_iter()
+            .find(|e| e.environment.id == local())
+            .unwrap()
+            .projects
+            .iter()
+            .map(|p| p.project.id.0.clone())
+            .collect()
+    };
+    assert_eq!(local_projects(&s), vec!["b"]);
+    assert_eq!(
+        s.sidebar()
+            .iter()
+            .find(|e| e.environment.id == local())
+            .unwrap()
+            .archived_projects,
+        1
+    );
+    assert!(
+        !s.navigation_order().contains(&tid("a1")),
+        "keyboard navigation skips hidden projects"
+    );
+    assert!(
+        s.palette_items(&|_| String::new())
+            .iter()
+            .all(|i| !i.title.contains("New thread in a")),
+        "no new threads in an archived project"
+    );
+
+    s.toggle_show_archived();
+    assert_eq!(local_projects(&s), vec!["a", "b"]);
+    assert_eq!(s.set_project_archived(&pid("a"), true), None, "already so");
+    assert_eq!(
+        s.set_project_archived(&pid("a"), false),
+        Some(Command::SetProjectArchived {
+            project_id: pid("a"),
+            archived: false
+        })
+    );
+}
+
+#[test]
+fn a_new_thread_never_lands_in_an_archived_project() {
+    let mut s = state();
+    let mut shell = project("a", "local");
+    shell.archived = true;
+    s.apply(Update::ProjectUpserted(shell));
+    s.selected = None;
+    s.toggle_show_archived();
+    let Some(Command::CreateThread { project_id, .. }) = s.new_thread(t(9)) else {
+        panic!("a thread starts");
+    };
+    assert_eq!(project_id, pid("b"));
+}
+
+#[test]
+fn removing_a_project_asks_first_and_names_what_goes() {
+    let mut s = state();
+    s.archive_thread(&tid("a1"));
+    let prompt = s.project_removal_prompt(&pid("a")).unwrap();
+    // The archived thread is not counted; the live one is.
+    assert_eq!(
+        prompt.title,
+        "Remove project \"a\" and delete its 1 thread?"
+    );
+    assert_eq!(prompt.confirm_label, "Remove project");
+    assert!(prompt.detail.contains(&"Path: /src/a".to_owned()));
+    assert!(prompt.detail.contains(&"Environment: local".to_owned()));
+    assert!(
+        prompt
+            .detail
+            .iter()
+            .any(|l| l.contains("not the files on disk"))
+    );
+    assert_eq!(
+        prompt.detail.last().unwrap(),
+        "This action cannot be undone."
+    );
+    // Nothing happened yet.
+    assert!(s.thread(&tid("a2")).is_some());
+
+    let mut s2 = state();
+    s2.apply(Update::ThreadRemoved(tid("b1")));
+    assert_eq!(
+        s2.project_removal_prompt(&pid("b")).unwrap().title,
+        "Remove project \"b\"?"
+    );
+}
+
+#[test]
+fn confirming_a_project_removal_moves_the_selection_and_sends_the_delete() {
+    let mut s = state();
+    s.select(&tid("a2"));
+    let prompt = s.project_removal_prompt(&pid("a")).unwrap();
+    let command = s.confirmed(&prompt.action);
+    assert_eq!(
+        command,
+        Some(Command::DeleteProject {
+            project_id: pid("a")
+        })
+    );
+    assert_eq!(
+        s.selected(),
+        Some(&tid("b1")),
+        "not left on a doomed thread"
+    );
+    // The stream's answer takes the project and its threads out.
+    s.apply(Update::ProjectRemoved(pid("a")));
+    assert!(s.project(&pid("a")).is_none());
+    assert!(s.thread(&tid("a1")).is_none());
+}
+
+#[test]
+fn deleting_a_thread_asks_first_then_selects_a_neighbour() {
+    let mut s = state();
+    s.select(&tid("a2"));
+    let prompt = s.thread_deletion_prompt(&tid("a2")).unwrap();
+    assert_eq!(prompt.title, "Delete thread \"a2\"?");
+    assert_eq!(
+        prompt.detail,
+        vec!["This permanently clears conversation history for this thread."]
+    );
+    let command = s.confirmed(&prompt.action);
+    assert_eq!(
+        command,
+        Some(Command::DeleteThread {
+            thread_id: tid("a2")
+        })
+    );
+    assert_eq!(s.selected(), Some(&tid("a1")));
+    s.apply(Update::ThreadRemoved(tid("a2")));
+    assert!(s.thread(&tid("a2")).is_none());
+
+    // Deleting a thread that is not selected leaves the selection alone.
+    let command = s.confirmed(&ConfirmedAction::DeleteThread(tid("b1")));
+    assert!(command.is_some());
+    assert_eq!(s.selected(), Some(&tid("a1")));
+}
+
+#[test]
+fn unarchiving_a_thread_shows_it_at_once() {
+    let mut s = state();
+    s.archive_thread(&tid("a1"));
+    assert_eq!(
+        s.unarchive_thread(&tid("a1")),
+        Some(Command::UnarchiveThread {
+            thread_id: tid("a1")
+        })
+    );
+    assert!(!s.thread(&tid("a1")).unwrap().archived);
+    assert_eq!(
+        s.unarchive_thread(&tid("a1")),
+        None,
+        "not archived any more"
+    );
+}
+
+#[test]
+fn adding_the_folder_of_an_archived_project_brings_it_back_and_opens_it() {
+    let mut s = state();
+    let mut shell = project("b", "local");
+    shell.archived = true;
+    s.apply(Update::ProjectUpserted(shell));
+    let added = s.add_project(&local(), "/src/b", t(9)).unwrap();
+    assert_eq!(
+        added,
+        AddProject::Existing {
+            unarchive: Some(Command::SetProjectArchived {
+                project_id: pid("b"),
+                archived: false
+            }),
+            command: None
+        }
+    );
+    assert!(!s.project(&pid("b")).unwrap().archived);
+    assert_eq!(s.selected(), Some(&tid("b1")));
+}
+
+#[test]
+fn a_refused_command_is_reported_as_a_message() {
+    let mut s = state();
+    let out = s.apply(Update::ActionFailed {
+        message: "Failed to rename thread: nope".into(),
+    });
+    assert_eq!(
+        out.action_error.as_deref(),
+        Some("Failed to rename thread: nope")
+    );
 }
