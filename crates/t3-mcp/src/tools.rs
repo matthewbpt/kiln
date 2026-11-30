@@ -35,6 +35,9 @@ enum ToolId {
     ThreadSend,
     ThreadWait,
     ThreadSearch,
+    EnvironmentLinks,
+    EnvironmentLink,
+    EnvironmentUnlink,
     ThreadLaunch,
     ProjectList,
     ProjectRead,
@@ -115,6 +118,27 @@ const TABLE: &[(&str, ToolId, Access, Visibility, Option<Capability>)] = &[
         Access::Reads,
         Visibility::Everyone,
         Some(Capability::Orchestration),
+    ),
+    (
+        "t3_environment_links",
+        ToolId::EnvironmentLinks,
+        Access::UsesLinks,
+        Visibility::WhileLinksOn,
+        None,
+    ),
+    (
+        "t3_environment_link",
+        ToolId::EnvironmentLink,
+        Access::ActsAsCaller,
+        Visibility::WhileLinksOn,
+        None,
+    ),
+    (
+        "t3_environment_unlink",
+        ToolId::EnvironmentUnlink,
+        Access::WritesEnvironment,
+        Visibility::WhileLinksOn,
+        None,
     ),
     (
         "t3_thread_search",
@@ -253,7 +277,7 @@ impl Registry {
 #[derive(Debug, PartialEq)]
 pub struct InvalidParams(pub String);
 
-pub(crate) const LINKED_ENVIRONMENTS_OFF: &str = "Linked environments is off on this machine, so no tool can act on another machine. Leave out environmentId to work here; the user can turn it on in Settings → Labs.";
+use crate::forward::{self, LINKED_ENVIRONMENTS_OFF, PeerForwarder};
 
 impl Tool {
     /// Validates `arguments` and runs the tool.
@@ -263,6 +287,7 @@ impl Tool {
     pub async fn call(
         &self,
         api: &dyn T3Api,
+        forwarder: Option<&dyn PeerForwarder>,
         caller: &CallerContext,
         arguments: Value,
     ) -> Result<ToolResult, InvalidParams> {
@@ -318,16 +343,40 @@ impl Tool {
             return Err(invalid(reason));
         }
         // `environmentId` is routing. The handler never sees it, so it cannot leak into what
-        // it writes. Another environment needs peer links, which this server does not serve.
-        if let Some(target) = arguments.remove("environmentId")
+        // it writes. Another environment is a linked one: the call is checked here, then runs
+        // there. (`t3_environment_link` and `_unlink` name a machine for their own reasons.)
+        let routes = !matches!(self.id, ToolId::EnvironmentLink | ToolId::EnvironmentUnlink);
+        if routes
+            && let Some(target) = arguments.remove("environmentId")
             && target.as_str() != Some(caller.environment_id.as_str())
         {
-            return Ok(Err(McpFailure::capability_denied(LINKED_ENVIRONMENTS_OFF)));
+            let target = target.as_str().unwrap_or_default().to_owned();
+            if !forwarder.is_some_and(|f| f.enabled()) {
+                return Ok(Err(McpFailure::capability_denied(LINKED_ENVIRONMENTS_OFF)));
+            }
+            if let Err(denied) = access::check(caller, self.access, self.capability) {
+                return Ok(Err(denied));
+            }
+            if self.id == ToolId::ThreadLaunch {
+                let requested: ThreadLaunchModes =
+                    serde_json::from_value(Value::Object(arguments.clone()))
+                        .map_err(|e| invalid(e.to_string()))?;
+                if let Err(denied) = access::resolve_modes(
+                    caller.limits,
+                    requested.runtime_mode,
+                    requested.interaction_mode,
+                ) {
+                    return Ok(Err(denied));
+                }
+            }
+            return Ok(
+                forward::forward(api, forwarder, caller, self.name, &target, arguments).await,
+            );
         }
         if let Err(denied) = access::check(caller, self.access, self.capability) {
             return Ok(Err(denied));
         }
-        self.dispatch(api, caller, Value::Object(arguments))
+        self.dispatch(api, forwarder, caller, Value::Object(arguments))
             .await
             .map_err(invalid)
     }
@@ -335,6 +384,7 @@ impl Tool {
     async fn dispatch(
         &self,
         api: &dyn T3Api,
+        forwarder: Option<&dyn PeerForwarder>,
         caller: &CallerContext,
         arguments: Value,
     ) -> Result<ToolResult, String> {
@@ -350,6 +400,43 @@ impl Tool {
                     .await
             }
             ToolId::EnvironmentRead => api.environment_read(caller).await,
+            ToolId::EnvironmentLinks => match forwarder.filter(|f| f.enabled()) {
+                Some(forwarder) => forwarder.links(caller).await,
+                None => Err(McpFailure::capability_denied(LINKED_ENVIRONMENTS_OFF)),
+            },
+            ToolId::EnvironmentUnlink => {
+                #[derive(serde::Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Unlink {
+                    environment_id: String,
+                }
+                let input: Unlink = parse(arguments)?;
+                match forwarder.filter(|f| f.enabled()) {
+                    Some(forwarder) => forwarder.unlink(&input.environment_id).await,
+                    None => Err(McpFailure::capability_denied(LINKED_ENVIRONMENTS_OFF)),
+                }
+            }
+            ToolId::EnvironmentLink => {
+                // Linking changes the environment: the caller must be full access and unfenced.
+                if let Err(denied) = access::check(caller, Access::WritesEnvironment, None) {
+                    return Ok(Err(denied));
+                }
+                let input: EnvironmentLinkInput = parse(arguments)?;
+                // A machine that is already linked needs no card.
+                let linked = match (&input.environment_id, forwarder) {
+                    (Some(id), Some(forwarder)) => forwarder.link_info(id).await,
+                    _ => None,
+                };
+                match linked {
+                    Some(link) if !link.expired => Ok(json!({
+                        "status": "linked",
+                        "environmentId": link.environment_id,
+                        "label": link.label,
+                        "access": link.access,
+                    })),
+                    _ => api.environment_link(caller, input).await,
+                }
+            }
             ToolId::ProjectList => {
                 let mut input: ProjectListInput = parse(arguments)?;
                 input.limit = clamp(input.limit, 100);
@@ -458,6 +545,14 @@ impl Tool {
     }
 }
 
+/// The modes a forwarded `t3_thread_launch` asks for, checked against the caller before it goes.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ThreadLaunchModes {
+    runtime_mode: Option<t3_protocol::orchestration::RuntimeMode>,
+    interaction_mode: Option<t3_protocol::orchestration::InteractionMode>,
+}
+
 /// A tool's result as the `tools/call` response body.
 ///
 /// A success carries the encoded result as `structuredContent` and as JSON text; a declared
@@ -497,6 +592,9 @@ mod tests {
                 "t3_thread_update",
                 "t3_thread_send",
                 "t3_thread_wait",
+                "t3_environment_links",
+                "t3_environment_link",
+                "t3_environment_unlink",
                 "t3_thread_search",
                 "t3_thread_organize",
                 "t3_thread_launch",

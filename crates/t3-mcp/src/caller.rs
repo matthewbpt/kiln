@@ -8,7 +8,8 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 use t3_protocol::ids::{EnvironmentId, ProjectId, ThreadId};
-use t3_protocol::orchestration::{InteractionMode, RuntimeMode};
+use t3_protocol::orchestration::{InteractionMode, LinkOrigin, RuntimeMode};
+use t3_protocol::peer::{LinkedSender, McpClientAccess};
 
 /// A runtime/interaction mode pair: what a caller may act at, or what a thread runs at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -100,12 +101,47 @@ pub struct ThreadCaller {
     pub provider_session_id: String,
 }
 
+/// An outside MCP client: an agent that signed in with OAuth, or another environment's peer link
+/// (`McpClientCaller`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientCaller {
+    /// The client's session; fenced work is stamped with it.
+    pub session_id: String,
+    pub label: String,
+    /// What the client was approved for.
+    pub access: McpClientAccess,
+    /// Another environment's peer link: what it starts here stays within the link.
+    pub linked: bool,
+    /// When a peer link's session ends unless used again, answered as `T3-Link-Expires-At`
+    /// (ISO 8601).
+    pub link_expires_at: Option<String>,
+    /// The linked environment's thread this request is made for (`T3-Sender-Thread`).
+    pub sender_thread: Option<LinkedSender>,
+}
+
+impl ClientCaller {
+    /// The link this client acts for: its own session.
+    pub fn link_origin(&self) -> Option<LinkOrigin> {
+        self.linked.then(|| LinkOrigin {
+            session_id: self.session_id.clone(),
+            label: self.label.clone(),
+            access: Some(self.access.as_str().to_owned()),
+        })
+    }
+}
+
 /// The resolved credential of one request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CallerContext {
     pub environment_id: EnvironmentId,
-    /// `None` for an outside client; only tokens minted for threads exist today.
+    /// `None` for an outside client.
     pub thread: Option<ThreadCaller>,
+    /// Set for an outside client (OAuth session or peer link); `None` for provider tokens.
+    pub client: Option<ClientCaller>,
+    /// The link that started this caller's thread (`TokenGrant::with_link_origin`).
+    pub link_origin: Option<LinkOrigin>,
+    /// Whether Linked environments is on, per request (`McpInvocationScope.linkedEnvironments`).
+    pub links_enabled: bool,
     /// What this request may act at: the token's ceiling narrowed by `T3-Mode-Limit`.
     pub limits: Modes,
     pub capabilities: BTreeSet<Capability>,

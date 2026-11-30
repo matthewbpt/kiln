@@ -165,6 +165,9 @@ async fn a_thread_only_tool_without_a_thread_is_refused() {
     let outside = t3_mcp::CallerContext {
         environment_id: ENVIRONMENT_ID.into(),
         thread: None,
+        client: None,
+        link_origin: None,
+        links_enabled: false,
         limits: t3_mcp::Modes::FULL,
         capabilities: t3_mcp::Capability::defaults(),
         request_namespace: "n".into(),

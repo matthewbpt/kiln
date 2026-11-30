@@ -179,6 +179,9 @@ impl t3_mcp::ClientAuthenticator for Outsider {
         (token == OUTSIDE_TOKEN).then(|| t3_mcp::CallerContext {
             environment_id: ENVIRONMENT_ID.into(),
             thread: None,
+            client: None,
+            link_origin: None,
+            links_enabled: false,
             limits: Modes::FULL,
             capabilities: t3_mcp::Capability::defaults(),
             request_namespace: "outside".into(),

@@ -17,8 +17,10 @@ pub mod environment;
 mod http;
 mod mcp_api;
 mod methods;
+pub mod oauth;
 mod orchestration_rpc;
 pub mod orchestrator;
+pub mod peer;
 pub mod providers;
 pub mod rpc;
 pub mod runtime_state;
@@ -75,6 +77,9 @@ pub struct ServerOptions {
     pub providers: ProviderSetup,
     /// Effect workers (provider turns, checkpoints, titles run here).
     pub effect_workers: usize,
+    /// Linked environments (`settings.linkedEnvironmentsEnabled`): links to other environments
+    /// and from them. On by default here; upstream ships it off while in beta.
+    pub linked_environments: bool,
 }
 
 impl ServerOptions {
@@ -88,6 +93,7 @@ impl ServerOptions {
             heartbeat_interval: Duration::from_secs(20),
             providers: ProviderSetup::Detect,
             effect_workers: 4,
+            linked_environments: true,
         }
     }
 }
@@ -112,6 +118,7 @@ pub struct App {
     shutdown: watch::Sender<bool>,
     /// Routes of other crates (such as `/mcp`), served beside the built-in ones.
     extra_routes: Option<axum::Router>,
+    peer: Arc<peer::PeerSupport>,
 }
 
 impl App {
@@ -154,11 +161,17 @@ impl App {
             shutdown: shutdown_rx,
             orchestrator,
         };
+        let state = Arc::new(state);
+        let peer = Arc::new(
+            peer::PeerSupport::new(state.clone(), options.linked_environments)
+                .context("setting up peer links")?,
+        );
         Ok(App {
-            state: Arc::new(state),
+            state,
             options,
             shutdown,
             extra_routes: None,
+            peer,
         })
     }
 
@@ -177,11 +190,17 @@ impl App {
         let mut registry = Registry::default();
         methods::register(&mut registry, self.state.clone());
         orchestration_rpc::register(&mut registry, &self.state.orchestrator);
+        self.peer.register(&mut registry);
         registry
     }
 
     pub fn environment(&self) -> &ExecutionEnvironmentDescriptor {
         &self.state.descriptor
+    }
+
+    /// OAuth sign-in for outside agents, peer links to and from other environments.
+    pub fn peer(&self) -> Arc<peer::PeerSupport> {
+        self.peer.clone()
     }
 
     /// The orchestrator behind the RPC methods and `/mcp`.
@@ -214,7 +233,10 @@ impl App {
             std::sync::Arc::new(crate::mcp_api::OrchestratorApi::new(orchestrator.clone())),
             orchestrator.mcp_tokens().clone(),
         );
-        let mut router = http::router(self.state.clone(), registry).merge(mcp.router());
+        let mcp = self.peer.attach(mcp);
+        let mut router = http::router(self.state.clone(), registry)
+            .merge(self.peer.routes())
+            .merge(mcp.router());
         if let Some(extra) = self.extra_routes {
             router = router.merge(extra);
         }

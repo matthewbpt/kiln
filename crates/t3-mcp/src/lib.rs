@@ -23,6 +23,8 @@ pub mod clock;
 mod delegate;
 pub mod error;
 pub mod fake;
+pub mod fence;
+pub mod forward;
 pub mod input;
 mod schema_errors;
 pub mod server;
@@ -33,8 +35,9 @@ pub use access::{
     Access, Visibility, assert_target_within_limits, resolve_interaction_mode, resolve_runtime_mode,
 };
 pub use api::{T3Api, ToolResult};
-pub use caller::{CallerContext, Capability, Modes, ThreadCaller};
+pub use caller::{CallerContext, Capability, ClientCaller, Modes, ThreadCaller};
 pub use clock::{Clock, SystemClock};
 pub use error::{FailureCode, McpFailure};
+pub use forward::{ForwardedCall, LinkInfo, PeerForwarder};
 pub use server::{ClientAuthenticator, MCP_PATH, McpServer, PROTOCOL_VERSION};
 pub use tokens::{IssuedToken, McpTokens, TokenGrant, mcp_endpoint};

@@ -10,6 +10,8 @@ use t3_protocol::orchestration::{InteractionMode, RuntimeMode};
 
 use crate::caller::{CallerContext, Capability, Modes, interaction_rank};
 use crate::error::{FailureCode, McpFailure};
+use crate::fence;
+use t3_protocol::peer::McpClientAccess;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
@@ -25,12 +27,32 @@ pub enum Access {
     /// Starts threads. The requested modes are resolved against the caller's limits here, so
     /// a call can never start broader work than its caller may.
     StartsThreads,
+    /// Uses this environment's links (`t3_environment_links`): reads, but fenced work may not.
+    UsesLinks,
+    /// Changes the environment (projects, settings, links): needs a full-access caller, and a
+    /// fenced link never may.
+    WritesEnvironment,
+}
+
+impl Access {
+    /// A level that changes something: a read-only client is refused.
+    pub fn writes(self) -> bool {
+        matches!(
+            self,
+            Access::ActsAsCaller
+                | Access::WritesThreads
+                | Access::StartsThreads
+                | Access::WritesEnvironment
+        )
+    }
 }
 
 /// Where a tool is listed. Listing is discovery only: [`check`] still refuses the call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Visibility {
     Everyone,
+    /// `hiddenWhileLinksOff`: tools that only serve links.
+    WhileLinksOn,
     /// `hiddenFromOutsideClients`: tools that act as the calling thread.
     ThreadsOnly,
 }
@@ -39,6 +61,7 @@ impl Visibility {
     pub fn shows_to(self, caller: &CallerContext) -> bool {
         match self {
             Visibility::Everyone => true,
+            Visibility::WhileLinksOn => caller.links_enabled,
             Visibility::ThreadsOnly => caller.thread.is_some(),
         }
     }
@@ -64,7 +87,38 @@ pub fn check(
             "This tool acts as the calling T3 thread, so it needs an agent running inside T3 Code. This MCP client signed in from outside a thread.",
         ));
     }
+    if access.writes() {
+        refuse_read_only_client(caller)?;
+    }
+    match access {
+        Access::UsesLinks => fence::assert_not_linked(caller, "use this environment's links")?,
+        Access::WritesEnvironment => {
+            fence::assert_not_linked(caller, CHANGES_ENVIRONMENT)?;
+            let full = caller.limits.runtime_mode == RuntimeMode::FullAccess
+                && caller.limits.interaction_mode == InteractionMode::Default;
+            if !full {
+                return Err(McpFailure::capability_denied(
+                    "Changing projects or environment settings needs a live full-access/default calling thread or a full-access client.",
+                ));
+            }
+        }
+        _ => {}
+    }
     Ok(())
+}
+
+const CHANGES_ENVIRONMENT: &str = "change projects or environment settings";
+
+/// `refuseReadOnlyClient`: a client approved for read-only access changes nothing.
+pub fn refuse_read_only_client(caller: &CallerContext) -> Result<(), McpFailure> {
+    match &caller.client {
+        Some(client) if client.access == McpClientAccess::ReadOnly => {
+            Err(McpFailure::capability_denied(
+                "This tool changes the environment, and this MCP client was approved for read-only access.",
+            ))
+        }
+        _ => Ok(()),
+    }
 }
 
 fn name<T: Serialize>(value: &T) -> String {

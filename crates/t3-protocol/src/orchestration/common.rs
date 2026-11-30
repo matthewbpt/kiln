@@ -162,7 +162,7 @@ pub struct LinkedThread {
 }
 
 /// The linked environment's MCP client session whose agent created this work.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LinkOrigin {
     pub session_id: String,

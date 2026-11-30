@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 
 use crate::api::T3Api;
 use crate::caller::{CallerContext, Modes};
+use crate::forward::PeerForwarder;
 use crate::tokens::McpTokens;
 use crate::tools::{InvalidParams, Registry, tool_result};
 
@@ -33,18 +34,29 @@ const SERVER_NAME: &str = "T3 Code";
 const SESSION_HEADER: &str = "mcp-session-id";
 const PROTOCOL_HEADER: &str = "mcp-protocol-version";
 const MODE_LIMIT_HEADER: &str = "t3-mode-limit";
+const SENDER_THREAD_HEADER: &str = "t3-sender-thread";
+/// Answers a peer link's request with when its session now ends.
+pub const LINK_EXPIRES_AT_HEADER: &str = "t3-link-expires-at";
 
 /// A way to sign in other than a per-thread provider token: OAuth sessions of outside clients
 /// and peer links. The next ticket implements it; the endpoint only needs to ask.
 pub trait ClientAuthenticator: Send + Sync + 'static {
-    /// The caller behind a bearer `token` that is not a provider token.
+    /// The caller behind a bearer `token` that is not a provider token. A peer link's use renews
+    /// its session; the new end is the caller's `link_expires_at`.
     fn authenticate(&self, token: &str, headers: &HeaderMap) -> Option<CallerContext>;
+
+    /// Whether Linked environments is on here. While it is off, a linked environment's session
+    /// is refused with `403 linked_environments_off` until it is turned on again.
+    fn links_enabled(&self) -> bool {
+        true
+    }
 }
 
 struct Inner {
     api: Arc<dyn T3Api>,
     tokens: McpTokens,
     clients: Option<Arc<dyn ClientAuthenticator>>,
+    forwarder: Option<Arc<dyn PeerForwarder>>,
     sessions: Mutex<Sessions>,
     version: String,
 }
@@ -94,6 +106,7 @@ impl McpServer {
                 api,
                 tokens,
                 clients: None,
+                forwarder: None,
                 sessions: Mutex::new(Sessions::default()),
                 version: env!("CARGO_PKG_VERSION").into(),
             }),
@@ -105,6 +118,14 @@ impl McpServer {
         Arc::get_mut(&mut self.inner)
             .expect("configure the server before cloning it")
             .clients = Some(clients);
+        self
+    }
+
+    /// Routes tool calls that name a linked environment (`environmentId`) to it.
+    pub fn with_forwarder(mut self, forwarder: Arc<dyn PeerForwarder>) -> Self {
+        Arc::get_mut(&mut self.inner)
+            .expect("configure the server before cloning it")
+            .forwarder = Some(forwarder);
         self
     }
 
@@ -193,7 +214,7 @@ impl Inner {
             Ok(caller) => caller,
             Err(response) => return *response,
         };
-        match method {
+        let mut response = match method {
             Method::POST => self.post(&headers, &body, &caller).await,
             Method::DELETE => self.delete(&headers),
             _ => {
@@ -203,7 +224,19 @@ impl Inner {
                     .insert(header::ALLOW, HeaderValue::from_static("POST, DELETE"));
                 response
             }
+        };
+        // A peer link's use renews its session; the linking side keeps the new end.
+        if let Some(expires_at) = caller
+            .client
+            .as_ref()
+            .and_then(|c| c.link_expires_at.as_deref())
+            && let Ok(value) = HeaderValue::from_str(expires_at)
+        {
+            response
+                .headers_mut()
+                .insert(HeaderName::from_static(LINK_EXPIRES_AT_HEADER), value);
         }
+        response
     }
 
     fn authenticate(&self, headers: &HeaderMap) -> Result<CallerContext, Box<Response>> {
@@ -228,6 +261,17 @@ impl Inner {
             );
             return Err(Box::new(self.unauthorized(headers, token)));
         };
+        caller.links_enabled = self.forwarder.as_ref().is_some_and(|f| f.enabled());
+        // The thread a linked environment makes this request for. A malformed header only
+        // loses the name.
+        if let Some(client) = caller.client.as_mut()
+            && client.linked
+            && let Some(value) = headers
+                .get(SENDER_THREAD_HEADER)
+                .and_then(|v| v.to_str().ok())
+        {
+            client.sender_thread = parse_sender_thread(value);
+        }
         // `T3-Mode-Limit` caps this request's modes. It can only narrow. Upstream reads it for
         // outside clients only; applying it to provider tokens too is a harmless extension.
         if let Some(value) = headers.get(MODE_LIMIT_HEADER) {
@@ -242,6 +286,17 @@ impl Inner {
             };
             caller.limits = caller.limits.narrowed_to(limit);
         }
+        if caller.client.as_ref().is_some_and(|c| c.linked)
+            && !self.clients.as_ref().is_some_and(|c| c.links_enabled())
+        {
+            return Err(Box::new(no_store(json_response(
+                StatusCode::FORBIDDEN,
+                json!({
+                    "error": "linked_environments_off",
+                    "message": "Linked environments is off on this machine. Turn it on in its Settings → Labs.",
+                }),
+            ))));
+        }
         Ok(caller)
     }
 
@@ -249,8 +304,15 @@ impl Inner {
         let offer_oauth = self.clients.is_some() && !looks_like_provider_token(token);
         let mut parts = Vec::new();
         if offer_oauth && let Some(host) = headers.get(header::HOST).and_then(|h| h.to_str().ok()) {
+            let scheme = match headers
+                .get("x-forwarded-proto")
+                .and_then(|h| h.to_str().ok())
+            {
+                Some("https") => "https",
+                _ => "http",
+            };
             parts.push(format!(
-                "resource_metadata=\"http://{host}/.well-known/oauth-protected-resource/mcp\""
+                "resource_metadata=\"{scheme}://{host}/.well-known/oauth-protected-resource/mcp\""
             ));
         }
         if !token.is_empty() {
@@ -457,11 +519,52 @@ impl Inner {
             return rpc_error(id, -32602, format!("Tool '{name}' not found"));
         };
         let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
-        match tool.call(&*self.api, caller, arguments).await {
+        match tool
+            .call(&*self.api, self.forwarder.as_deref(), caller, arguments)
+            .await
+        {
             Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": tool_result(result)}),
             Err(InvalidParams(message)) => rpc_error(id, -32602, message),
         }
     }
+}
+
+/// `T3-Sender-Thread: <environmentId>/<threadId>/<title>`, each part URI-encoded.
+fn parse_sender_thread(value: &str) -> Option<t3_protocol::peer::LinkedSender> {
+    let mut parts = value.trim().split('/');
+    let (environment_id, thread_id, title) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() {
+        return None;
+    }
+    let (environment_id, thread_id) = (percent_decode(environment_id)?, percent_decode(thread_id)?);
+    if environment_id.is_empty() || thread_id.is_empty() {
+        return None;
+    }
+    Some(t3_protocol::peer::LinkedSender {
+        environment_id,
+        thread_id,
+        title: percent_decode(title)?,
+    })
+}
+
+fn percent_decode(part: &str) -> Option<String> {
+    let bytes = part.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = part.get(i + 1..i + 3)?;
+            if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 fn no_store(mut response: Response) -> Response {
@@ -474,6 +577,17 @@ fn no_store(mut response: Response) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sender_threads_are_decoded_from_their_header() {
+        let sender = parse_sender_thread("env%2D1/thr-9/Fix%20the%20%E2%9C%93%2Fbug").unwrap();
+        assert_eq!(sender.environment_id, "env-1");
+        assert_eq!(sender.thread_id, "thr-9");
+        assert_eq!(sender.title, "Fix the ✓/bug");
+        assert!(parse_sender_thread("env/thr").is_none());
+        assert!(parse_sender_thread("env/thr/title/extra").is_none());
+        assert!(parse_sender_thread("env/thr/%ZZ").is_none());
+    }
 
     #[test]
     fn sessions_are_capped_and_the_oldest_goes_first() {

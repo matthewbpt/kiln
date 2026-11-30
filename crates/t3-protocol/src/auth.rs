@@ -369,6 +369,12 @@ pub struct AuthPairingCredentialRequest {
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scopes: Option<Vec<AuthScope>>,
+    /// Mints a code that approves one agent sign-in at this level (`AUTO-…`), or, with
+    /// `purpose: "peer-link"`, links another environment at exactly this level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<crate::peer::McpClientAccess>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<crate::peer::PairingPurpose>,
 }
 
 /// `POST /api/auth/pairing-token` success.
@@ -380,6 +386,11 @@ pub struct AuthPairingCredentialResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     pub expires_at: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<crate::peer::PairingPurpose>,
+    /// Set when the code approves one agent sign-in at this level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<crate::peer::McpClientAccess>,
 }
 
 /// The characters of a pairing code (no 0/1/I/O).

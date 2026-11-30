@@ -96,3 +96,105 @@ async fn a_cli_minted_code_pairs_with_the_running_server_it_finds() {
     let body: Value = response.json().await.unwrap();
     assert_eq!(body["token_type"], "Bearer");
 }
+
+fn t3r(home: &std::path::Path, args: &[&str]) -> (bool, String, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_t3r-server"))
+        .env("T3R_HOME", home)
+        .args(args)
+        .output()
+        .unwrap();
+    (
+        output.status.success(),
+        String::from_utf8(output.stdout).unwrap(),
+        String::from_utf8(output.stderr).unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn environment_link_code_and_link_connect_two_homes() {
+    let b_home = tempfile::tempdir().unwrap();
+    let a_home = tempfile::tempdir().unwrap();
+    let b = support::serve(b_home.path(), |_| {}).await;
+    let url = format!("http://127.0.0.1:{}", b.local_addr().port());
+
+    let b_path = b_home.path().to_path_buf();
+    let (ok, out, err) = tokio::task::spawn_blocking(move || {
+        t3r(
+            &b_path,
+            &[
+                "environment",
+                "link-code",
+                "--access",
+                "auto",
+                "--base-url",
+                "http://127.0.0.1:1",
+            ],
+        )
+    })
+    .await
+    .unwrap();
+    assert!(ok, "{err}");
+    let code = out
+        .lines()
+        .next()
+        .unwrap()
+        .rsplit(": ")
+        .next()
+        .unwrap()
+        .to_owned();
+    assert_eq!(code.len(), 12, "{out}");
+    assert!(out.contains("at auto access"));
+
+    let a_path = a_home.path().to_path_buf();
+    let (url2, code2) = (url.clone(), code.clone());
+    let (ok, out, err) = tokio::task::spawn_blocking(move || {
+        t3r(
+            &a_path,
+            &[
+                "environment",
+                "link",
+                &url2,
+                "--pairing-code",
+                &code2,
+                "--access",
+                "auto",
+            ],
+        )
+    })
+    .await
+    .unwrap();
+    assert!(ok, "{err}");
+    assert!(out.starts_with("Linked to "), "{out}");
+    assert!(out.contains("with auto access."));
+
+    let a_path = a_home.path().to_path_buf();
+    let (ok, out, _) = tokio::task::spawn_blocking(move || t3r(&a_path, &["environment", "list"]))
+        .await
+        .unwrap();
+    assert!(ok);
+    assert!(out.contains("Reachable") && out.contains(" auto "), "{out}");
+
+    // The code was spent; linking with it again says why.
+    let a_path = a_home.path().to_path_buf();
+    let (ok, _, err) = tokio::task::spawn_blocking(move || {
+        t3r(
+            &a_path,
+            &[
+                "environment",
+                "link",
+                &url,
+                "--pairing-code",
+                &code,
+                "--access",
+                "auto",
+            ],
+        )
+    })
+    .await
+    .unwrap();
+    assert!(!ok);
+    assert!(
+        err.contains("That pairing code is unknown, expired, or already used."),
+        "{err}"
+    );
+}

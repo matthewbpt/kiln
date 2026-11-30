@@ -94,7 +94,13 @@ impl OrchestratorApi {
     fn project_json(&self, project: &t3_protocol::orchestration::ProjectShell) -> Value {
         let mut v = serde_json::to_value(project).unwrap_or(Value::Null);
         if let Some(object) = v.as_object_mut() {
-            for key in ["repositoryIdentity", "faviconPath", "projectIcon"] {
+            // `deletedAt` is a required key upstream, null while the project lives.
+            for key in [
+                "repositoryIdentity",
+                "faviconPath",
+                "projectIcon",
+                "deletedAt",
+            ] {
                 object.entry(key).or_insert(Value::Null);
             }
         }
@@ -617,6 +623,8 @@ impl T3Api for OrchestratorApi {
                     attachments: Vec::new(),
                 }
             }),
+            // Work a peer link starts here stays within that link.
+            link_origin: caller.link_origin(),
         };
         let outcome = self
             .orchestrator
@@ -634,6 +642,12 @@ impl T3Api for OrchestratorApi {
         }))
     }
 
+    async fn thread_title(&self, caller: &CallerContext) -> Option<String> {
+        let thread = caller.thread.as_ref()?;
+        let shell = self.shell(&thread.thread_id).await.ok()??;
+        Some(shell.title)
+    }
+
     async fn thread_send(&self, caller: &CallerContext, input: ThreadSendInput) -> ToolResult {
         let projection = self.projection(&input.thread_id).await?;
         assert_target_within_limits(
@@ -644,6 +658,7 @@ impl T3Api for OrchestratorApi {
                 interaction_mode: projection.thread.interaction_mode,
             },
         )?;
+        t3_mcp::fence::assert_same_link(caller, projection.thread.link_origin.as_ref())?;
         let message_id = format!("message:{}", uuid::Uuid::new_v4());
         let command_id = match &input.client_request_id {
             Some(id) => format!("mcp:{}:send:{}", caller.request_namespace, id),

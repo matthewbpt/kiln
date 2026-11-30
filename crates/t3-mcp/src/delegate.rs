@@ -54,7 +54,7 @@ pub(crate) fn refuse_remote_target(
 ) -> Result<(), McpFailure> {
     match target.and_then(|target| target.environment_id.as_deref()) {
         Some(environment) if environment != caller.environment_id.as_str() => Err(
-            McpFailure::capability_denied(crate::tools::LINKED_ENVIRONMENTS_OFF),
+            McpFailure::capability_denied(crate::forward::LINKED_ENVIRONMENTS_OFF),
         ),
         _ => Ok(()),
     }

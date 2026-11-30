@@ -37,9 +37,10 @@ rusqlite.workspace = true
 clap.workspace = true
 qrcode.workspace = true
 serde_urlencoded.workspace = true
+reqwest = { workspace = true, features = ["form", "rustls"] }
+hex.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
 tokio-tungstenite.workspace = true
-reqwest.workspace = true
 jsonschema.workspace = true

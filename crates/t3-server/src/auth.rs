@@ -21,6 +21,7 @@ use t3_protocol::auth::{
     AuthScope, ClientDeviceType, PAIRING_CODE_ALPHABET, PAIRING_CODE_LENGTH, WebSocketTicketUse,
     normalize_pairing_code,
 };
+use t3_protocol::peer::{McpClientAccess, PairingPurpose};
 
 pub const AUTH_DB_FILE: &str = "auth.sqlite";
 /// Pairing codes are one-time and expire after 5 minutes by default.
@@ -39,6 +40,12 @@ const TICKET_KIND: &str = "websocket";
 const BEARER_METHOD: &str = "bearer-access-token";
 /// `subject` of sessions created from pairing codes.
 const ONE_TIME_TOKEN_SUBJECT: &str = "one-time-token";
+/// Pairing codes of this subject family belong to one MCP sign-in purpose and level; a plain
+/// pairing exchange never spends them (`MCP_APPROVAL_SUBJECT_PREFIX`).
+pub(crate) const MCP_APPROVAL_SUBJECT_PREFIX: &str = "mcp-approval:";
+/// `subject` of the sessions MCP clients (outside agents and peer links) sign in with. Such a
+/// session works on `/mcp` only: the HTTP API and WebSocket RPC would bypass its access cap.
+pub(crate) const MCP_CLIENT_SUBJECT: &str = "mcp-client";
 
 #[derive(Debug, thiserror::Error)]
 pub enum AuthError {
@@ -88,6 +95,10 @@ pub struct PairingOptions {
     pub scopes: Option<Vec<AuthScope>>,
     /// `None` means [`DEFAULT_PAIRING_TTL`].
     pub ttl: Option<Duration>,
+    /// Mints a code for one MCP sign-in at this level (scopes follow the level): an app approval
+    /// code `AUTO-…`, or with `purpose` a plain code that links another environment.
+    pub access: Option<McpClientAccess>,
+    pub purpose: Option<PairingPurpose>,
 }
 
 #[derive(Debug, Clone)]
@@ -96,6 +107,8 @@ pub struct PairingCredential {
     pub credential: String,
     pub label: Option<String>,
     pub expires_at: DateTime<Utc>,
+    pub access: Option<McpClientAccess>,
+    pub purpose: Option<PairingPurpose>,
 }
 
 #[derive(Debug, Clone)]
@@ -120,15 +133,22 @@ pub fn issue_pairing_credential(
 }
 
 #[derive(Serialize, Deserialize)]
-struct SessionClaims {
-    v: u8,
-    kind: String,
-    sid: String,
-    sub: String,
-    scopes: Vec<AuthScope>,
-    method: String,
-    iat: i64,
-    exp: i64,
+pub(crate) struct SessionClaims {
+    pub v: u8,
+    pub kind: String,
+    pub sid: String,
+    pub sub: String,
+    pub scopes: Vec<AuthScope>,
+    pub method: String,
+    /// Runtime-mode ceiling of an MCP client session: the access it was approved for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtc: Option<String>,
+    /// A peer link's session: the session row holds its deadline, not the token, since using the
+    /// link renews it and its token is never reissued.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plk: Option<u8>,
+    pub iat: i64,
+    pub exp: i64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -144,7 +164,7 @@ struct TicketClaims {
 
 /// The auth database. Cheap to open; all access is serialized through one connection.
 pub struct AuthStore {
-    db: Mutex<Connection>,
+    pub(crate) db: Mutex<Connection>,
     secret: Vec<u8>,
 }
 
@@ -183,6 +203,14 @@ impl AuthStore {
                revoked_at INTEGER
              );",
         )?;
+        add_column_if_missing(&db, "sessions", "runtime_mode_ceiling", "TEXT")?;
+        add_column_if_missing(&db, "sessions", "peer_link", "INTEGER NOT NULL DEFAULT 0")?;
+        add_column_if_missing(
+            &db,
+            "pairing_links",
+            "subject",
+            "TEXT NOT NULL DEFAULT 'one-time-token'",
+        )?;
         let secret = get_or_create_secret(&db, SIGNING_SECRET_NAME)?;
         Ok(AuthStore {
             db: Mutex::new(db),
@@ -194,24 +222,44 @@ impl AuthStore {
         &self,
         options: PairingOptions,
     ) -> Result<PairingCredential, AuthError> {
-        let scopes = options
-            .scopes
-            .unwrap_or_else(|| AuthScope::STANDARD.to_vec());
+        let (scopes, subject) = match (options.access, options.purpose) {
+            (Some(access), Some(PairingPurpose::PeerLink)) => (
+                access.scopes().to_vec(),
+                format!("{MCP_APPROVAL_SUBJECT_PREFIX}peer-link:{}", access.as_str()),
+            ),
+            (Some(access), None) => (
+                access.scopes().to_vec(),
+                format!("{MCP_APPROVAL_SUBJECT_PREFIX}{}", access.as_str()),
+            ),
+            // A purpose needs the level it binds the code to.
+            (None, Some(_)) => return Err(AuthError::InvalidRequest("invalid_scope")),
+            (None, None) => (
+                options
+                    .scopes
+                    .unwrap_or_else(|| AuthScope::STANDARD.to_vec()),
+                ONE_TIME_TOKEN_SUBJECT.to_owned(),
+            ),
+        };
         if scopes.is_empty() || scopes.iter().any(|s| !s.is_grantable()) {
             return Err(AuthError::InvalidRequest("invalid_scope"));
         }
         let now = Utc::now();
         let expires_at = now + options.ttl.unwrap_or(DEFAULT_PAIRING_TTL);
         let id = uuid::Uuid::new_v4().to_string();
-        let credential = random_pairing_code();
+        let token = random_pairing_code();
+        let credential = match (options.access, options.purpose) {
+            (Some(access), None) => format!("{}-{token}", access.approval_code_prefix()),
+            _ => token,
+        };
         self.db.lock().unwrap().execute(
-            "INSERT INTO pairing_links (id, credential, label, scopes, created_at, expires_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO pairing_links (id, credential, label, scopes, subject, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 id,
                 credential,
                 options.label,
                 serde_json::to_string(&scopes).unwrap(),
+                subject,
                 now.timestamp_millis(),
                 expires_at.timestamp_millis(),
             ],
@@ -221,6 +269,8 @@ impl AuthStore {
             credential,
             label: options.label,
             expires_at,
+            access: options.access,
+            purpose: options.purpose,
         })
     }
 
@@ -240,7 +290,7 @@ impl AuthStore {
             .query_row(
                 "SELECT id, scopes FROM pairing_links
                  WHERE credential = ?1 AND consumed_at IS NULL AND revoked_at IS NULL
-                   AND expires_at > ?2",
+                   AND expires_at > ?2 AND subject NOT LIKE 'mcp-approval:%'",
                 params![code, now.timestamp_millis()],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
@@ -297,6 +347,8 @@ impl AuthStore {
             sub: session.subject.clone(),
             scopes: session.scopes.clone(),
             method: BEARER_METHOD.into(),
+            rtc: None,
+            plk: None,
             iat: now.timestamp_millis(),
             exp: session.expires_at.timestamp_millis(),
         };
@@ -309,7 +361,10 @@ impl AuthStore {
     /// Verifies a bearer access token and that its session is still live.
     pub fn authenticate_access_token(&self, token: &str) -> Result<Session, AuthError> {
         let claims: SessionClaims = self.verify(token)?;
-        if claims.kind != SESSION_KIND || claims.method != BEARER_METHOD {
+        if claims.kind != SESSION_KIND
+            || claims.method != BEARER_METHOD
+            || claims.sub == MCP_CLIENT_SUBJECT
+        {
             return Err(AuthError::InvalidCredential);
         }
         self.live_session(&claims.sid)
@@ -349,7 +404,7 @@ impl AuthStore {
         self.live_session(&claims.sid)
     }
 
-    fn live_session(&self, id: &str) -> Result<Session, AuthError> {
+    pub(crate) fn live_session(&self, id: &str) -> Result<Session, AuthError> {
         let now = Utc::now().timestamp_millis();
         let row: Option<(String, String, i64)> = self
             .db
@@ -378,7 +433,7 @@ impl AuthStore {
         Hmac::<Sha256>::new_from_slice(&self.secret).expect("HMAC takes any key length")
     }
 
-    fn sign<T: Serialize>(&self, claims: &T) -> String {
+    pub(crate) fn sign<T: Serialize>(&self, claims: &T) -> String {
         let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims).unwrap());
         let mut mac = self.mac();
         mac.update(payload.as_bytes());
@@ -387,7 +442,7 @@ impl AuthStore {
     }
 
     /// Checks the signature and expiry of a signed token and decodes its claims.
-    fn verify<T: for<'de> Deserialize<'de>>(&self, token: &str) -> Result<T, AuthError> {
+    pub(crate) fn verify<T: for<'de> Deserialize<'de>>(&self, token: &str) -> Result<T, AuthError> {
         let (payload, signature) = token
             .trim()
             .split_once('.')
@@ -405,11 +460,38 @@ impl AuthStore {
         let value: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(|_| AuthError::InvalidCredential)?;
         let exp = value["exp"].as_i64().ok_or(AuthError::InvalidCredential)?;
-        if exp <= Utc::now().timestamp_millis() {
+        // A peer link's session renews while used, so its row holds the deadline.
+        let row_holds_deadline = value["plk"].as_i64() == Some(1);
+        if !row_holds_deadline && exp <= Utc::now().timestamp_millis() {
             return Err(AuthError::InvalidCredential);
         }
         serde_json::from_value(value).map_err(|_| AuthError::InvalidCredential)
     }
+}
+
+fn add_column_if_missing(
+    db: &Connection,
+    table: &str,
+    column: &str,
+    definition: &str,
+) -> rusqlite::Result<()> {
+    let exists = db
+        .prepare(&format!("PRAGMA table_info({table})"))?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .filter_map(Result::ok)
+        .any(|name| name == column);
+    if !exists {
+        db.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+/// A named signing secret kept beside the session key, created on first use.
+pub(crate) fn named_secret(db: &Mutex<Connection>, name: &str) -> Result<Vec<u8>, AuthError> {
+    get_or_create_secret(&db.lock().unwrap(), name)
 }
 
 fn get_or_create_secret(db: &Connection, name: &str) -> Result<Vec<u8>, AuthError> {

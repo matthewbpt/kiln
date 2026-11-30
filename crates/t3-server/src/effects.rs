@@ -391,7 +391,7 @@ impl OrchestratorEffects {
             .unwrap_or_else(NativeThread::start_new);
         let mcp = orchestrator.inner.mcp_endpoint.get().map(|endpoint| {
             orchestrator.inner.mcp_tokens.revoke_thread(&thread.id);
-            let issued = orchestrator.inner.mcp_tokens.issue(t3_mcp::TokenGrant::new(
+            let mut grant = t3_mcp::TokenGrant::new(
                 orchestrator.environment_id(),
                 t3_mcp::ThreadCaller {
                     thread_id: thread.id.clone(),
@@ -402,7 +402,12 @@ impl OrchestratorEffects {
                     runtime_mode: thread.runtime_mode,
                     interaction_mode: thread.interaction_mode,
                 },
-            ));
+            );
+            // An agent in a thread a peer link started stays within that link's fence.
+            if let Some(origin) = &thread.link_origin {
+                grant = grant.with_link_origin(origin.clone());
+            }
+            let issued = orchestrator.inner.mcp_tokens.issue(grant);
             McpServerConfig {
                 endpoint: endpoint.clone(),
                 authorization_header: issued.authorization_header,

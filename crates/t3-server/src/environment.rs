@@ -74,7 +74,19 @@ pub fn descriptor(
             connection_probe: Some(true),
             // No DPoP yet, so no `accessTokenRenewal`: mobile pairs with bearer tokens.
             access_token_renewal: None,
-            other: Default::default(),
+            // Peer links (docs/reference/mcp-and-peers.md §3): another environment links to this
+            // one only when it enforces a linked agent's limits and keeps its work within the link.
+            other: [
+                "peerLinks",
+                "mcpModeLimitHeader",
+                "linkFence",
+                "linkThreadStream",
+                "mcpApprovalCodes",
+                "peerLinkPairingCodes",
+            ]
+            .into_iter()
+            .map(|flag| (flag.to_owned(), serde_json::Value::Bool(true)))
+            .collect(),
         },
     }
 }
