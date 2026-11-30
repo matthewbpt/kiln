@@ -207,11 +207,11 @@ impl Orchestrator {
         }
     }
 
-    fn workspace_root_of(&self, project_id: &str) -> Result<String, DispatchError> {
+    async fn workspace_root_of(&self, project_id: &str) -> Result<String, DispatchError> {
+        let id: t3_protocol::ids::ProjectId = project_id.into();
         Ok(self
-            .inner
-            .store
-            .project(&project_id.into())?
+            .blocking(move |store| store.project(&id))
+            .await?
             .map(|p| p.workspace_root)
             .unwrap_or_default())
     }
@@ -278,7 +278,7 @@ impl Orchestrator {
             let parent = self.projection(&parent_id).await;
             let child = self.projection(thread_id).await;
             if let (Ok(Some(parent)), Ok(Some(child))) = (parent, child) {
-                let caps = self.caps_of(&parent);
+                let caps = self.caps_of(&parent).await;
                 match t3_domain::child_settled(&parent, &child, &caps, self.now(), &mut UuidIds) {
                     Ok(plan) if !plan.events.is_empty() || !plan.effects.is_empty() => {
                         if let Err(error) =
@@ -298,7 +298,7 @@ impl Orchestrator {
         let Ok(Some(thread)) = self.projection(thread_id).await else {
             return;
         };
-        let caps = self.caps_of(&thread);
+        let caps = self.caps_of(&thread).await;
         let wakes: Vec<_> = thread
             .runs
             .iter()
@@ -328,9 +328,10 @@ impl Orchestrator {
     }
 
     /// The domain context for a thread as it stands.
-    fn caps_of(&self, projection: &ThreadProjection) -> Caps {
+    async fn caps_of(&self, projection: &ThreadProjection) -> Caps {
         let root = self
             .workspace_root_of(projection.thread.project_id.as_str())
+            .await
             .unwrap_or_default();
         self.caps(
             &projection.thread.id,
@@ -447,7 +448,7 @@ impl Orchestrator {
         let caps = self.caps(
             &thread_id,
             &instance_id,
-            self.workspace_root_of(&project_id)?,
+            self.workspace_root_of(&project_id).await?,
         );
         let plan = t3_domain::decide(
             &command,
@@ -496,7 +497,8 @@ impl Orchestrator {
         let caps = self.caps(
             thread_id,
             projection.thread.provider_instance_id.as_str(),
-            self.workspace_root_of(projection.thread.project_id.as_str())?,
+            self.workspace_root_of(projection.thread.project_id.as_str())
+                .await?,
         );
         let plan = t3_domain::ingest(&input, &projection, &caps, self.now(), &mut UuidIds)
             .map_err(|rejection| DispatchError::Rejected(rejection.to_string()))?;
