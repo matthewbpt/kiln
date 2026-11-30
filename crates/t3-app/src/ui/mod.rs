@@ -2,6 +2,7 @@
 //! backend; the submodules render its parts (sidebar, thread view, composer,
 //! command palette) as `impl Workspace` blocks.
 
+mod branch_picker;
 mod composer;
 mod diff_panel;
 mod draft;
@@ -124,6 +125,7 @@ pub struct Workspace {
     terminal_height: Pixels,
     terminal_command: Option<(String, Vec<String>)>,
     palette: Option<palette::PaletteState>,
+    branch_picker: Option<branch_picker::BranchPickerState>,
     settings_open: bool,
     settings_rename: Option<settings::RenameState>,
     settings_link: Option<settings::LinkForm>,
@@ -210,6 +212,7 @@ impl Workspace {
             terminal_height: terminal_dock::default_height(),
             terminal_command: None,
             palette: None,
+            branch_picker: None,
             settings_open: false,
             settings_rename: None,
             settings_link: None,
@@ -480,6 +483,8 @@ impl Workspace {
             cx.notify();
         } else if self.settings_open {
             self.close_settings(window, cx);
+        } else if self.branch_picker.is_some() {
+            self.close_branch_picker(window, cx);
         } else if self.palette.is_some() {
             self.close_palette(window, cx);
         } else {
@@ -622,6 +627,9 @@ impl Render for Workspace {
             })
             .when(self.palette.is_some(), |d| {
                 d.child(self.render_palette(window, cx))
+            })
+            .when(self.branch_picker.is_some(), |d| {
+                d.child(self.render_branch_picker(window, cx))
             })
             .when(self.add_environment.is_some(), |d| {
                 d.child(self.render_add_environment(window, cx))

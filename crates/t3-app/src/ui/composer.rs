@@ -93,6 +93,8 @@ impl Workspace {
         };
 
         let card = div()
+            .id("composer-card")
+            .test_support()
             .flex()
             .flex_col()
             .w_full()
@@ -125,11 +127,14 @@ impl Workspace {
                     .child(primary),
             );
 
+        // Full width, so the card fills the page up to its maximum: a parent that centres its
+        // children would otherwise shrink the whole composer to the width of its contents.
         div()
             .flex()
             .flex_col()
             .flex_none()
             .items_center()
+            .w_full()
             .gap_2()
             .px_6()
             .pb_4()

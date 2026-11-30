@@ -179,6 +179,11 @@ impl Workspace {
     }
 
     fn move_palette_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        // The base-branch picker shares the palette's up / down keys.
+        if self.branch_picker.is_some() {
+            self.move_branch_selection(delta, cx);
+            return;
+        }
         let (_, ranked) = self.palette_results(cx);
         let Some(palette) = &mut self.palette else {
             return;
