@@ -94,6 +94,21 @@ async fn snapshots_over_http_match_the_ts_schemas_and_the_socket() {
     let (status, full) = get(&harness, &token, &path, Some("2")).await;
     assert_eq!(status, 200);
     assert_eq!(full["projection"]["thread"]["id"], thread.as_str());
+
+    // The export is the thread's visible timeline, in order, under the schema's envelope.
+    let path = format!("/api/orchestration/threads/{thread}/transcript");
+    let (status, transcript) = get(&harness, &token, &path, Some("2")).await;
+    assert_eq!(status, 200, "{transcript}");
+    let errors: Vec<_> = http_schema_validator("OrchestrationV2ThreadTranscript")
+        .iter_errors(&transcript)
+        .map(|e| e.to_string())
+        .collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(transcript["threadId"], thread.as_str());
+    assert_eq!(transcript["title"], "Work");
+    assert_eq!(transcript["updatedAt"], full["projection"]["updatedAt"]);
+    assert_eq!(transcript["items"], full["projection"]["visibleTurnItems"]);
+    assert!(!transcript["items"].as_array().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -124,4 +139,23 @@ async fn the_routes_demand_a_credential_the_scope_and_protocol_2() {
     assert_eq!(status, 404);
     assert_eq!(body["_tag"], "EnvironmentResourceNotFoundError");
     assert_eq!(body["reason"], "thread_not_found");
+
+    let (status, body) = get(
+        &harness,
+        &token,
+        "/api/orchestration/threads/nope/transcript",
+        Some("2"),
+    )
+    .await;
+    assert_eq!(status, 404);
+    assert_eq!(body["_tag"], "EnvironmentResourceNotFoundError");
+    assert_eq!(body["reason"], "thread_not_found");
+    let (status, _) = get(
+        &harness,
+        &token,
+        "/api/orchestration/threads/nope/transcript",
+        None,
+    )
+    .await;
+    assert_eq!(status, 400);
 }
