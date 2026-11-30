@@ -215,9 +215,13 @@ impl Workspace {
         else {
             return;
         };
-        let hint = shortcut_label(&number.to_string());
+        let choices = self.state.new_thread_choices();
         let items = self.state.new_thread_palette_items(&shortcut_label);
-        if let Some(item) = items.into_iter().find(|i| i.hint == hint) {
+        let picked = choices
+            .iter()
+            .zip(items)
+            .find(|(choice, _)| choice.number == Some(number));
+        if let Some((_, item)) = picked {
             cx.stop_propagation();
             self.run_palette_target(item.target, window, cx);
         }

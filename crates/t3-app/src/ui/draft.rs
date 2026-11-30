@@ -13,7 +13,7 @@ use super::Workspace;
 use super::composer::runtime_mode_button;
 use super::sidebar::TITLEBAR_HEIGHT;
 use super::thread_view::CONTENT_MAX_WIDTH;
-use crate::model::{DraftTarget, EnvironmentId, WorkspaceMode};
+use crate::model::{EnvironmentId, WorkspaceMode};
 use crate::theme::ActiveTokens as _;
 
 impl Workspace {
@@ -31,13 +31,6 @@ impl Workspace {
     pub(super) fn pick_draft_workspace(&mut self, mode: WorkspaceMode, cx: &mut Context<Self>) {
         self.state.set_draft_workspace(mode);
         cx.notify();
-    }
-
-    /// "or start without a project": the same machine's "No project".
-    pub(super) fn draft_without_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(environment) = self.state.no_project_target() {
-            self.start_draft_for(DraftTarget::NoProject(environment), window, cx);
-        }
     }
 
     pub(super) fn render_draft_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -248,7 +241,7 @@ impl Workspace {
                             .cursor_pointer()
                             .hover(|s| s.text_color(tokens.foreground))
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.draft_without_project(window, cx)
+                                this.start_no_project_draft(window, cx)
                             }))
                             .child("or start without a project")
                             .into_any_element()

@@ -382,6 +382,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.start_no_project_draft(window, cx);
+    }
+
+    /// A draft with no project, on the current machine (else this computer).
+    pub(crate) fn start_no_project_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(environment) = self.state.no_project_target() {
             self.start_draft_for(DraftTarget::NoProject(environment), window, cx);
         }
@@ -404,12 +409,12 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let command = self.state.start_draft(target);
-        self.state_changed_by_new_thread(command, window, cx);
+        self.show_new_thread(command, window, cx);
     }
 
     /// Shows whatever new-thread draft or thread the state is on now (after `start_draft`, or an
     /// "add project" that opened an existing project).
-    pub(crate) fn state_changed_by_new_thread(
+    pub(crate) fn show_new_thread(
         &mut self,
         command: Option<Command>,
         window: &mut Window,

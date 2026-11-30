@@ -369,11 +369,6 @@ impl AppState {
         self.refs_command()
     }
 
-    /// Closes the new-thread page without sending anything.
-    pub fn discard_draft(&mut self) {
-        self.new_draft = None;
-    }
-
     fn refs_command(&self) -> Option<Command> {
         let draft = self.new_draft.as_ref()?;
         let project = self.project(draft.project_id.as_ref()?)?;
@@ -469,7 +464,7 @@ impl AppState {
     }
 
     /// The project's most recently used worktree: where "Previous worktree" goes.
-    pub fn previous_worktree(&self) -> Option<(String, Option<String>)> {
+    fn previous_worktree(&self) -> Option<(String, Option<String>)> {
         let project = self.new_draft.as_ref()?.project_id.as_ref()?;
         self.threads
             .values()
@@ -685,7 +680,6 @@ impl AppState {
             runtime_mode: draft.runtime_mode,
             workspace,
         };
-        self.remember_model();
         Some(command)
     }
 

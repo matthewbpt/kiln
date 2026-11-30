@@ -182,7 +182,7 @@ impl Workspace {
         match self.state.add_project(environment_id, path) {
             Ok(AddProject::Existing { command }) => {
                 self.add_project = None;
-                self.state_changed_by_new_thread(command, window, cx);
+                self.show_new_thread(command, window, cx);
             }
             Ok(AddProject::Creating(command)) => {
                 self.notice = None;

@@ -679,10 +679,6 @@ fn losing_the_machine_or_project_drops_the_draft() {
     let mut s = drafting();
     s.apply(Update::EnvironmentRemoved(EnvironmentId::new("local")));
     assert!(!s.is_drafting());
-
-    let mut s = drafting();
-    s.discard_draft();
-    assert!(!s.is_drafting());
 }
 
 #[test]
