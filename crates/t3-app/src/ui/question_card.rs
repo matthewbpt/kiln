@@ -21,7 +21,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Entity<InputState> {
         let key = (request.clone(), question.id.clone());
-        if let Some(input) = self.question_inputs.get(&key) {
+        if let Some((input, _)) = self.question_inputs.get(&key) {
             return input.clone();
         }
         let placeholder = if question.options.is_empty() {
@@ -43,8 +43,8 @@ impl Workspace {
                 }
             },
         );
-        self._subscriptions.push(subscription);
-        self.question_inputs.insert(key, input.clone());
+        self.question_inputs
+            .insert(key, (input.clone(), subscription));
         input
     }
 
@@ -65,6 +65,9 @@ impl Workspace {
             return None;
         };
         let ready = self.state.question_ready(request_id);
+        // Inputs of answered or dismissed questions are not needed any more.
+        self.question_inputs
+            .retain(|(request, _), _| request == request_id);
 
         let mut body = div()
             .id("question-body")

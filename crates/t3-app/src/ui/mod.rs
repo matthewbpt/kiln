@@ -105,7 +105,7 @@ pub struct Workspace {
     diff_rows: diff_panel::DiffRows,
     diff_scroll: UniformListScrollHandle,
     terminals: HashMap<ThreadId, ThreadTerminals>,
-    question_inputs: HashMap<(RequestId, String), Entity<InputState>>,
+    question_inputs: HashMap<(RequestId, String), (Entity<InputState>, Subscription)>,
     terminal_height: Pixels,
     terminal_command: Option<(String, Vec<String>)>,
     palette: Option<palette::PaletteState>,

@@ -12,7 +12,9 @@ use gpui_kit::*;
 use super::sidebar::TITLEBAR_HEIGHT;
 use super::thread_view::mono_font;
 use super::{ToggleDiff, Workspace};
-use crate::model::diff::{DiffRow, DiffScope, DiffState, FileDiff, FileStatus, LineKind, flatten};
+use crate::model::diff::{
+    DiffRow, DiffScope, DiffState, FileDiff, FileStatus, LineKind, ParsedDiff, flatten,
+};
 use crate::theme::{ActiveTokens as _, Tokens};
 
 pub(crate) const MIN_DIFF_WIDTH: f32 = 320.;
@@ -22,7 +24,7 @@ const ROW_HEIGHT: f32 = 22.;
 /// What the panel scrolls over: the parsed files and their flattened rows.
 #[derive(Default, Clone)]
 pub(crate) struct DiffRows {
-    pub files: Rc<Vec<FileDiff>>,
+    pub diff: std::sync::Arc<ParsedDiff>,
     pub rows: Rc<Vec<DiffRow>>,
 }
 
@@ -142,7 +144,7 @@ impl Workspace {
                 let rows = flatten(&parsed.files, &collapsed);
                 let count = rows.len();
                 self.diff_rows = DiffRows {
-                    files: Rc::new(parsed.files.clone()),
+                    diff: parsed.clone(),
                     rows: Rc::new(rows),
                 };
                 let list = uniform_list(
@@ -154,7 +156,7 @@ impl Workspace {
                         range
                             .filter_map(|ix| {
                                 let row = data.rows.get(ix)?;
-                                Some(render_row(ix, row, &data.files, &tokens, cx))
+                                Some(render_row(ix, row, &data.diff.files, &tokens, cx))
                             })
                             .collect::<Vec<_>>()
                     }),

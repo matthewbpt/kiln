@@ -316,7 +316,7 @@ impl DiffScope {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DiffState {
     Loading,
-    Loaded(ParsedDiff),
+    Loaded(std::sync::Arc<ParsedDiff>),
     Failed(String),
 }
 
@@ -377,7 +377,7 @@ impl DiffPanelState {
     /// The server's answer. `Ok` is the diff text.
     pub fn finish(&mut self, thread: &ThreadId, scope: DiffScope, result: Result<String, String>) {
         let state = match result {
-            Ok(text) => DiffState::Loaded(parse(&text)),
+            Ok(text) => DiffState::Loaded(std::sync::Arc::new(parse(&text))),
             Err(message) => DiffState::Failed(message),
         };
         self.results.insert((thread.clone(), scope), state);
