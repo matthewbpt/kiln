@@ -162,7 +162,12 @@ pub struct ApplyOutcome {
 pub enum TerminalTarget {
     /// On this machine, in `cwd`.
     Local { cwd: String },
-    /// The thread's environment is remote (needs the terminal RPCs) or the thread is unknown.
+    /// On the thread's remote environment's server, over the terminal RPCs.
+    Remote {
+        environment_id: EnvironmentId,
+        cwd: String,
+    },
+    /// The thread is unknown.
     Unsupported,
 }
 
@@ -481,7 +486,7 @@ impl AppState {
     }
 
     /// Where a terminal for `id` runs: the thread's worktree, else its project's workspace
-    /// root, and only for threads in the local environment.
+    /// root. In this machine's environment that is a local PTY; in any other, the server's.
     pub fn terminal_target(&self, id: &ThreadId) -> TerminalTarget {
         let Some(thread) = self.threads.get(id) else {
             return TerminalTarget::Unsupported;
@@ -493,14 +498,17 @@ impl AppState {
             .environments
             .iter()
             .any(|e| e.id == project.environment_id && e.kind == EnvironmentKind::Local);
-        if !local {
-            return TerminalTarget::Unsupported;
-        }
-        TerminalTarget::Local {
-            cwd: thread
-                .worktree_path
-                .clone()
-                .unwrap_or_else(|| project.workspace_root.clone()),
+        let cwd = thread
+            .worktree_path
+            .clone()
+            .unwrap_or_else(|| project.workspace_root.clone());
+        if local {
+            TerminalTarget::Local { cwd }
+        } else {
+            TerminalTarget::Remote {
+                environment_id: project.environment_id.clone(),
+                cwd,
+            }
         }
     }
 

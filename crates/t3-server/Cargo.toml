@@ -39,6 +39,8 @@ clap.workspace = true
 qrcode.workspace = true
 serde_urlencoded.workspace = true
 reqwest = { workspace = true, features = ["form", "rustls"] }
+portable-pty.workspace = true
+libc.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -6,7 +6,10 @@
 use std::time::Duration;
 
 pub mod fake_provider;
+pub mod oracle;
 pub mod rpc;
+
+pub use rpc::Rpc;
 
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};

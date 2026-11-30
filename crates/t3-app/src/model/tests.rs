@@ -662,11 +662,11 @@ fn terminals_open_in_the_threads_worktree_else_the_project_root_and_only_locally
             cwd: "/wt/a1".into()
         }
     );
-    // Remote environments need the terminal RPCs, which the client doesn't speak yet.
-    assert_eq!(
+    // Remote environments run their terminals on their own server.
+    assert!(matches!(
         s.terminal_target(&ThreadId::new("r1")),
-        TerminalTarget::Unsupported
-    );
+        TerminalTarget::Remote { .. }
+    ));
     assert_eq!(
         s.terminal_target(&ThreadId::new("nope")),
         TerminalTarget::Unsupported

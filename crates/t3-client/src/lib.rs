@@ -13,6 +13,7 @@
 //! - [`supervisor`]: the one retry owner per environment; observable
 //!   [`supervisor::ConnectionState`].
 //! - [`shell`] / [`thread`] / [`reducer`]: the projections and how stream items are applied.
+//! - [`terminal`]: typed helpers for the server-side terminal methods.
 //! - [`environment`]: one environment's client (connection + shell + thread subscriptions +
 //!   mutations); [`registry`]: all environments, keyed by environment id.
 //!
@@ -50,5 +51,6 @@ pub mod session;
 pub mod shell;
 mod subscription;
 pub mod supervisor;
+pub mod terminal;
 pub mod thread;
 pub mod ws;

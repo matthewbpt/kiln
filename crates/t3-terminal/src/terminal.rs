@@ -27,6 +27,19 @@ pub enum TerminalEvent {
     Exited(ExitStatus),
 }
 
+/// Bytes a [remote](Terminal::remote) terminal wants delivered to its process.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Input {
+    /// What the user typed, pasted or dropped.
+    Typed(Vec<u8>),
+    /// The terminal's own answer to a query the program sent (device status, attributes).
+    /// Every renderer of a shared process answers, so the receiver decides whose to pass on.
+    Reply(Vec<u8>),
+}
+
+/// Receives the [`Input`] of a remote terminal.
+pub type InputReceiver = async_channel::Receiver<Input>;
+
 /// A cell position in the viewport (what the user sees), 0-based.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Point {
@@ -60,6 +73,8 @@ pub struct Terminal {
     title: String,
     cwd: Option<String>,
     pty: Option<Pty>,
+    /// Where input goes when the process is not ours (see [`Terminal::remote`]).
+    sink: Option<async_channel::Sender<Input>>,
     exit: Option<ExitStatus>,
 }
 
@@ -83,8 +98,19 @@ impl Terminal {
             title: String::new(),
             cwd: None,
             pty: None,
+            sink: None,
             exit: None,
         })
+    }
+
+    /// A terminal for a process that runs elsewhere (a server-side PTY): feed it the process's
+    /// output with [`Self::feed`], and forward what arrives on the receiver. Mark its end with
+    /// [`Self::handle`] and an [`Output::Exited`].
+    pub fn remote(size: Size, theme: Theme) -> Result<(Self, InputReceiver)> {
+        let mut term = Self::new(size, theme)?;
+        let (sink, input) = async_channel::unbounded();
+        term.sink = Some(sink);
+        Ok((term, input))
     }
 
     /// Spawn a program in a new PTY. Drain the receiver (from any thread or
@@ -117,10 +143,25 @@ impl Terminal {
 
     /// Write raw bytes to the child (no-op when headless or exited).
     pub fn write(&self, bytes: &[u8]) {
-        if self.exit.is_none()
-            && let Some(pty) = &self.pty
-        {
+        if self.exit.is_some() || bytes.is_empty() {
+            return;
+        }
+        if let Some(pty) = &self.pty {
             pty.write(bytes);
+        } else if let Some(sink) = &self.sink {
+            let _ = sink.try_send(Input::Typed(bytes.to_vec()));
+        }
+    }
+
+    /// Answer a query the program sent.
+    fn reply(&self, bytes: &[u8]) {
+        if self.exit.is_some() || bytes.is_empty() {
+            return;
+        }
+        if let Some(sink) = &self.sink {
+            let _ = sink.try_send(Input::Reply(bytes.to_vec()));
+        } else {
+            self.write(bytes);
         }
     }
 
@@ -167,7 +208,7 @@ impl Terminal {
                 }
                 VtEvent::Bell => out.push(TerminalEvent::Bell),
                 // Query replies (DA, DSR, ...) go straight back to the program.
-                VtEvent::PtyWrite(reply) => self.write(&reply),
+                VtEvent::PtyWrite(reply) => self.reply(&reply),
                 _ => {}
             }
         }

@@ -134,3 +134,104 @@ async fn a_bad_code_reports_an_error_and_adds_nothing() {
     .await;
     assert!(error.is_some_and(|e| e.contains("not a pairing link")));
 }
+
+/// The screen of `term` as text, one line per row.
+fn screen(term: &mut t3_terminal::Terminal) -> String {
+    term.snapshot()
+        .rows
+        .iter()
+        .map(|row| {
+            row.cells
+                .iter()
+                .map(|c| {
+                    if c.text.is_empty() {
+                        " "
+                    } else {
+                        c.text.as_str()
+                    }
+                })
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[tokio::test]
+async fn a_remote_terminal_streams_a_servers_shell_into_the_vt_and_takes_input() {
+    use t3_app::backend::TerminalRequest;
+    use t3_app::terminal::remote::{RemoteCommand, apply};
+
+    let home = tempfile::tempdir().unwrap();
+    let launched = launch(
+        tokio::runtime::Handle::current(),
+        LaunchOptions::new(home.path().to_path_buf()),
+    )
+    .await
+    .unwrap();
+    let rx = launched.backend.subscribe();
+    rx.recv().await.unwrap();
+
+    let remote_home = tempfile::tempdir().unwrap();
+    let mut options = ServerOptions::new(remote_home.path().to_path_buf());
+    options.host = "127.0.0.1".into();
+    options.port = 0;
+    options.label = Some("Build box".into());
+    let app = App::open(options).unwrap();
+    let registry = app.default_registry();
+    let remote = app.serve(registry).await.unwrap();
+    let code = issue_pairing_credential(remote_home.path(), PairingOptions::default())
+        .unwrap()
+        .credential;
+    launched.backend.execute(Command::AddEnvironment {
+        target: remote.local_addr().to_string(),
+        code: Some(code),
+    });
+    let build_box = next(&rx, |u| connected(u, "Build box")).await;
+
+    let cwd = tempfile::tempdir().unwrap();
+    let link = launched
+        .backend
+        .open_terminal(TerminalRequest {
+            environment_id: build_box.id.clone(),
+            thread_id: ThreadId::new("thread-1"),
+            terminal_id: "term-1".into(),
+            cwd: cwd.path().canonicalize().unwrap().display().to_string(),
+            cols: 80,
+            rows: 24,
+        })
+        .expect("the environment is known");
+
+    // The pane's side: a VT fed from the stream, input forwarded back.
+    let (mut term, _input) = t3_terminal::Terminal::remote(
+        t3_terminal::Size { cols: 80, rows: 24 },
+        t3_terminal::Theme::default(),
+    )
+    .unwrap();
+    link.commands
+        .send(RemoteCommand::Write(b"printf 'mark-%s\\n' er\n".to_vec()))
+        .await
+        .unwrap();
+    let wait = async {
+        loop {
+            let event = link.events.recv().await.expect("stream open");
+            apply(&mut term, &event);
+            // The echo of the command line also says "mark-", only the output says "mark-er".
+            if screen(&mut term)
+                .lines()
+                .any(|line| line.trim() == "mark-er")
+            {
+                return;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), wait)
+        .await
+        .unwrap_or_else(|_| panic!("the output never reached the VT:\n{}", screen(&mut term)));
+
+    // Closing the tab stops the server-side shell.
+    link.commands.send(RemoteCommand::Close).await.unwrap();
+    remote.shutdown().await;
+    launched.shutdown().await;
+}

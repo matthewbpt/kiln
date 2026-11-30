@@ -177,6 +177,11 @@ impl EnvironmentClient {
             .filter(|session| !session.is_closed())
     }
 
+    /// The terminal methods on the current session, if one is ready.
+    pub fn terminals(&self) -> Option<crate::terminal::TerminalClient> {
+        self.session().map(crate::terminal::TerminalClient::new)
+    }
+
     /// Retry now (leaves backoff and `AuthFailed`).
     pub fn wake(&self) {
         self.supervisor.wake();

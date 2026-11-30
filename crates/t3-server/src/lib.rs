@@ -27,6 +27,7 @@ pub mod rpc;
 pub mod runtime_state;
 mod session;
 mod sessions;
+pub mod terminal;
 mod vcs_rpc;
 mod workspace;
 
@@ -112,6 +113,7 @@ pub(crate) struct ServerState {
     pub heartbeat_interval: Duration,
     pub shutdown: watch::Receiver<bool>,
     pub orchestrator: Orchestrator,
+    pub terminals: terminal::TerminalManager,
 }
 
 /// A server that has loaded its home directory but is not listening yet.
@@ -164,6 +166,7 @@ impl App {
             heartbeat_interval: options.heartbeat_interval,
             shutdown: shutdown_rx,
             orchestrator,
+            terminals: terminal::TerminalManager::new(terminal::ManagerOptions::default()),
         };
         let state = Arc::new(state);
         let peer = Arc::new(
@@ -197,6 +200,7 @@ impl App {
         self.peer.register(&mut registry);
         workspace::register(&mut registry, &self.state.orchestrator);
         vcs_rpc::register(&mut registry, &self.state.orchestrator);
+        terminal::register(&mut registry, &self.state.terminals);
         registry
     }
 
@@ -276,6 +280,7 @@ impl App {
             task,
             workers,
             orchestrator,
+            terminals: self.state.terminals.clone(),
         })
     }
 }
@@ -286,6 +291,7 @@ pub struct RunningServer {
     task: tokio::task::JoinHandle<()>,
     workers: Vec<tokio::task::JoinHandle<()>>,
     orchestrator: Orchestrator,
+    terminals: terminal::TerminalManager,
 }
 
 impl RunningServer {
@@ -300,6 +306,7 @@ impl RunningServer {
         for worker in self.workers {
             let _ = worker.await;
         }
+        self.terminals.shutdown();
         for (thread_id, session) in self.orchestrator.inner.sessions.drain() {
             self.orchestrator
                 .record_session_end(

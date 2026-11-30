@@ -8,4 +8,5 @@ pub mod peer;
 pub mod rpc;
 pub mod serde_util;
 pub mod server_config;
+pub mod terminal;
 pub mod time;

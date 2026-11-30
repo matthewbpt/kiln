@@ -54,6 +54,12 @@ async fn retrying_a_launch_sends_the_first_message_the_earlier_attempt_never_dis
     again["threadId"] = json!(thread);
     let third = rpc.ok("orchestration.launchThread", again).await;
     assert_eq!(third["projection"]["messages"].as_array().unwrap().len(), 1);
+    // Wait for the one turn to start (the effect worker is async), then make sure no second
+    // one follows.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while fake.turns().is_empty() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(fake.turns().len(), 1);
 }

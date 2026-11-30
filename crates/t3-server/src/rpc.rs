@@ -48,6 +48,9 @@ pub type RpcResult<T> = Result<T, RpcError>;
 #[derive(Debug, Clone)]
 pub struct RpcContext {
     pub session: Arc<Session>,
+    /// The WebSocket this request arrived on. Unique per connection, so a handler can tell two
+    /// clients of one auth session apart (T3's `metadata.client.id`).
+    pub connection_id: u64,
 }
 
 pub(crate) enum Invocation {

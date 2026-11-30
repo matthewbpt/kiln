@@ -16,15 +16,18 @@ use t3_client::environment::{EnvironmentClient, ThreadSubscription};
 use t3_client::pairing::{ClientIdentity, PairingTarget};
 use t3_client::registry::EnvironmentRegistry;
 use t3_client::shell::ShellState;
+use t3_client::terminal::{LaunchOptions, TerminalClientError, TerminalRef};
 use t3_protocol::ids as wire_ids;
+use t3_protocol::terminal::TerminalAttachStreamEvent as TerminalEvent;
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 
-use crate::backend::Backend;
+use crate::backend::{Backend, TerminalRequest};
 use crate::model::{
     Catalog, Command, Environment, EnvironmentId, EnvironmentKind, ItemId, ItemKind, Project,
     ProjectId, Snapshot, ThreadId, ThreadShell, TranscriptItem, Update,
 };
+use crate::terminal::remote::{RemoteCommand, RemoteLink};
 
 /// Label of the embedded server's environment.
 pub const LOCAL_LABEL: &str = "Local";
@@ -638,6 +641,94 @@ impl Backend for ClientBackend {
         self.shared.selection.lock().unwrap().wanted = thread;
         self.shared.ensure_subscription();
     }
+
+    fn open_terminal(&self, request: TerminalRequest) -> Option<RemoteLink> {
+        let client = self.shared.registry.get(request.environment_id.as_str())?;
+        let (event_tx, events) = async_channel::unbounded();
+        let (commands, command_rx) = async_channel::unbounded();
+        self.shared
+            .handle
+            .spawn(run_terminal(client, request, event_tx, command_rx));
+        Some(RemoteLink { events, commands })
+    }
+}
+
+/// Serves one remote terminal: attaches to the server's terminal and forwards events to the pane
+/// and the pane's input back. Re-attaches after a reconnect; ends when the pane goes away (the
+/// terminal keeps running on the server) or closes the terminal.
+async fn run_terminal(
+    client: Arc<EnvironmentClient>,
+    request: TerminalRequest,
+    events: async_channel::Sender<TerminalEvent>,
+    commands: async_channel::Receiver<RemoteCommand>,
+) {
+    let terminal = TerminalRef::new(request.thread_id.as_str(), request.terminal_id.clone());
+    let mut size = (request.cols, request.rows);
+    let mut resume = false;
+    let failure = |message: String| TerminalEvent::Error {
+        thread_id: terminal.thread_id.clone(),
+        terminal_id: terminal.terminal_id.clone(),
+        sequence: None,
+        message,
+    };
+    loop {
+        let Some(terminals) = client.terminals() else {
+            // Not connected: wait for the supervisor to bring a session back.
+            tokio::select! {
+                () = tokio::time::sleep(std::time::Duration::from_millis(300)) => continue,
+                command = commands.recv() => match command {
+                    Ok(RemoteCommand::Resize { cols, rows }) => { size = (cols, rows); continue }
+                    Ok(RemoteCommand::Close) | Err(_) => return,
+                    Ok(_) => continue,
+                },
+            }
+        };
+        let mut options = LaunchOptions::in_dir(request.cwd.clone()).size(size.0, size.1);
+        options.resume = resume;
+        options.max_history_bytes = Some(512 * 1024);
+        let mut stream = terminals.attach(&terminal, &options);
+        resume = true;
+        loop {
+            tokio::select! {
+                item = stream.next() => match item {
+                    Some(Ok(event)) => {
+                        if events.send(event).await.is_err() {
+                            return;
+                        }
+                    }
+                    Some(Err(TerminalClientError::Terminal(error))) => {
+                        let _ = events.send(failure(error.to_string())).await;
+                        return;
+                    }
+                    // The session dropped or the stream ended: attach again on the next one.
+                    Some(Err(_)) | None => break,
+                },
+                command = commands.recv() => match command {
+                    Ok(RemoteCommand::Write(bytes)) => {
+                        if let Err(error) = terminals.write_bytes(&terminal, &bytes, false).await {
+                            tracing::warn!(%error, "terminal input was refused");
+                        }
+                    }
+                    Ok(RemoteCommand::Reply(bytes)) => {
+                        let _ = terminals.write_bytes(&terminal, &bytes, true).await;
+                    }
+                    Ok(RemoteCommand::Resize { cols, rows }) => {
+                        size = (cols, rows);
+                        if let Err(error) = terminals.resize(&terminal, cols, rows).await {
+                            tracing::warn!(%error, "terminal resize was refused");
+                        }
+                    }
+                    Ok(RemoteCommand::Close) => {
+                        let _ = terminals.close(&terminal).await;
+                        return;
+                    }
+                    // The pane is gone; the terminal lives on.
+                    Err(_) => return,
+                },
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
 }
 
 /// Lets the UI and the launcher share one backend.
@@ -652,6 +743,10 @@ impl Backend for Arc<ClientBackend> {
 
     fn select_thread(&self, thread: Option<ThreadId>) {
         (**self).select_thread(thread)
+    }
+
+    fn open_terminal(&self, request: TerminalRequest) -> Option<RemoteLink> {
+        (**self).open_terminal(request)
     }
 }
 
