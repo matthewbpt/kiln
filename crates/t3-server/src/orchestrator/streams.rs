@@ -55,14 +55,19 @@ impl Tail {
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     let after = self.last;
-                    let events = self
+                    match self
                         .orchestrator
                         .blocking(move |store| store.read_events_after(after, None, None))
                         .await
-                        .unwrap_or_default();
-                    if let Some(last) = events.last() {
-                        self.last = last.sequence;
-                        return Some(events);
+                    {
+                        Ok(events) => {
+                            if let Some(last) = events.last() {
+                                self.last = last.sequence;
+                                return Some(events);
+                            }
+                        }
+                        // `last` stays put, so the next lag (or the next batch) re-reads the gap.
+                        Err(error) => tracing::warn!(%error, "re-reading a lagged stream failed"),
                     }
                 }
                 Err(broadcast::error::RecvError::Closed) => return None,

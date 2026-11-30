@@ -135,13 +135,13 @@ impl EventMapper {
             }
             body => {
                 let message = match body {
-                    TurnItemBody::AssistantMessage(m) => Some(self.assistant_message(
+                    TurnItemBody::AssistantMessage(m) => self.assistant_message(
                         known,
                         m.message_id.as_str(),
                         &m.text,
                         m.streaming,
                         now,
-                    )),
+                    ),
                     _ => None,
                 };
                 vec![ProviderInput::ItemUpdated {
@@ -160,7 +160,7 @@ impl EventMapper {
         text: &str,
         streaming: bool,
         now: Timestamp,
-    ) -> ConversationMessage {
+    ) -> Option<ConversationMessage> {
         let created = item.started_at.unwrap_or(now);
         serde_json::from_value(json!({
             "createdBy": "agent",
@@ -176,7 +176,8 @@ impl EventMapper {
             "createdAt": created,
             "updatedAt": now,
         }))
-        .expect("an assistant message decodes")
+        .map_err(|error| tracing::warn!(%error, "an assistant message did not decode"))
+        .ok()
     }
 
     fn request(

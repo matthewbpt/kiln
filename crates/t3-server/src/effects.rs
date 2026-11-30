@@ -80,7 +80,16 @@ impl EffectWorker {
         match outcome {
             Ok(()) => {
                 let record = record.clone();
-                let _ = tokio::task::spawn_blocking(move || store.succeed_effect(&record)).await;
+                let id = record.effect_id.clone();
+                match tokio::task::spawn_blocking(move || store.succeed_effect(&record)).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => {
+                        tracing::error!(effect = %id, %error, "marking an effect done failed")
+                    }
+                    Err(error) => {
+                        tracing::error!(effect = %id, %error, "marking an effect done panicked")
+                    }
+                }
             }
             Err(error) => {
                 tracing::warn!(effect = %record.effect_id, attempt = record.attempt_count, %error, "effect failed");
@@ -225,7 +234,7 @@ impl EffectHandler for OrchestratorEffects {
                 .map_err(text)
             }
             Effect::CheckpointCapture { run_id, scope_id } => {
-                self.capture(thread_id, &run_id, &scope_id).await
+                self.capture(thread_id, &run_id, &scope_id, false).await
             }
             Effect::ThreadTitleGenerate { kind } => {
                 self.title(thread_id, &record.effect_id, kind).await
@@ -234,13 +243,22 @@ impl EffectHandler for OrchestratorEffects {
     }
 
     async fn exhausted(&self, record: &EffectRecord, error: &str) {
-        let Ok(Effect::ProviderTurnStart { run_id }) =
-            serde_json::from_value::<Effect>(record.payload.clone())
-        else {
-            return;
-        };
-        // The run never reached its provider: end it, or the thread's queue stalls.
-        self.fail_run(&record.thread_id, run_id, error).await;
+        match serde_json::from_value::<Effect>(record.payload.clone()) {
+            // The run never reached its provider: end it, or the thread's queue stalls.
+            Ok(Effect::ProviderTurnStart { run_id }) => {
+                self.fail_run(&record.thread_id, run_id, error).await
+            }
+            // The domain starts the next queued run once a checkpoint lands, so land a failed one.
+            Ok(Effect::CheckpointCapture { run_id, scope_id }) => {
+                if let Err(landing) = self
+                    .capture(&record.thread_id, &run_id, &scope_id, true)
+                    .await
+                {
+                    tracing::error!(thread = %record.thread_id, %landing, "could not land an error checkpoint");
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -586,6 +604,7 @@ impl OrchestratorEffects {
         thread_id: &ThreadId,
         run_id: &RunId,
         scope_id: &t3_protocol::ids::CheckpointScopeId,
+        give_up: bool,
     ) -> Result<(), String> {
         let orchestrator = &self.orchestrator;
         let projection = orchestrator
@@ -611,31 +630,37 @@ impl OrchestratorEffects {
         let baseline =
             t3_git::checkpoint::checkpoint_ref(scope_id.as_str(), ordinal.saturating_sub(1) as u32);
         let cwd = PathBuf::from(&scope.cwd);
-        let work = async {
-            t3_git::checkpoint::capture_checkpoint(&cwd, &reference).await?;
-            // The baseline may be missing (no repository at the time); then there is no diff.
-            let files = t3_git::checkpoint::diff_checkpoints(&cwd, &baseline, &reference)
-                .await
-                .map(|diff| {
-                    diff.files
-                        .into_iter()
-                        .map(|f| CheckpointFileSummary {
-                            kind: if f.previous_path.is_some() {
-                                "renamed"
-                            } else {
-                                "modified"
-                            }
-                            .to_owned(),
-                            path: f.path,
-                            additions: f.additions,
-                            deletions: f.deletions,
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            Ok::<_, t3_git::GitError>(files)
+        let captured = if give_up {
+            Ok(Err(t3_git::GitError::Invalid(
+                "capture gave up after repeated failures".into(),
+            )))
+        } else {
+            let work = async {
+                t3_git::checkpoint::capture_checkpoint(&cwd, &reference).await?;
+                // The baseline may be missing (no repository at the time); then there is no diff.
+                let files = t3_git::checkpoint::diff_checkpoints(&cwd, &baseline, &reference)
+                    .await
+                    .map(|diff| {
+                        diff.files
+                            .into_iter()
+                            .map(|f| CheckpointFileSummary {
+                                kind: if f.previous_path.is_some() {
+                                    "renamed"
+                                } else {
+                                    "modified"
+                                }
+                                .to_owned(),
+                                path: f.path,
+                                additions: f.additions,
+                                deletions: f.deletions,
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                Ok::<_, t3_git::GitError>(files)
+            };
+            tokio::time::timeout(Duration::from_secs(60), work).await
         };
-        let captured = tokio::time::timeout(Duration::from_secs(60), work).await;
         let (status, files) = match captured {
             Ok(Ok(files)) => (CheckpointStatus::Ready, files),
             Ok(Err(error)) => {

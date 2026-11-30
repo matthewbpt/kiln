@@ -31,7 +31,101 @@ fn project_json(shell: &ProjectShell, deleted_at: Option<&str>) -> Value {
     value
 }
 
+/// A field of a shell as it serialises, if set.
+fn value_of(shell: &ProjectShell, field: &str) -> Option<Value> {
+    serde_json::to_value(shell)
+        .ok()
+        .and_then(|v| v.get(field).cloned())
+        .filter(|v| !v.is_null())
+}
+
 impl Orchestrator {
+    async fn ensure_directory(&self, root: &str, create: bool) -> Result<(), String> {
+        let path = std::path::PathBuf::from(root);
+        let shown = root.to_owned();
+        tokio::task::spawn_blocking(move || {
+            if path.is_dir() {
+                Ok(())
+            } else if create {
+                std::fs::create_dir_all(&path).map_err(|e| format!("Could not create {shown}: {e}"))
+            } else {
+                Err(format!("Workspace root {shown} is not a directory."))
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
+    /// One live project per workspace root.
+    async fn require_workspace_available(&self, root: &str, own: &ProjectId) -> Result<(), String> {
+        let owner = self
+            .blocking(|store| store.projects())
+            .await
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|p| p.workspace_root == root && &p.id != own);
+        match owner {
+            Some(owner) => Err(format!(
+                "Active project '{}' already exists for workspace root '{root}'.",
+                owner.id
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// A project's threads go with it.
+    async fn delete_threads_of(&self, project: &ProjectId, command_id: &str) -> Result<(), String> {
+        let snapshot = self
+            .blocking(|store| store.shell_snapshot())
+            .await
+            .map_err(|e| e.to_string())?;
+        for thread in snapshot
+            .threads
+            .iter()
+            .chain(snapshot.archived_threads.iter())
+            .filter(|t| &t.project_id == project)
+        {
+            let delete: t3_protocol::orchestration::Command = serde_json::from_value(json!({
+                "type": "thread.delete",
+                "commandId": format!("{command_id}:delete-thread:{}", thread.id),
+                "threadId": thread.id,
+            }))
+            .map_err(|e| e.to_string())?;
+            self.dispatch(delete).await.map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// The project that owns `root`, or a new one: what "open this folder" means.
+    pub(crate) async fn bootstrap_project(
+        &self,
+        command_id: &str,
+        project_id: &str,
+        title: &str,
+        root: &str,
+    ) -> Result<(ProjectShell, bool), ProjectError> {
+        let fail = |message: String| error(command_id, message);
+        let wanted = root.to_owned();
+        if let Some(existing) = self
+            .blocking(|store| store.projects())
+            .await
+            .map_err(|e| fail(e.to_string()))?
+            .into_iter()
+            .find(|p| p.workspace_root == wanted)
+        {
+            return Ok((existing, false));
+        }
+        let created = self
+            .mutate_project(json!({
+                "type": "project.create", "commandId": command_id, "projectId": project_id,
+                "title": title, "workspaceRoot": root,
+            }))
+            .await?;
+        let shell: ProjectShell =
+            serde_json::from_value(created).map_err(|e| fail(format!("Invalid project: {e}")))?;
+        Ok((shell, true))
+    }
+
     /// Applies a `ProjectMutation` and returns the resulting `Project`.
     pub async fn mutate_project(&self, mutation: Value) -> Result<Value, ProjectError> {
         let command_id = mutation["commandId"]
@@ -70,10 +164,16 @@ impl Orchestrator {
             .map_err(internal)?;
         let before = existing.clone();
         if replayed.is_some() {
-            return match (existing, kind.as_str()) {
-                (Some(shell), _) => Ok(project_json(&shell, None)),
-                (None, _) => Ok(Value::Null),
-            };
+            // The answer to a delete is the project as it was deleted.
+            let lookup = id.clone();
+            let known = self
+                .blocking(move |store| store.project_including_deleted(&lookup))
+                .await
+                .map_err(internal)?;
+            return Ok(match known {
+                Some((shell, deleted_at)) => project_json(&shell, deleted_at.as_deref()),
+                None => Value::Null,
+            });
         }
         let now = self.now();
         let stamp = now.to_string();
@@ -89,15 +189,15 @@ impl Orchestrator {
                 if root.is_empty() {
                     return Err(fail("workspaceRoot is required.".into()));
                 }
-                let path = std::path::Path::new(root);
-                if !path.is_dir() {
-                    if mutation["createWorkspaceRootIfMissing"] == json!(true) {
-                        std::fs::create_dir_all(path)
-                            .map_err(|e| fail(format!("Could not create {root}: {e}")))?;
-                    } else {
-                        return Err(fail(format!("Workspace root {root} is not a directory.")));
-                    }
-                }
+                self.ensure_directory(
+                    root,
+                    mutation["createWorkspaceRootIfMissing"] == json!(true),
+                )
+                .await
+                .map_err(&fail)?;
+                self.require_workspace_available(root, &id)
+                    .await
+                    .map_err(&fail)?;
                 let shell: ProjectShell = serde_json::from_value(json!({
                     "id": project_id,
                     "title": mutation["title"],
@@ -114,6 +214,11 @@ impl Orchestrator {
                 let Some(shell) = existing else {
                     return Err(fail(format!("Project {project_id} was not found.")));
                 };
+                if let Some(root) = mutation["workspaceRoot"].as_str() {
+                    self.require_workspace_available(root, &id)
+                        .await
+                        .map_err(&fail)?;
+                }
                 let mut value = serde_json::to_value(&shell).unwrap_or(Value::Null);
                 let object = value.as_object_mut().expect("a project is an object");
                 for key in [
@@ -144,7 +249,10 @@ impl Orchestrator {
                 }
                 for (flag, field) in [("pinned", "pinnedAt"), ("archived", "archivedAt")] {
                     if let Some(on) = mutation[flag].as_bool() {
-                        object.insert(field.into(), if on { json!(stamp) } else { Value::Null });
+                        // Repeating a pin or archive keeps the original time.
+                        let kept = value_of(&shell, field);
+                        let at = kept.unwrap_or_else(|| json!(stamp));
+                        object.insert(field.into(), if on { at } else { Value::Null });
                     }
                 }
                 object.insert("updatedAt".into(), json!(stamp));
@@ -156,6 +264,9 @@ impl Orchestrator {
                 if existing.is_none() {
                     return Err(fail(format!("Project {project_id} was not found.")));
                 }
+                self.delete_threads_of(&id, &command_id)
+                    .await
+                    .map_err(&fail)?;
                 ProjectEventBody::Deleted {
                     deleted_at: stamp.clone(),
                 }

@@ -210,6 +210,8 @@ impl App {
             .inner
             .mcp_endpoint
             .set(t3_mcp::mcp_endpoint(addr));
+        // Settled before the first request can start a run for recovery to interrupt.
+        effects::recover(&orchestrator).await;
         let mcp = t3_mcp::McpServer::new(
             std::sync::Arc::new(crate::mcp_api::OrchestratorApi::new(orchestrator.clone())),
             orchestrator.mcp_tokens().clone(),
@@ -229,8 +231,6 @@ impl App {
                 tracing::error!(%error, "server stopped");
             }
         });
-        // Anything a previous run left half done is settled before new work starts.
-        effects::recover(&orchestrator).await;
         let workers = effects::spawn_workers(
             &orchestrator,
             self.state.shutdown.clone(),

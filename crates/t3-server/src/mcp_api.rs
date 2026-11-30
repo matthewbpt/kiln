@@ -207,7 +207,7 @@ fn failure(error: impl std::fmt::Display) -> McpFailure {
 fn page<T: Clone>(items: &[T], cursor: Option<u64>, limit: Option<u64>) -> (Vec<T>, Value) {
     let start = cursor.unwrap_or(0) as usize;
     let limit = limit.unwrap_or(50).clamp(1, 100) as usize;
-    let end = (start + limit).min(items.len());
+    let end = start.saturating_add(limit).min(items.len());
     let slice = items.get(start..end).unwrap_or_default().to_vec();
     let next = (end < items.len()).then(|| json!(end));
     (slice, next.unwrap_or(Value::Null))
@@ -407,7 +407,7 @@ impl T3Api for OrchestratorApi {
             let (text, truncated, next_offset) = match full {
                 Some(full) => {
                     let chars: Vec<char> = full.chars().collect();
-                    let end = (offset + max_chars).min(chars.len());
+                    let end = offset.saturating_add(max_chars).min(chars.len());
                     let slice: String = chars.get(offset..end).unwrap_or_default().iter().collect();
                     let more = end < chars.len();
                     (

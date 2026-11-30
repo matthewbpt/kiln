@@ -212,7 +212,8 @@ impl Orchestrator {
     pub(crate) async fn commit(&self, commit: Commit) -> Result<Committed, DispatchError> {
         let this = self.clone();
         let committed = tokio::task::spawn_blocking(move || {
-            let _lane = this.inner.lane.lock().unwrap();
+            // A panic elsewhere under the lane must not wedge every later commit.
+            let _lane = this.inner.lane.lock().unwrap_or_else(|e| e.into_inner());
             let committed = this.inner.store.commit(commit)?;
             if !committed.replayed && !committed.events.is_empty() {
                 // Nobody listening is fine.
@@ -419,12 +420,10 @@ impl Orchestrator {
         };
         if projection.is_none() && command.command_type() == "thread.create" {
             if self.inner.providers.get(&instance_id).is_none() {
-                return self
-                    .reject(
-                        &receipt,
-                        format!("Provider instance {instance_id} is not available."),
-                    )
-                    .await;
+                // Not recorded: the client may retry once the instance exists.
+                return Err(DispatchError::Rejected(format!(
+                    "Provider instance {instance_id} is not available."
+                )));
             }
             let id: t3_protocol::ids::ProjectId = project_id.as_str().into();
             if self
@@ -432,9 +431,9 @@ impl Orchestrator {
                 .await?
                 .is_none()
             {
-                return self
-                    .reject(&receipt, format!("Project {project_id} was not found."))
-                    .await;
+                return Err(DispatchError::Rejected(format!(
+                    "Project {project_id} was not found."
+                )));
             }
         }
         let caps = self.caps(
