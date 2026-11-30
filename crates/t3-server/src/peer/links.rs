@@ -729,7 +729,8 @@ impl PeerLinks {
         if peer.label != link.label {
             self.store.set_label(environment_id, &peer.label);
         }
-        let serves_threads = peer.capabilities.other.get("linkThreadStream") == Some(&Value::Bool(true));
+        let serves_threads =
+            peer.capabilities.other.get("linkThreadStream") == Some(&Value::Bool(true));
         Ok(ResolvedPeerLink {
             link: PeerLink {
                 label: peer.label,

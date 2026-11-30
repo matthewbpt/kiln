@@ -1022,3 +1022,37 @@ id, retries once on `404`, and parses JSON or SSE `data:` lines.
 - [ ] Thread links: `t3-thread://v2/<env>/<thread>` in Markdown form.
 - [ ] Wire shapes in camelCase, from the schemas in `packages/contracts/src/orchestratorMcp.ts`.
       Optional fields are **omitted**, not `null`, unless the schema says `NullOr`.
+
+**PEER1 notes (peer links as built).**
+
+- **Receiving.** `t3-server/src/oauth/` serves `/.well-known/oauth-*`, `/oauth/mcp/{register,authorize,
+  approval,decision,token,revoke}` and a minimal `/connect-agent` page. Literal replies were captured
+  from `t3 serve` 0.1.13 and are asserted in `tests/oauth.rs`: token and revoke take **form** bodies
+  (JSON gets `415 Unsupported content-type: application/json`), register/decision take JSON, redirects
+  are `302`, decision problems are `400 {"_tag":"AuthMcpApprovalError","message"}`. `client_id` is
+  `base64url({"v":1,"n":name,"r":[uris],"p":1?}).<hmac>`.
+- **Sessions.** `mcp-client` sessions (30 days) live in `auth.sqlite` (`sessions.runtime_mode_ceiling`,
+  `peer_link`); token claims carry `rtc` (access) and `plk:1`. A peer link's token has no deadline of
+  its own: the row does, and every use moves it back to 30 days when a day short (`T3-Link-Expires-At`).
+  Such sessions are refused by the HTTP API and the WebSocket.
+- **Link codes.** A plain pairing code (standard scopes) links at any level its scopes cover. `POST
+  /api/auth/pairing-token {access, purpose:"peer-link"}` or `t3r-server environment link-code` mints a
+  code bound to one level (subject `mcp-approval:peer-link:<access>`); `{access}` alone mints an app
+  approval code `AUTO-…`, which may never link. Real `t3 environment link` accepts our codes.
+- **Fencing.** `CallerContext.link_origin()` is the stamp for threads a link starts; `t3_mcp::fence`
+  has `assert_same_link` / `assert_not_linked`. `OrchestratorApi` stamps `thread.create`, checks
+  `thread_send`, and gives provider tokens the thread's `linkOrigin`. Any new tool that changes a
+  thread or the environment must call these (or use `Access::WritesEnvironment`).
+- **Linking.** `t3-server/src/peer/`: `PeerLinks` (probe, register→decision→token, list, unlink with
+  revoke, resolve), `LinkStore` (`peer-links.sqlite` + `secrets/peer-link-<hex>`, mode 0600),
+  `PeerMcpClient` (a `t3_mcp::PeerForwarder`), `PeerThreadRelay` (`peerLinks.subscribeThread`,
+  `.threadHistoryPage`, `.threadItem`) and the `peerLinks.{list,names,link,unlink}` RPCs. Forwarding
+  rules live in `t3-mcp/src/forward.rs`. `reqwest` has no TLS feature yet: only http (loopback,
+  tailnet) peers work; https peers need a TLS feature on the workspace `reqwest`.
+- **Not built:** the `t3_environment_link` card and `peerLinks.answerRequest`, `peerLinks.pairClient`/
+  `pairLink`, `POST /api/peer-link/client-pairing`, remote `delegate_task` (§3.7) and its follower,
+  `linkOrigin` inheritance by delegated children, `/api/links/thread/history` data (orchestrator has
+  no history paging; the route answers 500 `thread_read_failed`).
+- **Oracle tests** (`tests/oracle_peers.rs`, `#[ignore]`) run both directions against `t3 serve`. They
+  found one wire bug of ours: `t3_project_list` omitted the required `deletedAt`. A forwarded answer
+  must fit the tool's `outputSchema` or the linking T3 refuses it; `tests/peers.rs` validates ours.

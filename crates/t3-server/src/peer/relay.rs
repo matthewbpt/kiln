@@ -63,14 +63,20 @@ impl ThreadReadError {
             // An address that stopped serving the route, as after a downgrade there.
             (404, _) => error(
                 "incompatible",
-                format!("{label} runs a T3 Code version that does not share its threads over a link. Update it to read its threads from here."),
+                format!(
+                    "{label} runs a T3 Code version that does not share its threads over a link. Update it to read its threads from here."
+                ),
             ),
             (401 | 403, code) => error(
                 "rejected",
                 if code == Some("linked_environments_off") {
-                    format!("{label} has Linked environments turned off. Turn it on in its Settings → Labs.")
+                    format!(
+                        "{label} has Linked environments turned off. Turn it on in its Settings → Labs."
+                    )
                 } else {
-                    format!("{label} refused the read. Its link may have been revoked there; link it again.")
+                    format!(
+                        "{label} refused the read. Its link may have been revoked there; link it again."
+                    )
                 },
             ),
             _ => ThreadReadError::unreachable(label),
@@ -113,7 +119,11 @@ impl PeerThreadRelay {
             .links
             .get(environment_id)
             .map_err(|_| {
-                read_error("unreachable", None, "This environment could not read its links.".into())
+                read_error(
+                    "unreachable",
+                    None,
+                    "This environment could not read its links.".into(),
+                )
             })?
             .ok_or_else(|| {
                 read_error(
@@ -154,7 +164,8 @@ impl PeerThreadRelay {
             Ok(Ok(response)) => response,
             _ => {
                 let failure = ThreadReadError::unreachable(&label);
-                self.links.record_outcome(environment_id, Some(&failure.message));
+                self.links
+                    .record_outcome(environment_id, Some(&failure.message));
                 return Err(failure);
             }
         };
@@ -250,49 +261,59 @@ impl PeerThreadRelay {
             Start(Arc<PeerThreadRelay>, String, String),
             Open(Opened, String, Vec<Value>),
         }
-        stream::unfold(State::Start(self, environment_id, thread_id), |state| async move {
-            let mut state = state;
-            loop {
-                match state {
-                    State::Closed => return None,
-                    State::Start(relay, environment_id, thread_id) => {
-                        match relay
-                            .open(&environment_id, &thread_id, PEER_LINK_THREAD_STREAM_ROUTE, &[])
-                            .await
-                        {
-                            Ok(opened) => state = State::Open(opened, String::new(), Vec::new()),
-                            Err(error) => return Some((Err(error), State::Closed)),
-                        }
-                    }
-                    State::Open(mut opened, mut buffer, mut ready) => {
-                        if let Some(item) = ready.pop() {
-                            return Some((Ok(item), State::Open(opened, buffer, ready)));
-                        }
-                        let chunk = tokio::time::timeout(
-                            SILENT_STREAM_TIMEOUT,
-                            opened.response.chunk(),
-                        )
-                        .await;
-                        match chunk {
-                            Ok(Ok(Some(bytes))) => {
-                                buffer.push_str(&String::from_utf8_lossy(&bytes));
-                                let mut items = drain_events(&mut buffer);
-                                items.reverse();
-                                ready = items;
-                                state = State::Open(opened, buffer, ready);
+        stream::unfold(
+            State::Start(self, environment_id, thread_id),
+            |state| async move {
+                let mut state = state;
+                loop {
+                    match state {
+                        State::Closed => return None,
+                        State::Start(relay, environment_id, thread_id) => {
+                            match relay
+                                .open(
+                                    &environment_id,
+                                    &thread_id,
+                                    PEER_LINK_THREAD_STREAM_ROUTE,
+                                    &[],
+                                )
+                                .await
+                            {
+                                Ok(opened) => {
+                                    state = State::Open(opened, String::new(), Vec::new())
+                                }
+                                Err(error) => return Some((Err(error), State::Closed)),
                             }
-                            // The peer closed the stream, or it fell silent.
-                            _ => {
-                                return Some((
-                                    Err(ThreadReadError::unreachable(&opened.label)),
-                                    State::Closed,
-                                ));
+                        }
+                        State::Open(mut opened, mut buffer, mut ready) => {
+                            if let Some(item) = ready.pop() {
+                                return Some((Ok(item), State::Open(opened, buffer, ready)));
+                            }
+                            let chunk = tokio::time::timeout(
+                                SILENT_STREAM_TIMEOUT,
+                                opened.response.chunk(),
+                            )
+                            .await;
+                            match chunk {
+                                Ok(Ok(Some(bytes))) => {
+                                    buffer.push_str(&String::from_utf8_lossy(&bytes));
+                                    let mut items = drain_events(&mut buffer);
+                                    items.reverse();
+                                    ready = items;
+                                    state = State::Open(opened, buffer, ready);
+                                }
+                                // The peer closed the stream, or it fell silent.
+                                _ => {
+                                    return Some((
+                                        Err(ThreadReadError::unreachable(&opened.label)),
+                                        State::Closed,
+                                    ));
+                                }
                             }
                         }
                     }
                 }
-            }
-        })
+            },
+        )
         .boxed()
     }
 }
@@ -328,8 +349,14 @@ mod tests {
     #[test]
     fn events_are_cut_at_blank_lines_and_heartbeats_are_skipped() {
         let mut buffer = ": ping\n\ndata: {\"kind\":\"synchronized\"}\n\ndata: {\"kind\":\"unknown-event\"}\n\ndata: {\"kind\":\"sna".to_owned();
-        assert_eq!(drain_events(&mut buffer), vec![json!({"kind": "synchronized"})]);
-        assert_eq!(buffer, "data: {\"kind\":\"sna", "a partial event waits for the rest");
+        assert_eq!(
+            drain_events(&mut buffer),
+            vec![json!({"kind": "synchronized"})]
+        );
+        assert_eq!(
+            buffer, "data: {\"kind\":\"sna",
+            "a partial event waits for the rest"
+        );
         buffer.push_str("pshot\"}\n\n");
         assert_eq!(drain_events(&mut buffer), vec![json!({"kind": "snapshot"})]);
     }
@@ -337,10 +364,22 @@ mod tests {
     #[test]
     fn refusals_are_named_like_upstream() {
         let e = ThreadReadError::from_status(404, Some("thread_not_found"), "Mac");
-        assert_eq!((e.reason, e.message.as_str()), ("thread_not_found", "That thread is no longer on Mac."));
-        assert_eq!(ThreadReadError::from_status(404, None, "Mac").reason, "incompatible");
+        assert_eq!(
+            (e.reason, e.message.as_str()),
+            ("thread_not_found", "That thread is no longer on Mac.")
+        );
+        assert_eq!(
+            ThreadReadError::from_status(404, None, "Mac").reason,
+            "incompatible"
+        );
         let off = ThreadReadError::from_status(403, Some("linked_environments_off"), "Mac");
-        assert_eq!(off.message, "Mac has Linked environments turned off. Turn it on in its Settings → Labs.");
-        assert_eq!(ThreadReadError::from_status(500, None, "Mac").reason, "unreachable");
+        assert_eq!(
+            off.message,
+            "Mac has Linked environments turned off. Turn it on in its Settings → Labs."
+        );
+        assert_eq!(
+            ThreadReadError::from_status(500, None, "Mac").reason,
+            "unreachable"
+        );
     }
 }

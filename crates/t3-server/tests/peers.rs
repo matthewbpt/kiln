@@ -767,14 +767,20 @@ async fn a_client_of_ours_watches_a_linked_environments_thread_through_the_relay
     // The stream: B's own thread subscription, relayed. Snapshot first.
     let stream = a
         .rpc
-        .subscribe("peerLinks.subscribeThread", json!({"environmentId": b_env, "threadId": thread}))
+        .subscribe(
+            "peerLinks.subscribeThread",
+            json!({"environmentId": b_env, "threadId": thread}),
+        )
         .await;
     let first = a.rpc.next(stream).await;
     assert_eq!(first["kind"], "snapshot");
     assert_eq!(first["projection"]["thread"]["title"], "B thread");
 
     // One item in full.
-    let item_id = first["projection"]["turnItems"][0]["id"].as_str().unwrap().to_owned();
+    let item_id = first["projection"]["turnItems"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let item = a
         .rpc
         .ok(
@@ -796,7 +802,13 @@ async fn a_client_of_ours_watches_a_linked_environments_thread_through_the_relay
     let error = &gone["cause"][0]["error"];
     assert_eq!(error["_tag"], "PeerLinkThreadReadError");
     assert_eq!(error["reason"], "thread_not_found");
-    assert_eq!(error["message"], format!("That thread is no longer on {}.", linked["label"].as_str().unwrap()));
+    assert_eq!(
+        error["message"],
+        format!(
+            "That thread is no longer on {}.",
+            linked["label"].as_str().unwrap()
+        )
+    );
     let unlinked = a
         .rpc
         .call(
