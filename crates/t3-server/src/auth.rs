@@ -39,7 +39,7 @@ const TICKET_KIND: &str = "websocket";
 /// `method` of the only session kind this server issues.
 const BEARER_METHOD: &str = "bearer-access-token";
 /// `subject` of sessions created from pairing codes.
-const ONE_TIME_TOKEN_SUBJECT: &str = "one-time-token";
+pub(crate) const ONE_TIME_TOKEN_SUBJECT: &str = "one-time-token";
 /// Pairing codes of this subject family belong to one MCP sign-in purpose and level; a plain
 /// pairing exchange never spends them (`MCP_APPROVAL_SUBJECT_PREFIX`).
 pub(crate) const MCP_APPROVAL_SUBJECT_PREFIX: &str = "mcp-approval:";
@@ -205,6 +205,7 @@ impl AuthStore {
         )?;
         add_column_if_missing(&db, "sessions", "runtime_mode_ceiling", "TEXT")?;
         add_column_if_missing(&db, "sessions", "peer_link", "INTEGER NOT NULL DEFAULT 0")?;
+        add_column_if_missing(&db, "sessions", "last_connected_at", "INTEGER")?;
         add_column_if_missing(
             &db,
             "pairing_links",

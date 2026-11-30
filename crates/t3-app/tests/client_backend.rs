@@ -9,6 +9,13 @@ use t3_app::model::*;
 use t3_server::auth::{PairingOptions, issue_pairing_credential};
 use t3_server::{App, ServerOptions};
 
+/// Tests never take the app's real port: each server listens on a free one.
+fn local_options(home: &std::path::Path) -> LaunchOptions {
+    let mut options = LaunchOptions::new(home.to_path_buf());
+    options.port = 0;
+    options
+}
+
 /// Reads updates until `pick` accepts one.
 async fn next<T>(
     rx: &async_channel::Receiver<Update>,
@@ -43,7 +50,7 @@ async fn the_embedded_server_pairs_automatically_and_appears_as_local_then_remot
     let home = tempfile::tempdir().unwrap();
     let launched = launch(
         tokio::runtime::Handle::current(),
-        LaunchOptions::new(home.path().to_path_buf()),
+        local_options(home.path()),
     )
     .await
     .unwrap();
@@ -83,7 +90,10 @@ async fn the_embedded_server_pairs_automatically_and_appears_as_local_then_remot
     let saved = std::fs::read_dir(home.path().join("environments"))
         .unwrap()
         .count();
-    assert_eq!(saved, 1, "only the remote is persisted, not Local");
+    assert_eq!(
+        saved, 2,
+        "the remote and Local (kept so its session is reused)"
+    );
 
     launched.backend.execute(Command::RemoveEnvironment {
         environment_id: added.id.clone(),
@@ -97,7 +107,8 @@ async fn the_embedded_server_pairs_automatically_and_appears_as_local_then_remot
         std::fs::read_dir(home.path().join("environments"))
             .unwrap()
             .count(),
-        0
+        1,
+        "Local stays"
     );
 
     // The local environment cannot be removed from the UI.
@@ -112,7 +123,7 @@ async fn the_embedded_server_pairs_automatically_and_appears_as_local_then_remot
 #[tokio::test]
 async fn a_bad_code_reports_an_error_and_adds_nothing() {
     let home = tempfile::tempdir().unwrap();
-    let mut options = LaunchOptions::new(home.path().to_path_buf());
+    let mut options = local_options(home.path());
     options.embedded = false;
     let launched = launch(tokio::runtime::Handle::current(), options)
         .await
@@ -141,7 +152,7 @@ async fn adding_a_project_creates_it_on_the_server_and_refusals_come_back_as_err
     let home = tempfile::tempdir().unwrap();
     let launched = launch(
         tokio::runtime::Handle::current(),
-        LaunchOptions::new(home.path().to_path_buf()),
+        local_options(home.path()),
     )
     .await
     .unwrap();
@@ -261,7 +272,7 @@ async fn a_remote_terminal_streams_a_servers_shell_into_the_vt_and_takes_input()
     let home = tempfile::tempdir().unwrap();
     let launched = launch(
         tokio::runtime::Handle::current(),
-        LaunchOptions::new(home.path().to_path_buf()),
+        local_options(home.path()),
     )
     .await
     .unwrap();
@@ -338,7 +349,7 @@ async fn renaming_archiving_and_removing_projects_and_threads_works_against_a_re
     let home = tempfile::tempdir().unwrap();
     let launched = launch(
         tokio::runtime::Handle::current(),
-        LaunchOptions::new(home.path().to_path_buf()),
+        local_options(home.path()),
     )
     .await
     .unwrap();
@@ -473,7 +484,7 @@ async fn a_drafts_first_send_launches_a_thread_in_a_new_worktree_and_in_no_proje
     let home = tempfile::tempdir().unwrap();
     let launched = launch(
         tokio::runtime::Handle::current(),
-        LaunchOptions::new(home.path().to_path_buf()),
+        local_options(home.path()),
     )
     .await
     .unwrap();

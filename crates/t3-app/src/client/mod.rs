@@ -7,6 +7,7 @@
 //! commands and dispatched on the tokio runtime.
 
 pub mod map;
+pub mod network;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -142,6 +143,8 @@ struct Hub {
     /// Threads the live stream dropped because they were archived (T3 lists those separately),
     /// as archived shells: what to show again when un-archiving one fails.
     dropped: HashMap<ThreadId, ThreadShell>,
+    /// The last network-access view, for late subscribers.
+    network: Option<crate::model::NetworkAccess>,
 }
 
 impl Hub {
@@ -175,6 +178,7 @@ impl Hub {
                     .insert(project.id.clone(), project.environment_id.clone());
                 upsert(&mut s.projects, project.clone(), |p| &p.id);
             }
+            Update::NetworkAccessChanged(network) => self.network = Some((**network).clone()),
             Update::ProjectRemoved(id) => self.forget_project(id),
             Update::ThreadUpserted(shell) => {
                 if let Some(env) = self.project_env.get(&shell.project_id) {
@@ -241,6 +245,14 @@ struct ActiveThread {
     _subscription: ThreadSubscription,
 }
 
+impl Drop for Shared {
+    fn drop(&mut self) {
+        if let Some(task) = self.network_task.get_mut().unwrap().take() {
+            task.abort();
+        }
+    }
+}
+
 impl Drop for ActiveThread {
     fn drop(&mut self) {
         self.task.abort();
@@ -255,6 +267,10 @@ struct Shared {
     hub: Mutex<Hub>,
     selection: Mutex<Selection>,
     watchers: Mutex<HashMap<String, JoinHandle<()>>>,
+    /// The app's own server, when there is one.
+    host: std::sync::OnceLock<Arc<crate::host::ServerControl>>,
+    /// Mirrors [`Shared::host`] into the view; stopped with the backend.
+    network_task: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Shared {
@@ -516,6 +532,8 @@ impl ClientBackend {
             hub: Mutex::default(),
             selection: Mutex::default(),
             watchers: Mutex::default(),
+            host: std::sync::OnceLock::new(),
+            network_task: Mutex::new(None),
         });
         let watcher = handle.spawn({
             let shared = shared.clone();
@@ -873,6 +891,12 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::RenameEnvironment { .. }
         | Command::ReconnectEnvironment { .. }
         | Command::RefreshLinks
+        | Command::RefreshNetworkAccess
+        | Command::SetRemoteAccess { .. }
+        | Command::CreatePairingLink { .. }
+        | Command::RevokeDevice { .. }
+        | Command::RevokePairingLink { .. }
+        | Command::RevokeOtherDevices
         | Command::LinkEnvironment { .. }
         | Command::UnlinkEnvironment { .. } => return,
     };
@@ -919,6 +943,9 @@ impl Backend for ClientBackend {
         let (tx, rx) = async_channel::unbounded();
         let mut hub = self.shared.hub.lock().unwrap();
         let _ = tx.try_send(Update::Snapshot(hub.snapshot.clone()));
+        if let Some(network) = hub.network.clone() {
+            let _ = tx.try_send(Update::NetworkAccessChanged(Box::new(network)));
+        }
         hub.subscribers.push(tx);
         rx
     }
@@ -938,6 +965,12 @@ impl Backend for ClientBackend {
                 label,
             } => self.rename_environment(&environment_id, label),
             Command::RefreshLinks => self.refresh_links(),
+            command @ (Command::RefreshNetworkAccess
+            | Command::SetRemoteAccess { .. }
+            | Command::CreatePairingLink { .. }
+            | Command::RevokeDevice { .. }
+            | Command::RevokePairingLink { .. }
+            | Command::RevokeOtherDevices) => self.network_command(command),
             Command::LinkEnvironment {
                 target,
                 code,

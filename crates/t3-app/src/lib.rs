@@ -4,8 +4,10 @@
 pub mod backend;
 pub mod client;
 pub mod demo;
+pub mod host;
 pub mod launch;
 pub mod model;
+pub mod network;
 pub mod terminal;
 pub mod theme;
 pub mod ui;
@@ -19,6 +21,7 @@ pub fn init(cx: &mut gpui_kit::App) {
 /// [`init`] with the UI font chosen by the caller (`None`: GPUI's system font).
 pub fn init_with_ui_font(ui_font: Option<gpui_kit::SharedString>, cx: &mut gpui_kit::App) {
     let seeded = ui_font.is_some();
+    theme::init_mono_font(cx);
     theme::seed_ui_font(ui_font, cx);
     gpui_kit::init(cx);
     if seeded {

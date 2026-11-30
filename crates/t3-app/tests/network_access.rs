@@ -1,0 +1,492 @@
+//! The app's server as a real environment: other devices pair with it over its network address,
+//! Settings lists and revokes them, and it coexists with a `t3r-server` on the same port.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use t3_app::backend::Backend as _;
+use t3_app::host::{HostOptions, Hosting, ServerControl};
+use t3_app::launch::{Launch, LaunchOptions, launch};
+use t3_app::model::network::{AddressKind, NetworkAccess};
+use t3_app::model::{Command, CreatedPairing, Update};
+use t3_app::network::{DESKTOP_SETTINGS_FILE, Exposure};
+use t3_client::connection::WsConnector;
+use t3_client::credentials::MemoryCredentialStore;
+use t3_client::environment::EnvironmentClient;
+use t3_client::pairing::{ClientIdentity, PairingTarget};
+use t3_client::registry::EnvironmentRegistry;
+use t3_client::supervisor::{BackoffPolicy, ConnectionState};
+use t3_protocol::auth::ClientDeviceType;
+use t3_protocol::peer::{McpClientAccess, PairingPurpose};
+use t3_server::auth::{PairingOptions, issue_pairing_credential};
+use t3_server::{App, ServerOptions};
+
+async fn within<T>(what: &str, wait: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(20), wait)
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+}
+
+async fn next<T>(
+    rx: &async_channel::Receiver<Update>,
+    what: &str,
+    mut pick: impl FnMut(&Update) -> Option<T>,
+) -> T {
+    within(what, async {
+        loop {
+            let update = rx.recv().await.expect("backend closed");
+            if let Some(found) = pick(&update) {
+                return found;
+            }
+        }
+    })
+    .await
+}
+
+async fn network_where(
+    rx: &async_channel::Receiver<Update>,
+    what: &str,
+    mut accept: impl FnMut(&NetworkAccess) -> bool,
+) -> NetworkAccess {
+    next(rx, what, |update| match update {
+        Update::NetworkAccessChanged(network) if accept(network) => Some((**network).clone()),
+        _ => None,
+    })
+    .await
+}
+
+fn options(home: &std::path::Path, exposure: Exposure) -> LaunchOptions {
+    let mut options = LaunchOptions::new(home.to_path_buf());
+    // Never the app's real port: tests share the machine with a running t3r-server.
+    options.port = 0;
+    options.exposure = Some(exposure);
+    options
+}
+
+/// This machine's address on the network, as the app lists it; `None` on a machine without one
+/// (then there is nothing to pair over).
+fn network_address(network: &NetworkAccess) -> Option<String> {
+    network
+        .addresses
+        .iter()
+        .find(|address| address.kind != AddressKind::ThisMachine)
+        .map(|address| address.url.clone())
+}
+
+async fn ready(client: &EnvironmentClient) {
+    let mut changes = client.connection_state().subscribe();
+    within("the connection to be ready", async {
+        while client.connection_state().get() != ConnectionState::Ready {
+            changes.changed().await;
+        }
+    })
+    .await;
+}
+
+fn second_client() -> Arc<EnvironmentRegistry> {
+    Arc::new(EnvironmentRegistry::new(
+        Arc::new(MemoryCredentialStore::default()),
+        Arc::new(WsConnector::default()),
+        BackoffPolicy::default(),
+    ))
+}
+
+async fn pairing(launched: &Launch, base_url: &str) -> CreatedPairing {
+    let rx = launched.backend.subscribe();
+    launched.backend.execute(Command::CreatePairingLink {
+        base_url: base_url.to_owned(),
+    });
+    next(&rx, "the pairing link", |update| match update {
+        Update::PairingLinkCreated(result) => Some(result.clone().expect("a pairing link")),
+        _ => None,
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_second_client_pairs_over_the_network_address_and_can_be_revoked() {
+    let home = tempfile::tempdir().unwrap();
+    let launched = launch(
+        tokio::runtime::Handle::current(),
+        options(home.path(), Exposure::NetworkAccessible),
+    )
+    .await
+    .unwrap();
+    let rx = launched.backend.subscribe();
+    let network = network_where(&rx, "the local device in the list", |n| {
+        n.devices.iter().any(|d| d.current)
+    })
+    .await;
+    assert_eq!(network.hosting, Hosting::Embedded.into_model());
+    assert!(network.remote_access);
+    let Some(base_url) = network_address(&network) else {
+        eprintln!("skipped: this machine has no network address besides loopback");
+        launched.shutdown().await;
+        return;
+    };
+    assert!(
+        !base_url.contains("127.0.0.1"),
+        "not the loopback address: {base_url}"
+    );
+
+    // A phone scans this: a link at the network address.
+    let link = pairing(&launched, &base_url).await;
+    assert!(
+        link.url.starts_with(&format!("{base_url}/pair#token=")),
+        "{}",
+        link.url
+    );
+    assert!(link.app_link.starts_with("t3code://pair?pairingUrl="));
+    // The unused code is listed, and goes when it is used.
+    network_where(&rx, "the pending pairing", |n| n.pending.len() == 1).await;
+
+    let phone = second_client();
+    let client = phone
+        .pair(
+            &PairingTarget::parse(&link.url).unwrap(),
+            &ClientIdentity {
+                label: "Test phone".into(),
+                device_type: ClientDeviceType::Mobile,
+                os: Some("iOS".into()),
+            },
+        )
+        .await
+        .expect("pairing over the network address");
+    assert!(client.record().base_url.starts_with(&base_url));
+    ready(&client).await;
+    assert_eq!(
+        client.config().get().unwrap().environment.environment_id,
+        launched.host.as_ref().unwrap().status().environment_id
+    );
+
+    // Settings lists it, connected, under its own name.
+    let listed = network_where(&rx, "the phone in the list", |n| {
+        n.pending.is_empty()
+            && n.devices
+                .iter()
+                .any(|d| d.label == "Test phone" && d.connected)
+    })
+    .await;
+    let phone_row = listed
+        .devices
+        .iter()
+        .find(|d| d.label == "Test phone")
+        .unwrap();
+    assert_eq!(phone_row.device_type, "mobile");
+    assert!(!phone_row.current);
+    assert!(listed.devices.iter().any(|d| d.current));
+
+    // Revoking it ends its session and its connection.
+    launched.backend.execute(Command::RevokeDevice {
+        session_id: phone_row.session_id.clone(),
+    });
+    network_where(&rx, "the phone to leave the list", |n| {
+        n.devices.iter().all(|d| d.label != "Test phone")
+    })
+    .await;
+    within("the phone to be disconnected", async {
+        let mut changes = client.connection_state().subscribe();
+        while client.connection_state().get() == ConnectionState::Ready {
+            changes.changed().await;
+        }
+    })
+    .await;
+    launched.shutdown().await;
+}
+
+#[tokio::test]
+async fn mcp_discovery_answers_on_the_network_address_and_another_machine_can_link_in() {
+    let home = tempfile::tempdir().unwrap();
+    let launched = launch(
+        tokio::runtime::Handle::current(),
+        options(home.path(), Exposure::NetworkAccessible),
+    )
+    .await
+    .unwrap();
+    let host = launched.host.clone().unwrap();
+    let status = host.status();
+    let Some(base_url) = status
+        .endpoints
+        .iter()
+        .find(|e| e.kind != t3_app::network::EndpointKind::Loopback)
+        .map(|e| e.url.clone())
+    else {
+        eprintln!("skipped: this machine has no network address besides loopback");
+        launched.shutdown().await;
+        return;
+    };
+
+    // OAuth discovery for outside agents names the address the request came in on...
+    let http = reqwest::Client::new();
+    let metadata: serde_json::Value = http
+        .get(format!(
+            "{base_url}/.well-known/oauth-protected-resource/mcp"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(metadata["resource"], format!("{base_url}/mcp"));
+    // ...and `/mcp` answers a stranger with a challenge, not a refusal to talk.
+    let unauthorized = http
+        .post(format!("{base_url}/mcp"))
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauthorized.status(), 401);
+
+    // Another machine (a second server) links to this one with a link code. T3 only links over
+    // https, Tailscale or loopback (plain http on a LAN address is refused: it would send the
+    // link's credentials in the clear), so this goes through loopback.
+    let link_url = format!("http://127.0.0.1:{}", status.port);
+    let other_home = tempfile::tempdir().unwrap();
+    let mut other_options = ServerOptions::new(other_home.path().to_path_buf());
+    other_options.host = "127.0.0.1".into();
+    other_options.port = 0;
+    let other = App::open(other_options).unwrap();
+    let other_registry = other.default_registry();
+    let other = other.serve(other_registry).await.unwrap();
+    let registry = second_client();
+    let code = issue_pairing_credential(other_home.path(), PairingOptions::default())
+        .unwrap()
+        .credential;
+    let other_client = registry
+        .pair(
+            &PairingTarget::from_host_and_code(&other.local_addr().to_string(), &code).unwrap(),
+            &ClientIdentity::default(),
+        )
+        .await
+        .unwrap();
+    ready(&other_client).await;
+    let link_code = issue_pairing_credential(
+        home.path(),
+        PairingOptions {
+            access: Some(McpClientAccess::ApprovalRequired),
+            purpose: Some(PairingPurpose::PeerLink),
+            ..PairingOptions::default()
+        },
+    )
+    .unwrap()
+    .credential;
+    let linked = other_client
+        .call(
+            "peerLinks.link",
+            serde_json::json!({"url": link_url, "pairingCode": link_code,
+                               "access": "approval-required"}),
+        )
+        .await
+        .expect("linking to the app's server");
+    assert_eq!(linked["environmentId"], status.environment_id);
+    let listed = other_client
+        .call("peerLinks.list", serde_json::json!({}))
+        .await
+        .unwrap();
+    assert_eq!(listed["links"][0]["environmentId"], status.environment_id);
+    assert_eq!(listed["links"][0]["status"], "reachable");
+
+    other.shutdown().await;
+    launched.shutdown().await;
+}
+
+#[tokio::test]
+async fn local_only_does_not_answer_on_the_network_address() {
+    let home = tempfile::tempdir().unwrap();
+    let launched = launch(
+        tokio::runtime::Handle::current(),
+        options(home.path(), Exposure::LocalOnly),
+    )
+    .await
+    .unwrap();
+    let host = launched.host.clone().unwrap();
+    let port = host.status().port;
+    assert!(
+        host.status().endpoints.len() == 1,
+        "only the loopback address is offered"
+    );
+    let lan = t3_app::network::interfaces()
+        .into_iter()
+        .find(|i| !i.loopback && i.ip.is_ipv4());
+    if let Some(lan) = lan {
+        let attempt = reqwest::Client::new()
+            .get(format!(
+                "http://{}:{port}/.well-known/t3/environment",
+                lan.ip
+            ))
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await;
+        assert!(attempt.is_err(), "answered on {}", lan.ip);
+    }
+    launched.shutdown().await;
+}
+
+#[tokio::test]
+async fn switching_network_access_restarts_the_server_on_the_same_port_and_remembers_it() {
+    let home = tempfile::tempdir().unwrap();
+    let host = ServerControl::start(HostOptions {
+        home: home.path().to_path_buf(),
+        port: 0,
+        exposure: None,
+    })
+    .await
+    .unwrap();
+    let before = host.status();
+    assert_eq!(before.exposure, Exposure::LocalOnly, "off until asked for");
+    assert_eq!(before.hosting, Hosting::Embedded);
+
+    host.set_remote_access(true).await.unwrap();
+    let after = host.status();
+    assert_eq!(after.exposure, Exposure::NetworkAccessible);
+    assert_eq!(after.port, before.port);
+    assert!(!after.restarting);
+    let saved = std::fs::read_to_string(home.path().join(DESKTOP_SETTINGS_FILE)).unwrap();
+    assert!(saved.contains("network-accessible"), "{saved}");
+    // Still answers.
+    let answer = reqwest::get(format!(
+        "http://127.0.0.1:{}/.well-known/t3/environment",
+        after.port
+    ))
+    .await
+    .unwrap();
+    assert_eq!(answer.status(), 200);
+
+    host.set_remote_access(false).await.unwrap();
+    assert_eq!(host.status().exposure, Exposure::LocalOnly);
+    host.set_remote_access(true).await.unwrap();
+    host.shutdown().await;
+
+    // The next run starts as the last one was left.
+    let again = ServerControl::start(HostOptions {
+        home: home.path().to_path_buf(),
+        port: 0,
+        exposure: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(again.status().exposure, Exposure::NetworkAccessible);
+    again.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_t3r_server_already_on_the_port_is_used_not_fought() {
+    let home = tempfile::tempdir().unwrap();
+    // The `t3r-server serve` of the user: same home, listening on a port.
+    let mut server_options = ServerOptions::new(home.path().to_path_buf());
+    server_options.host = "127.0.0.1".into();
+    server_options.port = 0;
+    let app = App::open(server_options).unwrap();
+    let registry = app.default_registry();
+    let server = app.serve(registry).await.unwrap();
+    let port = server.local_addr().port();
+
+    let mut launch_options = LaunchOptions::new(home.path().to_path_buf());
+    launch_options.port = port;
+    let launched = launch(tokio::runtime::Handle::current(), launch_options)
+        .await
+        .unwrap();
+    let host = launched.host.clone().unwrap();
+    let status = host.status();
+    assert_eq!(status.hosting, Hosting::Attached);
+    assert_eq!(status.port, port);
+    assert!(status.notice.unwrap().contains("already running"));
+    assert!(
+        host.set_remote_access(true)
+            .await
+            .unwrap_err()
+            .contains("t3r-server")
+    );
+
+    // The app still shows it as "Local", paired through the shared home.
+    let rx = launched.backend.subscribe();
+    next(&rx, "the attached server as Local", |update| match update {
+        Update::EnvironmentUpserted(env)
+            if env.label == "Local"
+                && env.connection == t3_app::model::ConnectionState::Connected =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+    // Shutting the app down leaves the other process's server running.
+    launched.shutdown().await;
+    assert_eq!(
+        reqwest::get(format!(
+            "http://127.0.0.1:{port}/.well-known/t3/environment"
+        ))
+        .await
+        .unwrap()
+        .status(),
+        200
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_port_held_by_something_else_falls_back_to_a_free_port_and_says_so() {
+    let squatter = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let taken = squatter.local_addr().unwrap().port();
+    let home = tempfile::tempdir().unwrap();
+    let host = ServerControl::start(HostOptions {
+        home: home.path().to_path_buf(),
+        port: taken,
+        exposure: None,
+    })
+    .await
+    .unwrap();
+    let status = host.status();
+    assert_eq!(status.hosting, Hosting::Embedded);
+    assert_ne!(status.port, taken);
+    let notice = status.notice.expect("a reason");
+    assert!(notice.contains(&taken.to_string()), "{notice}");
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_app_keeps_its_session_between_runs_so_devices_do_not_pile_up() {
+    let home = tempfile::tempdir().unwrap();
+    for _ in 0..2 {
+        let launched = launch(
+            tokio::runtime::Handle::current(),
+            options(home.path(), Exposure::LocalOnly),
+        )
+        .await
+        .unwrap();
+        let rx = launched.backend.subscribe();
+        network_where(&rx, "the local device", |n| {
+            n.devices.iter().any(|d| d.current)
+        })
+        .await;
+        launched.shutdown().await;
+    }
+    let launched = launch(
+        tokio::runtime::Handle::current(),
+        options(home.path(), Exposure::LocalOnly),
+    )
+    .await
+    .unwrap();
+    let rx = launched.backend.subscribe();
+    let network = network_where(&rx, "the local device", |n| {
+        n.devices.iter().any(|d| d.current)
+    })
+    .await;
+    assert_eq!(network.devices.len(), 1, "{:#?}", network.devices);
+    launched.shutdown().await;
+}
+
+trait IntoModel {
+    fn into_model(self) -> t3_app::model::network::Hosting;
+}
+
+impl IntoModel for Hosting {
+    fn into_model(self) -> t3_app::model::network::Hosting {
+        match self {
+            Hosting::Embedded => t3_app::model::network::Hosting::Embedded,
+            Hosting::Attached => t3_app::model::network::Hosting::Attached,
+            Hosting::Stopped => t3_app::model::network::Hosting::Stopped,
+        }
+    }
+}

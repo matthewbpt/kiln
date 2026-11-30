@@ -1,14 +1,19 @@
 //! `t3r`: the desktop app.
 //!
-//! Starts an embedded t3-server on loopback, pairs with it and shows it as the "Local"
-//! environment next to any saved remote environments.
+//! Starts t3-server in-process on port 3774 (the same as `t3r-server`), pairs with it and shows
+//! it as the "Local" environment next to any saved remote environments. It listens on loopback
+//! only until network access is switched on in Settings, which lets the T3 mobile app and other
+//! machines pair with it. When a `t3r-server` of the same home already runs on the port, the app
+//! uses that one.
 //!
 //! Flags:
 //!   --no-embedded-server       don't start the in-process server (remote environments only)
+//!   --remote-access            allow network access for this run (not saved)
+//!   --local-only               loopback only for this run (not saved)
 //!   --pair <link>              pair with a server on startup (pairing link)
 //! Env:
 //!   T3R_HOME=dir               state directory (default ~/.t3r)
-//!   T3R_PORT=N                 embedded server port (default: any free port)
+//!   T3R_PORT=N                 server port (default 3774; 0: any free port)
 //!   T3R_DEMO=1                 in-memory demo data instead of real servers
 //!   T3R_APPEARANCE=light|dark  force an appearance instead of following the system
 //!   T3R_EXIT_AFTER=N           quit after N seconds (scripted screenshots)
@@ -20,6 +25,7 @@ use gpui_kit::*;
 use t3_app::backend::Backend;
 use t3_app::demo::DemoBackend;
 use t3_app::launch::{Launch, LaunchOptions, launch};
+use t3_app::network::Exposure;
 use t3_app::theme;
 use t3_app::ui::Workspace;
 
@@ -29,14 +35,15 @@ fn launch_options() -> Option<LaunchOptions> {
         return None;
     }
     let mut options = LaunchOptions::new(t3_server::default_home());
-    options.port = std::env::var("T3R_PORT")
-        .ok()
-        .and_then(|p| p.parse().ok())
-        .unwrap_or(0);
+    if let Some(port) = std::env::var("T3R_PORT").ok().and_then(|p| p.parse().ok()) {
+        options.port = port;
+    }
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--no-embedded-server" => options.embedded = false,
+            "--remote-access" => options.exposure = Some(Exposure::NetworkAccessible),
+            "--local-only" => options.exposure = Some(Exposure::LocalOnly),
             "--pair" => options.pair = args.next(),
             other => eprintln!("t3r: ignoring unknown argument {other:?}"),
         }

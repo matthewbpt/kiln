@@ -7,6 +7,7 @@ mod diff_panel;
 mod draft;
 mod environment_dialog;
 mod manage;
+mod network;
 mod palette;
 mod project_dialog;
 mod question_card;
@@ -127,6 +128,7 @@ pub struct Workspace {
     settings_open: bool,
     settings_rename: Option<settings::RenameState>,
     settings_link: Option<settings::LinkForm>,
+    network_ui: network::NetworkUi,
     preferences_path: Option<std::path::PathBuf>,
     add_environment: Option<AddEnvironmentDialog>,
     add_project: Option<AddProjectDialog>,
@@ -213,6 +215,7 @@ impl Workspace {
             settings_open: false,
             settings_rename: None,
             settings_link: None,
+            network_ui: Default::default(),
             preferences_path: None,
             add_environment: None,
             add_project: None,
