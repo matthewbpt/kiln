@@ -866,9 +866,12 @@ fn the_palette_lists_actions_then_threads_newest_first_then_projects() {
     let titles: Vec<_> = items.iter().map(|i| i.title.as_str()).collect();
     // No thread selected: no terminal/diff/archive actions.
     assert_eq!(
-        &titles[..5],
+        &titles[..7],
         [
             "New thread",
+            // Two machines are connected: one entry for each, this computer first.
+            "Add project on local…",
+            "Add project on remote…",
             "Add environment…",
             "Show archived threads",
             "Switch theme",
@@ -1043,4 +1046,273 @@ fn the_outcome_of_linking_reaches_the_view() {
         failed.link_environment,
         Some(Err("the code was refused".into()))
     );
+}
+
+// ---- add project ---------------------------------------------------------------------------
+
+/// A connected local environment with nothing in it: a fresh install.
+fn fresh() -> AppState {
+    let mut s = AppState::default();
+    s.apply(Update::Snapshot(Snapshot {
+        environments: vec![env("local", EnvironmentKind::Local)],
+        ..Default::default()
+    }));
+    s
+}
+
+fn local() -> EnvironmentId {
+    EnvironmentId::new("local")
+}
+
+fn creating(result: Result<AddProject, String>) -> (ProjectId, String, String) {
+    match result.unwrap() {
+        AddProject::Creating(Command::CreateProject {
+            project_id,
+            title,
+            workspace_root,
+            ..
+        }) => (project_id, title, workspace_root),
+        other => panic!("expected a create command, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_fresh_install_has_no_projects_so_a_new_thread_has_nowhere_to_go() {
+    let mut s = fresh();
+    assert!(!s.has_projects());
+    assert_eq!(s.new_thread(t(0)), None);
+    assert_eq!(s.add_project_target(), Some(local()));
+}
+
+#[test]
+fn adding_a_folder_names_the_project_after_it_and_opens_it_with_a_new_thread_once_it_arrives() {
+    let mut s = fresh();
+    let (project_id, title, root) =
+        creating(s.add_project(&local(), "/Users/me/code/t3-rust/", t(0)));
+    assert_eq!(
+        (title.as_str(), root.as_str()),
+        ("t3-rust", "/Users/me/code/t3-rust")
+    );
+    assert!(
+        !s.has_projects(),
+        "nothing is shown before the server says so"
+    );
+
+    // An unrelated project arriving does not open anything.
+    let out = s.apply(Update::ProjectUpserted(project("other", "local")));
+    assert_eq!(out.added_project, None);
+
+    let out = s.apply(Update::ProjectUpserted(Project {
+        id: project_id.clone(),
+        environment_id: local(),
+        name: "t3-rust".into(),
+        workspace_root: root,
+    }));
+    assert_eq!(out.added_project, Some(project_id.clone()));
+    let command = s.new_thread_in(&project_id, t(1));
+    assert!(matches!(
+        command,
+        Some(Command::CreateThread { project_id: ref p, .. }) if *p == project_id
+    ));
+    assert!(s.selected().is_some(), "the new thread is selected");
+
+    // It is announced once: later edits to the project open nothing.
+    let out = s.apply(Update::ProjectUpserted(project("other", "local")));
+    assert_eq!(out.added_project, None);
+}
+
+#[test]
+fn a_folder_that_already_is_a_project_opens_its_latest_thread_instead_of_adding_it_again() {
+    let mut s = state();
+    // `a` is /src/a, with threads a1 (older) and a2 (newer); a trailing slash is the same folder.
+    let added = s.add_project(&local(), "/src/a/", t(9)).unwrap();
+    assert_eq!(added, AddProject::Existing { command: None });
+    assert_eq!(s.selected(), Some(&ThreadId::new("a2")));
+
+    // Archived threads do not count; with none left, a new thread starts.
+    s.archive_thread(&ThreadId::new("a1"));
+    s.archive_thread(&ThreadId::new("a2"));
+    let added = s.add_project(&local(), "/src/a", t(9)).unwrap();
+    assert!(matches!(
+        added,
+        AddProject::Existing {
+            command: Some(Command::CreateThread { .. })
+        }
+    ));
+
+    // The same folder on another machine is another project.
+    let added = s
+        .add_project(&EnvironmentId::new("remote"), "/src/a", t(9))
+        .unwrap();
+    assert!(matches!(added, AddProject::Creating(_)));
+}
+
+#[test]
+fn adding_a_project_says_what_is_wrong_with_the_request() {
+    let mut s = state();
+    let error = |s: &mut AppState, env: &str, path: &str| {
+        s.add_project(&EnvironmentId::new(env), path, t(0))
+            .unwrap_err()
+    };
+    assert_eq!(error(&mut s, "local", "   "), "Enter the path of a folder.");
+    assert_eq!(
+        error(&mut s, "local", "code/app"),
+        "Enter an absolute path, or one starting with ~/."
+    );
+    assert_eq!(
+        error(&mut s, "local", "./app"),
+        "Relative paths require an active project."
+    );
+    assert_eq!(
+        error(&mut s, "nowhere", "/x"),
+        "The selected environment is not connected."
+    );
+
+    let mut offline = env("remote", EnvironmentKind::Remote);
+    offline.connection = ConnectionState::Backoff;
+    s.apply(Update::EnvironmentUpserted(offline));
+    assert_eq!(error(&mut s, "remote", "/x"), "remote is not connected.");
+}
+
+#[test]
+fn a_relative_path_resolves_against_the_selected_threads_project() {
+    let mut s = state();
+    s.select(&ThreadId::new("a1")); // project a: /src/a
+    let (_, title, root) = creating(s.add_project(&local(), "../b2/./app", t(0)));
+    assert_eq!((title.as_str(), root.as_str()), ("app", "/src/b2/app"));
+    // The remote machine's project cannot anchor a path on this one.
+    s.select(&ThreadId::new("r1"));
+    assert!(s.add_project(&local(), "./x", t(0)).is_err());
+}
+
+#[test]
+fn a_home_relative_path_is_sent_as_typed_for_the_server_to_expand() {
+    let mut s = fresh();
+    let (_, title, root) = creating(s.add_project(&local(), " ~/code/app ", t(0)));
+    assert_eq!((title.as_str(), root.as_str()), ("app", "~/code/app"));
+}
+
+#[test]
+fn a_refused_create_reports_the_error_and_stops_waiting_for_the_project() {
+    let mut s = fresh();
+    let (project_id, ..) = creating(s.add_project(&local(), "/nope", t(0)));
+    let out = s.apply(Update::ProjectCreateFailed {
+        project_id: project_id.clone(),
+        message: "Workspace root /nope is not a directory.".into(),
+    });
+    assert_eq!(
+        out.add_project_error.as_deref(),
+        Some("Workspace root /nope is not a directory.")
+    );
+    // A project with that id turning up later is not opened.
+    let out = s.apply(Update::ProjectUpserted(Project {
+        id: project_id,
+        environment_id: local(),
+        name: "nope".into(),
+        workspace_root: "/nope".into(),
+    }));
+    assert_eq!(out.added_project, None);
+}
+
+#[test]
+fn the_add_project_target_is_the_first_connected_environment_local_first() {
+    let mut s = state();
+    assert_eq!(s.add_project_target(), Some(local()));
+    let mut offline = env("local", EnvironmentKind::Local);
+    offline.connection = ConnectionState::Connecting;
+    s.apply(Update::EnvironmentUpserted(offline));
+    assert_eq!(s.add_project_target(), Some(EnvironmentId::new("remote")));
+    s.apply(Update::EnvironmentRemoved(EnvironmentId::new("remote")));
+    assert_eq!(s.add_project_target(), None);
+}
+
+#[test]
+fn the_palette_offers_one_add_project_entry_per_machine_only_when_there_are_several() {
+    let single = fresh().palette_items(&plain_shortcut);
+    let titles: Vec<_> = single.iter().map(|i| i.title.as_str()).collect();
+    assert!(titles.contains(&"Add project…"), "{titles:?}");
+    assert!(
+        !titles.contains(&"New thread"),
+        "no project, so no new thread: {titles:?}"
+    );
+
+    let several = state().palette_items(&plain_shortcut);
+    let add_project: Vec<_> = several
+        .iter()
+        .filter(|i| i.title.starts_with("Add project"))
+        .map(|i| (i.title.as_str(), i.target.clone()))
+        .collect();
+    assert_eq!(
+        add_project,
+        [
+            (
+                "Add project on local…",
+                palette::PaletteTarget::AddProjectIn(local())
+            ),
+            (
+                "Add project on remote…",
+                palette::PaletteTarget::AddProjectIn(EnvironmentId::new("remote"))
+            ),
+        ]
+    );
+}
+
+#[test]
+fn folder_listings_come_back_with_what_was_asked() {
+    let mut s = fresh();
+    let listing = DirectoryListing {
+        parent_path: "/Users/me/".into(),
+        entries: vec![DirectoryEntry {
+            name: "code".into(),
+            full_path: "/Users/me/code".into(),
+        }],
+    };
+    let out = s.apply(Update::DirectoryBrowsed {
+        environment_id: local(),
+        partial_path: "/Users/me/c".into(),
+        result: Ok(listing.clone()),
+    });
+    assert_eq!(
+        out.directory_listing,
+        Some((local(), "/Users/me/c".into(), Ok(listing)))
+    );
+}
+
+#[test]
+fn folder_names_and_paths_follow_t3s_rules() {
+    use projects::{project_title, resolve_project_path};
+    assert_eq!(project_title("/a/b/c"), "c");
+    assert_eq!(project_title("/a/b/c///"), "c");
+    assert_eq!(project_title("C:\\work\\app\\"), "app");
+    assert_eq!(project_title("/"), "/");
+    assert_eq!(resolve_project_path("/", None), Ok("/".into()));
+    assert_eq!(
+        resolve_project_path("C:\\work\\app\\", None),
+        Ok("C:\\work\\app".into())
+    );
+    assert_eq!(
+        resolve_project_path("../x", Some("/a/b")),
+        Ok("/a/x".into())
+    );
+    assert_eq!(resolve_project_path("..", Some("/a")), Ok("/".into()));
+}
+
+#[test]
+fn closing_the_dialog_stops_the_project_from_opening_itself_and_hides_its_stale_failure() {
+    let mut s = fresh();
+    let (cancelled, ..) = creating(s.add_project(&local(), "/a", t(0)));
+    s.forget_pending_project();
+    let out = s.apply(Update::ProjectCreateFailed {
+        project_id: cancelled.clone(),
+        message: "late".into(),
+    });
+    assert_eq!(out.add_project_error, None);
+    let out = s.apply(Update::ProjectUpserted(Project {
+        id: cancelled,
+        environment_id: local(),
+        name: "a".into(),
+        workspace_root: "/a".into(),
+    }));
+    assert_eq!(out.added_project, None, "it still joins the sidebar");
+    assert!(s.has_projects());
 }

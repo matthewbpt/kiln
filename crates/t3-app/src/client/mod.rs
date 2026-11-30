@@ -528,6 +528,73 @@ impl ClientBackend {
         });
     }
 
+    /// Registers a folder as a project; the server's shell stream brings the project back.
+    fn create_project(
+        &self,
+        environment_id: EnvironmentId,
+        project_id: ProjectId,
+        title: String,
+        workspace_root: String,
+    ) {
+        let shared = self.shared.clone();
+        let client = self.shared.registry.get(environment_id.as_str());
+        self.shared.handle.spawn(async move {
+            let failure = match client {
+                None => Some("The environment is not available.".to_owned()),
+                Some(client) => {
+                    let mutation =
+                        map::create_project_mutation(&project_id, &title, &workspace_root);
+                    match serde_json::to_value(&mutation) {
+                        Ok(payload) => client
+                            .call(t3_protocol::project::PROJECTS_MUTATE, payload)
+                            .await
+                            .err()
+                            .map(|error| map::project_error(&error)),
+                        Err(error) => Some(error.to_string()),
+                    }
+                }
+            };
+            if let Some(message) = failure {
+                tracing::warn!("adding project {workspace_root}: {message}");
+                shared.broadcast(Update::ProjectCreateFailed {
+                    project_id,
+                    message,
+                });
+            }
+        });
+    }
+
+    /// Lists the folders on an environment's machine under a partly typed path.
+    fn browse_directory(&self, environment_id: EnvironmentId, partial_path: String) {
+        let shared = self.shared.clone();
+        let client = self.shared.registry.get(environment_id.as_str());
+        self.shared.handle.spawn(async move {
+            let result = match client {
+                None => Err("The environment is not available.".to_owned()),
+                Some(client) => {
+                    let payload = serde_json::to_value(map::browse_input(&partial_path))
+                        .expect("browse input serializes");
+                    match client
+                        .call(t3_protocol::project::FILESYSTEM_BROWSE, payload)
+                        .await
+                    {
+                        Ok(value) => serde_json::from_value::<
+                            t3_protocol::project::FilesystemBrowseResult,
+                        >(value)
+                        .map(|result| map::directory_listing(&result))
+                        .map_err(|error| error.to_string()),
+                        Err(error) => Err(map::project_error(&error)),
+                    }
+                }
+            };
+            shared.broadcast(Update::DirectoryBrowsed {
+                environment_id,
+                partial_path,
+                result,
+            });
+        });
+    }
+
     fn link_environment(&self, target: String, code: Option<String>, access: LinkAccess) {
         let shared = self.shared.clone();
         let client = self.local_client();
@@ -641,6 +708,8 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::ArchiveThread { thread_id }
         | Command::CreateThread { thread_id, .. } => thread_id.clone(),
         Command::AddEnvironment { .. }
+        | Command::CreateProject { .. }
+        | Command::BrowseDirectory { .. }
         | Command::RemoveEnvironment { .. }
         | Command::RenameEnvironment { .. }
         | Command::ReconnectEnvironment { .. }
@@ -718,6 +787,16 @@ impl Backend for ClientBackend {
                     client.wake();
                 }
             }
+            Command::CreateProject {
+                environment_id,
+                project_id,
+                title,
+                workspace_root,
+            } => self.create_project(environment_id, project_id, title, workspace_root),
+            Command::BrowseDirectory {
+                environment_id,
+                partial_path,
+            } => self.browse_directory(environment_id, partial_path),
             other => self.dispatch(other),
         }
     }

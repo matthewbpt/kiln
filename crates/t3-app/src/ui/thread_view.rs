@@ -35,11 +35,18 @@ impl Workspace {
                     .items_center()
                     .justify_center()
                     .text_color(tokens.muted_foreground)
-                    .child(if cfg!(target_os = "macos") {
-                        "Select a thread, or press ⌘N to start one"
-                    } else {
-                        "Select a thread, or press Ctrl+N to start one"
-                    }),
+                    .child(
+                        match (self.state.has_projects(), cfg!(target_os = "macos")) {
+                            (false, true) => {
+                                "Add a project to get started: press ⌘N to pick a folder"
+                            }
+                            (false, false) => {
+                                "Add a project to get started: press Ctrl+N to pick a folder"
+                            }
+                            (true, true) => "Select a thread, or press ⌘N to start one",
+                            (true, false) => "Select a thread, or press Ctrl+N to start one",
+                        },
+                    ),
             );
         };
 

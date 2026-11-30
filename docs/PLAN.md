@@ -43,3 +43,4 @@ Status: `todo` / `wip` / `done` (merged to main).
 | UI1   | t3-app         | GPUI shell: sidebar (envs/projects/threads), thread view, composer                             | done |
 | UI2   | t3-app         | Approvals, tool-call rendering, diff view, terminal pane, settings, command palette            | done |
 | TERM2 | t3-server, t3-client, t3-app | Server-side terminals over RPC (T3 wire-compatible) + remote terminals in the app | done |
+| UI3   | t3-app, t3-protocol, t3-server | Add-project flow: sidebar per-environment + empty state, palette entry, native folder picker (local) / path dialog with `filesystem.browse` completion (remote), new thread with no projects opens it; `~` expansion in `project.create` | done |

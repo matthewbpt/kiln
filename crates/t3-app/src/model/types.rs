@@ -82,6 +82,20 @@ pub struct Project {
     pub workspace_root: String,
 }
 
+/// The folders a server found under a partly typed path (`filesystem.browse`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DirectoryListing {
+    /// The folder the entries are in.
+    pub parent_path: String,
+    pub entries: Vec<DirectoryEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirectoryEntry {
+    pub name: String,
+    pub full_path: String,
+}
+
 /// Provider driver kinds (wire values from `ProviderDriverKind`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ProviderKind {

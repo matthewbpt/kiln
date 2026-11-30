@@ -6,7 +6,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{NewThread, Workspace};
-use crate::model::{ConnectionState, EnvironmentKind, ThreadShell, ThreadStatus};
+use crate::model::{ConnectionState, EnvironmentId, EnvironmentKind, ThreadShell, ThreadStatus};
 use crate::theme::{ActiveTokens as _, Tokens};
 
 /// Height reserved for the macOS traffic lights / titlebar drag area.
@@ -101,6 +101,8 @@ impl Workspace {
                     }),
             );
 
+            let env_id = env.environment.id.clone();
+            let no_projects = env.projects.is_empty();
             for project in env.projects {
                 let pid = project.project.id.clone();
                 let pid_new = pid.clone();
@@ -190,6 +192,7 @@ impl Workspace {
                     );
                 }
             }
+            list = list.child(add_project_entry(&env_id, no_projects, &tokens, cx));
         }
 
         if self.state.environments().is_empty() {
@@ -259,6 +262,27 @@ impl Workspace {
                     ),
             )
             .child(list)
+            .when_some(self.notice.clone(), |d, notice| {
+                d.child(
+                    div()
+                        .id("sidebar-notice")
+                        .test_support()
+                        .flex_none()
+                        .mx_2()
+                        .mb_1()
+                        .p_2()
+                        .rounded_md()
+                        .text_xs()
+                        .cursor_pointer()
+                        .bg(tokens.error_surface)
+                        .text_color(tokens.error_foreground)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.notice = None;
+                            cx.notify();
+                        }))
+                        .child(notice),
+                )
+            })
             .child(
                 div()
                     .id("add-environment-button")
@@ -330,6 +354,73 @@ impl Workspace {
                         "Show archived".to_string()
                     }),
             )
+    }
+}
+
+/// The way to add a project on one environment: a quiet row under its projects, or, when it
+/// has none, an explanation with a button.
+fn add_project_entry(
+    environment_id: &EnvironmentId,
+    empty: bool,
+    tokens: &Tokens,
+    cx: &mut Context<Workspace>,
+) -> AnyElement {
+    let id = environment_id.clone();
+    let open =
+        cx.listener(move |this, _, window, cx| this.open_add_project(Some(id.clone()), window, cx));
+    let button = div()
+        .id(SharedString::from(format!(
+            "add-project-{}",
+            environment_id.as_str()
+        )))
+        .test_support()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .px_2()
+        .h(px(28.))
+        .rounded_md()
+        .text_xs()
+        .text_color(tokens.sidebar_muted_foreground)
+        .cursor_pointer()
+        .hover(|s| {
+            s.bg(tokens.sidebar_row_hover)
+                .text_color(tokens.sidebar_foreground)
+        })
+        .on_click(open)
+        .child(Icon::new(IconName::Plus).xsmall())
+        .child("Add project");
+    if empty {
+        div()
+            .id(SharedString::from(format!(
+                "no-projects-{}",
+                environment_id.as_str()
+            )))
+            .test_support()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap_1()
+            .px_2()
+            .py_2()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(tokens.sidebar_muted_foreground)
+                    .child("No projects yet. Add a folder to start your first thread."),
+            )
+            .child(button.border_1().border_color(tokens.border).px_2p5())
+            .into_any_element()
+    } else {
+        div()
+            .id(SharedString::from(format!(
+                "add-project-row-{}",
+                environment_id.as_str()
+            )))
+            .flex()
+            .flex_col()
+            .child(button)
+            .into_any_element()
     }
 }
 

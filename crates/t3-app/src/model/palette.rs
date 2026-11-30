@@ -1,6 +1,6 @@
 //! Command palette: what can be run or opened, and fuzzy ranking of it against a query.
 
-use super::{ProjectId, ThreadId};
+use super::{EnvironmentId, ProjectId, ThreadId};
 
 /// Something the palette can do on its own (no argument).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -8,6 +8,7 @@ pub enum PaletteAction {
     NewThread,
     ToggleTerminal,
     ToggleDiff,
+    AddProject,
     AddEnvironment,
     ArchiveThread,
     ToggleArchived,
@@ -22,6 +23,8 @@ pub enum PaletteTarget {
     Thread(ThreadId),
     /// Start a thread in a project.
     NewThreadIn(ProjectId),
+    /// Add a project on a specific environment (offered per environment when several are connected).
+    AddProjectIn(EnvironmentId),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

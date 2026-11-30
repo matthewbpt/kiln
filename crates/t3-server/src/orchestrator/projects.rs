@@ -191,6 +191,9 @@ impl Orchestrator {
                 if root.is_empty() {
                     return Err(fail("workspaceRoot is required.".into()));
                 }
+                // A typed `~/code/app` means this machine's home, as on a real T3 server.
+                let expanded = crate::workspace::expand_home(root).display().to_string();
+                let root = expanded.as_str();
                 self.ensure_directory(
                     root,
                     mutation["createWorkspaceRootIfMissing"] == json!(true),

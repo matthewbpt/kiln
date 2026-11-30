@@ -136,6 +136,101 @@ async fn a_bad_code_reports_an_error_and_adds_nothing() {
 }
 
 /// The screen of `term` as text, one line per row.
+#[tokio::test]
+async fn adding_a_project_creates_it_on_the_server_and_refusals_come_back_as_errors() {
+    let home = tempfile::tempdir().unwrap();
+    let launched = launch(
+        tokio::runtime::Handle::current(),
+        LaunchOptions::new(home.path().to_path_buf()),
+    )
+    .await
+    .unwrap();
+    let rx = launched.backend.subscribe();
+    assert!(matches!(rx.recv().await.unwrap(), Update::Snapshot(_)));
+    let local = next(&rx, |u| connected(u, "Local")).await;
+
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().display().to_string();
+    let project_id = ProjectId::new("p-new");
+    launched.backend.execute(Command::CreateProject {
+        environment_id: local.id.clone(),
+        project_id: project_id.clone(),
+        title: "my-app".into(),
+        workspace_root: root.clone(),
+    });
+    let project = next(&rx, |u| match u {
+        Update::ProjectUpserted(p) if p.id == project_id => Some(p.clone()),
+        Update::ProjectCreateFailed { message, .. } => panic!("refused: {message}"),
+        _ => None,
+    })
+    .await;
+    assert_eq!(project.name, "my-app");
+    assert_eq!(project.workspace_root, root);
+    assert_eq!(project.environment_id, local.id);
+
+    // The same folder again is refused by the server, and the message reaches the view.
+    launched.backend.execute(Command::CreateProject {
+        environment_id: local.id.clone(),
+        project_id: ProjectId::new("p-dup"),
+        title: "again".into(),
+        workspace_root: root.clone(),
+    });
+    let message = next(&rx, |u| match u {
+        Update::ProjectCreateFailed {
+            project_id,
+            message,
+        } if project_id.as_str() == "p-dup" => Some(message.clone()),
+        _ => None,
+    })
+    .await;
+    assert!(message.contains("already exists"), "{message}");
+
+    // Folder suggestions come from the same machine.
+    let parent = folder.path().parent().unwrap().display().to_string();
+    let leaf = folder
+        .path()
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let partial = format!("{parent}/{}", &leaf[..leaf.len().min(4)]);
+    launched.backend.execute(Command::BrowseDirectory {
+        environment_id: local.id.clone(),
+        partial_path: partial.clone(),
+    });
+    let listing = next(&rx, |u| match u {
+        Update::DirectoryBrowsed {
+            partial_path,
+            result,
+            ..
+        } if *partial_path == partial => Some(result.clone()),
+        _ => None,
+    })
+    .await
+    .unwrap();
+    assert!(
+        listing.entries.iter().any(|e| e.full_path == root),
+        "{listing:?}"
+    );
+
+    // An unknown environment says so instead of hanging.
+    launched.backend.execute(Command::CreateProject {
+        environment_id: EnvironmentId::new("gone"),
+        project_id: ProjectId::new("p-gone"),
+        title: "x".into(),
+        workspace_root: "/x".into(),
+    });
+    next(&rx, |u| match u {
+        Update::ProjectCreateFailed { project_id, .. } if project_id.as_str() == "p-gone" => {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+
+    launched.shutdown().await;
+}
+
 fn screen(term: &mut t3_terminal::Terminal) -> String {
     term.snapshot()
         .rows

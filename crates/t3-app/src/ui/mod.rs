@@ -6,6 +6,7 @@ mod composer;
 mod diff_panel;
 mod environment_dialog;
 mod palette;
+mod project_dialog;
 mod question_card;
 mod settings;
 mod sidebar;
@@ -25,6 +26,7 @@ use crate::backend::Backend;
 use crate::model::{AppState, Command, ProjectId, RequestId, ThreadId, TranscriptChange, Update};
 use crate::theme::ActiveTokens as _;
 use environment_dialog::AddEnvironmentDialog;
+use project_dialog::AddProjectDialog;
 use terminal_dock::ThreadTerminals;
 
 actions!(
@@ -114,6 +116,13 @@ pub struct Workspace {
     settings_link: Option<settings::LinkForm>,
     preferences_path: Option<std::path::PathBuf>,
     add_environment: Option<AddEnvironmentDialog>,
+    add_project: Option<AddProjectDialog>,
+    /// The native folder picker is open: don't stack a second one.
+    picking_project_folder: bool,
+    /// A problem to show in the sidebar until dismissed (e.g. a failed add-project).
+    notice: Option<String>,
+    /// Projects the backend reported that we asked for: opened once the window is at hand.
+    opened_projects: Vec<ProjectId>,
     /// The selection the backend was last told about.
     backend_selection: Option<ThreadId>,
     _updates: Task<()>,
@@ -134,16 +143,19 @@ impl Workspace {
         // Whatever the backend already has (the snapshot) goes into the very
         // first frame; the rest streams in through the pump below.
         let initial: Vec<Update> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
-        let updates = cx.spawn(async move |this, cx| {
+        let updates = cx.spawn_in(window, async move |this, cx| {
             while let Ok(first) = rx.recv().await {
                 // Coalesce whatever else is queued into one notify.
                 let mut batch = vec![first];
                 while let Ok(more) = rx.try_recv() {
                     batch.push(more);
                 }
-                let applied = this.update(cx, |this, cx| {
+                let applied = this.update_in(cx, |this, window, cx| {
                     for update in batch {
-                        this.apply_update(update);
+                        this.apply_update(update, cx);
+                    }
+                    for project in std::mem::take(&mut this.opened_projects) {
+                        this.open_added_project(&project, window, cx);
                     }
                     cx.notify();
                 });
@@ -181,12 +193,16 @@ impl Workspace {
             settings_link: None,
             preferences_path: None,
             add_environment: None,
+            add_project: None,
+            picking_project_folder: false,
+            notice: None,
+            opened_projects: Vec::new(),
             backend_selection: None,
             _updates: updates,
             _subscriptions: subscriptions,
         };
         for update in initial {
-            this.apply_update(update);
+            this.apply_update(update, cx);
         }
         // Actions only reach the workspace when focus is inside it.
         this.focus.focus(window, cx);
@@ -207,7 +223,7 @@ impl Workspace {
         self.composer.focus_handle(cx)
     }
 
-    fn apply_update(&mut self, update: Update) {
+    fn apply_update(&mut self, update: Update, cx: &App) {
         let is_snapshot = matches!(update, Update::Snapshot(_));
         let outcome = self.state.apply(update);
         if is_snapshot && self.state.selected().is_none() {
@@ -219,6 +235,13 @@ impl Workspace {
         if let Some(result) = outcome.link_environment {
             self.finish_link_environment(result);
         }
+        if let Some(message) = outcome.add_project_error {
+            self.finish_add_project_error(message);
+        }
+        if let Some((environment, partial, result)) = outcome.directory_listing {
+            self.finish_directory_listing(&environment, partial, result, cx);
+        }
+        self.opened_projects.extend(outcome.added_project);
         let state = &self.state;
         self.terminals.retain(|id, _| state.thread(id).is_some());
         if self.diff_open
@@ -311,8 +334,14 @@ impl Workspace {
     }
 
     fn new_thread(&mut self, _: &NewThread, window: &mut Window, cx: &mut Context<Self>) {
-        let command = self.state.new_thread(Utc::now());
-        self.thread_created(command, window, cx);
+        // A thread needs a project: with nowhere to put one, adding a project is the way forward.
+        let Some(command) = self.state.new_thread(Utc::now()) else {
+            if self.add_project.is_none() {
+                self.open_add_project(None, window, cx);
+            }
+            return;
+        };
+        self.thread_created(Some(command), window, cx);
     }
 
     fn new_thread_in(&mut self, project: &ProjectId, window: &mut Window, cx: &mut Context<Self>) {
@@ -351,6 +380,8 @@ impl Workspace {
         if self.add_environment.is_some() {
             self.add_environment = None;
             cx.notify();
+        } else if self.add_project.is_some() {
+            self.close_add_project(cx);
         } else if self.settings_rename.is_some() {
             self.settings_rename = None;
             cx.notify();
@@ -498,6 +529,9 @@ impl Render for Workspace {
             })
             .when(self.add_environment.is_some(), |d| {
                 d.child(self.render_add_environment(window, cx))
+            })
+            .when(self.add_project.is_some(), |d| {
+                d.child(self.render_add_project(window, cx))
             })
     }
 }
