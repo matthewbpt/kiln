@@ -8,8 +8,8 @@ use gpui_kit::*;
 use super::Workspace;
 use super::sidebar::TITLEBAR_HEIGHT;
 use crate::model::{
-    ApprovalDecision, ApprovalState, ItemKind, PlanStepStatus, ThreadStatus, ToolStatus,
-    TranscriptItem,
+    ApprovalDecision, ApprovalState, ItemKind, PlanStepStatus, QuestionState, ThreadStatus,
+    ToolStatus, TranscriptItem,
 };
 use crate::theme::{ActiveTokens as _, Tokens};
 
@@ -68,7 +68,7 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .min_w_0()
+                    .min_w(px(200.))
                     .child(
                         div()
                             .id("thread-title")
@@ -76,13 +76,14 @@ impl Workspace {
                             .truncate()
                             .child(thread.title.clone()),
                     )
-                    .child(status_pill(status, &tokens)),
+                    .child(div().flex_none().child(status_pill(status, &tokens))),
             )
             .child(div().flex_1())
             .child(
                 div()
                     .flex()
-                    .flex_none()
+                    .min_w_0()
+                    .overflow_hidden()
                     .items_center()
                     .gap_2()
                     .text_xs()
@@ -99,6 +100,42 @@ impl Workspace {
                         format!("{} · {}", thread.model.provider.label(), thread.model.model),
                         &tokens,
                     )),
+            )
+            .child(
+                div()
+                    .id("toggle-diff")
+                    .flex_none()
+                    .cursor_pointer()
+                    .p_1()
+                    .rounded_md()
+                    .text_color(tokens.muted_foreground)
+                    .hover(|s| s.bg(tokens.accent))
+                    .tooltip(|window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new("Toggle changes")
+                            .build(window, cx)
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_diff(&super::ToggleDiff, window, cx)
+                    }))
+                    .child(Icon::new(IconName::PanelRight).small()),
+            )
+            .child(
+                div()
+                    .id("toggle-terminal")
+                    .flex_none()
+                    .cursor_pointer()
+                    .p_1()
+                    .rounded_md()
+                    .text_color(tokens.muted_foreground)
+                    .hover(|s| s.bg(tokens.accent))
+                    .tooltip(|window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new("Toggle terminal")
+                            .build(window, cx)
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_terminal(&super::ToggleTerminal, window, cx)
+                    }))
+                    .child(Icon::new(IconName::SquareTerminal).small()),
             );
 
         let list = list(
@@ -119,6 +156,7 @@ impl Workspace {
                     .child(list),
             )
             .child(self.render_composer(window, cx))
+            .children(self.render_terminal_dock(cx))
     }
 
     fn render_empty_header(&self, tokens: &Tokens) -> Div {
@@ -298,6 +336,52 @@ impl Workspace {
                     )
                     .child(div().truncate().child(summary.clone()))
                     .child(div().text_xs().text_color(color).child(label))
+                    .into_any_element()
+            }
+            ItemKind::Question {
+                questions,
+                state,
+                answers,
+                ..
+            } => {
+                let (label, color) = match state {
+                    QuestionState::Pending => {
+                        ("Waiting for your answer", tokens.warning_foreground)
+                    }
+                    QuestionState::Answered => ("Answered", tokens.success_foreground),
+                    QuestionState::Dismissed => ("Dismissed", tokens.muted_foreground),
+                };
+                let title = questions
+                    .first()
+                    .map_or(String::new(), |q| q.question.clone());
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_sm()
+                            .text_color(tokens.muted_foreground)
+                            .child(Icon::new(IconName::CircleAlert).xsmall().text_color(color))
+                            .child(div().truncate().child(title))
+                            .child(div().text_xs().text_color(color).child(label)),
+                    )
+                    .children(answers.iter().map(|(header, answer)| {
+                        div().pl_6().text_sm().child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_color(tokens.muted_foreground)
+                                        .child(format!("{header}:")),
+                                )
+                                .child(answer.clone()),
+                        )
+                    }))
                     .into_any_element()
             }
             ItemKind::Plan { steps } => div()

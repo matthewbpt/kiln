@@ -61,6 +61,9 @@ fn main() {
         .expect("tokio runtime");
     let handle = runtime.handle().clone();
 
+    // UI preferences (theme, default and last-used models) live next to the server data; the
+    // demo world keeps none.
+    let preferences_path = launch_options().map(|options| options.home.join("ui-preferences.json"));
     let (backend, launched): (Rc<dyn Backend>, Option<Launch>) = match launch_options() {
         None => (Rc::new(DemoBackend::new(handle.clone())), None),
         Some(options) => match runtime.block_on(launch(handle.clone(), options)) {
@@ -94,11 +97,18 @@ fn main() {
                 },
                 cx,
                 move |window, cx| {
-                    match theme::forced_appearance() {
-                        Some(appearance) => theme::apply(appearance, cx),
-                        None => theme::follow_system_appearance(window, cx),
+                    theme::follow_system_appearance(window, cx);
+                    let workspace = cx.new(|cx| {
+                        let mut workspace = Workspace::new(backend, window, cx);
+                        if let Some(path) = preferences_path {
+                            workspace.set_preferences_file(path, window, cx);
+                        }
+                        workspace
+                    });
+                    if let Some(appearance) = theme::forced_appearance() {
+                        theme::apply(appearance, cx);
                     }
-                    cx.new(|cx| Workspace::new(backend, window, cx))
+                    workspace
                 },
             )
             .expect("failed to open window");

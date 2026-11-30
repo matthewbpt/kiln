@@ -81,6 +81,18 @@ impl EnvironmentRegistry {
         self.add(record)
     }
 
+    /// Changes an environment's display label (persisted; the connection is untouched).
+    pub fn rename(&self, environment_id: &str, label: &str) -> Result<(), RegistryError> {
+        let Some(client) = self.get(environment_id) else {
+            return Ok(());
+        };
+        let mut record = client.record();
+        record.label = label.to_owned();
+        self.store.put(&record)?;
+        client.set_record(record);
+        Ok(())
+    }
+
     /// Disconnects and forgets an environment, including its stored credentials.
     pub fn remove(&self, environment_id: &str) -> Result<(), RegistryError> {
         self.store.remove(environment_id)?;

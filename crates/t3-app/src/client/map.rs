@@ -8,11 +8,13 @@ use t3_client::supervisor::ConnectionState as Supervised;
 use t3_protocol::ids as wire_ids;
 use t3_protocol::orchestration as wire;
 
+use crate::model::diff::DiffRequest;
+use crate::model::question::answers_to_json;
 use crate::model::{
     ApprovalDecision, ApprovalState, Command, ConnectionState, Environment, EnvironmentId,
     EnvironmentKind, ItemId, ItemKind, ModelSelection, PlanStep, PlanStepStatus, Project,
-    ProjectId, ProviderKind, RequestId, RuntimeMode, SessionStatus, ThreadId, ThreadShell,
-    ToolStatus, TranscriptItem,
+    ProjectId, ProviderKind, Question, QuestionOption, QuestionState, RequestId, RuntimeMode,
+    SessionStatus, ThreadId, ThreadShell, ToolStatus, TranscriptItem,
 };
 
 // ---- environments, projects, threads ---------------------------------------------------
@@ -50,33 +52,25 @@ pub fn project(environment_id: &EnvironmentId, shell: &wire::ProjectShell) -> Pr
     }
 }
 
-/// The provider a model selection belongs to. Instance ids are user-chosen (`codex`,
-/// `claudeAgent`, `codex_work`, …), so this goes by what the id mentions.
+/// The provider a model selection belongs to.
 pub fn provider_kind(instance_id: &str) -> ProviderKind {
-    let id = instance_id.to_ascii_lowercase();
-    if id.contains("claude") {
-        ProviderKind::ClaudeAgent
-    } else if id.contains("antigravity") || id.contains("gemini") {
-        ProviderKind::Antigravity
-    } else {
-        ProviderKind::Codex
-    }
-}
-
-fn default_instance_id(kind: ProviderKind) -> &'static str {
-    match kind {
-        ProviderKind::Codex => "codex",
-        ProviderKind::ClaudeAgent => "claudeAgent",
-        ProviderKind::Antigravity => "antigravity",
-    }
+    ProviderKind::from_instance(instance_id)
 }
 
 pub fn model_selection(wire: &wire::ModelSelection) -> ModelSelection {
     ModelSelection {
         provider: provider_kind(wire.instance_id.as_str()),
+        instance_id: wire.instance_id.as_str().to_owned(),
         model: wire.model.clone(),
+        options: wire
+            .options
+            .as_ref()
+            .map(option_selections)
+            .unwrap_or_default(),
     }
 }
+
+pub use crate::model::prefs::parse_options as option_selections;
 
 /// The wire selection for the composer's choice. When it is the one the thread already has, the
 /// server's own selection (instance id, options) is sent back untouched.
@@ -90,9 +84,10 @@ pub fn wire_model_selection(
         return current.clone();
     }
     wire::ModelSelection {
-        instance_id: default_instance_id(choice.provider).into(),
+        instance_id: choice.instance_id.as_str().into(),
         model: choice.model.clone(),
-        options: None,
+        options: (!choice.options.is_empty())
+            .then(|| crate::model::prefs::options_json(&choice.options)),
     }
 }
 
@@ -307,10 +302,40 @@ fn transcript_item(
             ),
         ),
         B::UserInputRequest(r) => {
-            let question = r.questions.first().map_or("", |q| q.question.as_str());
+            let request = projection
+                .runtime_requests
+                .iter()
+                .find(|req| req.id == r.request_id);
+            let state = match request {
+                Some(req) => match req.status {
+                    wire::RuntimeRequestStatus::Pending => QuestionState::Pending,
+                    wire::RuntimeRequestStatus::Resolved => QuestionState::Answered,
+                    _ => QuestionState::Dismissed,
+                },
+                None if matches!(
+                    item.status,
+                    wire::ItemStatus::Waiting
+                        | wire::ItemStatus::Pending
+                        | wire::ItemStatus::Running
+                ) =>
+                {
+                    QuestionState::Pending
+                }
+                None => QuestionState::Answered,
+            };
+            let questions: Vec<Question> = r.questions.iter().map(question).collect();
+            let answers = request
+                .and_then(|req| req.answers.as_ref())
+                .map(|answers| answer_summary(&questions, answers))
+                .unwrap_or_default();
             (
                 item.id.as_str(),
-                tool("Question", question.to_owned(), String::new()),
+                ItemKind::Question {
+                    request_id: RequestId::new(r.request_id.as_str()),
+                    questions,
+                    state,
+                    answers,
+                },
             )
         }
         B::ApprovalRequest(a) => {
@@ -387,6 +412,49 @@ fn transcript_item(
         created_at,
         kind,
     })
+}
+
+fn question(q: &wire::UserInputQuestion) -> Question {
+    Question {
+        id: q.id.clone(),
+        header: q.header.clone(),
+        question: q.question.clone(),
+        options: q
+            .options
+            .iter()
+            .map(|o| QuestionOption {
+                label: o.label.clone(),
+                description: o.description.clone(),
+                value: o.value.clone(),
+            })
+            .collect(),
+        multi_select: q.multi_select == Some(true),
+        allow_custom_answer: q.allow_custom_answer,
+        initial_answer: q.initial_answer.clone(),
+        required: q.required,
+    }
+}
+
+/// `(header, answer)` for the answers a resolved request carries, in question order.
+fn answer_summary(
+    questions: &[Question],
+    answers: &serde_json::Map<String, Value>,
+) -> Vec<(String, String)> {
+    questions
+        .iter()
+        .filter_map(|q| {
+            let text = match answers.get(&q.id)? {
+                Value::String(s) => s.clone(),
+                Value::Array(list) => list
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                other => other.to_string(),
+            };
+            Some((q.header.clone(), text))
+        })
+        .collect()
 }
 
 fn tool_status(status: wire::ItemStatus) -> ToolStatus {
@@ -510,6 +578,27 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
             answers: None,
             attachments_by_question_id: None,
         }),
+        Command::RespondToQuestion {
+            thread_id,
+            request_id,
+            answers,
+        } => Some(wire::Command::RuntimeRequestRespond {
+            command_id: command_id(),
+            thread_id: wire_ids::ThreadId::new(thread_id.as_str()),
+            request_id: wire_ids::RuntimeRequestId::new(request_id.as_str()),
+            decision: None,
+            feedback: None,
+            answers: Some(answers_to_json(answers)),
+            attachments_by_question_id: None,
+        }),
+        Command::DismissQuestion {
+            thread_id,
+            request_id,
+        } => Some(wire::Command::ThreadUserInputDismiss {
+            command_id: command_id(),
+            thread_id: wire_ids::ThreadId::new(thread_id.as_str()),
+            request_id: wire_ids::RuntimeRequestId::new(request_id.as_str()),
+        }),
         Command::CreateThread {
             thread_id,
             project_id,
@@ -534,8 +623,109 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
             imported_native_thread: None,
             initial_message: None,
         }),
-        Command::AddEnvironment { .. } | Command::RemoveEnvironment { .. } => None,
+        Command::ArchiveThread { thread_id } => Some(wire::Command::ThreadArchive {
+            command_id: command_id(),
+            thread_id: wire_ids::ThreadId::new(thread_id.as_str()),
+        }),
+        Command::AddEnvironment { .. }
+        | Command::RemoveEnvironment { .. }
+        | Command::RenameEnvironment { .. }
+        | Command::ReconnectEnvironment { .. }
+        | Command::LoadDiff { .. } => None,
     }
+}
+
+/// The unary RPC (tag and payload) that fetches a diff.
+pub fn diff_rpc(thread_id: &ThreadId, request: DiffRequest) -> (&'static str, Value) {
+    match request {
+        DiffRequest::Full { to } => (
+            "orchestration.getFullThreadDiff",
+            serde_json::json!({"threadId": thread_id.as_str(), "toTurnCount": to}),
+        ),
+        DiffRequest::Turn { n } => (
+            "orchestration.getTurnDiff",
+            serde_json::json!({
+                "threadId": thread_id.as_str(),
+                "fromTurnCount": n.saturating_sub(1),
+                "toTurnCount": n
+            }),
+        ),
+    }
+}
+
+/// The patch text in a `ThreadTurnDiff` result: the thread folder's own diff, then each tracked
+/// repository's with its paths prefixed by where that repository lives.
+pub fn diff_text(result: &Value) -> String {
+    let mut out = result
+        .get("diff")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let repositories = result
+        .get("repositories")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten();
+    for repository in repositories {
+        let Some(diff) = repository.get("diff").and_then(Value::as_str) else {
+            continue;
+        };
+        let prefix = repository
+            .get("relativePath")
+            .and_then(Value::as_str)
+            .map(|p| p.trim_matches('/'))
+            .filter(|p| !p.is_empty() && *p != ".")
+            .or_else(|| repository.get("name").and_then(Value::as_str));
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        match prefix {
+            Some(prefix) => out.push_str(&prefix_diff_paths(diff, prefix)),
+            None => out.push_str(diff),
+        }
+    }
+    out
+}
+
+/// Rewrites `a/x b/x` headers and `---`/`+++` lines so paths carry `prefix/`.
+fn prefix_diff_paths(diff: &str, prefix: &str) -> String {
+    diff.split_inclusive('\n')
+        .map(|line| {
+            let body = line.trim_end_matches('\n');
+            let newline = &line[body.len()..];
+            if let Some(rest) = body.strip_prefix("diff --git a/") {
+                if let Some((old, new)) = rest.rsplit_once(" b/") {
+                    return format!("diff --git a/{prefix}/{old} b/{prefix}/{new}{newline}");
+                }
+            } else if let Some(path) = body.strip_prefix("--- a/") {
+                return format!("--- a/{prefix}/{path}{newline}");
+            } else if let Some(path) = body.strip_prefix("+++ b/") {
+                return format!("+++ b/{prefix}/{path}{newline}");
+            }
+            line.to_owned()
+        })
+        .collect()
+}
+
+/// What to tell the user when a diff request failed.
+pub fn diff_error(error: &t3_client::environment::MutationError) -> String {
+    use t3_client::environment::MutationError as E;
+    match error {
+        E::Defect(_) => "This server doesn't support diffs yet.".to_owned(),
+        E::NotConnected => "Not connected to the server.".to_owned(),
+        other => other.to_string(),
+    }
+}
+
+/// The number of turns a thread has: the highest checkpoint ordinal the server captured.
+pub fn turn_count(projection: &wire::ThreadProjection) -> u64 {
+    projection
+        .checkpoints
+        .iter()
+        .filter(|c| c.status == wire::CheckpointStatus::Ready)
+        .filter_map(|c| c.app_run_ordinal)
+        .max()
+        .unwrap_or(0)
 }
 
 /// `message.dispatch` carries no runtime mode, so a composer mode that differs from the

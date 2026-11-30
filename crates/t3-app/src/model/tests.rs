@@ -36,10 +36,7 @@ fn thread(id: &str, project: &str, updated: i64) -> ThreadShell {
         updated_at: t(updated),
         branch: None,
         worktree_path: None,
-        model: ModelSelection {
-            provider: ProviderKind::Codex,
-            model: "gpt-5.5-codex".into(),
-        },
+        model: ModelSelection::new(ProviderKind::Codex, "gpt-5.5-codex"),
         runtime_mode: RuntimeMode::FullAccess,
         archived: false,
     }
@@ -96,6 +93,7 @@ fn state() -> AppState {
             thread("r1", "r", 2),
         ],
         transcripts: vec![],
+        ..Default::default()
     }));
     s
 }
@@ -213,6 +211,7 @@ fn snapshot_without_a_selection_keeps_nothing_selected_and_drops_vanished_select
         projects: vec![project("a", "local")],
         threads: vec![thread("a1", "a", 1)],
         transcripts: vec![],
+        ..Default::default()
     }));
     assert_eq!(s.selected(), None);
 }
@@ -515,10 +514,7 @@ fn drafts_are_kept_per_thread() {
 fn composer_model_and_mode_pickers_apply_to_the_next_send() {
     let mut s = state();
     s.select(&ThreadId::new("a1"));
-    let claude = ModelSelection {
-        provider: ProviderKind::ClaudeAgent,
-        model: "claude-opus-5-5".into(),
-    };
+    let claude = ModelSelection::new(ProviderKind::ClaudeAgent, "claude-opus-5-5");
     s.set_composer_model(claude.clone());
     s.set_composer_runtime_mode(RuntimeMode::ApprovalRequired);
     // A backend shell update must not clobber the user's pick.
@@ -645,4 +641,302 @@ fn a_loaded_transcript_replaces_the_old_one_and_resets_the_list() {
         s.thread_status(&ThreadId::new("a1")),
         Some(ThreadStatus::Waiting)
     );
+}
+
+#[test]
+fn terminals_open_in_the_threads_worktree_else_the_project_root_and_only_locally() {
+    let mut s = state();
+    // a1 lives in the local environment's project `a`.
+    assert_eq!(
+        s.terminal_target(&ThreadId::new("a1")),
+        TerminalTarget::Local {
+            cwd: "/src/a".into()
+        }
+    );
+    let mut with_worktree = thread("a1", "a", 1);
+    with_worktree.worktree_path = Some("/wt/a1".into());
+    s.apply(Update::ThreadUpserted(with_worktree));
+    assert_eq!(
+        s.terminal_target(&ThreadId::new("a1")),
+        TerminalTarget::Local {
+            cwd: "/wt/a1".into()
+        }
+    );
+    // Remote environments need the terminal RPCs, which the client doesn't speak yet.
+    assert_eq!(
+        s.terminal_target(&ThreadId::new("r1")),
+        TerminalTarget::Unsupported
+    );
+    assert_eq!(
+        s.terminal_target(&ThreadId::new("nope")),
+        TerminalTarget::Unsupported
+    );
+}
+
+fn server_catalog() -> Catalog {
+    Catalog::from_wire(&[serde_json::json!({
+        "instanceId": "claudeAgent", "driver": "claudeAgent", "displayName": "Claude",
+        "enabled": true, "installed": true, "status": "ready",
+        "models": [
+            {"slug": "claude-opus-5-5", "name": "Opus 5.5", "isCustom": false, "isDefault": true,
+             "capabilities": {"optionDescriptors": [
+                {"id": "effort", "label": "Effort", "type": "select",
+                 "options": [{"id": "low", "label": "Low"}, {"id": "high", "label": "High", "isDefault": true}]}]}},
+            {"slug": "claude-haiku-5-5", "name": "Haiku 5.5", "isCustom": false, "capabilities": null}
+        ]
+    })])
+}
+
+#[test]
+fn the_composer_offers_the_selected_threads_environment_catalog() {
+    let mut s = state();
+    s.select(&ThreadId::new("a1"));
+    // No catalog reported yet: the built-in list.
+    assert_eq!(s.composer_catalog().picker(None).len(), 3);
+    s.apply(Update::ProvidersUpdated {
+        environment_id: EnvironmentId::new("local"),
+        catalog: server_catalog(),
+    });
+    let groups = s.composer_catalog().picker(None);
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].label, "Claude");
+    // A thread in another environment still sees its own (fallback) list.
+    s.select(&ThreadId::new("r1"));
+    assert_eq!(s.composer_catalog().picker(None).len(), 3);
+}
+
+#[test]
+fn picking_a_server_model_and_option_applies_to_the_next_send() {
+    let mut s = state();
+    s.apply(Update::ProvidersUpdated {
+        environment_id: EnvironmentId::new("local"),
+        catalog: server_catalog(),
+    });
+    s.select(&ThreadId::new("a1"));
+    s.select_composer_model("claudeAgent", "claude-opus-5-5");
+    s.set_composer_option("effort", OptionValue::Choice("low".into()));
+    s.set_draft("go");
+    let Some(Command::SendMessage { model, .. }) = s.submit_composer(t(9)) else {
+        panic!("expected a send");
+    };
+    assert_eq!(model.instance_id, "claudeAgent");
+    assert_eq!(model.model, "claude-opus-5-5");
+    assert_eq!(
+        model.options,
+        vec![("effort".to_owned(), OptionValue::Choice("low".into()))]
+    );
+}
+
+#[test]
+fn a_new_thread_starts_with_the_projects_last_pick_then_the_default_model() {
+    let mut s = state();
+    s.apply(Update::ProvidersUpdated {
+        environment_id: EnvironmentId::new("local"),
+        catalog: server_catalog(),
+    });
+    s.select(&ThreadId::new("a1"));
+    s.select_composer_model("claudeAgent", "claude-haiku-5-5");
+
+    // Project `a` remembers the pick; project `b` has none, so the default applies.
+    s.set_default_model(Some(ModelSelection::new(ProviderKind::Codex, "gpt-5.5")));
+    let Some(Command::CreateThread { model, .. }) = s.new_thread_in(&ProjectId::new("a"), t(10))
+    else {
+        panic!("expected create");
+    };
+    assert_eq!(model.model, "claude-haiku-5-5");
+    let Some(Command::CreateThread { model, .. }) = s.new_thread_in(&ProjectId::new("b"), t(11))
+    else {
+        panic!("expected create");
+    };
+    assert_eq!(model.model, "gpt-5.5");
+
+    // Without either, the thread inherits the selected thread's choice (previous behaviour).
+    let mut s = state();
+    s.select(&ThreadId::new("a1"));
+    let Some(Command::CreateThread { model, .. }) = s.new_thread_in(&ProjectId::new("b"), t(12))
+    else {
+        panic!("expected create");
+    };
+    assert_eq!(model.model, "gpt-5.5-codex");
+}
+
+fn question_item(id: &str, request: &str) -> TranscriptItem {
+    use super::question::{Question, QuestionOption};
+    let option = |label: &str| QuestionOption {
+        label: label.into(),
+        description: String::new(),
+        value: None,
+    };
+    let question = |id: &str, required: Option<bool>| Question {
+        id: id.into(),
+        header: id.to_uppercase(),
+        question: format!("{id}?"),
+        options: vec![option("yes"), option("no")],
+        multi_select: false,
+        allow_custom_answer: None,
+        initial_answer: None,
+        required,
+    };
+    item(
+        id,
+        ItemKind::Question {
+            request_id: RequestId::new(request),
+            questions: vec![question("a", None), question("b", Some(false))],
+            state: QuestionState::Pending,
+            answers: Vec::new(),
+        },
+    )
+}
+
+#[test]
+fn a_pending_question_makes_the_thread_waiting_until_answered_then_sends_the_answers() {
+    let mut s = state();
+    s.select(&ThreadId::new("a1"));
+    s.apply(Update::TranscriptLoaded {
+        thread_id: ThreadId::new("a1"),
+        items: vec![question_item("q", "req")],
+    });
+    let req = RequestId::new("req");
+    assert_eq!(
+        s.thread_status(&ThreadId::new("a1")),
+        Some(ThreadStatus::Waiting)
+    );
+    assert!(s.pending_question().is_some());
+    assert!(
+        s.pending_approval().is_none(),
+        "a question is not an approval"
+    );
+
+    // Required question `a` blocks the submit; optional `b` doesn't.
+    assert!(!s.question_ready(&req));
+    assert_eq!(s.submit_question(&req), None);
+    s.toggle_question_option(&req, "a", "no");
+    assert!(s.question_ready(&req));
+
+    let Some(Command::RespondToQuestion {
+        thread_id, answers, ..
+    }) = s.submit_question(&req)
+    else {
+        panic!("expected answers");
+    };
+    assert_eq!(thread_id, ThreadId::new("a1"));
+    assert_eq!(
+        answers,
+        vec![("a".to_owned(), question::Answer::Single("no".into()))]
+    );
+    // Optimistically resolved: no longer waiting, summary kept in the transcript.
+    assert_eq!(
+        s.thread_status(&ThreadId::new("a1")),
+        Some(ThreadStatus::Idle)
+    );
+    let ItemKind::Question { state, answers, .. } =
+        &s.transcript(&ThreadId::new("a1")).items()[0].kind
+    else {
+        panic!()
+    };
+    assert_eq!(*state, QuestionState::Answered);
+    assert_eq!(answers, &vec![("A".to_owned(), "no".to_owned())]);
+}
+
+#[test]
+fn dismissing_a_question_resolves_it_without_answers() {
+    let mut s = state();
+    s.select(&ThreadId::new("a1"));
+    s.apply(Update::TranscriptLoaded {
+        thread_id: ThreadId::new("a1"),
+        items: vec![question_item("q", "req")],
+    });
+    let req = RequestId::new("req");
+    assert!(matches!(
+        s.dismiss_question(&req),
+        Some(Command::DismissQuestion { .. })
+    ));
+    assert!(s.pending_question().is_none());
+    assert_eq!(s.dismiss_question(&req), None, "only once");
+}
+
+fn plain_shortcut(key: &str) -> String {
+    format!("Mod+{key}")
+}
+
+#[test]
+fn the_palette_lists_actions_then_threads_newest_first_then_projects() {
+    let mut s = state();
+    let items = s.palette_items(&plain_shortcut);
+    let titles: Vec<_> = items.iter().map(|i| i.title.as_str()).collect();
+    // No thread selected: no terminal/diff/archive actions.
+    assert_eq!(
+        &titles[..5],
+        [
+            "New thread",
+            "Add environment…",
+            "Show archived threads",
+            "Switch theme",
+            "Open settings"
+        ]
+    );
+    // Threads newest first: a2 (5) > b1 (3) > r1 (2) > a1 (1).
+    let threads: Vec<_> = items
+        .iter()
+        .filter(|i| i.group == palette::PaletteGroup::Thread)
+        .map(|i| i.title.as_str())
+        .collect();
+    assert_eq!(threads, ["a2", "b1", "r1", "a1"]);
+    let a2 = items.iter().find(|i| i.title == "a2").unwrap();
+    assert_eq!(a2.subtitle, "a · local");
+    assert_eq!(
+        items.last().unwrap().target,
+        palette::PaletteTarget::NewThreadIn(ProjectId::new("r"))
+    );
+
+    s.select(&ThreadId::new("a1"));
+    let titles: Vec<_> = s
+        .palette_items(&plain_shortcut)
+        .into_iter()
+        .map(|i| i.title)
+        .collect();
+    assert!(titles.contains(&"Toggle terminal".to_owned()));
+    assert!(titles.contains(&"Toggle diff panel".to_owned()));
+    assert!(titles.contains(&"Archive thread: a1".to_owned()));
+}
+
+#[test]
+fn archived_threads_sort_last_in_the_palette_and_say_so() {
+    let mut s = state();
+    let mut archived = thread("b1", "b", 4);
+    archived.archived = true;
+    s.apply(Update::ThreadUpserted(archived));
+    let items = s.palette_items(&plain_shortcut);
+    let threads: Vec<_> = items
+        .iter()
+        .filter(|i| i.group == palette::PaletteGroup::Thread)
+        .collect();
+    assert_eq!(threads.last().unwrap().title, "b1");
+    assert_eq!(threads.last().unwrap().subtitle, "Archived · b · local");
+}
+
+#[test]
+fn archiving_the_selected_thread_selects_a_neighbour_and_sends_the_command() {
+    let mut s = state();
+    // Sidebar order (local first): a2, a1, b1, then remote r1.
+    s.select(&ThreadId::new("a2"));
+    assert_eq!(
+        s.archive_thread(&ThreadId::new("a2")),
+        Some(Command::ArchiveThread {
+            thread_id: ThreadId::new("a2")
+        })
+    );
+    assert!(s.thread(&ThreadId::new("a2")).unwrap().archived);
+    assert_eq!(s.selected(), Some(&ThreadId::new("a1")));
+    assert_eq!(
+        s.archive_thread(&ThreadId::new("a2")),
+        None,
+        "already archived"
+    );
+    assert_eq!(s.archive_thread(&ThreadId::new("nope")), None);
+
+    // The last thread falls back to the previous one.
+    s.select(&ThreadId::new("r1"));
+    s.archive_thread(&ThreadId::new("r1"));
+    assert_eq!(s.selected(), Some(&ThreadId::new("b1")));
 }

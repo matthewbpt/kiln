@@ -3,28 +3,41 @@
 //! command palette) as `impl Workspace` blocks.
 
 mod composer;
+mod diff_panel;
 mod environment_dialog;
 mod palette;
+mod question_card;
+mod settings;
 mod sidebar;
+mod terminal_dock;
+pub mod terminal_pane;
 mod thread_view;
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use chrono::Utc;
-use gpui_kit::component::input::{InputEvent, TextareaState};
+use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::backend::Backend;
-use crate::model::{AppState, Command, ProjectId, ThreadId, TranscriptChange, Update};
+use crate::model::{AppState, Command, ProjectId, RequestId, ThreadId, TranscriptChange, Update};
 use crate::theme::ActiveTokens as _;
 use environment_dialog::AddEnvironmentDialog;
+use terminal_dock::ThreadTerminals;
 
 actions!(
     t3r,
     [
         NewThread,
         ToggleCommandPalette,
+        OpenSettings,
+        PaletteNext,
+        PalettePrevious,
+        ToggleTerminal,
+        ToggleDiff,
+        NewTerminal,
         SelectNextThread,
         SelectPreviousThread,
         CloseOverlay,
@@ -55,14 +68,23 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(secondary!("n"), NewThread, None),
         KeyBinding::new(secondary!("k"), ToggleCommandPalette, None),
+        KeyBinding::new(secondary!("j"), ToggleTerminal, None),
+        KeyBinding::new(secondary!("d"), ToggleDiff, None),
+        KeyBinding::new(secondary!("shift-j"), NewTerminal, None),
         KeyBinding::new(secondary!("q"), Quit, None),
+        KeyBinding::new(secondary!(","), OpenSettings, None),
+        // The palette's search field would otherwise keep the arrow keys for itself.
+        KeyBinding::new("down", PaletteNext, Some("Palette > Input")),
+        KeyBinding::new("up", PalettePrevious, Some("Palette > Input")),
+        KeyBinding::new("escape", CloseOverlay, Some("Palette > Input")),
+        KeyBinding::new("escape", CloseOverlay, Some("Settings > Input")),
         // Arrow keys navigate threads unless a text field has focus (the
         // field's own bindings win there); cmd/ctrl-alt works everywhere.
-        KeyBinding::new("down", SelectNextThread, Some("Workspace")),
-        KeyBinding::new("up", SelectPreviousThread, Some("Workspace")),
+        KeyBinding::new("down", SelectNextThread, Some("Workspace && !Terminal")),
+        KeyBinding::new("up", SelectPreviousThread, Some("Workspace && !Terminal")),
         KeyBinding::new(secondary!("alt-down"), SelectNextThread, None),
         KeyBinding::new(secondary!("alt-up"), SelectPreviousThread, None),
-        KeyBinding::new("escape", CloseOverlay, Some("Workspace")),
+        KeyBinding::new("escape", CloseOverlay, Some("Workspace && !Terminal")),
     ]);
 }
 
@@ -76,7 +98,20 @@ pub struct Workspace {
     list_thread: Option<ThreadId>,
     sidebar_width: Pixels,
     resizing_sidebar: bool,
-    palette_open: bool,
+    resizing_terminal: bool,
+    resizing_diff: bool,
+    diff_open: bool,
+    diff_width: Pixels,
+    diff_rows: diff_panel::DiffRows,
+    diff_scroll: UniformListScrollHandle,
+    terminals: HashMap<ThreadId, ThreadTerminals>,
+    question_inputs: HashMap<(RequestId, String), (Entity<InputState>, Subscription)>,
+    terminal_height: Pixels,
+    terminal_command: Option<(String, Vec<String>)>,
+    palette: Option<palette::PaletteState>,
+    settings_open: bool,
+    settings_rename: Option<settings::RenameState>,
+    preferences_path: Option<std::path::PathBuf>,
     add_environment: Option<AddEnvironmentDialog>,
     /// The selection the backend was last told about.
     backend_selection: Option<ThreadId>,
@@ -129,7 +164,20 @@ impl Workspace {
             list_thread: None,
             sidebar_width: px(272.),
             resizing_sidebar: false,
-            palette_open: false,
+            resizing_terminal: false,
+            resizing_diff: false,
+            diff_open: false,
+            diff_width: diff_panel::default_width(),
+            diff_rows: Default::default(),
+            diff_scroll: UniformListScrollHandle::new(),
+            terminals: HashMap::new(),
+            question_inputs: HashMap::new(),
+            terminal_height: terminal_dock::default_height(),
+            terminal_command: None,
+            palette: None,
+            settings_open: false,
+            settings_rename: None,
+            preferences_path: None,
             add_environment: None,
             backend_selection: None,
             _updates: updates,
@@ -138,6 +186,8 @@ impl Workspace {
         for update in initial {
             this.apply_update(update);
         }
+        // Actions only reach the workspace when focus is inside it.
+        this.focus.focus(window, cx);
         this
     }
 
@@ -163,6 +213,16 @@ impl Workspace {
         }
         if let Some(result) = outcome.add_environment {
             self.finish_add_environment(result);
+        }
+        let state = &self.state;
+        self.terminals.retain(|id, _| state.thread(id).is_some());
+        if self.diff_open
+            && self
+                .state
+                .selected()
+                .is_some_and(|id| outcome.turns_changed.contains(id))
+        {
+            self.load_diff();
         }
         let selected = self.state.selected().cloned();
         self.sync_backend_selection();
@@ -231,6 +291,12 @@ impl Workspace {
             self.composer
                 .update(cx, |c, cx| c.set_value(draft, window, cx));
         }
+        if self.diff_open
+            && let Some(thread) = self.state.selected()
+            && self.state.diffs().state(thread).is_none()
+        {
+            self.load_diff();
+        }
         cx.notify();
     }
 
@@ -256,7 +322,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.execute(command);
-        self.palette_open = false;
+        self.palette = None;
         self.selection_changed(window, cx);
         self.composer.focus_handle(cx).focus(window, cx);
     }
@@ -276,18 +342,17 @@ impl Workspace {
         self.selection_changed(window, cx);
     }
 
-    fn toggle_palette(&mut self, _: &ToggleCommandPalette, _: &mut Window, cx: &mut Context<Self>) {
-        self.palette_open = !self.palette_open;
-        cx.notify();
-    }
-
-    fn close_overlay(&mut self, _: &CloseOverlay, _: &mut Window, cx: &mut Context<Self>) {
+    fn close_overlay(&mut self, _: &CloseOverlay, window: &mut Window, cx: &mut Context<Self>) {
         if self.add_environment.is_some() {
             self.add_environment = None;
             cx.notify();
-        } else if self.palette_open {
-            self.palette_open = false;
+        } else if self.settings_rename.is_some() {
+            self.settings_rename = None;
             cx.notify();
+        } else if self.settings_open {
+            self.close_settings(window, cx);
+        } else if self.palette.is_some() {
+            self.close_palette(window, cx);
         } else {
             cx.propagate();
         }
@@ -351,9 +416,15 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::select_next))
             .on_action(cx.listener(Self::select_previous))
             .on_action(cx.listener(Self::toggle_palette))
+            .on_action(cx.listener(Self::palette_next))
+            .on_action(cx.listener(Self::palette_previous))
+            .on_action(cx.listener(Self::open_settings_action))
+            .on_action(cx.listener(Self::toggle_terminal))
+            .on_action(cx.listener(Self::toggle_diff))
+            .on_action(cx.listener(Self::new_terminal))
             .on_action(cx.listener(Self::close_overlay))
             .on_action(|_: &Quit, _, cx| cx.quit())
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
                 if this.resizing_sidebar {
                     this.sidebar_width = ev
                         .position
@@ -361,12 +432,26 @@ impl Render for Workspace {
                         .clamp(px(MIN_SIDEBAR_WIDTH), px(MAX_SIDEBAR_WIDTH));
                     cx.notify();
                 }
+                if this.resizing_diff {
+                    let window_width = window.bounds().size.width;
+                    this.diff_width = (window_width - ev.position.x)
+                        .clamp(px(diff_panel::MIN_DIFF_WIDTH), window_width * 0.7);
+                    cx.notify();
+                }
+                if this.resizing_terminal {
+                    let window_height = window.bounds().size.height;
+                    this.terminal_height = (window_height - ev.position.y)
+                        .clamp(px(terminal_dock::MIN_TERMINAL_HEIGHT), window_height * 0.75);
+                    cx.notify();
+                }
             }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    if this.resizing_sidebar {
+                    if this.resizing_sidebar || this.resizing_terminal || this.resizing_diff {
                         this.resizing_sidebar = false;
+                        this.resizing_diff = false;
+                        this.resizing_terminal = false;
                         cx.notify();
                     }
                 }),
@@ -399,7 +484,11 @@ impl Render for Workspace {
                     ),
             )
             .child(main)
-            .when(self.palette_open, |d| {
+            .children(self.render_diff_panel(cx))
+            .when(self.settings_open, |d| {
+                d.child(self.render_settings(window, cx))
+            })
+            .when(self.palette.is_some(), |d| {
                 d.child(self.render_palette(window, cx))
             })
             .when(self.add_environment.is_some(), |d| {

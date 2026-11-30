@@ -253,7 +253,50 @@ impl Backend for DemoBackend {
                     }));
             }
             // The demo world has no servers to pair with.
-            Command::AddEnvironment { .. } | Command::RemoveEnvironment { .. } => {}
+            Command::AddEnvironment { .. }
+            | Command::RemoveEnvironment { .. }
+            | Command::ReconnectEnvironment { .. } => {}
+            Command::RenameEnvironment {
+                environment_id,
+                label,
+            } => {
+                let mut inner = self.inner.lock().unwrap();
+                let known = inner
+                    .snapshot
+                    .environments
+                    .iter()
+                    .find(|e| e.id == environment_id)
+                    .cloned();
+                if let Some(environment) = known {
+                    inner.broadcast(Update::EnvironmentUpserted(Environment {
+                        label,
+                        ..environment
+                    }));
+                }
+            }
+            Command::ArchiveThread { thread_id } => {
+                let mut inner = self.inner.lock().unwrap();
+                if let Some(mut shell) = inner.shell(&thread_id) {
+                    shell.archived = true;
+                    inner.broadcast(Update::ThreadUpserted(shell));
+                }
+            }
+            // Answers are applied optimistically by the view-model; the scripted agent moves on
+            // without them.
+            Command::RespondToQuestion { .. } | Command::DismissQuestion { .. } => {}
+            Command::LoadDiff {
+                thread_id, scope, ..
+            } => {
+                let inner = self.inner.clone();
+                self.handle.spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    inner.lock().unwrap().broadcast(Update::DiffLoaded {
+                        thread_id,
+                        scope,
+                        result: Ok(DEMO_DIFF.to_owned()),
+                    });
+                });
+            }
         }
     }
 }
@@ -445,14 +488,8 @@ fn tool_item(id: &str, status: ToolStatus, detail: &str) -> TranscriptItem {
 /// remote environment.
 pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
     let mins = |m: i64| now - chrono::Duration::minutes(m);
-    let codex = ModelSelection {
-        provider: ProviderKind::Codex,
-        model: "gpt-5.5-codex".into(),
-    };
-    let claude = ModelSelection {
-        provider: ProviderKind::ClaudeAgent,
-        model: "claude-opus-5-5".into(),
-    };
+    let codex = ModelSelection::new(ProviderKind::Codex, "gpt-5.5-codex");
+    let claude = ModelSelection::new(ProviderKind::ClaudeAgent, "claude-opus-5-5");
     let shell =
         |id: &str, project: &str, title: &str, updated: i64, model: &ModelSelection| ThreadShell {
             id: ThreadId::new(id),
@@ -614,8 +651,60 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
             ItemKind::ToolCall {
                 name: "Bash".into(),
                 summary: "for i in $(seq 50); do cargo test -p t3-git restore; done".into(),
-                status: ToolStatus::Running,
+                status: ToolStatus::Completed,
                 detail: String::new(),
+            },
+        ),
+        item(
+            "f3",
+            ItemKind::Question {
+                request_id: RequestId::new("req-question"),
+                state: QuestionState::Pending,
+                answers: Vec::new(),
+                questions: vec![
+                    Question {
+                        id: "strategy".into(),
+                        header: "Fix strategy".into(),
+                        question: "The race is between the hidden-ref write and the worktree reset. How should I fix it?".into(),
+                        options: vec![
+                            QuestionOption {
+                                label: "Serialize with a lock".into(),
+                                description: "Take a per-repo lock around both steps (small, safe).".into(),
+                                value: Some("lock".into()),
+                            },
+                            QuestionOption {
+                                label: "Make the ref write atomic".into(),
+                                description: "Write to a temp ref and rename it into place.".into(),
+                                value: Some("atomic".into()),
+                            },
+                        ],
+                        multi_select: false,
+                        allow_custom_answer: None,
+                        initial_answer: None,
+                        required: None,
+                    },
+                    Question {
+                        id: "extras".into(),
+                        header: "Extras".into(),
+                        question: "Anything else to include?".into(),
+                        options: vec![
+                            QuestionOption {
+                                label: "Regression test".into(),
+                                description: "Loop the restore test 200 times in CI.".into(),
+                                value: None,
+                            },
+                            QuestionOption {
+                                label: "Changelog entry".into(),
+                                description: String::new(),
+                                value: None,
+                            },
+                        ],
+                        multi_select: true,
+                        allow_custom_answer: None,
+                        initial_answer: None,
+                        required: Some(false),
+                    },
+                ],
             },
         ),
     ];
@@ -702,8 +791,96 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
             (ThreadId::new("t-diff"), diff_items),
             (ThreadId::new("t-long"), long_items),
         ],
+        catalogs: vec![(EnvironmentId::new("env-local"), demo_catalog())],
     }
 }
+
+/// A server-style provider list: Claude with effort + fast mode, Codex, and a broken instance.
+fn demo_catalog() -> Catalog {
+    let effort = serde_json::json!({
+        "id": "effort", "label": "Effort", "type": "select",
+        "options": [{"id": "low", "label": "Low"}, {"id": "medium", "label": "Medium", "isDefault": true},
+                    {"id": "high", "label": "High"}]
+    });
+    let fast = serde_json::json!({"id": "fastMode", "label": "Fast mode", "type": "boolean"});
+    let model = |slug: &str, name: &str, default: bool, opts: &[&serde_json::Value]| {
+        serde_json::json!({
+            "slug": slug, "name": name, "isCustom": false, "isDefault": default,
+            "capabilities": {"optionDescriptors": opts}
+        })
+    };
+    Catalog::from_wire(&[
+        serde_json::json!({
+            "instanceId": "claudeAgent", "driver": "claudeAgent", "displayName": "Claude",
+            "enabled": true, "installed": true, "status": "ready",
+            "models": [
+                model("claude-opus-5-5", "Claude Opus 5.5", true, &[&effort, &fast]),
+                model("claude-sonnet-5-5", "Claude Sonnet 5.5", false, &[&effort]),
+                model("claude-haiku-5-5", "Claude Haiku 5.5", false, &[]),
+            ]
+        }),
+        serde_json::json!({
+            "instanceId": "codex", "driver": "codex", "displayName": "Codex",
+            "enabled": true, "installed": true, "status": "ready",
+            "models": [model("gpt-5.5-codex", "GPT-5.5 Codex", true, &[&effort]),
+                       model("gpt-5.5", "GPT-5.5", false, &[&effort])]
+        }),
+        serde_json::json!({
+            "instanceId": "antigravity", "driver": "antigravity", "displayName": "Antigravity",
+            "enabled": true, "installed": false, "status": "error",
+            "message": "Antigravity is not installed",
+            "models": [model("gemini-3-pro", "Gemini 3 Pro", true, &[])]
+        }),
+    ])
+}
+
+/// A small realistic diff for the demo backend.
+pub const DEMO_DIFF: &str = "\
+diff --git a/crates/t3-app/src/ui/sidebar.rs b/crates/t3-app/src/ui/sidebar.rs
+index 3f2a1b0..9c4d7e1 100644
+--- a/crates/t3-app/src/ui/sidebar.rs
++++ b/crates/t3-app/src/ui/sidebar.rs
+@@ -1,8 +1,9 @@
+ //! Left sidebar: environment headers → collapsible projects → thread rows.
+ 
+ use chrono::{DateTime, Utc};
+-use gpui_kit::component::{Icon, IconName};
++use gpui_kit::component::{Icon, IconName, Sizable as _};
+ use gpui_kit::*;
++use gpui_kit::prelude::FluentBuilder as _;
+ 
+ use super::{NewThread, Workspace};
+ use crate::model::{ConnectionState, EnvironmentKind, ThreadShell};
+@@ -42,7 +43,7 @@ impl Workspace {
+         let mut list = div()
+             .id(\"sidebar-scroll\")
+             .flex()
+-            .flex_col()
++            .flex_col().gap_1()
+             .flex_1()
+             .min_h_0()
+             .overflow_y_scroll();
+diff --git a/crates/t3-app/src/model/diff.rs b/crates/t3-app/src/model/diff.rs
+new file mode 100644
+index 0000000..a1b2c3d
+--- /dev/null
++++ b/crates/t3-app/src/model/diff.rs
+@@ -0,0 +1,6 @@
++//! Unified diff text → files, hunks and lines.
++
++pub fn parse(text: &str) -> Vec<FileDiff> {
++    let mut files = Vec::new();
++    files
++}
+diff --git a/docs/old-notes.md b/docs/old-notes.md
+deleted file mode 100644
+index 7e8f9a0..0000000
+--- a/docs/old-notes.md
++++ /dev/null
+@@ -1,2 +0,0 @@
+-# Old notes
+-Superseded by PLAN.md.
+";
 
 #[cfg(test)]
 mod tests {

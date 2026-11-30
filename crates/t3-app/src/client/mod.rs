@@ -22,8 +22,8 @@ use tokio::task::JoinHandle;
 
 use crate::backend::Backend;
 use crate::model::{
-    Command, Environment, EnvironmentId, EnvironmentKind, ItemId, ItemKind, Project, ProjectId,
-    Snapshot, ThreadId, ThreadShell, TranscriptItem, Update,
+    Catalog, Command, Environment, EnvironmentId, EnvironmentKind, ItemId, ItemKind, Project,
+    ProjectId, Snapshot, ThreadId, ThreadShell, TranscriptItem, Update,
 };
 
 /// Label of the embedded server's environment.
@@ -147,6 +147,7 @@ impl Hub {
             }
             Update::EnvironmentRemoved(id) => {
                 s.environments.retain(|e| &e.id != id);
+                s.catalogs.retain(|(env, _)| env != id);
                 let gone: Vec<ProjectId> = s
                     .projects
                     .iter()
@@ -172,6 +173,13 @@ impl Hub {
             Update::ThreadRemoved(id) => {
                 s.threads.retain(|t| &t.id != id);
                 self.thread_env.remove(id);
+            }
+            Update::ProvidersUpdated {
+                environment_id,
+                catalog,
+            } => {
+                s.catalogs.retain(|(id, _)| id != environment_id);
+                s.catalogs.push((environment_id.clone(), catalog.clone()));
             }
             _ => {}
         }
@@ -359,7 +367,9 @@ async fn watch_environment(shared: Arc<Shared>, client: Arc<EnvironmentClient>) 
     };
     let mut connection = client.connection_state().subscribe();
     let mut shell = client.shell().subscribe();
+    let mut config = client.config().subscribe();
     let mut mirror = EnvMirror::default();
+    let mut catalog: Option<Catalog> = None;
     loop {
         let label = match kind {
             EnvironmentKind::Local => LOCAL_LABEL.to_owned(),
@@ -373,10 +383,25 @@ async fn watch_environment(shared: Arc<Shared>, client: Arc<EnvironmentClient>) 
         for update in updates {
             shared.broadcast(update);
         }
+        let next = client
+            .config()
+            .read()
+            .as_ref()
+            .map(|c| Catalog::from_wire(&c.providers));
+        if let Some(next) = next
+            && catalog.as_ref() != Some(&next)
+        {
+            catalog = Some(next.clone());
+            shared.broadcast(Update::ProvidersUpdated {
+                environment_id: EnvironmentId::new(id.as_str()),
+                catalog: next,
+            });
+        }
         shared.ensure_subscription();
         tokio::select! {
             more = connection.changed() => if !more { break },
             more = shell.changed() => if !more { break },
+            more = config.changed() => if !more { break },
         }
     }
 }
@@ -385,7 +410,18 @@ async fn mirror_thread(shared: Arc<Shared>, thread_id: ThreadId, subscription: T
     let state = subscription.state().clone();
     let mut changes = state.subscribe();
     let mut prev: Option<Vec<TranscriptItem>> = None;
+    let mut turns: Option<u64> = None;
     loop {
+        let count = state.read().projection.as_ref().map(map::turn_count);
+        if let Some(count) = count
+            && turns != Some(count)
+        {
+            turns = Some(count);
+            shared.broadcast(Update::TurnCount {
+                thread_id: thread_id.clone(),
+                count,
+            });
+        }
         let next = state.read().projection.as_ref().map(map::transcript);
         if let Some(next) = next {
             for update in transcript_updates(&thread_id, prev.as_deref(), &next) {
@@ -473,6 +509,33 @@ impl ClientBackend {
         });
     }
 
+    /// Renames a remote environment (the embedded server's "Local" label is fixed).
+    fn rename_environment(&self, id: &EnvironmentId, label: String) {
+        let label = label.trim().to_owned();
+        if label.is_empty() || self.shared.local_environment_id.as_deref() == Some(id.as_str()) {
+            return;
+        }
+        if let Err(error) = self.shared.registry.rename(id.as_str(), &label) {
+            tracing::warn!("renaming environment: {error}");
+            return;
+        }
+        let known = {
+            let hub = self.shared.hub.lock().unwrap();
+            hub.snapshot
+                .environments
+                .iter()
+                .find(|e| &e.id == id)
+                .cloned()
+        };
+        if let Some(environment) = known {
+            self.shared
+                .broadcast(Update::EnvironmentUpserted(Environment {
+                    label,
+                    ..environment
+                }));
+        }
+    }
+
     fn dispatch(&self, command: Command) {
         if let Command::CreateThread {
             thread_id,
@@ -496,13 +559,33 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         Command::SendMessage { thread_id, .. }
         | Command::Stop { thread_id }
         | Command::RespondToApproval { thread_id, .. }
+        | Command::RespondToQuestion { thread_id, .. }
+        | Command::DismissQuestion { thread_id, .. }
+        | Command::LoadDiff { thread_id, .. }
+        | Command::ArchiveThread { thread_id }
         | Command::CreateThread { thread_id, .. } => thread_id.clone(),
-        Command::AddEnvironment { .. } | Command::RemoveEnvironment { .. } => return,
+        Command::AddEnvironment { .. }
+        | Command::RemoveEnvironment { .. }
+        | Command::RenameEnvironment { .. }
+        | Command::ReconnectEnvironment { .. } => return,
     };
     let Some(client) = shared.environment_of(&thread_id) else {
         shared.report_failure(&thread_id, "Could not send", "environment unavailable");
         return;
     };
+    if let Command::LoadDiff { scope, request, .. } = &command {
+        let (tag, payload) = map::diff_rpc(&thread_id, *request);
+        let result = match client.call(tag, payload).await {
+            Ok(value) => Ok(map::diff_text(&value)),
+            Err(error) => Err(map::diff_error(&error)),
+        };
+        shared.broadcast(Update::DiffLoaded {
+            thread_id,
+            scope: *scope,
+            result,
+        });
+        return;
+    }
     let facts = shared.facts(&thread_id);
     let mut outgoing = Vec::new();
     outgoing.extend(map::runtime_mode_update(&command, &facts));
@@ -536,6 +619,15 @@ impl Backend for ClientBackend {
                     && let Err(error) = self.shared.registry.remove(environment_id.as_str())
                 {
                     tracing::warn!("removing environment: {error}");
+                }
+            }
+            Command::RenameEnvironment {
+                environment_id,
+                label,
+            } => self.rename_environment(&environment_id, label),
+            Command::ReconnectEnvironment { environment_id } => {
+                if let Some(client) = self.shared.registry.get(environment_id.as_str()) {
+                    client.wake();
                 }
             }
             other => self.dispatch(other),

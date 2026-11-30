@@ -6,6 +6,11 @@
 //! update local state optimistically and return the [`Command`] the UI forwards
 //! to the backend. Nothing in here touches GPUI, so it is unit-tested directly.
 
+pub mod catalog;
+pub mod diff;
+pub mod palette;
+pub mod prefs;
+pub mod question;
 mod transcript;
 mod types;
 
@@ -16,6 +21,8 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 
+pub use catalog::Catalog;
+pub use prefs::{Preferences, ThemePreference};
 pub use transcript::{Transcript, TranscriptChange};
 pub use types::*;
 
@@ -26,6 +33,7 @@ pub struct Snapshot {
     pub projects: Vec<Project>,
     pub threads: Vec<ThreadShell>,
     pub transcripts: Vec<(ThreadId, Vec<TranscriptItem>)>,
+    pub catalogs: Vec<(EnvironmentId, Catalog)>,
 }
 
 /// A change pushed by the backend.
@@ -47,6 +55,22 @@ pub enum Update {
     ItemUpserted {
         thread_id: ThreadId,
         item: TranscriptItem,
+    },
+    /// The environment's providers and models (its server config changed).
+    ProvidersUpdated {
+        environment_id: EnvironmentId,
+        catalog: Catalog,
+    },
+    /// How many turns (checkpoints) a thread has: the range diffs can cover.
+    TurnCount {
+        thread_id: ThreadId,
+        count: u64,
+    },
+    /// The server's answer to a [`Command::LoadDiff`]: the diff text, or why it failed.
+    DiffLoaded {
+        thread_id: ThreadId,
+        scope: diff::DiffScope,
+        result: Result<String, String>,
     },
     /// The outcome of a [`Command::AddEnvironment`]: `None` on success.
     AddEnvironmentFinished {
@@ -72,6 +96,34 @@ pub enum Command {
     },
     Stop {
         thread_id: ThreadId,
+    },
+    /// Answers to a pending question, keyed by question id.
+    RespondToQuestion {
+        thread_id: ThreadId,
+        request_id: RequestId,
+        answers: Vec<(String, question::Answer)>,
+    },
+    DismissQuestion {
+        thread_id: ThreadId,
+        request_id: RequestId,
+    },
+    ArchiveThread {
+        thread_id: ThreadId,
+    },
+    /// Rename an environment locally (the server's own name is untouched).
+    RenameEnvironment {
+        environment_id: EnvironmentId,
+        label: String,
+    },
+    /// Retry connecting now.
+    ReconnectEnvironment {
+        environment_id: EnvironmentId,
+    },
+    /// Fetch a diff; answered by [`Update::DiffLoaded`].
+    LoadDiff {
+        thread_id: ThreadId,
+        scope: diff::DiffScope,
+        request: diff::DiffRequest,
     },
     RespondToApproval {
         thread_id: ThreadId,
@@ -101,6 +153,17 @@ pub struct ApplyOutcome {
     pub transcript_changes: Vec<(ThreadId, TranscriptChange)>,
     /// Set by [`Update::AddEnvironmentFinished`]: `Err` carries the message to show.
     pub add_environment: Option<Result<(), String>>,
+    /// Threads whose turn count changed (an open diff should refresh).
+    pub turns_changed: Vec<ThreadId>,
+}
+
+/// Where a terminal for a thread can run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TerminalTarget {
+    /// On this machine, in `cwd`.
+    Local { cwd: String },
+    /// The thread's environment is remote (needs the terminal RPCs) or the thread is unknown.
+    Unsupported,
 }
 
 /// The composer's primary button.
@@ -141,6 +204,18 @@ pub struct AppState {
     /// Draft typed with no thread selected.
     orphan_draft: String,
     empty_transcript: Transcript,
+    catalogs: HashMap<EnvironmentId, Catalog>,
+    diffs: diff::DiffPanelState,
+    question_drafts: HashMap<RequestId, HashMap<String, question::DraftAnswer>>,
+    /// The last model picked in each project: what its next new thread starts with.
+    last_model: HashMap<ProjectId, ModelSelection>,
+    /// The user's default model (settings), used when a project has no last pick.
+    default_model: Option<ModelSelection>,
+}
+
+fn fallback_catalog() -> &'static Catalog {
+    static FALLBACK: std::sync::OnceLock<Catalog> = std::sync::OnceLock::new();
+    FALLBACK.get_or_init(Catalog::fallback)
 }
 
 impl AppState {
@@ -162,6 +237,7 @@ impl AppState {
                     .into_iter()
                     .map(|(id, items)| (id, Transcript::new(items)))
                     .collect();
+                self.catalogs = snapshot.catalogs.into_iter().collect();
                 self.pending_send.clear();
                 if self
                     .selected
@@ -183,6 +259,7 @@ impl AppState {
             }
             Update::EnvironmentRemoved(id) => {
                 self.environments.retain(|e| e.id != id);
+                self.catalogs.remove(&id);
                 let gone: Vec<ProjectId> = self
                     .projects
                     .iter()
@@ -221,6 +298,22 @@ impl AppState {
                 self.sync_pending_approval(&thread_id);
                 out.transcript_changes.push((thread_id, change));
             }
+            Update::ProvidersUpdated {
+                environment_id,
+                catalog,
+            } => {
+                self.catalogs.insert(environment_id, catalog);
+            }
+            Update::TurnCount { thread_id, count } => {
+                if self.diffs.set_turn_count(&thread_id, count) {
+                    out.turns_changed.push(thread_id);
+                }
+            }
+            Update::DiffLoaded {
+                thread_id,
+                scope,
+                result,
+            } => self.diffs.finish(&thread_id, scope, result),
             Update::AddEnvironmentFinished { error } => {
                 out.add_environment = Some(error.map_or(Ok(()), Err));
             }
@@ -257,6 +350,7 @@ impl AppState {
 
     fn remove_thread(&mut self, id: &ThreadId) {
         self.threads.remove(id);
+        self.diffs.forget(id);
         self.transcripts.remove(id);
         self.drafts.remove(id);
         self.composer_overrides.remove(id);
@@ -386,6 +480,30 @@ impl AppState {
             .collect()
     }
 
+    /// Where a terminal for `id` runs: the thread's worktree, else its project's workspace
+    /// root, and only for threads in the local environment.
+    pub fn terminal_target(&self, id: &ThreadId) -> TerminalTarget {
+        let Some(thread) = self.threads.get(id) else {
+            return TerminalTarget::Unsupported;
+        };
+        let Some(project) = self.project(&thread.project_id) else {
+            return TerminalTarget::Unsupported;
+        };
+        let local = self
+            .environments
+            .iter()
+            .any(|e| e.id == project.environment_id && e.kind == EnvironmentKind::Local);
+        if !local {
+            return TerminalTarget::Unsupported;
+        }
+        TerminalTarget::Local {
+            cwd: thread
+                .worktree_path
+                .clone()
+                .unwrap_or_else(|| project.workspace_root.clone()),
+        }
+    }
+
     // ---- sidebar intents -----------------------------------------------------------
 
     pub fn select(&mut self, id: &ThreadId) {
@@ -454,11 +572,27 @@ impl AppState {
     /// Creates a thread in `project_id` and selects it.
     pub fn new_thread_in(&mut self, project_id: &ProjectId, now: DateTime<Utc>) -> Option<Command> {
         let project_id = self.project(project_id)?.id.clone();
-        let (model, runtime_mode) = self
+        let inherited = self
             .selected
             .as_ref()
-            .and_then(|id| self.composer_selection(id))
-            .unwrap_or_else(default_composer_selection);
+            .and_then(|id| self.composer_selection(id));
+        let (model, runtime_mode) = match (
+            self.last_model
+                .get(&project_id)
+                .or(self.default_model.as_ref())
+                .cloned(),
+            inherited,
+        ) {
+            (Some(model), Some((_, mode))) => (model, mode),
+            (Some(model), None) => (model, RuntimeMode::default()),
+            (None, Some(selection)) => selection,
+            (None, None) => (
+                self.catalog_of_project(&project_id)
+                    .default_selection()
+                    .unwrap_or_else(default_model),
+                RuntimeMode::default(),
+            ),
+        };
         let thread_id = ThreadId::new(uuid::Uuid::new_v4().to_string());
         self.threads.insert(
             thread_id.clone(),
@@ -531,6 +665,74 @@ impl AppState {
 
     pub fn set_composer_model(&mut self, model: ModelSelection) {
         self.edit_composer_selection(|m, _| *m = model);
+        self.remember_model();
+    }
+
+    /// The selected thread's environment's catalog (the built-in list when the server
+    /// reported none).
+    pub fn composer_catalog(&self) -> &Catalog {
+        match self
+            .selected_thread()
+            .map(|t| self.catalog_of_project(&t.project_id))
+        {
+            Some(catalog) => catalog,
+            None => fallback_catalog(),
+        }
+    }
+
+    fn catalog_of_project(&self, project: &ProjectId) -> &Catalog {
+        self.project(project)
+            .and_then(|p| self.catalogs.get(&p.environment_id))
+            .filter(|c| !c.is_empty())
+            .unwrap_or_else(|| fallback_catalog())
+    }
+
+    /// The catalog the settings' default-model picker offers: the local environment's, else any
+    /// environment's, else the built-in list.
+    pub fn settings_catalog(&self) -> &Catalog {
+        let local = self
+            .environments
+            .iter()
+            .filter(|e| e.kind == EnvironmentKind::Local)
+            .chain(self.environments.iter())
+            .find_map(|e| self.catalogs.get(&e.id).filter(|c| !c.is_empty()));
+        local.unwrap_or_else(|| fallback_catalog())
+    }
+
+    /// Picks a model from the catalog (resetting its options).
+    pub fn select_composer_model(&mut self, instance_id: &str, slug: &str) {
+        if let Some(selection) = self.composer_catalog().select_model(instance_id, slug) {
+            self.set_composer_model(selection);
+        }
+    }
+
+    pub fn set_composer_option(&mut self, id: &str, value: OptionValue) {
+        if let Some(current) = self.composer_model() {
+            self.set_composer_model(catalog::with_option(&current, id, value));
+        }
+    }
+
+    fn remember_model(&mut self) {
+        if let (Some(thread), Some(model)) = (self.selected_thread(), self.composer_model()) {
+            let project = thread.project_id.clone();
+            self.last_model.insert(project, model);
+        }
+    }
+
+    pub fn default_model(&self) -> Option<&ModelSelection> {
+        self.default_model.as_ref()
+    }
+
+    pub fn set_default_model(&mut self, model: Option<ModelSelection>) {
+        self.default_model = model;
+    }
+
+    pub fn last_models(&self) -> &HashMap<ProjectId, ModelSelection> {
+        &self.last_model
+    }
+
+    pub fn restore_last_models(&mut self, models: HashMap<ProjectId, ModelSelection>) {
+        self.last_model = models;
     }
 
     pub fn set_composer_runtime_mode(&mut self, mode: RuntimeMode) {
@@ -605,6 +807,284 @@ impl AppState {
         Some(Command::Stop { thread_id })
     }
 
+    // ---- command palette -------------------------------------------------------------
+
+    /// Everything the palette lists, in default order: actions, then threads (newest first,
+    /// archived last), then "new thread in …" per project.
+    pub fn palette_items(&self, shortcut: &dyn Fn(&str) -> String) -> Vec<palette::PaletteItem> {
+        use palette::{PaletteAction as A, PaletteGroup, PaletteItem, PaletteTarget};
+        let mut items = Vec::new();
+        let has_projects = !self.projects.is_empty();
+        if has_projects {
+            items.push(PaletteItem::action(
+                A::NewThread,
+                "New thread",
+                &shortcut("N"),
+            ));
+        }
+        if self.selected.is_some() {
+            items.push(PaletteItem::action(
+                A::ToggleTerminal,
+                "Toggle terminal",
+                &shortcut("J"),
+            ));
+            items.push(PaletteItem::action(
+                A::ToggleDiff,
+                "Toggle diff panel",
+                &shortcut("D"),
+            ));
+        }
+        items.push(PaletteItem::action(
+            A::AddEnvironment,
+            "Add environment…",
+            "",
+        ));
+        if let Some(thread) = self.selected_thread().filter(|t| !t.archived) {
+            items.push(PaletteItem::action(
+                A::ArchiveThread,
+                &format!("Archive thread: {}", thread.title),
+                "",
+            ));
+        }
+        items.push(PaletteItem::action(
+            A::ToggleArchived,
+            if self.show_archived {
+                "Hide archived threads"
+            } else {
+                "Show archived threads"
+            },
+            "",
+        ));
+        items.push(PaletteItem::action(
+            A::SwitchTheme,
+            "Switch theme",
+            "system → light → dark",
+        ));
+        items.push(PaletteItem::action(
+            A::OpenSettings,
+            "Open settings",
+            &shortcut(","),
+        ));
+
+        let env_label = |project: &Project| {
+            self.environments
+                .iter()
+                .find(|e| e.id == project.environment_id)
+                .map(|e| e.label.clone())
+                .unwrap_or_default()
+        };
+        let mut threads: Vec<&ThreadShell> = self.threads.values().collect();
+        threads.sort_by(|a, b| {
+            a.archived
+                .cmp(&b.archived)
+                .then(b.updated_at.cmp(&a.updated_at))
+                .then(a.id.cmp(&b.id))
+        });
+        for thread in threads {
+            let Some(project) = self.project(&thread.project_id) else {
+                continue;
+            };
+            let mut subtitle = format!("{} · {}", project.name, env_label(project));
+            if thread.archived {
+                subtitle = format!("Archived · {subtitle}");
+            }
+            items.push(PaletteItem {
+                group: PaletteGroup::Thread,
+                title: thread.title.clone(),
+                subtitle,
+                target: PaletteTarget::Thread(thread.id.clone()),
+            });
+        }
+        for project in &self.projects {
+            items.push(PaletteItem {
+                group: PaletteGroup::Project,
+                title: format!("New thread in {}", project.name),
+                subtitle: env_label(project),
+                target: PaletteTarget::NewThreadIn(project.id.clone()),
+            });
+        }
+        items
+    }
+
+    /// Archives a thread (optimistically) and moves the selection to a neighbour.
+    pub fn archive_thread(&mut self, id: &ThreadId) -> Option<Command> {
+        if self.threads.get(id).is_none_or(|t| t.archived) {
+            return None;
+        }
+        let order = self.navigation_order();
+        let at = order.iter().position(|o| o == id);
+        if let Some(thread) = self.threads.get_mut(id) {
+            thread.archived = true;
+        }
+        if self.selected.as_ref() == Some(id) && !self.show_archived {
+            self.selected = at.and_then(|ix| {
+                order
+                    .get(ix + 1)
+                    .or_else(|| ix.checked_sub(1).and_then(|p| order.get(p)))
+                    .cloned()
+            });
+        }
+        Some(Command::ArchiveThread {
+            thread_id: id.clone(),
+        })
+    }
+
+    // ---- diff panel ------------------------------------------------------------------
+
+    pub fn diffs(&self) -> &diff::DiffPanelState {
+        &self.diffs
+    }
+
+    pub fn diffs_mut(&mut self) -> &mut diff::DiffPanelState {
+        &mut self.diffs
+    }
+
+    // ---- questions ------------------------------------------------------------------
+
+    /// The first unanswered question in the selected thread.
+    pub fn pending_question(&self) -> Option<&TranscriptItem> {
+        let id = self.selected.as_ref()?;
+        self.transcripts.get(id)?.items().iter().find(|i| {
+            matches!(
+                i.kind,
+                ItemKind::Question {
+                    state: QuestionState::Pending,
+                    ..
+                }
+            )
+        })
+    }
+
+    pub fn question_draft(
+        &self,
+        request: &RequestId,
+        question_id: &str,
+    ) -> Option<&question::DraftAnswer> {
+        self.question_drafts.get(request)?.get(question_id)
+    }
+
+    fn question_of(&self, request: &RequestId, question_id: &str) -> Option<Question> {
+        let transcript = self.transcripts.get(self.selected.as_ref()?)?;
+        transcript.items().iter().find_map(|i| match &i.kind {
+            ItemKind::Question {
+                request_id,
+                questions,
+                state: QuestionState::Pending,
+                ..
+            } if request_id == request => questions.iter().find(|q| q.id == question_id).cloned(),
+            _ => None,
+        })
+    }
+
+    pub fn toggle_question_option(&mut self, request: &RequestId, question_id: &str, value: &str) {
+        let Some(q) = self.question_of(request, question_id) else {
+            return;
+        };
+        let drafts = self.question_drafts.entry(request.clone()).or_default();
+        let next = question::toggle_option(&q, drafts.get(question_id), value);
+        drafts.insert(question_id.to_owned(), next);
+    }
+
+    pub fn set_question_custom(&mut self, request: &RequestId, question_id: &str, text: &str) {
+        let Some(q) = self.question_of(request, question_id) else {
+            return;
+        };
+        let drafts = self.question_drafts.entry(request.clone()).or_default();
+        let next = question::set_custom_answer(&q, drafts.get(question_id), text);
+        drafts.insert(question_id.to_owned(), next);
+    }
+
+    /// Whether every required question has an answer.
+    pub fn question_ready(&self, request: &RequestId) -> bool {
+        self.pending_question_questions(request)
+            .is_some_and(|qs| question::build_answers(&qs, &self.drafts_of(request)).is_some())
+    }
+
+    fn drafts_of(&self, request: &RequestId) -> HashMap<String, question::DraftAnswer> {
+        self.question_drafts
+            .get(request)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn pending_question_questions(&self, request: &RequestId) -> Option<Vec<Question>> {
+        let transcript = self.transcripts.get(self.selected.as_ref()?)?;
+        transcript.items().iter().find_map(|i| match &i.kind {
+            ItemKind::Question {
+                request_id,
+                questions,
+                state: QuestionState::Pending,
+                ..
+            } if request_id == request => Some(questions.clone()),
+            _ => None,
+        })
+    }
+
+    /// Sends the answers (marking the question answered locally). `None` while a required
+    /// question is unanswered.
+    pub fn submit_question(&mut self, request: &RequestId) -> Option<Command> {
+        let thread_id = self.selected.clone()?;
+        let questions = self.pending_question_questions(request)?;
+        let answers = question::build_answers(&questions, &self.drafts_of(request))?;
+        let summary: Vec<(String, String)> = answers
+            .iter()
+            .map(|(id, answer)| {
+                let header = questions
+                    .iter()
+                    .find(|q| &q.id == id)
+                    .map_or(id.clone(), |q| q.header.clone());
+                let text = match answer {
+                    question::Answer::Single(s) => s.clone(),
+                    question::Answer::Multi(list) => list.join(", "),
+                };
+                (header, text)
+            })
+            .collect();
+        self.resolve_question(&thread_id, request, QuestionState::Answered, summary);
+        Some(Command::RespondToQuestion {
+            thread_id,
+            request_id: request.clone(),
+            answers,
+        })
+    }
+
+    pub fn dismiss_question(&mut self, request: &RequestId) -> Option<Command> {
+        let thread_id = self.selected.clone()?;
+        self.pending_question_questions(request)?;
+        self.resolve_question(&thread_id, request, QuestionState::Dismissed, Vec::new());
+        Some(Command::DismissQuestion {
+            thread_id,
+            request_id: request.clone(),
+        })
+    }
+
+    fn resolve_question(
+        &mut self,
+        thread_id: &ThreadId,
+        request: &RequestId,
+        new_state: QuestionState,
+        summary: Vec<(String, String)>,
+    ) {
+        self.question_drafts.remove(request);
+        if let Some(transcript) = self.transcripts.get_mut(thread_id) {
+            let item = transcript
+                .items()
+                .iter()
+                .find(|i| matches!(&i.kind, ItemKind::Question { request_id, .. } if request_id == request))
+                .map(|i| i.id.clone());
+            if let Some(item) = item {
+                transcript.update_kind(&item, |kind| {
+                    if let ItemKind::Question { state, answers, .. } = kind {
+                        *state = new_state;
+                        *answers = summary;
+                    }
+                    true
+                });
+            }
+        }
+        self.sync_pending_approval(thread_id);
+    }
+
     // ---- approvals -----------------------------------------------------------------
 
     /// The first unresolved approval in the selected thread.
@@ -648,12 +1128,6 @@ impl AppState {
     }
 }
 
-fn default_composer_selection() -> (ModelSelection, RuntimeMode) {
-    (
-        ModelSelection {
-            provider: ProviderKind::Codex,
-            model: ProviderKind::Codex.models()[0].to_string(),
-        },
-        RuntimeMode::default(),
-    )
+fn default_model() -> ModelSelection {
+    ModelSelection::new(ProviderKind::Codex, ProviderKind::Codex.models()[0])
 }

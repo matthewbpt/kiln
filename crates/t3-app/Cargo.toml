@@ -12,6 +12,7 @@ path = "src/main.rs"
 t3-protocol = { path = "../t3-protocol" }
 t3-client = { path = "../t3-client" }
 t3-server = { path = "../t3-server" }
+t3-terminal = { path = "../t3-terminal" }
 gpui-kit.workspace = true
 async-channel.workspace = true
 tokio.workspace = true

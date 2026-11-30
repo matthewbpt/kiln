@@ -303,3 +303,26 @@ async fn a_revoked_token_lands_in_auth_failed_until_new_credentials_arrive() {
     client.set_record(record);
     wait_for(client.connection_state(), |s| *s == ConnectionState::Ready).await;
 }
+
+#[tokio::test]
+async fn renaming_an_environment_keeps_the_connection_and_changes_only_its_label() {
+    let server = TestServer::start().await;
+    let registry = registry();
+    let client = pair_into(&registry, &server).await;
+    wait_for(client.connection_state(), |s| *s == ConnectionState::Ready).await;
+    let before = client.record();
+
+    registry
+        .rename(&client.environment_id(), "My devbox")
+        .unwrap();
+
+    let after = client.record();
+    assert_eq!(after.label, "My devbox");
+    assert_eq!(
+        (after.environment_id, after.base_url, after.token),
+        (before.environment_id, before.base_url, before.token)
+    );
+    assert_eq!(*client.connection_state().read(), ConnectionState::Ready);
+    // Unknown environments are ignored, not an error.
+    registry.rename("nope", "x").unwrap();
+}
