@@ -7831,6 +7831,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_urlencoded",
+ "thiserror 2.0.21",
  "url",
 ]
 
@@ -7861,6 +7862,8 @@ dependencies = [
  "futures",
  "hmac",
  "jsonschema",
+ "libc",
+ "portable-pty",
  "qrcode",
  "rand 0.9.5",
  "reqwest",

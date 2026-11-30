@@ -24,6 +24,7 @@ pub mod rpc;
 pub mod runtime_state;
 mod session;
 mod sessions;
+pub mod terminal;
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
