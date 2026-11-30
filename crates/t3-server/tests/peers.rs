@@ -459,3 +459,158 @@ async fn links_list_with_their_status_and_link_codes_are_single_use() {
         .await;
     assert_eq!(removed, json!({"removed": true, "endedThere": true}));
 }
+
+#[tokio::test]
+async fn a_link_reads_our_threads_read_only_through_the_link_routes() {
+    let mut a = Env::start("project-a").await;
+    let mut b = Env::start("project-b").await;
+    let mut agent = a.agent("project-a", "full-access").await;
+    let linked = link(&mut a, &b, McpClientAccess::ReadOnly).await;
+    let b_env = linked["environmentId"].as_str().unwrap().to_owned();
+    let token = std::fs::read_to_string(
+        std::fs::read_dir(a.harness.home.path().join("secrets"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path(),
+    )
+    .unwrap();
+
+    // A thread on B, which even a read-only link may read.
+    b.fake.script(|ctx| reply(ctx, "b reply"));
+    let launched = b
+        .rpc
+        .ok(
+            "orchestration.launchThread",
+            json!({"commandId": "bl", "projectId": "project-b", "title": "B thread",
+                   "modelSelection": {"instanceId": "claudeAgent", "model": "fake-model"},
+                   "runtimeMode": "full-access", "interactionMode": "default",
+                   "workspaceStrategy": {"type": "root"},
+                   "initialMessage": {"text": "hello b", "attachments": []}}),
+        )
+        .await;
+    let thread = launched["threadId"].as_str().unwrap().to_owned();
+    agent
+        .tool("t3_thread_wait", json!({"environmentId": b_env, "threadId": thread, "timeoutMs": 10000}))
+        .await
+        .unwrap();
+
+    let http = reqwest::Client::new();
+    let get = |path: String, token: Option<String>| {
+        let url = b.harness.url(&path);
+        let http = http.clone();
+        async move {
+            let mut request = http.get(url);
+            if let Some(token) = token {
+                request = request.bearer_auth(token);
+            }
+            request.send().await.unwrap()
+        }
+    };
+
+    // The stream: server-sent events carrying the thread's items, snapshot first.
+    let mut stream = get(
+        format!("/api/links/thread/stream?thread={thread}"),
+        Some(token.clone()),
+    )
+    .await;
+    assert_eq!(stream.status(), 200);
+    assert!(stream.headers()["content-type"].to_str().unwrap().starts_with("text/event-stream"));
+    assert!(stream.headers().contains_key("t3-link-expires-at"));
+    let mut seen = String::new();
+    while !seen.contains("\n\n") {
+        let chunk = tokio::time::timeout(Duration::from_secs(5), stream.chunk())
+            .await
+            .expect("the snapshot arrives")
+            .unwrap()
+            .expect("the stream is open");
+        seen.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    let first: Value =
+        serde_json::from_str(seen.lines().find_map(|l| l.strip_prefix("data:")).unwrap().trim()).unwrap();
+    assert_eq!(first["kind"], "snapshot", "{first}");
+    assert_eq!(first["projection"]["thread"]["title"], "B thread");
+    drop(stream);
+
+    // Refusals, with upstream's bodies.
+    let refusal = |response: reqwest::Response| async move {
+        (response.status().as_u16(), response.text().await.unwrap())
+    };
+    assert_eq!(
+        refusal(get(format!("/api/links/thread/stream?thread={thread}"), None).await).await,
+        (401, r#"{"error":"unauthorized"}"#.into())
+    );
+    assert_eq!(
+        refusal(get("/api/links/thread/stream".into(), Some(token.clone())).await).await,
+        (400, r#"{"error":"invalid_request"}"#.into())
+    );
+    assert_eq!(
+        refusal(get("/api/links/thread/stream?thread=nope".into(), Some(token.clone())).await).await,
+        (404, r#"{"error":"thread_not_found"}"#.into())
+    );
+    let with_origin = http
+        .get(b.harness.url(&format!("/api/links/thread/stream?thread={thread}")))
+        .bearer_auth(&token)
+        .header("origin", "http://evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refusal(with_origin).await, (403, r#"{"error":"origin_not_allowed"}"#.into()));
+    // Only a link's session reads here: an ordinary OAuth client does not.
+    let code = b.harness.pair(None);
+    let client = reqwest::Client::new();
+    let registered: Value = client
+        .post(b.harness.url("/oauth/mcp/register"))
+        .json(&json!({"redirect_uris": ["http://127.0.0.1/cb"]}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let verifier = "v".repeat(43);
+    let challenge = {
+        use base64::Engine;
+        use sha2::{Digest, Sha256};
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
+    };
+    let resource = format!("{}/mcp", b.harness.base);
+    let decided: Value = client
+        .post(b.harness.url("/oauth/mcp/decision"))
+        .json(&json!({"authorization": {"response_type": "code", "client_id": registered["client_id"],
+            "redirect_uri": "http://127.0.0.1/cb", "code_challenge": challenge,
+            "code_challenge_method": "S256", "resource": resource},
+            "decision": {"_tag": "pairing-code", "access": "read-only", "code": code}}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let redirect = url::Url::parse(decided["redirectTo"].as_str().unwrap()).unwrap();
+    let auth_code = redirect.query_pairs().find(|(k, _)| k == "code").unwrap().1.into_owned();
+    let issued: Value = client
+        .post(b.harness.url("/oauth/mcp/token"))
+        .form(&[("grant_type", "authorization_code"), ("code", &auth_code),
+                ("redirect_uri", "http://127.0.0.1/cb"),
+                ("client_id", registered["client_id"].as_str().unwrap()),
+                ("code_verifier", &verifier), ("resource", &resource)])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        refusal(
+            get(
+                format!("/api/links/thread/stream?thread={thread}"),
+                Some(issued["access_token"].as_str().unwrap().to_owned())
+            )
+            .await
+        )
+        .await,
+        (403, r#"{"error":"not_a_link_session"}"#.into())
+    );
+}

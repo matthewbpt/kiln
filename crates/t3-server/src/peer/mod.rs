@@ -11,6 +11,7 @@
 
 mod links;
 mod mcp_client;
+mod orchestrator_source;
 mod rpc;
 mod store;
 mod thread_routes;
@@ -78,6 +79,11 @@ impl PeerSupport {
             state.descriptor.label.clone(),
         ));
         let oauth = Arc::new(McpOAuth::new(state.clone(), enabled.shared())?);
+        let source: Arc<OnceLock<Arc<dyn LinkedThreadSource>>> = Arc::new(OnceLock::new());
+        // Linked environments read our threads from the orchestrator.
+        let _ = source.set(Arc::new(orchestrator_source::OrchestratorThreadSource(
+            state.orchestrator.clone(),
+        )));
         Ok(PeerSupport {
             authenticator: Arc::new(OAuthAuthenticator {
                 state: state.clone(),
@@ -88,7 +94,7 @@ impl PeerSupport {
             oauth,
             links,
             state,
-            source: Arc::new(OnceLock::new()),
+            source,
         })
     }
 
@@ -107,11 +113,6 @@ impl PeerSupport {
     pub fn attach(&self, mcp: McpServer) -> McpServer {
         mcp.with_client_authenticator(self.authenticator.clone() as Arc<dyn ClientAuthenticator>)
             .with_forwarder(self.client.clone() as Arc<dyn PeerForwarder>)
-    }
-
-    /// Where our threads are read from when a linked environment asks. Set once.
-    pub fn set_thread_source(&self, source: Arc<dyn LinkedThreadSource>) {
-        let _ = self.source.set(source);
     }
 
     /// OAuth discovery and sign-in, and the read-only thread routes for links.
