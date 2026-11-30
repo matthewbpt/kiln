@@ -384,6 +384,82 @@ pub(super) fn visit(ctx: &mut Ctx, visited_at: &str, opened: bool) -> Result<(),
     Ok(())
 }
 
+/// `thread.snooze`: hides the thread until `until`. Queued user work blocks it.
+pub(super) fn snooze(ctx: &mut Ctx, until: &str) -> Result<(), Rejection> {
+    require_unarchived(ctx)?;
+    let until: Timestamp = until
+        .parse()
+        .map_err(|_| Rejection::Invalid(format!("{until} is not a valid timestamp.")))?;
+    let now = ctx.now;
+    if until.as_datetime() <= now.as_datetime() {
+        return Err(Rejection::Invalid("snoozedUntil must be in the future.".into()));
+    }
+    if ctx
+        .projection
+        .runs
+        .iter()
+        .any(|run| run.status == RunStatus::Queued)
+    {
+        return Err(Rejection::ThreadBusy(
+            ctx.projection.thread.id.clone(),
+            "has a queued run and cannot be snoozed.",
+        ));
+    }
+    ctx.mutate_thread(ThreadChange::Snoozed, |thread| {
+        thread.snoozed_until = Some(Some(until));
+        thread.snoozed_at = Some(Some(now));
+        thread.updated_at = now;
+    });
+    Ok(())
+}
+
+/// `thread.unsnooze`: wakes the thread now.
+pub(super) fn unsnooze(ctx: &mut Ctx) -> Result<(), Rejection> {
+    require_unarchived(ctx)?;
+    let now = ctx.now;
+    ctx.mutate_thread(ThreadChange::Unsnoozed, |thread| {
+        let was_awake = thread.snoozed_until.flatten().is_none();
+        thread.snoozed_until = Some(None);
+        thread.snoozed_at = Some(None);
+        if !was_awake {
+            thread.last_snooze_wake_at = Some(Some(now));
+            thread.updated_at = now;
+        }
+    });
+    Ok(())
+}
+
+/// `thread.mark-unread`: rewinds the visit to just before the latest run finished.
+pub(super) fn mark_unread(ctx: &mut Ctx) -> Result<(), Rejection> {
+    let latest = ctx
+        .projection
+        .runs
+        .iter()
+        .filter_map(|run| run.completed_at)
+        .max_by_key(|at| at.as_datetime());
+    let Some(latest) = latest else {
+        return Err(Rejection::Invalid(format!(
+            "Thread {} has no completed run to mark unread.",
+            ctx.projection.thread.id
+        )));
+    };
+    let visited = crate::ctx::minus_millis(latest, 1);
+    let now = ctx.now;
+    ctx.mutate_thread(ThreadChange::MarkedUnread, |thread| {
+        let expired = thread
+            .snoozed_until
+            .flatten()
+            .is_some_and(|until| until.as_datetime() <= now.as_datetime());
+        thread.last_visited_at = Some(Some(visited));
+        if expired {
+            thread.last_snooze_wake_at = Some(thread.snoozed_until.flatten());
+            thread.snoozed_until = Some(None);
+            thread.snoozed_at = Some(None);
+        }
+    });
+    Ok(())
+}
+
 /// Moves the thread to `project_id`, which must be rooted at the folder the thread already
 /// works in (the server checks that), so its cwd does not change.
 pub(super) fn adopt_folder(

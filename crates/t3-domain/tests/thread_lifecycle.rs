@@ -314,3 +314,46 @@ fn a_thread_with_a_run_in_progress_cannot_adopt_a_folder() {
         "{refused}"
     );
 }
+
+#[test]
+fn snoozing_hides_the_thread_until_a_future_time_and_unsnoozing_wakes_it() {
+    let mut h = Harness::with_thread();
+    let past = h
+        .dispatch(cmd("thread.snooze", json!({"snoozedUntil": "2000-01-01T00:00:00.000Z"})))
+        .unwrap_err();
+    assert!(past.to_string().contains("future"), "{past}");
+
+    let plan = h
+        .dispatch(cmd("thread.snooze", json!({"snoozedUntil": "2099-01-01T00:00:00.000Z"})))
+        .unwrap();
+    assert_eq!(event_types(&plan), ["thread.snoozed"]);
+    assert!(h.projection().thread.snoozed_until.flatten().is_some());
+
+    let plan = h
+        .dispatch(cmd("thread.unsnooze", json!({"reason": "user"})))
+        .unwrap();
+    assert_eq!(event_types(&plan), ["thread.unsnoozed"]);
+    let thread = &h.projection().thread;
+    assert!(thread.snoozed_until.flatten().is_none());
+    assert!(thread.last_snooze_wake_at.flatten().is_some());
+}
+
+#[test]
+fn a_thread_with_a_queued_run_cannot_be_snoozed() {
+    let mut h = Harness::with_thread_and_caps(queue_only_caps());
+    h.dispatch(dispatch_message("a", "one", json!({"type": "start_immediately"})))
+        .unwrap();
+    h.dispatch(dispatch_message("b", "two", json!({"type": "queue_after_active"})))
+        .unwrap();
+    let refused = h
+        .dispatch(cmd("thread.snooze", json!({"snoozedUntil": "2099-01-01T00:00:00.000Z"})))
+        .unwrap_err();
+    assert!(refused.to_string().contains("queued run"), "{refused}");
+}
+
+#[test]
+fn marking_unread_needs_a_finished_run() {
+    let mut h = Harness::with_thread();
+    let refused = h.dispatch(cmd("thread.mark-unread", json!({}))).unwrap_err();
+    assert!(refused.to_string().contains("no completed run"), "{refused}");
+}

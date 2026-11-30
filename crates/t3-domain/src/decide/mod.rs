@@ -69,6 +69,9 @@ pub fn decide(
             restore_unsettled_at,
             ..
         } => thread::unsettle(&mut ctx, restore_unsettled_at.as_ref())?,
+        Command::ThreadSnooze { snoozed_until, .. } => thread::snooze(&mut ctx, snoozed_until)?,
+        Command::ThreadUnsnooze { .. } => thread::unsnooze(&mut ctx)?,
+        Command::ThreadMarkUnread { .. } => thread::mark_unread(&mut ctx)?,
         Command::ThreadPin { order_key, .. } => thread::pin(&mut ctx, order_key.as_deref())?,
         Command::ThreadUnpin { .. } => thread::unpin(&mut ctx)?,
         Command::ThreadVisit {
@@ -175,6 +178,20 @@ fn target(
             command_id,
             thread_id,
             ..
+        }
+        | ThreadSnooze {
+            command_id,
+            thread_id,
+            ..
+        }
+        | ThreadUnsnooze {
+            command_id,
+            thread_id,
+            ..
+        }
+        | ThreadMarkUnread {
+            command_id,
+            thread_id,
         }
         | ThreadProjectAdoptFolder {
             command_id,
