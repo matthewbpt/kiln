@@ -45,6 +45,10 @@ pub enum ProviderSetup {
 pub(crate) struct ProviderRegistry {
     specs: Vec<ProviderInstanceSpec>,
     models: RwLock<HashMap<String, Vec<ProviderModel>>>,
+    /// Latest usage windows per instance: `(checkedAt, windows by id)`.
+    usage: RwLock<HashMap<String, (String, Vec<Value>)>>,
+    /// Bumped whenever what `server_providers` reports changes.
+    changes: tokio::sync::watch::Sender<u64>,
 }
 
 impl ProviderRegistry {
@@ -60,7 +64,38 @@ impl ProviderRegistry {
         ProviderRegistry {
             specs,
             models: RwLock::new(models),
+            usage: RwLock::new(HashMap::new()),
+            changes: tokio::sync::watch::channel(0).0,
         }
+    }
+
+    /// Fires when provider statuses (models, usage limits) change.
+    pub fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+
+    /// Merges a provider's usage windows (by id) into what clients see for the instance.
+    pub fn record_usage(
+        &self,
+        instance_id: &str,
+        windows: &[t3_providers::events::UsageWindow],
+        checked_at: &str,
+    ) {
+        {
+            let mut usage = self.usage.write().unwrap();
+            let entry = usage
+                .entry(instance_id.to_owned())
+                .or_insert_with(|| (checked_at.to_owned(), Vec::new()));
+            entry.0 = checked_at.to_owned();
+            for window in windows {
+                let wire = usage_window_json(window);
+                match entry.1.iter_mut().find(|w| w["id"] == wire["id"]) {
+                    Some(existing) => *existing = wire,
+                    None => entry.1.push(wire),
+                }
+            }
+        }
+        self.changes.send_modify(|revision| *revision += 1);
     }
 
     pub fn get(&self, instance_id: &str) -> Option<&ProviderInstanceSpec> {
@@ -114,7 +149,7 @@ impl ProviderRegistry {
             .iter()
             .map(|spec| {
                 let capabilities = spec.instance.adapter().capabilities().clone();
-                json!({
+                let mut provider = json!({
                     "instanceId": spec.instance_id,
                     "driver": spec.driver,
                     "displayName": spec.display_name,
@@ -131,10 +166,40 @@ impl ProviderRegistry {
                     "models": self.models(&spec.instance_id).iter()
                         .map(|m| serde_json::to_value(m).unwrap_or(Value::Null))
                         .collect::<Vec<_>>(),
-                })
+                });
+                if let Some((checked, windows)) = self.usage.read().unwrap().get(&spec.instance_id) {
+                    provider["usageLimits"] = json!({"checkedAt": checked, "windows": windows});
+                }
+                provider
             })
             .collect()
     }
+}
+
+/// `ServerProviderUsageWindow`: the reset as an ISO time.
+fn usage_window_json(window: &t3_providers::events::UsageWindow) -> Value {
+    use t3_providers::events::UsageWindowKind;
+    let mut wire = json!({
+        "id": window.id,
+        "kind": match window.kind {
+            UsageWindowKind::Session => "session",
+            UsageWindowKind::Weekly => "weekly",
+            UsageWindowKind::Monthly => "monthly",
+            UsageWindowKind::Other => "other",
+        },
+        "label": window.label,
+        "usedPercent": window.used_percent,
+    });
+    if let Some(reset) = window
+        .resets_at_epoch_secs
+        .and_then(|secs| chrono::DateTime::from_timestamp(secs, 0))
+    {
+        wire["resetsAt"] = json!(t3_protocol::time::Timestamp::from(reset).to_string());
+    }
+    if let Some(minutes) = window.window_duration_mins {
+        wire["windowDurationMins"] = json!(minutes);
+    }
+    wire
 }
 
 fn model(slug: &str, name: &str, default: bool) -> ProviderModel {

@@ -80,7 +80,16 @@ impl EffectWorker {
         match outcome {
             Ok(()) => {
                 let record = record.clone();
-                let _ = tokio::task::spawn_blocking(move || store.succeed_effect(&record)).await;
+                let id = record.effect_id.clone();
+                match tokio::task::spawn_blocking(move || store.succeed_effect(&record)).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => {
+                        tracing::error!(effect = %id, %error, "marking an effect done failed")
+                    }
+                    Err(error) => {
+                        tracing::error!(effect = %id, %error, "marking an effect done panicked")
+                    }
+                }
             }
             Err(error) => {
                 tracing::warn!(effect = %record.effect_id, attempt = record.attempt_count, %error, "effect failed");
@@ -176,6 +185,38 @@ pub(crate) async fn recover(orchestrator: &Orchestrator) {
     }
 }
 
+/// A provider session's record, as attached to a thread.
+#[allow(clippy::too_many_arguments)]
+fn session_record(
+    instance: &dyn t3_providers::provider::ProviderInstance,
+    driver: &str,
+    id: &t3_protocol::ids::ProviderSessionId,
+    instance_id: &str,
+    cwd: &std::path::Path,
+    model: &str,
+    status: ProviderSessionStatus,
+    now: t3_protocol::time::Timestamp,
+) -> Option<ProviderSession> {
+    let capabilities = serde_json::to_value(instance.adapter().capabilities())
+        .ok()
+        .and_then(|v| serde_json::from_value(v).ok())?;
+    Some(ProviderSession {
+        id: id.clone(),
+        driver: driver.into(),
+        provider_instance_id: instance_id.into(),
+        status,
+        cwd: cwd.display().to_string(),
+        model: Some(model.to_owned()),
+        capabilities,
+        extension_statuses: None,
+        startup_phase: None,
+        startup_phase_thread_id: None,
+        created_at: now,
+        updated_at: now,
+        last_error: None,
+    })
+}
+
 pub(crate) struct OrchestratorEffects {
     orchestrator: Orchestrator,
 }
@@ -225,7 +266,7 @@ impl EffectHandler for OrchestratorEffects {
                 .map_err(text)
             }
             Effect::CheckpointCapture { run_id, scope_id } => {
-                self.capture(thread_id, &run_id, &scope_id).await
+                self.capture(thread_id, &run_id, &scope_id, false).await
             }
             Effect::ThreadTitleGenerate { kind } => {
                 self.title(thread_id, &record.effect_id, kind).await
@@ -234,13 +275,22 @@ impl EffectHandler for OrchestratorEffects {
     }
 
     async fn exhausted(&self, record: &EffectRecord, error: &str) {
-        let Ok(Effect::ProviderTurnStart { run_id }) =
-            serde_json::from_value::<Effect>(record.payload.clone())
-        else {
-            return;
-        };
-        // The run never reached its provider: end it, or the thread's queue stalls.
-        self.fail_run(&record.thread_id, run_id, error).await;
+        match serde_json::from_value::<Effect>(record.payload.clone()) {
+            // The run never reached its provider: end it, or the thread's queue stalls.
+            Ok(Effect::ProviderTurnStart { run_id }) => {
+                self.fail_run(&record.thread_id, run_id, error).await
+            }
+            // The domain starts the next queued run once a checkpoint lands, so land a failed one.
+            Ok(Effect::CheckpointCapture { run_id, scope_id }) => {
+                if let Err(landing) = self
+                    .capture(&record.thread_id, &run_id, &scope_id, true)
+                    .await
+                {
+                    tracing::error!(thread = %record.thread_id, %landing, "could not land an error checkpoint");
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -300,25 +350,22 @@ impl OrchestratorEffects {
         self.capture_baseline(&projection, &run).await;
 
         let now = orchestrator.now();
-        let spec = orchestrator.inner.providers.get(&live.instance_id);
-        let capabilities = spec
-            .and_then(|s| serde_json::to_value(s.instance.adapter().capabilities()).ok())
-            .and_then(|v| serde_json::from_value(v).ok());
-        let session = capabilities.map(|capabilities| ProviderSession {
-            id: live.provider_session_id.clone(),
-            driver: driver.as_str().into(),
-            provider_instance_id: live.instance_id.as_str().into(),
-            status: ProviderSessionStatus::Running,
-            cwd: cwd.display().to_string(),
-            model: Some(run.model_selection.model.clone()),
-            capabilities,
-            extension_statuses: None,
-            startup_phase: None,
-            startup_phase_thread_id: None,
-            created_at: now,
-            updated_at: now,
-            last_error: None,
-        });
+        let session = orchestrator
+            .inner
+            .providers
+            .get(&live.instance_id)
+            .and_then(|spec| {
+                session_record(
+                    spec.instance.as_ref(),
+                    &spec.driver,
+                    &live.provider_session_id,
+                    &live.instance_id,
+                    &cwd,
+                    &run.model_selection.model,
+                    ProviderSessionStatus::Running,
+                    now,
+                )
+            });
         orchestrator
             .ingest(
                 thread_id,
@@ -374,6 +421,9 @@ impl OrchestratorEffects {
                 .inner
                 .sessions
                 .remove_if(thread.id.as_str(), &live);
+            orchestrator
+                .record_session_end(&thread.id, &live, ProviderSessionStatus::Stopped, None)
+                .await;
             live.close().await;
         }
         let spec = orchestrator
@@ -438,6 +488,19 @@ impl OrchestratorEffects {
             spec.driver.as_str().into(),
             provider_session_id.clone(),
         );
+        let mut mapper = mapper;
+        if let Some(record) = session_record(
+            spec.instance.as_ref(),
+            &spec.driver,
+            &provider_session_id,
+            &instance_id,
+            cwd,
+            &run.model_selection.model,
+            ProviderSessionStatus::Starting,
+            orchestrator.now(),
+        ) {
+            mapper.set_session(record);
+        }
         let live = Arc::new(LiveSession::new(
             instance_id,
             provider_session_id,
@@ -455,6 +518,15 @@ impl OrchestratorEffects {
             tokio::spawn(async move {
                 while let Some(event) = events.recv().await {
                     let now = orchestrator.now();
+                    if let t3_providers::events::ProviderEvent::UsageLimitsUpdated { windows } =
+                        &event
+                    {
+                        orchestrator.inner.providers.record_usage(
+                            &live.instance_id,
+                            windows,
+                            &now.to_string(),
+                        );
+                    }
                     let inputs = live.mapper.lock().unwrap().map(event, now);
                     for input in inputs {
                         if let Err(error) = orchestrator.ingest(&thread_id, input).await {
@@ -468,6 +540,17 @@ impl OrchestratorEffects {
                     .sessions
                     .remove_if(thread_id.as_str(), &live);
                 let open = live.mapper.lock().unwrap().open_runs();
+                let (status, last_error) = if open.is_empty() {
+                    (ProviderSessionStatus::Stopped, None)
+                } else {
+                    (
+                        ProviderSessionStatus::Error,
+                        Some("The provider session ended before the turn finished.".to_owned()),
+                    )
+                };
+                orchestrator
+                    .record_session_end(&thread_id, &live, status, last_error)
+                    .await;
                 for run_id in open {
                     let input = ProviderInput::TurnCompleted {
                         run_id,
@@ -591,6 +674,7 @@ impl OrchestratorEffects {
         thread_id: &ThreadId,
         run_id: &RunId,
         scope_id: &t3_protocol::ids::CheckpointScopeId,
+        give_up: bool,
     ) -> Result<(), String> {
         let orchestrator = &self.orchestrator;
         let projection = orchestrator
@@ -616,31 +700,37 @@ impl OrchestratorEffects {
         let baseline =
             t3_git::checkpoint::checkpoint_ref(scope_id.as_str(), ordinal.saturating_sub(1) as u32);
         let cwd = PathBuf::from(&scope.cwd);
-        let work = async {
-            t3_git::checkpoint::capture_checkpoint(&cwd, &reference).await?;
-            // The baseline may be missing (no repository at the time); then there is no diff.
-            let files = t3_git::checkpoint::diff_checkpoints(&cwd, &baseline, &reference)
-                .await
-                .map(|diff| {
-                    diff.files
-                        .into_iter()
-                        .map(|f| CheckpointFileSummary {
-                            kind: if f.previous_path.is_some() {
-                                "renamed"
-                            } else {
-                                "modified"
-                            }
-                            .to_owned(),
-                            path: f.path,
-                            additions: f.additions,
-                            deletions: f.deletions,
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            Ok::<_, t3_git::GitError>(files)
+        let captured = if give_up {
+            Ok(Err(t3_git::GitError::Invalid(
+                "capture gave up after repeated failures".into(),
+            )))
+        } else {
+            let work = async {
+                t3_git::checkpoint::capture_checkpoint(&cwd, &reference).await?;
+                // The baseline may be missing (no repository at the time); then there is no diff.
+                let files = t3_git::checkpoint::diff_checkpoints(&cwd, &baseline, &reference)
+                    .await
+                    .map(|diff| {
+                        diff.files
+                            .into_iter()
+                            .map(|f| CheckpointFileSummary {
+                                kind: if f.previous_path.is_some() {
+                                    "renamed"
+                                } else {
+                                    "modified"
+                                }
+                                .to_owned(),
+                                path: f.path,
+                                additions: f.additions,
+                                deletions: f.deletions,
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                Ok::<_, t3_git::GitError>(files)
+            };
+            tokio::time::timeout(Duration::from_secs(60), work).await
         };
-        let captured = tokio::time::timeout(Duration::from_secs(60), work).await;
         let (status, files) = match captured {
             Ok(Ok(files)) => (CheckpointStatus::Ready, files),
             Ok(Err(error)) => {

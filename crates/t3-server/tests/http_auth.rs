@@ -312,11 +312,13 @@ async fn tokens_and_environment_id_survive_a_restart() {
 }
 
 #[tokio::test]
-async fn orchestration_snapshot_routes_are_501_without_a_tagged_body() {
+async fn the_transcript_export_is_501_without_a_tagged_body() {
     let harness = Harness::start().await;
+    let token = harness.exchange(&harness.pair(None)).await;
     let response = harness
         .http
-        .get(harness.url("/api/orchestration/shell"))
+        .get(harness.url("/api/orchestration/threads/thread-1/transcript"))
+        .bearer_auth(token)
         .header("x-t3-orchestration-protocol", "2")
         .send()
         .await

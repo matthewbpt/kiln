@@ -684,3 +684,176 @@ fn event_stream_replayed_into_a_fresh_projection_matches_the_decided_one() {
 
 #[allow(dead_code)]
 fn _unused(_: ProviderInput) {}
+
+fn deferred(id: &str) -> Value {
+    dispatch_message(
+        id,
+        "build it",
+        json!({"type": "defer_start", "workspaceStrategy": {"type": "worktree", "baseRef": "main"}}),
+    )
+}
+
+fn prepared(kind: &str, extra: Value) -> Value {
+    let mut command = json!({
+        "type": kind, "commandId": format!("cmd-{kind}"), "threadId": THREAD,
+        "runId": run_id(1),
+    });
+    for (key, value) in extra.as_object().unwrap() {
+        command[key] = value.clone();
+    }
+    command
+}
+
+#[test]
+fn a_deferred_message_makes_a_preparing_run_that_waits_for_its_workspace() {
+    let mut h = Harness::with_thread();
+    let plan = h.dispatch(deferred("m1")).unwrap();
+    assert!(plan.effects.is_empty(), "nothing starts before the release");
+    assert!(
+        !event_types(&plan).contains(&"checkpoint-scope.created"),
+        "{:?}",
+        event_types(&plan)
+    );
+    assert_eq!(h.run_status(1), RunStatus::Preparing);
+    assert_eq!(
+        serde_json::to_value(&h.run(1).workspace_preparation).unwrap(),
+        json!({"type": "worktree", "baseRef": "main"})
+    );
+    let rows: Vec<_> = h.turn_items().into_iter().map(|i| &i.body).collect();
+    assert!(rows.iter().any(|b| matches!(
+        b,
+        TurnItemBody::CommandExecution(c) if c.input == "Preparing workspace"
+    )));
+    // Preparing counts as active: a second message queues behind it.
+    let queued = h
+        .dispatch(dispatch_message(
+            "m2",
+            "more",
+            json!({"type": "start_immediately"}),
+        ))
+        .unwrap();
+    assert!(queued.effects.is_empty());
+    assert_eq!(h.run_status(2), RunStatus::Queued);
+}
+
+#[test]
+fn releasing_a_prepared_run_starts_it_and_progress_retitles_the_row() {
+    let mut h = Harness::with_thread();
+    h.dispatch(deferred("m1")).unwrap();
+    h.dispatch(prepared(
+        "prepared-run.progress",
+        json!({"phase": "worktree"}),
+    ))
+    .unwrap();
+    let title = |h: &Harness| {
+        h.turn_items()
+            .into_iter()
+            .find(|i| matches!(&i.body, TurnItemBody::CommandExecution(_)))
+            .unwrap()
+            .title
+            .clone()
+    };
+    assert_eq!(title(&h).as_deref(), Some("Preparing worktree"));
+    h.dispatch(prepared("prepared-run.progress", json!({"phase": "setup"})))
+        .unwrap();
+    assert_eq!(title(&h).as_deref(), Some("Starting setup script"));
+
+    let plan = h
+        .dispatch(prepared("prepared-run.release", json!({})))
+        .unwrap();
+    assert_eq!(effect_types(&plan), ["provider-turn.start"]);
+    assert_eq!(h.run_status(1), RunStatus::Starting);
+    assert!(
+        event_types(&plan).contains(&"checkpoint-scope.created"),
+        "the checkpoint scope is made once the workspace exists"
+    );
+    let item = h
+        .turn_items()
+        .into_iter()
+        .find(|i| matches!(&i.body, TurnItemBody::CommandExecution(_)))
+        .unwrap();
+    assert_eq!(item.status, ItemStatus::Completed);
+    // Released twice is refused: it is no longer preparing.
+    let again = h
+        .dispatch(prepared("prepared-run.release", json!({})))
+        .unwrap_err();
+    assert!(
+        again
+            .to_string()
+            .contains("not awaiting workspace preparation"),
+        "{again}"
+    );
+}
+
+#[test]
+fn a_preparing_run_can_fail_and_the_failure_closes_the_row() {
+    let mut h = Harness::with_thread();
+    h.dispatch(deferred("m1")).unwrap();
+    let failure = t3_protocol::orchestration::ProviderFailure {
+        class: t3_protocol::orchestration::ProviderFailureClass::ValidationError,
+        message: "Setup script failed".into(),
+        code: Some("workspace_preparation_failed".into()),
+        retryable: Some(false),
+        reset_at: None,
+        verification_url: None,
+    };
+    h.ingest(turn_ended(1, TurnOutcome::Failed(failure)))
+        .unwrap();
+    assert_eq!(h.run_status(1), RunStatus::Failed);
+    let item = h
+        .turn_items()
+        .into_iter()
+        .find(|i| matches!(&i.body, TurnItemBody::CommandExecution(_)))
+        .unwrap();
+    assert_eq!(item.status, ItemStatus::Failed);
+}
+
+fn session(
+    status: &str,
+    phase: Option<&str>,
+    last_error: Option<&str>,
+) -> t3_protocol::orchestration::ProviderSession {
+    serde_json::from_value(json!({
+        "id": "provider-session:codex:thread-1", "driver": "codex", "providerInstanceId": "codex",
+        "status": status, "cwd": "/work", "model": "m",
+        "capabilities": live_capability_set(),
+        "startupPhase": phase,
+        "createdAt": "2026-01-01T00:00:00.000Z", "updatedAt": "2026-01-01T00:00:00.000Z",
+        "lastError": last_error,
+    }))
+    .unwrap()
+}
+
+fn live_capability_set() -> Value {
+    fixture("stored_events.json")
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["event"]["type"] == "provider-session.attached")
+        .map(|e| e["event"]["payload"]["capabilities"].clone())
+        .expect("a captured session carries its capabilities")
+}
+
+#[test]
+fn a_session_update_attaches_then_updates_the_sessions_record() {
+    let mut h = Harness::with_thread();
+    let attached = h
+        .ingest(ProviderInput::SessionUpdated(Box::new(session(
+            "starting",
+            Some("launch"),
+            None,
+        ))))
+        .unwrap();
+    assert_eq!(event_types(&attached), ["provider-session.attached"]);
+    let updated = h
+        .ingest(ProviderInput::SessionUpdated(Box::new(session(
+            "error",
+            None,
+            Some("it died"),
+        ))))
+        .unwrap();
+    assert_eq!(event_types(&updated), ["provider-session.updated"]);
+    let record = &h.projection().provider_sessions[0];
+    assert_eq!(serde_json::to_value(record.status).unwrap(), "error");
+    assert_eq!(record.last_error.as_deref(), Some("it died"));
+}

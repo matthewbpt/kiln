@@ -586,6 +586,28 @@ impl Store {
         })
     }
 
+    /// A project whether or not it was deleted, with its deletion time.
+    pub fn project_including_deleted(
+        &self,
+        project_id: &ProjectId,
+    ) -> Result<Option<(ProjectShell, Option<String>)>> {
+        self.read(|conn| {
+            let row: Option<(String, Option<String>)> = conn
+                .query_row(
+                    "SELECT payload_json, deleted_at FROM projection_projects WHERE project_id = ?1",
+                    params![project_id.as_str()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            row.map(|(json, deleted_at)| {
+                serde_json::from_str(&json)
+                    .map(|shell| (shell, deleted_at))
+                    .map_err(Into::into)
+            })
+            .transpose()
+        })
+    }
+
     /// Every live project, oldest first.
     pub fn projects(&self) -> Result<Vec<ProjectShell>> {
         self.read(|conn| project_shells(conn))

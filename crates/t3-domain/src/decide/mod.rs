@@ -69,12 +69,18 @@ pub fn decide(
             restore_unsettled_at,
             ..
         } => thread::unsettle(&mut ctx, restore_unsettled_at.as_ref())?,
+        Command::ThreadSnooze { snoozed_until, .. } => thread::snooze(&mut ctx, snoozed_until)?,
+        Command::ThreadUnsnooze { .. } => thread::unsnooze(&mut ctx)?,
+        Command::ThreadMarkUnread { .. } => thread::mark_unread(&mut ctx)?,
         Command::ThreadPin { order_key, .. } => thread::pin(&mut ctx, order_key.as_deref())?,
         Command::ThreadUnpin { .. } => thread::unpin(&mut ctx)?,
         Command::ThreadVisit {
             visited_at, opened, ..
         } => thread::visit(&mut ctx, visited_at, opened.unwrap_or(false))?,
         Command::ThreadMetadataUpdate { .. } => thread::metadata_update(&mut ctx, command)?,
+        Command::ThreadProjectAdoptFolder { project_id, .. } => {
+            thread::adopt_folder(&mut ctx, project_id)?
+        }
         Command::ThreadRuntimeModeSet { runtime_mode, .. } => {
             thread::set_runtime_mode(&mut ctx, *runtime_mode)?
         }
@@ -85,6 +91,10 @@ pub fn decide(
             model_selection, ..
         } => thread::set_model_selection(&mut ctx, model_selection)?,
         Command::MessageDispatch(message) => message::dispatch(&mut ctx, message)?,
+        Command::PreparedRunProgress { run_id, phase, .. } => {
+            message::prepared_progress(&mut ctx, run_id, *phase)?
+        }
+        Command::PreparedRunRelease { run_id, .. } => message::prepared_release(&mut ctx, run_id)?,
         Command::RunInterrupt {
             run_id,
             reason,
@@ -155,6 +165,35 @@ fn target(
             thread_id,
         }
         | ThreadVisit {
+            command_id,
+            thread_id,
+            ..
+        }
+        | PreparedRunProgress {
+            command_id,
+            thread_id,
+            ..
+        }
+        | PreparedRunRelease {
+            command_id,
+            thread_id,
+            ..
+        }
+        | ThreadSnooze {
+            command_id,
+            thread_id,
+            ..
+        }
+        | ThreadUnsnooze {
+            command_id,
+            thread_id,
+            ..
+        }
+        | ThreadMarkUnread {
+            command_id,
+            thread_id,
+        }
+        | ThreadProjectAdoptFolder {
             command_id,
             thread_id,
             ..

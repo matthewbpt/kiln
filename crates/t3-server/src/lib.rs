@@ -16,6 +16,7 @@ pub mod effects;
 pub mod environment;
 mod http;
 mod mcp_api;
+mod mcp_manage;
 mod methods;
 pub mod oauth;
 mod orchestration_rpc;
@@ -26,6 +27,8 @@ pub mod rpc;
 pub mod runtime_state;
 mod session;
 mod sessions;
+mod vcs_rpc;
+mod workspace;
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -145,6 +148,7 @@ impl App {
             clock: std::sync::Arc::new(t3_store::SystemClock),
             environment_id: environment_id.clone(),
             worktrees_dir: options.home.join("worktrees"),
+            home: options.home.clone(),
             descriptor: environment::descriptor(&environment_id, &label, &options.version),
             providers: ProviderRegistry::new(&options.providers, &options.home),
         });
@@ -191,6 +195,8 @@ impl App {
         methods::register(&mut registry, self.state.clone());
         orchestration_rpc::register(&mut registry, &self.state.orchestrator);
         self.peer.register(&mut registry);
+        workspace::register(&mut registry, &self.state.orchestrator);
+        vcs_rpc::register(&mut registry, &self.state.orchestrator);
         registry
     }
 
@@ -229,6 +235,10 @@ impl App {
             .inner
             .mcp_endpoint
             .set(t3_mcp::mcp_endpoint(addr));
+        // Learn up front whether scratch threads are possible; configs read the answer.
+        let _ = orchestrator.scratch_workspace_root().await;
+        // Settled before the first request can start a run for recovery to interrupt.
+        effects::recover(&orchestrator).await;
         let mcp = t3_mcp::McpServer::new(
             std::sync::Arc::new(crate::mcp_api::OrchestratorApi::new(orchestrator.clone())),
             orchestrator.mcp_tokens().clone(),
@@ -251,8 +261,6 @@ impl App {
                 tracing::error!(%error, "server stopped");
             }
         });
-        // Anything a previous run left half done is settled before new work starts.
-        effects::recover(&orchestrator).await;
         let workers = effects::spawn_workers(
             &orchestrator,
             self.state.shutdown.clone(),
@@ -292,7 +300,15 @@ impl RunningServer {
         for worker in self.workers {
             let _ = worker.await;
         }
-        for session in self.orchestrator.inner.sessions.drain() {
+        for (thread_id, session) in self.orchestrator.inner.sessions.drain() {
+            self.orchestrator
+                .record_session_end(
+                    &t3_protocol::ids::ThreadId::new(thread_id),
+                    &session,
+                    t3_protocol::orchestration::ProviderSessionStatus::Stopped,
+                    None,
+                )
+                .await;
             session.close().await;
         }
     }

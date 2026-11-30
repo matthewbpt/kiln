@@ -107,7 +107,7 @@ pub(crate) fn new_attempt(run: &Run, ids: &RunIds) -> RunAttempt {
 pub(crate) fn new_root_node(
     run: &Run,
     ids: &RunIds,
-    checkpoint_scope_id: CheckpointScopeId,
+    checkpoint_scope_id: Option<CheckpointScopeId>,
 ) -> ExecutionNode {
     ExecutionNode {
         id: ids.root_node.clone(),
@@ -122,7 +122,7 @@ pub(crate) fn new_root_node(
         provider_turn_id: None,
         native_item_ref: None,
         runtime_request_id: None,
-        checkpoint_scope_id: Some(checkpoint_scope_id),
+        checkpoint_scope_id,
         started_at: None,
         completed_at: None,
     }

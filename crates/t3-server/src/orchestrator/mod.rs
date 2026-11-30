@@ -8,15 +8,18 @@
 
 mod ingest_map;
 mod launch;
+mod locks;
+mod managed;
+mod prepare;
 mod projects;
 mod streams;
 
 pub(crate) use ingest_map::{EventMapper, failure};
 pub use launch::{InitialMessage, LaunchError, LaunchInput, LaunchOutcome};
+pub(crate) use prepare::setup_script;
 pub use projects::ProjectError;
 pub(crate) use streams::{shell_stream, thread_stream};
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -31,7 +34,7 @@ use t3_store::{
     AggregateKind, Clock, CommandReceipt, Commit, Committed, EffectCancel, LoggedEvent, NewEffect,
     NewEvent, Store, StoreError,
 };
-use tokio::sync::{Notify, OwnedMutexGuard, broadcast};
+use tokio::sync::{Notify, broadcast};
 
 use crate::providers::ProviderRegistry;
 use crate::sessions::Sessions;
@@ -79,16 +82,20 @@ pub(crate) struct Inner {
     pub clock: Arc<dyn Clock>,
     pub environment_id: String,
     pub worktrees_dir: PathBuf,
+    /// The server's state directory: scratch folders and new projects live under it.
+    pub home: PathBuf,
     pub descriptor: ExecutionEnvironmentDescriptor,
     pub providers: ProviderRegistry,
     pub sessions: Sessions,
     pub mcp_tokens: McpTokens,
     /// Set once the server knows where it listens.
     pub mcp_endpoint: OnceLock<String>,
+    /// Whether this home may hold scratch folders (it must not sit inside a git work tree).
+    pub scratch_available: OnceLock<bool>,
     bus: broadcast::Sender<EventBatch>,
     /// Commit and publish happen under this, so batches reach the bus in sequence order.
     lane: Mutex<()>,
-    locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    locks: locks::KeyedLocks,
     pub wake: Arc<Notify>,
 }
 
@@ -102,6 +109,7 @@ pub(crate) struct OrchestratorParts {
     pub clock: Arc<dyn Clock>,
     pub environment_id: String,
     pub worktrees_dir: PathBuf,
+    pub home: PathBuf,
     pub descriptor: ExecutionEnvironmentDescriptor,
     pub providers: ProviderRegistry,
 }
@@ -115,14 +123,16 @@ impl Orchestrator {
                 clock: parts.clock,
                 environment_id: parts.environment_id,
                 worktrees_dir: parts.worktrees_dir,
+                home: parts.home,
                 descriptor: parts.descriptor,
                 providers: parts.providers,
                 sessions: Sessions::default(),
                 mcp_tokens: McpTokens::new(),
                 mcp_endpoint: OnceLock::new(),
+                scratch_available: OnceLock::new(),
                 bus,
                 lane: Mutex::new(()),
-                locks: Mutex::new(HashMap::new()),
+                locks: locks::KeyedLocks::default(),
                 wake: Arc::new(Notify::new()),
             }),
         }
@@ -153,16 +163,8 @@ impl Orchestrator {
         self.inner.wake.notify_waiters();
     }
 
-    pub(crate) async fn lock_thread(&self, thread_id: &str) -> OwnedMutexGuard<()> {
-        let lock = self
-            .inner
-            .locks
-            .lock()
-            .unwrap()
-            .entry(thread_id.to_owned())
-            .or_default()
-            .clone();
-        lock.lock_owned().await
+    pub(crate) async fn lock_thread(&self, thread_id: &str) -> locks::KeyGuard {
+        self.inner.locks.lock(thread_id).await
     }
 
     /// Where a thread's provider session is bound: one session id per thread and instance.
@@ -207,7 +209,10 @@ impl Orchestrator {
         }
     }
 
-    async fn workspace_root_of(&self, project_id: &str) -> Result<String, DispatchError> {
+    pub(crate) async fn workspace_root_of(
+        &self,
+        project_id: &str,
+    ) -> Result<String, DispatchError> {
         let id: t3_protocol::ids::ProjectId = project_id.into();
         Ok(self
             .blocking(move |store| store.project(&id))
@@ -220,7 +225,8 @@ impl Orchestrator {
     pub(crate) async fn commit(&self, commit: Commit) -> Result<Committed, DispatchError> {
         let this = self.clone();
         let committed = tokio::task::spawn_blocking(move || {
-            let _lane = this.inner.lane.lock().unwrap();
+            // A panic elsewhere under the lane must not wedge every later commit.
+            let _lane = this.inner.lane.lock().unwrap_or_else(|e| e.into_inner());
             let committed = this.inner.store.commit(commit)?;
             if !committed.replayed && !committed.events.is_empty() {
                 // Nobody listening is fine.
@@ -240,6 +246,25 @@ impl Orchestrator {
         use t3_protocol::orchestration::EventBody;
         if committed.replayed {
             return;
+        }
+        // A run created `preparing` is waiting for its workspace: prepare it.
+        let preparing: Vec<(ThreadId, t3_protocol::ids::RunId)> = committed
+            .events
+            .iter()
+            .filter_map(|logged| match &logged.event {
+                NewEvent::Thread(e) => match &e.body {
+                    EventBody::RunCreated(run)
+                        if run.status == t3_protocol::orchestration::RunStatus::Preparing =>
+                    {
+                        Some((e.thread_id.clone(), run.id.clone()))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        if !preparing.is_empty() {
+            self.schedule_preparations(preparing);
         }
         let triggers: std::collections::BTreeSet<ThreadId> = committed
             .events
@@ -340,6 +365,26 @@ impl Orchestrator {
         )
     }
 
+    /// Records that a provider session is over (or failed), so clients stop showing it running.
+    pub(crate) async fn record_session_end(
+        &self,
+        thread_id: &ThreadId,
+        live: &crate::sessions::LiveSession,
+        status: t3_protocol::orchestration::ProviderSessionStatus,
+        error: Option<String>,
+    ) {
+        let input = live
+            .mapper
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ended_session(status, error, self.now());
+        if let Some(input) = input
+            && let Err(error) = self.ingest(thread_id, input).await
+        {
+            tracing::debug!(%thread_id, %error, "could not record a provider session's end");
+        }
+    }
+
     /// Runs a blocking store call off the async threads.
     pub(crate) async fn blocking<T: Send + 'static>(
         &self,
@@ -412,6 +457,13 @@ impl Orchestrator {
             .blocking(move |store| store.thread_projection(&id))
             .await?;
         let (instance_id, project_id) = match (&projection, &wire["modelSelection"]) {
+            // A delegated child runs on the provider the request names, not its parent's.
+            (Some(p), selection) if command.command_type() == "delegated_task.request" => (
+                selection["instanceId"]
+                    .as_str()
+                    .map_or_else(|| p.thread.provider_instance_id.to_string(), str::to_owned),
+                p.thread.project_id.to_string(),
+            ),
             (Some(p), _) => (
                 p.thread.provider_instance_id.to_string(),
                 p.thread.project_id.to_string(),
@@ -427,12 +479,10 @@ impl Orchestrator {
         };
         if projection.is_none() && command.command_type() == "thread.create" {
             if self.inner.providers.get(&instance_id).is_none() {
-                return self
-                    .reject(
-                        &receipt,
-                        format!("Provider instance {instance_id} is not available."),
-                    )
-                    .await;
+                // Not recorded: the client may retry once the instance exists.
+                return Err(DispatchError::Rejected(format!(
+                    "Provider instance {instance_id} is not available."
+                )));
             }
             let id: t3_protocol::ids::ProjectId = project_id.as_str().into();
             if self
@@ -440,9 +490,9 @@ impl Orchestrator {
                 .await?
                 .is_none()
             {
-                return self
-                    .reject(&receipt, format!("Project {project_id} was not found."))
-                    .await;
+                return Err(DispatchError::Rejected(format!(
+                    "Project {project_id} was not found."
+                )));
             }
         }
         let caps = self.caps(

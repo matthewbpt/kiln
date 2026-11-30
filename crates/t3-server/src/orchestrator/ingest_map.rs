@@ -14,8 +14,8 @@ use t3_protocol::ids::{
     message_from_provider_item, root_node, turn_item_from_provider_item,
 };
 use t3_protocol::orchestration::{
-    ConversationMessage, ProviderFailure, ProviderFailureClass, RuntimeRequest, TurnItem,
-    TurnItemBody,
+    ConversationMessage, ProviderFailure, ProviderFailureClass, ProviderSession,
+    ProviderSessionStatus, RuntimeRequest, TurnItem, TurnItemBody,
 };
 use t3_protocol::time::Timestamp;
 use t3_providers::events::{ProviderEvent, TurnItem as ProviderItem, TurnStatus};
@@ -35,6 +35,8 @@ pub(crate) struct EventMapper {
     first_seen: HashMap<String, Timestamp>,
     requests: HashMap<String, PendingRequest>,
     opened: HashSet<String>,
+    /// The session's record as last reported; updates are applied onto it.
+    session: Option<ProviderSession>,
 }
 
 impl EventMapper {
@@ -51,7 +53,60 @@ impl EventMapper {
             first_seen: HashMap::new(),
             requests: HashMap::new(),
             opened: HashSet::new(),
+            session: None,
         }
+    }
+
+    /// The session's record at open; the provider's own updates are applied onto it.
+    pub fn set_session(&mut self, session: ProviderSession) {
+        self.session = Some(session);
+    }
+
+    /// The record as it stands now, with the status and error a session end carries.
+    pub fn ended_session(
+        &mut self,
+        status: ProviderSessionStatus,
+        last_error: Option<String>,
+        now: Timestamp,
+    ) -> Option<ProviderInput> {
+        let session = self.session.as_mut()?;
+        session.status = status;
+        session.last_error = last_error;
+        session.startup_phase = None;
+        session.startup_phase_thread_id = None;
+        session.updated_at = now;
+        Some(ProviderInput::SessionUpdated(Box::new(session.clone())))
+    }
+
+    fn session_update(
+        &mut self,
+        state: t3_providers::events::ProviderSessionState,
+        now: Timestamp,
+    ) -> Vec<ProviderInput> {
+        use t3_providers::events::SessionStatus;
+        let Some(session) = self.session.as_mut() else {
+            return vec![];
+        };
+        session.status = match state.status {
+            SessionStatus::Starting => ProviderSessionStatus::Starting,
+            SessionStatus::Ready => ProviderSessionStatus::Ready,
+            SessionStatus::Running => ProviderSessionStatus::Running,
+            SessionStatus::Waiting => ProviderSessionStatus::Waiting,
+            SessionStatus::Stopped => ProviderSessionStatus::Stopped,
+            SessionStatus::Error => ProviderSessionStatus::Error,
+        };
+        session.cwd = state.cwd;
+        if state.model.is_some() {
+            session.model = state.model;
+        }
+        session.startup_phase_thread_id = state
+            .startup_phase
+            .is_some()
+            .then(|| self.thread_id.clone());
+        session.startup_phase = state.startup_phase;
+        session.last_error = state.last_error;
+        session.updated_at = now;
+        vec![ProviderInput::SessionUpdated(Box::new(session.clone()))]
     }
 
     /// Tells the mapper which run a provider turn executes. Must precede the turn's events.
@@ -93,8 +148,8 @@ impl EventMapper {
                 vec![ProviderInput::TurnCompleted { run_id, outcome }]
             }
             // Already known when the turn was started, owned by the domain, or not stored.
-            ProviderEvent::SessionUpdated { .. }
-            | ProviderEvent::TurnUpdated { .. }
+            ProviderEvent::SessionUpdated { session } => self.session_update(session, now),
+            ProviderEvent::TurnUpdated { .. }
             | ProviderEvent::SteerUpdated { .. }
             | ProviderEvent::UsageLimitsUpdated { .. } => vec![],
         }
@@ -135,13 +190,13 @@ impl EventMapper {
             }
             body => {
                 let message = match body {
-                    TurnItemBody::AssistantMessage(m) => Some(self.assistant_message(
+                    TurnItemBody::AssistantMessage(m) => self.assistant_message(
                         known,
                         m.message_id.as_str(),
                         &m.text,
                         m.streaming,
                         now,
-                    )),
+                    ),
                     _ => None,
                 };
                 vec![ProviderInput::ItemUpdated {
@@ -160,7 +215,7 @@ impl EventMapper {
         text: &str,
         streaming: bool,
         now: Timestamp,
-    ) -> ConversationMessage {
+    ) -> Option<ConversationMessage> {
         let created = item.started_at.unwrap_or(now);
         serde_json::from_value(json!({
             "createdBy": "agent",
@@ -176,7 +231,8 @@ impl EventMapper {
             "createdAt": created,
             "updatedAt": now,
         }))
-        .expect("an assistant message decodes")
+        .map_err(|error| tracing::warn!(%error, "an assistant message did not decode"))
+        .ok()
     }
 
     fn request(

@@ -57,6 +57,38 @@ impl Harness {
         Self::start_fake_in(tempfile::tempdir().unwrap(), fake).await
     }
 
+    /// A server with one scripted fake per `(instance id, driver)`.
+    pub async fn start_fakes(
+        fake: &fake_provider::FakeProvider,
+        instances: &[(&str, &str)],
+    ) -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let mut options = options(home.path());
+        options.providers = t3_server::providers::ProviderSetup::Explicit(
+            instances
+                .iter()
+                .map(|(id, driver)| t3_server::providers::ProviderInstanceSpec {
+                    instance_id: (*id).into(),
+                    driver: (*driver).into(),
+                    display_name: (*id).into(),
+                    instance: fake.instance(id),
+                    models: fake_provider::FakeProvider::models(),
+                    version: None,
+                })
+                .collect(),
+        );
+        let app = App::open(options).unwrap();
+        let registry = app.default_registry();
+        let server = app.serve(registry).await.unwrap();
+        let base = format!("http://{}", server.local_addr());
+        Harness {
+            home,
+            server,
+            base,
+            http: reqwest::Client::new(),
+        }
+    }
+
     /// Like [`Self::start_fake`] on an existing home (a restart).
     pub async fn start_fake_in(
         home: tempfile::TempDir,
@@ -250,6 +282,20 @@ impl Ws {
 pub fn ws_schema_validator(def: &str) -> jsonschema::Validator {
     let path = format!(
         "{}/../../docs/reference/schemas/ws-rpc.schema.json",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let doc: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let schema = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$defs": doc["definitions"],
+        "$ref": format!("#/$defs/{def}"),
+    });
+    jsonschema::validator_for(&schema).unwrap()
+}
+
+pub fn http_schema_validator(def: &str) -> jsonschema::Validator {
+    let path = format!(
+        "{}/../../docs/reference/schemas/http-api.schema.json",
         env!("CARGO_MANIFEST_DIR")
     );
     let doc: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();

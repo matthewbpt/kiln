@@ -1,0 +1,298 @@
+{
+ "browseDir": {
+  "method": "filesystem.browse",
+  "payload": {
+   "partialPath": "<REF>/work/"
+  },
+  "exit": {
+   "_tag": "Success",
+   "value": {
+    "parentPath": "<REF>/work",
+    "entries": [
+     {
+      "name": "repo",
+      "fullPath": "<REF>/work/repo"
+     }
+    ]
+   }
+  }
+ },
+ "browsePrefix": {
+  "method": "filesystem.browse",
+  "payload": {
+   "partialPath": "<REF>/work/re"
+  },
+  "exit": {
+   "_tag": "Success",
+   "value": {
+    "parentPath": "<REF>/work",
+    "entries": [
+     {
+      "name": "repo",
+      "fullPath": "<REF>/work/repo"
+     }
+    ]
+   }
+  }
+ },
+ "browseHiddenHidden": {
+  "method": "filesystem.browse",
+  "payload": {
+   "partialPath": "<REF>/work/repo/"
+  },
+  "exit": {
+   "_tag": "Success",
+   "value": {
+    "parentPath": "<REF>/work/repo",
+    "entries": [
+     {
+      "name": ".git",
+      "fullPath": "<REF>/work/repo/.git"
+     },
+     {
+      "name": "src",
+      "fullPath": "<REF>/work/repo/src"
+     }
+    ]
+   }
+  }
+ },
+ "metadata": {
+  "method": "filesystem.getMetadata",
+  "payload": {
+   "paths": [
+    "<REF>/work/repo/a.txt",
+    "<REF>/work/repo",
+    "<REF>/work/repo/missing"
+   ]
+  },
+  "exit": {
+   "_tag": "Success",
+   "value": {
+    "entries": [
+     {
+      "kind": "file",
+      "byteLength": 3
+     },
+     {
+      "kind": "directory"
+     },
+     null
+    ]
+   }
+  }
+ },
+ "listAll": {
+  "method": "projects.listEntries",
+  "payload": {
+   "cwd": "<REF>/work/repo"
+  },
+  "exit": {
+   "_tag": "Success",
+   "value": {
+    "entries": [
+     {
+      "path": ".gitignore",
+      "kind": "file"
+     },
+     {
+      "path": "a.txt",
+      "kind": "file"
+     },
+     {
+      "path": "debug.log",
+      "kind": "file"
+     },
+     {
+      "path": "src",
+      "kind": "directory"
+     },
+     {
+      "path": "src/deep",
+      "kind": "directory"
+     },
+     {
+      "path": "src/deep/mod.rs",
+      "kind": "file"
+     },
+     {
+      "path": "src/lib.rs",
+      "kind": "file"
+     }
+    ],
+    "truncated": false
+   }
+  }
+ },
+ "listSrc": {
+  "method": "projects.listEntries",
+  "payload": {
+   "cwd": "<REF>/work/repo",
+   "directoryPath": "src"
+  },
+  "exit": {
+   "_tag": "Success",
+   "value": {
+    "entries": [
+     {
+      "path": "src/deep",
+      "kind": "directory"
+     },
+     {
+      "path": "src/lib.rs",
+      "kind": "file"
+     }
+    ],
+    "truncated": false
+   }
+  }
+ },
+ "listRoot": {
+  "method": "projects.listEntries",
+  "payload": {
+   "cwd": "<REF>/work/repo",
+   "directoryPath": ""
+  },
+  "exit": {
+   "_tag": "Success",
+   "value": {
+    "entries": [
+     {
+      "path": ".gitignore",
+      "kind": "file"
+     },
+     {
+      "path": "a.txt",
+      "kind": "file"
+     },
+     {
+      "path": "debug.log",
+      "kind": "file"
+     },
+     {
+      "path": "src",
+      "kind": "directory"
+     }
+    ],
+    "truncated": false
+   }
+  }
+ },
+ "search": {
+  "method": "projects.searchEntries",
+  "payload": {
+   "cwd": "<REF>/work/repo",
+   "query": "mod",
+   "limit": 10
+  },
+  "exit": {
+   "_tag": "Success",
+   "value": {
+    "entries": [
+     {
+      "path": "src/deep/mod.rs",
+      "kind": "file"
+     },
+     {
+      "path": "debug.log",
+      "kind": "file"
+     },
+     {
+      "path": "src/deep",
+      "kind": "directory"
+     },
+     {
+      "path": ".gitignore",
+      "kind": "file"
+     }
+    ],
+    "truncated": false
+   }
+  }
+ },
+ "searchDirs": {
+  "method": "projects.searchEntries",
+  "payload": {
+   "cwd": "<REF>/work/repo",
+   "query": "sr",
+   "limit": 10,
+   "kind": "directory"
+  },
+  "exit": {
+   "_tag": "Success",
+   "value": {
+    "entries": [
+     {
+      "path": "src",
+      "kind": "directory"
+     },
+     {
+      "path": "src/deep",
+      "kind": "directory"
+     }
+    ],
+    "truncated": false
+   }
+  }
+ },
+ "read": {
+  "method": "projects.readFile",
+  "payload": {
+   "cwd": "<REF>/work/repo",
+   "relativePath": "a.txt"
+  },
+  "exit": {
+   "_tag": "Success",
+   "value": {
+    "relativePath": "a.txt",
+    "contents": "hi\n",
+    "byteLength": 3,
+    "truncated": false
+   }
+  }
+ },
+ "readMissingAllowed": {
+  "method": "projects.readFile",
+  "payload": {
+   "cwd": "<REF>/work/repo",
+   "relativePath": "nope.txt",
+   "allowMissing": true
+  },
+  "exit": {
+   "_tag": "Success",
+   "value": {
+    "relativePath": "nope.txt",
+    "contents": "",
+    "byteLength": 0,
+    "truncated": false,
+    "exists": false
+   }
+  }
+ },
+ "readOutside": {
+  "method": "projects.readFile",
+  "payload": {
+   "cwd": "<REF>/work/repo",
+   "relativePath": "../x"
+  },
+  "exit": {
+   "_tag": "Failure",
+   "cause": [
+    {
+     "_tag": "Fail",
+     "error": {
+      "_tag": "ProjectReadFileError",
+      "cwd": "<REF>/work/repo",
+      "relativePath": "../x",
+      "failure": "workspace_path_outside_root",
+      "message": "Failed to read workspace file '../x' in '<REF>/work/repo'.",
+      "cause": {
+       "name": "WorkspacePathOutsideRootError",
+       "message": "Workspace file path must be relative to the project root: ../x"
+      }
+     }
+    }
+   ]
+  }
+ }
+}

@@ -59,15 +59,19 @@ async fn a_turn_in_a_new_worktree_changes_files_there_and_lands_a_checkpoint_wit
         )
         .await;
     let thread = launched["threadId"].as_str().unwrap().to_owned();
-    let worktree = launched["projection"]["thread"]["worktreePath"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let branch = launched["projection"]["thread"]["branch"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    assert!(branch.starts_with("t3"), "{branch}");
+    // The thread exists at once with its run preparing; the worktree follows.
+    assert_eq!(launched["projection"]["runs"][0]["status"], "preparing");
+    assert!(
+        launched["projection"]["thread"]["branch"]
+            .as_str()
+            .unwrap()
+            .starts_with("t3/")
+    );
+    let bound = projection_when(&mut rpc, &thread, |p| {
+        p["thread"]["worktreePath"].is_string()
+    })
+    .await;
+    let worktree = bound["thread"]["worktreePath"].as_str().unwrap().to_owned();
     assert!(std::path::Path::new(&worktree).join("README.md").exists());
     assert_ne!(std::path::Path::new(&worktree), repo.path());
 

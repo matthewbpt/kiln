@@ -100,6 +100,29 @@ impl Orchestrator {
         if let Some(existing) = existing
             && (replayed.is_some() || input.reuse_existing_thread == Some(true))
         {
+            // An earlier attempt may have created the thread and died before its first message
+            // went out; the message has its own idempotency key, so sending again is safe.
+            if replayed.is_some() && input.initial_message.is_some() {
+                // The earlier attempt's own message command replays; only a missing one is new.
+                let strategy = match &input.workspace_strategy {
+                    strategy @ WorkspaceStrategy::Worktree { .. } => Some(strategy),
+                    _ => None,
+                };
+                self.dispatch_initial_message(&input, &thread_id, created_by, strategy)
+                    .await
+                    .map_err(dispatch_failed)?;
+                let projection = self
+                    .projection(&thread_id)
+                    .await
+                    .map_err(dispatch_failed)?
+                    .unwrap_or(existing);
+                return Ok(LaunchOutcome {
+                    thread_id,
+                    projection,
+                    resumed: true,
+                    sequence: None,
+                });
+            }
             return Ok(LaunchOutcome {
                 thread_id,
                 projection: existing,
@@ -114,13 +137,50 @@ impl Orchestrator {
             .await
             .map_err(dispatch_failed)?
             .ok_or_else(|| fail(format!("Project {} was not found.", input.project_id)))?;
-        let (branch, worktree_path) = self
-            .prepare_workspace(
-                Path::new(&project.workspace_root),
-                &input.workspace_strategy,
+        // A "No project" thread works in a folder of its own, never in a worktree.
+        let mut strategy = input.workspace_strategy.clone();
+        if self.is_scratch_project(&project.id).await {
+            if matches!(strategy, WorkspaceStrategy::Worktree { .. }) {
+                strategy = WorkspaceStrategy::Root { branch: None };
+            }
+            if matches!(strategy, WorkspaceStrategy::Root { .. }) {
+                let text = input
+                    .initial_message
+                    .as_ref()
+                    .map_or(input.title.as_str(), |m| m.text.as_str());
+                if let Some(folder) = self
+                    .folder_for_thread(&project.id, &thread_id, text)
+                    .await
+                    .map_err(fail)?
+                {
+                    strategy = WorkspaceStrategy::ExistingWorktree {
+                        worktree_path: folder.display().to_string(),
+                        branch: None,
+                    };
+                }
+            }
+        }
+        // A launch with a message into a new worktree starts its run `preparing`: the thread
+        // exists at once and the worktree, branch name and setup script follow in the background.
+        let deferred = input.initial_message.is_some()
+            && matches!(strategy, WorkspaceStrategy::Worktree { .. });
+        let (branch, worktree_path) = if deferred {
+            let WorkspaceStrategy::Worktree { branch, .. } = &strategy else {
+                unreachable!("deferred launches use a worktree strategy")
+            };
+            (
+                Some(
+                    branch
+                        .clone()
+                        .unwrap_or_else(t3_git::worktree::temporary_worktree_branch_name),
+                ),
+                None,
             )
-            .await
-            .map_err(fail)?;
+        } else {
+            self.prepare_workspace(Path::new(&project.workspace_root), &strategy)
+                .await
+                .map_err(fail)?
+        };
 
         let created: Command = serde_json::from_value(json!({
             "type": "thread.create",
@@ -139,35 +199,34 @@ impl Orchestrator {
             "linkOrigin": input.link_origin,
         }))
         .map_err(|e| fail(e.to_string()))?;
-        let mut sequence = self
-            .dispatch(created)
-            .await
-            .map_err(dispatch_failed)?
-            .sequence;
+        let mut sequence = match self.dispatch(created).await {
+            Ok(done) => done.sequence,
+            Err(error) => {
+                // The thread never existed, so the worktree made for it must not outlive the call.
+                if matches!(strategy, WorkspaceStrategy::Worktree { .. })
+                    && let Some(path) = &worktree_path
+                {
+                    let _ = t3_git::worktree::remove_worktree(
+                        Path::new(&project.workspace_root),
+                        Path::new(path),
+                        true,
+                    )
+                    .await;
+                }
+                return Err(dispatch_failed(error));
+            }
+        };
 
-        if let Some(message) = &input.initial_message {
-            let seed = (input.generate_title == Some(true))
-                .then(|| crate::effects::title_from(&message.text));
-            let dispatch: Command = serde_json::from_value(json!({
-                "type": "message.dispatch",
-                "createdBy": created_by,
-                "creationSource": input.creation_source.unwrap_or(CreationSource::Web),
-                "commandId": format!("{}:message", input.command_id),
-                "threadId": thread_id,
-                "messageId": message.message_id.clone()
-                    .unwrap_or_else(|| format!("message:{}", uuid::Uuid::new_v4())),
-                "text": message.text,
-                "context": message.context,
-                "attachments": message.attachments,
-                "titleSeed": seed,
-                "dispatchMode": {"type": "start_immediately"},
-            }))
-            .map_err(|e| fail(e.to_string()))?;
+        if input.initial_message.is_some() {
             sequence = self
-                .dispatch(dispatch)
+                .dispatch_initial_message(
+                    &input,
+                    &thread_id,
+                    created_by,
+                    deferred.then_some(&strategy),
+                )
                 .await
-                .map_err(dispatch_failed)?
-                .sequence;
+                .map_err(dispatch_failed)?;
         }
         let projection = self
             .projection(&thread_id)
@@ -180,6 +239,42 @@ impl Orchestrator {
             resumed: false,
             sequence: Some(sequence),
         })
+    }
+
+    /// Sends the launch's first message. Its command id derives from the launch's, so a retry
+    /// replays rather than sending twice. Returns the committed sequence.
+    async fn dispatch_initial_message(
+        &self,
+        input: &LaunchInput,
+        thread_id: &ThreadId,
+        created_by: Actor,
+        defer_into: Option<&WorkspaceStrategy>,
+    ) -> Result<u64, DispatchError> {
+        let Some(message) = &input.initial_message else {
+            return Err(DispatchError::Internal("no initial message".into()));
+        };
+        let seed =
+            (input.generate_title == Some(true)).then(|| crate::effects::title_from(&message.text));
+        let dispatch: Command = serde_json::from_value(json!({
+            "type": "message.dispatch",
+            "createdBy": created_by,
+            "creationSource": input.creation_source.unwrap_or(CreationSource::Web),
+            "commandId": format!("{}:message", input.command_id),
+            "threadId": thread_id,
+            // Stable across retries, or a replay would not find the message it stored.
+            "messageId": message.message_id.clone()
+                .unwrap_or_else(|| format!("message:{}:initial", input.command_id)),
+            "text": message.text,
+            "context": message.context,
+            "attachments": message.attachments,
+            "titleSeed": seed,
+            "dispatchMode": match defer_into {
+                Some(strategy) => json!({"type": "defer_start", "workspaceStrategy": strategy}),
+                None => json!({"type": "start_immediately"}),
+            },
+        }))
+        .map_err(|e| DispatchError::Rejected(e.to_string()))?;
+        Ok(self.dispatch(dispatch).await?.sequence)
     }
 
     /// The branch and worktree path a thread is bound to.

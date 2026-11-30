@@ -21,7 +21,7 @@ use t3_protocol::orchestration::{
 use crate::orchestrator::{LaunchInput, Orchestrator};
 
 pub(crate) struct OrchestratorApi {
-    orchestrator: Orchestrator,
+    pub(crate) orchestrator: Orchestrator,
 }
 
 impl OrchestratorApi {
@@ -29,7 +29,7 @@ impl OrchestratorApi {
         OrchestratorApi { orchestrator }
     }
 
-    fn link(&self, thread_id: &str, title: &str) -> String {
+    pub(crate) fn link(&self, thread_id: &str, title: &str) -> String {
         format!(
             "[{title}](t3-thread://v2/{}/{thread_id})",
             self.orchestrator.environment_id()
@@ -44,7 +44,7 @@ impl OrchestratorApi {
             .map_err(failure)
     }
 
-    async fn projection(&self, id: &ThreadId) -> Result<ThreadProjection, McpFailure> {
+    pub(crate) async fn projection(&self, id: &ThreadId) -> Result<ThreadProjection, McpFailure> {
         self.orchestrator
             .projection(id)
             .await
@@ -206,14 +206,14 @@ impl OrchestratorApi {
     }
 }
 
-fn failure(error: impl std::fmt::Display) -> McpFailure {
+pub(crate) fn failure(error: impl std::fmt::Display) -> McpFailure {
     McpFailure::orchestration_error(error.to_string())
 }
 
 fn page<T: Clone>(items: &[T], cursor: Option<u64>, limit: Option<u64>) -> (Vec<T>, Value) {
     let start = cursor.unwrap_or(0) as usize;
     let limit = limit.unwrap_or(50).clamp(1, 100) as usize;
-    let end = (start + limit).min(items.len());
+    let end = start.saturating_add(limit).min(items.len());
     let slice = items.get(start..end).unwrap_or_default().to_vec();
     let next = (end < items.len()).then(|| json!(end));
     (slice, next.unwrap_or(Value::Null))
@@ -230,7 +230,7 @@ fn terminal(status: RunStatus) -> bool {
     )
 }
 
-fn run_status_name(status: RunStatus) -> Value {
+pub(crate) fn run_status_name(status: RunStatus) -> Value {
     serde_json::to_value(status).unwrap_or(Value::Null)
 }
 
@@ -413,7 +413,7 @@ impl T3Api for OrchestratorApi {
             let (text, truncated, next_offset) = match full {
                 Some(full) => {
                     let chars: Vec<char> = full.chars().collect();
-                    let end = (offset + max_chars).min(chars.len());
+                    let end = offset.saturating_add(max_chars).min(chars.len());
                     let slice: String = chars.get(offset..end).unwrap_or_default().iter().collect();
                     let more = end < chars.len();
                     (
@@ -1050,6 +1050,34 @@ impl T3Api for OrchestratorApi {
             .await
             .map(|_| ())
             .map_err(|e| McpFailure::orchestration_error(e.to_string()))
+    }
+
+    async fn create_threads(
+        &self,
+        caller: &CallerContext,
+        input: CreateThreadsInput,
+    ) -> ToolResult {
+        self.create_threads_impl(caller, input).await
+    }
+
+    async fn worktree_handoff(
+        &self,
+        caller: &CallerContext,
+        input: WorktreeHandoffInput,
+    ) -> ToolResult {
+        self.worktree_handoff_impl(caller, input).await
+    }
+
+    async fn thread_organize(
+        &self,
+        caller: &CallerContext,
+        input: ThreadOrganizeInput,
+    ) -> ToolResult {
+        self.thread_organize_impl(caller, input).await
+    }
+
+    async fn thread_update(&self, caller: &CallerContext, input: ThreadUpdateInput) -> ToolResult {
+        self.thread_update_impl(caller, input).await
     }
 
     async fn task_cancel(&self, caller: &CallerContext, input: TaskCancelInput) -> ToolResult {

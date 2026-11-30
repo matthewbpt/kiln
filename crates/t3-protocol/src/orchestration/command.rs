@@ -168,6 +168,12 @@ commands! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         search_query: Option<String>,
     },
+    /// Moves a thread to a project rooted at the folder it already works in.
+    ThreadProjectAdoptFolder = "thread.project.adopt-folder" {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        project_id: ProjectId,
+    },
     ThreadMarkUnread = "thread.mark-unread" { command_id: CommandId, thread_id: ThreadId },
     ThreadMetadataUpdate = "thread.metadata.update" {
         command_id: CommandId,
