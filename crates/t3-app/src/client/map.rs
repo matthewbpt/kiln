@@ -12,11 +12,11 @@ use t3_protocol::project as wire_project;
 use crate::model::diff::DiffRequest;
 use crate::model::question::answers_to_json;
 use crate::model::{
-    ApprovalDecision, ApprovalState, Command, ConnectionState, DirectoryEntry, DirectoryListing,
-    Environment, EnvironmentId, EnvironmentKind, GitRef, ItemId, ItemKind, ModelSelection,
-    PlanStep, PlanStepStatus, Project, ProjectId, ProviderKind, Question, QuestionOption,
-    QuestionState, RefList, RequestId, RuntimeMode, SessionStatus, ThreadId, ThreadShell,
-    ToolStatus, TranscriptItem, WorkspacePlan,
+    ApprovalDecision, ApprovalState, Command, ConnectionState, DefaultWorkspace, DirectoryEntry,
+    DirectoryListing, Environment, EnvironmentId, EnvironmentKind, GitRef, ItemId, ItemKind,
+    ModelSelection, PlanStep, PlanStepStatus, Project, ProjectId, ProviderKind, Question,
+    QuestionOption, QuestionState, RefList, Repository, RequestId, RuntimeMode, SessionStatus,
+    ThreadId, ThreadShell, ToolStatus, TranscriptItem, WorkspacePlan,
 };
 
 // ---- environments, projects, threads ---------------------------------------------------
@@ -53,6 +53,38 @@ pub fn project(environment_id: &EnvironmentId, shell: &wire::ProjectShell) -> Pr
         name: shell.title.clone(),
         workspace_root: shell.workspace_root.clone(),
         archived: matches!(&shell.archived_at, Some(Some(_))),
+        repository: repository(shell),
+        default_workspace: match shell.default_thread_env_mode {
+            Some(Some(wire::ThreadEnvMode::Local)) => Some(DefaultWorkspace::Local),
+            Some(Some(wire::ThreadEnvMode::Worktree)) => Some(DefaultWorkspace::Worktree),
+            _ => None,
+        },
+    }
+}
+
+/// The repository a project's shell names (`RepositoryIdentity`): grouped by the origin's key when
+/// the identity came from an upstream (`repositoryGroupingKeyOf`).
+fn repository(shell: &wire::ProjectShell) -> Option<Repository> {
+    let identity = shell.repository_identity.as_ref()?.as_ref()?;
+    let text = |value: &Value, key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    match identity.get("origin").filter(|o| o.is_object()) {
+        Some(origin) => {
+            let key = text(origin, "canonicalKey")?;
+            Some(Repository {
+                display_name: text(origin, "displayName").or_else(|| Some(key.clone())),
+                key,
+            })
+        }
+        None => Some(Repository {
+            key: text(identity, "canonicalKey")?,
+            display_name: text(identity, "displayName"),
+        }),
     }
 }
 

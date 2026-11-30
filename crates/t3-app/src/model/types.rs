@@ -86,6 +86,30 @@ pub struct Project {
     pub workspace_root: String,
     /// Archived projects leave the sidebar (and every picker); their threads and files are kept.
     pub archived: bool,
+    /// The git repository the folder is a checkout of, when its machine could tell: what makes
+    /// the same repository on two machines one project.
+    pub repository: Option<Repository>,
+    /// The project's own `defaultThreadEnvMode`: where a new thread starts. `None` leaves it to
+    /// the default (the current checkout).
+    pub default_workspace: Option<DefaultWorkspace>,
+}
+
+/// A repository as its machine's server identified it (`RepositoryIdentity`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Repository {
+    /// The grouping key (`repositoryGroupingKeyOf`): equal on every machine with a checkout.
+    pub key: String,
+    /// `owner/name`, for naming a group whose folders are named differently.
+    pub display_name: Option<String>,
+}
+
+/// `ThreadEnvMode`: where a new thread works by default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DefaultWorkspace {
+    /// The project's own folder.
+    Local,
+    /// A worktree of its own.
+    Worktree,
 }
 
 /// The folders a server found under a partly typed path (`filesystem.browse`).

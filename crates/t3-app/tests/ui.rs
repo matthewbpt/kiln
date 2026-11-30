@@ -761,6 +761,8 @@ fn a_new_thread_with_no_projects_opens_the_folder_picker_and_the_picked_folder_b
         name: "app".into(),
         workspace_root: "/Users/me/code/app".into(),
         archived: false,
+        repository: None,
+        default_workspace: None,
     }))
     .unwrap();
     cx.run_until_parked();

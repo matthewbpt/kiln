@@ -44,6 +44,61 @@ fn project_shell_maps_to_a_sidebar_project() {
     assert_eq!(project.workspace_root, "/workspace/a");
 }
 
+fn shell_with(extra: Value) -> wire::ProjectShell {
+    let mut value = serde_json::to_value(&shell().projects[0]).unwrap();
+    value
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    serde_json::from_value(value).unwrap()
+}
+
+#[test]
+fn a_projects_repository_is_its_identitys_grouping_key() {
+    let env = EnvironmentId::new("env");
+    let plain = project(&env, &shell_with(json!({"repositoryIdentity": null})));
+    assert_eq!(plain.repository, None);
+
+    let identity = json!({
+        "canonicalKey": "github.com/acme/widgets",
+        "locator": {"source": "git-remote", "remoteName": "origin", "remoteUrl": "git@github.com:Acme/Widgets.git"},
+        "displayName": "Acme/Widgets",
+    });
+    let found = project(&env, &shell_with(json!({"repositoryIdentity": identity})));
+    assert_eq!(
+        found.repository,
+        Some(Repository {
+            key: "github.com/acme/widgets".into(),
+            display_name: Some("Acme/Widgets".into()),
+        })
+    );
+
+    // A fork groups with its own origin (`repositoryGroupingKeyOf`).
+    let fork = json!({
+        "canonicalKey": "github.com/acme/widgets",
+        "locator": {"source": "git-remote", "remoteName": "upstream", "remoteUrl": "u"},
+        "displayName": "Acme/Widgets",
+        "origin": {"canonicalKey": "github.com/me/widgets", "displayName": "me/widgets"},
+    });
+    let forked = project(&env, &shell_with(json!({"repositoryIdentity": fork})));
+    assert_eq!(forked.repository.unwrap().key, "github.com/me/widgets");
+}
+
+#[test]
+fn a_projects_default_thread_env_mode_becomes_its_default_workspace() {
+    let env = EnvironmentId::new("env");
+    let of = |value: Value| project(&env, &shell_with(json!({"defaultThreadEnvMode": value})));
+    assert_eq!(
+        of(json!("worktree")).default_workspace,
+        Some(DefaultWorkspace::Worktree)
+    );
+    assert_eq!(
+        of(json!("local")).default_workspace,
+        Some(DefaultWorkspace::Local)
+    );
+    assert_eq!(of(Value::Null).default_workspace, None);
+}
+
 #[test]
 fn thread_shells_map_status_model_mode_and_pending_requests() {
     let shell = shell();

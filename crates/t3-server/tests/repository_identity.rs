@@ -79,12 +79,7 @@ async fn project_updates_and_other_snapshots_carry_it_too() {
     let repo = init_repo();
     git(
         repo.path(),
-        &[
-            "remote",
-            "add",
-            "origin",
-            "https://github.com/acme/widgets",
-        ],
+        &["remote", "add", "origin", "https://github.com/acme/widgets"],
     );
     let mut rpc = harness.rpc().await;
     let shell = rpc

@@ -24,6 +24,8 @@ fn project(id: &str, name: &str, env: &str, root: &str) -> Project {
         name: name.to_owned(),
         workspace_root: root.to_owned(),
         archived: false,
+        repository: None,
+        default_workspace: None,
     }
 }
 

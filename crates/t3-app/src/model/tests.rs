@@ -23,6 +23,8 @@ fn project(id: &str, env: &str) -> Project {
         name: id.to_string(),
         workspace_root: format!("/src/{id}"),
         archived: false,
+        repository: None,
+        default_workspace: None,
     }
 }
 
@@ -1096,6 +1098,8 @@ fn adding_a_folder_names_the_project_after_it_and_opens_it_with_a_new_thread_onc
         name: "t3-rust".into(),
         workspace_root: root,
         archived: false,
+        repository: None,
+        default_workspace: None,
     }));
     assert_eq!(out.added_project, Some(project_id.clone()));
     s.start_draft(DraftTarget::Project(project_id.clone()));
@@ -1205,6 +1209,8 @@ fn a_refused_create_reports_the_error_and_stops_waiting_for_the_project() {
         name: "nope".into(),
         workspace_root: "/nope".into(),
         archived: false,
+        repository: None,
+        default_workspace: None,
     }));
     assert_eq!(out.added_project, None);
 }
@@ -1308,6 +1314,8 @@ fn closing_the_dialog_stops_the_project_from_opening_itself_and_hides_its_stale_
         name: "a".into(),
         workspace_root: "/a".into(),
         archived: false,
+        repository: None,
+        default_workspace: None,
     }));
     assert_eq!(out.added_project, None, "it still joins the sidebar");
     assert!(s.has_projects());

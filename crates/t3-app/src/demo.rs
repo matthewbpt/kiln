@@ -378,6 +378,8 @@ impl Backend for DemoBackend {
                         name: title,
                         workspace_root,
                         archived: false,
+                        repository: None,
+                        default_workspace: None,
                     }));
             }
             Command::BrowseDirectory {
@@ -951,6 +953,8 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
                 name: "t3-rust".into(),
                 workspace_root: "~/Projects/t3-rust".into(),
                 archived: false,
+                repository: None,
+                default_workspace: None,
             },
             Project {
                 id: ProjectId::new("p-t3code"),
@@ -958,6 +962,8 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
                 name: "t3code".into(),
                 workspace_root: "~/Projects/reference/t3code".into(),
                 archived: false,
+                repository: None,
+                default_workspace: None,
             },
             Project {
                 id: ProjectId::new("p-api"),
@@ -965,6 +971,8 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
                 name: "api-server".into(),
                 workspace_root: "/srv/api-server".into(),
                 archived: false,
+                repository: None,
+                default_workspace: None,
             },
         ],
         threads: vec![sidebar_thread, flaky, diff, archived, long, relay, remote],
