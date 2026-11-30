@@ -289,7 +289,7 @@ impl ActiveTurn {
                     text: text.to_string(),
                     status: match entry["status"].as_str() {
                         Some("completed") => PlanStepStatus::Completed,
-                        Some("in_progress") => PlanStepStatus::InProgress,
+                        Some("in_progress") => PlanStepStatus::Running,
                         _ => PlanStepStatus::Pending,
                     },
                 })

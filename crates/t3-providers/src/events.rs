@@ -253,7 +253,7 @@ pub struct PlanStep {
 #[serde(rename_all = "snake_case")]
 pub enum PlanStepStatus {
     Pending,
-    InProgress,
+    Running,
     Completed,
 }
 
