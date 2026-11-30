@@ -353,6 +353,26 @@ impl Orchestrator {
         }
     }
 
+    /// Replays delegation bookkeeping for every delegated task, after a restart. Settling runs
+    /// off a commit, so a process that died between a run ending and that follow-up left the
+    /// parent never told (or a finished wake's tasks never marked delivered). Both steps are
+    /// idempotent, so this just offers every delegation thread to them once.
+    pub(crate) async fn settle_delegations_after_restart(&self) {
+        let Ok(snapshot) = self.blocking(|store| store.shell_snapshot()).await else {
+            return;
+        };
+        let mut threads = std::collections::BTreeSet::new();
+        for thread in snapshot.threads.iter().chain(&snapshot.archived_threads) {
+            if let Some(parent) = &thread.lineage.parent_thread_id {
+                threads.insert(thread.id.clone());
+                threads.insert(parent.clone());
+            }
+        }
+        for thread_id in threads {
+            self.settle_delegation(&thread_id).await;
+        }
+    }
+
     /// The domain context for a thread as it stands.
     async fn caps_of(&self, projection: &ThreadProjection) -> Caps {
         let root = self

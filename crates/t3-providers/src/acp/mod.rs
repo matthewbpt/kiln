@@ -9,7 +9,6 @@ mod files;
 pub mod policy;
 pub mod record;
 pub mod replay;
-pub mod rpc;
 mod session;
 mod turn;
 

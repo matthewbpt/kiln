@@ -114,6 +114,11 @@ impl EventMapper {
         self.runs.insert(provider_turn_id.to_owned(), run_id);
     }
 
+    /// Whether `provider_turn_id` is a turn of this session that has not reported its end.
+    pub fn has_turn(&self, provider_turn_id: &str) -> bool {
+        self.runs.contains_key(provider_turn_id)
+    }
+
     /// The runs whose turns have not reported their end.
     pub fn open_runs(&self) -> Vec<RunId> {
         self.runs.values().cloned().collect()

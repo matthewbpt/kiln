@@ -624,7 +624,7 @@ impl ActiveTurn {
     /// Ends the turn with the `session/prompt` response (`stop_reason`) or its error.
     pub fn finish(
         &mut self,
-        prompt: std::result::Result<&Value, &crate::acp::rpc::RpcError>,
+        prompt: std::result::Result<&Value, &crate::jsonrpc::RpcError>,
         out: &mut Events,
     ) -> (TurnTerminal, Vec<(Value, Value)>) {
         let (status, failure) = match prompt {

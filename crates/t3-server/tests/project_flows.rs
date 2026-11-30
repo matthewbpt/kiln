@@ -204,3 +204,34 @@ async fn only_a_scratch_thread_can_become_a_project() {
         "Only a No project thread with its own folder can become a project."
     );
 }
+
+#[tokio::test]
+async fn a_scratch_launch_that_fails_leaves_no_folder_behind() {
+    let fake = FakeProvider::new();
+    let harness = Harness::start_fake(&fake).await;
+    let mut rpc = harness.rpc().await;
+    let scratch = rpc.ok("projects.ensureScratch", json!({})).await["projectId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // The folder is claimed first; the provider instance is only checked when the thread is made.
+    let error = rpc
+        .call(
+            "orchestration.launchThread",
+            json!({
+                "commandId": "cmd-launch", "projectId": scratch, "title": "Scratch", "generateTitle": false,
+                "modelSelection": {"instanceId": "nobody", "model": "fake-model"},
+                "runtimeMode": "full-access", "interactionMode": "default",
+                "workspaceStrategy": {"type": "root"},
+                "initialMessage": {"text": "Fix the login bug", "attachments": []},
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("nobody"), "{error}");
+    let leftovers: Vec<_> = std::fs::read_dir(harness.home.path().join("scratch"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}

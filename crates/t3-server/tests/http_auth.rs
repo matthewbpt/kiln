@@ -312,22 +312,6 @@ async fn tokens_and_environment_id_survive_a_restart() {
 }
 
 #[tokio::test]
-async fn the_transcript_export_is_501_without_a_tagged_body() {
-    let harness = Harness::start().await;
-    let token = harness.exchange(&harness.pair(None)).await;
-    let response = harness
-        .http
-        .get(harness.url("/api/orchestration/threads/thread-1/transcript"))
-        .bearer_auth(token)
-        .header("x-t3-orchestration-protocol", "2")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 501);
-    assert!(response.text().await.unwrap().is_empty());
-}
-
-#[tokio::test]
 async fn browser_preflights_get_upstreams_wildcard_cors() {
     let harness = Harness::start().await;
     let response = harness

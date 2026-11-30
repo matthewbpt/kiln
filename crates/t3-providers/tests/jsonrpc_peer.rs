@@ -287,3 +287,105 @@ async fn a_jsonrpc_member_on_inbound_frames_is_tolerated() {
         Inbound::Notification { .. }
     ));
 }
+
+fn versioned_peer() -> (JsonRpcPeer, mpsc::Receiver<Inbound>, Remote) {
+    let (out_tx, written) = mpsc::channel(16);
+    let (send, in_rx) = mpsc::channel(16);
+    let (peer, inbound) = JsonRpcPeer::start_versioned(Transport::new(out_tx, in_rx, Box::new(())));
+    (peer, inbound, Remote { written, send })
+}
+
+#[tokio::test]
+async fn a_versioned_peer_stamps_every_outbound_frame_with_the_version_member_first() {
+    let (peer, mut inbound, mut remote) = versioned_peer();
+    let call = tokio::spawn({
+        let peer = peer.clone();
+        async move {
+            peer.request("initialize", json!({"protocolVersion": 2}))
+                .await
+        }
+    });
+    let frame = next(&mut remote.written).await;
+    assert_eq!(
+        frame.to_string(),
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":2}}"#
+    );
+    remote
+        .send
+        .send(json!({"jsonrpc": "2.0", "id": 1, "result": {"ok": true}}))
+        .await
+        .unwrap();
+    assert_eq!(call.await.unwrap().unwrap(), json!({"ok": true}));
+
+    peer.notify("session/cancel", Value::Null).await.unwrap();
+    assert_eq!(
+        next(&mut remote.written).await.to_string(),
+        r#"{"jsonrpc":"2.0","method":"session/cancel"}"#
+    );
+
+    remote
+        .send
+        .send(json!({"jsonrpc": "2.0", "id": "p-1", "method": "session/request_permission", "params": {}}))
+        .await
+        .unwrap();
+    let Inbound::Request { id, .. } = next(&mut inbound).await else {
+        panic!("expected a request");
+    };
+    peer.respond(id.clone(), json!({"outcome": "cancelled"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        next(&mut remote.written).await.to_string(),
+        r#"{"jsonrpc":"2.0","id":"p-1","result":{"outcome":"cancelled"}}"#
+    );
+    peer.respond_error(id, -32601, "nope").await.unwrap();
+    assert_eq!(
+        next(&mut remote.written).await.to_string(),
+        r#"{"jsonrpc":"2.0","id":"p-1","error":{"code":-32601,"message":"nope"}}"#
+    );
+}
+
+#[tokio::test]
+async fn a_deferred_request_lets_the_caller_serve_inbound_requests_while_it_waits() {
+    let (peer, mut inbound, mut remote) = peer();
+    let mut pending = peer
+        .request_deferred("session/prompt", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(next(&mut remote.written).await["id"], 1);
+    remote
+        .send
+        .send(json!({"method": "ask", "id": 9, "params": {}}))
+        .await
+        .unwrap();
+    let Inbound::Request { id, .. } = next(&mut inbound).await else {
+        panic!("expected a request");
+    };
+    peer.respond(id, json!({})).await.unwrap();
+    remote
+        .send
+        .send(json!({"id": 1, "result": {"stopReason": "end_turn"}}))
+        .await
+        .unwrap();
+    assert_eq!(
+        (&mut pending).await.unwrap(),
+        json!({"stopReason": "end_turn"})
+    );
+}
+
+#[tokio::test]
+async fn dropping_a_deferred_request_forgets_it_and_closing_fails_it() {
+    let (peer, _inbound, mut remote) = peer();
+    drop(peer.request_deferred("a", json!({})).await.unwrap());
+    next(&mut remote.written).await;
+    // The answer to a forgotten call is dropped without disturbing the next one.
+    remote
+        .send
+        .send(json!({"id": 1, "result": "late"}))
+        .await
+        .unwrap();
+    let pending = peer.request_deferred("b", json!({})).await.unwrap();
+    assert_eq!(next(&mut remote.written).await["id"], 2);
+    drop(remote.send);
+    assert_eq!(pending.await, Err(CallError::Closed));
+}

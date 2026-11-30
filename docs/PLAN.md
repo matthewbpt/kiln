@@ -32,6 +32,7 @@ Status: `todo` / `wip` / `done` (merged to main).
 | SV1   | t3-server      | axum HTTP + WS, auth/pairing/tickets/DPoP, RPC dispatch, subscriptions                         | done |
 | SV2   | t3-server      | Orchestrator service, effect worker, provider ingestion, orchestration RPC, /mcp backed by it, delegation wiring (end-to-end turn with Claude) | done |
 | SV3   | t3-server      | Orchestration hardening + mobile parity: SV2 review fixes, project/workspace/vcs RPCs, preparing runs with setup scripts, provider session status, HTTP snapshots, MCP thread management | done |
+| SV4   | t3-server, t3-store, t3-providers | Crash safety: delegation settlement replayed on boot, process-bound outbox rows retired on restart, effects bound to their own run/turn, scratch-folder cleanup, `/transcript` export, one JSON-RPC peer for Codex + ACP | done |
 | MCP1  | t3-mcp         | /mcp streamable HTTP, per-thread tokens, read tools, thread launch/send/read/wait              | done |
 | MCP2  | t3-mcp         | delegate_task / task_status / task_cancel + parent wake-up; worktree tools                     | done |
 | PEER1 | t3-server      | Peer links (OAuth client, link codes), forwarded MCP calls, thread relay                       | done |

@@ -13,11 +13,11 @@ use tokio::time::Instant;
 
 use super::elicitation::ElicitationForm;
 use super::policy::{Disposition, PolicyContext};
-use super::rpc::{CallError, Inbound, Peer};
 use super::turn::{ActiveTurn, Events, Permission};
 use super::{AcpFlavor, ConfigWrite, ModeState, ModelRequest, ResumeMethod};
 use crate::error::{ProviderError, Result};
 use crate::events::{ProviderEvent, ProviderSessionState, SessionStatus};
+use crate::jsonrpc::{CallError, Inbound, JsonRpcPeer, PendingCall};
 use crate::models::{
     ModelCapabilities, ModelSelection, OptionChoice, OptionDescriptor, OptionValue, ProviderModel,
 };
@@ -63,7 +63,7 @@ pub(super) async fn open(
     transport: Transport,
     events: mpsc::UnboundedSender<ProviderEvent>,
 ) -> Result<AcpSessionHandle> {
-    let (peer, inbound) = Peer::start(transport);
+    let (peer, inbound) = JsonRpcPeer::start_versioned(transport);
     let (commands, command_rx) = mpsc::channel(16);
     let (ready_tx, ready_rx) = oneshot::channel();
     let mut file_roots = vec![input.cwd.clone()];
@@ -160,7 +160,7 @@ impl ProviderSession for AcpSessionHandle {
 
 struct Actor {
     flavor: AcpFlavor,
-    peer: Peer,
+    peer: JsonRpcPeer,
     inbound: mpsc::Receiver<Inbound>,
     /// Inbound messages that arrived while a handshake call was waiting.
     backlog: VecDeque<Inbound>,
@@ -182,7 +182,7 @@ struct Actor {
     /// The agent mode to return to when plan mode ends.
     mode_before_plan: Option<String>,
     turn: Option<ActiveTurn>,
-    prompt_rx: Option<oneshot::Receiver<std::result::Result<Value, CallError>>>,
+    prompt_rx: Option<PendingCall>,
     cancel_deadline: Option<Instant>,
 }
 
@@ -203,6 +203,8 @@ fn map_call_error(error: CallError, diagnostics: Option<String>) -> ProviderErro
         CallError::Closed => ProviderError::Spawn(
             diagnostics.unwrap_or_else(|| "the ACP agent exited during startup".into()),
         ),
+        // ACP calls carry no deadline of their own; only a caller that sets one can see this.
+        CallError::Timeout => ProviderError::Protocol("the call timed out".into()),
     }
 }
 
@@ -244,7 +246,7 @@ impl Actor {
                     Some(message) => self.on_inbound(message).await,
                     None => {
                         // The prompt response may have raced the end of the stream.
-                        if let Some(Ok(result)) = self.prompt_rx.as_mut().map(|rx| rx.try_recv()) {
+                        if let Some(result) = self.prompt_rx.as_mut().and_then(PendingCall::try_response) {
                             self.prompt_rx = None;
                             self.on_prompt_done(result).await;
                         }
@@ -291,7 +293,7 @@ impl Actor {
         let mut response = self.peer.request_deferred(method, params).await?;
         loop {
             tokio::select! {
-                result = &mut response => return result.unwrap_or(Err(CallError::Closed)),
+                result = &mut response => return result,
                 message = self.inbound.recv() => match message {
                     Some(message) => self.backlog.push_back(message),
                     None => return Err(CallError::Closed),
@@ -865,7 +867,7 @@ impl Actor {
         let (terminal, replies) = match &result {
             Ok(value) => turn.finish(Ok(value), &mut out),
             Err(CallError::Rpc(error)) => turn.finish(Err(error), &mut out),
-            Err(CallError::Closed) => {
+            Err(CallError::Closed | CallError::Timeout) => {
                 turn.on_exit(self.peer.diagnostics(), self.flavor.harness, &mut out)
             }
         };
@@ -889,11 +891,9 @@ impl Actor {
     }
 }
 
-async fn wait_prompt(
-    rx: &mut Option<oneshot::Receiver<std::result::Result<Value, CallError>>>,
-) -> std::result::Result<Value, CallError> {
+async fn wait_prompt(rx: &mut Option<PendingCall>) -> std::result::Result<Value, CallError> {
     match rx {
-        Some(rx) => rx.await.unwrap_or(Err(CallError::Closed)),
+        Some(rx) => rx.await,
         None => std::future::pending().await,
     }
 }
