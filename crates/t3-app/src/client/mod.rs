@@ -17,17 +17,17 @@ use t3_client::pairing::{ClientIdentity, PairingTarget};
 use t3_client::registry::EnvironmentRegistry;
 use t3_client::shell::ShellState;
 use t3_client::terminal::{LaunchOptions, TerminalClientError, TerminalRef};
-use t3_protocol::terminal::TerminalAttachStreamEvent as TerminalEvent;
 use t3_protocol::ids as wire_ids;
+use t3_protocol::terminal::TerminalAttachStreamEvent as TerminalEvent;
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 
 use crate::backend::{Backend, TerminalRequest};
-use crate::terminal::remote::{RemoteCommand, RemoteLink};
 use crate::model::{
     Catalog, Command, Environment, EnvironmentId, EnvironmentKind, ItemId, ItemKind, Project,
     ProjectId, Snapshot, ThreadId, ThreadShell, TranscriptItem, Update,
 };
+use crate::terminal::remote::{RemoteCommand, RemoteLink};
 
 /// Label of the embedded server's environment.
 pub const LOCAL_LABEL: &str = "Local";

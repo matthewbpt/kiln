@@ -277,7 +277,7 @@ impl TerminalManager {
         let key = key(&input.thread_id, &input.terminal_id);
         if let Some(cwd) = &input.cwd {
             // A missing folder fails the attach before anything is retained.
-            if self.lock().sessions.get(&key).is_none() {
+            if !self.lock().sessions.contains_key(&key) {
                 assert_valid_cwd(cwd)?;
             }
         }
@@ -650,7 +650,10 @@ fn tail_chars(text: &str, count: usize) -> String {
 }
 
 /// The first attached viewer to answer a query keeps answering until it detaches.
-fn accepts_query_reply(viewers: Option<&mut HashMap<String, Viewer>>, viewer: Option<&str>) -> bool {
+fn accepts_query_reply(
+    viewers: Option<&mut HashMap<String, Viewer>>,
+    viewer: Option<&str>,
+) -> bool {
     let Some(viewers) = viewers else {
         return viewer.is_none();
     };
@@ -802,10 +805,14 @@ impl Inner {
             self.start_session(state, &key);
             return Ok(());
         }
-        self.resize_if_needed(state, &key, Grid {
-            cols: target_cols,
-            rows: target_rows,
-        });
+        self.resize_if_needed(
+            state,
+            &key,
+            Grid {
+                cols: target_cols,
+                rows: target_rows,
+            },
+        );
         Ok(())
     }
 
@@ -1239,19 +1246,27 @@ fn spawn_env(
     let mut env: BTreeMap<String, String> = BTreeMap::new();
     for (key, value) in base {
         let upper = key.to_ascii_uppercase();
-        if upper.starts_with("T3CODE_") || upper.starts_with("VITE_") || ENV_BLOCKLIST.contains(&upper.as_str()) {
+        if upper.starts_with("T3CODE_")
+            || upper.starts_with("VITE_")
+            || ENV_BLOCKLIST.contains(&upper.as_str())
+        {
             continue;
         }
         env.insert(key.clone(), value.clone());
     }
     env.insert("TERM_PROGRAM".into(), "t3code".into());
-    env.insert("TERM_PROGRAM_VERSION".into(), env!("CARGO_PKG_VERSION").into());
+    env.insert(
+        "TERM_PROGRAM_VERSION".into(),
+        env!("CARGO_PKG_VERSION").into(),
+    );
     if let Some(runtime) = runtime {
         env.extend(runtime.clone());
     }
     env.insert("T3CODE_THREAD_ID".into(), thread_id.to_owned());
-    env.entry("TERM".into()).or_insert_with(|| "xterm-256color".into());
-    env.entry("COLORTERM".into()).or_insert_with(|| "truecolor".into());
+    env.entry("TERM".into())
+        .or_insert_with(|| "xterm-256color".into());
+    env.entry("COLORTERM".into())
+        .or_insert_with(|| "truecolor".into());
     // fish 4.1+ can wait 10s at startup for a DA1 reply before a renderer can answer it.
     let features = env.entry("fish_features".into()).or_default();
     if !features.contains("query-term") {

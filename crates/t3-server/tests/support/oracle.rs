@@ -66,11 +66,23 @@ impl Oracle {
 
     fn pairing_code(&self) -> String {
         let output = std::process::Command::new(&self.cli)
-            .args(["auth", "pairing", "create", "--json", "--label", "oracle", "--base-dir"])
+            .args([
+                "auth",
+                "pairing",
+                "create",
+                "--json",
+                "--label",
+                "oracle",
+                "--base-dir",
+            ])
             .arg(self.base_dir.path())
             .output()
             .expect("minting a pairing code with the t3 CLI");
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         let body: Value = serde_json::from_slice(&output.stdout).expect("--json output");
         body["credential"].as_str().expect("credential").to_owned()
     }
@@ -79,10 +91,19 @@ impl Oracle {
     pub async fn rpc(&self) -> Rpc {
         let base = format!("http://127.0.0.1:{}", self.port);
         let form = serde_urlencoded::to_string([
-            ("grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"),
+            (
+                "grant_type",
+                "urn:ietf:params:oauth:grant-type:token-exchange",
+            ),
             ("subject_token", self.pairing_code().as_str()),
-            ("subject_token_type", "urn:t3:params:oauth:token-type:environment-bootstrap"),
-            ("requested_token_type", "urn:ietf:params:oauth:token-type:access_token"),
+            (
+                "subject_token_type",
+                "urn:t3:params:oauth:token-type:environment-bootstrap",
+            ),
+            (
+                "requested_token_type",
+                "urn:ietf:params:oauth:token-type:access_token",
+            ),
             ("client_label", "iPhone"),
             ("client_device_type", "mobile"),
             ("client_os", "iOS"),

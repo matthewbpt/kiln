@@ -27,7 +27,10 @@ fn answers_to_terminal_queries_are_marked_as_replies() {
     let (mut term, input) = remote();
     // Device status report: the terminal answers with the cursor position.
     term.feed(b"ab\x1b[6n");
-    assert_eq!(input.try_recv().unwrap(), Input::Reply(b"\x1b[1;3R".to_vec()));
+    assert_eq!(
+        input.try_recv().unwrap(),
+        Input::Reply(b"\x1b[1;3R".to_vec())
+    );
 }
 
 #[test]

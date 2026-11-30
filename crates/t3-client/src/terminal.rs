@@ -204,13 +204,17 @@ impl TerminalClient {
 
     /// `terminal.clear`: forgets the terminal's replay history.
     pub async fn clear(&self, terminal: &TerminalRef) -> Result<(), TerminalClientError> {
-        self.session.call("terminal.clear", terminal.payload()).await?;
+        self.session
+            .call("terminal.clear", terminal.payload())
+            .await?;
         Ok(())
     }
 
     /// `terminal.close`: stops the terminal's shell and removes it.
     pub async fn close(&self, terminal: &TerminalRef) -> Result<(), TerminalClientError> {
-        self.session.call("terminal.close", terminal.payload()).await?;
+        self.session
+            .call("terminal.close", terminal.payload())
+            .await?;
         Ok(())
     }
 
@@ -264,7 +268,9 @@ pub struct MetadataEvents {
 }
 
 impl MetadataEvents {
-    pub async fn next(&mut self) -> Option<Result<TerminalMetadataStreamEvent, TerminalClientError>> {
+    pub async fn next(
+        &mut self,
+    ) -> Option<Result<TerminalMetadataStreamEvent, TerminalClientError>> {
         decode(self.stream.next().await)
     }
 }
@@ -304,7 +310,9 @@ fn decode<T: serde::de::DeserializeOwned>(
     item: Option<Result<Value, RpcError>>,
 ) -> Option<Result<T, TerminalClientError>> {
     Some(match item? {
-        Ok(value) => serde_json::from_value(value).map_err(|e| TerminalClientError::Decode(e.to_string())),
+        Ok(value) => {
+            serde_json::from_value(value).map_err(|e| TerminalClientError::Decode(e.to_string()))
+        }
         Err(error) => Err(error.into()),
     })
 }
@@ -320,7 +328,10 @@ mod tests {
         let chunks = write_chunks(long.as_bytes());
         assert_eq!(chunks.len(), 2);
         assert_eq!(chunks[0].0.chars().count(), WRITE_LIMIT);
-        assert_eq!(write_chunks(&[0x1b, 0xff]), vec![("\u{1b}\u{ff}".to_owned(), true)]);
+        assert_eq!(
+            write_chunks(&[0x1b, 0xff]),
+            vec![("\u{1b}\u{ff}".to_owned(), true)]
+        );
         assert!(write_chunks(b"").is_empty());
     }
 }

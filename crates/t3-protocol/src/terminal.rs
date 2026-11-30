@@ -10,7 +10,6 @@ use std::collections::BTreeMap;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 
-
 /// The terminal id a thread's first terminal gets (`DEFAULT_TERMINAL_ID`).
 pub const DEFAULT_TERMINAL_ID: &str = "term-1";
 /// Longest `data` one `terminal.write` carries, in UTF-16 code units.
@@ -97,7 +96,9 @@ fn env<'de, D: Deserializer<'de>>(d: D) -> Result<Option<BTreeMap<String, String
         return Ok(None);
     };
     if map.len() > 128 {
-        return Err(D::Error::custom("Expected an object with at most 128 properties"));
+        return Err(D::Error::custom(
+            "Expected an object with at most 128 properties",
+        ));
     }
     for (key, value) in &map {
         let mut chars = key.chars();
@@ -511,7 +512,9 @@ impl TerminalAttachStreamEvent {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, thiserror::Error)]
 #[serde(tag = "_tag")]
 pub enum TerminalError {
-    #[error("Terminal folder does not exist: {cwd}. Restore the folder at this path before retrying.")]
+    #[error(
+        "Terminal folder does not exist: {cwd}. Restore the folder at this path before retrying."
+    )]
     TerminalCwdNotFoundError { cwd: String },
     #[error("Terminal cwd is not a directory: {cwd}")]
     TerminalCwdNotDirectoryError { cwd: String },
@@ -531,7 +534,9 @@ pub enum TerminalError {
     },
     #[error("The terminal process changed")]
     TerminalProcessChangedError {},
-    #[error("Failed to write to terminal for thread: {thread_id}, terminal: {terminal_id}, PID: {terminal_pid}")]
+    #[error(
+        "Failed to write to terminal for thread: {thread_id}, terminal: {terminal_id}, PID: {terminal_pid}"
+    )]
     #[serde(rename_all = "camelCase")]
     TerminalWriteError {
         thread_id: String,
@@ -539,7 +544,9 @@ pub enum TerminalError {
         terminal_pid: u32,
         cause: String,
     },
-    #[error("Failed to resize terminal for thread: {thread_id}, terminal: {terminal_id}, PID: {terminal_pid} to {cols}x{rows}")]
+    #[error(
+        "Failed to resize terminal for thread: {thread_id}, terminal: {terminal_id}, PID: {terminal_pid} to {cols}x{rows}"
+    )]
     #[serde(rename_all = "camelCase")]
     TerminalResizeError {
         thread_id: String,
@@ -586,9 +593,19 @@ mod tests {
         assert_eq!(input.bytes(), vec![0xe9]);
         let utf8 = write(json!({"threadId": "t", "terminalId": "x", "data": "é"}));
         assert_eq!(utf8.bytes(), "é".as_bytes());
-        assert!(try_write(json!({"threadId": "t", "terminalId": "x", "data": "x", "plainWrite": "abort"})).is_err());
+        assert!(
+            try_write(
+                json!({"threadId": "t", "terminalId": "x", "data": "x", "plainWrite": "abort"})
+            )
+            .is_err()
+        );
         assert!(try_write(json!({"threadId": "t", "terminalId": "x", "data": ""})).is_err());
-        assert!(try_write(json!({"threadId": "t", "terminalId": "x", "data": "", "plainWrite": "abort"})).is_ok());
+        assert!(
+            try_write(
+                json!({"threadId": "t", "terminalId": "x", "data": "", "plainWrite": "abort"})
+            )
+            .is_ok()
+        );
     }
 
     #[test]

@@ -28,7 +28,10 @@ pub struct SpawnSpec {
 pub enum PtyEvent {
     Data(Vec<u8>),
     /// The child exited. `signal` is 0 when it was not killed by one.
-    Exit { code: i32, signal: i32 },
+    Exit {
+        code: i32,
+        signal: i32,
+    },
 }
 
 pub struct Pty {

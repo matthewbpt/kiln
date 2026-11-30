@@ -82,7 +82,10 @@ async fn open_attach_write_resize_clear_and_close() {
     assert_eq!(snapshot["status"], "running");
     assert_eq!(snapshot["cwd"], cwd.as_str());
     assert_eq!(snapshot["label"], "Terminal 1");
-    assert_eq!((snapshot["cols"].as_u64(), snapshot["rows"].as_u64()), (Some(80), Some(24)));
+    assert_eq!(
+        (snapshot["cols"].as_u64(), snapshot["rows"].as_u64()),
+        (Some(80), Some(24))
+    );
     assert!(snapshot["pid"].as_u64().unwrap() > 0);
 
     let stream = rpc.subscribe("terminal.attach", target("term-1")).await;
@@ -93,7 +96,10 @@ async fn open_attach_write_resize_clear_and_close() {
     // Input reaches the shell and its output streams back.
     rpc.ok(
         "terminal.write",
-        with(target("term-1"), json!({"data": "printf 'mark-%s\\n' er\n"})),
+        with(
+            target("term-1"),
+            json!({"data": "printf 'mark-%s\\n' er\n"}),
+        ),
     )
     .await;
     let items = until_output(&mut rpc, stream, "mark-er\r\n").await;
@@ -103,7 +109,10 @@ async fn open_attach_write_resize_clear_and_close() {
         assert_eq!(item["threadId"], THREAD);
     }
     // Sequence numbers only go up.
-    let sequences: Vec<u64> = items.iter().filter_map(|i| i["sequence"].as_u64()).collect();
+    let sequences: Vec<u64> = items
+        .iter()
+        .filter_map(|i| i["sequence"].as_u64())
+        .collect();
     assert!(sequences.windows(2).all(|w| w[0] < w[1]), "{sequences:?}");
 
     // Resize reaches the PTY and every renderer hears of it as an activity event.
@@ -115,7 +124,10 @@ async fn open_attach_write_resize_clear_and_close() {
     let activity = rpc
         .next_matching(stream, |item| item["type"] == "activity")
         .await;
-    assert_eq!((activity["cols"].as_u64(), activity["rows"].as_u64()), (Some(100), Some(30)));
+    assert_eq!(
+        (activity["cols"].as_u64(), activity["rows"].as_u64()),
+        (Some(100), Some(30))
+    );
     rpc.ok(
         "terminal.write",
         with(target("term-1"), json!({"data": "stty size\n"})),
@@ -141,10 +153,16 @@ async fn open_attach_write_resize_clear_and_close() {
     assert_eq!(closed["terminalId"], "term-1");
     wait_gone(pid).await;
     let lookup = rpc
-        .call("terminal.write", with(target("term-1"), json!({"data": "x"})))
+        .call(
+            "terminal.write",
+            with(target("term-1"), json!({"data": "x"})),
+        )
         .await
         .unwrap_err();
-    assert_eq!(lookup["cause"][0]["error"]["_tag"], "TerminalSessionLookupError");
+    assert_eq!(
+        lookup["cause"][0]["error"]["_tag"],
+        "TerminalSessionLookupError"
+    );
 }
 
 #[tokio::test]
@@ -158,7 +176,10 @@ async fn reattaching_replays_the_buffered_output_without_terminal_queries() {
     // A device status query (ESC [ 6 n) in the output must not be replayed.
     rpc.ok(
         "terminal.write",
-        with(target("term-1"), json!({"data": "printf 'a\\033[6nb-mark\\n'\n"})),
+        with(
+            target("term-1"),
+            json!({"data": "printf 'a\\033[6nb-mark\\n'\n"}),
+        ),
     )
     .await;
     // The query is part of the live stream...
@@ -179,17 +200,29 @@ async fn reattaching_replays_the_buffered_output_without_terminal_queries() {
     // Later output reaches both, numbered after the snapshot.
     rpc.ok(
         "terminal.write",
-        with(target("term-1"), json!({"data": "printf 'later-%s\\n' x\n"})),
+        with(
+            target("term-1"),
+            json!({"data": "printf 'later-%s\\n' x\n"}),
+        ),
     )
     .await;
     let items = until_output(&mut late, replay, "later-x\r\n").await;
-    assert!(items.iter().all(|i| i["sequence"].as_u64().unwrap() > sequence));
+    assert!(
+        items
+            .iter()
+            .all(|i| i["sequence"].as_u64().unwrap() > sequence)
+    );
     until_output(&mut rpc, live, "later-x\r\n").await;
 
     // observe is the read-only view of the same terminal.
     let observed = late.subscribe("terminal.observe", target("term-1")).await;
     let snapshot = late.next(observed).await;
-    assert!(snapshot["snapshot"]["history"].as_str().unwrap().contains("later-x"));
+    assert!(
+        snapshot["snapshot"]["history"]
+            .as_str()
+            .unwrap()
+            .contains("later-x")
+    );
 }
 
 #[tokio::test]
@@ -200,17 +233,26 @@ async fn a_shell_that_exits_reports_its_code_and_can_be_restarted() {
     let first = rpc.ok("terminal.open", open_payload("term-1", &cwd)).await;
     let stream = rpc.subscribe("terminal.attach", target("term-1")).await;
     rpc.next(stream).await;
-    rpc.ok("terminal.write", with(target("term-1"), json!({"data": "exit 3\n"})))
-        .await;
+    rpc.ok(
+        "terminal.write",
+        with(target("term-1"), json!({"data": "exit 3\n"})),
+    )
+    .await;
     let exited = rpc
         .next_matching(stream, |item| item["type"] == "exited")
         .await;
-    assert_eq!((exited["exitCode"].as_i64(), exited["exitSignal"].as_i64()), (Some(3), Some(0)));
+    assert_eq!(
+        (exited["exitCode"].as_i64(), exited["exitSignal"].as_i64()),
+        (Some(3), Some(0))
+    );
     assert!(ws_schema_validator("TerminalAttachStreamEvent").is_valid(&exited));
 
     // Writing to an exited terminal is accepted and ignored.
-    rpc.ok("terminal.write", with(target("term-1"), json!({"data": "x"})))
-        .await;
+    rpc.ok(
+        "terminal.write",
+        with(target("term-1"), json!({"data": "x"})),
+    )
+    .await;
     // Opening it again starts a new shell and every attached stream sees the new snapshot.
     let second = rpc.ok("terminal.open", open_payload("term-1", &cwd)).await;
     assert_eq!(second["status"], "running");
@@ -226,10 +268,18 @@ async fn typed_errors_match_t3() {
     let harness = Harness::start().await;
     let mut rpc = harness.rpc().await;
     let (_dir, cwd) = cwd();
-    let tag = |exit: &Value| exit["cause"][0]["error"]["_tag"].as_str().unwrap().to_owned();
+    let tag = |exit: &Value| {
+        exit["cause"][0]["error"]["_tag"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
 
     let missing = rpc
-        .call("terminal.open", open_payload("term-1", "/definitely/not/here"))
+        .call(
+            "terminal.open",
+            open_payload("term-1", "/definitely/not/here"),
+        )
         .await
         .unwrap_err();
     assert_eq!(tag(&missing), "TerminalCwdNotFoundError");
@@ -248,8 +298,11 @@ async fn typed_errors_match_t3() {
         );
     }
     // Resizing or closing what does not exist is not an error.
-    rpc.ok("terminal.resize", with(target("nope"), json!({"cols": 80, "rows": 24})))
-        .await;
+    rpc.ok(
+        "terminal.resize",
+        with(target("nope"), json!({"cols": 80, "rows": 24})),
+    )
+    .await;
     rpc.ok("terminal.close", target("nope")).await;
 
     // Observing needs an existing terminal; attaching without a cwd cannot create one.
@@ -261,7 +314,10 @@ async fn typed_errors_match_t3() {
 
     // A payload that does not decode is a defect.
     let invalid = rpc
-        .call("terminal.open", with(open_payload("term-1", &cwd), json!({"cols": 0})))
+        .call(
+            "terminal.open",
+            with(open_payload("term-1", &cwd), json!({"cols": 0})),
+        )
         .await
         .unwrap_err();
     assert_eq!(invalid["cause"][0]["_tag"], "Die");
@@ -287,10 +343,16 @@ async fn resume_keeps_a_closed_terminal_closed() {
     rpc.ok("terminal.close", target("term-1")).await;
 
     let resumed = rpc
-        .subscribe("terminal.attach", with(target("term-1"), json!({"resume": true, "cwd": cwd})))
+        .subscribe(
+            "terminal.attach",
+            with(target("term-1"), json!({"resume": true, "cwd": cwd})),
+        )
         .await;
     let event = rpc.next(resumed).await;
-    assert_eq!(event, json!({"type": "closed", "threadId": THREAD, "terminalId": "term-1"}));
+    assert_eq!(
+        event,
+        json!({"type": "closed", "threadId": THREAD, "terminalId": "term-1"})
+    );
 
     // Without `resume` the same attach starts it again.
     let fresh = rpc
@@ -346,13 +408,21 @@ async fn terminal_scopes_are_enforced() {
     let mut reader = Rpc::new(harness.connect(&ticket, "").await);
 
     // Reading is allowed: the metadata stream answers.
-    let meta = reader.subscribe("subscribeTerminalMetadata", json!({})).await;
+    let meta = reader
+        .subscribe("subscribeTerminalMetadata", json!({}))
+        .await;
     assert_eq!(reader.next(meta).await["type"], "snapshot");
     // Operating is not.
     for (method, payload) in [
         ("terminal.open", open_payload("term-1", &cwd)),
-        ("terminal.write", with(target("term-1"), json!({"data": "x"}))),
-        ("terminal.resize", with(target("term-1"), json!({"cols": 80, "rows": 24}))),
+        (
+            "terminal.write",
+            with(target("term-1"), json!({"data": "x"})),
+        ),
+        (
+            "terminal.resize",
+            with(target("term-1"), json!({"cols": 80, "rows": 24})),
+        ),
         ("terminal.clear", target("term-1")),
         ("terminal.close", target("term-1")),
     ] {
@@ -361,15 +431,23 @@ async fn terminal_scopes_are_enforced() {
             denied["cause"][0]["error"]["_tag"], "EnvironmentAuthorizationError",
             "{method}"
         );
-        assert_eq!(denied["cause"][0]["error"]["requiredScope"], "terminal:operate");
+        assert_eq!(
+            denied["cause"][0]["error"]["requiredScope"],
+            "terminal:operate"
+        );
     }
     let attach = reader.subscribe("terminal.attach", target("term-1")).await;
     let exit = reader.exit(attach).await;
-    assert_eq!(exit["cause"][0]["error"]["_tag"], "EnvironmentAuthorizationError");
+    assert_eq!(
+        exit["cause"][0]["error"]["_tag"],
+        "EnvironmentAuthorizationError"
+    );
 
     // An operator can attach and a reader can observe it.
     let mut operator = harness.rpc().await;
-    operator.ok("terminal.open", open_payload("term-1", &cwd)).await;
+    operator
+        .ok("terminal.open", open_payload("term-1", &cwd))
+        .await;
     let observed = reader.subscribe("terminal.observe", target("term-1")).await;
     assert_eq!(reader.next(observed).await["snapshot"]["status"], "running");
 }
@@ -380,14 +458,22 @@ async fn viewers_share_the_smallest_grid_and_it_grows_back_when_one_leaves() {
     let (_dir, cwd) = cwd();
     let mut phone = harness.rpc().await;
     let mut desktop = harness.rpc().await;
-    phone.ok("terminal.open", open_payload("term-1", &cwd)).await;
+    phone
+        .ok("terminal.open", open_payload("term-1", &cwd))
+        .await;
 
     let small = phone
-        .subscribe("terminal.attach", with(target("term-1"), json!({"cols": 50, "rows": 20})))
+        .subscribe(
+            "terminal.attach",
+            with(target("term-1"), json!({"cols": 50, "rows": 20})),
+        )
         .await;
     assert_eq!(phone.next(small).await["snapshot"]["cols"], 50);
     let big = desktop
-        .subscribe("terminal.attach", with(target("term-1"), json!({"cols": 150, "rows": 40})))
+        .subscribe(
+            "terminal.attach",
+            with(target("term-1"), json!({"cols": 150, "rows": 40})),
+        )
         .await;
     // The terminal keeps the phone's size; the desktop draws that grid.
     let snapshot = desktop.next(big).await;
@@ -395,9 +481,14 @@ async fn viewers_share_the_smallest_grid_and_it_grows_back_when_one_leaves() {
     assert_eq!(snapshot["snapshot"]["rows"], 20);
     // A viewer's own resize cannot grow the terminal past the smaller one.
     desktop
-        .ok("terminal.resize", with(target("term-1"), json!({"cols": 200, "rows": 60})))
+        .ok(
+            "terminal.resize",
+            with(target("term-1"), json!({"cols": 200, "rows": 60})),
+        )
         .await;
-    let observed = desktop.subscribe("terminal.observe", target("term-1")).await;
+    let observed = desktop
+        .subscribe("terminal.observe", target("term-1"))
+        .await;
     assert_eq!(desktop.next(observed).await["snapshot"]["cols"], 50);
 
     // When the phone detaches the desktop's size applies.
@@ -430,7 +521,10 @@ fn assert_same_shape(ours: &Value, oracle: &Value, path: &str) {
             let mut right: Vec<_> = b.keys().collect();
             left.sort();
             right.sort();
-            assert_eq!(left, right, "keys differ at {path}: ours {ours}, oracle {oracle}");
+            assert_eq!(
+                left, right,
+                "keys differ at {path}: ours {ours}, oracle {oracle}"
+            );
             for (key, value) in a {
                 assert_same_shape(value, &b[key], &format!("{path}.{key}"));
             }
@@ -458,31 +552,67 @@ async fn frames_have_the_shapes_a_real_t3_server_sends() {
     let (_dir, cwd) = cwd();
 
     let shape = |ours: &Value, name: &str| assert_same_shape(ours, &oracle[name], name);
-    shape(&rpc.ok("terminal.open", open_payload("term-1", &cwd)).await, "open");
+    shape(
+        &rpc.ok("terminal.open", open_payload("term-1", &cwd)).await,
+        "open",
+    );
     let stream = rpc
-        .subscribe("terminal.attach", with(target("term-1"), json!({"cols": 100, "rows": 30})))
+        .subscribe(
+            "terminal.attach",
+            with(target("term-1"), json!({"cols": 100, "rows": 30})),
+        )
         .await;
     shape(&rpc.next(stream).await, "attachSnapshot");
-    rpc.ok("terminal.write", with(target("term-1"), json!({"data": "echo x\n"})))
-        .await;
-    shape(&rpc.next_matching(stream, |e| e["type"] == "output").await, "output");
-    rpc.ok("terminal.resize", with(target("term-1"), json!({"cols": 90, "rows": 20})))
-        .await;
-    shape(&rpc.next_matching(stream, |e| e["type"] == "activity").await, "activity");
+    rpc.ok(
+        "terminal.write",
+        with(target("term-1"), json!({"data": "echo x\n"})),
+    )
+    .await;
+    shape(
+        &rpc.next_matching(stream, |e| e["type"] == "output").await,
+        "output",
+    );
+    rpc.ok(
+        "terminal.resize",
+        with(target("term-1"), json!({"cols": 90, "rows": 20})),
+    )
+    .await;
+    shape(
+        &rpc.next_matching(stream, |e| e["type"] == "activity").await,
+        "activity",
+    );
     rpc.ok("terminal.clear", target("term-1")).await;
-    shape(&rpc.next_matching(stream, |e| e["type"] == "cleared").await, "cleared");
+    shape(
+        &rpc.next_matching(stream, |e| e["type"] == "cleared").await,
+        "cleared",
+    );
     let observed = rpc.subscribe("terminal.observe", target("term-1")).await;
     shape(&rpc.next(observed).await, "observeSnapshot");
 
     let meta = rpc.subscribe("subscribeTerminalMetadata", json!({})).await;
     shape(&rpc.next(meta).await, "metadataSnapshot");
-    rpc.ok("terminal.write", with(target("term-1"), json!({"data": "exit 3\n"})))
-        .await;
-    shape(&rpc.next_matching(stream, |e| e["type"] == "exited").await, "exited");
-    shape(&rpc.next_matching(meta, |e| e["type"] == "upsert").await, "metadataUpsert");
+    rpc.ok(
+        "terminal.write",
+        with(target("term-1"), json!({"data": "exit 3\n"})),
+    )
+    .await;
+    shape(
+        &rpc.next_matching(stream, |e| e["type"] == "exited").await,
+        "exited",
+    );
+    shape(
+        &rpc.next_matching(meta, |e| e["type"] == "upsert").await,
+        "metadataUpsert",
+    );
     rpc.ok("terminal.close", target("term-1")).await;
-    shape(&rpc.next_matching(stream, |e| e["type"] == "closed").await, "closed");
-    shape(&rpc.next_matching(meta, |e| e["type"] == "remove").await, "metadataRemove");
+    shape(
+        &rpc.next_matching(stream, |e| e["type"] == "closed").await,
+        "closed",
+    );
+    shape(
+        &rpc.next_matching(meta, |e| e["type"] == "remove").await,
+        "metadataRemove",
+    );
 
     let errors = &oracle["errors"];
     let err = |ours: Value, name: &str| assert_same_shape(&ours, &errors[name], name);
@@ -505,9 +635,12 @@ async fn frames_have_the_shapes_a_real_t3_server_sends() {
         "cwdNotDirectory",
     );
     err(
-        rpc.call("terminal.open", with(open_payload("t", &cwd), json!({"cols": 0})))
-            .await
-            .unwrap_err(),
+        rpc.call(
+            "terminal.open",
+            with(open_payload("t", &cwd), json!({"cols": 0})),
+        )
+        .await
+        .unwrap_err(),
         "invalidPayload",
     );
     let unknown = rpc.subscribe("terminal.observe", target("nope")).await;

@@ -132,8 +132,16 @@ pub(crate) async fn run(
         for message in messages {
             match message {
                 ClientMessage::Request(request) if !ended => {
-                    start_request(request, &registry, &session, connection_id, &in_flight, &out, &finished)
-                        .await;
+                    start_request(
+                        request,
+                        &registry,
+                        &session,
+                        connection_id,
+                        &in_flight,
+                        &out,
+                        &finished,
+                    )
+                    .await;
                 }
                 ClientMessage::Request(_) => {}
                 ClientMessage::Ack { request_id } => {

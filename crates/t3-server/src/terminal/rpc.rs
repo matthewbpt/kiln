@@ -30,8 +30,13 @@ fn encode<T: Serialize>(value: T) -> RpcResult<Value> {
     serde_json::to_value(value).map_err(RpcError::defect)
 }
 
-fn unary<P, R, F>(registry: &mut Registry, name: &str, scope: AuthScope, manager: &TerminalManager, run: F)
-where
+fn unary<P, R, F>(
+    registry: &mut Registry,
+    name: &str,
+    scope: AuthScope,
+    manager: &TerminalManager,
+    run: F,
+) where
     P: DeserializeOwned + Send + 'static,
     R: Serialize + Send + 'static,
     F: Fn(&TerminalManager, &RpcContext, P) -> Result<R, TerminalError> + Send + Sync + 'static,
@@ -57,7 +62,9 @@ pub(crate) fn register(registry: &mut Registry, manager: &TerminalManager) {
         AuthScope::TerminalOperate,
         manager,
         |manager, ctx, input: TerminalWriteInput| {
-            manager.write(&input, Some(&viewer_id(ctx))).map(|()| Value::Null)
+            manager
+                .write(&input, Some(&viewer_id(ctx)))
+                .map(|()| Value::Null)
         },
     );
     unary(
@@ -66,7 +73,9 @@ pub(crate) fn register(registry: &mut Registry, manager: &TerminalManager) {
         AuthScope::TerminalOperate,
         manager,
         |manager, ctx, input: TerminalResizeInput| {
-            manager.resize(&input, Some(&viewer_id(ctx))).map(|()| Value::Null)
+            manager
+                .resize(&input, Some(&viewer_id(ctx)))
+                .map(|()| Value::Null)
         },
     );
     unary(
@@ -89,10 +98,7 @@ pub(crate) fn register(registry: &mut Registry, manager: &TerminalManager) {
         "terminal.attach",
         AuthScope::TerminalOperate,
         move |ctx, input: TerminalAttachInput| match attach.attach(input, &viewer_id(&ctx)) {
-            Ok(subscription) => subscription
-                .into_stream()
-                .map(|event| encode(event))
-                .boxed(),
+            Ok(subscription) => subscription.into_stream().map(encode).boxed(),
             Err(error) => stream::once(async move { Err(fail(error)) }).boxed(),
         },
     );
@@ -102,10 +108,7 @@ pub(crate) fn register(registry: &mut Registry, manager: &TerminalManager) {
         "terminal.observe",
         AuthScope::TerminalRead,
         move |_, input: TerminalObserveInput| match observe.observe(input) {
-            Ok(subscription) => subscription
-                .into_stream()
-                .map(|event| encode(event))
-                .boxed(),
+            Ok(subscription) => subscription.into_stream().map(encode).boxed(),
             Err(error) => stream::once(async move { Err(fail(error)) }).boxed(),
         },
     );
@@ -114,11 +117,6 @@ pub(crate) fn register(registry: &mut Registry, manager: &TerminalManager) {
     registry.register_stream(
         "subscribeTerminalMetadata",
         AuthScope::TerminalRead,
-        move |_, _: AnyPayload| {
-            metadata
-                .subscribe_metadata()
-                .into_stream()
-                .map(|event| encode(event))
-        },
+        move |_, _: AnyPayload| metadata.subscribe_metadata().into_stream().map(encode),
     );
 }

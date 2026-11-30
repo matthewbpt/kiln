@@ -367,7 +367,8 @@ mod tests {
 
     #[test]
     fn plain_text_and_styles_pass_through() {
-        let text = "\x1b[01;32m➜  \x1b[36mdir\x1b[00m \x1b[K\x1b]2;title\x07\x1b]7;file://h/p\x1b\\";
+        let text =
+            "\x1b[01;32m➜  \x1b[36mdir\x1b[00m \x1b[K\x1b]2;title\x07\x1b]7;file://h/p\x1b\\";
         assert_eq!(sanitized(&[text]), text);
     }
 

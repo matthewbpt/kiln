@@ -155,22 +155,25 @@ impl Workspace {
             TerminalTarget::Remote {
                 environment_id,
                 cwd,
-            } => self
-                .backend
-                .open_terminal(TerminalRequest {
-                    environment_id,
-                    thread_id: thread.clone(),
-                    terminal_id: format!("term-{next_serial}"),
-                    cwd,
-                    cols: 80,
-                    rows: 24,
-                })
-                .ok_or_else(|| "This environment isn't connected.".to_owned())
-                .and_then(|link| {
-                    let started = TerminalPane::start_remote(appearance)
-                        .map_err(|error| format!("Could not start a terminal: {error}"))?;
-                    Ok(cx.new(|cx| TerminalPane::new_remote(started, link, appearance, window, cx)))
-                }),
+            } => {
+                self.backend
+                    .open_terminal(TerminalRequest {
+                        environment_id,
+                        thread_id: thread.clone(),
+                        terminal_id: format!("term-{next_serial}"),
+                        cwd,
+                        cols: 80,
+                        rows: 24,
+                    })
+                    .ok_or_else(|| "This environment isn't connected.".to_owned())
+                    .and_then(|link| {
+                        let started = TerminalPane::start_remote(appearance)
+                            .map_err(|error| format!("Could not start a terminal: {error}"))?;
+                        Ok(cx.new(|cx| {
+                            TerminalPane::new_remote(started, link, appearance, window, cx)
+                        }))
+                    })
+            }
             TerminalTarget::Unsupported => Err("There is no terminal for this thread.".to_owned()),
         };
         let pane = match created {

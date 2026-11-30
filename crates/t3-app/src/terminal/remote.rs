@@ -49,7 +49,13 @@ pub fn apply(term: &mut Terminal, event: &Event) -> Vec<TerminalEvent> {
         }
         Event::Activity { cols, rows, .. } => {
             if let (Some(cols), Some(rows)) = (cols, rows) {
-                term.resize(Size { cols: *cols, rows: *rows }, None);
+                term.resize(
+                    Size {
+                        cols: *cols,
+                        rows: *rows,
+                    },
+                    None,
+                );
             }
             Vec::new()
         }
@@ -60,7 +66,9 @@ pub fn apply(term: &mut Terminal, event: &Event) -> Vec<TerminalEvent> {
         } => exited(term, *exit_code, *exit_signal),
         // Closed from elsewhere (another client, the server): the terminal is over.
         Event::Closed { .. } => exited(term, Some(0), None),
-        Event::Error { message, .. } => term.feed(format!("\r\n\x1b[31m{message}\x1b[0m\r\n").as_bytes()),
+        Event::Error { message, .. } => {
+            term.feed(format!("\r\n\x1b[31m{message}\x1b[0m\r\n").as_bytes())
+        }
     }
 }
 
@@ -72,27 +80,36 @@ fn replay(term: &mut Terminal, snapshot: &TerminalSessionSnapshot) -> Vec<Termin
     }
     events.extend(term.feed(snapshot.history.as_bytes()));
     match snapshot.status {
-        TerminalSessionStatus::Exited => events.extend(exited(
-            term,
-            snapshot.exit_code,
-            snapshot.exit_signal,
-        )),
-        TerminalSessionStatus::Error => events.extend(term.feed(
-            format!(
-                "\r\n\x1b[31m{}\x1b[0m\r\n",
-                snapshot.error.as_deref().unwrap_or("The terminal failed to start")
-            )
-            .as_bytes(),
-        )),
+        TerminalSessionStatus::Exited => {
+            events.extend(exited(term, snapshot.exit_code, snapshot.exit_signal))
+        }
+        TerminalSessionStatus::Error => events.extend(
+            term.feed(
+                format!(
+                    "\r\n\x1b[31m{}\x1b[0m\r\n",
+                    snapshot
+                        .error
+                        .as_deref()
+                        .unwrap_or("The terminal failed to start")
+                )
+                .as_bytes(),
+            ),
+        ),
         TerminalSessionStatus::Starting | TerminalSessionStatus::Running => {}
     }
     events
 }
 
 fn exited(term: &mut Terminal, code: Option<i32>, signal: Option<i32>) -> Vec<TerminalEvent> {
-    let signal = signal.filter(|signal| *signal > 0).map(|signal| format!("signal {signal}"));
+    let signal = signal
+        .filter(|signal| *signal > 0)
+        .map(|signal| format!("signal {signal}"));
     term.handle(Output::Exited(ExitStatus {
-        code: if signal.is_some() { 1 } else { code.unwrap_or(0).max(0) as u32 },
+        code: if signal.is_some() {
+            1
+        } else {
+            code.unwrap_or(0).max(0) as u32
+        },
         signal,
     }))
 }
@@ -116,7 +133,13 @@ mod tests {
             .map(|row| {
                 row.cells
                     .iter()
-                    .map(|c| if c.text.is_empty() { " " } else { c.text.as_str() })
+                    .map(|c| {
+                        if c.text.is_empty() {
+                            " "
+                        } else {
+                            c.text.as_str()
+                        }
+                    })
                     .collect::<String>()
                     .trim_end()
                     .to_owned()
@@ -158,7 +181,12 @@ mod tests {
     #[test]
     fn a_snapshot_replays_history_and_sets_the_servers_grid_then_output_follows() {
         let mut term = term();
-        apply(&mut term, &Event::Snapshot { snapshot: snapshot("$ ls\r\nfile-a\r\n$ ") });
+        apply(
+            &mut term,
+            &Event::Snapshot {
+                snapshot: snapshot("$ ls\r\nfile-a\r\n$ "),
+            },
+        );
         assert_eq!((term.size().cols, term.size().rows), (40, 6));
         apply(&mut term, &output("echo \x1b[1mhi\x1b[0m\r\nhi\r\n"));
         let rows = screen(&mut term);
@@ -168,8 +196,18 @@ mod tests {
     #[test]
     fn a_second_snapshot_replaces_the_screen() {
         let mut term = term();
-        apply(&mut term, &Event::Snapshot { snapshot: snapshot("old\r\n") });
-        apply(&mut term, &Event::Snapshot { snapshot: snapshot("new\r\n") });
+        apply(
+            &mut term,
+            &Event::Snapshot {
+                snapshot: snapshot("old\r\n"),
+            },
+        );
+        apply(
+            &mut term,
+            &Event::Snapshot {
+                snapshot: snapshot("new\r\n"),
+            },
+        );
         let rows = screen(&mut term);
         assert_eq!(rows[0], "new");
         assert!(rows[1..].iter().all(String::is_empty), "{rows:?}");
@@ -178,7 +216,12 @@ mod tests {
     #[test]
     fn activity_resizes_and_clear_empties_the_screen() {
         let mut term = term();
-        apply(&mut term, &Event::Snapshot { snapshot: snapshot("one\r\ntwo\r\n") });
+        apply(
+            &mut term,
+            &Event::Snapshot {
+                snapshot: snapshot("one\r\ntwo\r\n"),
+            },
+        );
         apply(
             &mut term,
             &Event::Activity {
@@ -219,7 +262,10 @@ mod tests {
         );
         assert_eq!(
             events,
-            vec![TerminalEvent::Exited(ExitStatus { code: 3, signal: None })]
+            vec![TerminalEvent::Exited(ExitStatus {
+                code: 3,
+                signal: None
+            })]
         );
         assert_eq!(term.exit_status().map(|s| s.code), Some(3));
 
@@ -242,7 +288,11 @@ mod tests {
         dead.status = TerminalSessionStatus::Exited;
         dead.exit_code = Some(2);
         let events = apply(&mut term, &Event::Snapshot { snapshot: dead });
-        assert!(events.iter().any(|e| matches!(e, TerminalEvent::Exited(s) if s.code == 2)));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, TerminalEvent::Exited(s) if s.code == 2))
+        );
         assert_eq!(screen(&mut term)[0], "bye");
     }
 

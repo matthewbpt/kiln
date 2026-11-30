@@ -11,8 +11,8 @@ use std::rc::Rc;
 
 use gpui_kit::*;
 use t3_terminal::{
-    CellWidth, CursorShape, InputReceiver, Output, OutputReceiver, Point as GridPoint, Rgb, Size, SpawnOptions,
-    Terminal, TerminalEvent, Underline as CellUnderline,
+    CellWidth, CursorShape, InputReceiver, Output, OutputReceiver, Point as GridPoint, Rgb, Size,
+    SpawnOptions, Terminal, TerminalEvent, Underline as CellUnderline,
 };
 
 use crate::terminal::boxdraw;
@@ -205,7 +205,11 @@ impl TerminalPane {
         }
     }
 
-    fn handle_remote(&mut self, batch: Vec<t3_protocol::terminal::TerminalAttachStreamEvent>, cx: &mut Context<Self>) {
+    fn handle_remote(
+        &mut self,
+        batch: Vec<t3_protocol::terminal::TerminalAttachStreamEvent>,
+        cx: &mut Context<Self>,
+    ) {
         let mut events = Vec::new();
         for event in &batch {
             events.extend(apply_remote(&mut self.term, event));

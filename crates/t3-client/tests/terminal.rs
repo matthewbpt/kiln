@@ -7,7 +7,9 @@ use std::time::Duration;
 use support::{TestServer, registry, wait_for};
 use t3_client::pairing::{ClientIdentity, PairingTarget};
 use t3_client::supervisor::ConnectionState;
-use t3_client::terminal::{LaunchOptions, TerminalClient, TerminalClientError, TerminalEvents, TerminalRef};
+use t3_client::terminal::{
+    LaunchOptions, TerminalClient, TerminalClientError, TerminalEvents, TerminalRef,
+};
 use t3_protocol::terminal::{
     TerminalAttachStreamEvent as Event, TerminalError, TerminalMetadataStreamEvent as Meta,
     TerminalSessionStatus,
@@ -30,7 +32,9 @@ async fn client(server: &TestServer) -> TerminalClient {
 
 fn sh(dir: &str) -> LaunchOptions {
     let mut options = LaunchOptions::in_dir(dir).size(80, 24);
-    options.env.insert("T3CODE_TERMINAL_SHELL".into(), "/bin/sh".into());
+    options
+        .env
+        .insert("T3CODE_TERMINAL_SHELL".into(), "/bin/sh".into());
     options.env.insert("PS1".into(), "$ ".into());
     options
 }
@@ -73,7 +77,10 @@ async fn open_attach_write_resize_close_through_the_helpers() {
         events.next().await.unwrap().unwrap(),
         Event::Snapshot { .. }
     ));
-    terminals.write(&term, "printf 'mark-%s\\n' er\n").await.unwrap();
+    terminals
+        .write(&term, "printf 'mark-%s\\n' er\n")
+        .await
+        .unwrap();
     output_until(&mut events, "mark-er\r\n").await;
 
     terminals.resize(&term, 120, 40).await.unwrap();
@@ -140,12 +147,17 @@ async fn reattaching_replays_history() {
     terminals.open(&term, &sh(&dir)).await.unwrap();
     let mut first = terminals.attach(&term, &LaunchOptions::default());
     first.next().await;
-    terminals.write(&term, "printf 'mark-%s\\n' er\n").await.unwrap();
+    terminals
+        .write(&term, "printf 'mark-%s\\n' er\n")
+        .await
+        .unwrap();
     output_until(&mut first, "mark-er\r\n").await;
     drop(first);
 
-    let mut options = LaunchOptions::default();
-    options.max_history_bytes = Some(512 * 1024);
+    let options = LaunchOptions {
+        max_history_bytes: Some(512 * 1024),
+        ..Default::default()
+    };
     let mut second = terminals.attach(&term, &options);
     match second.next().await.unwrap().unwrap() {
         Event::Snapshot { snapshot } => assert!(snapshot.history.contains("mark-er\r\n")),
