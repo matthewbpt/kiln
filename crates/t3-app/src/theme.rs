@@ -176,6 +176,10 @@ pub fn apply(appearance: Appearance, cx: &mut App) {
     );
     Theme::update(cx, |theme| {
         let t = &tokens;
+        // `.SystemUIFont` only resolves on macOS; give Linux a real family.
+        if !cfg!(target_os = "macos") {
+            theme.font_family = "Noto Sans".into();
+        }
         theme.background = t.background;
         theme.foreground = t.foreground;
         theme.border = t.border;
