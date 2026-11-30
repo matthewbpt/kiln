@@ -43,6 +43,18 @@ pub const REPLAY_SAFE_EFFECT_TYPES: &[&str] = &[
     "delegated-tasks.stop",
 ];
 
+/// Effects tied to a live provider session (`EffectOutbox.ts` `PROCESS_BOUND_EFFECT_TYPES`). Once
+/// the process is gone so is the session, so they are retired on recovery, never replayed.
+pub const PROCESS_BOUND_EFFECT_TYPES: &[&str] = &[
+    "provider-session.apply-model-selection",
+    "provider-session.apply-thread-title",
+    "provider-turn.start",
+    "provider-turn.interrupt",
+    "provider-turn.steer",
+    "provider-turn.restart",
+    "runtime-request.respond",
+];
+
 /// The delay before retrying after failed attempt number `attempt` (1-based).
 pub fn retry_delay(attempt: u32) -> Duration {
     let shift = attempt.saturating_sub(1).min(20);
@@ -304,25 +316,30 @@ impl Store {
         })
     }
 
-    /// Startup recovery: every effect still `running` belonged to a process that is gone. A
-    /// replay-safe type goes back to `pending`; the rest are cancelled. Pending rows are kept.
+    /// Startup recovery. A `running` effect belonged to a process that is gone: a replay-safe
+    /// type goes back to `pending`. Process-bound effects are cancelled whether they were running
+    /// or still waiting, since the provider session they target died with the process (the
+    /// server settles the affected runs and requests itself). Other pending rows are kept.
     pub fn reconcile_outbox(&self, replay_safe: &[&str]) -> Result<ReconcileReport> {
         let now = self.now_text();
         self.write(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let running: Vec<(String, String)> = tx
-                .prepare("SELECT effect_id, effect_type FROM effect_outbox WHERE status = 'running'")?
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            let unsettled: Vec<(String, String, String)> = tx
+                .prepare(
+                    "SELECT effect_id, effect_type, status FROM effect_outbox WHERE status IN ('pending', 'running')",
+                )?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
                 .collect::<std::result::Result<_, _>>()?;
             let mut report = ReconcileReport::default();
-            for (id, effect_type) in running {
-                if replay_safe.contains(&effect_type.as_str()) {
+            for (id, effect_type, status) in unsettled {
+                let running = status == "running";
+                if running && replay_safe.contains(&effect_type.as_str()) {
                     tx.execute(
                         "UPDATE effect_outbox SET status = 'pending', available_at = ?1, updated_at = ?1, lease_owner = NULL, lease_expires_at = NULL, last_error = 'released on startup' WHERE effect_id = ?2",
                         params![now, id],
                     )?;
                     report.requeued += 1;
-                } else {
+                } else if running || PROCESS_BOUND_EFFECT_TYPES.contains(&effect_type.as_str()) {
                     tx.execute(
                         "UPDATE effect_outbox SET status = 'cancelled', completed_at = ?1, updated_at = ?1, lease_owner = NULL, lease_expires_at = NULL, last_error = 'process-bound effect lost on restart' WHERE effect_id = ?2",
                         params![now, id],

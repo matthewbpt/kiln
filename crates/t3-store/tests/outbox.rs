@@ -251,7 +251,9 @@ fn reconcile_requeues_replay_safe_effects_and_cancels_process_bound_ones() {
         .unwrap();
 
     let report = t.store.reconcile_outbox(REPLAY_SAFE_EFFECT_TYPES).unwrap();
-    assert_eq!((report.requeued, report.cancelled), (1, 1));
+    // The turn start that was still waiting its turn is as dead as the running one: its
+    // provider session went with the process.
+    assert_eq!((report.requeued, report.cancelled), (1, 2));
     assert_eq!(
         t.store.effect("cap").unwrap().unwrap().status,
         EffectStatus::Pending
@@ -262,7 +264,7 @@ fn reconcile_requeues_replay_safe_effects_and_cancels_process_bound_ones() {
     );
     assert_eq!(
         t.store.effect("waiting").unwrap().unwrap().status,
-        EffectStatus::Pending
+        EffectStatus::Cancelled
     );
     assert_eq!(
         t.store
@@ -336,4 +338,34 @@ fn lease_expiry_counts_towards_the_attempt_cap() {
     let effect = t.store.effect("a1").unwrap().unwrap();
     assert_eq!(effect.status, EffectStatus::Failed);
     assert_eq!(effect.attempt_count, MAX_ATTEMPTS);
+}
+
+#[test]
+fn reconcile_retires_pending_provider_effects_but_keeps_pending_replay_safe_ones() {
+    let t = common::open();
+    for (id, thread, kind) in [
+        ("int", "a", "provider-turn.interrupt"),
+        ("steer", "b", "provider-turn.steer"),
+        ("respond", "c", "runtime-request.respond"),
+        ("restart", "d", "provider-turn.restart"),
+        ("model", "e", "provider-session.apply-model-selection"),
+        ("cap", "f", "checkpoint.capture"),
+        ("title", "g", "thread-title.generate"),
+    ] {
+        t.store.enqueue_effect(&effect(id, thread, kind)).unwrap();
+    }
+    let report = t.store.reconcile_outbox(REPLAY_SAFE_EFFECT_TYPES).unwrap();
+    assert_eq!((report.requeued, report.cancelled), (0, 5));
+    for id in ["int", "steer", "respond", "restart", "model"] {
+        let row = t.store.effect(id).unwrap().unwrap();
+        assert_eq!(row.status, EffectStatus::Cancelled, "{id}");
+        assert!(row.last_error.unwrap().contains("restart"), "{id}");
+    }
+    for id in ["cap", "title"] {
+        assert_eq!(
+            t.store.effect(id).unwrap().unwrap().status,
+            EffectStatus::Pending,
+            "{id}"
+        );
+    }
 }
