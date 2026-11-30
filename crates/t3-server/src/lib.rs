@@ -15,6 +15,8 @@ pub mod cli;
 pub mod environment;
 mod http;
 mod methods;
+pub mod oauth;
+pub mod peer;
 pub mod rpc;
 pub mod runtime_state;
 mod session;
@@ -63,6 +65,9 @@ pub struct ServerOptions {
     pub label: Option<String>,
     /// Interval of the unsolicited `Pong` heartbeat on RPC sockets.
     pub heartbeat_interval: Duration,
+    /// Linked environments (`settings.linkedEnvironmentsEnabled`): links to other environments
+    /// and from them. On by default here; upstream ships it off while in beta.
+    pub linked_environments: bool,
 }
 
 impl ServerOptions {
@@ -74,6 +79,7 @@ impl ServerOptions {
             version: env!("CARGO_PKG_VERSION").into(),
             label: None,
             heartbeat_interval: Duration::from_secs(20),
+            linked_environments: true,
         }
     }
 }
@@ -97,6 +103,7 @@ pub struct App {
     shutdown: watch::Sender<bool>,
     /// Routes of other crates (such as `/mcp`), served beside the built-in ones.
     extra_routes: Option<axum::Router>,
+    peer: Arc<peer::PeerSupport>,
 }
 
 impl App {
@@ -125,11 +132,17 @@ impl App {
             heartbeat_interval: options.heartbeat_interval,
             shutdown: shutdown_rx,
         };
+        let state = Arc::new(state);
+        let peer = Arc::new(
+            peer::PeerSupport::new(state.clone(), options.linked_environments)
+                .context("setting up peer links")?,
+        );
         Ok(App {
-            state: Arc::new(state),
+            state,
             options,
             shutdown,
             extra_routes: None,
+            peer,
         })
     }
 
@@ -147,11 +160,17 @@ impl App {
     pub fn default_registry(&self) -> Registry {
         let mut registry = Registry::default();
         methods::register(&mut registry, self.state.clone());
+        self.peer.register(&mut registry);
         registry
     }
 
     pub fn environment(&self) -> &ExecutionEnvironmentDescriptor {
         &self.state.descriptor
+    }
+
+    /// OAuth sign-in for outside agents, peer links to and from other environments.
+    pub fn peer(&self) -> Arc<peer::PeerSupport> {
+        self.peer.clone()
     }
 
     /// Binds and starts serving in the background.
@@ -170,7 +189,7 @@ impl App {
             },
         )
         .context("writing runtime state")?;
-        let mut router = http::router(self.state.clone(), registry);
+        let mut router = http::router(self.state.clone(), registry).merge(self.peer.routes());
         if let Some(extra) = self.extra_routes {
             router = router.merge(extra);
         }

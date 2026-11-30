@@ -70,7 +70,7 @@ pub(crate) fn router(server: Arc<ServerState>, registry: Registry) -> Router {
 }
 
 /// Upstream's wildcard browser CORS (`apps/server/src/httpCors.ts`, `http.ts`).
-fn cors() -> CorsLayer {
+pub(crate) fn cors() -> CorsLayer {
     CorsLayer::new()
         .allow_origin(Any)
         .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
@@ -308,9 +308,16 @@ async fn pairing_token(
                 message: error.to_string(),
             })?
         };
-        let scopes = request
-            .scopes
-            .unwrap_or_else(|| AuthScope::STANDARD.to_vec());
+        // A code for one MCP sign-in follows its level's scopes; `purpose` only binds a level.
+        if request.purpose.is_some() && request.access.is_none() {
+            return Err(EnvironmentHttpError::request_invalid("invalid_scope", trace_id()).into());
+        }
+        let scopes = match request.access {
+            Some(access) => access.scopes().to_vec(),
+            None => request
+                .scopes
+                .unwrap_or_else(|| AuthScope::STANDARD.to_vec()),
+        };
         let mut unique = scopes.clone();
         unique.sort();
         unique.dedup();
@@ -328,12 +335,16 @@ async fn pairing_token(
                 label: request.label,
                 scopes: Some(scopes),
                 ttl: None,
+                access: request.access,
+                purpose: request.purpose,
             })?;
         Ok(AuthPairingCredentialResult {
             id: credential.id,
             credential: credential.credential,
             label: credential.label,
             expires_at: Timestamp::from(credential.expires_at),
+            purpose: credential.purpose,
+            access: credential.access,
         })
     })();
     no_store(match result {

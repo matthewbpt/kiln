@@ -155,6 +155,7 @@ fn pairing_create(home: &Path, args: PairingCreateArgs) -> anyhow::Result<String
             label: args.label,
             scopes,
             ttl: Some(Duration::from_secs(args.ttl_minutes * 60)),
+            ..PairingOptions::default()
         },
     )?;
     let pairing_url = build_pairing_url(&base_url, &credential.credential);

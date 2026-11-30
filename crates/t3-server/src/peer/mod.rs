@@ -1,0 +1,131 @@
+//! Peer links between environments (`apps/server/src/peer/`).
+//!
+//! A *link* is one-way. Environment A signs in to B's `/mcp` as an OAuth outside client with a
+//! pairing code B minted. A's agents then call B's T3 tools with A's link token, and B enforces
+//! both the link's access and the calling agent's modes. See `docs/reference/mcp-and-peers.md`.
+//!
+//! - **Receiving** (others link to us): [`crate::oauth`] issues the sessions; the `/mcp` endpoint
+//!   accepts them through [`PeerSupport::attach`]; [`thread_routes`] serves our threads read-only.
+//! - **Linking** (we link to others): [`PeerLinks`] probes, signs in and stores the link;
+//!   [`PeerMcpClient`] forwards tool calls that name a linked environment.
+
+mod links;
+mod mcp_client;
+mod rpc;
+mod store;
+mod thread_routes;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+
+use axum::Router;
+use t3_mcp::{ClientAuthenticator, McpServer, PeerForwarder};
+
+pub use links::{
+    LINK_CLIENT_NAME_PREFIX, PeerLinks, ResolvedPeerLink, is_local_loopback_host, is_tailnet_host,
+    peer_origin, probe_timeout,
+};
+pub use mcp_client::PeerMcpClient;
+pub use store::{LinkStore, PEER_DB_FILE, StoredLink};
+pub use thread_routes::LinkedThreadSource;
+
+use crate::ServerState;
+use crate::oauth::{McpOAuth, OAuthAuthenticator};
+use crate::rpc::Registry;
+
+/// Whether Linked environments is on (`settings.linkedEnvironmentsEnabled`), shared by every
+/// part that gates on it so one switch flips them all.
+#[derive(Clone)]
+pub struct LinksFlag(Arc<AtomicBool>);
+
+impl LinksFlag {
+    pub fn new(on: bool) -> Self {
+        LinksFlag(Arc::new(AtomicBool::new(on)))
+    }
+
+    pub fn get(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    pub fn set(&self, on: bool) {
+        self.0.store(on, Ordering::SeqCst);
+    }
+
+    pub(crate) fn shared(&self) -> Arc<AtomicBool> {
+        self.0.clone()
+    }
+}
+
+/// Everything peer links add to a server, built once from its state.
+pub struct PeerSupport {
+    enabled: LinksFlag,
+    oauth: Arc<McpOAuth>,
+    authenticator: Arc<OAuthAuthenticator>,
+    links: Arc<PeerLinks>,
+    client: Arc<PeerMcpClient>,
+    state: Arc<ServerState>,
+    source: Arc<OnceLock<Arc<dyn LinkedThreadSource>>>,
+}
+
+impl PeerSupport {
+    pub(crate) fn new(state: Arc<ServerState>, enabled: bool) -> anyhow::Result<PeerSupport> {
+        let enabled = LinksFlag::new(enabled);
+        let store = LinkStore::open(&state.home).map_err(|e| anyhow::anyhow!(e.message))?;
+        let links = Arc::new(PeerLinks::new(
+            store,
+            enabled.shared(),
+            state.descriptor.environment_id.clone(),
+            state.descriptor.label.clone(),
+        ));
+        let oauth = Arc::new(McpOAuth::new(state.clone(), enabled.shared())?);
+        Ok(PeerSupport {
+            authenticator: Arc::new(OAuthAuthenticator {
+                state: state.clone(),
+                links_enabled: enabled.shared(),
+            }),
+            client: Arc::new(PeerMcpClient::new(links.clone())),
+            enabled,
+            oauth,
+            links,
+            state,
+            source: Arc::new(OnceLock::new()),
+        })
+    }
+
+    /// The links this environment holds to others.
+    pub fn links(&self) -> &Arc<PeerLinks> {
+        &self.links
+    }
+
+    /// Turns Linked environments on or off (it is a setting; off by upstream's default).
+    pub fn set_enabled(&self, on: bool) {
+        self.enabled.set(on);
+    }
+
+    /// Accepts OAuth and peer-link sessions on `/mcp`, and forwards tool calls that name a
+    /// linked environment. Apply before the server is cloned.
+    pub fn attach(&self, mcp: McpServer) -> McpServer {
+        mcp.with_client_authenticator(self.authenticator.clone() as Arc<dyn ClientAuthenticator>)
+            .with_forwarder(self.client.clone() as Arc<dyn PeerForwarder>)
+    }
+
+    /// Where our threads are read from when a linked environment asks. Set once.
+    pub fn set_thread_source(&self, source: Arc<dyn LinkedThreadSource>) {
+        let _ = self.source.set(source);
+    }
+
+    /// OAuth discovery and sign-in, and the read-only thread routes for links.
+    pub(crate) fn routes(&self) -> Router {
+        crate::oauth::router(self.oauth.clone()).merge(thread_routes::router(
+            thread_routes::ThreadRoutes {
+                state: self.state.clone(),
+                enabled: self.enabled.clone(),
+                source: self.source.clone(),
+            },
+        ))
+    }
+
+    pub(crate) fn register(&self, registry: &mut Registry) {
+        rpc::register(registry, self.links.clone());
+    }
+}
