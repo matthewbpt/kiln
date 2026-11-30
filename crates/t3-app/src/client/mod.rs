@@ -22,8 +22,8 @@ use tokio::task::JoinHandle;
 
 use crate::backend::Backend;
 use crate::model::{
-    Command, Environment, EnvironmentId, EnvironmentKind, ItemId, ItemKind, Project, ProjectId,
-    Snapshot, ThreadId, ThreadShell, TranscriptItem, Update,
+    Catalog, Command, Environment, EnvironmentId, EnvironmentKind, ItemId, ItemKind, Project,
+    ProjectId, Snapshot, ThreadId, ThreadShell, TranscriptItem, Update,
 };
 
 /// Label of the embedded server's environment.
@@ -147,6 +147,7 @@ impl Hub {
             }
             Update::EnvironmentRemoved(id) => {
                 s.environments.retain(|e| &e.id != id);
+                s.catalogs.retain(|(env, _)| env != id);
                 let gone: Vec<ProjectId> = s
                     .projects
                     .iter()
@@ -172,6 +173,13 @@ impl Hub {
             Update::ThreadRemoved(id) => {
                 s.threads.retain(|t| &t.id != id);
                 self.thread_env.remove(id);
+            }
+            Update::ProvidersUpdated {
+                environment_id,
+                catalog,
+            } => {
+                s.catalogs.retain(|(id, _)| id != environment_id);
+                s.catalogs.push((environment_id.clone(), catalog.clone()));
             }
             _ => {}
         }
@@ -359,7 +367,9 @@ async fn watch_environment(shared: Arc<Shared>, client: Arc<EnvironmentClient>) 
     };
     let mut connection = client.connection_state().subscribe();
     let mut shell = client.shell().subscribe();
+    let mut config = client.config().subscribe();
     let mut mirror = EnvMirror::default();
+    let mut catalog: Option<Catalog> = None;
     loop {
         let label = match kind {
             EnvironmentKind::Local => LOCAL_LABEL.to_owned(),
@@ -373,10 +383,25 @@ async fn watch_environment(shared: Arc<Shared>, client: Arc<EnvironmentClient>) 
         for update in updates {
             shared.broadcast(update);
         }
+        let next = client
+            .config()
+            .read()
+            .as_ref()
+            .map(|c| Catalog::from_wire(&c.providers));
+        if let Some(next) = next
+            && catalog.as_ref() != Some(&next)
+        {
+            catalog = Some(next.clone());
+            shared.broadcast(Update::ProvidersUpdated {
+                environment_id: EnvironmentId::new(id.as_str()),
+                catalog: next,
+            });
+        }
         shared.ensure_subscription();
         tokio::select! {
             more = connection.changed() => if !more { break },
             more = shell.changed() => if !more { break },
+            more = config.changed() => if !more { break },
         }
     }
 }

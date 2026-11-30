@@ -10,8 +10,8 @@ use t3_protocol::orchestration as wire;
 
 use crate::model::{
     ApprovalDecision, ApprovalState, Command, ConnectionState, Environment, EnvironmentId,
-    EnvironmentKind, ItemId, ItemKind, ModelSelection, PlanStep, PlanStepStatus, Project,
-    ProjectId, ProviderKind, RequestId, RuntimeMode, SessionStatus, ThreadId, ThreadShell,
+    EnvironmentKind, ItemId, ItemKind, ModelSelection, OptionValue, PlanStep, PlanStepStatus,
+    Project, ProjectId, ProviderKind, RequestId, RuntimeMode, SessionStatus, ThreadId, ThreadShell,
     ToolStatus, TranscriptItem,
 };
 
@@ -50,31 +50,43 @@ pub fn project(environment_id: &EnvironmentId, shell: &wire::ProjectShell) -> Pr
     }
 }
 
-/// The provider a model selection belongs to. Instance ids are user-chosen (`codex`,
-/// `claudeAgent`, `codex_work`, …), so this goes by what the id mentions.
+/// The provider a model selection belongs to.
 pub fn provider_kind(instance_id: &str) -> ProviderKind {
-    let id = instance_id.to_ascii_lowercase();
-    if id.contains("claude") {
-        ProviderKind::ClaudeAgent
-    } else if id.contains("antigravity") || id.contains("gemini") {
-        ProviderKind::Antigravity
-    } else {
-        ProviderKind::Codex
-    }
-}
-
-fn default_instance_id(kind: ProviderKind) -> &'static str {
-    match kind {
-        ProviderKind::Codex => "codex",
-        ProviderKind::ClaudeAgent => "claudeAgent",
-        ProviderKind::Antigravity => "antigravity",
-    }
+    ProviderKind::from_instance(instance_id)
 }
 
 pub fn model_selection(wire: &wire::ModelSelection) -> ModelSelection {
     ModelSelection {
         provider: provider_kind(wire.instance_id.as_str()),
+        instance_id: wire.instance_id.as_str().to_owned(),
         model: wire.model.clone(),
+        options: wire
+            .options
+            .as_ref()
+            .map(option_selections)
+            .unwrap_or_default(),
+    }
+}
+
+/// Option selections as sent on the wire: `[{id, value}]`, or the legacy `{id: value}` object.
+pub fn option_selections(value: &Value) -> Vec<(String, OptionValue)> {
+    let one = |id: &str, value: &Value| {
+        let id = id.trim();
+        match value {
+            Value::String(s) if !id.is_empty() && !s.trim().is_empty() => {
+                Some((id.to_owned(), OptionValue::Choice(s.trim().to_owned())))
+            }
+            Value::Bool(b) if !id.is_empty() => Some((id.to_owned(), OptionValue::Flag(*b))),
+            _ => None,
+        }
+    };
+    match value {
+        Value::Array(items) => items
+            .iter()
+            .filter_map(|item| one(item.get("id")?.as_str()?, item.get("value")?))
+            .collect(),
+        Value::Object(map) => map.iter().filter_map(|(k, v)| one(k, v)).collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -90,9 +102,22 @@ pub fn wire_model_selection(
         return current.clone();
     }
     wire::ModelSelection {
-        instance_id: default_instance_id(choice.provider).into(),
+        instance_id: choice.instance_id.as_str().into(),
         model: choice.model.clone(),
-        options: None,
+        options: (!choice.options.is_empty()).then(|| {
+            Value::Array(
+                choice
+                    .options
+                    .iter()
+                    .map(|(id, value)| {
+                        serde_json::json!({"id": id, "value": match value {
+                            OptionValue::Choice(c) => Value::String(c.clone()),
+                            OptionValue::Flag(f) => Value::Bool(*f),
+                        }})
+                    })
+                    .collect(),
+            )
+        }),
     }
 }
 

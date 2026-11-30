@@ -299,10 +299,7 @@ fn a_resolved_runtime_request_shows_its_decision() {
 // ---- commands ----------------------------------------------------------------------------
 
 fn codex(model: &str) -> ModelSelection {
-    ModelSelection {
-        provider: ProviderKind::Codex,
-        model: model.into(),
-    }
+    ModelSelection::new(ProviderKind::Codex, model)
 }
 
 fn as_json(command: &wire::Command) -> Value {
@@ -355,14 +352,11 @@ fn an_unchanged_model_keeps_the_servers_selection_and_its_options() {
     }))
     .unwrap();
     let same = ModelSelection {
-        provider: ProviderKind::ClaudeAgent,
-        model: "claude-opus-5-5".into(),
+        options: vec![("fastMode".into(), OptionValue::Flag(false))],
+        ..ModelSelection::new(ProviderKind::ClaudeAgent, "claude-opus-5-5")
     };
     assert_eq!(wire_model_selection(&same, Some(&current)), current);
-    let other = ModelSelection {
-        provider: ProviderKind::ClaudeAgent,
-        model: "claude-haiku-5-5".into(),
-    };
+    let other = ModelSelection::new(ProviderKind::ClaudeAgent, "claude-haiku-5-5");
     let picked = wire_model_selection(&other, Some(&current));
     assert_eq!(picked.instance_id.as_str(), "claudeAgent");
     assert_eq!(picked.model, "claude-haiku-5-5");
@@ -461,4 +455,28 @@ fn a_changed_composer_mode_is_applied_before_the_message() {
         as_json(&runtime_mode_update(&send, &facts(Some(wire::RuntimeMode::FullAccess))).unwrap());
     assert_eq!(json["type"], "thread.runtime-mode.set");
     assert_eq!(json["runtimeMode"], "approval-required");
+}
+
+#[test]
+fn chosen_options_go_out_as_selections_and_come_back_from_either_wire_shape() {
+    let choice = ModelSelection {
+        options: vec![
+            ("effort".into(), OptionValue::Choice("high".into())),
+            ("fastMode".into(), OptionValue::Flag(true)),
+        ],
+        ..codex("gpt-5.5")
+    };
+    let wire = wire_model_selection(&choice, None);
+    assert_eq!(
+        serde_json::to_value(&wire).unwrap(),
+        json!({"instanceId": "codex", "model": "gpt-5.5", "options": [
+            {"id": "effort", "value": "high"}, {"id": "fastMode", "value": true}]})
+    );
+    assert_eq!(model_selection(&wire), choice);
+    // Legacy object form, as older servers store it.
+    let legacy: wire::ModelSelection = serde_json::from_value(
+        json!({"instanceId": "codex", "model": "gpt-5.5", "options": {"effort": "high", "fastMode": true}}),
+    )
+    .unwrap();
+    assert_eq!(model_selection(&legacy), choice);
 }

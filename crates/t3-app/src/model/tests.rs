@@ -36,10 +36,7 @@ fn thread(id: &str, project: &str, updated: i64) -> ThreadShell {
         updated_at: t(updated),
         branch: None,
         worktree_path: None,
-        model: ModelSelection {
-            provider: ProviderKind::Codex,
-            model: "gpt-5.5-codex".into(),
-        },
+        model: ModelSelection::new(ProviderKind::Codex, "gpt-5.5-codex"),
         runtime_mode: RuntimeMode::FullAccess,
         archived: false,
     }
@@ -96,6 +93,7 @@ fn state() -> AppState {
             thread("r1", "r", 2),
         ],
         transcripts: vec![],
+        ..Default::default()
     }));
     s
 }
@@ -213,6 +211,7 @@ fn snapshot_without_a_selection_keeps_nothing_selected_and_drops_vanished_select
         projects: vec![project("a", "local")],
         threads: vec![thread("a1", "a", 1)],
         transcripts: vec![],
+        ..Default::default()
     }));
     assert_eq!(s.selected(), None);
 }
@@ -515,10 +514,7 @@ fn drafts_are_kept_per_thread() {
 fn composer_model_and_mode_pickers_apply_to_the_next_send() {
     let mut s = state();
     s.select(&ThreadId::new("a1"));
-    let claude = ModelSelection {
-        provider: ProviderKind::ClaudeAgent,
-        model: "claude-opus-5-5".into(),
-    };
+    let claude = ModelSelection::new(ProviderKind::ClaudeAgent, "claude-opus-5-5");
     s.set_composer_model(claude.clone());
     s.set_composer_runtime_mode(RuntimeMode::ApprovalRequired);
     // A backend shell update must not clobber the user's pick.
@@ -675,4 +671,91 @@ fn terminals_open_in_the_threads_worktree_else_the_project_root_and_only_locally
         s.terminal_target(&ThreadId::new("nope")),
         TerminalTarget::Unsupported
     );
+}
+
+fn server_catalog() -> Catalog {
+    Catalog::from_wire(&[serde_json::json!({
+        "instanceId": "claudeAgent", "driver": "claudeAgent", "displayName": "Claude",
+        "enabled": true, "installed": true, "status": "ready",
+        "models": [
+            {"slug": "claude-opus-5-5", "name": "Opus 5.5", "isCustom": false, "isDefault": true,
+             "capabilities": {"optionDescriptors": [
+                {"id": "effort", "label": "Effort", "type": "select",
+                 "options": [{"id": "low", "label": "Low"}, {"id": "high", "label": "High", "isDefault": true}]}]}},
+            {"slug": "claude-haiku-5-5", "name": "Haiku 5.5", "isCustom": false, "capabilities": null}
+        ]
+    })])
+}
+
+#[test]
+fn the_composer_offers_the_selected_threads_environment_catalog() {
+    let mut s = state();
+    s.select(&ThreadId::new("a1"));
+    // No catalog reported yet: the built-in list.
+    assert_eq!(s.composer_catalog().picker(None).len(), 3);
+    s.apply(Update::ProvidersUpdated {
+        environment_id: EnvironmentId::new("local"),
+        catalog: server_catalog(),
+    });
+    let groups = s.composer_catalog().picker(None);
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].label, "Claude");
+    // A thread in another environment still sees its own (fallback) list.
+    s.select(&ThreadId::new("r1"));
+    assert_eq!(s.composer_catalog().picker(None).len(), 3);
+}
+
+#[test]
+fn picking_a_server_model_and_option_applies_to_the_next_send() {
+    let mut s = state();
+    s.apply(Update::ProvidersUpdated {
+        environment_id: EnvironmentId::new("local"),
+        catalog: server_catalog(),
+    });
+    s.select(&ThreadId::new("a1"));
+    s.select_composer_model("claudeAgent", "claude-opus-5-5");
+    s.set_composer_option("effort", OptionValue::Choice("low".into()));
+    s.set_draft("go");
+    let Some(Command::SendMessage { model, .. }) = s.submit_composer(t(9)) else {
+        panic!("expected a send");
+    };
+    assert_eq!(model.instance_id, "claudeAgent");
+    assert_eq!(model.model, "claude-opus-5-5");
+    assert_eq!(
+        model.options,
+        vec![("effort".to_owned(), OptionValue::Choice("low".into()))]
+    );
+}
+
+#[test]
+fn a_new_thread_starts_with_the_projects_last_pick_then_the_default_model() {
+    let mut s = state();
+    s.apply(Update::ProvidersUpdated {
+        environment_id: EnvironmentId::new("local"),
+        catalog: server_catalog(),
+    });
+    s.select(&ThreadId::new("a1"));
+    s.select_composer_model("claudeAgent", "claude-haiku-5-5");
+
+    // Project `a` remembers the pick; project `b` has none, so the default applies.
+    s.set_default_model(Some(ModelSelection::new(ProviderKind::Codex, "gpt-5.5")));
+    let Some(Command::CreateThread { model, .. }) = s.new_thread_in(&ProjectId::new("a"), t(10))
+    else {
+        panic!("expected create");
+    };
+    assert_eq!(model.model, "claude-haiku-5-5");
+    let Some(Command::CreateThread { model, .. }) = s.new_thread_in(&ProjectId::new("b"), t(11))
+    else {
+        panic!("expected create");
+    };
+    assert_eq!(model.model, "gpt-5.5");
+
+    // Without either, the thread inherits the selected thread's choice (previous behaviour).
+    let mut s = state();
+    s.select(&ThreadId::new("a1"));
+    let Some(Command::CreateThread { model, .. }) = s.new_thread_in(&ProjectId::new("b"), t(12))
+    else {
+        panic!("expected create");
+    };
+    assert_eq!(model.model, "gpt-5.5-codex");
 }

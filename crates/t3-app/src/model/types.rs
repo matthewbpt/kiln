@@ -91,6 +91,27 @@ pub enum ProviderKind {
 impl ProviderKind {
     pub const ALL: [ProviderKind; 3] = [Self::Codex, Self::ClaudeAgent, Self::Antigravity];
 
+    pub fn default_instance_id(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::ClaudeAgent => "claudeAgent",
+            Self::Antigravity => "antigravity",
+        }
+    }
+
+    /// The driver a provider instance (or driver) id belongs to. Instance ids are
+    /// user-chosen (`codex`, `claudeAgent`, `codex_work`, …), so this goes by what they mention.
+    pub fn from_instance(instance_id: &str) -> Self {
+        let id = instance_id.to_ascii_lowercase();
+        if id.contains("claude") {
+            Self::ClaudeAgent
+        } else if id.contains("antigravity") || id.contains("gemini") {
+            Self::Antigravity
+        } else {
+            Self::Codex
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Codex => "Codex",
@@ -110,10 +131,35 @@ impl ProviderKind {
     }
 }
 
+/// The value of one model option (reasoning effort, fast mode, …).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OptionValue {
+    Choice(String),
+    Flag(bool),
+}
+
+/// What the composer sends with a message: a provider instance, one of its models and any
+/// option values picked for that model.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModelSelection {
+    /// Which driver the instance runs (labels and fallbacks only; routing uses `instance_id`).
     pub provider: ProviderKind,
+    /// The configured provider instance (`codex`, `claudeAgent`, `codex_work`, …).
+    pub instance_id: String,
     pub model: String,
+    pub options: Vec<(String, OptionValue)>,
+}
+
+impl ModelSelection {
+    /// A selection on the driver's default instance, with no options.
+    pub fn new(provider: ProviderKind, model: impl Into<String>) -> Self {
+        Self {
+            provider,
+            instance_id: provider.default_instance_id().to_owned(),
+            model: model.into(),
+            options: Vec::new(),
+        }
+    }
 }
 
 /// Wire values from `RuntimeMode` in `packages/contracts/src/providerPolicy.ts`.

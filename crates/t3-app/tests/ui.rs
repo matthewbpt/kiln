@@ -297,3 +297,26 @@ fn a_shell_that_exits_cleanly_closes_its_tab_and_the_drawer(cx: &mut TestAppCont
     }));
     assert!(!workspace.read_with(cx, |ws, _| ws.terminal_open()));
 }
+
+#[gpui_kit::test]
+fn the_composer_shows_the_servers_model_options_and_toggling_one_changes_the_selection(
+    cx: &mut TestAppContext,
+) {
+    let (window, workspace, _) = open(cx);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        // t-sidebar runs claude-opus-5-5, which the demo server says has effort + fast mode.
+        assert!(window.try_find("option-effort").is_some());
+        assert!(window.try_find("option-fastMode").is_some());
+        window.click("option-fastMode", cx);
+        let model = workspace.read(cx).state().composer_model().unwrap();
+        assert_eq!(
+            model.options,
+            vec![(
+                "fastMode".to_owned(),
+                t3_app::model::OptionValue::Flag(true)
+            )]
+        );
+    })
+    .unwrap();
+}

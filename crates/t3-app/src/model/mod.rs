@@ -6,6 +6,7 @@
 //! update local state optimistically and return the [`Command`] the UI forwards
 //! to the backend. Nothing in here touches GPUI, so it is unit-tested directly.
 
+pub mod catalog;
 mod transcript;
 mod types;
 
@@ -16,6 +17,7 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 
+pub use catalog::Catalog;
 pub use transcript::{Transcript, TranscriptChange};
 pub use types::*;
 
@@ -26,6 +28,7 @@ pub struct Snapshot {
     pub projects: Vec<Project>,
     pub threads: Vec<ThreadShell>,
     pub transcripts: Vec<(ThreadId, Vec<TranscriptItem>)>,
+    pub catalogs: Vec<(EnvironmentId, Catalog)>,
 }
 
 /// A change pushed by the backend.
@@ -47,6 +50,11 @@ pub enum Update {
     ItemUpserted {
         thread_id: ThreadId,
         item: TranscriptItem,
+    },
+    /// The environment's providers and models (its server config changed).
+    ProvidersUpdated {
+        environment_id: EnvironmentId,
+        catalog: Catalog,
     },
     /// The outcome of a [`Command::AddEnvironment`]: `None` on success.
     AddEnvironmentFinished {
@@ -150,6 +158,16 @@ pub struct AppState {
     /// Draft typed with no thread selected.
     orphan_draft: String,
     empty_transcript: Transcript,
+    catalogs: HashMap<EnvironmentId, Catalog>,
+    /// The last model picked in each project: what its next new thread starts with.
+    last_model: HashMap<ProjectId, ModelSelection>,
+    /// The user's default model (settings), used when a project has no last pick.
+    default_model: Option<ModelSelection>,
+}
+
+fn fallback_catalog() -> &'static Catalog {
+    static FALLBACK: std::sync::OnceLock<Catalog> = std::sync::OnceLock::new();
+    FALLBACK.get_or_init(Catalog::fallback)
 }
 
 impl AppState {
@@ -171,6 +189,7 @@ impl AppState {
                     .into_iter()
                     .map(|(id, items)| (id, Transcript::new(items)))
                     .collect();
+                self.catalogs = snapshot.catalogs.into_iter().collect();
                 self.pending_send.clear();
                 if self
                     .selected
@@ -192,6 +211,7 @@ impl AppState {
             }
             Update::EnvironmentRemoved(id) => {
                 self.environments.retain(|e| e.id != id);
+                self.catalogs.remove(&id);
                 let gone: Vec<ProjectId> = self
                     .projects
                     .iter()
@@ -229,6 +249,12 @@ impl AppState {
                     .upsert(item);
                 self.sync_pending_approval(&thread_id);
                 out.transcript_changes.push((thread_id, change));
+            }
+            Update::ProvidersUpdated {
+                environment_id,
+                catalog,
+            } => {
+                self.catalogs.insert(environment_id, catalog);
             }
             Update::AddEnvironmentFinished { error } => {
                 out.add_environment = Some(error.map_or(Ok(()), Err));
@@ -487,11 +513,27 @@ impl AppState {
     /// Creates a thread in `project_id` and selects it.
     pub fn new_thread_in(&mut self, project_id: &ProjectId, now: DateTime<Utc>) -> Option<Command> {
         let project_id = self.project(project_id)?.id.clone();
-        let (model, runtime_mode) = self
+        let inherited = self
             .selected
             .as_ref()
-            .and_then(|id| self.composer_selection(id))
-            .unwrap_or_else(default_composer_selection);
+            .and_then(|id| self.composer_selection(id));
+        let (model, runtime_mode) = match (
+            self.last_model
+                .get(&project_id)
+                .or(self.default_model.as_ref())
+                .cloned(),
+            inherited,
+        ) {
+            (Some(model), Some((_, mode))) => (model, mode),
+            (Some(model), None) => (model, RuntimeMode::default()),
+            (None, Some(selection)) => selection,
+            (None, None) => (
+                self.catalog_of_project(&project_id)
+                    .default_selection()
+                    .unwrap_or_else(default_model),
+                RuntimeMode::default(),
+            ),
+        };
         let thread_id = ThreadId::new(uuid::Uuid::new_v4().to_string());
         self.threads.insert(
             thread_id.clone(),
@@ -564,6 +606,62 @@ impl AppState {
 
     pub fn set_composer_model(&mut self, model: ModelSelection) {
         self.edit_composer_selection(|m, _| *m = model);
+        self.remember_model();
+    }
+
+    /// The selected thread's environment's catalog (the built-in list when the server
+    /// reported none).
+    pub fn composer_catalog(&self) -> &Catalog {
+        match self
+            .selected_thread()
+            .map(|t| self.catalog_of_project(&t.project_id))
+        {
+            Some(catalog) => catalog,
+            None => fallback_catalog(),
+        }
+    }
+
+    fn catalog_of_project(&self, project: &ProjectId) -> &Catalog {
+        self.project(project)
+            .and_then(|p| self.catalogs.get(&p.environment_id))
+            .filter(|c| !c.is_empty())
+            .unwrap_or_else(|| fallback_catalog())
+    }
+
+    /// Picks a model from the catalog (resetting its options).
+    pub fn select_composer_model(&mut self, instance_id: &str, slug: &str) {
+        if let Some(selection) = self.composer_catalog().select_model(instance_id, slug) {
+            self.set_composer_model(selection);
+        }
+    }
+
+    pub fn set_composer_option(&mut self, id: &str, value: OptionValue) {
+        if let Some(current) = self.composer_model() {
+            self.set_composer_model(catalog::with_option(&current, id, value));
+        }
+    }
+
+    fn remember_model(&mut self) {
+        if let (Some(thread), Some(model)) = (self.selected_thread(), self.composer_model()) {
+            let project = thread.project_id.clone();
+            self.last_model.insert(project, model);
+        }
+    }
+
+    pub fn default_model(&self) -> Option<&ModelSelection> {
+        self.default_model.as_ref()
+    }
+
+    pub fn set_default_model(&mut self, model: Option<ModelSelection>) {
+        self.default_model = model;
+    }
+
+    pub fn last_models(&self) -> &HashMap<ProjectId, ModelSelection> {
+        &self.last_model
+    }
+
+    pub fn restore_last_models(&mut self, models: HashMap<ProjectId, ModelSelection>) {
+        self.last_model = models;
     }
 
     pub fn set_composer_runtime_mode(&mut self, mode: RuntimeMode) {
@@ -681,12 +779,6 @@ impl AppState {
     }
 }
 
-fn default_composer_selection() -> (ModelSelection, RuntimeMode) {
-    (
-        ModelSelection {
-            provider: ProviderKind::Codex,
-            model: ProviderKind::Codex.models()[0].to_string(),
-        },
-        RuntimeMode::default(),
-    )
+fn default_model() -> ModelSelection {
+    ModelSelection::new(ProviderKind::Codex, ProviderKind::Codex.models()[0])
 }

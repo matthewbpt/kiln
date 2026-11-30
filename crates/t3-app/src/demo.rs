@@ -445,14 +445,8 @@ fn tool_item(id: &str, status: ToolStatus, detail: &str) -> TranscriptItem {
 /// remote environment.
 pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
     let mins = |m: i64| now - chrono::Duration::minutes(m);
-    let codex = ModelSelection {
-        provider: ProviderKind::Codex,
-        model: "gpt-5.5-codex".into(),
-    };
-    let claude = ModelSelection {
-        provider: ProviderKind::ClaudeAgent,
-        model: "claude-opus-5-5".into(),
-    };
+    let codex = ModelSelection::new(ProviderKind::Codex, "gpt-5.5-codex");
+    let claude = ModelSelection::new(ProviderKind::ClaudeAgent, "claude-opus-5-5");
     let shell =
         |id: &str, project: &str, title: &str, updated: i64, model: &ModelSelection| ThreadShell {
             id: ThreadId::new(id),
@@ -702,7 +696,47 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
             (ThreadId::new("t-diff"), diff_items),
             (ThreadId::new("t-long"), long_items),
         ],
+        catalogs: vec![(EnvironmentId::new("env-local"), demo_catalog())],
     }
+}
+
+/// A server-style provider list: Claude with effort + fast mode, Codex, and a broken instance.
+fn demo_catalog() -> Catalog {
+    let effort = serde_json::json!({
+        "id": "effort", "label": "Effort", "type": "select",
+        "options": [{"id": "low", "label": "Low"}, {"id": "medium", "label": "Medium", "isDefault": true},
+                    {"id": "high", "label": "High"}]
+    });
+    let fast = serde_json::json!({"id": "fastMode", "label": "Fast mode", "type": "boolean"});
+    let model = |slug: &str, name: &str, default: bool, opts: &[&serde_json::Value]| {
+        serde_json::json!({
+            "slug": slug, "name": name, "isCustom": false, "isDefault": default,
+            "capabilities": {"optionDescriptors": opts}
+        })
+    };
+    Catalog::from_wire(&[
+        serde_json::json!({
+            "instanceId": "claudeAgent", "driver": "claudeAgent", "displayName": "Claude",
+            "enabled": true, "installed": true, "status": "ready",
+            "models": [
+                model("claude-opus-5-5", "Claude Opus 5.5", true, &[&effort, &fast]),
+                model("claude-sonnet-5-5", "Claude Sonnet 5.5", false, &[&effort]),
+                model("claude-haiku-5-5", "Claude Haiku 5.5", false, &[]),
+            ]
+        }),
+        serde_json::json!({
+            "instanceId": "codex", "driver": "codex", "displayName": "Codex",
+            "enabled": true, "installed": true, "status": "ready",
+            "models": [model("gpt-5.5-codex", "GPT-5.5 Codex", true, &[&effort]),
+                       model("gpt-5.5", "GPT-5.5", false, &[&effort])]
+        }),
+        serde_json::json!({
+            "instanceId": "antigravity", "driver": "antigravity", "displayName": "Antigravity",
+            "enabled": true, "installed": false, "status": "error",
+            "message": "Antigravity is not installed",
+            "models": [model("gemini-3-pro", "Gemini 3 Pro", true, &[])]
+        }),
+    ])
 }
 
 #[cfg(test)]
