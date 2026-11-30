@@ -36,8 +36,9 @@ Status: `todo` / `wip` / `done` (merged to main).
 | MCP1  | t3-mcp         | /mcp streamable HTTP, per-thread tokens, read tools, thread launch/send/read/wait              | done |
 | MCP2  | t3-mcp         | delegate_task / task_status / task_cancel + parent wake-up; worktree tools                     | done |
 | PEER1 | t3-server      | Peer links (OAuth client, link codes), forwarded MCP calls, thread relay                       | done |
+| PEER2 | t3-server/app  | Remote delegate_task + follower, history route, client pairing via links, linked environments in Settings | done |
 | CL1   | t3-client      | Connection runtime: connect/pair to any T3 server, shell + thread subscriptions, shared reducer | done |
 | TERM1 | t3-terminal    | PTY + libghostty-vt grid model                                                                 | done |
 | UI1   | t3-app         | GPUI shell: sidebar (envs/projects/threads), thread view, composer                             | done |
 | UI2   | t3-app         | Approvals, tool-call rendering, diff view, terminal pane, settings, command palette            | done |
-| TERM2 | t3-server, t3-client, t3-app | Server-side terminals over RPC (T3 wire-compatible) + remote terminals in the app | done (branch `t3/server-side-terminals-rpc`) |
+| TERM2 | t3-server, t3-client, t3-app | Server-side terminals over RPC (T3 wire-compatible) + remote terminals in the app | done |
