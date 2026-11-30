@@ -557,7 +557,7 @@ impl RemoteDelegation {
             .map(RunId::from);
         let failed = status == ItemStatus::Failed;
         let reply = match self
-            .last_reply(caller, remote, result_run.as_ref())
+            .last_reply(caller, remote, result_run.as_ref(), failed)
             .await
         {
             Ok(reply) => reply,
@@ -593,19 +593,24 @@ impl RemoteDelegation {
     }
 
     /// The last assistant message `run` gave on the thread there, which is its result, read
-    /// whole however long it is. Scans the newest page first, then earlier ones.
+    /// whole however long it is. Scans the newest page first, then earlier ones. A failed run
+    /// reports its error (from the activity view) in preference to an earlier reply.
     async fn last_reply(
         &self,
         caller: &CallerContext,
         remote: &RemoteTaskChild,
         run: Option<&RunId>,
+        failed: bool,
     ) -> Result<Option<String>, McpFailure> {
         let environment = remote.environment_id.as_str();
         let mut before: Option<Value> = None;
         for _ in 0..REPLY_PAGES {
             let mut arguments = Map::new();
             arguments.insert("threadId".into(), json!(remote.thread_id));
-            arguments.insert("view".into(), json!("messages"));
+            arguments.insert(
+                "view".into(),
+                json!(if failed { "activity" } else { "messages" }),
+            );
             arguments.insert("limit".into(), json!(100));
             arguments.insert("runLimit".into(), json!(50));
             arguments.insert("maxCharsPerItem".into(), json!(20_000));
@@ -616,10 +621,25 @@ impl RemoteDelegation {
                 .call(caller, "t3_thread_read", environment, Value::Object(arguments))
                 .await?;
             let items = read["items"].as_array().cloned().unwrap_or_default();
-            let found = items.iter().rev().find(|item| {
-                item["type"] == "assistant_message"
-                    && run.is_none_or(|run| item["runId"].as_str() == Some(run.as_str()))
-            });
+            let of_run = |item: &&Value| {
+                run.is_none_or(|run| item["runId"].as_str() == Some(run.as_str()))
+            };
+            let found = failed
+                .then(|| {
+                    items
+                        .iter()
+                        .rev()
+                        .filter(of_run)
+                        .find(|item| item["type"] == "error" && item["text"].is_string())
+                })
+                .flatten()
+                .or_else(|| {
+                    items
+                        .iter()
+                        .rev()
+                        .filter(of_run)
+                        .find(|item| item["type"] == "assistant_message")
+                });
             if let Some(item) = found {
                 let mut text = item["text"].as_str().unwrap_or_default().to_owned();
                 let mut next = item["nextTextOffset"].clone();

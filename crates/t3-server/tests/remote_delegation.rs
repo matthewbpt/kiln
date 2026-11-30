@@ -262,7 +262,7 @@ async fn a_task_that_a_linked_thread_delegates_stays_within_the_link() {
 #[tokio::test]
 async fn a_waiting_delegation_returns_the_remote_result_itself() {
     let mut a = Env::start("project-a").await;
-    let mut b = Env::start("project-b").await;
+    let b = Env::start("project-b").await;
     let b_env = link(&mut a, &b, McpClientAccess::Auto).await["environmentId"]
         .as_str()
         .unwrap()

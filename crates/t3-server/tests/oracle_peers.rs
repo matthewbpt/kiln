@@ -228,6 +228,132 @@ async fn our_server_links_to_a_real_t3_and_forwards_calls_there() {
     drop(harness);
 }
 
+/// Our agent hands a task to a real T3. Its launch there is validated by the real server: a
+/// model it does not advertise is refused with its own words, and nothing is recorded here.
+/// With `T3_ORACLE_RUN_AGENT=1` the task also runs for real (a one-word reply on a small
+/// model, which spends a few tokens): the thread there names its remote parent, our task
+/// follows it to the end and the parent is woken with the reply.
+#[tokio::test]
+#[ignore = "needs a running `t3 serve` oracle (see the module docs)"]
+async fn our_agent_delegates_a_task_to_a_real_t3_and_follows_it() {
+    let (url, base_dir) = oracle();
+    let (harness, fake, mut rpc, _repo) = our_env("project-a").await;
+    let oracle_repo = init_repo();
+    // Titled uniquely: an earlier run's project may linger in the oracle with a deleted folder.
+    let title = format!("Oracle project {}", uuid::Uuid::new_v4());
+    let added = t3()
+        .args(["project", "add", "--base-dir", &base_dir, "--title", &title])
+        .arg(oracle_repo.path())
+        .output()
+        .unwrap();
+    assert!(
+        added.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&added.stdout),
+        String::from_utf8_lossy(&added.stderr)
+    );
+    let linked = rpc
+        .ok(
+            "peerLinks.link",
+            json!({"url": url, "pairingCode": oracle_code(&base_dir), "access": "auto"}),
+        )
+        .await;
+    let oracle_env = linked["environmentId"].as_str().unwrap().to_owned();
+
+    fake.script(|ctx| hold_at(ctx, "parent", "parent done"));
+    let launched = rpc
+        .ok(
+            "orchestration.launchThread",
+            json!({"commandId": "agent", "projectId": "project-a", "title": "Agent",
+                   "modelSelection": {"instanceId": "claudeAgent", "model": "fake-model"},
+                   "runtimeMode": "full-access", "interactionMode": "default",
+                   "workspaceStrategy": {"type": "root"},
+                   "initialMessage": {"text": "go", "attachments": []}}),
+        )
+        .await;
+    let parent = launched["threadId"].as_str().unwrap().to_owned();
+    for _ in 0..100 {
+        if !fake.opened().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let config = fake.opened()[0].mcp.clone().unwrap();
+    let mut agent = Mcp::connect(&config.endpoint, &config.authorization_header).await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+    let projects = agent
+        .tool("t3_project_list", json!({"environmentId": oracle_env}))
+        .await
+        .unwrap();
+    let project = projects["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["title"] == title.as_str())
+        .expect("the project we added there")["id"]
+        .clone();
+
+    // The scripted model is not one the real server advertises: its refusal comes back as is.
+    let refused = agent
+        .tool(
+            "delegate_task",
+            json!({"task": "say hello", "target": {"environmentId": oracle_env, "projectId": project}}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused["code"], "model_unavailable", "{refused}");
+    let parent_state = rpc
+        .ok(
+            "orchestration.getThreadProjection",
+            json!({"threadId": parent}),
+        )
+        .await;
+    assert_eq!(parent_state["subagents"], json!([]), "nothing was recorded");
+
+    if std::env::var("T3_ORACLE_RUN_AGENT").is_ok() {
+        let task = agent
+            .tool(
+                "delegate_task",
+                json!({"task": "Reply with the single word: pong. Do not use any tools.",
+                       "title": "Oracle task",
+                       "target": {"environmentId": oracle_env, "projectId": project,
+                                  "model": "claude-haiku-5-5"}}),
+            )
+            .await
+            .unwrap();
+        let remote = task["remoteChild"]["threadId"].as_str().unwrap().to_owned();
+        assert_eq!(task["remoteChild"]["environmentId"], oracle_env);
+        assert_eq!(task["childThreadId"], Value::Null);
+        let read = agent
+            .tool(
+                "t3_thread_read",
+                json!({"environmentId": oracle_env, "threadId": remote}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(read["thread"]["title"], "Oracle task", "{read}");
+        // The follower waits on the real server, reads its reply and completes the task.
+        let mut status = Value::Null;
+        for _ in 0..240 {
+            status = agent
+                .tool("task_status", json!({"taskId": task["taskId"]}))
+                .await
+                .unwrap();
+            if status["status"] != "running" && status["status"] != "starting" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+        assert_eq!(status["status"], "completed", "{status}");
+        assert!(
+            status["summary"].as_str().unwrap().to_lowercase().contains("pong"),
+            "{status}"
+        );
+    }
+    drop(harness);
+}
+
 #[tokio::test]
 #[ignore = "needs a running `t3 serve` oracle (see the module docs)"]
 async fn a_real_t3_links_to_our_server_and_calls_our_tools() {
