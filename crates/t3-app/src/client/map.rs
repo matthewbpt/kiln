@@ -631,6 +631,9 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
         | Command::RemoveEnvironment { .. }
         | Command::RenameEnvironment { .. }
         | Command::ReconnectEnvironment { .. }
+        | Command::RefreshLinks
+        | Command::LinkEnvironment { .. }
+        | Command::UnlinkEnvironment { .. }
         | Command::LoadDiff { .. } => None,
     }
 }
@@ -705,6 +708,36 @@ fn prefix_diff_paths(diff: &str, prefix: &str) -> String {
             line.to_owned()
         })
         .collect()
+}
+
+/// The `peerLinks.link` payload for a link URL (or host and code) and the access to link at.
+/// A link URL carries its code; a bare host needs `code`.
+pub fn peer_link_request(
+    target: &str,
+    code: Option<&str>,
+    access: crate::model::LinkAccess,
+) -> Result<Value, String> {
+    use t3_client::pairing::PairingTarget;
+    let parsed = match code.map(str::trim).filter(|c| !c.is_empty()) {
+        Some(code) => PairingTarget::from_host_and_code(target, code),
+        None => PairingTarget::parse(target),
+    }
+    .map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({
+        "url": parsed.base_url.as_str().trim_end_matches('/'),
+        "pairingCode": parsed.code,
+        "access": access.wire(),
+    }))
+}
+
+/// What to tell the user when a `peerLinks.*` call failed: the link error's own message.
+pub fn peer_link_error(error: &t3_client::environment::MutationError) -> String {
+    use t3_client::environment::MutationError as E;
+    match error {
+        E::Defect(_) => "This server does not support linked environments.".to_owned(),
+        E::NotConnected => "Not connected to the server.".to_owned(),
+        other => other.to_string(),
+    }
 }
 
 /// What to tell the user when a diff request failed.
