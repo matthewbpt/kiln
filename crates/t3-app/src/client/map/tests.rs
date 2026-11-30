@@ -125,6 +125,7 @@ fn kinds(items: &[TranscriptItem]) -> Vec<&'static str> {
             ItemKind::AssistantMessage { .. } => "assistant",
             ItemKind::ToolCall { .. } => "tool",
             ItemKind::Approval { .. } => "approval",
+            ItemKind::Question { .. } => "question",
             ItemKind::Plan { .. } => "plan",
             ItemKind::Error { .. } => "error",
         })
@@ -479,4 +480,116 @@ fn chosen_options_go_out_as_selections_and_come_back_from_either_wire_shape() {
     )
     .unwrap();
     assert_eq!(model_selection(&legacy), choice);
+}
+
+/// Like [`approval_projection`], for a `user_input_request` item with two questions.
+fn question_projection(request_status: &str, answers: Option<Value>) -> wire::ThreadProjection {
+    let mut value = serde_json::to_value(approval_projection("pending", None)).unwrap();
+    let item = &mut value["visibleTurnItems"][0]["item"];
+    item["type"] = json!("user_input_request");
+    item["requestId"] = json!("req-1");
+    let object = item.as_object_mut().unwrap();
+    object.remove("requestKind");
+    object.remove("prompt");
+    object.remove("reason");
+    object.insert(
+        "questions".into(),
+        json!([
+            {"id": "db", "header": "Database", "question": "Which database?",
+             "options": [{"label": "Postgres", "description": "Server", "value": "pg"},
+                         {"label": "SQLite", "description": "Embedded"}]},
+            {"id": "extras", "header": "Extras", "question": "Anything else?",
+             "options": [{"label": "Tests", "description": ""}],
+             "multiSelect": true, "allowCustomAnswer": false, "required": false}
+        ]),
+    );
+    value["runtimeRequests"][0]["kind"] = json!("user_input");
+    value["runtimeRequests"][0]["status"] = json!(request_status);
+    if let Some(answers) = answers {
+        value["runtimeRequests"][0]["answers"] = answers;
+    }
+    serde_json::from_value(value).unwrap()
+}
+
+#[test]
+fn a_pending_user_input_request_is_a_question_with_its_options() {
+    let items = transcript(&question_projection("pending", None));
+    let [item] = items.as_slice() else {
+        panic!("{items:?}")
+    };
+    let ItemKind::Question {
+        request_id,
+        questions,
+        state,
+        answers,
+    } = &item.kind
+    else {
+        panic!("{item:?}")
+    };
+    assert_eq!(request_id, &RequestId::new("req-1"));
+    assert_eq!(*state, QuestionState::Pending);
+    assert!(answers.is_empty());
+    assert_eq!(questions.len(), 2);
+    assert_eq!(questions[0].options[0].value.as_deref(), Some("pg"));
+    assert_eq!(questions[0].options[1].value, None);
+    assert!(!questions[0].multi_select);
+    assert!(questions[1].multi_select);
+    assert_eq!(questions[1].allow_custom_answer, Some(false));
+    assert_eq!(questions[1].required, Some(false));
+    assert!(item.is_awaiting_user());
+}
+
+#[test]
+fn a_resolved_question_shows_the_answers_by_header_and_a_cancelled_one_is_dismissed() {
+    let answered = transcript(&question_projection(
+        "resolved",
+        Some(json!({"db": "pg", "extras": ["Tests"]})),
+    ));
+    let ItemKind::Question { state, answers, .. } = &answered[0].kind else {
+        panic!()
+    };
+    assert_eq!(*state, QuestionState::Answered);
+    assert_eq!(
+        answers,
+        &vec![
+            ("Database".to_owned(), "pg".to_owned()),
+            ("Extras".to_owned(), "Tests".to_owned())
+        ]
+    );
+    assert!(!answered[0].is_awaiting_user());
+    let ItemKind::Question { state, .. } =
+        &transcript(&question_projection("cancelled", None))[0].kind
+    else {
+        panic!()
+    };
+    assert_eq!(*state, QuestionState::Dismissed);
+}
+
+#[test]
+fn answering_dispatches_runtime_request_respond_with_the_answers_map_and_dismissing_the_dismiss_command()
+ {
+    use crate::model::question::Answer;
+    let respond = Command::RespondToQuestion {
+        thread_id: ThreadId::new("t1"),
+        request_id: RequestId::new("req-1"),
+        answers: vec![
+            ("db".into(), Answer::Single("pg".into())),
+            ("extras".into(), Answer::Multi(vec!["Tests".into()])),
+        ],
+    };
+    let json = as_json(&dispatch_command(&respond, &ThreadFacts::default()).unwrap());
+    assert_eq!(json["type"], "runtime-request.respond");
+    assert_eq!(json["requestId"], "req-1");
+    assert_eq!(json["answers"], json!({"db": "pg", "extras": ["Tests"]}));
+    assert!(json.get("decision").is_none());
+    let decoded: wire::Command = serde_json::from_value(json).unwrap();
+    assert_eq!(decoded.command_type(), "runtime-request.respond");
+
+    let dismiss = Command::DismissQuestion {
+        thread_id: ThreadId::new("t1"),
+        request_id: RequestId::new("req-1"),
+    };
+    let json = as_json(&dispatch_command(&dismiss, &ThreadFacts::default()).unwrap());
+    assert_eq!(json["type"], "thread.user-input.dismiss");
+    assert_eq!(json["requestId"], "req-1");
 }

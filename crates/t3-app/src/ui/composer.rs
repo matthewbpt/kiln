@@ -15,7 +15,7 @@ use crate::model::{ApprovalDecision, ComposerAction, ItemKind, OptionValue, Runt
 use crate::theme::{ActiveTokens as _, Tokens};
 
 impl Workspace {
-    pub(super) fn render_composer(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let tokens = *cx.tokens();
         let action = self.state.composer_action();
         let model = self.state.composer_model();
@@ -160,6 +160,7 @@ impl Workspace {
             .gap_2()
             .px_6()
             .pb_4()
+            .when_some(self.render_question_card(window, cx), |d, c| d.child(c))
             .when_some(self.render_approval_card(&tokens, cx), |d, c| d.child(c))
             .child(card)
     }

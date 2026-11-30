@@ -320,3 +320,43 @@ fn the_composer_shows_the_servers_model_options_and_toggling_one_changes_the_sel
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn answering_a_question_card_sends_the_answers_and_removes_the_card(cx: &mut TestAppContext) {
+    let (window, _workspace, commands) = open(cx);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("thread-t-flaky", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("question-card").is_some());
+        window.click("q-strategy-opt-1", cx);
+        window.render_frame(cx);
+        window.click("q-extras-opt-0", cx);
+        window.click("q-extras-opt-1", cx);
+        window.render_frame(cx);
+        window.click("question-submit", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("question-card").is_none(), "answered");
+    })
+    .unwrap();
+    let sent = commands.borrow().clone();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    let Command::RespondToQuestion {
+        thread_id, answers, ..
+    } = &sent[0]
+    else {
+        panic!("{sent:?}")
+    };
+    assert_eq!(thread_id, &ThreadId::new("t-flaky"));
+    use t3_app::model::question::Answer;
+    assert_eq!(
+        answers,
+        &vec![
+            ("strategy".to_owned(), Answer::Single("atomic".into())),
+            (
+                "extras".to_owned(),
+                Answer::Multi(vec!["Regression test".into(), "Changelog entry".into()])
+            ),
+        ]
+    );
+}

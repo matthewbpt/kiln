@@ -8,11 +8,12 @@ use t3_client::supervisor::ConnectionState as Supervised;
 use t3_protocol::ids as wire_ids;
 use t3_protocol::orchestration as wire;
 
+use crate::model::question::answers_to_json;
 use crate::model::{
     ApprovalDecision, ApprovalState, Command, ConnectionState, Environment, EnvironmentId,
     EnvironmentKind, ItemId, ItemKind, ModelSelection, OptionValue, PlanStep, PlanStepStatus,
-    Project, ProjectId, ProviderKind, RequestId, RuntimeMode, SessionStatus, ThreadId, ThreadShell,
-    ToolStatus, TranscriptItem,
+    Project, ProjectId, ProviderKind, Question, QuestionOption, QuestionState, RequestId,
+    RuntimeMode, SessionStatus, ThreadId, ThreadShell, ToolStatus, TranscriptItem,
 };
 
 // ---- environments, projects, threads ---------------------------------------------------
@@ -332,10 +333,40 @@ fn transcript_item(
             ),
         ),
         B::UserInputRequest(r) => {
-            let question = r.questions.first().map_or("", |q| q.question.as_str());
+            let request = projection
+                .runtime_requests
+                .iter()
+                .find(|req| req.id == r.request_id);
+            let state = match request {
+                Some(req) => match req.status {
+                    wire::RuntimeRequestStatus::Pending => QuestionState::Pending,
+                    wire::RuntimeRequestStatus::Resolved => QuestionState::Answered,
+                    _ => QuestionState::Dismissed,
+                },
+                None if matches!(
+                    item.status,
+                    wire::ItemStatus::Waiting
+                        | wire::ItemStatus::Pending
+                        | wire::ItemStatus::Running
+                ) =>
+                {
+                    QuestionState::Pending
+                }
+                None => QuestionState::Answered,
+            };
+            let questions: Vec<Question> = r.questions.iter().map(question).collect();
+            let answers = request
+                .and_then(|req| req.answers.as_ref())
+                .map(|answers| answer_summary(&questions, answers))
+                .unwrap_or_default();
             (
                 item.id.as_str(),
-                tool("Question", question.to_owned(), String::new()),
+                ItemKind::Question {
+                    request_id: RequestId::new(r.request_id.as_str()),
+                    questions,
+                    state,
+                    answers,
+                },
             )
         }
         B::ApprovalRequest(a) => {
@@ -412,6 +443,49 @@ fn transcript_item(
         created_at,
         kind,
     })
+}
+
+fn question(q: &wire::UserInputQuestion) -> Question {
+    Question {
+        id: q.id.clone(),
+        header: q.header.clone(),
+        question: q.question.clone(),
+        options: q
+            .options
+            .iter()
+            .map(|o| QuestionOption {
+                label: o.label.clone(),
+                description: o.description.clone(),
+                value: o.value.clone(),
+            })
+            .collect(),
+        multi_select: q.multi_select == Some(true),
+        allow_custom_answer: q.allow_custom_answer,
+        initial_answer: q.initial_answer.clone(),
+        required: q.required,
+    }
+}
+
+/// `(header, answer)` for the answers a resolved request carries, in question order.
+fn answer_summary(
+    questions: &[Question],
+    answers: &serde_json::Map<String, Value>,
+) -> Vec<(String, String)> {
+    questions
+        .iter()
+        .filter_map(|q| {
+            let text = match answers.get(&q.id)? {
+                Value::String(s) => s.clone(),
+                Value::Array(list) => list
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                other => other.to_string(),
+            };
+            Some((q.header.clone(), text))
+        })
+        .collect()
 }
 
 fn tool_status(status: wire::ItemStatus) -> ToolStatus {
@@ -534,6 +608,27 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
             feedback: None,
             answers: None,
             attachments_by_question_id: None,
+        }),
+        Command::RespondToQuestion {
+            thread_id,
+            request_id,
+            answers,
+        } => Some(wire::Command::RuntimeRequestRespond {
+            command_id: command_id(),
+            thread_id: wire_ids::ThreadId::new(thread_id.as_str()),
+            request_id: wire_ids::RuntimeRequestId::new(request_id.as_str()),
+            decision: None,
+            feedback: None,
+            answers: Some(answers_to_json(answers)),
+            attachments_by_question_id: None,
+        }),
+        Command::DismissQuestion {
+            thread_id,
+            request_id,
+        } => Some(wire::Command::ThreadUserInputDismiss {
+            command_id: command_id(),
+            thread_id: wire_ids::ThreadId::new(thread_id.as_str()),
+            request_id: wire_ids::RuntimeRequestId::new(request_id.as_str()),
         }),
         Command::CreateThread {
             thread_id,

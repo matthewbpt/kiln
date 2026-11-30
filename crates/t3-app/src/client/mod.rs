@@ -521,6 +521,8 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         Command::SendMessage { thread_id, .. }
         | Command::Stop { thread_id }
         | Command::RespondToApproval { thread_id, .. }
+        | Command::RespondToQuestion { thread_id, .. }
+        | Command::DismissQuestion { thread_id, .. }
         | Command::CreateThread { thread_id, .. } => thread_id.clone(),
         Command::AddEnvironment { .. } | Command::RemoveEnvironment { .. } => return,
     };

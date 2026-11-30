@@ -254,6 +254,9 @@ impl Backend for DemoBackend {
             }
             // The demo world has no servers to pair with.
             Command::AddEnvironment { .. } | Command::RemoveEnvironment { .. } => {}
+            // Answers are applied optimistically by the view-model; the scripted agent moves on
+            // without them.
+            Command::RespondToQuestion { .. } | Command::DismissQuestion { .. } => {}
         }
     }
 }
@@ -608,8 +611,60 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
             ItemKind::ToolCall {
                 name: "Bash".into(),
                 summary: "for i in $(seq 50); do cargo test -p t3-git restore; done".into(),
-                status: ToolStatus::Running,
+                status: ToolStatus::Completed,
                 detail: String::new(),
+            },
+        ),
+        item(
+            "f3",
+            ItemKind::Question {
+                request_id: RequestId::new("req-question"),
+                state: QuestionState::Pending,
+                answers: Vec::new(),
+                questions: vec![
+                    Question {
+                        id: "strategy".into(),
+                        header: "Fix strategy".into(),
+                        question: "The race is between the hidden-ref write and the worktree reset. How should I fix it?".into(),
+                        options: vec![
+                            QuestionOption {
+                                label: "Serialize with a lock".into(),
+                                description: "Take a per-repo lock around both steps (small, safe).".into(),
+                                value: Some("lock".into()),
+                            },
+                            QuestionOption {
+                                label: "Make the ref write atomic".into(),
+                                description: "Write to a temp ref and rename it into place.".into(),
+                                value: Some("atomic".into()),
+                            },
+                        ],
+                        multi_select: false,
+                        allow_custom_answer: None,
+                        initial_answer: None,
+                        required: None,
+                    },
+                    Question {
+                        id: "extras".into(),
+                        header: "Extras".into(),
+                        question: "Anything else to include?".into(),
+                        options: vec![
+                            QuestionOption {
+                                label: "Regression test".into(),
+                                description: "Loop the restore test 200 times in CI.".into(),
+                                value: None,
+                            },
+                            QuestionOption {
+                                label: "Changelog entry".into(),
+                                description: String::new(),
+                                value: None,
+                            },
+                        ],
+                        multi_select: true,
+                        allow_custom_answer: None,
+                        initial_answer: None,
+                        required: Some(false),
+                    },
+                ],
             },
         ),
     ];

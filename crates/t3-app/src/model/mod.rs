@@ -7,6 +7,7 @@
 //! to the backend. Nothing in here touches GPUI, so it is unit-tested directly.
 
 pub mod catalog;
+pub mod question;
 mod transcript;
 mod types;
 
@@ -80,6 +81,16 @@ pub enum Command {
     },
     Stop {
         thread_id: ThreadId,
+    },
+    /// Answers to a pending question, keyed by question id.
+    RespondToQuestion {
+        thread_id: ThreadId,
+        request_id: RequestId,
+        answers: Vec<(String, question::Answer)>,
+    },
+    DismissQuestion {
+        thread_id: ThreadId,
+        request_id: RequestId,
     },
     RespondToApproval {
         thread_id: ThreadId,
@@ -159,6 +170,7 @@ pub struct AppState {
     orphan_draft: String,
     empty_transcript: Transcript,
     catalogs: HashMap<EnvironmentId, Catalog>,
+    question_drafts: HashMap<RequestId, HashMap<String, question::DraftAnswer>>,
     /// The last model picked in each project: what its next new thread starts with.
     last_model: HashMap<ProjectId, ModelSelection>,
     /// The user's default model (settings), used when a project has no last pick.
@@ -734,6 +746,152 @@ impl AppState {
         }
         let thread_id = self.selected.clone()?;
         Some(Command::Stop { thread_id })
+    }
+
+    // ---- questions ------------------------------------------------------------------
+
+    /// The first unanswered question in the selected thread.
+    pub fn pending_question(&self) -> Option<&TranscriptItem> {
+        let id = self.selected.as_ref()?;
+        self.transcripts.get(id)?.items().iter().find(|i| {
+            matches!(
+                i.kind,
+                ItemKind::Question {
+                    state: QuestionState::Pending,
+                    ..
+                }
+            )
+        })
+    }
+
+    pub fn question_draft(
+        &self,
+        request: &RequestId,
+        question_id: &str,
+    ) -> Option<&question::DraftAnswer> {
+        self.question_drafts.get(request)?.get(question_id)
+    }
+
+    fn question_of(&self, request: &RequestId, question_id: &str) -> Option<Question> {
+        let transcript = self.transcripts.get(self.selected.as_ref()?)?;
+        transcript.items().iter().find_map(|i| match &i.kind {
+            ItemKind::Question {
+                request_id,
+                questions,
+                state: QuestionState::Pending,
+                ..
+            } if request_id == request => questions.iter().find(|q| q.id == question_id).cloned(),
+            _ => None,
+        })
+    }
+
+    pub fn toggle_question_option(&mut self, request: &RequestId, question_id: &str, value: &str) {
+        let Some(q) = self.question_of(request, question_id) else {
+            return;
+        };
+        let drafts = self.question_drafts.entry(request.clone()).or_default();
+        let next = question::toggle_option(&q, drafts.get(question_id), value);
+        drafts.insert(question_id.to_owned(), next);
+    }
+
+    pub fn set_question_custom(&mut self, request: &RequestId, question_id: &str, text: &str) {
+        let Some(q) = self.question_of(request, question_id) else {
+            return;
+        };
+        let drafts = self.question_drafts.entry(request.clone()).or_default();
+        let next = question::set_custom_answer(&q, drafts.get(question_id), text);
+        drafts.insert(question_id.to_owned(), next);
+    }
+
+    /// Whether every required question has an answer.
+    pub fn question_ready(&self, request: &RequestId) -> bool {
+        self.pending_question_questions(request)
+            .is_some_and(|qs| question::build_answers(&qs, &self.drafts_of(request)).is_some())
+    }
+
+    fn drafts_of(&self, request: &RequestId) -> HashMap<String, question::DraftAnswer> {
+        self.question_drafts
+            .get(request)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn pending_question_questions(&self, request: &RequestId) -> Option<Vec<Question>> {
+        let transcript = self.transcripts.get(self.selected.as_ref()?)?;
+        transcript.items().iter().find_map(|i| match &i.kind {
+            ItemKind::Question {
+                request_id,
+                questions,
+                state: QuestionState::Pending,
+                ..
+            } if request_id == request => Some(questions.clone()),
+            _ => None,
+        })
+    }
+
+    /// Sends the answers (marking the question answered locally). `None` while a required
+    /// question is unanswered.
+    pub fn submit_question(&mut self, request: &RequestId) -> Option<Command> {
+        let thread_id = self.selected.clone()?;
+        let questions = self.pending_question_questions(request)?;
+        let answers = question::build_answers(&questions, &self.drafts_of(request))?;
+        let summary: Vec<(String, String)> = answers
+            .iter()
+            .map(|(id, answer)| {
+                let header = questions
+                    .iter()
+                    .find(|q| &q.id == id)
+                    .map_or(id.clone(), |q| q.header.clone());
+                let text = match answer {
+                    question::Answer::Single(s) => s.clone(),
+                    question::Answer::Multi(list) => list.join(", "),
+                };
+                (header, text)
+            })
+            .collect();
+        self.resolve_question(&thread_id, request, QuestionState::Answered, summary);
+        Some(Command::RespondToQuestion {
+            thread_id,
+            request_id: request.clone(),
+            answers,
+        })
+    }
+
+    pub fn dismiss_question(&mut self, request: &RequestId) -> Option<Command> {
+        let thread_id = self.selected.clone()?;
+        self.pending_question_questions(request)?;
+        self.resolve_question(&thread_id, request, QuestionState::Dismissed, Vec::new());
+        Some(Command::DismissQuestion {
+            thread_id,
+            request_id: request.clone(),
+        })
+    }
+
+    fn resolve_question(
+        &mut self,
+        thread_id: &ThreadId,
+        request: &RequestId,
+        new_state: QuestionState,
+        summary: Vec<(String, String)>,
+    ) {
+        self.question_drafts.remove(request);
+        if let Some(transcript) = self.transcripts.get_mut(thread_id) {
+            let item = transcript
+                .items()
+                .iter()
+                .find(|i| matches!(&i.kind, ItemKind::Question { request_id, .. } if request_id == request))
+                .map(|i| i.id.clone());
+            if let Some(item) = item {
+                transcript.update_kind(&item, |kind| {
+                    if let ItemKind::Question { state, answers, .. } = kind {
+                        *state = new_state;
+                        *answers = summary;
+                    }
+                    true
+                });
+            }
+        }
+        self.sync_pending_approval(thread_id);
     }
 
     // ---- approvals -----------------------------------------------------------------

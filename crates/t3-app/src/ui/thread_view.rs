@@ -8,8 +8,8 @@ use gpui_kit::*;
 use super::Workspace;
 use super::sidebar::TITLEBAR_HEIGHT;
 use crate::model::{
-    ApprovalDecision, ApprovalState, ItemKind, PlanStepStatus, ThreadStatus, ToolStatus,
-    TranscriptItem,
+    ApprovalDecision, ApprovalState, ItemKind, PlanStepStatus, QuestionState, ThreadStatus,
+    ToolStatus, TranscriptItem,
 };
 use crate::theme::{ActiveTokens as _, Tokens};
 
@@ -317,6 +317,52 @@ impl Workspace {
                     )
                     .child(div().truncate().child(summary.clone()))
                     .child(div().text_xs().text_color(color).child(label))
+                    .into_any_element()
+            }
+            ItemKind::Question {
+                questions,
+                state,
+                answers,
+                ..
+            } => {
+                let (label, color) = match state {
+                    QuestionState::Pending => {
+                        ("Waiting for your answer", tokens.warning_foreground)
+                    }
+                    QuestionState::Answered => ("Answered", tokens.success_foreground),
+                    QuestionState::Dismissed => ("Dismissed", tokens.muted_foreground),
+                };
+                let title = questions
+                    .first()
+                    .map_or(String::new(), |q| q.question.clone());
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_sm()
+                            .text_color(tokens.muted_foreground)
+                            .child(Icon::new(IconName::CircleAlert).xsmall().text_color(color))
+                            .child(div().truncate().child(title))
+                            .child(div().text_xs().text_color(color).child(label)),
+                    )
+                    .children(answers.iter().map(|(header, answer)| {
+                        div().pl_6().text_sm().child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_color(tokens.muted_foreground)
+                                        .child(format!("{header}:")),
+                                )
+                                .child(answer.clone()),
+                        )
+                    }))
                     .into_any_element()
             }
             ItemKind::Plan { steps } => div()

@@ -5,6 +5,7 @@
 mod composer;
 mod environment_dialog;
 mod palette;
+mod question_card;
 mod sidebar;
 mod terminal_dock;
 pub mod terminal_pane;
@@ -14,12 +15,12 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use chrono::Utc;
-use gpui_kit::component::input::{InputEvent, TextareaState};
+use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::backend::Backend;
-use crate::model::{AppState, Command, ProjectId, ThreadId, TranscriptChange, Update};
+use crate::model::{AppState, Command, ProjectId, RequestId, ThreadId, TranscriptChange, Update};
 use crate::theme::ActiveTokens as _;
 use environment_dialog::AddEnvironmentDialog;
 use terminal_dock::ThreadTerminals;
@@ -86,6 +87,7 @@ pub struct Workspace {
     resizing_sidebar: bool,
     resizing_terminal: bool,
     terminals: HashMap<ThreadId, ThreadTerminals>,
+    question_inputs: HashMap<(RequestId, String), Entity<InputState>>,
     terminal_height: Pixels,
     terminal_command: Option<(String, Vec<String>)>,
     palette_open: bool,
@@ -143,6 +145,7 @@ impl Workspace {
             resizing_sidebar: false,
             resizing_terminal: false,
             terminals: HashMap::new(),
+            question_inputs: HashMap::new(),
             terminal_height: terminal_dock::default_height(),
             terminal_command: None,
             palette_open: false,

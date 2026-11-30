@@ -4,6 +4,8 @@
 
 use chrono::{DateTime, Utc};
 
+pub use super::question::{Question, QuestionOption};
+
 macro_rules! string_id {
     ($($(#[$doc:meta])* $name:ident),* $(,)?) => {$(
         $(#[$doc])*
@@ -276,6 +278,14 @@ pub enum ApprovalState {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuestionState {
+    Pending,
+    Answered,
+    /// Cancelled, expired or dismissed without an answer.
+    Dismissed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlanStepStatus {
     Pending,
     InProgress,
@@ -309,6 +319,14 @@ pub enum ItemKind {
         detail: String,
         state: ApprovalState,
     },
+    /// The agent asks the user one or more questions (`user_input_request`).
+    Question {
+        request_id: RequestId,
+        questions: Vec<Question>,
+        state: QuestionState,
+        /// `(question header, answer)` once answered.
+        answers: Vec<(String, String)>,
+    },
     Plan {
         steps: Vec<PlanStep>,
     },
@@ -325,6 +343,18 @@ pub struct TranscriptItem {
 }
 
 impl TranscriptItem {
+    /// An approval or a question the agent is waiting on.
+    pub fn is_awaiting_user(&self) -> bool {
+        self.is_pending_approval()
+            || matches!(
+                self.kind,
+                ItemKind::Question {
+                    state: QuestionState::Pending,
+                    ..
+                }
+            )
+    }
+
     pub fn is_pending_approval(&self) -> bool {
         matches!(
             self.kind,

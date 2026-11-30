@@ -759,3 +759,98 @@ fn a_new_thread_starts_with_the_projects_last_pick_then_the_default_model() {
     };
     assert_eq!(model.model, "gpt-5.5-codex");
 }
+
+fn question_item(id: &str, request: &str) -> TranscriptItem {
+    use super::question::{Question, QuestionOption};
+    let option = |label: &str| QuestionOption {
+        label: label.into(),
+        description: String::new(),
+        value: None,
+    };
+    let question = |id: &str, required: Option<bool>| Question {
+        id: id.into(),
+        header: id.to_uppercase(),
+        question: format!("{id}?"),
+        options: vec![option("yes"), option("no")],
+        multi_select: false,
+        allow_custom_answer: None,
+        initial_answer: None,
+        required,
+    };
+    item(
+        id,
+        ItemKind::Question {
+            request_id: RequestId::new(request),
+            questions: vec![question("a", None), question("b", Some(false))],
+            state: QuestionState::Pending,
+            answers: Vec::new(),
+        },
+    )
+}
+
+#[test]
+fn a_pending_question_makes_the_thread_waiting_until_answered_then_sends_the_answers() {
+    let mut s = state();
+    s.select(&ThreadId::new("a1"));
+    s.apply(Update::TranscriptLoaded {
+        thread_id: ThreadId::new("a1"),
+        items: vec![question_item("q", "req")],
+    });
+    let req = RequestId::new("req");
+    assert_eq!(
+        s.thread_status(&ThreadId::new("a1")),
+        Some(ThreadStatus::Waiting)
+    );
+    assert!(s.pending_question().is_some());
+    assert!(
+        s.pending_approval().is_none(),
+        "a question is not an approval"
+    );
+
+    // Required question `a` blocks the submit; optional `b` doesn't.
+    assert!(!s.question_ready(&req));
+    assert_eq!(s.submit_question(&req), None);
+    s.toggle_question_option(&req, "a", "no");
+    assert!(s.question_ready(&req));
+
+    let Some(Command::RespondToQuestion {
+        thread_id, answers, ..
+    }) = s.submit_question(&req)
+    else {
+        panic!("expected answers");
+    };
+    assert_eq!(thread_id, ThreadId::new("a1"));
+    assert_eq!(
+        answers,
+        vec![("a".to_owned(), question::Answer::Single("no".into()))]
+    );
+    // Optimistically resolved: no longer waiting, summary kept in the transcript.
+    assert_eq!(
+        s.thread_status(&ThreadId::new("a1")),
+        Some(ThreadStatus::Idle)
+    );
+    let ItemKind::Question { state, answers, .. } =
+        &s.transcript(&ThreadId::new("a1")).items()[0].kind
+    else {
+        panic!()
+    };
+    assert_eq!(*state, QuestionState::Answered);
+    assert_eq!(answers, &vec![("A".to_owned(), "no".to_owned())]);
+}
+
+#[test]
+fn dismissing_a_question_resolves_it_without_answers() {
+    let mut s = state();
+    s.select(&ThreadId::new("a1"));
+    s.apply(Update::TranscriptLoaded {
+        thread_id: ThreadId::new("a1"),
+        items: vec![question_item("q", "req")],
+    });
+    let req = RequestId::new("req");
+    assert!(matches!(
+        s.dismiss_question(&req),
+        Some(Command::DismissQuestion { .. })
+    ));
+    assert!(s.pending_question().is_none());
+    assert_eq!(s.dismiss_question(&req), None, "only once");
+}

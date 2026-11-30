@@ -77,7 +77,8 @@ impl Transcript {
         edit(&mut self.items[ix].kind).then_some(TranscriptChange::Updated(ix))
     }
 
+    /// Whether the agent waits on the user (an approval or a question).
     pub fn has_pending_approval(&self) -> bool {
-        self.items.iter().any(TranscriptItem::is_pending_approval)
+        self.items.iter().any(TranscriptItem::is_awaiting_user)
     }
 }
