@@ -1,4 +1,5 @@
-//! The `t3r-server` command line: `serve` and `auth pairing create`.
+//! The `t3r-server` command line: `serve`, `auth pairing create` and `environment …` (links to
+//! other environments).
 
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::path::{Path, PathBuf};
@@ -7,10 +8,12 @@ use std::time::Duration;
 use anyhow::Context;
 use clap::{Args, Parser, Subcommand};
 use t3_protocol::auth::{AuthScope, build_pairing_app_link, build_pairing_url};
+use t3_protocol::peer::{McpClientAccess, PairingPurpose, PeerLinkCreateInput};
 use t3_protocol::time::Timestamp;
 use url::Url;
 
 use crate::auth::{PairingOptions, issue_pairing_credential};
+use crate::peer::PeerLinks;
 use crate::{App, DEFAULT_PORT, ServerOptions, default_home, environment, runtime_state};
 
 #[derive(Parser)]
@@ -36,6 +39,62 @@ enum Command {
         #[command(subcommand)]
         command: AuthCommand,
     },
+    /// Link other T3 environments, so agents here can work there, or there can work here.
+    Environment {
+        #[command(subcommand)]
+        command: EnvironmentCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum EnvironmentCommand {
+    /// Mint a one-time code that lets another environment link to this one.
+    LinkCode(LinkCodeArgs),
+    /// Link another environment with a link code (`link-code` there, or `t3 pair`).
+    Link(LinkArgs),
+    /// List linked environments and whether each answers now.
+    List,
+    /// Forget a linked environment, and end its session there when it answers.
+    Unlink {
+        /// The linked environment's id (see `list`).
+        environment_id: String,
+    },
+}
+
+#[derive(Args)]
+struct LinkCodeArgs {
+    /// What the environment that links may do here.
+    #[arg(long, default_value = "approval-required")]
+    access: String,
+    /// Label for the code.
+    #[arg(long)]
+    label: Option<String>,
+    /// Address the other environment should use, e.g. http://100.64.0.5:3774. Default: this
+    /// machine's address.
+    #[arg(long)]
+    base_url: Option<Url>,
+    /// Minutes until the code expires.
+    #[arg(long, default_value_t = 5)]
+    ttl_minutes: u64,
+}
+
+#[derive(Args)]
+struct LinkArgs {
+    /// Where the other environment answers (https, Tailscale, LAN or loopback).
+    url: Option<String>,
+    /// A code from the other environment.
+    #[arg(long)]
+    pairing_code: Option<String>,
+    /// What agents here may do there.
+    #[arg(long, default_value = "approval-required")]
+    access: String,
+    /// Another address for the same environment, tried after the first.
+    #[arg(long = "url")]
+    alternate_urls: Vec<String>,
+    /// Link several: a file with one `<url> <pairing-code>` per line, or `-` for stdin.
+    /// Environments already linked are left as they are.
+    #[arg(long)]
+    from: Option<String>,
 }
 
 #[derive(Args)]
@@ -95,6 +154,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             print!("{}", pairing_create(&home, args)?);
             Ok(())
         }
+        Command::Environment { command } => environment(&home, command).await,
     }
 }
 
@@ -265,4 +325,142 @@ fn render_qr(value: &str) -> anyhow::Result<String> {
         rows.push(row);
     }
     Ok(rows.join("\n") + "\n")
+}
+
+fn parse_access(access: &str) -> anyhow::Result<McpClientAccess> {
+    McpClientAccess::parse(access).with_context(|| {
+        format!(
+            "unknown access {access:?}; use one of: {}",
+            McpClientAccess::ALL.map(McpClientAccess::as_str).join(", ")
+        )
+    })
+}
+
+async fn environment(home: &Path, command: EnvironmentCommand) -> anyhow::Result<()> {
+    match command {
+        EnvironmentCommand::LinkCode(args) => {
+            print!("{}", link_code(home, args)?);
+            Ok(())
+        }
+        EnvironmentCommand::Link(args) => link(home, args).await,
+        EnvironmentCommand::List => {
+            let links = PeerLinks::open_in_home(home)?.list().await?;
+            if links.is_empty() {
+                println!("No linked environments.");
+            }
+            for summary in links {
+                println!(
+                    "{}  {}  {:?}  {}  expires {}{}",
+                    summary.link.environment_id,
+                    summary.link.label,
+                    summary.status,
+                    summary.link.access.as_str(),
+                    summary.link.expires_at,
+                    summary
+                        .link
+                        .last_error
+                        .map(|e| format!("  last error: {e}"))
+                        .unwrap_or_default(),
+                );
+            }
+            Ok(())
+        }
+        EnvironmentCommand::Unlink { environment_id } => {
+            let result = PeerLinks::open_in_home(home)?.unlink(&environment_id).await?;
+            println!(
+                "{}",
+                match (result.removed, result.ended_there) {
+                    (false, _) => "That environment is not linked.",
+                    (true, Some(true)) => "Forgotten here, and its session there is ended.",
+                    (true, _) => "Forgotten here. Its session there was not reached; it expires on its own.",
+                }
+            );
+            Ok(())
+        }
+    }
+}
+
+fn link_code(home: &Path, args: LinkCodeArgs) -> anyhow::Result<String> {
+    let access = parse_access(&args.access)?;
+    let (base_url, note) = match args.base_url {
+        Some(url) => (url, None),
+        None => resolve_base_url(home),
+    };
+    let credential = issue_pairing_credential(
+        home,
+        PairingOptions {
+            label: args.label,
+            ttl: Some(Duration::from_secs(args.ttl_minutes * 60)),
+            access: Some(access),
+            purpose: Some(PairingPurpose::PeerLink),
+            ..PairingOptions::default()
+        },
+    )?;
+    let origin = base_url.origin().ascii_serialization();
+    let mut out = format!(
+        "Link code for {} at {} access: {}\nExpires: {}\n\nOn the other environment:\n  t3r-server environment link {origin} --pairing-code {} --access <what its agents may do here>\n  t3 environment link {origin} --pairing-code {}\nIt then lists under Authorized clients here, where it can be revoked.\n",
+        environment::default_label(),
+        access.as_str(),
+        credential.credential,
+        Timestamp::from(credential.expires_at),
+        credential.credential,
+        credential.credential,
+    );
+    if let Some(note) = note {
+        out.push_str(&format!("\nNote: {note}\n"));
+    }
+    Ok(out)
+}
+
+async fn link(home: &Path, args: LinkArgs) -> anyhow::Result<()> {
+    let access = parse_access(&args.access)?;
+    let links = PeerLinks::open_in_home(home)?;
+    let mut targets: Vec<(String, String)> = Vec::new();
+    if let Some(from) = &args.from {
+        let text = if from == "-" {
+            std::io::read_to_string(std::io::stdin())?
+        } else {
+            std::fs::read_to_string(from).with_context(|| format!("reading {from}"))?
+        };
+        for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+            let (url, code) = line
+                .split_once(char::is_whitespace)
+                .with_context(|| format!("expected `<url> <pairing-code>`, got {line:?}"))?;
+            targets.push((url.to_owned(), code.trim().to_owned()));
+        }
+    } else {
+        let url = args.url.clone().context("give the environment's address")?;
+        let code = args
+            .pairing_code
+            .clone()
+            .context("give a code from the other environment with --pairing-code")?;
+        targets.push((url, code));
+    }
+    let mut failed = false;
+    for (url, pairing_code) in targets {
+        let input = PeerLinkCreateInput {
+            url,
+            alternate_urls: (!args.alternate_urls.is_empty()).then(|| args.alternate_urls.clone()),
+            pairing_code,
+            access,
+            expected_environment_id: None,
+            expected_label: None,
+        };
+        // With a batch, a machine already linked keeps its link and its code stays unused.
+        match links.link_with(&input, args.from.is_some()).await {
+            Ok((link, already)) => println!(
+                "{} {} ({}) with {} access.",
+                if already { "Already linked to" } else { "Linked to" },
+                link.label,
+                link.environment_id,
+                link.access.as_str()
+            ),
+            Err(error) => {
+                failed = true;
+                eprintln!("{}: {}", input.url, error.message);
+            }
+        }
+    }
+    anyhow::ensure!(!failed, "some links failed");
+    Ok(())
 }

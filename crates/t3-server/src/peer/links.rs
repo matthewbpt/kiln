@@ -138,6 +138,19 @@ impl PeerLinks {
         }
     }
 
+    /// Links of the environment in `home`, for the command line: no server needs to run.
+    pub fn open_in_home(home: &std::path::Path) -> Result<PeerLinks, PeerLinkError> {
+        let environment_id = crate::environment::load_or_create_environment_id(home).map_err(|e| {
+            PeerLinkError::new(PeerLinkFailure::Storage, format!("Could not read the environment id: {e}"))
+        })?;
+        Ok(PeerLinks::new(
+            LinkStore::open(home)?,
+            Arc::new(AtomicBool::new(true)),
+            environment_id,
+            crate::environment::default_label(),
+        ))
+    }
+
     pub(crate) fn http(&self) -> &reqwest::Client {
         &self.http
     }

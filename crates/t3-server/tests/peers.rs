@@ -1,0 +1,461 @@
+//! Two real servers: A links to B with a link code, then A's agent works on B through
+//! `environmentId` — forwarded with the agent's modes, fenced by the link's access.
+
+mod support;
+
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use support::fake_provider::*;
+use support::rpc::Rpc;
+use support::{Harness, init_repo};
+use t3_protocol::peer::{McpClientAccess, PairingPurpose};
+use t3_server::auth::{PairingOptions, issue_pairing_credential};
+
+struct Mcp {
+    http: reqwest::Client,
+    endpoint: String,
+    authorization: String,
+    session: String,
+    next: u64,
+}
+
+impl Mcp {
+    async fn connect(endpoint: &str, authorization: &str) -> Mcp {
+        let http = reqwest::Client::new();
+        let response = http
+            .post(endpoint)
+            .header("authorization", authorization)
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                "protocolVersion": "2025-06-18", "capabilities": {},
+                "clientInfo": {"name": "agent", "version": "1"}}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let session = response.headers()["mcp-session-id"].to_str().unwrap().to_owned();
+        Mcp { http, endpoint: endpoint.to_owned(), authorization: authorization.to_owned(), session, next: 2 }
+    }
+
+    async fn tool(&mut self, name: &str, arguments: Value) -> Result<Value, Value> {
+        self.next += 1;
+        let response: Value = self
+            .http
+            .post(&self.endpoint)
+            .header("authorization", &self.authorization)
+            .header("mcp-session-id", &self.session)
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .json(&json!({"jsonrpc": "2.0", "id": self.next, "method": "tools/call",
+                          "params": {"name": name, "arguments": arguments}}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let result = &response["result"];
+        assert!(result.is_object(), "{response}");
+        if result["isError"] == true {
+            Err(serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap())
+        } else {
+            Ok(result["structuredContent"].clone())
+        }
+    }
+}
+
+/// An environment with one project, a scripted provider and a connected client.
+struct Env {
+    harness: Harness,
+    fake: FakeProvider,
+    rpc: Rpc,
+    _repo: tempfile::TempDir,
+}
+
+impl Env {
+    async fn start(project: &str) -> Env {
+        let fake = FakeProvider::new();
+        let harness = Harness::start_fake(&fake).await;
+        let repo = init_repo();
+        let mut rpc = harness.rpc().await;
+        rpc.ok(
+            "projects.mutate",
+            json!({"type": "project.create", "commandId": format!("p-{project}"), "projectId": project,
+                   "title": project, "workspaceRoot": repo.path().display().to_string()}),
+        )
+        .await;
+        Env { harness, fake, rpc, _repo: repo }
+    }
+
+    /// A link code for `access`, minted the way `t3r-server environment link-code` does.
+    fn link_code(&self, access: McpClientAccess) -> String {
+        issue_pairing_credential(
+            self.harness.home.path(),
+            PairingOptions {
+                access: Some(access),
+                purpose: Some(PairingPurpose::PeerLink),
+                ..PairingOptions::default()
+            },
+        )
+        .unwrap()
+        .credential
+    }
+
+    /// Starts a thread at `mode` with the scripted provider and connects as the agent in it.
+    async fn agent(&mut self, project: &str, mode: &str) -> Mcp {
+        let opened_before = self.fake.opened().len();
+        self.fake.script(|ctx| reply(ctx, "ok"));
+        self.rpc
+            .ok(
+                "orchestration.launchThread",
+                json!({"commandId": format!("agent-{mode}-{opened_before}"), "projectId": project, "title": "Agent",
+                       "modelSelection": {"instanceId": "claudeAgent", "model": "fake-model"},
+                       "runtimeMode": mode, "interactionMode": "default",
+                       "workspaceStrategy": {"type": "root"},
+                       "initialMessage": {"text": "go", "attachments": []}}),
+            )
+            .await;
+        for _ in 0..100 {
+            if self.fake.opened().len() > opened_before {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let config = self.fake.opened()[opened_before].mcp.clone().expect("MCP is injected");
+        Mcp::connect(&config.endpoint, &config.authorization_header).await
+    }
+
+    async fn thread(&mut self, id: &str) -> Value {
+        self.rpc
+            .ok("orchestration.getThreadProjection", json!({"threadId": id}))
+            .await["thread"]
+            .clone()
+    }
+}
+
+async fn link(a: &mut Env, b: &Env, access: McpClientAccess) -> Value {
+    a.rpc
+        .ok(
+            "peerLinks.link",
+            json!({"url": b.harness.base, "pairingCode": b.link_code(access), "access": access}),
+        )
+        .await
+}
+
+#[tokio::test]
+async fn an_agent_in_a_links_environment_works_on_the_other_within_the_links_access() {
+    let mut a = Env::start("project-a").await;
+    let mut b = Env::start("project-b").await;
+    let mut agent = a.agent("project-a", "full-access").await;
+
+    // Before linking, nothing is listed and the other machine is unknown.
+    let links = agent.tool("t3_environment_links", json!({})).await.unwrap();
+    assert_eq!(links["links"], json!([]));
+    let b_id = b.harness.base.clone();
+    let unknown = agent
+        .tool("t3_project_list", json!({"environmentId": "nope"}))
+        .await
+        .unwrap_err();
+    assert_eq!(unknown["code"], "invalid_request");
+    assert_eq!(
+        unknown["message"],
+        "This environment is not linked to nope. t3_environment_links lists the linked ones."
+    );
+
+    // Linking: A signs in to B with a link code. The result is the stored link.
+    let linked = link(&mut a, &b, McpClientAccess::Auto).await;
+    let b_env = linked["environmentId"].as_str().unwrap().to_owned();
+    assert_eq!(linked["access"], "auto");
+    assert_eq!(linked["urls"], json!([b_id]));
+    let link_names = a.rpc.ok("peerLinks.names", json!({})).await;
+    assert_eq!(link_names["links"][0]["environmentId"], b_env);
+
+    let links = agent.tool("t3_environment_links", json!({})).await.unwrap();
+    assert_eq!(links["links"][0]["environmentId"], b_env);
+    assert_eq!(links["links"][0]["status"], "reachable");
+    assert_eq!(links["links"][0]["access"], "auto");
+    assert_eq!(links["links"][0]["lastError"], Value::Null);
+
+    // A read, forwarded.
+    let projects = agent
+        .tool("t3_project_list", json!({"environmentId": b_env}))
+        .await
+        .unwrap();
+    assert_eq!(projects["projects"][0]["id"], "project-b");
+
+    // A launch, forwarded: B runs it at the link's access, though the agent here is full-access,
+    // and stamps it with the link.
+    b.fake.script(|ctx| reply(ctx, "remote reply"));
+    let launched = agent
+        .tool(
+            "t3_thread_launch",
+            json!({"environmentId": b_env, "projectId": "project-b", "title": "Remote",
+                   "message": "do it", "clientRequestId": "k1"}),
+        )
+        .await
+        .unwrap();
+    let remote = launched["threadId"].as_str().unwrap().to_owned();
+    let thread = b.thread(&remote).await;
+    assert_eq!(thread["runtimeMode"], "auto", "the link's access caps the agent's");
+    assert_eq!(thread["creationSource"], "mcp");
+    assert_eq!(thread["linkOrigin"]["access"], "auto");
+    assert!(
+        thread["linkOrigin"]["label"].as_str().unwrap().starts_with("T3 Code · "),
+        "{thread}"
+    );
+    // The retry key travels namespaced, so the same call is the same launch.
+    let again = agent
+        .tool(
+            "t3_thread_launch",
+            json!({"environmentId": b_env, "projectId": "project-b", "title": "Remote",
+                   "message": "do it", "clientRequestId": "k1"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(again["threadId"], remote);
+
+    let waited = agent
+        .tool("t3_thread_wait", json!({"environmentId": b_env, "threadId": remote, "timeoutMs": 10000}))
+        .await
+        .unwrap();
+    assert_eq!(waited["status"], "completed");
+    // It may keep working on what it started.
+    b.fake.script(|ctx| reply(ctx, "again"));
+    let sent = agent
+        .tool("t3_thread_send", json!({"environmentId": b_env, "threadId": remote, "message": "more"}))
+        .await
+        .unwrap();
+    assert_eq!(sent["delivery"], "started");
+
+    // The agent's own modes narrow the call: an approval-required agent launches there at
+    // approval-required, below the link's auto.
+    let mut careful = a.agent("project-a", "approval-required").await;
+    b.fake.script(|ctx| reply(ctx, "careful"));
+    let launched = careful
+        .tool(
+            "t3_thread_launch",
+            json!({"environmentId": b_env, "projectId": "project-b", "title": "Careful", "message": "x"}),
+        )
+        .await
+        .unwrap();
+    let thread = b.thread(launched["threadId"].as_str().unwrap()).await;
+    assert_eq!(thread["runtimeMode"], "approval-required");
+
+    // It cannot ask for more than the link allows.
+    let refused = agent
+        .tool(
+            "t3_thread_launch",
+            json!({"environmentId": b_env, "projectId": "project-b", "title": "Too much",
+                   "runtimeMode": "full-access"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused["code"], "runtime_mode_escalation_denied");
+
+    // The link is fenced: the user's own thread on B is out of reach.
+    b.rpc
+        .ok(
+            "orchestration.dispatchCommand",
+            json!({"type": "thread.create", "createdBy": "user", "creationSource": "mobile",
+                   "commandId": "own", "threadId": "own-thread", "projectId": "project-b", "title": "Mine",
+                   "modelSelection": {"instanceId": "claudeAgent", "model": "fake-model"},
+                   "runtimeMode": "approval-required", "interactionMode": "default",
+                   "branch": null, "worktreePath": null}),
+        )
+        .await;
+    let fenced = agent
+        .tool("t3_thread_send", json!({"environmentId": b_env, "threadId": "own-thread", "message": "hi"}))
+        .await
+        .unwrap_err();
+    assert_eq!(fenced["code"], "capability_denied");
+    assert!(
+        fenced["message"]
+            .as_str()
+            .unwrap()
+            .contains("it may change only threads that link started."),
+        "{fenced}"
+    );
+
+    // Unlinking forgets it here and ends its session there.
+    let token_file = std::fs::read_dir(a.harness.home.path().join("secrets"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let token = std::fs::read_to_string(&token_file).unwrap();
+    let b_mcp = |token: String| {
+        let url = b.harness.url("/mcp");
+        async move {
+            reqwest::Client::new()
+                .post(url)
+                .bearer_auth(token)
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream")
+                .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                    "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        }
+    };
+    assert_eq!(b_mcp(token.clone()).await, 200);
+    let unlinked = agent
+        .tool("t3_environment_unlink", json!({"environmentId": b_env}))
+        .await
+        .unwrap();
+    assert_eq!(unlinked, json!({"environmentId": b_env, "removed": true, "endedThere": true}));
+    assert_eq!(b_mcp(token).await, 401, "the session ended there");
+    assert!(!token_file.exists(), "and its token is gone here");
+    let after = agent
+        .tool("t3_project_list", json!({"environmentId": b_env}))
+        .await
+        .unwrap_err();
+    assert_eq!(after["code"], "invalid_request");
+    let again = agent
+        .tool("t3_environment_unlink", json!({"environmentId": b_env}))
+        .await
+        .unwrap();
+    assert_eq!(again["removed"], false);
+}
+
+#[tokio::test]
+async fn a_full_access_link_is_not_fenced() {
+    let mut a = Env::start("project-a").await;
+    let mut b = Env::start("project-b").await;
+    let mut agent = a.agent("project-a", "full-access").await;
+    let linked = link(&mut a, &b, McpClientAccess::FullAccess).await;
+    let b_env = linked["environmentId"].as_str().unwrap().to_owned();
+    b.rpc
+        .ok(
+            "orchestration.dispatchCommand",
+            json!({"type": "thread.create", "createdBy": "user", "creationSource": "mobile",
+                   "commandId": "own", "threadId": "own-thread", "projectId": "project-b", "title": "Mine",
+                   "modelSelection": {"instanceId": "claudeAgent", "model": "fake-model"},
+                   "runtimeMode": "full-access", "interactionMode": "default",
+                   "branch": null, "worktreePath": null}),
+        )
+        .await;
+    b.fake.script(|ctx| reply(ctx, "hello"));
+    let sent = agent
+        .tool("t3_thread_send", json!({"environmentId": b_env, "threadId": "own-thread", "message": "hi"}))
+        .await
+        .unwrap();
+    assert_eq!(sent["delivery"], "started");
+}
+
+#[tokio::test]
+async fn a_read_only_link_reads_and_changes_nothing() {
+    let mut a = Env::start("project-a").await;
+    let b = Env::start("project-b").await;
+    let mut agent = a.agent("project-a", "full-access").await;
+    let linked = link(&mut a, &b, McpClientAccess::ReadOnly).await;
+    let b_env = linked["environmentId"].as_str().unwrap().to_owned();
+    let projects = agent
+        .tool("t3_project_list", json!({"environmentId": b_env}))
+        .await
+        .unwrap();
+    assert_eq!(projects["projects"][0]["id"], "project-b");
+    let refused = agent
+        .tool("t3_thread_launch", json!({"environmentId": b_env, "projectId": "project-b", "title": "x"}))
+        .await
+        .unwrap_err();
+    assert_eq!(refused["code"], "capability_denied");
+    assert_eq!(
+        refused["message"],
+        "This tool changes the environment, and this MCP client was approved for read-only access."
+    );
+}
+
+#[tokio::test]
+async fn linking_fails_in_words_the_user_can_act_on() {
+    let mut a = Env::start("project-a").await;
+    let b = Env::start("project-b").await;
+    let bad = a
+        .rpc
+        .call(
+            "peerLinks.link",
+            json!({"url": b.harness.base, "pairingCode": "NOPE", "access": "auto"}),
+        )
+        .await
+        .unwrap_err();
+    let error = &bad["cause"][0]["error"];
+    assert_eq!(error["_tag"], "PeerLinkError");
+    assert_eq!(error["reason"], "pairing_rejected");
+    assert_eq!(error["message"], "That pairing code is unknown, expired, or already used.");
+
+    // This environment cannot link to itself.
+    let own = a
+        .rpc
+        .call(
+            "peerLinks.link",
+            json!({"url": a.harness.base, "pairingCode": a.link_code(McpClientAccess::Auto), "access": "auto"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(own["cause"][0]["error"]["reason"], "self");
+    assert_eq!(own["cause"][0]["error"]["message"], "That address is this environment.");
+
+    // Nothing answers there.
+    let nowhere = a
+        .rpc
+        .call(
+            "peerLinks.link",
+            json!({"url": "http://127.0.0.1:9", "pairingCode": "X", "access": "auto"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(nowhere["cause"][0]["error"]["reason"], "unreachable");
+
+    // Plain http to another machine would expose the code.
+    let plain = a
+        .rpc
+        .call(
+            "peerLinks.link",
+            json!({"url": "http://192.168.1.50:3774", "pairingCode": "X", "access": "auto"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        plain["cause"][0]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("is plain http")
+    );
+    assert_eq!(a.rpc.ok("peerLinks.list", json!({})).await["links"], json!([]));
+}
+
+#[tokio::test]
+async fn links_list_with_their_status_and_link_codes_are_single_use() {
+    let mut a = Env::start("project-a").await;
+    let b = Env::start("project-b").await;
+    let linked = link(&mut a, &b, McpClientAccess::Auto).await;
+    let listed = a.rpc.ok("peerLinks.list", json!({})).await;
+    assert_eq!(listed["links"][0]["status"], "reachable");
+    assert_eq!(listed["links"][0]["environmentId"], linked["environmentId"]);
+
+    // A link code is single-use.
+    let code = b.link_code(McpClientAccess::Auto);
+    let first = a
+        .rpc
+        .call("peerLinks.link", json!({"url": b.harness.base, "pairingCode": code, "access": "auto"}))
+        .await;
+    assert!(first.is_ok());
+    let second = a
+        .rpc
+        .call("peerLinks.link", json!({"url": b.harness.base, "pairingCode": code, "access": "auto"}))
+        .await
+        .unwrap_err();
+    assert_eq!(second["cause"][0]["error"]["reason"], "pairing_rejected");
+
+    // Links are managed with `access:write`; names only need thread read access.
+    let removed = a
+        .rpc
+        .ok("peerLinks.unlink", json!({"environmentId": linked["environmentId"]}))
+        .await;
+    assert_eq!(removed, json!({"removed": true, "endedThere": true}));
+}
