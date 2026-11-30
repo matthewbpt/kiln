@@ -49,6 +49,7 @@ pub(crate) fn router(routes: ClientPairingRoutes) -> Router {
 struct Request {
     #[serde(default)]
     scopes: Vec<AuthScope>,
+    #[serde(default)]
     client_label: String,
     #[serde(default)]
     link: Option<RequestedLink>,
@@ -77,14 +78,14 @@ async fn issue(
     if !routes.enabled.get() {
         return thread_routes::refusal(StatusCode::FORBIDDEN, "linked_environments_off");
     }
-    let Ok(request) = serde_json::from_slice::<Request>(&body) else {
-        return thread_routes::refusal(StatusCode::BAD_REQUEST, "invalid_request");
-    };
     // A full-access link's agents already run as this machine's user and could mint a pairing
     // themselves, so this adds no power. Any lower link would gain more than it holds.
     if client.access != McpClientAccess::FullAccess {
         return thread_routes::refusal(StatusCode::FORBIDDEN, "not_a_full_access_link");
     }
+    let Ok(request) = serde_json::from_slice::<Request>(&body) else {
+        return thread_routes::refusal(StatusCode::BAD_REQUEST, "invalid_request");
+    };
     let via = client
         .label
         .strip_prefix(LINK_CLIENT_NAME_PREFIX)

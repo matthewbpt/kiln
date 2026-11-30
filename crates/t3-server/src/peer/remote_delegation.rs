@@ -396,7 +396,6 @@ impl RemoteDelegation {
         task: &Subagent,
         reason: Option<String>,
     ) -> Result<(), McpFailure> {
-        self.enabled()?;
         let remote = RemoteTaskChild::of(task)
             .ok_or_else(|| McpFailure::invalid_request("The task is not remote."))?;
         let dispose: t3_protocol::orchestration::Command = serde_json::from_value(json!({
@@ -414,15 +413,20 @@ impl RemoteDelegation {
         if let Some(reason) = &reason {
             arguments["reason"] = json!(reason);
         }
-        if let Err(failure) = self
-            .call(
-                caller,
-                "t3_thread_interrupt",
-                remote.environment_id.as_str(),
-                arguments,
-            )
-            .await
-        {
+        // With Linked environments off the stop cannot be sent; the task still ends here.
+        let stopped = match self.enabled() {
+            Ok(()) => {
+                self.call(
+                    caller,
+                    "t3_thread_interrupt",
+                    remote.environment_id.as_str(),
+                    arguments,
+                )
+                .await
+            }
+            Err(failure) => Err(failure),
+        };
+        if let Err(failure) = stopped {
             // The task still ends here; a stop that did not arrive is not retried (see module docs).
             tracing::warn!(task = %task.id, ?failure, "could not stop the thread of a cancelled task");
         }
@@ -697,7 +701,7 @@ enum Step {
 /// child's result has, built from the stored task alone).
 pub(crate) fn task_json(task: &Subagent, remote: &RemoteTaskChild, link: &str) -> Value {
     let status = crate::mcp_api::status_name(task.status);
-    let terminal = terminal(&status).is_some();
+    let is_terminal = terminal(&status).is_some();
     let status = match status.as_str() {
         "pending" => "queued".to_owned(),
         "idle" => "waiting".to_owned(),
@@ -715,10 +719,10 @@ pub(crate) fn task_json(task: &Subagent, remote: &RemoteTaskChild, link: &str) -
         "childRunId": remote.run_id,
         "childNodeId": task.id,
         "status": status,
-        "workState": if terminal { "result_available" } else { "working" },
+        "workState": if is_terminal { "result_available" } else { "working" },
         "hasPendingChildRuns": false,
         "latestTerminalRunId": null,
-        "latestTerminalStatus": if terminal { json!(status) } else { Value::Null },
+        "latestTerminalStatus": if is_terminal { json!(status) } else { Value::Null },
         "latestTerminalSummary": task.result,
         "latestTerminalResultContextTransferId": null,
         "providerInstanceId": task.provider_instance_id,
@@ -732,7 +736,7 @@ pub(crate) fn task_json(task: &Subagent, remote: &RemoteTaskChild, link: &str) -
     if let Some(executed) = &task.executed_model {
         result["executedModel"] = json!(executed);
     }
-    if !terminal {
+    if !is_terminal {
         result["next"] = json!(
             "Completion wakes this thread. Do not wait on it or poll it. Continue other work, and end your turn when none is left."
         );

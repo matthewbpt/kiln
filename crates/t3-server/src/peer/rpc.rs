@@ -12,7 +12,8 @@ use super::links::PeerLinks;
 use super::relay::{PeerThreadRelay, ThreadReadError};
 use crate::rpc::{Registry, RpcError, RpcResult};
 
-/// What the pairing is named after on the linked environment, when the session carries no name.
+/// What the pairing is named after on the linked environment. (The session carries no client
+/// name here yet; upstream reads it from the client's Connections entry.)
 const CLIENT_LABEL: &str = "T3 Code client";
 
 #[derive(Deserialize)]
