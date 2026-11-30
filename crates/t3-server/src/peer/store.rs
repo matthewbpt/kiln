@@ -26,6 +26,20 @@ pub struct StoredLink {
     pub fenced: bool,
 }
 
+/// One `peer_environment_links` row, in column order.
+type Row = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    i64,
+);
+
 pub struct LinkStore {
     db: Mutex<Connection>,
     secrets: PathBuf,
@@ -84,11 +98,19 @@ impl LinkStore {
         })
     }
 
-    fn to_stored(
-        row: (String, String, String, String, String, String, String, Option<String>, Option<String>, i64),
-    ) -> Result<StoredLink, PeerLinkError> {
-        let (environment_id, secret_name, label, urls_json, access, linked_at, expires_at, reached, error, fenced) =
-            row;
+    fn to_stored(row: Row) -> Result<StoredLink, PeerLinkError> {
+        let (
+            environment_id,
+            secret_name,
+            label,
+            urls_json,
+            access,
+            linked_at,
+            expires_at,
+            reached,
+            error,
+            fenced,
+        ) = row;
         Ok(StoredLink {
             link: PeerLink {
                 environment_id,
@@ -111,7 +133,7 @@ impl LinkStore {
 
     const COLUMNS: &'static str = "environment_id, secret_name, label, urls_json, access, linked_at, expires_at, last_reached_at, last_error, fenced";
 
-    fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<<Self as RowType>::Row> {
+    fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
         Ok((
             row.get(0)?,
             row.get(1)?,
@@ -201,7 +223,10 @@ impl LinkStore {
     }
 
     /// Deletes a link; returns the secret and addresses it had.
-    pub fn delete(&self, environment_id: &str) -> Result<Option<(String, Vec<String>)>, PeerLinkError> {
+    pub fn delete(
+        &self,
+        environment_id: &str,
+    ) -> Result<Option<(String, Vec<String>)>, PeerLinkError> {
         let db = self.db.lock().unwrap();
         let row: Option<(String, String)> = db
             .query_row(
@@ -292,26 +317,6 @@ impl LinkStore {
     }
 }
 
-/// The tuple a row reads as; named so `read_row`'s signature stays short.
-trait RowType {
-    type Row;
-}
-
-impl RowType for LinkStore {
-    type Row = (
-        String,
-        String,
-        String,
-        String,
-        String,
-        String,
-        String,
-        Option<String>,
-        Option<String>,
-        i64,
-    );
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -334,16 +339,30 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let store = LinkStore::open(home.path()).unwrap();
         assert!(store.get("e1").unwrap().is_none());
-        assert_eq!(store.upsert(&link("e1", "B"), "peer-link-aa").unwrap(), None);
-        assert_eq!(store.upsert(&link("e2", "A"), "peer-link-bb").unwrap(), None);
+        assert_eq!(
+            store.upsert(&link("e1", "B"), "peer-link-aa").unwrap(),
+            None
+        );
+        assert_eq!(
+            store.upsert(&link("e2", "A"), "peer-link-bb").unwrap(),
+            None
+        );
         assert_eq!(
             store.upsert(&link("e1", "B2"), "peer-link-cc").unwrap(),
             Some("peer-link-aa".into())
         );
-        let listed: Vec<_> = store.list().unwrap().into_iter().map(|s| s.link.label).collect();
+        let listed: Vec<_> = store
+            .list()
+            .unwrap()
+            .into_iter()
+            .map(|s| s.link.label)
+            .collect();
         assert_eq!(listed, ["A", "B2"], "ordered by label");
         let (secret, urls) = store.delete("e1").unwrap().unwrap();
-        assert_eq!((secret.as_str(), urls), ("peer-link-cc", vec!["http://127.0.0.1:1".to_owned()]));
+        assert_eq!(
+            (secret.as_str(), urls),
+            ("peer-link-cc", vec!["http://127.0.0.1:1".to_owned()])
+        );
         assert!(store.delete("e1").unwrap().is_none());
     }
 
@@ -353,15 +372,25 @@ mod tests {
         let store = LinkStore::open(home.path()).unwrap();
         let original = link("e1", "B");
         store.upsert(&original, "peer-link-aa").unwrap();
-        let later = Timestamp::from(original.expires_at.as_datetime() + chrono::Duration::days(1)).as_datetime();
+        let later = Timestamp::from(original.expires_at.as_datetime() + chrono::Duration::days(1))
+            .as_datetime();
         store.record_expiry("e1", later);
         store.record_expiry("e1", original.expires_at.as_datetime());
         assert_eq!(
-            store.get("e1").unwrap().unwrap().link.expires_at.to_string(),
+            store
+                .get("e1")
+                .unwrap()
+                .unwrap()
+                .link
+                .expires_at
+                .to_string(),
             Timestamp::from(later).to_string()
         );
         store.record_outcome("e1", Some("boom"));
-        assert_eq!(store.get("e1").unwrap().unwrap().link.last_error.as_deref(), Some("boom"));
+        assert_eq!(
+            store.get("e1").unwrap().unwrap().link.last_error.as_deref(),
+            Some("boom")
+        );
         store.record_outcome("e1", None);
         let after = store.get("e1").unwrap().unwrap().link;
         assert!(after.last_error.is_none() && after.last_reached_at.is_some());
@@ -379,9 +408,15 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
-        let dir = std::fs::metadata(home.path().join("secrets")).unwrap().permissions().mode();
+        let dir = std::fs::metadata(home.path().join("secrets"))
+            .unwrap()
+            .permissions()
+            .mode();
         assert_eq!(dir & 0o777, 0o700);
-        assert_eq!(store.secret_get("peer-link-aa").unwrap().as_deref(), Some("token"));
+        assert_eq!(
+            store.secret_get("peer-link-aa").unwrap().as_deref(),
+            Some("token")
+        );
         store.secret_remove("peer-link-aa");
         assert_eq!(store.secret_get("peer-link-aa").unwrap(), None);
     }

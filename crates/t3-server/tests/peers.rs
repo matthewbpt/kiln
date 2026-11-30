@@ -28,15 +28,26 @@ impl Mcp {
             .header("authorization", authorization)
             .header("content-type", "application/json")
             .header("accept", "application/json, text/event-stream")
-            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            .json(
+                &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
                 "protocolVersion": "2025-06-18", "capabilities": {},
-                "clientInfo": {"name": "agent", "version": "1"}}}))
+                "clientInfo": {"name": "agent", "version": "1"}}}),
+            )
             .send()
             .await
             .unwrap();
         assert_eq!(response.status(), 200);
-        let session = response.headers()["mcp-session-id"].to_str().unwrap().to_owned();
-        Mcp { http, endpoint: endpoint.to_owned(), authorization: authorization.to_owned(), session, next: 2 }
+        let session = response.headers()["mcp-session-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        Mcp {
+            http,
+            endpoint: endpoint.to_owned(),
+            authorization: authorization.to_owned(),
+            session,
+            next: 2,
+        }
     }
 
     async fn tool(&mut self, name: &str, arguments: Value) -> Result<Value, Value> {
@@ -48,8 +59,10 @@ impl Mcp {
             .header("mcp-session-id", &self.session)
             .header("content-type", "application/json")
             .header("accept", "application/json, text/event-stream")
-            .json(&json!({"jsonrpc": "2.0", "id": self.next, "method": "tools/call",
-                          "params": {"name": name, "arguments": arguments}}))
+            .json(
+                &json!({"jsonrpc": "2.0", "id": self.next, "method": "tools/call",
+                          "params": {"name": name, "arguments": arguments}}),
+            )
             .send()
             .await
             .unwrap()
@@ -86,7 +99,12 @@ impl Env {
                    "title": project, "workspaceRoot": repo.path().display().to_string()}),
         )
         .await;
-        Env { harness, fake, rpc, _repo: repo }
+        Env {
+            harness,
+            fake,
+            rpc,
+            _repo: repo,
+        }
     }
 
     /// A link code for `access`, minted the way `t3r-server environment link-code` does.
@@ -123,7 +141,10 @@ impl Env {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        let config = self.fake.opened()[opened_before].mcp.clone().expect("MCP is injected");
+        let config = self.fake.opened()[opened_before]
+            .mcp
+            .clone()
+            .expect("MCP is injected");
         Mcp::connect(&config.endpoint, &config.authorization_header).await
     }
 
@@ -198,11 +219,17 @@ async fn an_agent_in_a_links_environment_works_on_the_other_within_the_links_acc
         .unwrap();
     let remote = launched["threadId"].as_str().unwrap().to_owned();
     let thread = b.thread(&remote).await;
-    assert_eq!(thread["runtimeMode"], "auto", "the link's access caps the agent's");
+    assert_eq!(
+        thread["runtimeMode"], "auto",
+        "the link's access caps the agent's"
+    );
     assert_eq!(thread["creationSource"], "mcp");
     assert_eq!(thread["linkOrigin"]["access"], "auto");
     assert!(
-        thread["linkOrigin"]["label"].as_str().unwrap().starts_with("T3 Code · "),
+        thread["linkOrigin"]["label"]
+            .as_str()
+            .unwrap()
+            .starts_with("T3 Code · "),
         "{thread}"
     );
     // The retry key travels namespaced, so the same call is the same launch.
@@ -217,14 +244,20 @@ async fn an_agent_in_a_links_environment_works_on_the_other_within_the_links_acc
     assert_eq!(again["threadId"], remote);
 
     let waited = agent
-        .tool("t3_thread_wait", json!({"environmentId": b_env, "threadId": remote, "timeoutMs": 10000}))
+        .tool(
+            "t3_thread_wait",
+            json!({"environmentId": b_env, "threadId": remote, "timeoutMs": 10000}),
+        )
         .await
         .unwrap();
     assert_eq!(waited["status"], "completed");
     // It may keep working on what it started.
     b.fake.script(|ctx| reply(ctx, "again"));
     let sent = agent
-        .tool("t3_thread_send", json!({"environmentId": b_env, "threadId": remote, "message": "more"}))
+        .tool(
+            "t3_thread_send",
+            json!({"environmentId": b_env, "threadId": remote, "message": "more"}),
+        )
         .await
         .unwrap();
     assert_eq!(sent["delivery"], "started");
@@ -266,7 +299,10 @@ async fn an_agent_in_a_links_environment_works_on_the_other_within_the_links_acc
         )
         .await;
     let fenced = agent
-        .tool("t3_thread_send", json!({"environmentId": b_env, "threadId": "own-thread", "message": "hi"}))
+        .tool(
+            "t3_thread_send",
+            json!({"environmentId": b_env, "threadId": "own-thread", "message": "hi"}),
+        )
         .await
         .unwrap_err();
     assert_eq!(fenced["code"], "capability_denied");
@@ -308,7 +344,10 @@ async fn an_agent_in_a_links_environment_works_on_the_other_within_the_links_acc
         .tool("t3_environment_unlink", json!({"environmentId": b_env}))
         .await
         .unwrap();
-    assert_eq!(unlinked, json!({"environmentId": b_env, "removed": true, "endedThere": true}));
+    assert_eq!(
+        unlinked,
+        json!({"environmentId": b_env, "removed": true, "endedThere": true})
+    );
     assert_eq!(b_mcp(token).await, 401, "the session ended there");
     assert!(!token_file.exists(), "and its token is gone here");
     let after = agent
@@ -342,7 +381,10 @@ async fn a_full_access_link_is_not_fenced() {
         .await;
     b.fake.script(|ctx| reply(ctx, "hello"));
     let sent = agent
-        .tool("t3_thread_send", json!({"environmentId": b_env, "threadId": "own-thread", "message": "hi"}))
+        .tool(
+            "t3_thread_send",
+            json!({"environmentId": b_env, "threadId": "own-thread", "message": "hi"}),
+        )
         .await
         .unwrap();
     assert_eq!(sent["delivery"], "started");
@@ -361,7 +403,10 @@ async fn a_read_only_link_reads_and_changes_nothing() {
         .unwrap();
     assert_eq!(projects["projects"][0]["id"], "project-b");
     let refused = agent
-        .tool("t3_thread_launch", json!({"environmentId": b_env, "projectId": "project-b", "title": "x"}))
+        .tool(
+            "t3_thread_launch",
+            json!({"environmentId": b_env, "projectId": "project-b", "title": "x"}),
+        )
         .await
         .unwrap_err();
     assert_eq!(refused["code"], "capability_denied");
@@ -386,7 +431,10 @@ async fn linking_fails_in_words_the_user_can_act_on() {
     let error = &bad["cause"][0]["error"];
     assert_eq!(error["_tag"], "PeerLinkError");
     assert_eq!(error["reason"], "pairing_rejected");
-    assert_eq!(error["message"], "That pairing code is unknown, expired, or already used.");
+    assert_eq!(
+        error["message"],
+        "That pairing code is unknown, expired, or already used."
+    );
 
     // This environment cannot link to itself.
     let own = a
@@ -398,7 +446,10 @@ async fn linking_fails_in_words_the_user_can_act_on() {
         .await
         .unwrap_err();
     assert_eq!(own["cause"][0]["error"]["reason"], "self");
-    assert_eq!(own["cause"][0]["error"]["message"], "That address is this environment.");
+    assert_eq!(
+        own["cause"][0]["error"]["message"],
+        "That address is this environment."
+    );
 
     // Nothing answers there.
     let nowhere = a
@@ -426,7 +477,10 @@ async fn linking_fails_in_words_the_user_can_act_on() {
             .unwrap()
             .contains("is plain http")
     );
-    assert_eq!(a.rpc.ok("peerLinks.list", json!({})).await["links"], json!([]));
+    assert_eq!(
+        a.rpc.ok("peerLinks.list", json!({})).await["links"],
+        json!([])
+    );
 }
 
 #[tokio::test]
@@ -442,12 +496,18 @@ async fn links_list_with_their_status_and_link_codes_are_single_use() {
     let code = b.link_code(McpClientAccess::Auto);
     let first = a
         .rpc
-        .call("peerLinks.link", json!({"url": b.harness.base, "pairingCode": code, "access": "auto"}))
+        .call(
+            "peerLinks.link",
+            json!({"url": b.harness.base, "pairingCode": code, "access": "auto"}),
+        )
         .await;
     assert!(first.is_ok());
     let second = a
         .rpc
-        .call("peerLinks.link", json!({"url": b.harness.base, "pairingCode": code, "access": "auto"}))
+        .call(
+            "peerLinks.link",
+            json!({"url": b.harness.base, "pairingCode": code, "access": "auto"}),
+        )
         .await
         .unwrap_err();
     assert_eq!(second["cause"][0]["error"]["reason"], "pairing_rejected");
@@ -455,7 +515,10 @@ async fn links_list_with_their_status_and_link_codes_are_single_use() {
     // Links are managed with `access:write`; names only need thread read access.
     let removed = a
         .rpc
-        .ok("peerLinks.unlink", json!({"environmentId": linked["environmentId"]}))
+        .ok(
+            "peerLinks.unlink",
+            json!({"environmentId": linked["environmentId"]}),
+        )
         .await;
     assert_eq!(removed, json!({"removed": true, "endedThere": true}));
 }
@@ -492,7 +555,10 @@ async fn a_link_reads_our_threads_read_only_through_the_link_routes() {
         .await;
     let thread = launched["threadId"].as_str().unwrap().to_owned();
     agent
-        .tool("t3_thread_wait", json!({"environmentId": b_env, "threadId": thread, "timeoutMs": 10000}))
+        .tool(
+            "t3_thread_wait",
+            json!({"environmentId": b_env, "threadId": thread, "timeoutMs": 10000}),
+        )
         .await
         .unwrap();
 
@@ -516,7 +582,12 @@ async fn a_link_reads_our_threads_read_only_through_the_link_routes() {
     )
     .await;
     assert_eq!(stream.status(), 200);
-    assert!(stream.headers()["content-type"].to_str().unwrap().starts_with("text/event-stream"));
+    assert!(
+        stream.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/event-stream")
+    );
     assert!(stream.headers().contains_key("t3-link-expires-at"));
     let mut seen = String::new();
     while !seen.contains("\n\n") {
@@ -527,8 +598,13 @@ async fn a_link_reads_our_threads_read_only_through_the_link_routes() {
             .expect("the stream is open");
         seen.push_str(&String::from_utf8_lossy(&chunk));
     }
-    let first: Value =
-        serde_json::from_str(seen.lines().find_map(|l| l.strip_prefix("data:")).unwrap().trim()).unwrap();
+    let first: Value = serde_json::from_str(
+        seen.lines()
+            .find_map(|l| l.strip_prefix("data:"))
+            .unwrap()
+            .trim(),
+    )
+    .unwrap();
     assert_eq!(first["kind"], "snapshot", "{first}");
     assert_eq!(first["projection"]["thread"]["title"], "B thread");
     drop(stream);
@@ -546,17 +622,30 @@ async fn a_link_reads_our_threads_read_only_through_the_link_routes() {
         (400, r#"{"error":"invalid_request"}"#.into())
     );
     assert_eq!(
-        refusal(get("/api/links/thread/stream?thread=nope".into(), Some(token.clone())).await).await,
+        refusal(
+            get(
+                "/api/links/thread/stream?thread=nope".into(),
+                Some(token.clone())
+            )
+            .await
+        )
+        .await,
         (404, r#"{"error":"thread_not_found"}"#.into())
     );
     let with_origin = http
-        .get(b.harness.url(&format!("/api/links/thread/stream?thread={thread}")))
+        .get(
+            b.harness
+                .url(&format!("/api/links/thread/stream?thread={thread}")),
+        )
         .bearer_auth(&token)
         .header("origin", "http://evil.example")
         .send()
         .await
         .unwrap();
-    assert_eq!(refusal(with_origin).await, (403, r#"{"error":"origin_not_allowed"}"#.into()));
+    assert_eq!(
+        refusal(with_origin).await,
+        (403, r#"{"error":"origin_not_allowed"}"#.into())
+    );
     // Only a link's session reads here: an ordinary OAuth client does not.
     let code = b.harness.pair(None);
     let client = reqwest::Client::new();
@@ -578,10 +667,12 @@ async fn a_link_reads_our_threads_read_only_through_the_link_routes() {
     let resource = format!("{}/mcp", b.harness.base);
     let decided: Value = client
         .post(b.harness.url("/oauth/mcp/decision"))
-        .json(&json!({"authorization": {"response_type": "code", "client_id": registered["client_id"],
+        .json(
+            &json!({"authorization": {"response_type": "code", "client_id": registered["client_id"],
             "redirect_uri": "http://127.0.0.1/cb", "code_challenge": challenge,
             "code_challenge_method": "S256", "resource": resource},
-            "decision": {"_tag": "pairing-code", "access": "read-only", "code": code}}))
+            "decision": {"_tag": "pairing-code", "access": "read-only", "code": code}}),
+        )
         .send()
         .await
         .unwrap()
@@ -589,13 +680,22 @@ async fn a_link_reads_our_threads_read_only_through_the_link_routes() {
         .await
         .unwrap();
     let redirect = url::Url::parse(decided["redirectTo"].as_str().unwrap()).unwrap();
-    let auth_code = redirect.query_pairs().find(|(k, _)| k == "code").unwrap().1.into_owned();
+    let auth_code = redirect
+        .query_pairs()
+        .find(|(k, _)| k == "code")
+        .unwrap()
+        .1
+        .into_owned();
     let issued: Value = client
         .post(b.harness.url("/oauth/mcp/token"))
-        .form(&[("grant_type", "authorization_code"), ("code", &auth_code),
-                ("redirect_uri", "http://127.0.0.1/cb"),
-                ("client_id", registered["client_id"].as_str().unwrap()),
-                ("code_verifier", &verifier), ("resource", &resource)])
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", &auth_code),
+            ("redirect_uri", "http://127.0.0.1/cb"),
+            ("client_id", registered["client_id"].as_str().unwrap()),
+            ("code_verifier", &verifier),
+            ("resource", &resource),
+        ])
         .send()
         .await
         .unwrap()
@@ -613,4 +713,97 @@ async fn a_link_reads_our_threads_read_only_through_the_link_routes() {
         .await,
         (403, r#"{"error":"not_a_link_session"}"#.into())
     );
+}
+
+/// What a real T3 decodes of our answers: they must fit upstream's `outputSchema`, or a linked
+/// T3 refuses them ("answer did not match this version").
+#[tokio::test]
+async fn what_we_answer_a_linked_environment_fits_the_tools_output_schemas() {
+    let definitions: Vec<Value> =
+        serde_json::from_str(include_str!("../../t3-mcp/src/definitions.json")).unwrap();
+    let mut env = Env::start("project-b").await;
+    let mut agent = env.agent("project-b", "full-access").await;
+    let tools = [
+        ("t3_project_list", json!({})),
+        ("t3_project_read", json!({"projectId": "project-b"})),
+        ("t3_thread_list", json!({})),
+        ("t3_environment_read", json!({})),
+        ("t3_environment_links", json!({})),
+        ("orchestrator_capabilities", json!({})),
+    ];
+    for (tool, arguments) in tools {
+        let result = agent.tool(tool, arguments).await.unwrap();
+        let schema =
+            definitions.iter().find(|d| d["name"] == tool).unwrap()["outputSchema"].clone();
+        let validator = jsonschema::validator_for(&schema).unwrap();
+        let errors: Vec<String> = validator
+            .iter_errors(&result)
+            .map(|e| format!("{e} at {}", e.instance_path()))
+            .collect();
+        assert!(errors.is_empty(), "{tool}: {errors:?}\n{result}");
+    }
+}
+
+#[tokio::test]
+async fn a_client_of_ours_watches_a_linked_environments_thread_through_the_relay() {
+    let mut a = Env::start("project-a").await;
+    let mut b = Env::start("project-b").await;
+    let linked = link(&mut a, &b, McpClientAccess::ReadOnly).await;
+    let b_env = linked["environmentId"].as_str().unwrap().to_owned();
+    b.fake.script(|ctx| reply(ctx, "b reply"));
+    let launched = b
+        .rpc
+        .ok(
+            "orchestration.launchThread",
+            json!({"commandId": "bl", "projectId": "project-b", "title": "B thread",
+                   "modelSelection": {"instanceId": "claudeAgent", "model": "fake-model"},
+                   "runtimeMode": "full-access", "interactionMode": "default",
+                   "workspaceStrategy": {"type": "root"},
+                   "initialMessage": {"text": "hello b", "attachments": []}}),
+        )
+        .await;
+    let thread = launched["threadId"].as_str().unwrap().to_owned();
+
+    // The stream: B's own thread subscription, relayed. Snapshot first.
+    let stream = a
+        .rpc
+        .subscribe("peerLinks.subscribeThread", json!({"environmentId": b_env, "threadId": thread}))
+        .await;
+    let first = a.rpc.next(stream).await;
+    assert_eq!(first["kind"], "snapshot");
+    assert_eq!(first["projection"]["thread"]["title"], "B thread");
+
+    // One item in full.
+    let item_id = first["projection"]["turnItems"][0]["id"].as_str().unwrap().to_owned();
+    let item = a
+        .rpc
+        .ok(
+            "peerLinks.threadItem",
+            json!({"environmentId": b_env, "threadId": thread, "itemId": item_id}),
+        )
+        .await;
+    assert_eq!(item["item"]["id"], item_id.as_str());
+
+    // Failures say what is wrong and with which machine.
+    let gone = a
+        .rpc
+        .call(
+            "peerLinks.threadItem",
+            json!({"environmentId": b_env, "threadId": "nope", "itemId": "x"}),
+        )
+        .await
+        .unwrap_err();
+    let error = &gone["cause"][0]["error"];
+    assert_eq!(error["_tag"], "PeerLinkThreadReadError");
+    assert_eq!(error["reason"], "thread_not_found");
+    assert_eq!(error["message"], format!("That thread is no longer on {}.", linked["label"].as_str().unwrap()));
+    let unlinked = a
+        .rpc
+        .call(
+            "peerLinks.threadItem",
+            json!({"environmentId": "nobody", "threadId": thread, "itemId": "x"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(unlinked["cause"][0]["error"]["reason"], "unknown_link");
 }

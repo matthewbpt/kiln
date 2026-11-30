@@ -118,7 +118,8 @@ impl AuthStore {
         let Some((id, scopes, subject)) = row else {
             return Err(ApprovalCodeError::UnknownOrUsed);
         };
-        let scopes: Vec<AuthScope> = serde_json::from_str(&scopes).map_err(anyhow::Error::from)
+        let scopes: Vec<AuthScope> = serde_json::from_str(&scopes)
+            .map_err(anyhow::Error::from)
             .map_err(AuthError::from)?;
         if !access.scopes().iter().all(|s| scopes.contains(s)) {
             return Err(ApprovalCodeError::InsufficientScope);
@@ -289,7 +290,11 @@ impl AuthStore {
         let revoked = self.db.lock().unwrap().execute(
             "UPDATE sessions SET revoked_at = ?1
              WHERE id = ?2 AND subject = ?3 AND revoked_at IS NULL",
-            params![Utc::now().timestamp_millis(), claims.sid, MCP_CLIENT_SUBJECT],
+            params![
+                Utc::now().timestamp_millis(),
+                claims.sid,
+                MCP_CLIENT_SUBJECT
+            ],
         )?;
         Ok(revoked == 1)
     }
@@ -307,7 +312,11 @@ mod tests {
         (home, store)
     }
 
-    fn code(store: &AuthStore, access: Option<McpClientAccess>, purpose: Option<PairingPurpose>) -> String {
+    fn code(
+        store: &AuthStore,
+        access: Option<McpClientAccess>,
+        purpose: Option<PairingPurpose>,
+    ) -> String {
         store
             .issue_pairing_credential(PairingOptions {
                 access,
@@ -337,7 +346,10 @@ mod tests {
         let (_home, store) = store();
         let narrow = store
             .issue_pairing_credential(PairingOptions {
-                scopes: Some(vec![AuthScope::OrchestrationRead, AuthScope::OrchestrationOperate]),
+                scopes: Some(vec![
+                    AuthScope::OrchestrationRead,
+                    AuthScope::OrchestrationOperate,
+                ]),
                 ..PairingOptions::default()
             })
             .unwrap()
@@ -358,7 +370,11 @@ mod tests {
     #[test]
     fn purpose_bound_codes_work_only_for_their_purpose_and_level() {
         let (_home, store) = store();
-        let link = code(&store, Some(McpClientAccess::Auto), Some(PairingPurpose::PeerLink));
+        let link = code(
+            &store,
+            Some(McpClientAccess::Auto),
+            Some(PairingPurpose::PeerLink),
+        );
         // Not for an app sign-in, nor another level.
         assert!(matches!(
             store.consume_mcp_approval_code(&link, McpClientAccess::Auto, false),
@@ -393,7 +409,11 @@ mod tests {
     #[test]
     fn purpose_bound_codes_never_pass_a_plain_pairing_exchange() {
         let (_home, store) = store();
-        let link = code(&store, Some(McpClientAccess::Auto), Some(PairingPurpose::PeerLink));
+        let link = code(
+            &store,
+            Some(McpClientAccess::Auto),
+            Some(PairingPurpose::PeerLink),
+        );
         assert!(matches!(
             store.exchange_bootstrap_credential(&link, None, ClientMetadata::default()),
             Err(AuthError::InvalidCredential)
@@ -404,7 +424,12 @@ mod tests {
     fn mcp_sessions_authenticate_with_their_access_and_never_as_environment_sessions() {
         let (_home, store) = store();
         let issued = store
-            .issue_mcp_client_session("Claude", McpClientAccess::Auto, false, ClientMetadata::default())
+            .issue_mcp_client_session(
+                "Claude",
+                McpClientAccess::Auto,
+                false,
+                ClientMetadata::default(),
+            )
             .unwrap();
         let session = store.authenticate_mcp_client(&issued.token).unwrap();
         assert_eq!(session.label, "Claude");
@@ -416,10 +441,18 @@ mod tests {
             Err(AuthError::InvalidCredential)
         ));
         let read_only = store
-            .issue_mcp_client_session("R", McpClientAccess::ReadOnly, false, ClientMetadata::default())
+            .issue_mcp_client_session(
+                "R",
+                McpClientAccess::ReadOnly,
+                false,
+                ClientMetadata::default(),
+            )
             .unwrap();
         assert_eq!(
-            store.authenticate_mcp_client(&read_only.token).unwrap().access,
+            store
+                .authenticate_mcp_client(&read_only.token)
+                .unwrap()
+                .access,
             McpClientAccess::ReadOnly
         );
     }
@@ -428,7 +461,12 @@ mod tests {
     fn using_a_peer_link_renews_it_and_revoking_ends_it() {
         let (_home, store) = store();
         let issued = store
-            .issue_mcp_client_session("T3 Code · a", McpClientAccess::Auto, true, ClientMetadata::default())
+            .issue_mcp_client_session(
+                "T3 Code · a",
+                McpClientAccess::Auto,
+                true,
+                ClientMetadata::default(),
+            )
             .unwrap();
         // Twenty days in: a use moves the end out to a full 30 days from now.
         let twenty_days_ago = Utc::now() - chrono::Duration::days(20);
@@ -438,7 +476,10 @@ mod tests {
             .unwrap()
             .execute(
                 "UPDATE sessions SET expires_at = ?1 WHERE id = ?2",
-                params![(twenty_days_ago + chrono::Duration::days(30)).timestamp_millis(), issued.session_id],
+                params![
+                    (twenty_days_ago + chrono::Duration::days(30)).timestamp_millis(),
+                    issued.session_id
+                ],
             )
             .unwrap();
         let before = Utc::now() + MCP_CLIENT_SESSION_TTL - chrono::Duration::milliseconds(1);
@@ -460,7 +501,12 @@ mod tests {
     fn a_peer_link_past_its_end_is_refused_even_though_its_token_carries_no_deadline() {
         let (_home, store) = store();
         let issued = store
-            .issue_mcp_client_session("T3 Code · a", McpClientAccess::Auto, true, ClientMetadata::default())
+            .issue_mcp_client_session(
+                "T3 Code · a",
+                McpClientAccess::Auto,
+                true,
+                ClientMetadata::default(),
+            )
             .unwrap();
         store
             .db

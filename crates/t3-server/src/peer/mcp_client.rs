@@ -48,9 +48,13 @@ fn encode_uri_component(text: &str) -> String {
 /// `T3-Sender-Thread: <environmentId>/<threadId>/<title>`, each part URI-encoded.
 fn sender_header(sender: &t3_protocol::peer::LinkedSender) -> String {
     let title: String = sender.title.chars().take(SENDER_TITLE_MAX_LENGTH).collect();
-    [sender.environment_id.as_str(), sender.thread_id.as_str(), title.as_str()]
-        .map(encode_uri_component)
-        .join("/")
+    [
+        sender.environment_id.as_str(),
+        sender.thread_id.as_str(),
+        title.as_str(),
+    ]
+    .map(encode_uri_component)
+    .join("/")
 }
 
 /// A peer link problem, as the agent that asked hears it.
@@ -58,7 +62,9 @@ fn from_link_error(error: PeerLinkError) -> McpFailure {
     McpFailure::new(
         match error.reason {
             PeerLinkFailure::UnknownLink => FailureCode::InvalidRequest,
-            PeerLinkFailure::Expired | PeerLinkFailure::Incompatible => FailureCode::CapabilityDenied,
+            PeerLinkFailure::Expired | PeerLinkFailure::Incompatible => {
+                FailureCode::CapabilityDenied
+            }
             _ => FailureCode::OrchestrationError,
         },
         error.message,
@@ -236,7 +242,10 @@ impl PeerMcpClient {
             None => {
                 let session = self.open_session(&resolved, &limit_header).await?;
                 // The initialized session outlives a tool request, including a long wait.
-                self.sessions.lock().unwrap().insert(key.clone(), session.clone());
+                self.sessions
+                    .lock()
+                    .unwrap()
+                    .insert(key.clone(), session.clone());
                 session
             }
         };
@@ -248,7 +257,8 @@ impl PeerMcpClient {
             let mut headers = headers.clone();
             headers.push(("mcp-session-id", session));
             headers.push(("mcp-protocol-version", PROTOCOL_VERSION.to_owned()));
-            self.post(&resolved.url, &resolved.token, &body, &headers).send()
+            self.post(&resolved.url, &resolved.token, &body, &headers)
+                .send()
         };
         let mut response = send(session).await.map_err(|_| stopped_answering())?;
         if response.status() == StatusCode::NOT_FOUND {
@@ -276,10 +286,12 @@ impl PeerMcpClient {
             .map(str::to_owned);
         let text = response.text().await.map_err(|_| stopped_answering())?;
         let unexpected = || {
-            McpFailure::orchestration_error("The linked environment answered in an unexpected shape.")
+            McpFailure::orchestration_error(
+                "The linked environment answered in an unexpected shape.",
+            )
         };
-        let reply: Value =
-            serde_json::from_str(&response_json(content_type.as_deref(), &text)).map_err(|_| unexpected())?;
+        let reply: Value = serde_json::from_str(&response_json(content_type.as_deref(), &text))
+            .map_err(|_| unexpected())?;
         if let Some(error) = reply.get("error") {
             return Ok(Err(McpFailure::invalid_request(
                 error["message"].as_str().ok_or_else(unexpected)?,
@@ -344,7 +356,8 @@ impl PeerForwarder for PeerMcpClient {
                 answer
             }
             Err(failure) => {
-                self.links.record_outcome(&environment_id, Some(&failure.message));
+                self.links
+                    .record_outcome(&environment_id, Some(&failure.message));
                 Err(failure)
             }
         }
@@ -416,14 +429,24 @@ mod tests {
             thread_id: "t".into(),
             title: "é".repeat(500),
         });
-        assert_eq!(long.matches("%C3%A9").count(), 200, "whole code points, capped");
+        assert_eq!(
+            long.matches("%C3%A9").count(),
+            200,
+            "whole code points, capped"
+        );
     }
 
     #[test]
     fn responses_arrive_as_json_or_as_events() {
-        assert_eq!(response_json(Some("application/json"), "{\"a\":1}"), "{\"a\":1}");
         assert_eq!(
-            response_json(Some("text/event-stream"), "event: message\ndata: {\"a\":\ndata: 1}\n\n"),
+            response_json(Some("application/json"), "{\"a\":1}"),
+            "{\"a\":1}"
+        );
+        assert_eq!(
+            response_json(
+                Some("text/event-stream"),
+                "event: message\ndata: {\"a\":\ndata: 1}\n\n"
+            ),
             "{\"a\":1}"
         );
     }
@@ -431,9 +454,21 @@ mod tests {
     #[test]
     fn link_problems_are_heard_with_the_codes_an_agent_acts_on() {
         let code = |reason| from_link_error(PeerLinkError::new(reason, "m")).code;
-        assert_eq!(code(PeerLinkFailure::UnknownLink), FailureCode::InvalidRequest);
-        assert_eq!(code(PeerLinkFailure::Expired), FailureCode::CapabilityDenied);
-        assert_eq!(code(PeerLinkFailure::Incompatible), FailureCode::CapabilityDenied);
-        assert_eq!(code(PeerLinkFailure::Unreachable), FailureCode::OrchestrationError);
+        assert_eq!(
+            code(PeerLinkFailure::UnknownLink),
+            FailureCode::InvalidRequest
+        );
+        assert_eq!(
+            code(PeerLinkFailure::Expired),
+            FailureCode::CapabilityDenied
+        );
+        assert_eq!(
+            code(PeerLinkFailure::Incompatible),
+            FailureCode::CapabilityDenied
+        );
+        assert_eq!(
+            code(PeerLinkFailure::Unreachable),
+            FailureCode::OrchestrationError
+        );
     }
 }

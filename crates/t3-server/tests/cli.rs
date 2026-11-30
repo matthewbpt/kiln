@@ -121,7 +121,14 @@ async fn environment_link_code_and_link_connect_two_homes() {
     let (ok, out, err) = tokio::task::spawn_blocking(move || {
         t3r(
             &b_path,
-            &["environment", "link-code", "--access", "auto", "--base-url", "http://127.0.0.1:1"],
+            &[
+                "environment",
+                "link-code",
+                "--access",
+                "auto",
+                "--base-url",
+                "http://127.0.0.1:1",
+            ],
         )
     })
     .await
@@ -141,7 +148,18 @@ async fn environment_link_code_and_link_connect_two_homes() {
     let a_path = a_home.path().to_path_buf();
     let (url2, code2) = (url.clone(), code.clone());
     let (ok, out, err) = tokio::task::spawn_blocking(move || {
-        t3r(&a_path, &["environment", "link", &url2, "--pairing-code", &code2, "--access", "auto"])
+        t3r(
+            &a_path,
+            &[
+                "environment",
+                "link",
+                &url2,
+                "--pairing-code",
+                &code2,
+                "--access",
+                "auto",
+            ],
+        )
     })
     .await
     .unwrap();
@@ -159,10 +177,24 @@ async fn environment_link_code_and_link_connect_two_homes() {
     // The code was spent; linking with it again says why.
     let a_path = a_home.path().to_path_buf();
     let (ok, _, err) = tokio::task::spawn_blocking(move || {
-        t3r(&a_path, &["environment", "link", &url, "--pairing-code", &code, "--access", "auto"])
+        t3r(
+            &a_path,
+            &[
+                "environment",
+                "link",
+                &url,
+                "--pairing-code",
+                &code,
+                "--access",
+                "auto",
+            ],
+        )
     })
     .await
     .unwrap();
     assert!(!ok);
-    assert!(err.contains("That pairing code is unknown, expired, or already used."), "{err}");
+    assert!(
+        err.contains("That pairing code is unknown, expired, or already used."),
+        "{err}"
+    );
 }

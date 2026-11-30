@@ -94,7 +94,13 @@ impl OrchestratorApi {
     fn project_json(&self, project: &t3_protocol::orchestration::ProjectShell) -> Value {
         let mut v = serde_json::to_value(project).unwrap_or(Value::Null);
         if let Some(object) = v.as_object_mut() {
-            for key in ["repositoryIdentity", "faviconPath", "projectIcon"] {
+            // `deletedAt` is a required key upstream, null while the project lives.
+            for key in [
+                "repositoryIdentity",
+                "faviconPath",
+                "projectIcon",
+                "deletedAt",
+            ] {
                 object.entry(key).or_insert(Value::Null);
             }
         }

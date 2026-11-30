@@ -158,8 +158,10 @@ async fn discovery_metadata_names_this_origin() {
 async fn registration_is_stateless_and_signed() {
     let o = Oauth::start().await;
     let response = o
-        .register(json!({"client_name": "T3 Code · probe", "redirect_uris": [REDIRECT],
-                         "software_id": "t3code-peer-link"}))
+        .register(
+            json!({"client_name": "T3 Code · probe", "redirect_uris": [REDIRECT],
+                         "software_id": "t3code-peer-link"}),
+        )
         .await;
     assert_eq!(response.status(), 201);
     assert_eq!(response.headers()["cache-control"], "no-store");
@@ -186,7 +188,12 @@ async fn registration_is_stateless_and_signed() {
         .await
         .unwrap();
     assert_eq!(
-        plain["client_id"].as_str().unwrap().split('.').next().unwrap(),
+        plain["client_id"]
+            .as_str()
+            .unwrap()
+            .split('.')
+            .next()
+            .unwrap(),
         "eyJ2IjoxLCJuIjoiTUNQIGNsaWVudCIsInIiOlsiaHR0cDovL2xvY2FsaG9zdDo4MTIzL2NiIl19"
     );
     assert_eq!(plain["client_name"], "MCP client");
@@ -247,7 +254,10 @@ async fn a_peer_link_cannot_register_while_linked_environments_is_off() {
     .await;
     assert_eq!(status, 400);
     assert!(body.contains(r#""error":"invalid_client_metadata""#));
-    assert!(body.contains("Linked environments is off on that machine."), "{body}");
+    assert!(
+        body.contains("Linked environments is off on that machine."),
+        "{body}"
+    );
     // An ordinary client is unaffected.
     assert_eq!(
         http.post(&url)
@@ -268,12 +278,18 @@ async fn decisions_report_problems_as_upstream_does() {
     let origin = o.origin();
 
     let (status, body) = text(
-        o.decide(auth.clone(), json!({"_tag": "pairing-code", "access": "auto", "code": "NOPE"}))
-            .await,
+        o.decide(
+            auth.clone(),
+            json!({"_tag": "pairing-code", "access": "auto", "code": "NOPE"}),
+        )
+        .await,
     )
     .await;
     assert_eq!(status, 400);
-    assert_eq!(body, r#"{"_tag":"AuthMcpApprovalError","message":"That pairing code is unknown, expired, or already used."}"#);
+    assert_eq!(
+        body,
+        r#"{"_tag":"AuthMcpApprovalError","message":"That pairing code is unknown, expired, or already used."}"#
+    );
 
     let (status, body) = text(
         o.decide(
@@ -284,7 +300,10 @@ async fn decisions_report_problems_as_upstream_does() {
     )
     .await;
     assert_eq!(status, 400);
-    assert_eq!(body, r#"{"_tag":"AuthMcpApprovalError","message":"This sign-in link names an unknown app. Start the sign-in again from it."}"#);
+    assert_eq!(
+        body,
+        r#"{"_tag":"AuthMcpApprovalError","message":"This sign-in link names an unknown app. Start the sign-in again from it."}"#
+    );
 
     let (_, body) = text(
         o.decide(
@@ -294,7 +313,10 @@ async fn decisions_report_problems_as_upstream_does() {
         .await,
     )
     .await;
-    assert_eq!(body, r#"{"_tag":"AuthMcpApprovalError","message":"This sign-in link sends you to an address the app did not register."}"#);
+    assert_eq!(
+        body,
+        r#"{"_tag":"AuthMcpApprovalError","message":"This sign-in link sends you to an address the app did not register."}"#
+    );
 
     // Problems with a verified redirect go back through it.
     let (status, body) = text(
@@ -308,7 +330,10 @@ async fn decisions_report_problems_as_upstream_does() {
     assert_eq!(status, 200);
     assert_eq!(
         body,
-        format!(r#"{{"redirectTo":"{REDIRECT}?error=invalid_request&error_description=PKCE+with+code_challenge_method%3DS256+is+required.&state=s&iss=http%3A%2F%2F{}"}}"#, origin.trim_start_matches("http://").replace(':', "%3A"))
+        format!(
+            r#"{{"redirectTo":"{REDIRECT}?error=invalid_request&error_description=PKCE+with+code_challenge_method%3DS256+is+required.&state=s&iss=http%3A%2F%2F{}"}}"#,
+            origin.trim_start_matches("http://").replace(':', "%3A")
+        )
     );
     let mut wrong_resource = auth.clone();
     wrong_resource["resource"] = json!("http://other/mcp");
@@ -320,16 +345,18 @@ async fn decisions_report_problems_as_upstream_does() {
 
     let (status, body) = text(o.decide(auth, json!({"_tag": "deny"})).await).await;
     assert_eq!(status, 200);
-    assert!(body.contains("?error=access_denied&state=st4te&iss="), "{body}");
+    assert!(
+        body.contains("?error=access_denied&state=st4te&iss="),
+        "{body}"
+    );
 
-    let malformed = o
-        .h
-        .http
-        .post(o.h.url("/oauth/mcp/decision"))
-        .json(&json!({"x": 1}))
-        .send()
-        .await
-        .unwrap();
+    let malformed =
+        o.h.http
+            .post(o.h.url("/oauth/mcp/decision"))
+            .json(&json!({"x": 1}))
+            .send()
+            .await
+            .unwrap();
     assert_eq!(malformed.status(), 400);
     assert_eq!(malformed.text().await.unwrap(), "");
 }
@@ -339,21 +366,33 @@ async fn token_errors_match_the_real_server() {
     let o = Oauth::start().await;
     let client = o.client_id(false).await;
     let error = |error: &str, description: &str| {
-        (400, format!(r#"{{"error":"{error}","error_description":"{description}"}}"#))
+        (
+            400,
+            format!(r#"{{"error":"{error}","error_description":"{description}"}}"#),
+        )
     };
     assert_eq!(
         text(o.token(&[("grant_type", "password")]).await).await,
-        error("unsupported_grant_type", "Only authorization_code is supported.")
+        error(
+            "unsupported_grant_type",
+            "Only authorization_code is supported."
+        )
     );
     assert_eq!(
         text(o.token(&[("grant_type", "authorization_code")]).await).await,
-        error("invalid_request", "code, redirect_uri, client_id and code_verifier are required.")
+        error(
+            "invalid_request",
+            "code, redirect_uri, client_id and code_verifier are required."
+        )
     );
     assert_eq!(
         text(
             o.token(&[
-                ("grant_type", "authorization_code"), ("code", "x"), ("redirect_uri", REDIRECT),
-                ("client_id", "bogus"), ("code_verifier", "y"),
+                ("grant_type", "authorization_code"),
+                ("code", "x"),
+                ("redirect_uri", REDIRECT),
+                ("client_id", "bogus"),
+                ("code_verifier", "y"),
             ])
             .await
         )
@@ -363,25 +402,30 @@ async fn token_errors_match_the_real_server() {
     let verifier = "y".repeat(44);
     let response = o
         .token(&[
-            ("grant_type", "authorization_code"), ("code", "x"), ("redirect_uri", REDIRECT),
-            ("client_id", &client), ("code_verifier", &verifier),
+            ("grant_type", "authorization_code"),
+            ("code", "x"),
+            ("redirect_uri", REDIRECT),
+            ("client_id", &client),
+            ("code_verifier", &verifier),
         ])
         .await;
     assert_eq!(response.headers()["cache-control"], "no-store");
     assert_eq!(response.headers()["pragma"], "no-cache");
     assert_eq!(
         text(response).await,
-        error("invalid_grant", "The authorization code is invalid or expired.")
+        error(
+            "invalid_grant",
+            "The authorization code is invalid or expired."
+        )
     );
     // Only form bodies.
-    let json_body = o
-        .h
-        .http
-        .post(o.h.url("/oauth/mcp/token"))
-        .json(&json!({"grant_type": "authorization_code"}))
-        .send()
-        .await
-        .unwrap();
+    let json_body =
+        o.h.http
+            .post(o.h.url("/oauth/mcp/token"))
+            .json(&json!({"grant_type": "authorization_code"}))
+            .send()
+            .await
+            .unwrap();
     assert_eq!(
         text(json_body).await,
         (415, "Unsupported content-type: application/json".into())
@@ -396,14 +440,13 @@ async fn a_pairing_code_signs_in_a_session_that_works_on_mcp_only_and_can_be_rev
 
     // `/mcp` accepts it, and says when the link's session now ends.
     let mcp = |token: &str, body: Value, session: Option<&str>| {
-        let mut request = o
-            .h
-            .http
-            .post(o.h.url("/mcp"))
-            .bearer_auth(token)
-            .header("content-type", "application/json")
-            .header("accept", "application/json, text/event-stream")
-            .json(&body);
+        let mut request =
+            o.h.http
+                .post(o.h.url("/mcp"))
+                .bearer_auth(token)
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream")
+                .json(&body);
         if let Some(session) = session {
             request = request.header("mcp-session-id", session);
         }
@@ -418,31 +461,32 @@ async fn a_pairing_code_signs_in_a_session_that_works_on_mcp_only_and_can_be_rev
     .await
     .unwrap();
     assert_eq!(init.status(), 200);
-    let expires = init.headers()["t3-link-expires-at"].to_str().unwrap().to_owned();
+    let expires = init.headers()["t3-link-expires-at"]
+        .to_str()
+        .unwrap()
+        .to_owned();
     assert!(expires.ends_with('Z') && expires.len() == 24, "{expires}");
 
     // It is not an environment session.
-    let session = o
-        .h
-        .http
-        .get(o.h.url("/api/auth/session"))
-        .bearer_auth(&access_token)
-        .send()
-        .await
-        .unwrap();
+    let session =
+        o.h.http
+            .get(o.h.url("/api/auth/session"))
+            .bearer_auth(&access_token)
+            .send()
+            .await
+            .unwrap();
     let state: Value = session.json().await.unwrap();
     assert_eq!(state["authenticated"], false);
 
     // Revoking ends it, and revoking again is still a 200.
     for _ in 0..2 {
-        let revoked = o
-            .h
-            .http
-            .post(o.h.url("/oauth/mcp/revoke"))
-            .form(&[("token", access_token.as_str())])
-            .send()
-            .await
-            .unwrap();
+        let revoked =
+            o.h.http
+                .post(o.h.url("/oauth/mcp/revoke"))
+                .form(&[("token", access_token.as_str())])
+                .send()
+                .await
+                .unwrap();
         assert_eq!(revoked.status(), 200);
     }
     let after = mcp(
@@ -490,8 +534,12 @@ async fn an_authorization_code_is_single_use_and_needs_its_verifier() {
     }
     let exchange = |code: &str, verifier: &str| {
         let form = [
-            ("grant_type", "authorization_code"), ("code", code), ("redirect_uri", REDIRECT),
-            ("client_id", client.as_str()), ("code_verifier", verifier), ("resource", resource.as_str()),
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("redirect_uri", REDIRECT),
+            ("client_id", client.as_str()),
+            ("code_verifier", verifier),
+            ("resource", resource.as_str()),
         ]
         .map(|(k, v)| (k.to_owned(), v.to_owned()));
         let (h, url) = (o.h.http.clone(), o.h.url("/oauth/mcp/token"));
@@ -526,12 +574,18 @@ async fn linking_takes_a_plain_or_link_code_but_never_an_app_approval_code() {
     .credential;
     assert!(approval.starts_with("AUTO-"));
     let (status, body) = text(
-        o.decide(auth.clone(), json!({"_tag": "pairing-code", "access": "auto", "code": approval}))
-            .await,
+        o.decide(
+            auth.clone(),
+            json!({"_tag": "pairing-code", "access": "auto", "code": approval}),
+        )
+        .await,
     )
     .await;
     assert_eq!(status, 400);
-    assert_eq!(body, r#"{"_tag":"AuthMcpApprovalError","message":"Linking needs a plain pairing code, not an app approval code."}"#);
+    assert_eq!(
+        body,
+        r#"{"_tag":"AuthMcpApprovalError","message":"Linking needs a plain pairing code, not an app approval code."}"#
+    );
 
     // A code minted for linking at `auto` links at `auto` only.
     let link_code = issue_pairing_credential(
@@ -545,14 +599,23 @@ async fn linking_takes_a_plain_or_link_code_but_never_an_app_approval_code() {
     .unwrap()
     .credential;
     let (status, _) = text(
-        o.decide(auth.clone(), json!({"_tag": "pairing-code", "access": "full-access", "code": link_code}))
-            .await,
+        o.decide(
+            auth.clone(),
+            json!({"_tag": "pairing-code", "access": "full-access", "code": link_code}),
+        )
+        .await,
     )
     .await;
-    assert_eq!(status, 400, "another level is refused, and the code is kept");
+    assert_eq!(
+        status, 400,
+        "another level is refused, and the code is kept"
+    );
     let (status, body) = text(
-        o.decide(auth, json!({"_tag": "pairing-code", "access": "auto", "code": link_code}))
-            .await,
+        o.decide(
+            auth,
+            json!({"_tag": "pairing-code", "access": "auto", "code": link_code}),
+        )
+        .await,
     )
     .await;
     assert_eq!(status, 200, "{body}");
@@ -576,7 +639,10 @@ async fn the_authorize_endpoint_hands_over_to_the_approval_page() {
         .await
         .unwrap();
     assert_eq!(response.status(), 302);
-    assert_eq!(response.headers()["location"], format!("/connect-agent?{query}"));
+    assert_eq!(
+        response.headers()["location"],
+        format!("/connect-agent?{query}")
+    );
     let page = http.get(o.h.url("/connect-agent")).send().await.unwrap();
     assert_eq!(page.status(), 200);
     assert!(page.text().await.unwrap().contains("Connect an agent"));
@@ -587,7 +653,10 @@ async fn the_authorize_endpoint_hands_over_to_the_approval_page() {
         .await
         .unwrap();
     assert_eq!(unknown.status(), 400);
-    assert_eq!(unknown.headers()["content-type"], "text/html; charset=utf-8");
+    assert_eq!(
+        unknown.headers()["content-type"],
+        "text/html; charset=utf-8"
+    );
     let pkce = http
         .get(o.h.url(&format!(
             "/oauth/mcp/authorize?response_type=code&client_id={client}&redirect_uri={REDIRECT}&state=s"
@@ -600,6 +669,8 @@ async fn the_authorize_endpoint_hands_over_to_the_approval_page() {
         pkce.headers()["location"]
             .to_str()
             .unwrap()
-            .starts_with(&format!("{REDIRECT}?error=invalid_request&error_description=PKCE+with"))
+            .starts_with(&format!(
+                "{REDIRECT}?error=invalid_request&error_description=PKCE+with"
+            ))
     );
 }

@@ -442,10 +442,7 @@ impl AuthStore {
     }
 
     /// Checks the signature and expiry of a signed token and decodes its claims.
-    pub(crate) fn verify<T: for<'de> Deserialize<'de>>(
-        &self,
-        token: &str,
-    ) -> Result<T, AuthError> {
+    pub(crate) fn verify<T: for<'de> Deserialize<'de>>(&self, token: &str) -> Result<T, AuthError> {
         let (payload, signature) = token
             .trim()
             .split_once('.')
@@ -484,7 +481,10 @@ fn add_column_if_missing(
         .filter_map(Result::ok)
         .any(|name| name == column);
     if !exists {
-        db.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"), [])?;
+        db.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
+            [],
+        )?;
     }
     Ok(())
 }

@@ -41,7 +41,10 @@ pub const LINKED_ENVIRONMENTS_OFF: &str =
 /// How long a peer's descriptor or MCP handshake may take before a route counts as unreachable.
 /// A tailnet or relayed route to a machine that is waking up takes longer.
 pub fn probe_timeout(origin: &str) -> Duration {
-    match Url::parse(origin).ok().and_then(|u| u.host_str().map(str::to_owned)) {
+    match Url::parse(origin)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+    {
         Some(host) if is_local_loopback_host(&host) => Duration::from_secs(3),
         _ => Duration::from_secs(10),
     }
@@ -82,7 +85,9 @@ pub fn peer_origin(url: &str) -> Result<String, PeerLinkError> {
         .filter(|u| matches!(u.scheme(), "http" | "https"))
     else {
         // Never the address as given: it may hold a username, password or query.
-        return Err(unreachable("That address is not an http or https address.".into()));
+        return Err(unreachable(
+            "That address is not an http or https address.".into(),
+        ));
     };
     let host = parsed.host_str().unwrap_or_default();
     let origin = parsed.origin().ascii_serialization();
@@ -101,6 +106,8 @@ pub struct ResolvedPeerLink {
     /// The first address that answered as this peer.
     pub url: String,
     pub token: String,
+    /// The peer serves its threads to a link (`capabilities.linkThreadStream`).
+    pub serves_threads: bool,
 }
 
 /// Whether a peer holds a linked agent to its limits and keeps its work within its link.
@@ -140,9 +147,13 @@ impl PeerLinks {
 
     /// Links of the environment in `home`, for the command line: no server needs to run.
     pub fn open_in_home(home: &std::path::Path) -> Result<PeerLinks, PeerLinkError> {
-        let environment_id = crate::environment::load_or_create_environment_id(home).map_err(|e| {
-            PeerLinkError::new(PeerLinkFailure::Storage, format!("Could not read the environment id: {e}"))
-        })?;
+        let environment_id =
+            crate::environment::load_or_create_environment_id(home).map_err(|e| {
+                PeerLinkError::new(
+                    PeerLinkFailure::Storage,
+                    format!("Could not read the environment id: {e}"),
+                )
+            })?;
         Ok(PeerLinks::new(
             LinkStore::open(home)?,
             Arc::new(AtomicBool::new(true)),
@@ -161,7 +172,10 @@ impl PeerLinks {
     }
 
     /// The environment answering at `origin`, or why nothing there answers as T3 Code.
-    pub async fn probe(&self, origin: &str) -> Result<ExecutionEnvironmentDescriptor, PeerLinkError> {
+    pub async fn probe(
+        &self,
+        origin: &str,
+    ) -> Result<ExecutionEnvironmentDescriptor, PeerLinkError> {
         let timeout = probe_timeout(origin);
         let attempt = || async {
             self.http
@@ -181,13 +195,18 @@ impl PeerLinks {
         let not_t3 = || {
             PeerLinkError::new(
                 PeerLinkFailure::NotAT3Environment,
-                format!("{origin} answered, but not as a T3 Code environment this version understands."),
+                format!(
+                    "{origin} answered, but not as a T3 Code environment this version understands."
+                ),
             )
         };
         match response {
             Err(error) if error.is_timeout() => Err(PeerLinkError::new(
                 PeerLinkFailure::Unreachable,
-                format!("{origin} did not answer within {} seconds.", timeout.as_secs()),
+                format!(
+                    "{origin} did not answer within {} seconds.",
+                    timeout.as_secs()
+                ),
             )),
             Err(_) => Err(PeerLinkError::new(
                 PeerLinkFailure::Unreachable,
@@ -227,10 +246,13 @@ impl PeerLinks {
         let incompatible = || {
             PeerLinkError::new(
                 PeerLinkFailure::Incompatible,
-                format!("{origin} answered the sign-in in a shape this version does not understand. Update both environments."),
+                format!(
+                    "{origin} answered the sign-in in a shape this version does not understand. Update both environments."
+                ),
             )
         };
-        let rejected = |message: String| PeerLinkError::new(PeerLinkFailure::PairingRejected, message);
+        let rejected =
+            |message: String| PeerLinkError::new(PeerLinkFailure::PairingRejected, message);
 
         let registered = self
             .http
@@ -283,10 +305,10 @@ impl PeerLinks {
             .map_err(transport)?;
         let status = decided.status();
         let body: Value = decided.json().await.map_err(|_| incompatible())?;
-        if status == reqwest::StatusCode::BAD_REQUEST
-            && body["_tag"] == "AuthMcpApprovalError"
-        {
-            return Err(rejected(body["message"].as_str().unwrap_or_default().to_owned()));
+        if status == reqwest::StatusCode::BAD_REQUEST && body["_tag"] == "AuthMcpApprovalError" {
+            return Err(rejected(
+                body["message"].as_str().unwrap_or_default().to_owned(),
+            ));
         }
         let redirect = body["redirectTo"]
             .as_str()
@@ -328,7 +350,9 @@ impl PeerLinks {
         if status == reqwest::StatusCode::BAD_REQUEST
             && let Some(description) = body["error_description"].as_str()
         {
-            return Err(rejected(format!("The peer refused the sign-in: {description}")));
+            return Err(rejected(format!(
+                "The peer refused the sign-in: {description}"
+            )));
         }
         match (body["access_token"].as_str(), body["expires_in"].as_u64()) {
             (Some(token), Some(expires_in)) if status.is_success() => {
@@ -358,7 +382,10 @@ impl PeerLinks {
                         answered_as: Some(descriptor.label.clone()),
                         ..PeerLinkError::new(
                             PeerLinkFailure::Unreachable,
-                            format!("{origin} answered as another environment, {}.", descriptor.label),
+                            format!(
+                                "{origin} answered as another environment, {}.",
+                                descriptor.label
+                            ),
                         )
                     });
                 }
@@ -425,7 +452,10 @@ impl PeerLinks {
         keep_linked: bool,
     ) -> Result<(PeerLink, bool), PeerLinkError> {
         if !self.enabled() {
-            return Err(PeerLinkError::new(PeerLinkFailure::Disabled, LINKED_ENVIRONMENTS_OFF));
+            return Err(PeerLinkError::new(
+                PeerLinkFailure::Disabled,
+                LINKED_ENVIRONMENTS_OFF,
+            ));
         }
         let mut urls = vec![input.url.clone()];
         urls.extend(input.alternate_urls.clone().unwrap_or_default());
@@ -595,7 +625,10 @@ impl PeerLinks {
     }
 
     /// Forgets the link here, then asks the peer to end the link's session.
-    pub async fn unlink(&self, environment_id: &str) -> Result<PeerLinkRemoveResult, PeerLinkError> {
+    pub async fn unlink(
+        &self,
+        environment_id: &str,
+    ) -> Result<PeerLinkRemoveResult, PeerLinkError> {
         let Some((secret_name, urls)) = self.store.delete(environment_id)? else {
             return Ok(PeerLinkRemoveResult {
                 removed: false,
@@ -640,7 +673,9 @@ impl PeerLinks {
         let not_linked = || {
             PeerLinkError::new(
                 PeerLinkFailure::UnknownLink,
-                format!("This environment is not linked to {environment_id}. t3_environment_links lists the linked ones."),
+                format!(
+                    "This environment is not linked to {environment_id}. t3_environment_links lists the linked ones."
+                ),
             )
         };
         let stored = self.store.get(environment_id)?.ok_or_else(not_linked)?;
@@ -660,7 +695,10 @@ impl PeerLinks {
             }
             return Err(PeerLinkError::new(
                 PeerLinkFailure::UnknownLink,
-                format!("The link to {} lost its credential. Link it again.", link.label),
+                format!(
+                    "The link to {} lost its credential. Link it again.",
+                    link.label
+                ),
             ));
         };
         // The token goes only to an address that still answers as this peer. The addresses
@@ -691,6 +729,7 @@ impl PeerLinks {
         if peer.label != link.label {
             self.store.set_label(environment_id, &peer.label);
         }
+        let serves_threads = peer.capabilities.other.get("linkThreadStream") == Some(&Value::Bool(true));
         Ok(ResolvedPeerLink {
             link: PeerLink {
                 label: peer.label,
@@ -698,6 +737,7 @@ impl PeerLinks {
             },
             url,
             token,
+            serves_threads,
         })
     }
 
@@ -744,17 +784,39 @@ mod tests {
 
     #[test]
     fn plain_http_is_for_this_machine_and_tailnets_only() {
-        assert_eq!(peer_origin("http://127.0.0.1:3774/x?y=1").unwrap(), "http://127.0.0.1:3774");
-        assert_eq!(peer_origin("http://localhost:1").unwrap(), "http://localhost:1");
-        assert_eq!(peer_origin("http://100.101.102.103:3774").unwrap(), "http://100.101.102.103:3774");
-        assert_eq!(peer_origin("http://box.tail1234.ts.net").unwrap(), "http://box.tail1234.ts.net");
-        assert_eq!(peer_origin("https://example.com/path").unwrap(), "https://example.com");
+        assert_eq!(
+            peer_origin("http://127.0.0.1:3774/x?y=1").unwrap(),
+            "http://127.0.0.1:3774"
+        );
+        assert_eq!(
+            peer_origin("http://localhost:1").unwrap(),
+            "http://localhost:1"
+        );
+        assert_eq!(
+            peer_origin("http://100.101.102.103:3774").unwrap(),
+            "http://100.101.102.103:3774"
+        );
+        assert_eq!(
+            peer_origin("http://box.tail1234.ts.net").unwrap(),
+            "http://box.tail1234.ts.net"
+        );
+        assert_eq!(
+            peer_origin("https://example.com/path").unwrap(),
+            "https://example.com"
+        );
         let plain = peer_origin("http://192.168.1.5:3774").unwrap_err();
         assert_eq!(plain.reason, PeerLinkFailure::Unreachable);
-        assert!(plain.message.starts_with("http://192.168.1.5:3774 is plain http"));
+        assert!(
+            plain
+                .message
+                .starts_with("http://192.168.1.5:3774 is plain http")
+        );
         let junk = peer_origin("ftp://user:pw@host").unwrap_err();
         // Never the address as given.
-        assert_eq!(junk.message, "That address is not an http or https address.");
+        assert_eq!(
+            junk.message,
+            "That address is not an http or https address."
+        );
     }
 
     #[test]
@@ -762,9 +824,13 @@ mod tests {
         let mut peer = crate::environment::descriptor("e", "L", "1");
         peer.capabilities.other.clear();
         assert!(!link_limits_hold(&peer));
-        peer.capabilities.other.insert("mcpModeLimitHeader".into(), Value::Bool(true));
+        peer.capabilities
+            .other
+            .insert("mcpModeLimitHeader".into(), Value::Bool(true));
         assert!(!link_limits_hold(&peer));
-        peer.capabilities.other.insert("linkFence".into(), Value::Bool(true));
+        peer.capabilities
+            .other
+            .insert("linkFence".into(), Value::Bool(true));
         assert!(link_limits_hold(&peer));
     }
 
@@ -776,10 +842,12 @@ mod tests {
         });
         let fast = Box::pin(async { Some("fast") });
         let nothing = Box::pin(async { None });
-        let futures: Vec<std::pin::Pin<Box<dyn std::future::Future<Output = Option<&str>> + Send>>> =
-            vec![slow, nothing, fast];
+        let futures: Vec<
+            std::pin::Pin<Box<dyn std::future::Future<Output = Option<&str>> + Send>>,
+        > = vec![slow, nothing, fast];
         assert_eq!(first_some(futures).await, Some("fast"));
-        let none: Vec<std::pin::Pin<Box<dyn std::future::Future<Output = Option<u8>> + Send>>> = vec![];
+        let none: Vec<std::pin::Pin<Box<dyn std::future::Future<Output = Option<u8>> + Send>>> =
+            vec![];
         assert_eq!(first_some(none).await, None);
     }
 }

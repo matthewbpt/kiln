@@ -12,6 +12,7 @@
 mod links;
 mod mcp_client;
 mod orchestrator_source;
+mod relay;
 mod rpc;
 mod store;
 mod thread_routes;
@@ -27,6 +28,7 @@ pub use links::{
     peer_origin, probe_timeout,
 };
 pub use mcp_client::PeerMcpClient;
+pub use relay::{PeerThreadRelay, ThreadReadError};
 pub use store::{LinkStore, PEER_DB_FILE, StoredLink};
 pub use thread_routes::LinkedThreadSource;
 
@@ -64,6 +66,7 @@ pub struct PeerSupport {
     authenticator: Arc<OAuthAuthenticator>,
     links: Arc<PeerLinks>,
     client: Arc<PeerMcpClient>,
+    relay: Arc<PeerThreadRelay>,
     state: Arc<ServerState>,
     source: Arc<OnceLock<Arc<dyn LinkedThreadSource>>>,
 }
@@ -90,6 +93,7 @@ impl PeerSupport {
                 links_enabled: enabled.shared(),
             }),
             client: Arc::new(PeerMcpClient::new(links.clone())),
+            relay: Arc::new(PeerThreadRelay::new(links.clone())),
             enabled,
             oauth,
             links,
@@ -128,5 +132,6 @@ impl PeerSupport {
 
     pub(crate) fn register(&self, registry: &mut Registry) {
         rpc::register(registry, self.links.clone());
+        rpc::register_relay(registry, self.relay.clone());
     }
 }

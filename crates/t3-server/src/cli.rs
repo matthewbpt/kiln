@@ -366,13 +366,16 @@ async fn environment(home: &Path, command: EnvironmentCommand) -> anyhow::Result
             Ok(())
         }
         EnvironmentCommand::Unlink { environment_id } => {
-            let result = PeerLinks::open_in_home(home)?.unlink(&environment_id).await?;
+            let result = PeerLinks::open_in_home(home)?
+                .unlink(&environment_id)
+                .await?;
             println!(
                 "{}",
                 match (result.removed, result.ended_there) {
                     (false, _) => "That environment is not linked.",
                     (true, Some(true)) => "Forgotten here, and its session there is ended.",
-                    (true, _) => "Forgotten here. Its session there was not reached; it expires on its own.",
+                    (true, _) =>
+                        "Forgotten here. Its session there was not reached; it expires on its own.",
                 }
             );
             Ok(())
@@ -422,7 +425,11 @@ async fn link(home: &Path, args: LinkArgs) -> anyhow::Result<()> {
         } else {
             std::fs::read_to_string(from).with_context(|| format!("reading {from}"))?
         };
-        for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        for line in text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        {
             let (url, code) = line
                 .split_once(char::is_whitespace)
                 .with_context(|| format!("expected `<url> <pairing-code>`, got {line:?}"))?;
@@ -450,7 +457,11 @@ async fn link(home: &Path, args: LinkArgs) -> anyhow::Result<()> {
         match links.link_with(&input, args.from.is_some()).await {
             Ok((link, already)) => println!(
                 "{} {} ({}) with {} access.",
-                if already { "Already linked to" } else { "Linked to" },
+                if already {
+                    "Already linked to"
+                } else {
+                    "Linked to"
+                },
                 link.label,
                 link.environment_id,
                 link.access.as_str()

@@ -281,8 +281,7 @@ impl McpOAuth {
         if !constant_time_eq(&self.sign("mcp-client-id", body), signature) {
             return None;
         }
-        let payload: Value =
-            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(body).ok()?).ok()?;
+        let payload: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(body).ok()?).ok()?;
         let object = payload.as_object()?;
         if object.get("v") != Some(&json!(1)) {
             return None;
@@ -301,10 +300,7 @@ impl McpOAuth {
     }
 
     /// Registers a client: its `client_id` is a signed record of what it asked for.
-    pub fn register(
-        &self,
-        metadata: McpClientRegistration,
-    ) -> Result<McpOAuthClient, OAuthError> {
+    pub fn register(&self, metadata: McpClientRegistration) -> Result<McpOAuthClient, OAuthError> {
         let raw_name = metadata.client_name.as_deref().map(str::trim).unwrap_or("");
         let name: String = if raw_name.is_empty() {
             DEFAULT_CLIENT_NAME
@@ -321,7 +317,10 @@ impl McpOAuth {
                 format!("Register between 1 and {MAX_REDIRECT_URIS} redirect URIs."),
             ));
         }
-        if !redirect_uris.iter().all(|uri| parse_redirect(uri).is_some()) {
+        if !redirect_uris
+            .iter()
+            .all(|uri| parse_redirect(uri).is_some())
+        {
             return Err(OAuthError::new(
                 "invalid_redirect_uri",
                 "Redirect URIs must be https, or http on localhost, 127.0.0.1 or [::1].",
@@ -393,7 +392,10 @@ impl McpOAuth {
                 "Only response_type=code is supported.".into(),
             ));
         }
-        let challenge = request.code_challenge.as_deref().filter(|c| is_code_challenge(c));
+        let challenge = request
+            .code_challenge
+            .as_deref()
+            .filter(|c| is_code_challenge(c));
         let (true, Some(code_challenge)) = (
             request.code_challenge_method.as_deref() == Some("S256"),
             challenge,
@@ -453,7 +455,9 @@ impl McpOAuth {
             McpApprovalDecision::PairingCode { access, code } => {
                 // An approval code is for one app's sign-in, never for linking an environment.
                 if authorization.client.peer_link && is_mcp_approval_code(code) {
-                    return Err("Linking needs a plain pairing code, not an app approval code.".into());
+                    return Err(
+                        "Linking needs a plain pairing code, not an app approval code.".into(),
+                    );
                 }
                 match self.state.auth_store.consume_mcp_approval_code(
                     code,
@@ -562,7 +566,9 @@ impl McpOAuth {
                 tracing::error!(%error, "could not issue an MCP client session");
                 OAuthError::new("invalid_grant", "The session could not be issued.")
             })?;
-        let expires_in = (issued.expires_at - chrono::Utc::now()).num_seconds().max(0) as u64;
+        let expires_in = (issued.expires_at - chrono::Utc::now())
+            .num_seconds()
+            .max(0) as u64;
         Ok(McpTokenResult {
             access_token: issued.token,
             token_type: "Bearer".into(),
@@ -801,11 +807,7 @@ enum Resolved {
     Reply(Response),
 }
 
-fn resolve(
-    oauth: &McpOAuth,
-    urls: &Urls,
-    request: &McpAuthorizationRequest,
-) -> Resolved {
+fn resolve(oauth: &McpOAuth, urls: &Urls, request: &McpAuthorizationRequest) -> Resolved {
     match oauth.validate_authorization(urls, request) {
         Ok(authorization) => Resolved::Ready(authorization),
         Err(AuthorizationFailure::Page(message)) => Resolved::Reply(approval_error(message)),
@@ -925,4 +927,3 @@ async fn revoke(State(oauth): Oauth, headers: HeaderMap, body: Bytes) -> Respons
     }
     no_store(StatusCode::OK.into_response())
 }
-
