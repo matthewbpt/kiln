@@ -1099,3 +1099,23 @@ fn a_refused_command_shows_in_the_sidebar(cx: &mut TestAppContext) {
         assert!(window.try_find("sidebar-notice").is_some());
     });
 }
+
+#[gpui_kit::test]
+fn a_seeded_ui_font_replaces_the_system_font_without_losing_the_registered_theme(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::component::{ActiveTheme as _, Theme, ThemeRegistry};
+    cx.update(|cx| {
+        t3_app::init_with_ui_font(Some("Test Sans".into()), cx);
+        let theme = Theme::global(cx);
+        assert_eq!(theme.font_family.as_ref(), "Test Sans");
+        let registry = ThemeRegistry::global(cx);
+        assert_eq!(theme.light_theme.name, registry.default_light_theme().name);
+        assert_eq!(theme.dark_theme.name, registry.default_dark_theme().name);
+        // The app's colors still apply on top.
+        assert_eq!(
+            cx.theme().background,
+            t3_app::theme::Tokens::for_appearance(t3_app::theme::Appearance::Light).background
+        );
+    });
+}

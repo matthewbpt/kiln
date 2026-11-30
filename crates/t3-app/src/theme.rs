@@ -2,7 +2,7 @@
 //! (zinc/neutral palette, indigo primary), plus the glue that pushes them into
 //! gpui-component's global theme and follows the system appearance.
 
-use gpui_kit::component::{Theme, ThemeMode};
+use gpui_kit::component::{Theme, ThemeMode, ThemeRegistry};
 use gpui_kit::{App, Global, Hsla, Window, WindowAppearance, rgb, rgba};
 
 use crate::model::{ThemePreference, ThreadStatus};
@@ -164,6 +164,7 @@ impl ActiveTokens for App {
 /// Installs the tokens for `appearance` and maps them onto gpui-component's
 /// theme so its widgets (inputs, buttons, menus, scrollbars) match.
 pub fn apply(appearance: Appearance, cx: &mut App) {
+    let ui_font = platform_ui_font(cx);
     let tokens = Tokens::for_appearance(appearance);
     cx.set_global(tokens);
     Theme::change(
@@ -176,9 +177,8 @@ pub fn apply(appearance: Appearance, cx: &mut App) {
     );
     Theme::update(cx, |theme| {
         let t = &tokens;
-        // `.SystemUIFont` only resolves on macOS; give Linux a real family.
-        if !cfg!(target_os = "macos") {
-            theme.font_family = "Noto Sans".into();
+        if let Some(family) = &ui_font {
+            theme.font_family = family.clone();
         }
         theme.background = t.background;
         theme.foreground = t.foreground;
@@ -217,6 +217,67 @@ pub fn apply(appearance: Appearance, cx: &mut App) {
         theme.radius_lg = gpui_kit::px(12.);
         theme.font_size = gpui_kit::px(14.);
     });
+}
+
+/// Families to try for UI text off macOS, in order: the desktops' own, then common ones.
+const UI_FONT_CANDIDATES: &[&str] = &[
+    "Noto Sans",
+    "Ubuntu",
+    "Cantarell",
+    "Adwaita Sans",
+    "DejaVu Sans",
+    "Liberation Sans",
+    "Arial",
+];
+
+/// The first of [`UI_FONT_CANDIDATES`] that is installed.
+pub fn pick_ui_font(installed: &[String]) -> Option<&'static str> {
+    UI_FONT_CANDIDATES
+        .iter()
+        .copied()
+        .find(|candidate| installed.iter().any(|name| name == candidate))
+}
+
+/// The family to draw UI text with off macOS: GPUI's virtual `.SystemUIFont` names a family
+/// that most Linux desktops lack ("failed to load font .SystemUIFont"), so ask for a real
+/// installed one. `None` on macOS (where it resolves) or when none of the candidates exist.
+pub fn platform_ui_font(cx: &App) -> Option<gpui_kit::SharedString> {
+    if cfg!(target_os = "macos") {
+        return None;
+    }
+    static INSTALLED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let installed = INSTALLED.get_or_init(|| cx.text_system().all_font_names());
+    pick_ui_font(installed).map(Into::into)
+}
+
+/// Makes gpui-component's theme start on `family` instead of `.SystemUIFont`, before
+/// [`gpui_kit::init`] runs: its theme setup looks `.SystemUIFont` up while the theme still names
+/// it, which is what logs the missing-font warning on Linux. Does nothing when there is no
+/// family to use. Pair with [`adopt_registered_themes`] after init.
+pub fn seed_ui_font(family: Option<gpui_kit::SharedString>, cx: &mut App) {
+    let Some(family) = family.filter(|_| !cx.has_global::<Theme>()) else {
+        return;
+    };
+    let mut theme = Theme::default();
+    theme.font_family = family;
+    cx.set_global(theme);
+}
+
+/// A theme seeded by [`seed_ui_font`] has no registered light and dark themes (the registry
+/// did not exist yet): give it the defaults and load them.
+pub fn adopt_registered_themes(cx: &mut App) {
+    let (light, dark) = {
+        let registry = ThemeRegistry::global(cx);
+        (
+            registry.default_light_theme().clone(),
+            registry.default_dark_theme().clone(),
+        )
+    };
+    let theme = Theme::global_mut(cx);
+    theme.light_theme = light;
+    theme.dark_theme = dark;
+    let mode = theme.mode;
+    Theme::change(mode, None, cx);
 }
 
 /// The user's theme choice, kept as a global so the system-appearance observer can honor it.
@@ -283,5 +344,32 @@ mod tests {
         assert!(l.foreground.l < d.foreground.l);
         assert_eq!(l.status_color(ThreadStatus::Idle), None);
         assert_eq!(l.status_color(ThreadStatus::Error), Some(l.error));
+    }
+}
+
+#[cfg(test)]
+mod font_tests {
+    use super::pick_ui_font;
+
+    fn installed(names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
+    #[test]
+    fn the_first_installed_candidate_is_used() {
+        assert_eq!(
+            pick_ui_font(&installed(&["DejaVu Sans", "Noto Sans", "Ubuntu"])),
+            Some("Noto Sans")
+        );
+        assert_eq!(
+            pick_ui_font(&installed(&["Liberation Sans", "DejaVu Sans"])),
+            Some("DejaVu Sans")
+        );
+    }
+
+    #[test]
+    fn no_candidate_installed_leaves_the_system_font() {
+        assert_eq!(pick_ui_font(&installed(&["Papyrus"])), None);
+        assert_eq!(pick_ui_font(&[]), None);
     }
 }
