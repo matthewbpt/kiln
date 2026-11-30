@@ -23,13 +23,20 @@ fn register_count(registry: &mut Registry) {
     struct Input {
         n: u64,
         delay_ms: u64,
+        /// Quiet time before the first item.
+        #[serde(default)]
+        lead_ms: u64,
     }
     registry.register_stream(
         "test.count",
         AuthScope::OrchestrationRead,
         |_, input: Input| {
             let delay = Duration::from_millis(input.delay_ms);
+            let lead = Duration::from_millis(input.lead_ms);
             stream::iter(0..input.n).then(move |i| async move {
+                if i == 0 {
+                    tokio::time::sleep(lead).await;
+                }
                 tokio::time::sleep(delay).await;
                 RpcResult::Ok(i)
             })
@@ -270,12 +277,16 @@ async fn replays_the_annotated_mobile_session_as_far_as_implemented() {
 async fn spurious_acks_do_not_raise_credit_above_eight() {
     let harness = Harness::start_with(register_count).await;
     let mut ws = harness.connect_mobile().await;
-    ws.send(request(1, "test.count", json!({"n": 20, "delayMs": 40})))
-        .await;
+    ws.send(request(
+        1,
+        "test.count",
+        json!({"n": 20, "delayMs": 5, "leadMs": 200}),
+    ))
+    .await;
     for _ in 0..5 {
         ws.send(json!({"_tag": "Ack", "requestId": 1})).await;
     }
-    let held = ws.drain(Duration::from_millis(700)).await;
+    let held = ws.drain(Duration::from_millis(600)).await;
     assert_eq!(held.len(), 8, "{held:?}");
 }
 
