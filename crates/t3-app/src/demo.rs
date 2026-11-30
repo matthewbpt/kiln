@@ -339,27 +339,39 @@ impl Backend for DemoBackend {
             Command::LoadRefs {
                 environment_id,
                 cwd,
+                query,
+                cursor,
             } => {
+                // A repository with enough branches to need a second page.
+                let all: Vec<GitRef> = [
+                    ("main".to_owned(), false, true, true),
+                    ("feature/demo".to_owned(), false, false, false),
+                    ("origin/main".to_owned(), true, false, false),
+                ]
+                .into_iter()
+                .chain((1..=247).map(|n| (format!("demo/branch-{n:03}"), false, false, false)))
+                .map(|(name, is_remote, current, is_default)| GitRef {
+                    name,
+                    is_remote,
+                    current,
+                    is_default,
+                })
+                .filter(|r| r.name.contains(&query))
+                .collect();
+                let start = (cursor as usize).min(all.len());
+                let end = (start + crate::model::draft::REFS_PAGE_SIZE as usize).min(all.len());
                 let list = RefList {
                     is_repo: true,
                     has_primary_remote: true,
-                    refs: [
-                        ("main", false, true, true),
-                        ("feature/demo", false, false, false),
-                        ("origin/main", true, false, false),
-                    ]
-                    .into_iter()
-                    .map(|(name, is_remote, current, is_default)| GitRef {
-                        name: name.to_owned(),
-                        is_remote,
-                        current,
-                        is_default,
-                    })
-                    .collect(),
+                    refs: all[start..end].to_vec(),
+                    next_cursor: (end < all.len()).then_some(end as u64),
+                    total_count: all.len() as u64,
                 };
                 self.inner.lock().unwrap().broadcast(Update::RefsLoaded {
                     environment_id,
                     cwd,
+                    query,
+                    cursor,
                     result: Ok(list),
                 });
             }

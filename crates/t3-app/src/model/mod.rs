@@ -27,8 +27,9 @@ use chrono::{DateTime, Utc};
 
 pub use catalog::Catalog;
 pub use draft::{
-    BranchChoice, BranchPicker, DraftTarget, GitRef, LaunchTarget, MachineChoice, NewThreadChoice,
-    NewThreadDraft, RefList, WorkspaceMode, WorkspaceOption, WorkspacePlan,
+    BranchChoice, BranchPicker, BranchSearch, DraftTarget, GitRef, LaunchTarget, MachineChoice,
+    NewThreadChoice, NewThreadDraft, REFS_PAGE_SIZE, RefList, WorkspaceMode, WorkspaceOption,
+    WorkspacePlan,
 };
 pub use links::{LinkAccess, LinkStatus, LinkedEnvironment};
 pub use manage::{Confirmation, ConfirmedAction};
@@ -119,6 +120,9 @@ pub enum Update {
     RefsLoaded {
         environment_id: EnvironmentId,
         cwd: String,
+        /// What was searched for (empty: all refs) and where the page started.
+        query: String,
+        cursor: u64,
         result: Result<RefList, String>,
     },
     /// A [`Command::LaunchThread`] the server refused (or could not be asked): the thread was
@@ -219,6 +223,10 @@ pub enum Command {
     LoadRefs {
         environment_id: EnvironmentId,
         cwd: String,
+        /// Only refs matching this (empty: all of them).
+        query: String,
+        /// Where the page starts (`0` for the first).
+        cursor: u64,
     },
     /// Register a folder on an environment's machine as a project (`projects.mutate`
     /// `project.create`). The project shows up as an [`Update::ProjectUpserted`].
@@ -351,6 +359,12 @@ pub struct AppState {
     pending_project: Option<ProjectId>,
     /// The new-thread page, while it is up (no thread is selected then).
     new_draft: Option<NewThreadDraft>,
+    /// Unsent drafts set aside while the user looks elsewhere, by repository (or project).
+    stashed_drafts: HashMap<String, NewThreadDraft>,
+    /// The workspace last picked for each repository (or project): where its next draft starts.
+    last_workspace: HashMap<String, WorkspaceMode>,
+    /// The base branch last picked for each repository (or project).
+    last_base_branch: HashMap<String, String>,
 }
 
 fn fallback_catalog() -> &'static Catalog {
@@ -452,8 +466,10 @@ impl AppState {
             Update::RefsLoaded {
                 environment_id,
                 cwd,
+                query,
+                cursor,
                 result,
-            } => self.apply_refs(&environment_id, &cwd, result),
+            } => self.apply_refs(&environment_id, &cwd, &query, cursor, result),
             Update::LaunchFailed { thread_id, message } => self.fail_launch(&thread_id, message),
             Update::ThreadRemoved(id) => {
                 // A server drops an archived thread from its live shell stream; a thread archived
@@ -743,7 +759,7 @@ impl AppState {
     pub fn select(&mut self, id: &ThreadId) {
         if self.threads.contains_key(id) {
             self.selected = Some(id.clone());
-            self.new_draft = None;
+            self.stash_draft();
         }
     }
 
@@ -770,7 +786,7 @@ impl AppState {
             None => order.len() - 1,
         };
         self.selected = Some(order[ix].clone());
-        self.new_draft = None;
+        self.stash_draft();
     }
 
     pub fn toggle_project_collapsed(&mut self, id: &ProjectId) {

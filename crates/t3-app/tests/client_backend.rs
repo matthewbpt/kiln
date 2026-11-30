@@ -511,6 +511,8 @@ async fn a_drafts_first_send_launches_a_thread_in_a_new_worktree_and_in_no_proje
     launched.backend.execute(Command::LoadRefs {
         environment_id: local.id.clone(),
         cwd: root.clone(),
+        query: String::new(),
+        cursor: 0,
     });
     let refs = next(&rx, |u| match u {
         Update::RefsLoaded {

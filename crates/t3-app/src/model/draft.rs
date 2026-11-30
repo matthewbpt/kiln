@@ -5,11 +5,17 @@
 //! worktree, the project's previous worktree), the worktree's base branch and the runtime mode.
 //! Nothing exists on the server until the first send, which becomes one
 //! [`Command::LaunchThread`] (`orchestration.launchThread`) carrying those choices.
+//!
+//! Like T3's web client, the pickers treat checkouts of one repository on different machines as
+//! one project (matched by the repository identity each server reports, not by name), remember
+//! each project's last workspace and base-branch choice, and keep an unsent draft while the user
+//! looks at another thread.
 
 use super::projects::comparable;
 use super::{
-    AppState, Command, ConnectionState, Environment, EnvironmentId, EnvironmentKind, ItemId,
-    ModelSelection, Project, ProjectId, RuntimeMode, ThreadId, ThreadShell, palette,
+    AppState, Command, ConnectionState, DefaultWorkspace, Environment, EnvironmentId,
+    EnvironmentKind, ItemId, ModelSelection, Project, ProjectId, RuntimeMode, ThreadId,
+    ThreadShell, palette,
 };
 
 /// Where a draft's thread will live.
@@ -65,12 +71,20 @@ pub struct GitRef {
     pub is_default: bool,
 }
 
-/// A project's refs as its machine reported them.
+/// The most refs one `vcs.listRefs` page holds (what the picker asks for).
+pub const REFS_PAGE_SIZE: u64 = 100;
+
+/// A project's refs as its machine reported them, one page at a time.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RefList {
     pub is_repo: bool,
     pub has_primary_remote: bool,
+    /// Every page so far.
     pub refs: Vec<GitRef>,
+    /// Where the next page starts; `None` when there is no more.
+    pub next_cursor: Option<u64>,
+    /// How many refs match in all.
+    pub total_count: u64,
 }
 
 impl RefList {
@@ -85,6 +99,20 @@ impl RefList {
     fn current(&self) -> Option<&GitRef> {
         self.refs.iter().find(|r| r.current && !r.is_remote)
     }
+
+    /// Adds the page that follows this one.
+    fn append(&mut self, page: RefList) {
+        self.refs.extend(page.refs);
+        self.next_cursor = page.next_cursor;
+        self.total_count = page.total_count;
+    }
+}
+
+/// A branch search in the picker: what was typed and what the machine found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchSearch {
+    pub query: String,
+    pub results: Option<RefList>,
 }
 
 /// The new-thread page's state.
@@ -97,11 +125,19 @@ pub struct NewThreadDraft {
     pub model: ModelSelection,
     pub runtime_mode: RuntimeMode,
     pub workspace: WorkspaceMode,
+    /// The user picked the workspace (rather than it being the project's default).
+    pub workspace_explicit: bool,
     /// The base branch picked for a new worktree; the project's default branch until then.
     pub base_branch: Option<String>,
     pub start_from_origin: bool,
     /// The project's refs, once its machine has answered.
     pub refs: Option<RefList>,
+    /// What is typed in the branch picker's search box (empty: the project's own refs).
+    pub branch_search: Option<BranchSearch>,
+    /// The refs page asked for and not yet answered: `(query, cursor)`.
+    pub refs_pending: Option<(String, u64)>,
+    /// Why the last search or page failed.
+    pub refs_error: Option<String>,
     /// The thread being created for the message just sent.
     pub launching: Option<ThreadId>,
     /// Why the last send failed.
@@ -124,8 +160,18 @@ pub struct BranchPicker {
     pub label: String,
     /// `false` in the current checkout, where the branch is only shown.
     pub editable: bool,
+    /// The refs that match the search (all of them with none), as far as they are loaded.
     pub choices: Vec<BranchChoice>,
     pub start_from_origin: bool,
+    /// What the search box holds.
+    pub query: String,
+    /// More refs match than are loaded: ask for the next page.
+    pub has_more: bool,
+    /// A page is on its way.
+    pub loading: bool,
+    /// How many refs match in all, once known.
+    pub total: Option<u64>,
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -140,6 +186,8 @@ pub struct BranchChoice {
 pub struct MachineChoice {
     pub environment_id: EnvironmentId,
     pub label: String,
+    /// Where the project lives on that machine (`None` for "No project").
+    pub path: Option<String>,
     pub selected: bool,
 }
 
@@ -228,57 +276,143 @@ impl AppState {
             })
     }
 
+    /// The projects the pickers offer, one group per repository: checkouts of one repository on
+    /// several machines are a single entry (matched by the identity each server reports, so the
+    /// folders and even their names may differ); a project with no identity stands alone. Each
+    /// group's members are listed in machine order (this computer first).
+    fn project_groups(&self) -> Vec<Vec<&Project>> {
+        let mut groups: Vec<(String, Vec<&Project>)> = Vec::new();
+        for project in self
+            .connected_environments()
+            .into_iter()
+            .flat_map(|e| {
+                self.projects
+                    .iter()
+                    .filter(move |p| p.environment_id == e.id)
+            })
+            .filter(|p| !p.archived && !self.is_scratch(p))
+        {
+            let key = group_key(project);
+            match groups.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, members)) => members.push(project),
+                None => groups.push((key, vec![project])),
+            }
+        }
+        groups.into_iter().map(|(_, members)| members).collect()
+    }
+
+    /// The group's member on `environment`: `prefer` if it is there, else the repository's top
+    /// level, else the first.
+    fn member_on<'a>(
+        members: &[&'a Project],
+        environment: &EnvironmentId,
+        prefer: Option<&ProjectId>,
+    ) -> Option<&'a Project> {
+        let here = || {
+            members
+                .iter()
+                .copied()
+                .filter(|p| &p.environment_id == environment)
+        };
+        here()
+            .find(|p| Some(&p.id) == prefer)
+            .or_else(|| here().find(|p| p.repository.as_ref().is_some_and(|r| r.at_root)))
+            .or_else(|| here().next())
+    }
+
     /// The rows of the project chooser: the current project first, then the others by recent
-    /// activity, with "No project" right after the current one.
+    /// activity, with "No project" right after the current one. A repository that lives on
+    /// several machines is one row.
     pub fn new_thread_choices(&self) -> Vec<NewThreadChoice> {
         let current = self.current_target();
-        let mut projects: Vec<&Project> = self
-            .projects
-            .iter()
-            .filter(|p| !p.archived && !self.is_scratch(p))
-            .filter(|p| {
-                self.environment(&p.environment_id)
-                    .is_some_and(|e| e.connection == ConnectionState::Connected)
-            })
-            .collect();
-        let activity = |p: &Project| {
+        let current_project = match &current {
+            Some(DraftTarget::Project(id)) => Some(id),
+            _ => None,
+        };
+        let activity = |members: &[&Project]| {
             self.threads
                 .values()
-                .filter(|t| t.project_id == p.id)
+                .filter(|t| members.iter().any(|p| p.id == t.project_id))
                 .map(|t| t.updated_at)
                 .max()
         };
-        let local = |p: &Project| {
+        let not_local = |p: &Project| {
             self.environment(&p.environment_id)
                 .is_none_or(|e| e.kind != EnvironmentKind::Local)
         };
-        let is_current =
-            |p: &Project| current.as_ref() == Some(&DraftTarget::Project(p.id.clone()));
-        projects.sort_by(|a, b| {
-            is_current(b)
-                .cmp(&is_current(a))
-                .then(local(a).cmp(&local(b)))
-                .then(activity(b).cmp(&activity(a)))
-                .then(a.name.cmp(&b.name))
+        // The row's target: the open project if it is in the group, else this computer's
+        // checkout, else the most recently used one.
+        let target_of = |members: &[&'_ Project]| -> usize {
+            let mut order: Vec<usize> = (0..members.len()).collect();
+            order.sort_by_key(|&ix| {
+                let p = members[ix];
+                (
+                    Some(&p.id) != current_project,
+                    not_local(p),
+                    std::cmp::Reverse(activity(&[p])),
+                )
+            });
+            order[0]
+        };
+        struct Row<'a> {
+            target: &'a Project,
+            members: Vec<&'a Project>,
+            is_current: bool,
+            activity: Option<chrono::DateTime<chrono::Utc>>,
+        }
+        let mut rows: Vec<Row> = self
+            .project_groups()
+            .into_iter()
+            .map(|members| {
+                let target = members[target_of(&members)];
+                Row {
+                    is_current: members.iter().any(|p| Some(&p.id) == current_project),
+                    activity: activity(&members),
+                    target,
+                    members,
+                }
+            })
+            .collect();
+        rows.sort_by(|a, b| {
+            b.is_current
+                .cmp(&a.is_current)
+                .then(not_local(a.target).cmp(&not_local(b.target)))
+                .then(b.activity.cmp(&a.activity))
+                .then(group_title(&a.members, a.target).cmp(&group_title(&b.members, b.target)))
         });
-        let mut choices: Vec<NewThreadChoice> = projects
+        let label_of = |p: &Project| {
+            self.environment(&p.environment_id)
+                .map(|e| e.label.as_str())
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let mut choices: Vec<NewThreadChoice> = rows
             .iter()
             .enumerate()
-            .map(|(ix, project)| {
-                let current = is_current(project);
-                let machine = self
-                    .environment(&project.environment_id)
-                    .map(|e| e.label.as_str())
-                    .unwrap_or_default();
+            .map(|(ix, row)| {
+                let mut also: Vec<String> = Vec::new();
+                for member in &row.members {
+                    let label = label_of(member);
+                    if member.environment_id != row.target.environment_id && !also.contains(&label)
+                    {
+                        also.push(label);
+                    }
+                }
                 NewThreadChoice {
-                    target: DraftTarget::Project(project.id.clone()),
-                    title: project.name.clone(),
+                    target: DraftTarget::Project(row.target.id.clone()),
+                    title: group_title(&row.members, row.target),
                     subtitle: format!(
-                        "{}{machine} · {}",
-                        if current { "Current · " } else { "" },
-                        project.workspace_root
+                        "{}{} · {}{}",
+                        if row.is_current { "Current · " } else { "" },
+                        label_of(row.target),
+                        row.target.workspace_root,
+                        if also.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · also on {}", also.join(", "))
+                        }
                     ),
-                    current,
+                    current: row.is_current,
                     number: (ix < 9).then_some(ix + 1),
                 }
             })
@@ -332,6 +466,9 @@ impl AppState {
 
     /// Opens the new-thread page for `target`. The command (if any) asks the project's machine
     /// for its refs; the draft is open (see [`AppState::is_drafting`]) whether or not there is one.
+    ///
+    /// An unsent draft for the same project (or repository, on any machine) comes back as it was
+    /// left; a draft left empty is not kept.
     pub fn start_draft(&mut self, target: DraftTarget) -> Option<Command> {
         let (environment_id, project_id) = match target {
             DraftTarget::Project(id) => {
@@ -348,25 +485,112 @@ impl AppState {
                 (environment, None)
             }
         };
+        let key = self.draft_key(&environment_id, project_id.as_ref());
+        if self.new_draft.as_ref().and_then(|d| self.key_of(d)) == Some(key.clone()) {
+            // Already on it.
+            return self.refs_command();
+        }
+        self.stash_draft();
+        if let Some(draft) = self.stashed_drafts.remove(&key)
+            && self.draft_is_valid(&draft)
+        {
+            if let Some(project) = &draft.project_id {
+                self.collapsed.remove(project);
+            }
+            self.selected = None;
+            self.new_draft = Some(draft);
+            return self.refs_command();
+        }
         let (model, runtime_mode) = self.initial_selection(project_id.as_ref(), &environment_id);
         if let Some(project) = &project_id {
             self.collapsed.remove(project);
         }
         self.selected = None;
+        let project = project_id.as_ref().and_then(|id| self.project(id));
+        let workspace = project.map_or(WorkspaceMode::CurrentCheckout, |p| {
+            self.default_workspace(p)
+        });
+        let base_branch = project.and_then(|p| self.last_base_branch.get(&group_key(p)).cloned());
         self.new_draft = Some(NewThreadDraft {
             environment_id,
             project_id,
             text: String::new(),
             model,
             runtime_mode,
-            workspace: WorkspaceMode::default(),
-            base_branch: None,
+            workspace,
+            workspace_explicit: false,
+            base_branch,
             start_from_origin: true,
             refs: None,
+            branch_search: None,
+            refs_pending: None,
+            refs_error: None,
             launching: None,
             error: None,
         });
+        // A remembered previous worktree may be gone by now.
+        if !self
+            .draft_workspace_options()
+            .iter()
+            .any(|o| o.mode == workspace)
+        {
+            if let Some(draft) = &mut self.new_draft {
+                draft.workspace = WorkspaceMode::CurrentCheckout;
+            }
+        }
         self.refs_command()
+    }
+
+    /// The key an unsent draft is kept under: its repository (or project), or "No project" on
+    /// its machine.
+    fn draft_key(&self, environment: &EnvironmentId, project: Option<&ProjectId>) -> String {
+        match project.and_then(|id| self.project(id)) {
+            Some(project) => group_key(project),
+            None => format!("none:{}", environment.as_str()),
+        }
+    }
+
+    fn key_of(&self, draft: &NewThreadDraft) -> Option<String> {
+        Some(self.draft_key(&draft.environment_id, draft.project_id.as_ref()))
+    }
+
+    /// Sets the draft aside (when it holds a message) as the user leaves it for a thread or
+    /// another project; it comes back with [`AppState::start_draft`].
+    pub(super) fn stash_draft(&mut self) {
+        let Some(draft) = self.new_draft.take() else {
+            return;
+        };
+        if draft.text.trim().is_empty() && draft.launching.is_none() {
+            return;
+        }
+        if let Some(key) = self.key_of(&draft) {
+            self.stashed_drafts.insert(key, draft);
+        }
+    }
+
+    /// How many unsent drafts are set aside.
+    pub fn stashed_draft_count(&self) -> usize {
+        self.stashed_drafts.len()
+    }
+
+    fn draft_is_valid(&self, draft: &NewThreadDraft) -> bool {
+        self.environment(&draft.environment_id).is_some()
+            && draft
+                .project_id
+                .as_ref()
+                .is_none_or(|p| self.project(p).is_some_and(|p| !p.archived))
+    }
+
+    /// Where a new thread in `project` starts: the user's last pick for it, else the project's
+    /// own default (`defaultThreadEnvMode`), else its checkout.
+    fn default_workspace(&self, project: &Project) -> WorkspaceMode {
+        self.last_workspace
+            .get(&group_key(project))
+            .copied()
+            .unwrap_or(match project.default_workspace {
+                Some(DefaultWorkspace::Worktree) => WorkspaceMode::NewWorktree,
+                _ => WorkspaceMode::CurrentCheckout,
+            })
     }
 
     fn refs_command(&self) -> Option<Command> {
@@ -375,6 +599,8 @@ impl AppState {
         Some(Command::LoadRefs {
             environment_id: draft.environment_id.clone(),
             cwd: project.workspace_root.clone(),
+            query: String::new(),
+            cursor: 0,
         })
     }
 
@@ -408,57 +634,76 @@ impl AppState {
 
     // ---- the pickers ---------------------------------------------------------------
 
-    /// The machines this draft can run on: every connected one with a project of the same name
-    /// (or, with no project, one that keeps "No project" threads).
+    /// The machines this draft can run on: every connected one with a checkout of the same
+    /// repository (each with its own folder), or, with no project, one that keeps "No project"
+    /// threads.
     pub fn draft_machines(&self) -> Vec<MachineChoice> {
         let Some(draft) = &self.new_draft else {
             return Vec::new();
         };
-        let name = draft
-            .project_id
-            .as_ref()
-            .and_then(|id| self.project(id))
-            .map(|p| p.name.as_str());
+        let Some(project) = draft.project_id.as_ref().and_then(|id| self.project(id)) else {
+            return self
+                .connected_environments()
+                .into_iter()
+                .filter(|e| e.scratch_root.is_some())
+                .map(|e| MachineChoice {
+                    environment_id: e.id.clone(),
+                    label: e.label.clone(),
+                    path: None,
+                    selected: e.id == draft.environment_id,
+                })
+                .collect();
+        };
+        let key = group_key(project);
+        let members: Vec<&Project> = self
+            .project_groups()
+            .into_iter()
+            .find(|members| members.iter().any(|p| group_key(p) == key))
+            .unwrap_or_default();
         self.connected_environments()
             .into_iter()
-            .filter(|e| match name {
-                Some(name) => self
-                    .projects
-                    .iter()
-                    .any(|p| p.environment_id == e.id && p.name == name),
-                None => e.scratch_root.is_some(),
-            })
-            .map(|e| MachineChoice {
-                environment_id: e.id.clone(),
-                label: e.label.clone(),
-                selected: e.id == draft.environment_id,
+            .filter_map(|e| {
+                let member = Self::member_on(&members, &e.id, draft.project_id.as_ref())?;
+                Some(MachineChoice {
+                    environment_id: e.id.clone(),
+                    label: e.label.clone(),
+                    path: Some(member.workspace_root.clone()),
+                    selected: e.id == draft.environment_id,
+                })
             })
             .collect()
     }
 
-    /// Moves the draft to the same project on another machine.
+    /// Moves the draft to the same repository on another machine, keeping the message, the
+    /// runtime mode and a workspace the user picked.
     pub fn set_draft_machine(&mut self, environment_id: &EnvironmentId) -> Option<Command> {
         let draft = self.new_draft.as_ref()?;
         if &draft.environment_id == environment_id {
             return None;
         }
         let target = match &draft.project_id {
-            Some(project) => {
-                let name = &self.project(project)?.name;
-                let there = self
-                    .projects
-                    .iter()
-                    .find(|p| &p.environment_id == environment_id && &p.name == name)?;
-                DraftTarget::Project(there.id.clone())
+            Some(_) => {
+                let machine = self
+                    .draft_machines()
+                    .into_iter()
+                    .find(|m| &m.environment_id == environment_id)?;
+                let project = self.project_groups().into_iter().flatten().find(|p| {
+                    &p.environment_id == environment_id
+                        && Some(&p.workspace_root) == machine.path.as_ref()
+                })?;
+                DraftTarget::Project(project.id.clone())
             }
             None => DraftTarget::NoProject(environment_id.clone()),
         };
-        let text = draft.text.clone();
-        let runtime_mode = draft.runtime_mode;
+        let mut moved = self.new_draft.take()?;
         let command = self.start_draft(target);
         if let Some(draft) = &mut self.new_draft {
-            draft.text = text;
-            draft.runtime_mode = runtime_mode;
+            draft.text = std::mem::take(&mut moved.text);
+            draft.runtime_mode = moved.runtime_mode;
+            if moved.workspace_explicit && moved.workspace != WorkspaceMode::PreviousWorktree {
+                draft.workspace = moved.workspace;
+                draft.workspace_explicit = true;
+            }
         }
         command
     }
@@ -507,30 +752,47 @@ impl AppState {
         options
     }
 
+    /// The user's pick: remembered for the project's next draft.
     pub fn set_draft_workspace(&mut self, mode: WorkspaceMode) {
         let allowed = self
             .draft_workspace_options()
             .iter()
             .any(|o| o.mode == mode);
-        if let Some(draft) = &mut self.new_draft
-            && allowed
-        {
-            draft.workspace = mode;
+        if !allowed {
+            return;
         }
+        let key = self.draft_project().map(group_key);
+        if let Some(draft) = &mut self.new_draft {
+            draft.workspace = mode;
+            draft.workspace_explicit = true;
+        }
+        if let Some(key) = key {
+            self.last_workspace.insert(key, mode);
+        }
+    }
+
+    fn draft_project(&self) -> Option<&Project> {
+        self.project(self.new_draft.as_ref()?.project_id.as_ref()?)
     }
 
     /// The branch picker: where a new worktree starts from, or (current checkout) the checked-out
     /// branch. `None` when there is nothing to show.
     pub fn draft_branch_picker(&self) -> Option<BranchPicker> {
         let draft = self.new_draft.as_ref()?;
+        let fixed = |label: String| BranchPicker {
+            label,
+            editable: false,
+            choices: Vec::new(),
+            start_from_origin: false,
+            query: String::new(),
+            has_more: false,
+            loading: false,
+            total: None,
+            error: None,
+        };
         if draft.workspace == WorkspaceMode::PreviousWorktree {
             let (_, branch) = self.previous_worktree()?;
-            return Some(BranchPicker {
-                label: branch?,
-                editable: false,
-                choices: Vec::new(),
-                start_from_origin: false,
-            });
+            return Some(fixed(branch?));
         }
         let refs = draft.refs.as_ref().filter(|r| r.is_repo)?;
         match draft.workspace {
@@ -546,37 +808,119 @@ impl AppState {
                     }
                     Some(name) => format!("From {name}"),
                 };
+                let query = draft
+                    .branch_search
+                    .as_ref()
+                    .map(|s| s.query.clone())
+                    .unwrap_or_default();
+                let shown = match &draft.branch_search {
+                    Some(search) => search.results.as_ref(),
+                    None => Some(refs),
+                };
                 Some(BranchPicker {
                     label,
                     editable: true,
-                    choices: refs
-                        .refs
-                        .iter()
-                        .map(|r| BranchChoice {
-                            name: r.name.clone(),
-                            is_remote: r.is_remote,
-                            selected: Some(r.name.as_str()) == base,
+                    choices: shown
+                        .map(|list| {
+                            list.refs
+                                .iter()
+                                .map(|r| BranchChoice {
+                                    name: r.name.clone(),
+                                    is_remote: r.is_remote,
+                                    selected: Some(r.name.as_str()) == base,
+                                })
+                                .collect()
                         })
-                        .collect(),
+                        .unwrap_or_default(),
                     start_from_origin: draft.start_from_origin,
+                    query,
+                    has_more: shown.is_some_and(|l| l.next_cursor.is_some()),
+                    loading: draft.refs_pending.is_some(),
+                    total: shown.map(|l| l.total_count),
+                    error: draft.refs_error.clone(),
                 })
             }
-            WorkspaceMode::CurrentCheckout => {
-                let current = refs.current()?;
-                Some(BranchPicker {
-                    label: current.name.clone(),
-                    editable: false,
-                    choices: Vec::new(),
-                    start_from_origin: false,
-                })
-            }
+            WorkspaceMode::CurrentCheckout => Some(fixed(refs.current()?.name.clone())),
             WorkspaceMode::PreviousWorktree => None,
         }
     }
 
+    /// The text of the picker's search box changed. The machine is asked for the matching refs;
+    /// an empty query goes back to the project's own list.
+    pub fn set_draft_branch_query(&mut self, query: &str) -> Option<Command> {
+        let query = query.trim();
+        let Some(Command::LoadRefs {
+            environment_id,
+            cwd,
+            ..
+        }) = self.refs_command()
+        else {
+            return None;
+        };
+        let draft = self.new_draft.as_mut()?;
+        let current = draft
+            .branch_search
+            .as_ref()
+            .map_or("", |s| s.query.as_str());
+        if current == query {
+            return None;
+        }
+        draft.refs_error = None;
+        if query.is_empty() {
+            draft.branch_search = None;
+            draft.refs_pending = None;
+            return None;
+        }
+        draft.branch_search = Some(BranchSearch {
+            query: query.to_owned(),
+            results: None,
+        });
+        draft.refs_pending = Some((query.to_owned(), 0));
+        Some(Command::LoadRefs {
+            environment_id,
+            cwd,
+            query: query.to_owned(),
+            cursor: 0,
+        })
+    }
+
+    /// The picker scrolled to its end: asks for the next page of what it lists.
+    pub fn load_more_draft_refs(&mut self) -> Option<Command> {
+        let Some(Command::LoadRefs {
+            environment_id,
+            cwd,
+            ..
+        }) = self.refs_command()
+        else {
+            return None;
+        };
+        let draft = self.new_draft.as_mut()?;
+        if draft.refs_pending.is_some() {
+            return None;
+        }
+        let (query, list) = match &draft.branch_search {
+            Some(search) => (search.query.clone(), search.results.as_ref()?),
+            None => (String::new(), draft.refs.as_ref()?),
+        };
+        let cursor = list.next_cursor?;
+        draft.refs_pending = Some((query.clone(), cursor));
+        draft.refs_error = None;
+        Some(Command::LoadRefs {
+            environment_id,
+            cwd,
+            query,
+            cursor,
+        })
+    }
+
+    /// The user's pick: remembered for the project's next draft.
     pub fn set_draft_base_branch(&mut self, name: &str) {
+        let key = self.draft_project().map(group_key);
         if let Some(draft) = &mut self.new_draft {
             draft.base_branch = Some(name.to_owned());
+        }
+        if let Some(key) = key {
+            self.last_base_branch.insert(key, name.to_owned());
         }
     }
 
@@ -590,13 +934,15 @@ impl AppState {
         &mut self,
         environment_id: &EnvironmentId,
         cwd: &str,
+        query: &str,
+        cursor: u64,
         result: Result<RefList, String>,
     ) {
-        let wanted = self.refs_command();
         let Some(Command::LoadRefs {
             environment_id: wanted_env,
             cwd: wanted_cwd,
-        }) = wanted
+            ..
+        }) = self.refs_command()
         else {
             return;
         };
@@ -606,12 +952,58 @@ impl AppState {
         let Some(draft) = &mut self.new_draft else {
             return;
         };
-        // A folder the machine cannot read refs from is treated as no repository.
-        let list = result.unwrap_or_default();
-        if !list.is_repo {
-            draft.workspace = WorkspaceMode::CurrentCheckout;
+        let searching = draft.branch_search.as_ref().map(|s| s.query.as_str());
+        if query.is_empty() {
+            let page = match result {
+                Ok(page) => page,
+                // A folder the machine cannot read refs from is treated as no repository.
+                Err(_) if cursor == 0 => RefList::default(),
+                Err(message) => {
+                    draft.refs_error = Some(message);
+                    draft.refs_pending = None;
+                    return;
+                }
+            };
+            if draft.refs_pending == Some((String::new(), cursor)) {
+                draft.refs_pending = None;
+            }
+            if cursor == 0 {
+                if !page.is_repo {
+                    draft.workspace = WorkspaceMode::CurrentCheckout;
+                }
+                // A remembered base branch this repository does not have is forgotten (when the
+                // whole list is in hand, so it cannot be hiding on a later page).
+                if page.next_cursor.is_none()
+                    && let Some(base) = &draft.base_branch
+                    && !page.refs.iter().any(|r| &r.name == base)
+                {
+                    draft.base_branch = None;
+                }
+                draft.refs = Some(page);
+            } else if let Some(list) = &mut draft.refs
+                && list.refs.len() as u64 == cursor
+            {
+                list.append(page);
+            }
+        } else if searching == Some(query) {
+            if draft.refs_pending == Some((query.to_owned(), cursor)) {
+                draft.refs_pending = None;
+            }
+            match result {
+                Ok(page) => {
+                    if let Some(search) = &mut draft.branch_search {
+                        match &mut search.results {
+                            Some(list) if cursor > 0 && list.refs.len() as u64 == cursor => {
+                                list.append(page)
+                            }
+                            slot if cursor == 0 => *slot = Some(page),
+                            _ => {}
+                        }
+                    }
+                }
+                Err(message) => draft.refs_error = Some(message),
+            }
         }
-        draft.refs = Some(list);
     }
 
     // ---- sending -------------------------------------------------------------------
@@ -685,6 +1077,7 @@ impl AppState {
 
     /// The server reported `shell`: when it is the thread the draft launched, open it.
     pub(super) fn finish_launch(&mut self, shell: &ThreadShell) -> Option<ThreadId> {
+        self.forget_launched_stash(shell);
         let launching = self.new_draft.as_ref()?.launching.as_ref()?;
         if *launching != shell.id {
             return None;
@@ -695,13 +1088,23 @@ impl AppState {
         Some(shell.id.clone())
     }
 
+    /// The server reported `shell`: a set-aside draft that launched it is done with.
+    pub(super) fn forget_launched_stash(&mut self, shell: &ThreadShell) {
+        self.stashed_drafts
+            .retain(|_, d| d.launching.as_ref() != Some(&shell.id));
+    }
+
     /// A launch the server refused: the draft stays, with the reason.
     pub(super) fn fail_launch(&mut self, thread_id: &ThreadId, message: String) {
-        if let Some(draft) = &mut self.new_draft
-            && draft.launching.as_ref() == Some(thread_id)
+        for draft in self
+            .new_draft
+            .iter_mut()
+            .chain(self.stashed_drafts.values_mut())
         {
-            draft.launching = None;
-            draft.error = Some(message);
+            if draft.launching.as_ref() == Some(thread_id) {
+                draft.launching = None;
+                draft.error = Some(message.clone());
+            }
         }
     }
 
@@ -716,7 +1119,37 @@ impl AppState {
         if orphaned {
             self.new_draft = None;
         }
+        let stale: Vec<String> = self
+            .stashed_drafts
+            .iter()
+            .filter(|(_, d)| !self.draft_is_valid(d))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in stale {
+            self.stashed_drafts.remove(&key);
+        }
     }
+}
+
+/// What makes two projects the same one in the pickers: their repository (on any machine), or,
+/// with no identity, the project itself.
+fn group_key(project: &Project) -> String {
+    match &project.repository {
+        Some(repository) => format!("repo:{}", repository.key),
+        None => format!("project:{}", project.id.as_str()),
+    }
+}
+
+/// What a group of checkouts is called: their shared name, else the repository's.
+fn group_title(members: &[&Project], target: &Project) -> String {
+    let same_name = members.iter().all(|p| p.name == target.name);
+    if same_name {
+        return target.name.clone();
+    }
+    members
+        .iter()
+        .find_map(|p| p.repository.as_ref()?.display_name.clone())
+        .unwrap_or_else(|| target.name.clone())
 }
 
 /// The base branch a new worktree starts from: the picked one, else the default.

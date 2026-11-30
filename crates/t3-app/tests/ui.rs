@@ -771,7 +771,9 @@ fn a_new_thread_with_no_projects_opens_the_folder_picker_and_the_picked_folder_b
         commands.borrow().last(),
         Some(&Command::LoadRefs {
             environment_id: t3_app::model::EnvironmentId::new("local"),
-            cwd: "/Users/me/code/app".into()
+            cwd: "/Users/me/code/app".into(),
+            query: String::new(),
+            cursor: 0,
         })
     );
     step(cx, &|window, cx| {
@@ -1275,6 +1277,8 @@ fn the_first_send_from_a_draft_launches_the_thread_and_the_server_report_opens_i
     tx.try_send(Update::RefsLoaded {
         environment_id: EnvironmentId::new("env-local"),
         cwd: "~/Projects/t3-rust".into(),
+        query: String::new(),
+        cursor: 0,
         result: Ok(RefList {
             is_repo: true,
             has_primary_remote: true,
@@ -1284,6 +1288,8 @@ fn the_first_send_from_a_draft_launches_the_thread_and_the_server_report_opens_i
                 current: true,
                 is_default: true,
             }],
+            next_cursor: None,
+            total_count: 1,
         }),
     })
     .unwrap();

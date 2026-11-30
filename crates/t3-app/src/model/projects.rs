@@ -89,7 +89,7 @@ impl AppState {
                 Some(thread) => {
                     self.collapsed.remove(&project_id);
                     self.selected = Some(thread);
-                    self.new_draft = None;
+                    self.stash_draft();
                     None
                 }
                 None => self.start_draft(DraftTarget::Project(project_id)),
@@ -151,7 +151,7 @@ fn trim_trailing_separators(path: &str) -> &str {
     }
 }
 
-pub(super) fn comparable(path: &str) -> String {
+pub(crate) fn comparable(path: &str) -> String {
     trim_trailing_separators(path.trim()).to_owned()
 }
 

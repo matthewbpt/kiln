@@ -101,6 +101,8 @@ pub struct Repository {
     pub key: String,
     /// `owner/name`, for naming a group whose folders are named differently.
     pub display_name: Option<String>,
+    /// The project's folder is the repository's top level (not a sub-folder of it).
+    pub at_root: bool,
 }
 
 /// `ThreadEnvMode`: where a new thread works by default.

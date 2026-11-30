@@ -70,6 +70,7 @@ fn a_projects_repository_is_its_identitys_grouping_key() {
         Some(Repository {
             key: "github.com/acme/widgets".into(),
             display_name: Some("Acme/Widgets".into()),
+            at_root: false,
         })
     );
 
@@ -80,6 +81,16 @@ fn a_projects_repository_is_its_identitys_grouping_key() {
         "displayName": "Acme/Widgets",
         "origin": {"canonicalKey": "github.com/me/widgets", "displayName": "me/widgets"},
     });
+    let rooted = json!({
+        "canonicalKey": "github.com/acme/widgets",
+        "locator": {"source": "git-remote", "remoteName": "origin", "remoteUrl": "u"},
+        "rootPath": "/workspace/a",
+    });
+    let rooted = project(&env, &shell_with(json!({"repositoryIdentity": rooted})));
+    assert!(
+        rooted.repository.unwrap().at_root,
+        "/workspace/a is the repository top level"
+    );
     let forked = project(&env, &shell_with(json!({"repositoryIdentity": fork})));
     assert_eq!(forked.repository.unwrap().key, "github.com/me/widgets");
 }
@@ -568,7 +579,19 @@ fn vcs_list_refs_results_become_the_pickers_refs() {
     // A folder that is not a repository.
     let list = ref_list(&json!({"refs": [], "isRepo": false, "hasPrimaryRemote": false}));
     assert!(!list.is_repo && list.refs.is_empty());
-    assert_eq!(list_refs_input("/p"), json!({"cwd": "/p", "limit": 100}));
+    assert_eq!(
+        list_refs_input("/p", "", 0),
+        json!({"cwd": "/p", "limit": 100})
+    );
+    assert_eq!(
+        list_refs_input("/p", "feat", 100),
+        json!({"cwd": "/p", "limit": 100, "query": "feat", "cursor": 100})
+    );
+    let paged = ref_list(&json!({
+        "refs": [{"name": "a", "isRemote": false}], "isRepo": true, "hasPrimaryRemote": true,
+        "nextCursor": 1, "totalCount": 250
+    }));
+    assert_eq!((paged.next_cursor, paged.total_count), (Some(1), 250));
 }
 
 #[test]
