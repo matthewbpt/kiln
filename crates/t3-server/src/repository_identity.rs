@@ -7,7 +7,7 @@
 //! every time. A folder with no usable remote has none (`null`).
 
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
@@ -27,25 +27,26 @@ fn cache() -> &'static Cache {
     CACHE.get_or_init(Default::default)
 }
 
+fn locked() -> MutexGuard<'static, HashMap<String, (Instant, Option<Value>)>> {
+    cache().lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 async fn identity_of(root: &str) -> Option<Value> {
-    if let Some((at, found)) = cache().lock().unwrap().get(root)
+    if let Some((at, found)) = locked().get(root)
         && at.elapsed() < TTL
     {
         return found.clone();
     }
     let path = crate::workspace::expand_home(root);
-    let found = tokio::time::timeout(
+    // A lookup that timed out says nothing about the folder, so it is not remembered.
+    let resolved = tokio::time::timeout(
         RESOLVE_TIMEOUT,
         t3_git::identity::resolve_repository_identity(&path),
     )
     .await
-    .ok()
-    .flatten()
-    .and_then(|identity| serde_json::to_value(identity).ok());
-    cache()
-        .lock()
-        .unwrap()
-        .insert(root.to_owned(), (Instant::now(), found.clone()));
+    .ok()?;
+    let found = resolved.and_then(|identity| serde_json::to_value(identity).ok());
+    locked().insert(root.to_owned(), (Instant::now(), found.clone()));
     found
 }
 

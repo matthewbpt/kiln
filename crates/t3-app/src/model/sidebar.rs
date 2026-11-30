@@ -5,9 +5,10 @@
 //! - **Working**: a run is going (T3's `isThreadWorking`). A shelf pinned to the bottom of the
 //!   list, collapsed by default.
 //! - **Settled**: `settledOverride == "settled"`. A shelf under Working, collapsed by default.
-//!   The server settles a thread when the user says so (`thread.settle`) or, on its own, after
-//!   a week without activity or once the thread's pull request merged; any new message brings
-//!   it back. Nothing here settles anything on its own.
+//!   A thread is settled when the user says so (`thread.settle`) or, on a real T3 server, on
+//!   its own after a week without activity or once its pull request merged (`thread.auto-settle`;
+//!   ours does not do that yet); any new message brings it back. This client only reads the
+//!   state and sends the user's commands.
 //! - **The list**: everything else, newest activity first, shown in one of three layouts
 //!   ([`SidebarListMode`]). A thread whose run finished while nobody was looking carries a green
 //!   *Done* tag until the user opens it (the read watermark, `lastVisitedAt`, moves past the

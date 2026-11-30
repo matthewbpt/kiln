@@ -1545,7 +1545,8 @@ fn working_and_settled_are_collapsed_shelves_under_the_list_that_open_on_a_click
         {
             let state = workspace.read(cx).state();
             let list = state.sidebar_list();
-            assert_eq!((list.working.count, list.settled.count), (1, 1));
+            // The demo has one of each already (`t-bench`, `t-rename`).
+            assert_eq!((list.working.count, list.settled.count), (2, 2));
         }
 
         window.click("working-header", cx);

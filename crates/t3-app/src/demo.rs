@@ -755,9 +755,9 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
         12,
         &claude,
     );
-    review.activity.run_requested_at = Some(mins(14));
-    review.activity.run_completed_at = Some(mins(1));
-    review.activity.last_visited_at = Some(mins(14));
+    review.activity.run_requested_at = Some(mins(40));
+    review.activity.run_completed_at = Some(mins(33));
+    review.activity.last_visited_at = Some(mins(40));
     let mut put_away = shell(
         "t-rename",
         "p-t3code",
@@ -767,15 +767,6 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
     );
     put_away.activity.settled = true;
     put_away.activity.settled_at = Some(mins(60 * 29));
-    // The same repository checked out on the other machine.
-    let on_devbox = shell(
-        "t-box",
-        "p-t3r-box",
-        "Linux: verify GPUI spike",
-        40,
-        &claude,
-    );
-
     let long = shell(
         "t-long",
         "p-t3code",
@@ -1024,14 +1015,6 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
                 repository_key: None,
             },
             Project {
-                id: ProjectId::new("p-t3r-box"),
-                environment_id: EnvironmentId::new("env-devbox"),
-                name: "t3-rust".into(),
-                workspace_root: "/srv/t3-rust".into(),
-                archived: false,
-                repository_key: Some("github.com/acme/t3-rust".into()),
-            },
-            Project {
                 id: ProjectId::new("p-api"),
                 environment_id: EnvironmentId::new("env-devbox"),
                 name: "api-server".into(),
@@ -1046,7 +1029,6 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
             bench,
             review,
             put_away,
-            on_devbox,
             diff,
             archived,
             long,
@@ -1167,7 +1149,7 @@ mod tests {
         let rt = rt();
         let backend = DemoBackend::new(rt.handle().clone());
         let rx = backend.subscribe();
-        assert!(matches!(rx.try_recv(), Ok(Update::Snapshot(s)) if s.threads.len() == 7));
+        assert!(matches!(rx.try_recv(), Ok(Update::Snapshot(s)) if s.threads.len() == 10));
     }
 
     #[test]
