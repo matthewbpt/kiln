@@ -34,6 +34,7 @@ enum ToolId {
     ThreadRead,
     ThreadSend,
     ThreadWait,
+    ThreadInterrupt,
     ThreadSearch,
     EnvironmentLinks,
     EnvironmentLink,
@@ -116,6 +117,13 @@ const TABLE: &[(&str, ToolId, Access, Visibility, Option<Capability>)] = &[
         "t3_thread_wait",
         ToolId::ThreadWait,
         Access::Reads,
+        Visibility::Everyone,
+        Some(Capability::Orchestration),
+    ),
+    (
+        "t3_thread_interrupt",
+        ToolId::ThreadInterrupt,
+        Access::WritesThreads,
         Visibility::Everyone,
         Some(Capability::Orchestration),
     ),
@@ -535,6 +543,7 @@ impl Tool {
                 }
                 api.thread_update(caller, input).await
             }
+            ToolId::ThreadInterrupt => api.thread_interrupt(caller, parse(arguments)?).await,
             ToolId::ThreadWait => {
                 let wire: ThreadWaitWire = parse(arguments)?;
                 api.thread_wait(caller, wire.into()).await
@@ -592,6 +601,7 @@ mod tests {
                 "t3_thread_update",
                 "t3_thread_send",
                 "t3_thread_wait",
+                "t3_thread_interrupt",
                 "t3_environment_links",
                 "t3_environment_link",
                 "t3_environment_unlink",

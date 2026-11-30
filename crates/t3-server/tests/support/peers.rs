@@ -155,6 +155,26 @@ impl Env {
         )
     }
 
+    /// Stops this server and starts it again on the same home, with the same scripted provider.
+    pub async fn restart(self) -> Env {
+        let Env {
+            harness,
+            fake,
+            rpc,
+            _repo,
+        } = self;
+        drop(rpc);
+        let home = harness.stop().await;
+        let harness = Harness::start_fake_in(home, &fake).await;
+        let rpc = harness.rpc().await;
+        Env {
+            harness,
+            fake,
+            rpc,
+            _repo,
+        }
+    }
+
     /// A thread's projection.
     pub async fn projection(&mut self, id: &str) -> Value {
         self.rpc
@@ -171,7 +191,7 @@ impl Env {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        panic!("timed out waiting on thread {id}: {}", self.projection(id).await);
+        panic!("timed out waiting on thread {id}");
     }
 
     pub async fn thread(&mut self, id: &str) -> Value {

@@ -817,6 +817,89 @@ impl T3Api for OrchestratorApi {
         }
     }
 
+    async fn thread_interrupt(
+        &self,
+        caller: &CallerContext,
+        input: ThreadInterruptInput,
+    ) -> ToolResult {
+        let projection = self.projection(&input.thread_id).await?;
+        assert_target_within_limits(
+            caller.limits,
+            &input.thread_id,
+            Modes {
+                runtime_mode: projection.thread.runtime_mode,
+                interaction_mode: projection.thread.interaction_mode,
+            },
+        )?;
+        t3_mcp::fence::assert_same_link(caller, projection.thread.link_origin.as_ref())?;
+        let key = input
+            .client_request_id
+            .as_ref()
+            .map(|id| format!("mcp:{}:interrupt:{id}", caller.request_namespace))
+            .unwrap_or_else(|| format!("mcp:interrupt:{}", uuid::Uuid::new_v4()));
+        let active = projection.runs.iter().rev().find(|r| {
+            matches!(
+                r.status,
+                RunStatus::Starting | RunStatus::Running | RunStatus::Waiting
+            )
+        });
+        if input.stop == Some(true) {
+            let stop: Command = serde_json::from_value(json!({
+                "type": "thread.stop",
+                "commandId": key,
+                "threadId": input.thread_id,
+                "reason": input.reason,
+            }))
+            .map_err(failure)?;
+            self.orchestrator
+                .dispatch(stop)
+                .await
+                .map_err(|e| McpFailure::orchestration_error(e.to_string()))?;
+            return Ok(json!({
+                "threadId": input.thread_id,
+                "runId": active.map(|r| &r.id),
+                "status": if active.is_some() { "interrupt_requested" } else { "no_active_run" },
+            }));
+        }
+        let run = match &input.run_id {
+            Some(id) => Some(
+                projection
+                    .runs
+                    .iter()
+                    .find(|r| &r.id == id)
+                    .ok_or_else(|| {
+                        McpFailure::new(
+                            FailureCode::RunNotFound,
+                            format!("Run {id} was not found."),
+                        )
+                    })?,
+            ),
+            None => active,
+        };
+        let Some(run) = run else {
+            return Ok(json!({"threadId": input.thread_id, "runId": null, "status": "no_active_run"}));
+        };
+        if terminal(run.status) {
+            return Ok(json!({
+                "threadId": input.thread_id, "runId": run.id,
+                "status": run_status_name(run.status),
+            }));
+        }
+        let interrupt: Command = serde_json::from_value(json!({
+            "type": "run.interrupt",
+            "commandId": key,
+            "threadId": input.thread_id,
+            "runId": run.id,
+            "reason": input.reason,
+        }))
+        .map_err(failure)?;
+        self.orchestrator
+            .dispatch(interrupt)
+            .await
+            .map_err(|e| McpFailure::orchestration_error(e.to_string()))?;
+        Ok(json!({"threadId": input.thread_id, "runId": run.id, "status": "interrupt_requested"}))
+    }
+
     async fn worktree_list(&self, caller: &CallerContext, input: WorktreeListInput) -> ToolResult {
         let thread_id = input
             .thread_id

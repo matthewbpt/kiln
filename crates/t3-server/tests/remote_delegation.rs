@@ -80,3 +80,97 @@ async fn a_task_delegated_to_a_linked_environment_runs_there_and_wakes_the_paren
     assert_eq!(status["summary"], "remote result");
     assert_eq!(status["remoteChild"]["threadId"], remote);
 }
+
+#[tokio::test]
+async fn a_running_remote_task_reads_as_running_and_cancelling_stops_the_thread_there() {
+    let mut a = Env::start("project-a").await;
+    let mut b = Env::start("project-b").await;
+    let b_env = link(&mut a, &b, McpClientAccess::Auto).await["environmentId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    a.fake.script(|ctx| hold_at(ctx, "parent", "parent done"));
+    let (mut agent, parent) = a.agent_thread("project-a", "full-access").await;
+    a.until(&parent, running).await;
+
+    b.fake.script(|ctx| hold_at(ctx, "remote", "remote done"));
+    let task = agent
+        .tool(
+            "delegate_task",
+            json!({"task": "long job", "target": {"environmentId": b_env, "projectId": "project-b"}}),
+        )
+        .await
+        .unwrap();
+    let task_id = task["taskId"].clone();
+    let remote = task["remoteChild"]["threadId"].as_str().unwrap().to_owned();
+    b.until(&remote, |p| p["runs"][0]["status"] == "running").await;
+
+    let status = agent
+        .tool("task_status", json!({"taskId": task_id}))
+        .await
+        .unwrap();
+    assert_eq!(status["status"], "running");
+    assert_eq!(status["workState"], "working");
+    assert!(status["next"].is_string());
+
+    let cancelled = agent
+        .tool("task_cancel", json!({"taskId": task_id, "reason": "not needed"}))
+        .await
+        .unwrap();
+    assert_eq!(cancelled["status"], "cancel_requested");
+    // The thread there is stopped, as its Stop button does.
+    b.until(&remote, |p| {
+        p["runs"][0]["status"] == "interrupted" || p["runs"][0]["status"] == "cancelled"
+    })
+    .await;
+    let after = agent
+        .tool("task_status", json!({"taskId": task_id}))
+        .await
+        .unwrap();
+    assert_eq!(after["status"], "cancelled");
+    // A cancelled task never wakes its parent.
+    a.fake.script(|ctx| reply(ctx, "should not run"));
+    a.fake.release("parent");
+    a.until(&parent, |p| p["runs"][0]["status"] == "completed").await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(a.projection(&parent).await["runs"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_restarted_server_follows_its_open_remote_tasks_again() {
+    let mut a = Env::start("project-a").await;
+    let mut b = Env::start("project-b").await;
+    let b_env = link(&mut a, &b, McpClientAccess::Auto).await["environmentId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    a.fake.script(|ctx| hold_at(ctx, "parent", "parent done"));
+    let (mut agent, parent) = a.agent_thread("project-a", "full-access").await;
+    a.until(&parent, running).await;
+    b.fake.script(|ctx| hold_at(ctx, "remote", "survived the restart"));
+    let task = agent
+        .tool(
+            "delegate_task",
+            json!({"task": "slow work", "target": {"environmentId": b_env, "projectId": "project-b"}}),
+        )
+        .await
+        .unwrap();
+    let remote = task["remoteChild"]["threadId"].as_str().unwrap().to_owned();
+    b.until(&remote, |p| p["runs"][0]["status"] == "running").await;
+    // The parent's own turn ends; only the remote task is open.
+    a.fake.release("parent");
+    a.until(&parent, |p| p["runs"][0]["status"] == "completed").await;
+
+    let mut a = a.restart().await;
+    a.fake.script(|ctx| reply(ctx, "noted"));
+    b.fake.release("remote");
+
+    // Its follower is back: the result lands and wakes the parent.
+    let projection = a
+        .until(&parent, |p| p["runs"][1]["status"] == "completed")
+        .await;
+    assert_eq!(projection["subagents"][0]["result"], "survived the restart");
+    assert_eq!(projection["subagents"][0]["status"], "completed");
+    let wake = a.fake.turns().last().unwrap().text.clone();
+    assert!(wake.contains("survived the restart"), "{wake}");
+}

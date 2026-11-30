@@ -141,6 +141,10 @@ async fn tools_list_matches_the_real_server_for_every_tool_we_serve() {
     let mut last_index = 0;
     for tool in &ours {
         let name = tool["name"].as_str().unwrap();
+        // Newer than the 0.1.13 oracles; its definition comes from the reference source.
+        if name == "t3_thread_interrupt" {
+            continue;
+        }
         let (index, upstream) = theirs
             .iter()
             .enumerate()
@@ -326,6 +330,10 @@ async fn thread_only_tool_definitions_match_the_real_server() {
     let mut last_index = 0;
     for tool in &ours {
         let name = tool["name"].as_str().unwrap();
+        // Newer than the 0.1.13 oracles; its definition comes from the reference source.
+        if name == "t3_thread_interrupt" {
+            continue;
+        }
         let (index, upstream) = theirs
             .iter()
             .enumerate()
