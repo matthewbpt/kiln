@@ -225,6 +225,14 @@ pub(crate) struct OrchestratorEffects {
     orchestrator: Orchestrator,
 }
 
+/// A run that still owns its thread's provider turn (the domain's `isActiveRun`).
+fn is_open(run: &t3_protocol::orchestration::Run) -> bool {
+    matches!(
+        run.status,
+        RunStatus::Preparing | RunStatus::Starting | RunStatus::Running | RunStatus::Waiting
+    )
+}
+
 fn text(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
@@ -576,15 +584,7 @@ impl OrchestratorEffects {
             .runs
             .iter()
             .find(|run| &run.id == run_id)
-            .filter(|run| {
-                matches!(
-                    run.status,
-                    RunStatus::Preparing
-                        | RunStatus::Starting
-                        | RunStatus::Running
-                        | RunStatus::Waiting
-                )
-            })
+            .filter(|run| is_open(run))
             .cloned()
     }
 
@@ -593,15 +593,19 @@ impl OrchestratorEffects {
         thread_id: &ThreadId,
         provider_turn_id: ProviderTurnId,
     ) -> Result<(), String> {
-        let live = self.orchestrator.inner.sessions.get(thread_id.as_str());
-        if let Some(live) = live.filter(|live| live.has_turn(provider_turn_id.as_str())) {
+        if let Some(live) = self.orchestrator.inner.sessions.get(thread_id.as_str()) {
+            // A live session reports its own turns' ends; one that no longer owns the turn has
+            // already ended it (or is about to commit that), so there is nothing to interrupt.
+            if !live.has_turn(provider_turn_id.as_str()) {
+                return Ok(());
+            }
             return live
                 .interrupt_turn(provider_turn_id.to_string())
                 .await
                 .map_err(text);
         }
-        // Nothing live owns the turn: it already ended, or its process is gone (a restart). Only
-        // that turn's own run is settled, and only if it is still open; a newer run is not ours.
+        // No session at all: its process is gone (a restart). Only that turn's own run is
+        // settled, and only if it is still open; a newer run is not ours.
         let projection = self
             .orchestrator
             .projection(thread_id)
@@ -626,12 +630,14 @@ impl OrchestratorEffects {
         provider_turn_id: ProviderTurnId,
         message_id: t3_protocol::ids::MessageId,
     ) -> Result<(), String> {
-        let projection = self
+        let Some(projection) = self
             .orchestrator
             .projection(thread_id)
             .await
             .map_err(text)?
-            .ok_or("The thread no longer exists.")?;
+        else {
+            return Ok(()); // a deleted thread has nobody left to steer
+        };
         let live = self
             .orchestrator
             .inner
@@ -679,22 +685,15 @@ impl OrchestratorEffects {
             .projection(thread_id)
             .await
             .map_err(text)?;
-        let run_is_open = projection.is_none_or(|p| {
+        // A deleted thread has nobody left to hear an answer.
+        let run_is_open = projection.is_some_and(|p| {
             p.runtime_requests
                 .iter()
                 .find(|request| request.id == request_id)
                 .and_then(|request| p.nodes.iter().find(|node| node.id == request.node_id))
                 .and_then(|node| node.run_id.as_ref())
                 .and_then(|run_id| p.runs.iter().find(|run| &run.id == run_id))
-                .is_some_and(|run| {
-                    matches!(
-                        run.status,
-                        RunStatus::Preparing
-                            | RunStatus::Starting
-                            | RunStatus::Running
-                            | RunStatus::Waiting
-                    )
-                })
+                .is_some_and(is_open)
         });
         if !run_is_open {
             return Ok(());
