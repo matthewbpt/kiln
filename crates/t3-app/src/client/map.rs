@@ -13,9 +13,10 @@ use crate::model::diff::DiffRequest;
 use crate::model::question::answers_to_json;
 use crate::model::{
     ApprovalDecision, ApprovalState, Command, ConnectionState, DirectoryEntry, DirectoryListing,
-    Environment, EnvironmentId, EnvironmentKind, ItemId, ItemKind, ModelSelection, PlanStep,
-    PlanStepStatus, Project, ProjectId, ProviderKind, Question, QuestionOption, QuestionState,
-    RequestId, RuntimeMode, SessionStatus, ThreadId, ThreadShell, ToolStatus, TranscriptItem,
+    Environment, EnvironmentId, EnvironmentKind, GitRef, ItemId, ItemKind, ModelSelection,
+    PlanStep, PlanStepStatus, Project, ProjectId, ProviderKind, Question, QuestionOption,
+    QuestionState, RefList, RequestId, RuntimeMode, SessionStatus, ThreadId, ThreadShell,
+    ToolStatus, TranscriptItem, WorkspacePlan,
 };
 
 // ---- environments, projects, threads ---------------------------------------------------
@@ -41,6 +42,7 @@ pub fn environment(
         label: label.to_owned(),
         kind,
         connection: connection(state),
+        scratch_root: None,
     }
 }
 
@@ -601,30 +603,6 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
             thread_id: wire_ids::ThreadId::new(thread_id.as_str()),
             request_id: wire_ids::RuntimeRequestId::new(request_id.as_str()),
         }),
-        Command::CreateThread {
-            thread_id,
-            project_id,
-            model,
-            runtime_mode,
-        } => Some(wire::Command::ThreadCreate {
-            created_by: wire::Actor::User,
-            creation_source: wire::CreationSource::Web,
-            command_id: command_id(),
-            thread_id: wire_ids::ThreadId::new(thread_id.as_str()),
-            project_id: wire_ids::ProjectId::new(project_id.as_str()),
-            title: "New thread".to_owned(),
-            title_renamed: None,
-            model_selection: wire_model_selection(model, None),
-            runtime_mode: wire_runtime_mode(*runtime_mode),
-            interaction_mode: wire::InteractionMode::Default,
-            branch: None,
-            worktree_path: None,
-            link_origin: None,
-            delegated_from: None,
-            workflow_run: None,
-            imported_native_thread: None,
-            initial_message: None,
-        }),
         Command::ArchiveThread { thread_id } => Some(wire::Command::ThreadArchive {
             command_id: command_id(),
             thread_id: wire_ids::ThreadId::new(thread_id.as_str()),
@@ -654,6 +632,8 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
         }),
         Command::AddEnvironment { .. }
         | Command::CreateProject { .. }
+        | Command::LaunchThread { .. }
+        | Command::LoadRefs { .. }
         | Command::RenameProject { .. }
         | Command::SetProjectArchived { .. }
         | Command::DeleteProject { .. }
@@ -784,6 +764,98 @@ pub fn create_project_mutation(
         workspace_root: workspace_root.to_owned(),
         create_workspace_root_if_missing: Some(true),
         default_model_selection: None,
+    }
+}
+
+/// The `orchestration.launchThread` input for a new-thread draft's first send, as T3's web client
+/// builds it (`startThreadTurn` with a bootstrap): the title is seeded from the message and the
+/// server may replace it, and the workspace strategy says whether the thread works in the
+/// project's folder, an existing worktree, or a worktree the server prepares.
+pub fn launch_input(command: &Command, project_id: &ProjectId) -> Option<Value> {
+    let Command::LaunchThread {
+        thread_id,
+        message_id,
+        text,
+        model,
+        runtime_mode,
+        workspace,
+        ..
+    } = command
+    else {
+        return None;
+    };
+    Some(serde_json::json!({
+        "commandId": uuid::Uuid::new_v4().to_string(),
+        "creationSource": serde_json::to_value(wire::CreationSource::Web).ok()?,
+        "threadId": thread_id.as_str(),
+        "projectId": project_id.as_str(),
+        "title": crate::model::draft::title_from(text),
+        "generateTitle": true,
+        "modelSelection": serde_json::to_value(wire_model_selection(model, None)).ok()?,
+        "runtimeMode": serde_json::to_value(wire_runtime_mode(*runtime_mode)).ok()?,
+        "interactionMode": serde_json::to_value(wire::InteractionMode::Default).ok()?,
+        "workspaceStrategy": serde_json::to_value(wire_workspace_strategy(workspace)).ok()?,
+        "initialMessage": {
+            "messageId": message_id.as_str(),
+            "text": text,
+            "attachments": [],
+        },
+    }))
+}
+
+pub fn wire_workspace_strategy(plan: &WorkspacePlan) -> wire::WorkspaceStrategy {
+    match plan {
+        WorkspacePlan::Root { branch } => wire::WorkspaceStrategy::Root {
+            branch: branch.clone(),
+        },
+        WorkspacePlan::ExistingWorktree {
+            worktree_path,
+            branch,
+        } => wire::WorkspaceStrategy::ExistingWorktree {
+            worktree_path: worktree_path.clone(),
+            branch: branch.clone(),
+        },
+        WorkspacePlan::Worktree {
+            base_ref,
+            start_from_origin,
+        } => wire::WorkspaceStrategy::Worktree {
+            base_ref: base_ref.clone(),
+            branch: None,
+            // The web client sends the flag only when it is on.
+            start_from_origin: start_from_origin.then_some(true),
+            repositories: None,
+        },
+    }
+}
+
+/// The most refs one picker asks for.
+const REFS_LIMIT: u64 = 100;
+
+/// The `vcs.listRefs` input for a project folder.
+pub fn list_refs_input(cwd: &str) -> Value {
+    serde_json::json!({"cwd": cwd, "limit": REFS_LIMIT})
+}
+
+/// A `vcs.listRefs` result as the draft's picker needs it.
+pub fn ref_list(result: &Value) -> RefList {
+    let flag = |value: &Value, key: &str| value.get(key).and_then(Value::as_bool).unwrap_or(false);
+    RefList {
+        is_repo: flag(result, "isRepo"),
+        has_primary_remote: flag(result, "hasPrimaryRemote"),
+        refs: result
+            .get("refs")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|r| {
+                Some(GitRef {
+                    name: r.get("name")?.as_str()?.to_owned(),
+                    is_remote: flag(r, "isRemote"),
+                    current: flag(r, "current"),
+                    is_default: flag(r, "isDefault"),
+                })
+            })
+            .collect(),
     }
 }
 

@@ -8,7 +8,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::manage::{ThreadMenu, project_menu, thread_menu};
-use super::{NewThread, Workspace};
+use super::{NewThread, NewThreadInCurrentProject, Workspace};
 use crate::model::{ConnectionState, EnvironmentId, EnvironmentKind, ThreadShell, ThreadStatus};
 use crate::theme::{ActiveTokens as _, Tokens};
 
@@ -292,6 +292,7 @@ impl Workspace {
                     .child(
                         div()
                             .id("new-thread")
+                            .test_support()
                             .flex()
                             .items_center()
                             .gap_1()
@@ -302,8 +303,17 @@ impl Workspace {
                             .text_color(tokens.sidebar_muted_foreground)
                             .hover(|s| s.bg(tokens.sidebar_row_hover).text_color(tokens.foreground))
                             .cursor_pointer()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.new_thread(&NewThread, window, cx)
+                            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                                // Shift-click skips the project chooser.
+                                if event.modifiers().shift {
+                                    this.new_thread_in_current_project(
+                                        &NewThreadInCurrentProject,
+                                        window,
+                                        cx,
+                                    )
+                                } else {
+                                    this.new_thread(&NewThread, window, cx)
+                                }
                             }))
                             .child(Icon::new(IconName::Plus).xsmall())
                             .child("New thread"),

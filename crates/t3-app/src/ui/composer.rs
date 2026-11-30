@@ -71,35 +71,8 @@ impl Workspace {
             .map(|row| render_option_picker(row, entity.clone()))
             .collect();
 
-        let mode_picker = Button::new("mode-picker")
-            .ghost()
-            .small()
-            .icon(if mode == RuntimeMode::FullAccess {
-                IconName::Asterisk
-            } else {
-                IconName::Eye
-            })
-            .label(mode.label())
-            .dropdown_caret(true)
-            .dropdown_menu({
-                let entity = entity.clone();
-                move |mut menu, _, _| {
-                    for option in RuntimeMode::ALL {
-                        let entity = entity.clone();
-                        menu = menu.item(
-                            PopupMenuItem::new(option.label())
-                                .checked(option == mode)
-                                .on_click(move |_, _, cx| {
-                                    let _ = entity.update(cx, |this, cx| {
-                                        this.state.set_composer_runtime_mode(option);
-                                        cx.notify();
-                                    });
-                                }),
-                        );
-                    }
-                    menu
-                }
-            });
+        let drafting = self.state.is_drafting();
+        let mode_picker = runtime_mode_button(mode, entity.clone());
 
         let primary = match action {
             ComposerAction::Stop => Button::new("stop")
@@ -147,7 +120,7 @@ impl Workspace {
                     .pb_2()
                     .child(model_picker)
                     .children(option_pickers)
-                    .child(mode_picker)
+                    .when(!drafting, |d| d.child(mode_picker))
                     .child(div().flex_1())
                     .child(primary),
             );
@@ -244,6 +217,40 @@ impl Workspace {
                 ),
         )
     }
+}
+
+/// The runtime-mode dropdown ("Full access", …). Inside the composer card for a thread; under it
+/// on the new-thread page.
+pub(super) fn runtime_mode_button(
+    mode: RuntimeMode,
+    entity: WeakEntity<Workspace>,
+) -> impl IntoElement {
+    Button::new("mode-picker")
+        .ghost()
+        .small()
+        .icon(if mode == RuntimeMode::FullAccess {
+            IconName::Asterisk
+        } else {
+            IconName::Eye
+        })
+        .label(mode.label())
+        .dropdown_caret(true)
+        .dropdown_menu(move |mut menu, _, _| {
+            for option in RuntimeMode::ALL {
+                let entity = entity.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(option.label())
+                        .checked(option == mode)
+                        .on_click(move |_, _, cx| {
+                            let _ = entity.update(cx, |this, cx| {
+                                this.state.set_composer_runtime_mode(option);
+                                cx.notify();
+                            });
+                        }),
+                );
+            }
+            menu
+        })
 }
 
 /// One per-model option (reasoning effort, fast mode, …): a dropdown of choices or a toggle.

@@ -389,11 +389,15 @@ async fn renaming_archiving_and_removing_projects_and_threads_works_against_a_re
 
     // A thread: rename, archive, unarchive, delete.
     let thread_id = ThreadId::new("t-manage");
-    launched.backend.execute(Command::CreateThread {
+    launched.backend.execute(Command::LaunchThread {
         thread_id: thread_id.clone(),
-        project_id: project_id.clone(),
+        message_id: ItemId::new("m-manage"),
+        environment_id: local.id.clone(),
+        target: LaunchTarget::Project(project_id.clone()),
+        text: "manage me".into(),
         model: ModelSelection::new(ProviderKind::ClaudeAgent, "claude-sonnet-5-5"),
         runtime_mode: RuntimeMode::FullAccess,
+        workspace: WorkspacePlan::Root { branch: None },
     });
     let thread_state = |id: ThreadId, want: fn(&ThreadShell) -> bool| {
         move |u: &Update| match u {
@@ -437,4 +441,207 @@ async fn renaming_archiving_and_removing_projects_and_threads_works_against_a_re
     })
     .await;
     assert!(folder.path().exists());
+}
+
+/// A git repository with one commit on `main`.
+fn repository() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    };
+    git(&["init", "-b", "main"]);
+    std::fs::write(dir.path().join("README.md"), "hello\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "initial"]);
+    dir
+}
+
+/// The embedded server always has the Claude instance (its CLI need not be installed for a thread
+/// to be created), unlike Codex, which it only offers when installed.
+fn claude() -> ModelSelection {
+    ModelSelection::new(ProviderKind::ClaudeAgent, "claude-sonnet-5-5")
+}
+
+#[tokio::test]
+async fn a_drafts_first_send_launches_a_thread_in_a_new_worktree_and_in_no_project() {
+    let home = tempfile::tempdir().unwrap();
+    let launched = launch(
+        tokio::runtime::Handle::current(),
+        LaunchOptions::new(home.path().to_path_buf()),
+    )
+    .await
+    .unwrap();
+    let rx = launched.backend.subscribe();
+    assert!(matches!(rx.recv().await.unwrap(), Update::Snapshot(_)));
+    // The embedded server says where it keeps "No project" threads.
+    let local = next(&rx, |u| match u {
+        Update::EnvironmentUpserted(e)
+            if e.label == "Local"
+                && e.connection == ConnectionState::Connected
+                && e.scratch_root.is_some() =>
+        {
+            Some(e.clone())
+        }
+        _ => None,
+    })
+    .await;
+
+    let repo = repository();
+    let root = repo.path().canonicalize().unwrap().display().to_string();
+    let project_id = ProjectId::new("p-repo");
+    launched.backend.execute(Command::CreateProject {
+        environment_id: local.id.clone(),
+        project_id: project_id.clone(),
+        title: "repo".into(),
+        workspace_root: root.clone(),
+    });
+    next(&rx, |u| match u {
+        Update::ProjectUpserted(p) if p.id == project_id => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // The draft's pickers come from the project's refs.
+    launched.backend.execute(Command::LoadRefs {
+        environment_id: local.id.clone(),
+        cwd: root.clone(),
+    });
+    let refs = next(&rx, |u| match u {
+        Update::RefsLoaded {
+            cwd, result: Ok(r), ..
+        } if *cwd == root => Some(r.clone()),
+        _ => None,
+    })
+    .await;
+    assert!(refs.is_repo);
+    assert!(
+        refs.refs
+            .iter()
+            .any(|r| r.name == "main" && r.current && !r.is_remote),
+        "{refs:?}"
+    );
+
+    // First send into a new worktree: the server makes the branch and the worktree.
+    let thread_id = ThreadId::new("t-worktree");
+    launched.backend.execute(Command::LaunchThread {
+        thread_id: thread_id.clone(),
+        message_id: ItemId::new("m-1"),
+        environment_id: local.id.clone(),
+        target: LaunchTarget::Project(project_id.clone()),
+        text: "add a changelog".into(),
+        model: claude(),
+        runtime_mode: RuntimeMode::FullAccess,
+        workspace: WorkspacePlan::Worktree {
+            base_ref: "main".into(),
+            start_from_origin: false,
+        },
+    });
+    let shell = next(&rx, |u| match u {
+        Update::LaunchFailed { message, .. } => panic!("launch refused: {message}"),
+        // The server binds a temporary `t3/<hex>` branch and the worktree, then names the branch
+        // after the first message once the worktree exists.
+        Update::ThreadUpserted(t)
+            if t.id == thread_id
+                && t.worktree_path.is_some()
+                && t.branch.as_deref() == Some("add-a-changelog") =>
+        {
+            Some(t.clone())
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(shell.project_id, project_id);
+    let branch = shell.branch.clone().expect("the thread has a branch");
+    let worktree = shell.worktree_path.clone().unwrap();
+    assert!(std::path::Path::new(&worktree).is_dir(), "{worktree}");
+    assert_ne!(worktree, root, "a new worktree, not the project folder");
+    assert!(
+        std::path::Path::new(&worktree).starts_with(home.path()),
+        "worktrees live under the server's home: {worktree}"
+    );
+    let checked_out = std::process::Command::new("git")
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .current_dir(&worktree)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&checked_out.stdout).trim(),
+        branch,
+        "the worktree has the thread's branch checked out"
+    );
+
+    // The same draft in the current checkout binds the thread to the branch checked out.
+    let thread_id = ThreadId::new("t-checkout");
+    launched.backend.execute(Command::LaunchThread {
+        thread_id: thread_id.clone(),
+        message_id: ItemId::new("m-2"),
+        environment_id: local.id.clone(),
+        target: LaunchTarget::Project(project_id.clone()),
+        text: "look around".into(),
+        model: claude(),
+        runtime_mode: RuntimeMode::ApprovalRequired,
+        workspace: WorkspacePlan::Root {
+            branch: Some("main".into()),
+        },
+    });
+    let shell = next(&rx, |u| match u {
+        Update::LaunchFailed { message, .. } => panic!("launch refused: {message}"),
+        Update::ThreadUpserted(t) if t.id == thread_id => Some(t.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(shell.branch.as_deref(), Some("main"));
+    assert_eq!(shell.worktree_path, None);
+    assert_eq!(shell.runtime_mode, RuntimeMode::ApprovalRequired);
+
+    // With no project, the server's "No project" project is made on first use.
+    let thread_id = ThreadId::new("t-none");
+    launched.backend.execute(Command::LaunchThread {
+        thread_id: thread_id.clone(),
+        message_id: ItemId::new("m-3"),
+        environment_id: local.id.clone(),
+        target: LaunchTarget::NoProject,
+        text: "what is a worktree".into(),
+        model: claude(),
+        runtime_mode: RuntimeMode::FullAccess,
+        workspace: WorkspacePlan::Root { branch: None },
+    });
+    let scratch = next(&rx, |u| match u {
+        Update::LaunchFailed { message, .. } => panic!("launch refused: {message}"),
+        Update::ThreadUpserted(t) if t.id == thread_id => Some(t.project_id.clone()),
+        _ => None,
+    })
+    .await;
+    assert_ne!(scratch, project_id);
+
+    // A refusal comes back as a failed launch, never a half-made thread.
+    launched.backend.execute(Command::LaunchThread {
+        thread_id: ThreadId::new("t-bad"),
+        message_id: ItemId::new("m-4"),
+        environment_id: local.id.clone(),
+        target: LaunchTarget::Project(project_id),
+        text: "x".into(),
+        model: claude(),
+        runtime_mode: RuntimeMode::FullAccess,
+        workspace: WorkspacePlan::ExistingWorktree {
+            worktree_path: "/no/such/worktree".into(),
+            branch: None,
+        },
+    });
+    let message = next(&rx, |u| match u {
+        Update::LaunchFailed { thread_id, message } if thread_id.as_str() == "t-bad" => {
+            Some(message.clone())
+        }
+        _ => None,
+    })
+    .await;
+    assert!(message.contains("does not exist"), "{message}");
+
+    launched.shutdown().await;
 }

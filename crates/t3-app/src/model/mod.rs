@@ -8,6 +8,7 @@
 
 pub mod catalog;
 pub mod diff;
+pub mod draft;
 pub mod links;
 pub mod manage;
 pub mod palette;
@@ -25,6 +26,10 @@ use std::collections::{HashMap, HashSet};
 use chrono::{DateTime, Utc};
 
 pub use catalog::Catalog;
+pub use draft::{
+    BranchChoice, BranchPicker, DraftTarget, GitRef, LaunchTarget, MachineChoice, NewThreadChoice,
+    NewThreadDraft, RefList, WorkspaceMode, WorkspaceOption, WorkspacePlan,
+};
 pub use links::{LinkAccess, LinkStatus, LinkedEnvironment};
 pub use manage::{Confirmation, ConfirmedAction};
 pub use prefs::{Preferences, ThemePreference};
@@ -110,6 +115,18 @@ pub enum Update {
     LinkEnvironmentFinished {
         error: Option<String>,
     },
+    /// A project's git refs (`vcs.listRefs`), answering a [`Command::LoadRefs`].
+    RefsLoaded {
+        environment_id: EnvironmentId,
+        cwd: String,
+        result: Result<RefList, String>,
+    },
+    /// A [`Command::LaunchThread`] the server refused (or could not be asked): the thread was
+    /// never created.
+    LaunchFailed {
+        thread_id: ThreadId,
+        message: String,
+    },
 }
 
 /// An intent for the backend, produced by [`AppState`] methods.
@@ -184,12 +201,24 @@ pub enum Command {
         request_id: RequestId,
         decision: ApprovalDecision,
     },
-    CreateThread {
-        /// Client-chosen, like T3's `thread.create` command.
+    /// The first send of a new-thread draft (`orchestration.launchThread`): creates the thread
+    /// in the chosen workspace with its first message. A new worktree is prepared by the server.
+    LaunchThread {
+        /// Client-chosen, like T3's `threadId`.
         thread_id: ThreadId,
-        project_id: ProjectId,
+        /// Client-chosen, so the server's echo of the message dedupes.
+        message_id: ItemId,
+        environment_id: EnvironmentId,
+        target: LaunchTarget,
+        text: String,
         model: ModelSelection,
         runtime_mode: RuntimeMode,
+        workspace: WorkspacePlan,
+    },
+    /// List a project's git refs (`vcs.listRefs`); answered by [`Update::RefsLoaded`].
+    LoadRefs {
+        environment_id: EnvironmentId,
+        cwd: String,
     },
     /// Register a folder on an environment's machine as a project (`projects.mutate`
     /// `project.create`). The project shows up as an [`Update::ProjectUpserted`].
@@ -248,6 +277,8 @@ pub struct ApplyOutcome {
     pub action_error: Option<String>,
     /// Set by [`Update::DirectoryBrowsed`]: what was asked, and what came back.
     pub directory_listing: Option<(EnvironmentId, String, Result<DirectoryListing, String>)>,
+    /// The thread a new-thread draft launched has arrived and is now the open thread.
+    pub launched: Option<ThreadId>,
 }
 
 /// Where a terminal for a thread can run.
@@ -318,6 +349,8 @@ pub struct AppState {
     deleting: HashSet<ThreadId>,
     /// A project we asked the server to create and will open once it shows up.
     pending_project: Option<ProjectId>,
+    /// The new-thread page, while it is up (no thread is selected then).
+    new_draft: Option<NewThreadDraft>,
 }
 
 fn fallback_catalog() -> &'static Catalog {
@@ -346,6 +379,7 @@ impl AppState {
                     .collect();
                 self.catalogs = snapshot.catalogs.into_iter().collect();
                 self.pending_send.clear();
+                self.drop_orphaned_draft();
                 out.added_project = self.take_pending_project_if_present();
                 if self
                     .selected
@@ -377,6 +411,7 @@ impl AppState {
                 for project in gone {
                     self.remove_project(&project);
                 }
+                self.drop_orphaned_draft();
             }
             Update::ProjectUpserted(project) => {
                 match self.projects.iter_mut().find(|p| p.id == project.id) {
@@ -405,11 +440,21 @@ impl AppState {
                 partial_path,
                 result,
             } => out.directory_listing = Some((environment_id, partial_path, result)),
-            Update::ProjectRemoved(id) => self.remove_project(&id),
+            Update::ProjectRemoved(id) => {
+                self.remove_project(&id);
+                self.drop_orphaned_draft();
+            }
             Update::ThreadUpserted(shell) => {
                 self.pending_send.remove(&shell.id);
+                out.launched = self.finish_launch(&shell);
                 self.threads.insert(shell.id.clone(), shell);
             }
+            Update::RefsLoaded {
+                environment_id,
+                cwd,
+                result,
+            } => self.apply_refs(&environment_id, &cwd, result),
+            Update::LaunchFailed { thread_id, message } => self.fail_launch(&thread_id, message),
             Update::ThreadRemoved(id) => {
                 // A server drops an archived thread from its live shell stream; a thread archived
                 // here stays (as archived) unless it is being deleted.
@@ -698,6 +743,7 @@ impl AppState {
     pub fn select(&mut self, id: &ThreadId) {
         if self.threads.contains_key(id) {
             self.selected = Some(id.clone());
+            self.new_draft = None;
         }
     }
 
@@ -724,6 +770,7 @@ impl AppState {
             None => order.len() - 1,
         };
         self.selected = Some(order[ix].clone());
+        self.new_draft = None;
     }
 
     pub fn toggle_project_collapsed(&mut self, id: &ProjectId) {
@@ -742,78 +789,12 @@ impl AppState {
         }
     }
 
-    /// Creates a thread in the selected thread's project (else the first
-    /// project, local first) and selects it.
-    pub fn new_thread(&mut self, now: DateTime<Utc>) -> Option<Command> {
-        let project_id = self
-            .selected_thread()
-            .map(|t| t.project_id.clone())
-            .or_else(|| {
-                self.sidebar()
-                    .into_iter()
-                    .flat_map(|e| e.projects)
-                    .find(|p| !p.project.archived)
-                    .map(|p| p.project.id.clone())
-            })?;
-        self.new_thread_in(&project_id, now)
-    }
-
-    /// Creates a thread in `project_id` and selects it.
-    pub fn new_thread_in(&mut self, project_id: &ProjectId, now: DateTime<Utc>) -> Option<Command> {
-        let project_id = self.project(project_id)?.id.clone();
-        let inherited = self
-            .selected
-            .as_ref()
-            .and_then(|id| self.composer_selection(id));
-        let (model, runtime_mode) = match (
-            self.last_model
-                .get(&project_id)
-                .or(self.default_model.as_ref())
-                .cloned(),
-            inherited,
-        ) {
-            (Some(model), Some((_, mode))) => (model, mode),
-            (Some(model), None) => (model, RuntimeMode::default()),
-            (None, Some(selection)) => selection,
-            (None, None) => (
-                self.catalog_of_project(&project_id)
-                    .default_selection()
-                    .unwrap_or_else(default_model),
-                RuntimeMode::default(),
-            ),
-        };
-        let thread_id = ThreadId::new(uuid::Uuid::new_v4().to_string());
-        self.threads.insert(
-            thread_id.clone(),
-            ThreadShell {
-                id: thread_id.clone(),
-                project_id: project_id.clone(),
-                title: "New thread".into(),
-                session: None,
-                has_pending_approval: false,
-                last_error: None,
-                created_at: now,
-                updated_at: now,
-                branch: None,
-                worktree_path: None,
-                model: model.clone(),
-                runtime_mode,
-                archived: false,
-            },
-        );
-        self.collapsed.remove(&project_id);
-        self.selected = Some(thread_id.clone());
-        Some(Command::CreateThread {
-            thread_id,
-            project_id,
-            model,
-            runtime_mode,
-        })
-    }
-
     // ---- composer ------------------------------------------------------------------
 
     pub fn draft(&self) -> &str {
+        if let Some(draft) = &self.new_draft {
+            return &draft.text;
+        }
         match &self.selected {
             Some(id) => self.drafts.get(id).map_or("", String::as_str),
             None => &self.orphan_draft,
@@ -822,6 +803,10 @@ impl AppState {
 
     pub fn set_draft(&mut self, text: impl Into<String>) {
         let text = text.into();
+        if let Some(draft) = &mut self.new_draft {
+            draft.text = text;
+            return;
+        }
         match &self.selected {
             Some(id) => {
                 self.drafts.insert(id.clone(), text);
@@ -839,6 +824,9 @@ impl AppState {
     }
 
     pub fn composer_model(&self) -> Option<ModelSelection> {
+        if let Some(draft) = &self.new_draft {
+            return Some(draft.model.clone());
+        }
         self.selected
             .as_ref()
             .and_then(|id| self.composer_selection(id))
@@ -846,6 +834,9 @@ impl AppState {
     }
 
     pub fn composer_runtime_mode(&self) -> Option<RuntimeMode> {
+        if let Some(draft) = &self.new_draft {
+            return Some(draft.runtime_mode);
+        }
         self.selected
             .as_ref()
             .and_then(|id| self.composer_selection(id))
@@ -860,6 +851,9 @@ impl AppState {
     /// The selected thread's environment's catalog (the built-in list when the server
     /// reported none).
     pub fn composer_catalog(&self) -> &Catalog {
+        if let Some(draft) = &self.new_draft {
+            return self.catalog_of_environment(&draft.environment_id);
+        }
         match self
             .selected_thread()
             .map(|t| self.catalog_of_project(&t.project_id))
@@ -870,8 +864,15 @@ impl AppState {
     }
 
     fn catalog_of_project(&self, project: &ProjectId) -> &Catalog {
-        self.project(project)
-            .and_then(|p| self.catalogs.get(&p.environment_id))
+        match self.project(project) {
+            Some(p) => self.catalog_of_environment(&p.environment_id),
+            None => fallback_catalog(),
+        }
+    }
+
+    fn catalog_of_environment(&self, environment: &EnvironmentId) -> &Catalog {
+        self.catalogs
+            .get(environment)
             .filter(|c| !c.is_empty())
             .unwrap_or_else(|| fallback_catalog())
     }
@@ -902,6 +903,12 @@ impl AppState {
     }
 
     fn remember_model(&mut self) {
+        if let Some(draft) = &self.new_draft {
+            if let Some(project) = draft.project_id.clone() {
+                self.last_model.insert(project, draft.model.clone());
+            }
+            return;
+        }
         if let (Some(thread), Some(model)) = (self.selected_thread(), self.composer_model()) {
             let project = thread.project_id.clone();
             self.last_model.insert(project, model);
@@ -932,6 +939,10 @@ impl AppState {
         &mut self,
         edit: impl FnOnce(&mut ModelSelection, &mut RuntimeMode),
     ) {
+        if let Some(draft) = &mut self.new_draft {
+            edit(&mut draft.model, &mut draft.runtime_mode);
+            return;
+        }
         let Some(id) = self.selected.clone() else {
             return;
         };
@@ -943,6 +954,11 @@ impl AppState {
     }
 
     pub fn composer_action(&self) -> ComposerAction {
+        if self.new_draft.is_some() {
+            return ComposerAction::Send {
+                enabled: self.draft_can_send(),
+            };
+        }
         let running = self.selected.as_ref().and_then(|id| self.thread_status(id))
             == Some(ThreadStatus::Running);
         if running {
@@ -958,6 +974,9 @@ impl AppState {
     /// draft and bumps the thread. `None` when there's nothing to send or a
     /// turn is already running.
     pub fn submit_composer(&mut self, now: DateTime<Utc>) -> Option<Command> {
+        if self.new_draft.is_some() {
+            return self.submit_draft();
+        }
         if self.composer_action() != (ComposerAction::Send { enabled: true }) {
             return None;
         }
@@ -1030,6 +1049,7 @@ impl AppState {
                     group: PaletteGroup::Action,
                     title: format!("Add project on {}…", environment.label),
                     subtitle: String::new(),
+                    hint: String::new(),
                     target: PaletteTarget::AddProjectIn(environment.id.clone()),
                 });
             }
@@ -1108,14 +1128,20 @@ impl AppState {
                 group: PaletteGroup::Thread,
                 title: thread.title.clone(),
                 subtitle,
+                hint: String::new(),
                 target: PaletteTarget::Thread(thread.id.clone()),
             });
         }
-        for project in self.projects.iter().filter(|p| !p.archived) {
+        for project in self
+            .projects
+            .iter()
+            .filter(|p| !p.archived && !self.is_scratch(p))
+        {
             items.push(PaletteItem {
                 group: PaletteGroup::Project,
                 title: format!("New thread in {}", project.name),
                 subtitle: env_label(project),
+                hint: String::new(),
                 target: PaletteTarget::NewThreadIn(project.id.clone()),
             });
         }

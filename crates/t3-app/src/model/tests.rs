@@ -12,6 +12,7 @@ fn env(id: &str, kind: EnvironmentKind) -> Environment {
         label: id.to_string(),
         kind,
         connection: ConnectionState::Connected,
+        scratch_root: None,
     }
 }
 
@@ -538,57 +539,53 @@ fn composer_model_and_mode_pickers_apply_to_the_next_send() {
 // ---- new thread --------------------------------------------------------------------
 
 #[test]
-fn new_thread_in_selected_project_is_created_and_selected() {
+fn a_new_thread_opens_a_draft_in_the_selected_threads_project_and_creates_nothing_yet() {
     let mut s = state();
     s.select(&ThreadId::new("b1"));
-    let cmd = s.new_thread(t(20)).expect("create");
-    let Command::CreateThread {
-        thread_id,
-        project_id,
-        ..
-    } = cmd
-    else {
-        panic!()
-    };
-    assert_eq!(project_id, ProjectId::new("b"));
-    assert_eq!(s.selected(), Some(&thread_id));
-    assert_eq!(s.selected_thread().unwrap().title, "New thread");
-    assert_eq!(sidebar_ids(&s)[0].1[1].1[0], thread_id.0);
+    let target = s.current_target().expect("a thread is open");
+    assert_eq!(target, DraftTarget::Project(ProjectId::new("b")));
+    s.start_draft(target);
+    let draft = s.new_thread_draft().expect("the draft is up");
+    assert_eq!(draft.project_id, Some(ProjectId::new("b")));
+    assert_eq!(draft.environment_id, EnvironmentId::new("local"));
+    assert_eq!(s.selected(), None, "no thread is open on the draft page");
+    assert_eq!(
+        sidebar_ids(&s)[0].1[1].1,
+        ids(&["b1"]),
+        "no thread exists until the first send"
+    );
 }
 
 #[test]
-fn new_thread_without_selection_uses_first_local_project_and_none_without_projects() {
+fn starting_a_draft_expands_a_collapsed_project_and_ignores_unknown_projects() {
     let mut s = state();
-    let Some(Command::CreateThread { project_id, .. }) = s.new_thread(t(20)) else {
-        panic!()
-    };
-    assert_eq!(project_id, ProjectId::new("a"));
-
-    let mut empty = AppState::default();
-    assert_eq!(empty.new_thread(t(20)), None);
-}
-
-#[test]
-fn new_thread_expands_a_collapsed_project() {
-    let mut s = state();
-    s.select(&ThreadId::new("a1"));
     s.toggle_project_collapsed(&ProjectId::new("a"));
-    s.new_thread(t(20)).unwrap();
+    s.start_draft(DraftTarget::Project(ProjectId::new("a")));
     assert!(!s.sidebar()[0].projects[0].collapsed);
+
+    let mut s = state();
+    s.select(&ThreadId::new("a1"));
+    assert_eq!(
+        s.start_draft(DraftTarget::Project(ProjectId::new("nope"))),
+        None
+    );
+    assert!(!s.is_drafting());
+    assert_eq!(
+        s.selected(),
+        Some(&ThreadId::new("a1")),
+        "the open thread stays"
+    );
 }
 
 #[test]
-fn new_thread_in_a_specific_project_ignores_the_selection() {
+fn opening_a_thread_closes_the_draft() {
     let mut s = state();
+    s.start_draft(DraftTarget::Project(ProjectId::new("a")));
     s.select(&ThreadId::new("a1"));
-    let Some(Command::CreateThread { project_id, .. }) =
-        s.new_thread_in(&ProjectId::new("r"), t(20))
-    else {
-        panic!()
-    };
-    assert_eq!(project_id, ProjectId::new("r"));
-    assert_eq!(s.selected_thread().unwrap().project_id, ProjectId::new("r"));
-    assert_eq!(s.new_thread_in(&ProjectId::new("nope"), t(20)), None);
+    assert!(!s.is_drafting());
+    s.start_draft(DraftTarget::Project(ProjectId::new("a")));
+    s.select_next();
+    assert!(!s.is_drafting());
 }
 
 // ---- backend-driven removals and transcript loads ---------------------------
@@ -740,25 +737,16 @@ fn a_new_thread_starts_with_the_projects_last_pick_then_the_default_model() {
 
     // Project `a` remembers the pick; project `b` has none, so the default applies.
     s.set_default_model(Some(ModelSelection::new(ProviderKind::Codex, "gpt-5.5")));
-    let Some(Command::CreateThread { model, .. }) = s.new_thread_in(&ProjectId::new("a"), t(10))
-    else {
-        panic!("expected create");
-    };
-    assert_eq!(model.model, "claude-haiku-5-5");
-    let Some(Command::CreateThread { model, .. }) = s.new_thread_in(&ProjectId::new("b"), t(11))
-    else {
-        panic!("expected create");
-    };
-    assert_eq!(model.model, "gpt-5.5");
+    s.start_draft(DraftTarget::Project(ProjectId::new("a")));
+    assert_eq!(s.composer_model().unwrap().model, "claude-haiku-5-5");
+    s.start_draft(DraftTarget::Project(ProjectId::new("b")));
+    assert_eq!(s.composer_model().unwrap().model, "gpt-5.5");
 
     // Without either, the thread inherits the selected thread's choice (previous behaviour).
     let mut s = state();
     s.select(&ThreadId::new("a1"));
-    let Some(Command::CreateThread { model, .. }) = s.new_thread_in(&ProjectId::new("b"), t(12))
-    else {
-        panic!("expected create");
-    };
-    assert_eq!(model.model, "gpt-5.5-codex");
+    s.start_draft(DraftTarget::Project(ProjectId::new("b")));
+    assert_eq!(s.composer_model().unwrap().model, "gpt-5.5-codex");
 }
 
 fn question_item(id: &str, request: &str) -> TranscriptItem {
@@ -1079,17 +1067,16 @@ fn creating(result: Result<AddProject, String>) -> (ProjectId, String, String) {
 
 #[test]
 fn a_fresh_install_has_no_projects_so_a_new_thread_has_nowhere_to_go() {
-    let mut s = fresh();
+    let s = fresh();
     assert!(!s.has_projects());
-    assert_eq!(s.new_thread(t(0)), None);
+    assert_eq!(s.new_thread_choices(), vec![]);
     assert_eq!(s.add_project_target(), Some(local()));
 }
 
 #[test]
 fn adding_a_folder_names_the_project_after_it_and_opens_it_with_a_new_thread_once_it_arrives() {
     let mut s = fresh();
-    let (project_id, title, root) =
-        creating(s.add_project(&local(), "/Users/me/code/t3-rust/", t(0)));
+    let (project_id, title, root) = creating(s.add_project(&local(), "/Users/me/code/t3-rust/"));
     assert_eq!(
         (title.as_str(), root.as_str()),
         ("t3-rust", "/Users/me/code/t3-rust")
@@ -1111,12 +1098,12 @@ fn adding_a_folder_names_the_project_after_it_and_opens_it_with_a_new_thread_onc
         archived: false,
     }));
     assert_eq!(out.added_project, Some(project_id.clone()));
-    let command = s.new_thread_in(&project_id, t(1));
-    assert!(matches!(
-        command,
-        Some(Command::CreateThread { project_id: ref p, .. }) if *p == project_id
-    ));
-    assert!(s.selected().is_some(), "the new thread is selected");
+    s.start_draft(DraftTarget::Project(project_id.clone()));
+    assert_eq!(
+        s.new_thread_draft().and_then(|d| d.project_id.clone()),
+        Some(project_id.clone()),
+        "the project opens with a new-thread draft"
+    );
 
     // It is announced once: later edits to the project open nothing.
     let out = s.apply(Update::ProjectUpserted(project("other", "local")));
@@ -1127,7 +1114,7 @@ fn adding_a_folder_names_the_project_after_it_and_opens_it_with_a_new_thread_onc
 fn a_folder_that_already_is_a_project_opens_its_latest_thread_instead_of_adding_it_again() {
     let mut s = state();
     // `a` is /src/a, with threads a1 (older) and a2 (newer); a trailing slash is the same folder.
-    let added = s.add_project(&local(), "/src/a/", t(9)).unwrap();
+    let added = s.add_project(&local(), "/src/a/").unwrap();
     assert_eq!(
         added,
         AddProject::Existing {
@@ -1140,18 +1127,17 @@ fn a_folder_that_already_is_a_project_opens_its_latest_thread_instead_of_adding_
     // Archived threads do not count; with none left, a new thread starts.
     s.archive_thread(&ThreadId::new("a1"));
     s.archive_thread(&ThreadId::new("a2"));
-    let added = s.add_project(&local(), "/src/a", t(9)).unwrap();
-    assert!(matches!(
-        added,
-        AddProject::Existing {
-            command: Some(Command::CreateThread { .. }),
-            ..
-        }
-    ));
+    let added = s.add_project(&local(), "/src/a").unwrap();
+    assert!(matches!(added, AddProject::Existing { .. }));
+    assert_eq!(
+        s.new_thread_draft().and_then(|d| d.project_id.clone()),
+        Some(ProjectId::new("a")),
+        "with no thread to open, the project gets a draft"
+    );
 
     // The same folder on another machine is another project.
     let added = s
-        .add_project(&EnvironmentId::new("remote"), "/src/a", t(9))
+        .add_project(&EnvironmentId::new("remote"), "/src/a")
         .unwrap();
     assert!(matches!(added, AddProject::Creating(_)));
 }
@@ -1160,8 +1146,7 @@ fn a_folder_that_already_is_a_project_opens_its_latest_thread_instead_of_adding_
 fn adding_a_project_says_what_is_wrong_with_the_request() {
     let mut s = state();
     let error = |s: &mut AppState, env: &str, path: &str| {
-        s.add_project(&EnvironmentId::new(env), path, t(0))
-            .unwrap_err()
+        s.add_project(&EnvironmentId::new(env), path).unwrap_err()
     };
     assert_eq!(error(&mut s, "local", "   "), "Enter the path of a folder.");
     assert_eq!(
@@ -1187,24 +1172,24 @@ fn adding_a_project_says_what_is_wrong_with_the_request() {
 fn a_relative_path_resolves_against_the_selected_threads_project() {
     let mut s = state();
     s.select(&ThreadId::new("a1")); // project a: /src/a
-    let (_, title, root) = creating(s.add_project(&local(), "../b2/./app", t(0)));
+    let (_, title, root) = creating(s.add_project(&local(), "../b2/./app"));
     assert_eq!((title.as_str(), root.as_str()), ("app", "/src/b2/app"));
     // The remote machine's project cannot anchor a path on this one.
     s.select(&ThreadId::new("r1"));
-    assert!(s.add_project(&local(), "./x", t(0)).is_err());
+    assert!(s.add_project(&local(), "./x").is_err());
 }
 
 #[test]
 fn a_home_relative_path_is_sent_as_typed_for_the_server_to_expand() {
     let mut s = fresh();
-    let (_, title, root) = creating(s.add_project(&local(), " ~/code/app ", t(0)));
+    let (_, title, root) = creating(s.add_project(&local(), " ~/code/app "));
     assert_eq!((title.as_str(), root.as_str()), ("app", "~/code/app"));
 }
 
 #[test]
 fn a_refused_create_reports_the_error_and_stops_waiting_for_the_project() {
     let mut s = fresh();
-    let (project_id, ..) = creating(s.add_project(&local(), "/nope", t(0)));
+    let (project_id, ..) = creating(s.add_project(&local(), "/nope"));
     let out = s.apply(Update::ProjectCreateFailed {
         project_id: project_id.clone(),
         message: "Workspace root /nope is not a directory.".into(),
@@ -1310,7 +1295,7 @@ fn folder_names_and_paths_follow_t3s_rules() {
 #[test]
 fn closing_the_dialog_stops_the_project_from_opening_itself_and_hides_its_stale_failure() {
     let mut s = fresh();
-    let (cancelled, ..) = creating(s.add_project(&local(), "/a", t(0)));
+    let (cancelled, ..) = creating(s.add_project(&local(), "/a"));
     s.forget_pending_project();
     let out = s.apply(Update::ProjectCreateFailed {
         project_id: cancelled.clone(),
@@ -1445,12 +1430,22 @@ fn a_new_thread_never_lands_in_an_archived_project() {
     let mut shell = project("a", "local");
     shell.archived = true;
     s.apply(Update::ProjectUpserted(shell));
-    s.selected = None;
-    s.toggle_show_archived();
-    let Some(Command::CreateThread { project_id, .. }) = s.new_thread(t(9)) else {
-        panic!("a thread starts");
-    };
-    assert_eq!(project_id, pid("b"));
+    let offered: Vec<_> = s
+        .new_thread_choices()
+        .into_iter()
+        .map(|c| c.target)
+        .collect();
+    assert!(
+        !offered.contains(&DraftTarget::Project(pid("a"))),
+        "{offered:?}"
+    );
+    assert!(offered.contains(&DraftTarget::Project(pid("b"))));
+    let palette: Vec<_> = s
+        .palette_items(&|key| key.to_owned())
+        .into_iter()
+        .filter(|i| i.target == palette::PaletteTarget::NewThreadIn(pid("a")))
+        .collect();
+    assert!(palette.is_empty());
 }
 
 #[test]
@@ -1556,12 +1551,40 @@ fn unarchiving_a_thread_shows_it_at_once() {
 }
 
 #[test]
+fn adding_the_folder_of_an_archived_project_without_threads_unarchives_it_and_opens_a_draft() {
+    let mut s = state();
+    let mut shell = project("c", "local");
+    shell.archived = true;
+    s.apply(Update::ProjectUpserted(shell));
+    let added = s.add_project(&local(), "/src/c").unwrap();
+    let AddProject::Existing { unarchive, command } = added else {
+        panic!("the folder is a project already");
+    };
+    assert_eq!(
+        unarchive,
+        Some(Command::SetProjectArchived {
+            project_id: pid("c"),
+            archived: false
+        })
+    );
+    assert!(
+        matches!(command, Some(Command::LoadRefs { ref cwd, .. }) if cwd == "/src/c"),
+        "{command:?}"
+    );
+    assert!(!s.project(&pid("c")).unwrap().archived);
+    assert_eq!(
+        s.new_thread_draft().and_then(|d| d.project_id.clone()),
+        Some(pid("c"))
+    );
+}
+
+#[test]
 fn adding_the_folder_of_an_archived_project_brings_it_back_and_opens_it() {
     let mut s = state();
     let mut shell = project("b", "local");
     shell.archived = true;
     s.apply(Update::ProjectUpserted(shell));
-    let added = s.add_project(&local(), "/src/b", t(9)).unwrap();
+    let added = s.add_project(&local(), "/src/b").unwrap();
     assert_eq!(
         added,
         AddProject::Existing {

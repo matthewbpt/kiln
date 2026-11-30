@@ -402,29 +402,118 @@ fn approval_responses_become_runtime_request_respond() {
     assert_eq!(respond(ApprovalDecision::Deny)["decision"], "decline");
 }
 
+fn launch(workspace: WorkspacePlan) -> Command {
+    Command::LaunchThread {
+        thread_id: ThreadId::new("t9"),
+        message_id: ItemId::new("m9"),
+        environment_id: EnvironmentId::new("e1"),
+        target: LaunchTarget::Project(ProjectId::new("p1")),
+        text: "fix the sidebar\nplease".into(),
+        model: codex("gpt-5.4"),
+        runtime_mode: RuntimeMode::ApprovalRequired,
+        workspace,
+    }
+}
+
 #[test]
-fn creating_a_thread_becomes_thread_create_with_the_chosen_id() {
-    let json = as_json(
-        &dispatch_command(
-            &Command::CreateThread {
-                thread_id: ThreadId::new("t9"),
-                project_id: ProjectId::new("p1"),
-                model: codex("gpt-5.4"),
-                runtime_mode: RuntimeMode::ApprovalRequired,
-            },
-            &ThreadFacts::default(),
-        )
-        .unwrap(),
+fn a_drafts_first_send_becomes_launch_thread_input_like_the_web_clients() {
+    let input = launch_input(
+        &launch(WorkspacePlan::Root {
+            branch: Some("main".into()),
+        }),
+        &ProjectId::new("p1"),
+    )
+    .unwrap();
+    assert_eq!(input["threadId"], "t9");
+    assert_eq!(input["projectId"], "p1");
+    assert_eq!(input["title"], "fix the sidebar");
+    assert_eq!(input["generateTitle"], true);
+    assert_eq!(input["runtimeMode"], "approval-required");
+    assert_eq!(input["interactionMode"], "default");
+    assert_eq!(input["creationSource"], "web");
+    assert_eq!(input["modelSelection"]["model"], "gpt-5.4");
+    assert_eq!(
+        input["initialMessage"],
+        json!({"messageId": "m9", "text": "fix the sidebar\nplease", "attachments": []})
     );
-    assert_eq!(json["type"], "thread.create");
-    assert_eq!(json["threadId"], "t9");
-    assert_eq!(json["projectId"], "p1");
-    assert_eq!(json["runtimeMode"], "approval-required");
-    assert_eq!(json["interactionMode"], "default");
-    assert_eq!(json["title"], "New thread");
-    assert_eq!(json["branch"], Value::Null);
-    let decoded: wire::Command = serde_json::from_value(json).unwrap();
-    assert_eq!(decoded.command_type(), "thread.create");
+    assert_eq!(
+        input["workspaceStrategy"],
+        json!({"type": "root", "branch": "main"})
+    );
+    assert!(input["commandId"].as_str().is_some_and(|id| !id.is_empty()));
+}
+
+#[test]
+fn the_workspace_choices_map_to_the_three_launch_strategies() {
+    let strategy = |plan| {
+        launch_input(&launch(plan), &ProjectId::new("p1")).unwrap()["workspaceStrategy"].clone()
+    };
+    assert_eq!(
+        strategy(WorkspacePlan::Root { branch: None }),
+        json!({"type": "root"})
+    );
+    assert_eq!(
+        strategy(WorkspacePlan::ExistingWorktree {
+            worktree_path: "/wt/a".into(),
+            branch: Some("t3/a".into())
+        }),
+        json!({"type": "existing_worktree", "worktreePath": "/wt/a", "branch": "t3/a"})
+    );
+    // `startFromOrigin` is sent only when it is on, as the web client does.
+    assert_eq!(
+        strategy(WorkspacePlan::Worktree {
+            base_ref: "main".into(),
+            start_from_origin: true
+        }),
+        json!({"type": "worktree", "baseRef": "main", "startFromOrigin": true})
+    );
+    assert_eq!(
+        strategy(WorkspacePlan::Worktree {
+            base_ref: "main".into(),
+            start_from_origin: false
+        }),
+        json!({"type": "worktree", "baseRef": "main"})
+    );
+}
+
+#[test]
+fn a_launch_goes_into_the_project_the_server_named_when_there_is_no_project() {
+    let mut command = launch(WorkspacePlan::Root { branch: None });
+    if let Command::LaunchThread { target, .. } = &mut command {
+        *target = LaunchTarget::NoProject;
+    }
+    let input = launch_input(&command, &ProjectId::new("scratch-1")).unwrap();
+    assert_eq!(input["projectId"], "scratch-1");
+}
+
+#[test]
+fn vcs_list_refs_results_become_the_pickers_refs() {
+    let result = json!({
+        "refs": [
+            {"name": "main", "isRemote": false, "current": true, "isDefault": true, "worktreePath": null},
+            {"name": "origin/main", "isRemote": true, "current": false, "isDefault": false, "remoteName": "origin"},
+            {"isRemote": false}
+        ],
+        "isRepo": true, "hasPrimaryRemote": true, "nextCursor": null, "totalCount": 2
+    });
+    let list = ref_list(&result);
+    assert!(list.is_repo && list.has_primary_remote);
+    let names: Vec<_> = list
+        .refs
+        .iter()
+        .map(|r| (r.name.as_str(), r.is_remote, r.current, r.is_default))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("main", false, true, true),
+            ("origin/main", true, false, false)
+        ]
+    );
+    // A folder that is not a repository.
+    let list = ref_list(&json!({"refs": [], "isRepo": false, "hasPrimaryRemote": false}));
+    assert!(!list.is_repo && list.refs.is_empty());
+    assert_eq!(list_refs_input("/p"), json!({"cwd": "/p", "limit": 100}));
 }
 
 #[test]

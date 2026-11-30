@@ -8,6 +8,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{NewThread, PaletteNext, PalettePrevious, ToggleDiff, ToggleTerminal, Workspace};
+use crate::model::DraftTarget;
 use crate::model::palette::{
     PaletteAction, PaletteGroup, PaletteItem, PaletteTarget, Ranked, search,
 };
@@ -16,19 +17,34 @@ use crate::theme::ActiveTokens as _;
 const VISIBLE_ROWS: f32 = 9.;
 const ROW_HEIGHT: f32 = 34.;
 
+/// What the palette lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PaletteMode {
+    /// Actions, threads and projects.
+    Commands,
+    /// The project chooser behind "New thread".
+    NewThread,
+}
+
 pub(super) struct PaletteState {
+    mode: PaletteMode,
     input: Entity<InputState>,
     selected: usize,
     scroll: ScrollHandle,
     _subscription: Subscription,
 }
 
-/// `⌘N` on macOS, `Ctrl+N` elsewhere.
+/// `⌘N` on macOS, `Ctrl+N` elsewhere; a key written `⌥N` adds Option/Alt (`⌥⌘N`, `Ctrl+Alt+N`).
 pub(crate) fn shortcut_label(key: &str) -> String {
-    if cfg!(target_os = "macos") {
-        format!("⌘{key}")
-    } else {
-        format!("Ctrl+{key}")
+    let (alt, key) = match key.strip_prefix('⌥') {
+        Some(rest) => (true, rest),
+        None => (false, key),
+    };
+    match (cfg!(target_os = "macos"), alt) {
+        (true, false) => format!("⌘{key}"),
+        (true, true) => format!("⌥⌘{key}"),
+        (false, false) => format!("Ctrl+{key}"),
+        (false, true) => format!("Ctrl+Alt+{key}"),
     }
 }
 
@@ -55,9 +71,20 @@ impl Workspace {
     }
 
     pub(super) fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Search threads, projects and commands…")
-        });
+        self.open_palette_in(PaletteMode::Commands, window, cx);
+    }
+
+    /// The project chooser behind "New thread".
+    pub(super) fn open_new_thread_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_palette_in(PaletteMode::NewThread, window, cx);
+    }
+
+    fn open_palette_in(&mut self, mode: PaletteMode, window: &mut Window, cx: &mut Context<Self>) {
+        let placeholder = match mode {
+            PaletteMode::Commands => "Search threads, projects and commands…",
+            PaletteMode::NewThread => "Search projects…",
+        };
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         let subscription = cx.subscribe_in(
             &input,
             window,
@@ -74,6 +101,7 @@ impl Workspace {
         );
         input.read(cx).focus_handle(cx).focus(window, cx);
         self.palette = Some(PaletteState {
+            mode,
             input,
             selected: 0,
             scroll: ScrollHandle::new(),
@@ -120,7 +148,10 @@ impl Workspace {
             .as_ref()
             .map(|p| p.input.read(cx).value().to_string())
             .unwrap_or_default();
-        let items = self.state.palette_items(&shortcut_label);
+        let items = match self.palette.as_ref().map(|p| p.mode) {
+            Some(PaletteMode::NewThread) => self.state.new_thread_palette_items(&shortcut_label),
+            _ => self.state.palette_items(&shortcut_label),
+        };
         let ranked = search(&items, &query);
         (items, ranked)
     }
@@ -161,6 +192,41 @@ impl Workspace {
         cx.notify();
     }
 
+    /// ⌘1…⌘9 in the project chooser pick the numbered project.
+    fn palette_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let in_chooser = self
+            .palette
+            .as_ref()
+            .is_some_and(|p| p.mode == PaletteMode::NewThread);
+        let keystroke = &event.keystroke;
+        if !in_chooser || !keystroke.modifiers.secondary(cx) || keystroke.modifiers.alt {
+            return;
+        }
+        let Some(number) = keystroke
+            .key
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (1..=9).contains(n))
+        else {
+            return;
+        };
+        let choices = self.state.new_thread_choices();
+        let items = self.state.new_thread_palette_items(&shortcut_label);
+        let picked = choices
+            .iter()
+            .zip(items)
+            .find(|(choice, _)| choice.number == Some(number));
+        if let Some((_, item)) = picked {
+            cx.stop_propagation();
+            self.run_palette_target(item.target, window, cx);
+        }
+    }
+
     pub(super) fn run_selected_palette_item(
         &mut self,
         window: &mut Window,
@@ -186,6 +252,9 @@ impl Workspace {
         match target {
             PaletteTarget::Thread(id) => self.select_thread(&id, window, cx),
             PaletteTarget::NewThreadIn(project) => self.new_thread_in(&project, window, cx),
+            PaletteTarget::NewThreadWithoutProject(environment) => {
+                self.start_draft_for(DraftTarget::NoProject(environment), window, cx)
+            }
             PaletteTarget::AddProjectIn(environment) => {
                 self.open_add_project(Some(environment), window, cx)
             }
@@ -230,6 +299,7 @@ impl Workspace {
         let (items, ranked) = self.palette_results(cx);
         let palette = self.palette.as_ref().expect("palette is open");
         let selected = palette.selected;
+        let mode = palette.mode;
 
         let rows =
             ranked.iter().enumerate().map(|(ix, hit)| {
@@ -296,7 +366,11 @@ impl Workspace {
                             .flex_none()
                             .text_xs()
                             .text_color(tokens.muted_foreground)
-                            .child(item.group.label().trim_end_matches('s').to_owned()),
+                            .child(if item.hint.is_empty() && mode == PaletteMode::Commands {
+                                item.group.label().trim_end_matches('s').to_owned()
+                            } else {
+                                item.hint.clone()
+                            }),
                     )
             });
 
@@ -314,6 +388,9 @@ impl Workspace {
             .bg(tokens.popover)
             .shadow_lg()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_key_down(
+                cx.listener(|this, event, window, cx| this.palette_key_down(event, window, cx)),
+            )
             .child(Input::new(&palette.input).appearance(false).bordered(false))
             .child(div().h(px(1.)).my_1().bg(tokens.border))
             .child(

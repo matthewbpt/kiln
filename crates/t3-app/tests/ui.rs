@@ -689,6 +689,7 @@ fn environment(id: &str, kind: t3_app::model::EnvironmentKind) -> t3_app::model:
         label: id.to_owned(),
         kind,
         connection: t3_app::model::ConnectionState::Connected,
+        scratch_root: None,
     }
 }
 
@@ -763,23 +764,22 @@ fn a_new_thread_with_no_projects_opens_the_folder_picker_and_the_picked_folder_b
     }))
     .unwrap();
     cx.run_until_parked();
-    let thread = match commands.borrow().last().unwrap() {
-        Command::CreateThread {
-            thread_id,
-            project_id,
-            ..
-        } => {
-            assert_eq!(*project_id, created);
-            thread_id.clone()
-        }
-        other => panic!("{other:?}"),
-    };
+    // Nothing is created yet: the project opens on the new-thread page, asking for its refs.
+    assert_eq!(
+        commands.borrow().last(),
+        Some(&Command::LoadRefs {
+            environment_id: t3_app::model::EnvironmentId::new("local"),
+            cwd: "/Users/me/code/app".into()
+        })
+    );
     step(cx, &|window, cx| {
         window.render_frame(cx);
-        assert_eq!(workspace.read(cx).state().selected(), Some(&thread));
+        let draft = workspace.read(cx).state().new_thread_draft().cloned();
+        assert_eq!(draft.unwrap().project_id, Some(created.clone()));
+        assert!(window.try_find("new-thread-page").is_some());
         assert!(window.try_find("no-projects-local").is_none());
     });
-    assert_eq!(selections.borrow().last(), Some(&Some(thread)));
+    assert_eq!(selections.borrow().last(), Some(&None));
 }
 
 #[gpui_kit::test]
@@ -1136,14 +1136,322 @@ fn the_empty_main_pane_has_a_button_that_starts_adding_a_project(cx: &mut TestAp
 }
 
 #[gpui_kit::test]
-fn a_new_thread_says_what_to_do_until_the_first_message(cx: &mut TestAppContext) {
-    let (window, _workspace, _) = open(cx);
+fn a_thread_says_what_to_do_until_its_first_message_arrives(cx: &mut TestAppContext) {
+    let (window, _workspace, _, _, pushed) = open_with_hooks(cx);
+    let tx = pushed.borrow().clone().unwrap();
     step_in(cx, window, &|window, cx| {
         window.render_frame(cx);
-        // A thread with a transcript has no hint; a brand new one does.
+        // A thread with a transcript has no hint.
         assert!(window.try_find("empty-transcript").is_none());
-        window.press("secondary-n", cx);
+    });
+    // A thread the server has just made has no transcript yet.
+    let mut shell = demo_snapshot(Utc::now()).threads[0].clone();
+    shell.id = ThreadId::new("t-empty");
+    shell.title = "Just started".into();
+    tx.try_send(Update::ThreadUpserted(shell)).unwrap();
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.click("thread-t-empty", cx);
         window.render_frame(cx);
         assert!(window.try_find("empty-transcript").is_some());
+    });
+}
+
+// ---- new thread: project chooser and draft page -----------------------------------------------
+
+fn machine(id: &str, label: &str, scratch: Option<&str>) -> t3_app::model::Environment {
+    t3_app::model::Environment {
+        label: label.to_owned(),
+        scratch_root: scratch.map(str::to_owned),
+        ..environment(id, t3_app::model::EnvironmentKind::Local)
+    }
+}
+
+#[gpui_kit::test]
+fn new_thread_opens_the_project_chooser_and_a_number_key_starts_a_draft_in_that_project(
+    cx: &mut TestAppContext,
+) {
+    let (window, workspace, commands) = open(cx);
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.press("secondary-n", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("command-palette").is_some());
+        let state = workspace.read(cx).state();
+        assert!(state.new_thread_draft().is_none(), "choosing comes first");
+        // The chooser lists projects across machines (the demo has two), current one first.
+        let titles = workspace.read(cx).palette_titles(cx);
+        assert_eq!(titles, ["t3-rust", "t3code", "api-server"]);
+    });
+    // ⌘2 picks the second project.
+    step_in(cx, window, &|window, cx| window.press("secondary-2", cx));
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("command-palette").is_none(),
+            "the chooser closes"
+        );
+        assert!(window.try_find("new-thread-page").is_some());
+        let draft = workspace
+            .read(cx)
+            .state()
+            .new_thread_draft()
+            .cloned()
+            .unwrap();
+        assert_eq!(draft.project_id.map(|p| p.0), Some("p-t3code".to_owned()));
+        assert_eq!(workspace.read(cx).state().selected(), None);
+    });
+    assert!(
+        commands
+            .borrow()
+            .iter()
+            .all(|c| !matches!(c, Command::LaunchThread { .. })),
+        "no thread is created by opening a draft"
+    );
+    assert!(matches!(
+        commands.borrow().last(),
+        Some(Command::LoadRefs { cwd, .. }) if cwd == "~/Projects/reference/t3code"
+    ));
+}
+
+#[gpui_kit::test]
+fn shift_clicking_new_thread_skips_the_chooser(cx: &mut TestAppContext) {
+    let (window, workspace, _) = open(cx);
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.click_with_modifiers(
+            "new-thread",
+            gpui_kit::Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+            cx,
+        );
+        window.render_frame(cx);
+        assert!(window.try_find("command-palette").is_none());
+        let draft = workspace
+            .read(cx)
+            .state()
+            .new_thread_draft()
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            draft.project_id.map(|p| p.0),
+            Some("p-t3r".to_owned()),
+            "the open thread's project"
+        );
+    });
+    // A plain click asks which project.
+    step_in(cx, window, &|window, cx| {
+        window.click("new-thread", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("command-palette").is_some());
+    });
+}
+
+#[gpui_kit::test]
+fn the_first_send_from_a_draft_launches_the_thread_and_the_server_report_opens_it(
+    cx: &mut TestAppContext,
+) {
+    use t3_app::model::{EnvironmentId, GitRef, LaunchTarget, RefList, WorkspacePlan};
+    let (window, workspace, commands, selections, pushed) = open_with_hooks(cx);
+    let tx = pushed.borrow().clone().unwrap();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.press("secondary-shift-n", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("new-thread-page").is_some());
+        assert!(window.try_find("draft-pickers").is_some());
+        assert!(window.try_find("draft-heading").is_some());
+        workspace
+            .read(cx)
+            .composer_focus_handle(cx)
+            .focus(window, cx);
+    });
+    // The project's machine answers with its refs.
+    tx.try_send(Update::RefsLoaded {
+        environment_id: EnvironmentId::new("env-local"),
+        cwd: "~/Projects/t3-rust".into(),
+        result: Ok(RefList {
+            is_repo: true,
+            has_primary_remote: true,
+            refs: vec![GitRef {
+                name: "main".into(),
+                is_remote: false,
+                current: true,
+                is_default: true,
+            }],
+        }),
+    })
+    .unwrap();
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.input("add a changelog", cx);
+    });
+    step_in(cx, window, &|window, cx| window.press("enter", cx));
+
+    let launched = commands
+        .borrow()
+        .iter()
+        .find(|c| matches!(c, Command::LaunchThread { .. }))
+        .cloned()
+        .expect("Enter launches the thread");
+    let Command::LaunchThread {
+        thread_id,
+        environment_id,
+        target,
+        text,
+        workspace: plan,
+        ..
+    } = launched
+    else {
+        unreachable!()
+    };
+    assert_eq!(environment_id.as_str(), "env-local");
+    assert_eq!(
+        target,
+        LaunchTarget::Project(t3_app::model::ProjectId::new("p-t3r"))
+    );
+    assert_eq!(text, "add a changelog");
+    assert_eq!(
+        plan,
+        WorkspacePlan::Root {
+            branch: Some("main".into())
+        }
+    );
+    // Until the server reports the thread, the draft stays (and keeps its text).
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("new-thread-page").is_some());
+        assert_eq!(workspace.read(cx).composer_value(cx), "add a changelog");
+    });
+
+    let mut shell = demo_snapshot(Utc::now()).threads[0].clone();
+    shell.id = thread_id.clone();
+    shell.title = "add a changelog".into();
+    tx.try_send(Update::ThreadUpserted(shell)).unwrap();
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("new-thread-page").is_none());
+        assert_eq!(workspace.read(cx).state().selected(), Some(&thread_id));
+        assert_eq!(
+            workspace.read(cx).composer_value(cx),
+            "",
+            "the thread's own composer"
+        );
+    });
+    assert_eq!(selections.borrow().last(), Some(&Some(thread_id)));
+}
+
+#[gpui_kit::test]
+fn a_refused_launch_leaves_the_draft_with_its_message_and_the_reason(cx: &mut TestAppContext) {
+    let (window, workspace, commands, _, pushed) = open_with_hooks(cx);
+    let tx = pushed.borrow().clone().unwrap();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.press("secondary-shift-n", cx);
+        window.render_frame(cx);
+        workspace
+            .read(cx)
+            .composer_focus_handle(cx)
+            .focus(window, cx);
+        window.input("hello", cx);
+    });
+    step_in(cx, window, &|window, cx| window.press("enter", cx));
+    let thread_id = commands
+        .borrow()
+        .iter()
+        .find_map(|c| match c {
+            Command::LaunchThread { thread_id, .. } => Some(thread_id.clone()),
+            _ => None,
+        })
+        .expect("launched");
+    tx.try_send(Update::LaunchFailed {
+        thread_id,
+        message: "Could not create a worktree: boom".into(),
+    })
+    .unwrap();
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("draft-error").is_some());
+        assert_eq!(workspace.read(cx).composer_value(cx), "hello");
+    });
+}
+
+#[gpui_kit::test]
+fn the_chooser_offers_no_project_and_it_starts_a_draft_without_one(cx: &mut TestAppContext) {
+    let (window, workspace, commands, _, pushed) = open_with_hooks(cx);
+    let tx = pushed.borrow().clone().unwrap();
+    tx.try_send(Update::EnvironmentUpserted(machine(
+        "env-local",
+        "This Mac",
+        Some("/Users/me/.t3r/scratch"),
+    )))
+    .unwrap();
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.press("secondary-shift-o", cx);
+        window.render_frame(cx);
+        let titles = workspace.read(cx).palette_titles(cx);
+        // The current project first, then "No project".
+        assert_eq!(&titles[..2], ["t3-rust", "No project"], "{titles:?}");
+    });
+    // ⌥⌘N is the chooser's own shortcut for it, and works anywhere.
+    step_in(cx, window, &|window, cx| {
+        window.press("secondary-alt-n", cx)
+    });
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("command-palette").is_none());
+        let draft = workspace
+            .read(cx)
+            .state()
+            .new_thread_draft()
+            .cloned()
+            .unwrap();
+        assert_eq!(draft.project_id, None);
+        assert_eq!(draft.environment_id.as_str(), "env-local");
+        // No project to build in, and nowhere else to go from here.
+        assert!(window.try_find("draft-no-project").is_none());
+        assert!(window.try_find("draft-heading").is_some());
+    });
+    assert!(
+        commands
+            .borrow()
+            .iter()
+            .all(|c| !matches!(c, Command::LoadRefs { .. })),
+        "the scratch folder has no refs to list"
+    );
+}
+
+#[gpui_kit::test]
+fn or_start_without_a_project_switches_the_draft_to_no_project(cx: &mut TestAppContext) {
+    let (window, workspace, _, _, pushed) = open_with_hooks(cx);
+    let tx = pushed.borrow().clone().unwrap();
+    tx.try_send(Update::EnvironmentUpserted(machine(
+        "env-local",
+        "This Mac",
+        Some("/Users/me/.t3r/scratch"),
+    )))
+    .unwrap();
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.press("secondary-shift-n", cx);
+        window.render_frame(cx);
+        window.click("draft-no-project", cx);
+        window.render_frame(cx);
+        let draft = workspace
+            .read(cx)
+            .state()
+            .new_thread_draft()
+            .cloned()
+            .unwrap();
+        assert_eq!(draft.project_id, None);
     });
 }

@@ -271,18 +271,50 @@ impl Backend for DemoBackend {
                     self.inner.lock().unwrap().turns.insert(thread_id, task);
                 }
             }
-            Command::CreateThread {
+            Command::LaunchThread {
                 thread_id,
-                project_id,
+                message_id,
+                environment_id,
+                target,
+                text,
                 model,
                 runtime_mode,
+                workspace,
             } => {
+                let project_id = match target {
+                    LaunchTarget::Project(project) => project,
+                    // The demo world keeps nothing for "No project": use any project there.
+                    LaunchTarget::NoProject => {
+                        let inner = self.inner.lock().unwrap();
+                        match inner
+                            .snapshot
+                            .projects
+                            .iter()
+                            .find(|p| p.environment_id == environment_id)
+                        {
+                            Some(project) => project.id.clone(),
+                            None => return,
+                        }
+                    }
+                };
+                let (branch, worktree_path) = match workspace {
+                    WorkspacePlan::Root { branch } => (branch, None),
+                    WorkspacePlan::ExistingWorktree {
+                        worktree_path,
+                        branch,
+                    } => (branch, Some(worktree_path)),
+                    WorkspacePlan::Worktree { .. } => {
+                        let branch = format!("t3/{:08x}", uuid::Uuid::new_v4().as_u128() as u32);
+                        let path = format!("~/.t3/worktrees/demo/{}", branch.replace('/', "-"));
+                        (Some(branch), Some(path))
+                    }
+                };
                 let now = Utc::now();
                 self.inner
                     .lock()
                     .unwrap()
                     .broadcast(Update::ThreadUpserted(ThreadShell {
-                        id: thread_id,
+                        id: thread_id.clone(),
                         project_id,
                         title: "New thread".into(),
                         session: None,
@@ -290,12 +322,46 @@ impl Backend for DemoBackend {
                         last_error: None,
                         created_at: now,
                         updated_at: now,
-                        branch: None,
-                        worktree_path: None,
-                        model,
+                        branch,
+                        worktree_path,
+                        model: model.clone(),
                         runtime_mode,
                         archived: false,
                     }));
+                self.execute(Command::SendMessage {
+                    thread_id,
+                    message_id,
+                    text,
+                    model,
+                    runtime_mode,
+                });
+            }
+            Command::LoadRefs {
+                environment_id,
+                cwd,
+            } => {
+                let list = RefList {
+                    is_repo: true,
+                    has_primary_remote: true,
+                    refs: [
+                        ("main", false, true, true),
+                        ("feature/demo", false, false, false),
+                        ("origin/main", true, false, false),
+                    ]
+                    .into_iter()
+                    .map(|(name, is_remote, current, is_default)| GitRef {
+                        name: name.to_owned(),
+                        is_remote,
+                        current,
+                        is_default,
+                    })
+                    .collect(),
+                };
+                self.inner.lock().unwrap().broadcast(Update::RefsLoaded {
+                    environment_id,
+                    cwd,
+                    result: Ok(list),
+                });
             }
             Command::CreateProject {
                 environment_id,
@@ -868,12 +934,14 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
                 label: "This Mac".into(),
                 kind: EnvironmentKind::Local,
                 connection: ConnectionState::Connected,
+                scratch_root: None,
             },
             Environment {
                 id: EnvironmentId::new("env-devbox"),
                 label: "devbox".into(),
                 kind: EnvironmentKind::Remote,
                 connection: ConnectionState::Connected,
+                scratch_root: None,
             },
         ],
         projects: vec![

@@ -25,6 +25,8 @@ pub enum PaletteTarget {
     Thread(ThreadId),
     /// Start a thread in a project.
     NewThreadIn(ProjectId),
+    /// Start a thread with no project, on an environment.
+    NewThreadWithoutProject(EnvironmentId),
     /// Add a project on a specific environment (offered per environment when several are connected).
     AddProjectIn(EnvironmentId),
 }
@@ -50,8 +52,10 @@ impl PaletteGroup {
 pub struct PaletteItem {
     pub group: PaletteGroup,
     pub title: String,
-    /// Dimmer text after the title (project / environment, shortcut hints).
+    /// Dimmer text after the title (project / environment).
     pub subtitle: String,
+    /// The key that runs this row, shown at its right edge (⌘1, ⌥⌘N).
+    pub hint: String,
     pub target: PaletteTarget,
 }
 
@@ -61,6 +65,7 @@ impl PaletteItem {
             group: PaletteGroup::Action,
             title: title.to_owned(),
             subtitle: subtitle.to_owned(),
+            hint: String::new(),
             target: PaletteTarget::Action(action),
         }
     }
@@ -197,6 +202,7 @@ mod tests {
             group,
             title: title.into(),
             subtitle: subtitle.into(),
+            hint: String::new(),
             target: PaletteTarget::Thread(ThreadId::new(title)),
         }
     }
