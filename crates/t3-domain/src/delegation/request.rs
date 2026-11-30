@@ -322,7 +322,7 @@ fn child_thread(
 }
 
 /// `subagentThreadTitle`: the given title or the prompt, at most 72 characters.
-fn thread_title(parent_title: &str, title: Option<&str>, prompt: &str, ordinal: usize) -> String {
+pub(super) fn thread_title(parent_title: &str, title: Option<&str>, prompt: &str, ordinal: usize) -> String {
     let detail = [title, Some(prompt)]
         .into_iter()
         .flatten()

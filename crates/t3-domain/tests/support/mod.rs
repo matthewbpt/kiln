@@ -141,7 +141,7 @@ impl Harness {
         thread_shell(self.projection())
     }
 
-    fn commit(&mut self, plan: &Plan) {
+    pub fn commit(&mut self, plan: &Plan) {
         for event in &plan.events {
             if let EventBody::ThreadCreated(thread) = &event.body {
                 self.projection = Some(empty_projection((**thread).clone(), event.occurred_at));

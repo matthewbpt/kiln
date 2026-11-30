@@ -24,8 +24,9 @@ mod shell;
 pub use caps::{Caps, TurnCaps};
 pub use decide::decide;
 pub use delegation::{
-    TaskSnapshot, TaskStatus, WAKE_INLINE_BYTES, WorkState, child_settled, task_snapshot,
-    wake_settled, wake_text, work_state,
+    RemoteTaskChild, RemoteTaskRequest, TaskSnapshot, TaskStatus, WAKE_INLINE_BYTES, WorkState,
+    child_settled, remote_complete, remote_request, task_snapshot, wake_settled, wake_text,
+    work_state,
 };
 pub use effect::{Effect, PendingEffect, TitleKind};
 pub use ids::{IdSource, SequentialIds};
