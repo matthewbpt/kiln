@@ -8,6 +8,7 @@
 
 mod ingest_map;
 mod launch;
+mod locks;
 mod projects;
 mod streams;
 
@@ -16,7 +17,6 @@ pub use launch::{InitialMessage, LaunchError, LaunchInput, LaunchOutcome};
 pub use projects::ProjectError;
 pub(crate) use streams::{shell_stream, thread_stream};
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -31,7 +31,7 @@ use t3_store::{
     AggregateKind, Clock, CommandReceipt, Commit, Committed, EffectCancel, LoggedEvent, NewEffect,
     NewEvent, Store, StoreError,
 };
-use tokio::sync::{Notify, OwnedMutexGuard, broadcast};
+use tokio::sync::{Notify, broadcast};
 
 use crate::providers::ProviderRegistry;
 use crate::sessions::Sessions;
@@ -88,7 +88,7 @@ pub(crate) struct Inner {
     bus: broadcast::Sender<EventBatch>,
     /// Commit and publish happen under this, so batches reach the bus in sequence order.
     lane: Mutex<()>,
-    locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    locks: locks::KeyedLocks,
     pub wake: Arc<Notify>,
 }
 
@@ -122,7 +122,7 @@ impl Orchestrator {
                 mcp_endpoint: OnceLock::new(),
                 bus,
                 lane: Mutex::new(()),
-                locks: Mutex::new(HashMap::new()),
+                locks: locks::KeyedLocks::default(),
                 wake: Arc::new(Notify::new()),
             }),
         }
@@ -153,16 +153,8 @@ impl Orchestrator {
         self.inner.wake.notify_waiters();
     }
 
-    pub(crate) async fn lock_thread(&self, thread_id: &str) -> OwnedMutexGuard<()> {
-        let lock = self
-            .inner
-            .locks
-            .lock()
-            .unwrap()
-            .entry(thread_id.to_owned())
-            .or_default()
-            .clone();
-        lock.lock_owned().await
+    pub(crate) async fn lock_thread(&self, thread_id: &str) -> locks::KeyGuard {
+        self.inner.locks.lock(thread_id).await
     }
 
     /// Where a thread's provider session is bound: one session id per thread and instance.
