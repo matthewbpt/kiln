@@ -24,6 +24,7 @@ pub mod rpc;
 pub mod runtime_state;
 mod session;
 mod sessions;
+mod workspace;
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -177,6 +178,7 @@ impl App {
         let mut registry = Registry::default();
         methods::register(&mut registry, self.state.clone());
         orchestration_rpc::register(&mut registry, &self.state.orchestrator);
+        workspace::register(&mut registry, &self.state.orchestrator);
         registry
     }
 

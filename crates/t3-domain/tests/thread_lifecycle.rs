@@ -297,8 +297,12 @@ fn adopting_a_folder_moves_the_thread_to_the_project_and_clears_its_worktree() {
 #[test]
 fn a_thread_with_a_run_in_progress_cannot_adopt_a_folder() {
     let mut h = Harness::with_thread();
-    h.dispatch(dispatch_message("a", "work", json!({"type": "start_immediately"})))
-        .unwrap();
+    h.dispatch(dispatch_message(
+        "a",
+        "work",
+        json!({"type": "start_immediately"}),
+    ))
+    .unwrap();
     let refused = h
         .dispatch(cmd(
             "thread.project.adopt-folder",
