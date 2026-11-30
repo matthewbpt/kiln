@@ -120,11 +120,16 @@ async fn a_launched_thread_runs_a_turn_and_streams_it() {
         .map(|m| m["text"].as_str().unwrap())
         .collect();
     assert_eq!(texts, ["say hello", "Hello there"]);
+    // The checkpoint landed even though the fake never touched a file. It may land before or
+    // after this stream opens, so look in the snapshot first and only then wait for the event.
+    let landed = projection["checkpoints"]
+        .as_array()
+        .is_some_and(|c| c.iter().any(|c| c["status"] == "ready"));
     assert_eq!(rpc.next(stream).await["kind"], "synchronized");
-
-    // The checkpoint landed even though the fake never touched a file.
-    rpc.next_matching(stream, |i| event_type(i) == Some("checkpoint.captured"))
-        .await;
+    if !landed {
+        rpc.next_matching(stream, |i| event_type(i) == Some("checkpoint.captured"))
+            .await;
+    }
     assert_eq!(fake.turns().len(), 1);
     assert_eq!(fake.turns()[0].text, "say hello");
 }
