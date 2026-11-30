@@ -16,6 +16,8 @@ pub const MCP_PEER_LINK_SOFTWARE_ID: &str = "t3code-peer-link";
 pub const PEER_LINK_THREAD_STREAM_ROUTE: &str = "/api/links/thread/stream";
 pub const PEER_LINK_THREAD_HISTORY_ROUTE: &str = "/api/links/thread/history";
 pub const PEER_LINK_THREAD_ITEM_ROUTE: &str = "/api/links/thread/item";
+/// Where a full-access link asks for a pairing credential for one of its clients.
+pub const PEER_LINK_CLIENT_PAIRING_ROUTE: &str = "/api/peer-link/client-pairing";
 
 /// What an MCP client may do: `AuthMcpClientAccess`. Ordered from least to most.
 #[derive(

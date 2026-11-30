@@ -62,7 +62,7 @@ pub(crate) fn router(routes: ThreadRoutes) -> Router {
         .with_state(routes)
 }
 
-fn refusal(status: StatusCode, error: &str) -> Response {
+pub(super) fn refusal(status: StatusCode, error: &str) -> Response {
     let mut response = (status, Json(json!({"error": error}))).into_response();
     response
         .headers_mut()
@@ -78,7 +78,7 @@ struct Admitted {
     source: Arc<dyn LinkedThreadSource>,
 }
 
-fn bearer(headers: &HeaderMap) -> Option<&str> {
+pub(super) fn bearer(headers: &HeaderMap) -> Option<&str> {
     let (scheme, token) = headers
         .get(header::AUTHORIZATION)?
         .to_str()

@@ -683,3 +683,67 @@ async fn a_client_of_ours_watches_a_linked_environments_thread_through_the_relay
         .unwrap_err();
     assert_eq!(unlinked["cause"][0]["error"]["reason"], "unknown_link");
 }
+
+#[tokio::test]
+async fn a_full_access_link_pairs_a_client_and_links_a_third_environment() {
+    let mut a = Env::start("project-a").await;
+    let b = Env::start("project-b").await;
+    let mut c = Env::start("project-c").await;
+    let linked = link(&mut a, &b, McpClientAccess::FullAccess).await;
+    let b_env = linked["environmentId"].as_str().unwrap().to_owned();
+
+    // A client of A gets a one-time credential for B over the link, and redeems it there.
+    let paired = a
+        .rpc
+        .ok("peerLinks.pairClient", json!({"environmentId": b_env}))
+        .await;
+    assert_eq!(paired["type"], "credential", "{paired}");
+    assert_eq!(paired["environmentId"], b_env);
+    assert_eq!(paired["urls"], json!([b.harness.base]));
+    assert!(paired["expiresAt"].is_string());
+    let code = paired["credential"].as_str().unwrap();
+    assert!(!b.harness.exchange_raw(code).await.status().is_client_error());
+    assert!(
+        b.harness.exchange_raw(code).await.status().is_client_error(),
+        "single use"
+    );
+
+    // A pairing code at a chosen access links a third environment to B.
+    let for_link = a
+        .rpc
+        .ok(
+            "peerLinks.pairLink",
+            json!({"environmentId": b_env, "access": "read-only"}),
+        )
+        .await;
+    assert_eq!(for_link["type"], "credential", "{for_link}");
+    let third = c
+        .rpc
+        .ok(
+            "peerLinks.link",
+            json!({"url": b.harness.base, "pairingCode": for_link["credential"], "access": "read-only"}),
+        )
+        .await;
+    assert_eq!(third["access"], "read-only");
+
+    // Below full access, B would hand out more than the link holds: nothing is asked.
+    let mut a2 = Env::start("project-a2").await;
+    let low = link(&mut a2, &b, McpClientAccess::Auto).await["environmentId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let refused = a2
+        .rpc
+        .ok("peerLinks.pairClient", json!({"environmentId": low}))
+        .await;
+    assert_eq!(refused["type"], "unsupported");
+    assert_eq!(refused["reason"], "link_access");
+
+    // An unknown link is an error of the RPC.
+    let unknown = a
+        .rpc
+        .call("peerLinks.pairClient", json!({"environmentId": "nope"}))
+        .await
+        .unwrap_err();
+    assert_eq!(unknown["cause"][0]["error"]["reason"], "unknown_link", "{unknown}");
+}

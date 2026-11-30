@@ -9,6 +9,7 @@
 //! - **Linking** (we link to others): [`PeerLinks`] probes, signs in and stores the link;
 //!   [`PeerMcpClient`] forwards tool calls that name a linked environment.
 
+mod client_pairing;
 mod links;
 mod mcp_client;
 mod orchestrator_source;
@@ -139,7 +140,12 @@ impl PeerSupport {
 
     /// OAuth discovery and sign-in, and the read-only thread routes for links.
     pub(crate) fn routes(&self) -> Router {
-        crate::oauth::router(self.oauth.clone()).merge(thread_routes::router(
+        crate::oauth::router(self.oauth.clone())
+            .merge(client_pairing::router(client_pairing::ClientPairingRoutes {
+                state: self.state.clone(),
+                enabled: self.enabled.clone(),
+            }))
+            .merge(thread_routes::router(
             thread_routes::ThreadRoutes {
                 state: self.state.clone(),
                 enabled: self.enabled.clone(),

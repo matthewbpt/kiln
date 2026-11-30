@@ -113,6 +113,10 @@ pub struct ResolvedPeerLink {
     pub token: String,
     /// The peer serves its threads to a link (`capabilities.linkThreadStream`).
     pub serves_threads: bool,
+    /// The peer mints a client's pairing for a full-access link (`capabilities.linkClientPairing`).
+    pub client_pairing: bool,
+    /// And a link pairing code (`capabilities.linkPairingForLink`).
+    pub pairing_for_link: bool,
 }
 
 /// Whether a peer holds a linked agent to its limits and keeps its work within its link.
@@ -166,6 +170,11 @@ impl PeerLinks {
             environment_id,
             crate::environment::default_label(),
         ))
+    }
+
+    /// The stored link, without asking the peer.
+    pub(crate) fn stored(&self, environment_id: &str) -> Result<Option<StoredLink>, PeerLinkError> {
+        self.store.get(environment_id)
     }
 
     pub(crate) fn http(&self) -> &reqwest::Client {
@@ -752,8 +761,12 @@ impl PeerLinks {
         if peer.label != link.label {
             self.store.set_label(environment_id, &peer.label);
         }
-        let serves_threads =
-            peer.capabilities.other.get("linkThreadStream") == Some(&Value::Bool(true));
+        let flag = |name: &str| peer.capabilities.other.get(name) == Some(&Value::Bool(true));
+        let (serves_threads, client_pairing, pairing_for_link) = (
+            flag("linkThreadStream"),
+            flag("linkClientPairing"),
+            flag("linkPairingForLink"),
+        );
         Ok(ResolvedPeerLink {
             link: PeerLink {
                 label: peer.label,
@@ -762,6 +775,8 @@ impl PeerLinks {
             url,
             token,
             serves_threads,
+            client_pairing,
+            pairing_for_link,
         })
     }
 
