@@ -546,24 +546,6 @@ async fn orchestration_thread_transcript(
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn a_transcript_is_too_large_one_byte_past_the_limit() {
-        let header = "h\n";
-        let items = vec![json!({"a": 1}), json!({"b": "界"})];
-        // header 2 + `{"a":1}` 7 + 1 + `{"b":"界"}` 10 (界 is 3 bytes) + 1
-        let exact = 2 + 8 + 12;
-        assert!(!transcript_exceeds(header, &items, exact));
-        assert!(transcript_exceeds(header, &items, exact - 1));
-        assert!(!transcript_exceeds(header, &[], 2));
-        assert!(transcript_exceeds(header, &[], 1));
-    }
-}
-
 async fn websocket(
     State(state): State<AppState>,
     Query(params): Query<HashMap<String, String>>,
@@ -606,4 +588,22 @@ async fn websocket(
     upgrade
         .max_message_size(MAX_FRAME_BYTES)
         .on_upgrade(move |socket| session::run(socket, registry, session, options, shutdown))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_transcript_is_too_large_one_byte_past_the_limit() {
+        let header = "h\n";
+        let items = vec![json!({"a": 1}), json!({"b": "界"})];
+        // header 2 + `{"a":1}` 7 + 1 + `{"b":"界"}` 10 (界 is 3 bytes) + 1
+        let exact = 2 + 8 + 12;
+        assert!(!transcript_exceeds(header, &items, exact));
+        assert!(transcript_exceeds(header, &items, exact - 1));
+        assert!(!transcript_exceeds(header, &[], 2));
+        assert!(transcript_exceeds(header, &[], 1));
+    }
 }

@@ -1143,8 +1143,17 @@ What runs today, and where it differs from upstream.
   `turn-item:provider:<driver>:native-item:<id>`; assistant items also write the
   `ConversationMessage`; a runtime request opens once both its record and its approval item have
   arrived; the provider's own `user_message` items are dropped.
-- **Recovery** (`effects::recover`): reconcile the outbox, then end every run that was active as
-  `interrupted` (which lands its checkpoint and starts any queued run).
+- **Recovery** (`effects::recover`): reconcile the outbox (replay-safe rows that were `running` go
+  back to `pending`; process-bound rows are cancelled whether `running` or still `pending`, as
+  upstream does: interrupt, steer, respond, turn start/restart, apply-model/title), then end every
+  run that was active as `interrupted` (which lands its checkpoint, cancels the requests it was
+  waiting on and starts any queued run), then replay delegation settlement
+  (`settle_delegations_after_restart`: `child_settled` / `wake_settled` for every thread with a
+  delegation lineage; both are idempotent, so a result recorded before the crash is not recorded
+  twice). Effects that act on a provider turn (`interrupt`, `steer`, `respond`) resolve the turn
+  to its own run first and do nothing once that run is over, and a live session only takes
+  an interrupt or steer for a turn it still owns, so a stale or retried effect can never end a
+  newer run.
 - **Launch**: a launch with a message into a `worktree` strategy creates the thread bound to a
   temporary `t3/<hex>` branch and dispatches the message `defer_start`: the run is `preparing`
   (a `workspace-preparation:<run>` command-execution row shows it) and `orchestrator/prepare.rs`
@@ -1164,7 +1173,8 @@ What runs today, and where it differs from upstream.
   `<home>/projects/<slug>` with README, `assets/icon.svg` and an "Initial commit"; contents match a
   real T3 server byte for byte), `projects.createFromThread` (`thread.project.adopt-folder`).
   A launch into the scratch project gets a folder per thread (`<date>-<words>-<id8>`); a `worktree`
-  strategy there becomes that folder. `server.getConfig` carries `scratchWorkspaceRoot` and
+  strategy there becomes that folder. A launch that fails before its thread exists removes the
+  (still empty) folder it claimed. `server.getConfig` carries `scratchWorkspaceRoot` and
   `newProjectsRoot`; the descriptor advertises `threadProjectFromScratch` and `vcsBranchStatus`.
 - **Workspace and VCS RPCs** (`workspace.rs`, `vcs_rpc.rs`, `t3-git::repo`): `filesystem.browse` /
   `getMetadata`, `projects.listEntries` / `searchEntries` / `readFile` / `writeFile`, `vcs.listRefs` /
@@ -1182,7 +1192,9 @@ What runs today, and where it differs from upstream.
 - **HTTP snapshots**: `/api/orchestration/shell`, `/threads/:id`, `/threads/:id/bounded` and
   `/threads/:id/history` need `orchestration:read` and `x-t3-orchestration-protocol: 2`; bounded
   answers are whole projections with `hasMoreHistory: false`; history pages are empty; a missing
-  thread is the structured 404. `/transcript` is still 501.
+  thread is the structured 404. `/transcript` is `{threadId, title, updatedAt, items}` with the
+  projection's `visibleTurnItems`; an export larger than 50 MiB (header line plus one JSON line
+  per item) is a 400 `thread_transcript_too_large`.
 - **MCP** (`mcp_api.rs`): `T3Api` over the orchestrator, including delegation. After any commit
   that touches a run, `settle_delegation` calls `child_settled` (child → parent) and
   `wake_settled` (a finished wake run).
@@ -1198,6 +1210,6 @@ What runs today, and where it differs from upstream.
 
 **Deferred**: `prepared-run.retry`, steer-restart, `provider.switch`, forks, rollback,
 usage-limit recovery (`limitRecovery`), `projects.listIgnoredFiles`, `workspace.*` task folders,
-`subscribeWorktreeSetup`, peer links, `/api/orchestration/threads/:id/transcript`, and a few
-crash-safety gaps: delegation settlement is not replayed on restart, pending process-bound outbox
-rows survive a restart, and a stale `interrupt` effect can end a newer run.
+`subscribeWorktreeSetup`, settled-row pruning of the outbox, the separate `thread-title.generate`
+lane, and re-running a `preparing` run's workspace preparation after a restart (recovery interrupts
+it).
