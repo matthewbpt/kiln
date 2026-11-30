@@ -330,3 +330,111 @@ async fn a_remote_terminal_streams_a_servers_shell_into_the_vt_and_takes_input()
     remote.shutdown().await;
     launched.shutdown().await;
 }
+
+/// Project and thread management against a real server: every command is accepted and its
+/// effect comes back through the shell stream.
+#[tokio::test]
+async fn renaming_archiving_and_removing_projects_and_threads_works_against_a_real_server() {
+    let home = tempfile::tempdir().unwrap();
+    let launched = launch(
+        tokio::runtime::Handle::current(),
+        LaunchOptions::new(home.path().to_path_buf()),
+    )
+    .await
+    .unwrap();
+    let rx = launched.backend.subscribe();
+    assert!(matches!(rx.recv().await.unwrap(), Update::Snapshot(_)));
+    let local = next(&rx, |u| connected(u, "Local")).await;
+
+    let folder = tempfile::tempdir().unwrap();
+    let project_id = ProjectId::new("p-manage");
+    launched.backend.execute(Command::CreateProject {
+        environment_id: local.id.clone(),
+        project_id: project_id.clone(),
+        title: "before".into(),
+        workspace_root: folder.path().display().to_string(),
+    });
+    next(&rx, |u| {
+        matches!(u, Update::ProjectUpserted(p) if p.id == project_id).then_some(())
+    })
+    .await;
+
+    let project_state = |id: ProjectId, want: fn(&Project) -> bool| {
+        move |u: &Update| match u {
+            Update::ProjectUpserted(p) if p.id == id && want(p) => Some(p.clone()),
+            _ => None,
+        }
+    };
+    launched.backend.execute(Command::RenameProject {
+        project_id: project_id.clone(),
+        title: "after".into(),
+    });
+    let renamed = next(
+        &rx,
+        project_state(project_id.clone(), |p| p.name == "after"),
+    )
+    .await;
+    assert!(!renamed.archived);
+
+    launched.backend.execute(Command::SetProjectArchived {
+        project_id: project_id.clone(),
+        archived: true,
+    });
+    next(&rx, project_state(project_id.clone(), |p| p.archived)).await;
+    launched.backend.execute(Command::SetProjectArchived {
+        project_id: project_id.clone(),
+        archived: false,
+    });
+    next(&rx, project_state(project_id.clone(), |p| !p.archived)).await;
+
+    // A thread: rename, archive, unarchive, delete.
+    let thread_id = ThreadId::new("t-manage");
+    launched.backend.execute(Command::CreateThread {
+        thread_id: thread_id.clone(),
+        project_id: project_id.clone(),
+        model: ModelSelection::new(ProviderKind::ClaudeAgent, "claude-sonnet-5-5"),
+        runtime_mode: RuntimeMode::FullAccess,
+    });
+    let thread_state = |id: ThreadId, want: fn(&ThreadShell) -> bool| {
+        move |u: &Update| match u {
+            Update::ThreadUpserted(t) if t.id == id && want(t) => Some(()),
+            _ => None,
+        }
+    };
+    next(&rx, thread_state(thread_id.clone(), |_| true)).await;
+    launched.backend.execute(Command::RenameThread {
+        thread_id: thread_id.clone(),
+        title: "Plan".into(),
+    });
+    next(&rx, thread_state(thread_id.clone(), |t| t.title == "Plan")).await;
+    launched.backend.execute(Command::ArchiveThread {
+        thread_id: thread_id.clone(),
+    });
+    // A real server drops an archived thread from the live shell stream (T3 lists them
+    // separately); the view keeps what it archived itself.
+    next(&rx, |u| {
+        matches!(u, Update::ThreadRemoved(id) if *id == thread_id).then_some(())
+    })
+    .await;
+    launched.backend.execute(Command::UnarchiveThread {
+        thread_id: thread_id.clone(),
+    });
+    next(&rx, thread_state(thread_id.clone(), |t| !t.archived)).await;
+    launched.backend.execute(Command::DeleteThread {
+        thread_id: thread_id.clone(),
+    });
+    next(&rx, |u| {
+        matches!(u, Update::ThreadRemoved(id) if *id == thread_id).then_some(())
+    })
+    .await;
+
+    // Removing the project takes it out; the folder stays.
+    launched.backend.execute(Command::DeleteProject {
+        project_id: project_id.clone(),
+    });
+    next(&rx, |u| {
+        matches!(u, Update::ProjectRemoved(id) if *id == project_id).then_some(())
+    })
+    .await;
+    assert!(folder.path().exists());
+}

@@ -202,6 +202,12 @@ impl Workspace {
                         self.selection_changed(window, cx);
                     }
                 }
+                PaletteAction::UnarchiveThread => {
+                    if let Some(id) = self.state.selected().cloned() {
+                        self.unarchive_thread(&id, window, cx);
+                    }
+                }
+                PaletteAction::RenameThread => self.rename_selected_thread(window, cx),
                 PaletteAction::ToggleArchived => {
                     self.state.toggle_show_archived();
                     cx.notify();

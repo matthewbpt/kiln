@@ -578,7 +578,11 @@ fn settings_change_the_theme_the_default_model_and_manage_environments(cx: &mut 
         assert!(window.try_find("reconnect-env-devbox").is_some());
         assert!(window.try_find("reconnect-env-local").is_none());
         window.click("reconnect-env-devbox", cx);
+        // Removing asks first.
         window.click("remove-env-devbox", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("confirm-dialog").is_some());
+        window.click("confirm-accept", cx);
     })
     .unwrap();
     assert_eq!(
@@ -755,6 +759,7 @@ fn a_new_thread_with_no_projects_opens_the_folder_picker_and_the_picked_folder_b
         environment_id: t3_app::model::EnvironmentId::new("local"),
         name: "app".into(),
         workspace_root: "/Users/me/code/app".into(),
+        archived: false,
     }))
     .unwrap();
     cx.run_until_parked();
@@ -926,5 +931,219 @@ fn the_palette_adds_a_project_and_a_failed_add_is_reported_in_the_sidebar(cx: &m
         window.click("sidebar-notice", cx);
         window.render_frame(cx);
         assert!(window.try_find("sidebar-notice").is_none(), "dismissed");
+    });
+}
+
+fn step_in(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App),
+) {
+    cx.update_window(window.into(), |_, window, cx| f(window, cx))
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn renaming_a_thread_from_the_palette_sends_the_new_title_and_an_empty_one_is_refused(
+    cx: &mut TestAppContext,
+) {
+    let (window, workspace, commands) = open(cx);
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.press("secondary-k", cx);
+        window.render_frame(cx);
+        assert!(
+            workspace
+                .read(cx)
+                .palette_titles(cx)
+                .iter()
+                .any(|t| t.starts_with("Rename thread"))
+        );
+        window.input("rename thread", cx);
+    });
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.press("enter", cx);
+    });
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("rename-dialog").is_some());
+        // Clearing the title and saving is refused.
+        window.press("secondary-a", cx);
+        window.press("backspace", cx);
+    });
+    step_in(cx, window, &|window, cx| window.press("enter", cx));
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("rename-dialog").is_some(), "still open");
+    });
+    assert!(commands.borrow().is_empty());
+    step_in(cx, window, &|window, cx| window.input("Better title", cx));
+    step_in(cx, window, &|window, cx| window.press("enter", cx));
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("rename-dialog").is_none(), "closed");
+    });
+    assert_eq!(
+        commands.borrow().clone(),
+        vec![Command::RenameThread {
+            thread_id: ThreadId::new("t-sidebar"),
+            title: "Better title".into()
+        }]
+    );
+}
+
+#[gpui_kit::test]
+fn deleting_a_thread_waits_for_the_confirmation_and_cancel_changes_nothing(
+    cx: &mut TestAppContext,
+) {
+    let (window, workspace, commands) = open(cx);
+    let thread = ThreadId::new("t-relay");
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        workspace.update(cx, |ws, cx| ws.ask_delete_thread(&thread, cx));
+        window.render_frame(cx);
+        assert!(window.try_find("confirm-dialog").is_some());
+        window.click("confirm-cancel", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("confirm-dialog").is_none());
+        assert!(commands.borrow().is_empty());
+
+        workspace.update(cx, |ws, cx| ws.ask_delete_thread(&thread, cx));
+        window.render_frame(cx);
+        window.click("confirm-accept", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("confirm-dialog").is_none());
+    });
+    assert_eq!(
+        commands.borrow().clone(),
+        vec![Command::DeleteThread {
+            thread_id: ThreadId::new("t-relay")
+        }]
+    );
+}
+
+#[gpui_kit::test]
+fn removing_a_project_names_what_goes_and_escape_cancels(cx: &mut TestAppContext) {
+    let (window, workspace, commands) = open(cx);
+    let project = t3_app::model::ProjectId::new("p-t3r");
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        workspace.update(cx, |ws, cx| ws.ask_remove_project(&project, cx));
+        window.render_frame(cx);
+        assert!(window.try_find("confirm-dialog").is_some());
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("confirm-dialog").is_none(),
+            "escape closes it"
+        );
+        assert!(commands.borrow().is_empty());
+
+        workspace.update(cx, |ws, cx| ws.ask_remove_project(&project, cx));
+        window.render_frame(cx);
+        window.click("confirm-accept", cx);
+    });
+    assert_eq!(
+        commands.borrow().clone(),
+        vec![Command::DeleteProject {
+            project_id: project.clone()
+        }]
+    );
+}
+
+#[gpui_kit::test]
+fn project_and_thread_rows_offer_an_actions_button_and_archiving_a_project_hides_it(
+    cx: &mut TestAppContext,
+) {
+    let (window, workspace, commands, _, pushed) = open_with_hooks(cx);
+    let project = t3_app::model::ProjectId::new("p-t3code");
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("project-menu-p-t3code").is_some());
+        assert!(window.try_find("thread-menu-t-relay").is_some());
+        assert!(window.try_find("project-p-t3code").is_some());
+    });
+    step_in(cx, window, &|window, cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.set_project_archived(&project, true, window, cx)
+        });
+    });
+    assert_eq!(
+        commands.borrow().clone(),
+        vec![Command::SetProjectArchived {
+            project_id: project.clone(),
+            archived: true
+        }]
+    );
+    // The server's answer takes it out of the list.
+    let tx = pushed.borrow().clone().unwrap();
+    let mut shell = workspace.read_with(cx, |ws, _| ws.state().project(&project).unwrap().clone());
+    shell.archived = true;
+    tx.try_send(Update::ProjectUpserted(shell)).unwrap();
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("project-p-t3code").is_none());
+        assert!(window.try_find("project-p-t3r").is_some());
+    });
+}
+
+#[gpui_kit::test]
+fn a_refused_command_shows_in_the_sidebar(cx: &mut TestAppContext) {
+    let (window, _workspace, _, _, pushed) = open_with_hooks(cx);
+    let tx = pushed.borrow().clone().unwrap();
+    tx.try_send(Update::ActionFailed {
+        message: "Failed to rename thread: boom".into(),
+    })
+    .unwrap();
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("sidebar-notice").is_some());
+    });
+}
+
+#[gpui_kit::test]
+fn a_seeded_ui_font_replaces_the_system_font_without_losing_the_registered_theme(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::component::{ActiveTheme as _, Theme, ThemeRegistry};
+    cx.update(|cx| {
+        t3_app::init_with_ui_font(Some("Test Sans".into()), cx);
+        let theme = Theme::global(cx);
+        assert_eq!(theme.font_family.as_ref(), "Test Sans");
+        let registry = ThemeRegistry::global(cx);
+        assert_eq!(theme.light_theme.name, registry.default_light_theme().name);
+        assert_eq!(theme.dark_theme.name, registry.default_dark_theme().name);
+        // The app's colors still apply on top.
+        assert_eq!(
+            cx.theme().background,
+            t3_app::theme::Tokens::for_appearance(t3_app::theme::Appearance::Light).background
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn the_empty_main_pane_has_a_button_that_starts_adding_a_project(cx: &mut TestAppContext) {
+    use t3_app::model::EnvironmentKind::Local;
+    let ((window, ..), _tx) = empty_world(cx, &[("local", Local)]);
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.click("empty-state-action", cx);
+    });
+    assert!(cx.did_prompt_for_paths(), "the folder picker opens");
+}
+
+#[gpui_kit::test]
+fn a_new_thread_says_what_to_do_until_the_first_message(cx: &mut TestAppContext) {
+    let (window, _workspace, _) = open(cx);
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        // A thread with a transcript has no hint; a brand new one does.
+        assert!(window.try_find("empty-transcript").is_none());
+        window.press("secondary-n", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("empty-transcript").is_some());
     });
 }
