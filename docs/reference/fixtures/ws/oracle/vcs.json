@@ -1,0 +1,221 @@
+{
+ "listRefs": {
+  "method": "vcs.listRefs",
+  "payload": {
+   "cwd": "<REF>/work/repo"
+  },
+  "exit": {
+   "_tag": "Success",
+   "value": {
+    "isAtRepositoryRoot": true,
+    "refs": [
+     {
+      "name": "main",
+      "isRemote": false,
+      "current": true,
+      "isDefault": false,
+      "worktreePath": "<REF>/work/repo"
+     },
+     {
+      "name": "feature/x",
+      "isRemote": false,
+      "current": false,
+      "isDefault": false,
+      "worktreePath": null
+     },
+     {
+      "name": "newbranch",
+      "isRemote": false,
+      "current": false,
+      "isDefault": false,
+      "worktreePath": null
+     }
+    ],
+    "isRepo": true,
+    "hasPrimaryRemote": false,
+    "nextCursor": null,
+    "totalCount": 3
+   }
+  }
+ },
+ "listRefsQuery": {
+  "method": "vcs.listRefs",
+  "payload": {
+   "cwd": "<REF>/work/repo",
+   "query": "feat"
+  },
+  "exit": {
+   "_tag": "Success",
+   "value": {
+    "isAtRepositoryRoot": true,
+    "refs": [
+     {
+      "name": "feature/x",
+      "isRemote": false,
+      "current": false,
+      "isDefault": false,
+      "worktreePath": null
+     }
+    ],
+    "isRepo": true,
+    "hasPrimaryRemote": false,
+    "nextCursor": null,
+    "totalCount": 1
+   }
+  }
+ },
+ "listRefsPaged": {
+  "method": "vcs.listRefs",
+  "payload": {
+   "cwd": "<REF>/work/repo",
+   "limit": 2
+  },
+  "exit": {
+   "_tag": "Success",
+   "value": {
+    "isAtRepositoryRoot": true,
+    "refs": [
+     {
+      "name": "main",
+      "isRemote": false,
+      "current": true,
+      "isDefault": false,
+      "worktreePath": "<REF>/work/repo"
+     },
+     {
+      "name": "feature/x",
+      "isRemote": false,
+      "current": false,
+      "isDefault": false,
+      "worktreePath": null
+     }
+    ],
+    "isRepo": true,
+    "hasPrimaryRemote": false,
+    "nextCursor": 2,
+    "totalCount": 3
+   }
+  }
+ },
+ "listRefsNotRepo": {
+  "method": "vcs.listRefs",
+  "payload": {
+   "cwd": "<REF>/work"
+  },
+  "exit": {
+   "_tag": "Success",
+   "value": {
+    "refs": [],
+    "isRepo": false,
+    "hasPrimaryRemote": false,
+    "nextCursor": null,
+    "totalCount": 0
+   }
+  }
+ },
+ "refreshStatus": {
+  "method": "vcs.refreshStatus",
+  "payload": {
+   "cwd": "<REF>/work/repo",
+   "localOnly": true
+  },
+  "exit": {
+   "_tag": "Success",
+   "value": {
+    "isRepo": true,
+    "hasPrimaryRemote": false,
+    "isDefaultRef": true,
+    "refName": "main",
+    "hasWorkingTreeChanges": true,
+    "workingTree": {
+     "rootPath": "<REF>/work/repo",
+     "files": [
+      {
+       "path": ".gitignore",
+       "insertions": 0,
+       "deletions": 0
+      },
+      {
+       "path": "a.txt",
+       "insertions": 1,
+       "deletions": 0
+      },
+      {
+       "path": "debug.log",
+       "insertions": 0,
+       "deletions": 0
+      },
+      {
+       "path": "src/deep/",
+       "insertions": 0,
+       "deletions": 0
+      }
+     ],
+     "insertions": 1,
+     "deletions": 0
+    },
+    "branchChanges": {
+     "baseRef": null,
+     "insertions": 4,
+     "deletions": 0
+    },
+    "hasUpstream": false,
+    "aheadCount": 0,
+    "behindCount": 0,
+    "aheadOfDefaultCount": 0,
+    "pr": null,
+    "refsDigest": "ee4f1a2e63c2386d975f10ac7713f62b"
+   }
+  }
+ },
+ "refreshBranch": {
+  "method": "vcs.refreshBranch",
+  "payload": {
+   "cwd": "<REF>/work/repo"
+  },
+  "exit": {
+   "_tag": "Success",
+   "value": null
+  }
+ },
+ "switchRef": {
+  "method": "vcs.switchRef",
+  "payload": {
+   "cwd": "<REF>/work/repo",
+   "refName": "feature/x"
+  },
+  "exit": {
+   "_tag": "Success",
+   "value": {
+    "refName": "feature/x"
+   }
+  }
+ },
+ "createRef": {
+  "method": "vcs.createRef",
+  "payload": {
+   "cwd": "<REF>/work/repo",
+   "refName": "made",
+   "switchRef": true
+  },
+  "exit": {
+   "_tag": "Success",
+   "value": {
+    "refName": "made"
+   }
+  }
+ },
+ "switchBack": {
+  "method": "vcs.switchRef",
+  "payload": {
+   "cwd": "<REF>/work/repo",
+   "refName": "main"
+  },
+  "exit": {
+   "_tag": "Success",
+   "value": {
+    "refName": "main"
+   }
+  }
+ }
+}

@@ -303,6 +303,30 @@ pub async fn create_worktree(input: CreateWorktree<'_>) -> Result<CreatedWorktre
     Ok(CreatedWorktree { path, branch })
 }
 
+/// A worktree checking out the existing local `branch` (the branch picker's "open in worktree").
+pub async fn add_worktree_for_branch(
+    repo: &Path,
+    branch: &str,
+    worktrees_dir: &Path,
+) -> Result<CreatedWorktree> {
+    refuse_option_like(branch)?;
+    let git = Git::new(repo);
+    let base_path = worktree_base_path(repo, worktrees_dir, branch).await?;
+    let mut path = base_path.clone();
+    let mut suffix = 2;
+    while path.exists() {
+        path = PathBuf::from(format!("{}-{suffix}", base_path.display()));
+        suffix += 1;
+    }
+    let path_arg = path.as_os_str().to_string_lossy().into_owned();
+    git.run(["worktree", "add", "--", path_arg.as_str(), branch])
+        .await?;
+    Ok(CreatedWorktree {
+        path,
+        branch: branch.to_owned(),
+    })
+}
+
 /// `git worktree list` for the repository containing `repo`, main checkout first.
 pub async fn list_worktrees(repo: &Path) -> Result<Vec<WorktreeEntry>> {
     let out = Git::new(repo)

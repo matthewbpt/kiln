@@ -288,16 +288,23 @@ pub async fn local_status(cwd: &Path) -> Result<LocalStatus> {
             },
         );
     }
+    // Untracked paths are listed, folders collapsed (`dir/`), without line counts: as T3 does.
     let untracked = git
-        .output(["ls-files", "--others", "--exclude-standard", "-z"], None)
+        .output(
+            [
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "--directory",
+                "-z",
+            ],
+            None,
+        )
         .await?;
     for path in untracked.stdout.split('\0').filter(|p| !p.is_empty()) {
-        let lines = std::fs::read_to_string(root.join(path))
-            .map(|c| c.lines().count() as u64)
-            .unwrap_or(0);
         files.entry(path.to_owned()).or_insert(FileChange {
             path: path.to_owned(),
-            insertions: lines,
+            insertions: 0,
             deletions: 0,
         });
     }

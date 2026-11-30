@@ -99,8 +99,8 @@ async fn create_switch_and_status_follow_the_working_tree() {
         .iter()
         .map(|f| (f.path.as_str(), f.insertions, f.deletions))
         .collect();
-    assert_eq!(files, [("README.md", 1, 0), ("new.txt", 2, 0)]);
-    assert_eq!((status.insertions, status.deletions), (3, 0));
+    assert_eq!(files, [("README.md", 1, 0), ("new.txt", 0, 0)]);
+    assert_eq!((status.insertions, status.deletions), (1, 0));
 }
 
 #[tokio::test]

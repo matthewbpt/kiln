@@ -24,6 +24,7 @@ pub mod rpc;
 pub mod runtime_state;
 mod session;
 mod sessions;
+mod vcs_rpc;
 mod workspace;
 
 use std::net::{IpAddr, SocketAddr};
@@ -180,6 +181,7 @@ impl App {
         methods::register(&mut registry, self.state.clone());
         orchestration_rpc::register(&mut registry, &self.state.orchestrator);
         workspace::register(&mut registry, &self.state.orchestrator);
+        vcs_rpc::register(&mut registry, &self.state.orchestrator);
         registry
     }
 

@@ -7858,6 +7858,7 @@ dependencies = [
  "chrono",
  "clap",
  "futures",
+ "hex",
  "hmac",
  "jsonschema",
  "qrcode",
