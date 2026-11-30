@@ -454,6 +454,25 @@ async fn a_link_reads_our_threads_read_only_through_the_link_routes() {
     assert_eq!(first["projection"]["thread"]["title"], "B thread");
     drop(stream);
 
+    // History: threads here are sent whole, so a stray cursor reads an empty last page.
+    let history = get(
+        format!("/api/links/thread/history?thread={thread}&cursor=older"),
+        Some(token.clone()),
+    )
+    .await;
+    assert_eq!(history.status(), 200);
+    let page: Value = history.json().await.unwrap();
+    assert_eq!(page["items"], json!([]));
+    assert_eq!(page["nextCursor"], Value::Null);
+    assert_eq!(page["hasMoreHistory"], false);
+    assert!(page["snapshotSequence"].is_u64(), "{page}");
+    let missing = get(
+        "/api/links/thread/history?thread=nope&cursor=older".into(),
+        Some(token.clone()),
+    )
+    .await;
+    assert_eq!(missing.status(), 404);
+
     // Refusals, with upstream's bodies.
     let refusal = |response: reqwest::Response| async move {
         (response.status().as_u16(), response.text().await.unwrap())

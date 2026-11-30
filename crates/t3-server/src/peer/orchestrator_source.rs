@@ -39,9 +39,24 @@ impl LinkedThreadSource for OrchestratorThreadSource {
             .boxed())
     }
 
-    /// Threads here are read whole; there are no older pages to fetch.
-    async fn history_page(&self, _thread_id: &str, _cursor: &str) -> Result<Value, String> {
-        Err("History pages are not served by this server.".into())
+    /// Threads here are sent whole in the first snapshot, so no cursor ever points at older
+    /// items: any cursor reads the empty last page.
+    async fn history_page(&self, thread_id: &str, _cursor: &str) -> Result<Value, String> {
+        let id = ThreadId::new(thread_id.to_owned());
+        let (sequence, projection) = self
+            .0
+            .blocking(move |store| store.thread_snapshot(&id))
+            .await
+            .map_err(|e| e.to_string())?;
+        projection
+            .filter(|p| p.thread.deleted_at.is_none())
+            .ok_or("The thread was not found.")?;
+        Ok(json!({
+            "snapshotSequence": sequence,
+            "items": [],
+            "nextCursor": null,
+            "hasMoreHistory": false,
+        }))
     }
 
     async fn turn_item(&self, thread_id: &str, item_id: &str) -> Result<Value, String> {

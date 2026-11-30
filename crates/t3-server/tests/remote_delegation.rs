@@ -174,3 +174,72 @@ async fn a_restarted_server_follows_its_open_remote_tasks_again() {
     let wake = a.fake.turns().last().unwrap().text.clone();
     assert!(wake.contains("survived the restart"), "{wake}");
 }
+
+#[tokio::test]
+async fn a_task_that_a_linked_thread_delegates_stays_within_the_link() {
+    let mut a = Env::start("project-a").await;
+    let mut b = Env::start("project-b").await;
+    let b_env = link(&mut a, &b, McpClientAccess::Auto).await["environmentId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    a.fake.script(|ctx| hold_at(ctx, "parent", "parent done"));
+    let (mut agent, parent) = a.agent_thread("project-a", "full-access").await;
+    a.until(&parent, running).await;
+    // The user's own thread on B, out of the link's reach.
+    b.rpc
+        .ok(
+            "orchestration.dispatchCommand",
+            json!({"type": "thread.create", "createdBy": "user", "creationSource": "mobile",
+                   "commandId": "own", "threadId": "own-thread", "projectId": "project-b", "title": "Mine",
+                   "modelSelection": {"instanceId": "claudeAgent", "model": "fake-model"},
+                   "runtimeMode": "approval-required", "interactionMode": "default",
+                   "branch": null, "worktreePath": null}),
+        )
+        .await;
+
+    b.fake.script(|ctx| hold_at(ctx, "remote", "remote done"));
+    let task = agent
+        .tool(
+            "delegate_task",
+            json!({"task": "work there", "target": {"environmentId": b_env, "projectId": "project-b"}}),
+        )
+        .await
+        .unwrap();
+    let remote = task["remoteChild"]["threadId"].as_str().unwrap().to_owned();
+    b.until(&remote, |p| p["runs"][0]["status"] == "running").await;
+
+    // The agent of the thread on B delegates in turn.
+    let opened = b.fake.opened().len();
+    let config = b.fake.opened()[opened - 1].mcp.clone().unwrap();
+    let mut remote_agent = Mcp::connect(&config.endpoint, &config.authorization_header).await;
+    b.fake.script(|ctx| hold_at(ctx, "grandchild", "grandchild done"));
+    let child_task = remote_agent
+        .tool("delegate_task", json!({"task": "sub work"}))
+        .await
+        .unwrap();
+    let child = child_task["childThreadId"].as_str().unwrap().to_owned();
+    let child_thread = b.thread(&child).await;
+    assert_eq!(
+        child_thread["linkOrigin"],
+        b.thread(&remote).await["linkOrigin"],
+        "the child inherits the link its parent runs under"
+    );
+    assert_eq!(child_thread["linkOrigin"]["access"], "auto");
+
+    // Its own agent is fenced to the link as well.
+    b.until(&child, |p| p["runs"][0]["status"] == "running").await;
+    let opened = b.fake.opened().len();
+    let config = b.fake.opened()[opened - 1].mcp.clone().unwrap();
+    let mut child_agent = Mcp::connect(&config.endpoint, &config.authorization_header).await;
+    let fenced = child_agent
+        .tool(
+            "t3_thread_send",
+            json!({"threadId": "own-thread", "message": "hi"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(fenced["code"], "capability_denied");
+    b.fake.release("grandchild");
+    b.fake.release("remote");
+}
