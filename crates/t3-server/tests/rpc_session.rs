@@ -270,12 +270,12 @@ async fn replays_the_annotated_mobile_session_as_far_as_implemented() {
 async fn spurious_acks_do_not_raise_credit_above_eight() {
     let harness = Harness::start_with(register_count).await;
     let mut ws = harness.connect_mobile().await;
-    ws.send(request(1, "test.count", json!({"n": 20, "delayMs": 5})))
+    ws.send(request(1, "test.count", json!({"n": 20, "delayMs": 40})))
         .await;
     for _ in 0..5 {
         ws.send(json!({"_tag": "Ack", "requestId": 1})).await;
     }
-    let held = ws.drain(Duration::from_millis(400)).await;
+    let held = ws.drain(Duration::from_millis(700)).await;
     assert_eq!(held.len(), 8, "{held:?}");
 }
 
