@@ -41,17 +41,3 @@ Status: `todo` / `wip` / `done` (merged to main).
 | UI1   | t3-app         | GPUI shell: sidebar (envs/projects/threads), thread view, composer                             | done |
 | UI2   | t3-app         | Approvals, tool-call rendering, diff view, terminal pane, settings, command palette            | done |
 | TERM2 | t3-server, t3-client, t3-app | Server-side terminals over RPC (T3 wire-compatible) + remote terminals in the app | done (branch `t3/server-side-terminals-rpc`) |
-
-
-## Paused work (weekly usage limit hit 2026-11-30 ~03:00; resets 2026-12-02 08:00 CET)
-
-In-flight branches were checkpointed as `WIP:` commits and pushed to origin (may not build):
-
-| Ticket | Branch | Notes |
-| ------ | ------ | ----- |
-| SV3 (review SV2 + mobile parity: projects.createNew/ensureScratch, fs/vcs pickers, worktree setup scripts + branch rename, provider status/usage limits, /api/orchestration HTTP snapshots, remaining delegation tools) | `t3/sv3-orchestration-hardening-parity` | 4 commits + WIP |
-| PEER1 (peer links, OAuth /oauth/mcp/*, forwarding, thread relay, oracle compat both ways) | `t3/peer-links-peer1` | 1 commit + WIP |
-| Linux e2e verification (build/clippy/test + live codex/claude/agy + app on Wayland) | none yet | rerun on matthew-yoga |
-
-To resume: re-send each agent's thread "continue" (their worktrees still exist), or start a fresh
-agent on the branch with the original ticket brief.
