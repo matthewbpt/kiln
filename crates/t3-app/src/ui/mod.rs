@@ -111,6 +111,7 @@ pub struct Workspace {
     palette: Option<palette::PaletteState>,
     settings_open: bool,
     settings_rename: Option<settings::RenameState>,
+    settings_link: Option<settings::LinkForm>,
     preferences_path: Option<std::path::PathBuf>,
     add_environment: Option<AddEnvironmentDialog>,
     /// The selection the backend was last told about.
@@ -177,6 +178,7 @@ impl Workspace {
             palette: None,
             settings_open: false,
             settings_rename: None,
+            settings_link: None,
             preferences_path: None,
             add_environment: None,
             backend_selection: None,
@@ -213,6 +215,9 @@ impl Workspace {
         }
         if let Some(result) = outcome.add_environment {
             self.finish_add_environment(result);
+        }
+        if let Some(result) = outcome.link_environment {
+            self.finish_link_environment(result);
         }
         let state = &self.state;
         self.terminals.retain(|id, _| state.thread(id).is_some());

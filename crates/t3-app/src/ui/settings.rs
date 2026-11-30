@@ -11,8 +11,8 @@ use gpui_kit::*;
 
 use super::Workspace;
 use crate::model::{
-    Command, ConnectionState, EnvironmentId, EnvironmentKind, ModelSelection, Preferences,
-    ThemePreference,
+    Command, ConnectionState, EnvironmentId, EnvironmentKind, LinkAccess, LinkStatus,
+    LinkedEnvironment, ModelSelection, Preferences, ThemePreference,
 };
 use crate::theme::{self, ActiveTokens as _};
 
@@ -20,6 +20,16 @@ pub(super) struct RenameState {
     environment: EnvironmentId,
     input: Entity<InputState>,
     _subscription: Subscription,
+}
+
+/// The "Link an environment" form of Settings.
+pub(super) struct LinkForm {
+    target: Entity<InputState>,
+    code: Entity<InputState>,
+    access: LinkAccess,
+    error: Option<String>,
+    busy: bool,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl Workspace {
@@ -107,8 +117,79 @@ impl Workspace {
         cx.notify();
     }
 
-    pub fn open_settings(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = true;
+        if self.settings_link.is_none() {
+            self.settings_link = Some(self.new_link_form(window, cx));
+        }
+        // The links may have changed since the list was last read (they expire, or answer).
+        self.backend.execute(Command::RefreshLinks);
+        cx.notify();
+    }
+
+    fn new_link_form(&mut self, window: &mut Window, cx: &mut Context<Self>) -> LinkForm {
+        let target = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Link URL, or host (100.64.0.5:3774)")
+        });
+        let code =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Link code (optional with a URL)"));
+        let subscriptions = [&target, &code]
+            .map(|input| {
+                cx.subscribe_in(input, window, |this, _, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        this.submit_link_environment(cx);
+                    }
+                })
+            })
+            .into();
+        LinkForm {
+            target,
+            code,
+            access: LinkAccess::default(),
+            error: None,
+            busy: false,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    fn submit_link_environment(&mut self, cx: &mut Context<Self>) {
+        let Some(form) = &mut self.settings_link else {
+            return;
+        };
+        let (target, code) = (
+            form.target.read(cx).value().to_string(),
+            form.code.read(cx).value().to_string(),
+        );
+        let Some(command) = self.state.link_environment(&target, &code, form.access) else {
+            return;
+        };
+        if form.busy {
+            return;
+        }
+        form.busy = true;
+        form.error = None;
+        self.backend.execute(command);
+        cx.notify();
+    }
+
+    /// The backend's answer to [`Command::LinkEnvironment`].
+    pub(super) fn finish_link_environment(&mut self, result: Result<(), String>) {
+        let Some(form) = &mut self.settings_link else {
+            return;
+        };
+        form.busy = false;
+        match result {
+            Ok(()) => {
+                // The next open starts with an empty form.
+                self.settings_link = None;
+            }
+            Err(message) => form.error = Some(message),
+        }
+    }
+
+    fn unlink_environment(&mut self, id: &str, cx: &mut Context<Self>) {
+        let command = self.state.unlink_environment(id);
+        self.backend.execute(command);
         cx.notify();
     }
 
@@ -335,6 +416,74 @@ impl Workspace {
             );
         }
 
+        // Linked environments: the machines this computer's server may reach, and their agents'
+        // access here.
+        let mut links = div().flex().flex_col().gap_1();
+        for link in self.state.linked_environments().to_vec() {
+            links = links.child(self.render_link_row(&link, cx));
+        }
+        if self.state.linked_environments().is_empty() {
+            links = links.child(div().text_xs().text_color(tokens.muted_foreground).child(
+                "No linked environments. Link one so agents here can work on another machine.",
+            ));
+        }
+        let link_form = self.settings_link.as_ref().map(|form| {
+            let access_row = div()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .children(LinkAccess::ALL.into_iter().map(|access| {
+                    let button =
+                        Button::new(SharedString::from(format!("link-access-{}", access.wire())))
+                            .small()
+                            .label(access.label())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(form) = &mut this.settings_link {
+                                    form.access = access;
+                                }
+                                cx.notify();
+                            }));
+                    if access == form.access {
+                        button.primary()
+                    } else {
+                        button.outline()
+                    }
+                }));
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(div().text_xs().text_color(tokens.muted_foreground).child(
+                    "Link another machine: paste the link code from its Sharing & access (or `t3r-server environment link-code`), and choose what its agents may do here.",
+                ))
+                .child(Input::new(&form.target))
+                .child(Input::new(&form.code))
+                .child(access_row)
+                .when_some(form.error.clone(), |d, error| {
+                    d.child(
+                        div()
+                            .p_2()
+                            .rounded_md()
+                            .text_sm()
+                            .bg(tokens.error_surface)
+                            .text_color(tokens.error_foreground)
+                            .child(error),
+                    )
+                })
+                .child(
+                    div().flex().child(
+                        Button::new("settings-link-environment")
+                            .primary()
+                            .small()
+                            .icon(IconName::Plus)
+                            .label(if form.busy { "Linking…" } else { "Link" })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.submit_link_environment(cx)
+                            })),
+                    ),
+                )
+        });
+
         let card =
             div()
                 .id("settings")
@@ -416,6 +565,17 @@ impl Workspace {
                                     })),
                             ),
                         ),
+                )
+                .child(
+                    div()
+                        .id("settings-linked-environments")
+                        .test_support()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(section("Linked environments"))
+                        .child(links)
+                        .children(link_form),
                 );
 
         div()
@@ -432,5 +592,58 @@ impl Workspace {
                 cx.listener(|this, _, window, cx| this.close_settings(window, cx)),
             )
             .child(card)
+    }
+}
+
+impl Workspace {
+    /// One link: its status dot, name, what it may do and how it answers, and Unlink.
+    fn render_link_row(
+        &self,
+        link: &LinkedEnvironment,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let tokens = *cx.tokens();
+        let dot = match link.status {
+            LinkStatus::Reachable => tokens.success,
+            LinkStatus::Unreachable => tokens.warning,
+            LinkStatus::Expired => tokens.error,
+        };
+        let id = link.environment_id.clone();
+        div()
+            .id(SharedString::from(format!("settings-link-{id}")))
+            .test_support()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .rounded_lg()
+            .border_1()
+            .border_color(tokens.border)
+            .child(div().flex_none().size(px(8.)).rounded_full().bg(dot))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().truncate().child(link.label.clone()))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(tokens.muted_foreground)
+                            .child(link.detail()),
+                    ),
+            )
+            .child(
+                Button::new(SharedString::from(format!("unlink-{id}")))
+                    .ghost()
+                    .small()
+                    .danger()
+                    .label("Unlink")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.unlink_environment(&id, cx);
+                    })),
+            )
     }
 }
