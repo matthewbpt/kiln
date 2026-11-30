@@ -37,7 +37,7 @@ Status: `todo` / `wip` / `done` (merged to main).
 | CL1   | t3-client      | Connection runtime: connect/pair to any T3 server, shell + thread subscriptions, shared reducer | done |
 | TERM1 | t3-terminal    | PTY + libghostty-vt grid model                                                                 | done |
 | UI1   | t3-app         | GPUI shell: sidebar (envs/projects/threads), thread view, composer                             | done |
-| UI2   | t3-app         | Approvals, tool-call rendering, diff view, terminal pane, settings, command palette            | wip |
+| UI2   | t3-app         | Approvals, tool-call rendering, diff view, terminal pane, settings, command palette            | done |
 
 
 ## Paused work (weekly usage limit hit 2026-11-30 ~03:00; resets 2026-12-02 08:00 CET)
@@ -48,7 +48,6 @@ In-flight branches were checkpointed as `WIP:` commits and pushed to origin (may
 | ------ | ------ | ----- |
 | SV3 (review SV2 + mobile parity: projects.createNew/ensureScratch, fs/vcs pickers, worktree setup scripts + branch rename, provider status/usage limits, /api/orchestration HTTP snapshots, remaining delegation tools) | `t3/sv3-orchestration-hardening-parity` | 4 commits + WIP |
 | PEER1 (peer links, OAuth /oauth/mcp/*, forwarding, thread relay, oracle compat both ways) | `t3/peer-links-peer1` | 1 commit + WIP |
-| UI2 (terminal drawer, server model picker, question cards, diff panel, palette, settings) | `t3/ui2-terminal-picker-diff-palette` | 4 commits + WIP |
 | Linux e2e verification (build/clippy/test + live codex/claude/agy + app on Wayland) | none yet | rerun on matthew-yoga |
 
 To resume: re-send each agent's thread "continue" (their worktrees still exist), or start a fresh
