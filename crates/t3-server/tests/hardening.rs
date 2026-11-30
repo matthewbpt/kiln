@@ -266,3 +266,18 @@ async fn usage_limit_windows_from_the_provider_reach_server_config_and_its_strea
         "weekly"
     );
 }
+
+#[tokio::test]
+async fn two_callers_opening_the_scratch_project_at_once_get_one_project() {
+    let harness = Harness::start().await;
+    let (mut first, mut second) = (harness.rpc().await, harness.rpc().await);
+    let (a, b) = tokio::join!(
+        first.ok("projects.ensureScratch", json!({})),
+        second.ok("projects.ensureScratch", json!({}))
+    );
+    assert_eq!(a, b);
+    let shell = first
+        .ok("orchestration.getArchivedShellSnapshot", json!({}))
+        .await;
+    assert_eq!(shell["projects"].as_array().unwrap().len(), 1);
+}

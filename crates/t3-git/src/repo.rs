@@ -268,12 +268,13 @@ pub async fn local_status(cwd: &Path) -> Result<LocalStatus> {
         .output(["rev-parse", "--verify", "--quiet", "HEAD"], None)
         .await?;
     let diff_args: Vec<&str> = if head.success() {
-        vec!["diff", "--numstat", "HEAD", "--"]
+        vec!["diff", "--numstat", "-z", "--no-renames", "HEAD", "--"]
     } else {
-        vec!["diff", "--numstat", "--cached", "--"]
+        vec!["diff", "--numstat", "-z", "--no-renames", "--cached", "--"]
     };
     let numstat = git.output(diff_args, None).await?;
-    for entry in numstat.stdout.lines() {
+    // `-z`: `added<TAB>deleted<TAB>path<NUL>`, paths unquoted.
+    for entry in numstat.stdout.split('\0').filter(|e| !e.is_empty()) {
         let mut parts = entry.splitn(3, '\t');
         let (Some(added), Some(removed), Some(path)) = (parts.next(), parts.next(), parts.next())
         else {

@@ -105,6 +105,8 @@ impl Orchestrator {
         root: &str,
     ) -> Result<(ProjectShell, bool), ProjectError> {
         let fail = |message: String| error(command_id, message);
+        // Check-then-create is one step: two callers must not both find the root free.
+        let _guard = self.lock_thread("bootstrap-project").await;
         let wanted = root.to_owned();
         if let Some(existing) = self
             .blocking(|store| store.projects())

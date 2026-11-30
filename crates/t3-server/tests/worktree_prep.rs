@@ -151,3 +151,36 @@ async fn a_failing_setup_script_fails_the_run_without_starting_the_agent() {
     );
     assert!(fake.opened().is_empty(), "the agent never started");
 }
+
+#[tokio::test]
+async fn interrupting_a_preparing_run_ends_it_without_a_spurious_failure() {
+    let fake = FakeProvider::new();
+    let harness = Harness::start_fake(&fake).await;
+    let repo = init_repo();
+    let mut rpc = harness.rpc().await;
+    project(
+        &mut rpc,
+        repo.path(),
+        json!([{"id": "setup", "name": "Setup", "icon": "configure", "runOnWorktreeCreate": true,
+                "command": "sleep 1"}]),
+    )
+    .await;
+    let launched = rpc.ok("orchestration.launchThread", launch("work")).await;
+    let thread = launched["threadId"].as_str().unwrap().to_owned();
+    let run = launched["projection"]["runs"][0]["id"].clone();
+    rpc.ok(
+        "orchestration.dispatchCommand",
+        json!({"type": "run.interrupt", "commandId": "stop", "threadId": thread, "runId": run}),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    let after = rpc
+        .ok(
+            "orchestration.getThreadProjection",
+            json!({"threadId": thread}),
+        )
+        .await;
+    let status = after["runs"][0]["status"].as_str().unwrap();
+    assert_eq!(status, "interrupted", "{after}");
+    assert!(fake.opened().is_empty(), "the agent never started");
+}

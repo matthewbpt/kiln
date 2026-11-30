@@ -352,19 +352,53 @@ fn read_file(root: &Path, relative: &str, allow_missing: bool) -> Result<Value, 
     }))
 }
 
+fn outside(cause: &str) -> FileFailure {
+    FileFailure {
+        failure: "resolved_path_outside_root",
+        operation: None,
+        cause: cause.to_owned(),
+    }
+}
+
+/// The nearest ancestor of `path` that exists, canonicalised.
+fn existing_ancestor(path: &Path) -> std::io::Result<PathBuf> {
+    let mut current = path;
+    loop {
+        match std::fs::canonicalize(current) {
+            Ok(real) => return Ok(real),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                current = current.parent().ok_or(error)?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 fn write_file(root: &Path, relative: &str, contents: &str) -> Result<Value, FileFailure> {
     let target = resolve_relative(root, relative)?;
     if let Some(parent) = target.parent() {
+        // Nothing is created before every existing part of the path is known to stay inside.
+        let anchor = existing_ancestor(parent)
+            .map_err(|e| FileFailure::failed("realpath-target", &e.to_string()))?;
+        if !anchor.starts_with(root) {
+            return Err(outside("The file resolves outside the workspace."));
+        }
         std::fs::create_dir_all(parent)
             .map_err(|e| FileFailure::failed("make-directory", &e.to_string()))?;
         let resolved = std::fs::canonicalize(parent)
             .map_err(|e| FileFailure::failed("realpath-target", &e.to_string()))?;
         if !resolved.starts_with(root) {
-            return Err(FileFailure {
-                failure: "resolved_path_outside_root",
-                operation: None,
-                cause: "The file resolves outside the workspace.".into(),
-            });
+            return Err(outside("The file resolves outside the workspace."));
+        }
+    }
+    // A symlink at the leaf would carry the write wherever it points.
+    if let Ok(meta) = std::fs::symlink_metadata(&target)
+        && meta.file_type().is_symlink()
+    {
+        let real = std::fs::canonicalize(&target)
+            .map_err(|e| FileFailure::failed("realpath-target", &e.to_string()))?;
+        if !real.starts_with(root) {
+            return Err(outside("The file resolves outside the workspace."));
         }
     }
     std::fs::write(&target, contents)
@@ -622,8 +656,11 @@ fn ignored_among(root: &Path, paths: &[String]) -> std::collections::HashSet<Str
         return ignored;
     };
     if let Some(mut stdin) = child.stdin.take() {
+        // Written beside the read below: a long list would otherwise fill both pipes.
         let input: String = paths.iter().map(|p| format!("{p}\0")).collect();
-        let _ = stdin.write_all(input.as_bytes());
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(input.as_bytes());
+        });
     }
     if let Ok(out) = child.wait_with_output() {
         for path in String::from_utf8_lossy(&out.stdout)

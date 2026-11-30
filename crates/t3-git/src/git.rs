@@ -66,7 +66,12 @@ impl Git {
         for key in INHERITED_REPO_ENV {
             cmd.env_remove(key);
         }
-        cmd.env("GIT_TERMINAL_PROMPT", "0").env("LC_ALL", "C");
+        // A repository's own `core.fsmonitor` would run a program of its choosing.
+        cmd.env("GIT_TERMINAL_PROMPT", "0")
+            .env("LC_ALL", "C")
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "core.fsmonitor")
+            .env("GIT_CONFIG_VALUE_0", "false");
         for (k, v) in &self.env {
             cmd.env(k, v);
         }

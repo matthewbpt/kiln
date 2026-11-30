@@ -155,3 +155,22 @@ async fn init_makes_a_repository_in_a_new_folder() {
     init_repository(&folder).await.unwrap();
     assert!(repository_root(&folder).await.is_some());
 }
+
+#[tokio::test]
+async fn status_paths_are_literal_even_with_accents_and_renames() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = init_repo(tmp.path());
+    std::fs::write(repo.join("café.txt"), "a\nb\n").unwrap();
+    git(&repo, &["add", "café.txt"]);
+    git(&repo, &["commit", "-q", "-m", "accent"]);
+    std::fs::write(repo.join("café.txt"), "a\nb\nc\n").unwrap();
+    git(&repo, &["mv", "README.md", "READ ME.md"]);
+    let status = local_status(&repo).await.unwrap();
+    let paths: Vec<_> = status.files.iter().map(|f| f.path.as_str()).collect();
+    assert!(paths.contains(&"café.txt"), "{paths:?}");
+    // A rename is a deletion and an addition, never `old => new`.
+    assert!(
+        paths.contains(&"README.md") && paths.contains(&"READ ME.md"),
+        "{paths:?}"
+    );
+}

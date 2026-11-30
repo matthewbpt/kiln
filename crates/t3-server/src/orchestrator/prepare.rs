@@ -74,6 +74,24 @@ impl Orchestrator {
         let mut prepared: Option<Prepared> = None;
         if let Err(message) = self.prepare_steps(&thread_id, &run_id, &mut prepared).await {
             tracing::warn!(%thread_id, %run_id, %message, "workspace preparation failed");
+            // A run the user interrupted (or that restart recovery ended) while it was
+            // preparing is already over: there is nothing left to fail.
+            let still_preparing = self
+                .projection(&thread_id)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|p| {
+                    p.runs
+                        .iter()
+                        .any(|r| r.id == run_id && r.status == RunStatus::Preparing)
+                });
+            if !still_preparing {
+                if let Some(unclaimed) = prepared.filter(|p| !p.recorded) {
+                    self.remove_abandoned_worktree(&thread_id, &unclaimed).await;
+                }
+                return;
+            }
             if let Some(unclaimed) = prepared.filter(|p| !p.recorded) {
                 self.remove_abandoned_worktree(&thread_id, &unclaimed).await;
             }
@@ -197,9 +215,11 @@ impl Orchestrator {
                             "expectedWorktreePath": cwd.display().to_string(),
                         }))
                         .await;
-                    match update {
-                        Ok(()) => {}
-                        Err(error) => tracing::warn!(%error, "recording a branch rename failed"),
+                    if let Err(error) = update {
+                        // Git and the thread must agree on the branch: put the old name back.
+                        tracing::warn!(%error, "recording a branch rename failed");
+                        let _ = t3_git::repo::run_git(cwd, &["branch", "-m", "--", &renamed, &old])
+                            .await;
                     }
                 }
                 Ok(_) => {}

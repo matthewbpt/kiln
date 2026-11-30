@@ -129,3 +129,54 @@ async fn writes_only_land_inside_a_known_workspace() {
         "workspace_path_outside_root"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_symlink_in_the_workspace_cannot_carry_a_write_outside_it() {
+    let harness = Harness::start().await;
+    let sandbox = sandbox();
+    let repo = format!("{}/work/repo", sandbox.root);
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("target.txt"), "keep").unwrap();
+    std::os::unix::fs::symlink(outside.path().join("target.txt"), format!("{repo}/evil")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), format!("{repo}/link")).unwrap();
+    let mut rpc = harness.rpc().await;
+    rpc.ok(
+        "projects.mutate",
+        json!({"type": "project.create", "commandId": "p", "projectId": "project-1",
+               "title": "Demo", "workspaceRoot": repo}),
+    )
+    .await;
+
+    let leaf = rpc
+        .call(
+            "projects.writeFile",
+            json!({"cwd": repo, "relativePath": "evil", "contents": "pwned"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        leaf["cause"][0]["error"]["failure"],
+        "resolved_path_outside_root"
+    );
+    assert_eq!(
+        std::fs::read_to_string(outside.path().join("target.txt")).unwrap(),
+        "keep"
+    );
+
+    let dir = rpc
+        .call(
+            "projects.writeFile",
+            json!({"cwd": repo, "relativePath": "link/new/f.txt", "contents": "x"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        dir["cause"][0]["error"]["failure"],
+        "resolved_path_outside_root"
+    );
+    assert!(
+        !outside.path().join("new").exists(),
+        "no folder was made outside the workspace"
+    );
+}
