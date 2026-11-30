@@ -646,3 +646,32 @@ async fn frames_have_the_shapes_a_real_t3_server_sends() {
     let unknown = rpc.subscribe("terminal.observe", target("nope")).await;
     err(rpc.exit(unknown).await, "observeUnknown");
 }
+
+#[tokio::test]
+async fn a_command_in_the_foreground_shows_as_a_running_subprocess() {
+    let harness = Harness::start().await;
+    let mut rpc = harness.rpc().await;
+    let (_dir, cwd) = cwd();
+    rpc.ok("terminal.open", open_payload("term-1", &cwd)).await;
+    let stream = rpc.subscribe("terminal.attach", target("term-1")).await;
+    rpc.next(stream).await;
+
+    rpc.ok(
+        "terminal.write",
+        with(target("term-1"), json!({"data": "sleep 4\n"})),
+    )
+    .await;
+    let busy = rpc
+        .next_matching(stream, |e| {
+            e["type"] == "activity" && e["hasRunningSubprocess"] == true
+        })
+        .await;
+    assert_eq!(busy["label"], "sleep");
+    assert!(ws_schema_validator("TerminalAttachStreamEvent").is_valid(&busy));
+    let idle = rpc
+        .next_matching(stream, |e| {
+            e["type"] == "activity" && e["hasRunningSubprocess"] == false
+        })
+        .await;
+    assert_eq!(idle["label"], "Terminal 1");
+}

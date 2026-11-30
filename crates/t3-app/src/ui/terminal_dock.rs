@@ -150,8 +150,8 @@ impl Workspace {
                     .map(|started| cx.new(|cx| TerminalPane::new(started, appearance, window, cx)))
                     .map_err(|error| format!("Could not start a shell: {error}"))
             }
-            // The shell runs on the thread's server; the id is stable, so reopening the drawer
-            // (or the app) reattaches to what is still running there.
+            // The shell runs on the thread's server. Ids count from `term-1` per thread, so
+            // reopening the drawer (or the app) reattaches to the terminals still running there.
             TerminalTarget::Remote {
                 environment_id,
                 cwd,

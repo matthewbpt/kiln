@@ -705,14 +705,18 @@ async fn run_terminal(
                 },
                 command = commands.recv() => match command {
                     Ok(RemoteCommand::Write(bytes)) => {
-                        let _ = terminals.write_bytes(&terminal, &bytes, false).await;
+                        if let Err(error) = terminals.write_bytes(&terminal, &bytes, false).await {
+                            tracing::warn!(%error, "terminal input was refused");
+                        }
                     }
                     Ok(RemoteCommand::Reply(bytes)) => {
                         let _ = terminals.write_bytes(&terminal, &bytes, true).await;
                     }
                     Ok(RemoteCommand::Resize { cols, rows }) => {
                         size = (cols, rows);
-                        let _ = terminals.resize(&terminal, cols, rows).await;
+                        if let Err(error) = terminals.resize(&terminal, cols, rows).await {
+                            tracing::warn!(%error, "terminal resize was refused");
+                        }
                     }
                     Ok(RemoteCommand::Close) => {
                         let _ = terminals.close(&terminal).await;

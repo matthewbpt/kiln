@@ -32,6 +32,8 @@ const DEFAULT_COLS: u16 = 120;
 const DEFAULT_ROWS: u16 = 30;
 /// Events a slow stream may fall behind by before it resynchronises from a fresh snapshot.
 const EVENT_BACKLOG: usize = 4_096;
+/// How often shells are checked for a command running in the foreground.
+const SUBPROCESS_POLL: Duration = Duration::from_secs(1);
 /// A split paste whose sender went quiet is closed after this long.
 const PASTE_IDLE: Duration = Duration::from_secs(15);
 
@@ -75,6 +77,7 @@ struct Inner {
     events: broadcast::Sender<Event>,
     manager_id: String,
     options: ManagerOptions,
+    polling: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Default)]
@@ -124,7 +127,6 @@ struct Session {
     /// Tells a process's events from those of the one it replaced.
     generation: u64,
     runtime_env: Option<BTreeMap<String, String>>,
-    stop_on_settle: bool,
     startup_error: Option<String>,
     has_running_subprocess: bool,
     child_label: Option<String>,
@@ -233,6 +235,7 @@ impl TerminalManager {
                 events: broadcast::channel(EVENT_BACKLOG).0,
                 manager_id: uuid::Uuid::new_v4().to_string(),
                 options,
+                polling: std::sync::atomic::AtomicBool::new(false),
             }),
         }
     }
@@ -260,7 +263,6 @@ impl TerminalManager {
                 cols: shared_or(grid, input.cols, |g| g.cols),
                 rows: shared_or(grid, input.rows, |g| g.rows),
                 env: normalized_env(&input.env),
-                stop_on_settle: input.stop_on_settle,
             },
         )?;
         let session = &state.sessions[&key];
@@ -300,21 +302,11 @@ impl TerminalManager {
                 && input.cwd.is_some();
             if restart {
                 assert_valid_cwd(input.cwd.as_deref().unwrap_or_default())?;
-                self.inner.open_locked(
-                    &mut state,
-                    OpenRequest {
-                        thread_id: input.thread_id.clone(),
-                        terminal_id: input.terminal_id.clone(),
-                        cwd: input.cwd.clone().unwrap_or_default(),
-                        worktree_path: input.worktree_path.clone(),
-                        cols: shared_or(grid, input.cols, |g| g.cols),
-                        rows: shared_or(grid, input.rows, |g| g.rows),
-                        env: normalized_env(&input.env),
-                        stop_on_settle: input.stop_on_settle,
-                    },
-                )?;
+                let cwd = input.cwd.clone().unwrap_or_default();
+                self.inner
+                    .open_locked(&mut state, OpenRequest::attach(&input, cwd, grid))?;
             } else if let Some(grid) = grid {
-                self.inner.resize_if_needed(&mut state, &key, grid);
+                self.inner.resize_if_needed(&mut state, &key, grid)?;
             }
             Event::Snapshot {
                 snapshot: state.sessions[&key].snapshot(max_history),
@@ -326,19 +318,8 @@ impl TerminalManager {
                 sequence: None,
             }
         } else if let Some(cwd) = input.cwd.clone() {
-            self.inner.open_locked(
-                &mut state,
-                OpenRequest {
-                    thread_id: input.thread_id.clone(),
-                    terminal_id: input.terminal_id.clone(),
-                    cwd,
-                    worktree_path: input.worktree_path.clone(),
-                    cols: shared_or(grid, input.cols, |g| g.cols),
-                    rows: shared_or(grid, input.rows, |g| g.rows),
-                    env: normalized_env(&input.env),
-                    stop_on_settle: input.stop_on_settle,
-                },
-            )?;
+            self.inner
+                .open_locked(&mut state, OpenRequest::attach(&input, cwd, grid))?;
             Event::Snapshot {
                 snapshot: state.sessions[&key].snapshot(max_history),
             }
@@ -548,17 +529,16 @@ impl TerminalManager {
                 .is_some()
         });
         if registered {
-            if let Some(shared) = shared_grid(&state, &key) {
-                self.inner.resize_if_needed(&mut state, &key, shared);
-            }
-            return Ok(());
+            return match shared_grid(&state, &key) {
+                Some(shared) => self.inner.resize_if_needed(&mut state, &key, shared),
+                None => Ok(()),
+            };
         }
         // A caller that is not attached cannot override the viewers that are.
         if shared_grid(&state, &key).is_some() {
             return Ok(());
         }
-        self.inner.resize_if_needed(&mut state, &key, grid);
-        Ok(())
+        self.inner.resize_if_needed(&mut state, &key, grid)
     }
 
     /// `terminal.clear`.
@@ -715,7 +695,21 @@ struct OpenRequest {
     cols: Option<u16>,
     rows: Option<u16>,
     env: Option<BTreeMap<String, String>>,
-    stop_on_settle: Option<bool>,
+}
+
+impl OpenRequest {
+    /// What `terminal.attach` asks to open, sized by the viewers' shared grid.
+    fn attach(input: &TerminalAttachInput, cwd: String, grid: Option<Grid>) -> Self {
+        OpenRequest {
+            thread_id: input.thread_id.clone(),
+            terminal_id: input.terminal_id.clone(),
+            cwd,
+            worktree_path: input.worktree_path.clone(),
+            cols: shared_or(grid, input.cols, |g| g.cols),
+            rows: shared_or(grid, input.rows, |g| g.rows),
+            env: normalized_env(&input.env),
+        }
+    }
 }
 
 impl Inner {
@@ -757,22 +751,18 @@ impl Inner {
                     process: None,
                     generation: 0,
                     runtime_env: request.env,
-                    stop_on_settle: request.stop_on_settle.unwrap_or(false),
                     startup_error: None,
                     has_running_subprocess: false,
                     child_label: None,
                     paste: None,
                 },
             );
-            self.evict_inactive(state);
             self.start_session(state, &key);
+            self.evict_inactive(state);
             return Ok(());
         }
 
         let session = state.sessions.get_mut(&key).expect("checked");
-        if let Some(stop) = request.stop_on_settle {
-            session.stop_on_settle = stop;
-        }
         let target_cols = request.cols.unwrap_or(session.cols);
         let target_rows = request.rows.unwrap_or(session.rows);
         let next_worktree = match &request.worktree_path {
@@ -812,8 +802,7 @@ impl Inner {
                 cols: target_cols,
                 rows: target_rows,
             },
-        );
-        Ok(())
+        )
     }
 
     fn evict_inactive(&self, state: &mut State) {
@@ -864,6 +853,7 @@ impl Inner {
                     snapshot: session.snapshot(None),
                 });
                 self.spawn_consumer(key.clone(), generation, events);
+                self.ensure_poller();
             }
             Err(message) => {
                 session.status = TerminalSessionStatus::Error;
@@ -951,7 +941,85 @@ impl Inner {
                     return;
                 }
             }
+            // The PTY threads are gone without reporting an exit.
+            if let Some(inner) = Weak::upgrade(&inner) {
+                inner.on_exit(&key, generation, 1, 0);
+            }
         });
+    }
+
+    /// Starts, once, the task that watches shells for commands running in the foreground.
+    fn ensure_poller(self: &Arc<Self>) {
+        if self.polling.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let inner = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut names: HashMap<u32, Option<String>> = HashMap::new();
+            let mut tick = tokio::time::interval(SUBPROCESS_POLL);
+            loop {
+                tick.tick().await;
+                let Some(inner) = Weak::upgrade(&inner) else {
+                    return;
+                };
+                inner.poll_subprocesses(&mut names).await;
+            }
+        });
+    }
+
+    /// A terminal has a running subprocess when something other than its shell owns the
+    /// foreground of the PTY (`pollSubprocessActivity`); its name labels the terminal.
+    async fn poll_subprocesses(&self, names: &mut HashMap<u32, Option<String>>) {
+        let observed: Vec<(Key, u64, Option<u32>)> = {
+            let state = self.state.lock().unwrap();
+            state
+                .sessions
+                .iter()
+                .filter(|(_, session)| session.running())
+                .map(|(key, session)| {
+                    let foreground = session
+                        .process
+                        .as_ref()
+                        .and_then(Pty::foreground_group)
+                        .filter(|group| Some(*group) != session.pid);
+                    (key.clone(), session.generation, foreground)
+                })
+                .collect()
+        };
+        names.retain(|pid, _| observed.iter().any(|(_, _, fg)| *fg == Some(*pid)));
+        for (_, _, foreground) in &observed {
+            if let Some(pid) = foreground
+                && !names.contains_key(pid)
+            {
+                names.insert(*pid, process_name(*pid).await);
+            }
+        }
+        let mut state = self.state.lock().unwrap();
+        for (key, generation, foreground) in observed {
+            let Some(session) = state.sessions.get_mut(&key) else {
+                continue;
+            };
+            if session.generation != generation || !session.running() {
+                continue;
+            }
+            let label = foreground.and_then(|pid| names.get(&pid).cloned().flatten());
+            let active = foreground.is_some();
+            if session.has_running_subprocess == active && session.child_label == label {
+                continue;
+            }
+            session.has_running_subprocess = active;
+            session.child_label = label;
+            let sequence = session.advance();
+            self.publish(Event::Activity {
+                thread_id: key.0.clone(),
+                terminal_id: key.1.clone(),
+                sequence: Some(sequence),
+                has_running_subprocess: active,
+                label: session.label(),
+                cols: None,
+                rows: None,
+            });
+        }
     }
 
     fn on_output(&self, key: &Key, generation: u64, text: String) {
@@ -1009,19 +1077,31 @@ impl Inner {
         self.evict_inactive(&mut state);
     }
 
-    fn resize_if_needed(&self, state: &mut State, key: &Key, grid: Grid) {
+    /// Resizes the PTY to `grid` when it is running at another size, and tells the viewers.
+    fn resize_if_needed(
+        &self,
+        state: &mut State,
+        key: &Key,
+        grid: Grid,
+    ) -> Result<(), TerminalError> {
         let Some(session) = state.sessions.get_mut(key) else {
-            return;
+            return Ok(());
         };
         if !session.running() || (session.cols == grid.cols && session.rows == grid.rows) {
-            return;
+            return Ok(());
         }
         let Some(process) = &session.process else {
-            return;
+            return Ok(());
         };
         if let Err(error) = process.resize(grid.cols, grid.rows) {
-            tracing::warn!(%error, "failed to resize terminal");
-            return;
+            return Err(TerminalError::TerminalResizeError {
+                thread_id: key.0.clone(),
+                terminal_id: key.1.clone(),
+                terminal_pid: process.pid(),
+                cols: grid.cols,
+                rows: grid.rows,
+                cause: error.to_string(),
+            });
         }
         session.cols = grid.cols;
         session.rows = grid.rows;
@@ -1035,14 +1115,15 @@ impl Inner {
             cols: Some(grid.cols),
             rows: Some(grid.rows),
         });
+        Ok(())
     }
 
     fn close_session(&self, state: &mut State, key: &Key) {
+        state.closed.insert(key.clone());
         let Some(mut session) = state.sessions.remove(key) else {
             return;
         };
         stop_process(&mut session, self.options.kill_grace);
-        state.closed.insert(key.clone());
         self.publish(Event::Closed {
             thread_id: key.0.clone(),
             terminal_id: key.1.clone(),
@@ -1064,6 +1145,22 @@ impl Inner {
             manager_id: Some(self.manager_id.clone()),
         }
     }
+}
+
+/// The command name of process `pid`, from `ps`.
+async fn process_name(pid: u32) -> Option<String> {
+    let output = tokio::process::Command::new("ps")
+        .args(["-o", "comm=", "-p", &pid.to_string()])
+        .output()
+        .await
+        .ok()?;
+    let name = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let name = name
+        .rsplit('/')
+        .next()
+        .unwrap_or(&name)
+        .trim_start_matches('-');
+    (!name.is_empty()).then(|| name.to_owned())
 }
 
 /// Hangs the session's process up; it is killed after the grace period if it stays.
@@ -1105,7 +1202,7 @@ impl Drop for ViewerGuard {
         }
         // The viewer's departure can grow the shared grid.
         if let Some(grid) = shared_grid(&state, &self.key) {
-            inner.resize_if_needed(&mut state, &self.key, grid);
+            let _ = inner.resize_if_needed(&mut state, &self.key, grid);
         }
     }
 }

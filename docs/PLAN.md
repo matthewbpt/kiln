@@ -38,6 +38,7 @@ Status: `todo` / `wip` / `done` (merged to main).
 | TERM1 | t3-terminal    | PTY + libghostty-vt grid model                                                                 | done |
 | UI1   | t3-app         | GPUI shell: sidebar (envs/projects/threads), thread view, composer                             | done |
 | UI2   | t3-app         | Approvals, tool-call rendering, diff view, terminal pane, settings, command palette            | done |
+| TERM2 | t3-server, t3-client, t3-app | Server-side terminals over RPC (T3 wire-compatible) + remote terminals in the app | done (branch `t3/server-side-terminals-rpc`) |
 
 
 ## Paused work (weekly usage limit hit 2026-11-30 ~03:00; resets 2026-12-02 08:00 CET)
