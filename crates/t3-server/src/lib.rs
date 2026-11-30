@@ -12,12 +12,18 @@
 
 pub mod auth;
 pub mod cli;
+pub mod effects;
 pub mod environment;
 mod http;
+mod mcp_api;
 mod methods;
+mod orchestration_rpc;
+pub mod orchestrator;
+pub mod providers;
 pub mod rpc;
 pub mod runtime_state;
 mod session;
+mod sessions;
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -31,6 +37,8 @@ use t3_protocol::server_config::ExecutionEnvironmentDescriptor;
 use tokio::sync::watch;
 
 use crate::auth::AuthStore;
+use crate::orchestrator::Orchestrator;
+use crate::providers::{ProviderRegistry, ProviderSetup};
 use crate::rpc::Registry;
 
 /// Default port. T3 Code uses 3773; we stay off it so both can run side by side.
@@ -63,6 +71,10 @@ pub struct ServerOptions {
     pub label: Option<String>,
     /// Interval of the unsolicited `Pong` heartbeat on RPC sockets.
     pub heartbeat_interval: Duration,
+    /// Which provider instances the server offers.
+    pub providers: ProviderSetup,
+    /// Effect workers (provider turns, checkpoints, titles run here).
+    pub effect_workers: usize,
 }
 
 impl ServerOptions {
@@ -74,6 +86,8 @@ impl ServerOptions {
             version: env!("CARGO_PKG_VERSION").into(),
             label: None,
             heartbeat_interval: Duration::from_secs(20),
+            providers: ProviderSetup::Detect,
+            effect_workers: 4,
         }
     }
 }
@@ -88,6 +102,7 @@ pub(crate) struct ServerState {
     pub started_at: DateTime<Utc>,
     pub heartbeat_interval: Duration,
     pub shutdown: watch::Receiver<bool>,
+    pub orchestrator: Orchestrator,
 }
 
 /// A server that has loaded its home directory but is not listening yet.
@@ -113,6 +128,19 @@ impl App {
             .map(|ip| ip.is_loopback())
             .unwrap_or(options.host == "localhost");
         let (shutdown, shutdown_rx) = watch::channel(false);
+        let store = t3_store::Store::open_with_clock(
+            options.home.join("state.sqlite"),
+            std::sync::Arc::new(t3_store::SystemClock),
+        )
+        .context("opening the orchestration store")?;
+        let orchestrator = Orchestrator::new(crate::orchestrator::OrchestratorParts {
+            store,
+            clock: std::sync::Arc::new(t3_store::SystemClock),
+            environment_id: environment_id.clone(),
+            worktrees_dir: options.home.join("worktrees"),
+            descriptor: environment::descriptor(&environment_id, &label, &options.version),
+            providers: ProviderRegistry::new(&options.providers, &options.home),
+        });
         let state = ServerState {
             descriptor: environment::descriptor(&environment_id, &label, &options.version),
             auth: environment::auth_descriptor(loopback_only),
@@ -124,6 +152,7 @@ impl App {
             started_at: Utc::now(),
             heartbeat_interval: options.heartbeat_interval,
             shutdown: shutdown_rx,
+            orchestrator,
         };
         Ok(App {
             state: Arc::new(state),
@@ -147,11 +176,17 @@ impl App {
     pub fn default_registry(&self) -> Registry {
         let mut registry = Registry::default();
         methods::register(&mut registry, self.state.clone());
+        orchestration_rpc::register(&mut registry, &self.state.orchestrator);
         registry
     }
 
     pub fn environment(&self) -> &ExecutionEnvironmentDescriptor {
         &self.state.descriptor
+    }
+
+    /// The orchestrator behind the RPC methods and `/mcp`.
+    pub fn orchestrator(&self) -> &Orchestrator {
+        &self.state.orchestrator
     }
 
     /// Binds and starts serving in the background.
@@ -170,7 +205,16 @@ impl App {
             },
         )
         .context("writing runtime state")?;
-        let mut router = http::router(self.state.clone(), registry);
+        let orchestrator = self.state.orchestrator.clone();
+        let _ = orchestrator
+            .inner
+            .mcp_endpoint
+            .set(t3_mcp::mcp_endpoint(addr));
+        let mcp = t3_mcp::McpServer::new(
+            std::sync::Arc::new(crate::mcp_api::OrchestratorApi::new(orchestrator.clone())),
+            orchestrator.mcp_tokens().clone(),
+        );
+        let mut router = http::router(self.state.clone(), registry).merge(mcp.router());
         if let Some(extra) = self.extra_routes {
             router = router.merge(extra);
         }
@@ -185,10 +229,23 @@ impl App {
                 tracing::error!(%error, "server stopped");
             }
         });
+        // Anything a previous run left half done is settled before new work starts.
+        effects::recover(&orchestrator).await;
+        let workers = effects::spawn_workers(
+            &orchestrator,
+            self.state.shutdown.clone(),
+            self.options.effect_workers.max(1),
+        );
+        orchestrator.wake_effects();
+        let probe = orchestrator.clone();
+        let cwd = PathBuf::from(&self.state.cwd);
+        tokio::spawn(async move { probe.inner.providers.probe_models(cwd).await });
         Ok(RunningServer {
             addr,
             shutdown: self.shutdown,
             task,
+            workers,
+            orchestrator,
         })
     }
 }
@@ -197,6 +254,8 @@ pub struct RunningServer {
     addr: SocketAddr,
     shutdown: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
+    workers: Vec<tokio::task::JoinHandle<()>>,
+    orchestrator: Orchestrator,
 }
 
 impl RunningServer {
@@ -208,6 +267,16 @@ impl RunningServer {
     pub async fn shutdown(self) {
         let _ = self.shutdown.send(true);
         let _ = self.task.await;
+        for worker in self.workers {
+            let _ = worker.await;
+        }
+        for session in self.orchestrator.inner.sessions.drain() {
+            session.close().await;
+        }
+    }
+
+    pub fn orchestrator(&self) -> &Orchestrator {
+        &self.orchestrator
     }
 
     /// Runs until the server stops.
