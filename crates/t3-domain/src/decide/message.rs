@@ -87,10 +87,6 @@ fn reject_unsupported(message: &MessageDispatch) -> Result<(), Rejection> {
             "usage-limit recovery",
         ),
         (
-            matches!(message.dispatch_mode, DispatchMode::DeferStart { .. }),
-            "defer_start",
-        ),
-        (
             matches!(message.dispatch_mode, DispatchMode::RestartActive { .. }),
             "restart_active",
         ),
@@ -113,11 +109,11 @@ fn resolve_mode(
 ) -> Result<Mode, Rejection> {
     let mut mode = match (&message.delivery_intent, &message.dispatch_mode) {
         (Some(intent), _) => resolve_delivery_intent(projection, caps, *intent),
-        (None, DispatchMode::StartImmediately) => Mode::Start,
+        (None, DispatchMode::StartImmediately | DispatchMode::DeferStart { .. }) => Mode::Start,
         (None, DispatchMode::QueueAfterActive) => Mode::Queue,
         (None, DispatchMode::SteerActive { target_run_id }) => Mode::Steer(target_run_id.clone()),
         // Rejected by `reject_unsupported`.
-        (None, DispatchMode::DeferStart { .. } | DispatchMode::RestartActive { .. }) => Mode::Queue,
+        (None, DispatchMode::RestartActive { .. }) => Mode::Queue,
     };
     if let Mode::Steer(target_id) = &mode {
         let target = projection.runs.iter().find(|run| &run.id == target_id);
@@ -325,19 +321,29 @@ fn start_or_queue(ctx: &mut Ctx, message: &MessageDispatch) -> Result<(), Reject
             },
             None => placeholder_provider_thread(ctx, &ids.run, true, Some(ordinal), &model),
         };
-        let run = new_run(
+        // A deferred run waits for its workspace: `prepared-run.release` starts it.
+        let deferred = match &message.dispatch_mode {
+            DispatchMode::DeferStart { workspace_strategy } => Some(workspace_strategy.clone()),
+            _ => None,
+        };
+        let mut run = new_run(
             &ctx.projection,
             &ids,
             ordinal,
-            RunStatus::Starting,
+            if deferred.is_some() {
+                RunStatus::Preparing
+            } else {
+                RunStatus::Starting
+            },
             model,
             provider_thread.id.clone(),
             message,
             now,
         );
+        run.workspace_preparation = deferred.clone().flatten();
         let (run_meta, instance) = (Meta::run(&run), run.provider_instance_id.clone());
         let attempt = new_attempt(&run, &ids);
-        let scope_id = root_scope_id(&ctx.projection);
+        let scope_id = (deferred.is_none()).then(|| root_scope_id(&ctx.projection));
         let node = new_root_node(&run, &ids, scope_id.clone());
         let chat = new_message(&ctx.projection, &run, message, false, now);
         let item_ordinal = next_turn_item_ordinal(&ctx.projection, &run);
@@ -364,9 +370,16 @@ fn start_or_queue(ctx: &mut Ctx, message: &MessageDispatch) -> Result<(), Reject
         );
         ctx.emit(run_meta.clone(), EventBody::RunAttemptCreated(attempt));
         ctx.emit(run_meta.clone(), EventBody::NodeUpdated(node));
-        ensure_root_scope(ctx, &run, &run_meta);
+        if deferred.is_none() {
+            ensure_root_scope(ctx, &run, &run_meta);
+        }
         ctx.emit(run_meta.clone(), EventBody::MessageUpdated(Box::new(chat)));
-        ctx.emit(run_meta, EventBody::TurnItemUpdated(item));
+        ctx.emit(run_meta.clone(), EventBody::TurnItemUpdated(item));
+        if deferred.is_some() {
+            let preparing = preparation_item(&run, item_ordinal + 1, now, ctx);
+            ctx.emit(run_meta, EventBody::TurnItemUpdated(preparing.into()));
+            return Ok(());
+        }
         let command_id = message.command_id.clone();
         ctx.enqueue(
             provider_turn_start_id(&command_id, &run.id),
@@ -447,7 +460,7 @@ fn start_or_queue(ctx: &mut Ctx, message: &MessageDispatch) -> Result<(), Reject
     }
     let run_meta = Meta::run(&run);
     let attempt = new_attempt(&run, &ids);
-    let node = new_root_node(&run, &ids, root_scope_id(&ctx.projection));
+    let node = new_root_node(&run, &ids, Some(root_scope_id(&ctx.projection)));
     let chat = new_message(
         &ctx.projection,
         &run,
@@ -474,6 +487,133 @@ fn start_or_queue(ctx: &mut Ctx, message: &MessageDispatch) -> Result<(), Reject
     ctx.emit(run_meta.clone(), EventBody::NodeUpdated(node));
     ensure_root_scope(ctx, &run, &run_meta);
     ctx.emit(run_meta, EventBody::MessageUpdated(Box::new(chat)));
+    Ok(())
+}
+
+/// The shown-while-waiting row of a run that is preparing its workspace.
+pub(crate) const WORKSPACE_PREPARATION_INPUT: &str = "Preparing workspace";
+
+fn preparation_item_id(ctx: &Ctx, run_id: &RunId) -> t3_protocol::ids::TurnItemId {
+    t3_protocol::ids::turn_item_from_provider_item(
+        &ctx.caps.driver,
+        &format!("workspace-preparation:{run_id}"),
+    )
+}
+
+fn preparation_item(
+    run: &Run,
+    ordinal: u64,
+    now: t3_protocol::time::Timestamp,
+    ctx: &Ctx,
+) -> t3_protocol::orchestration::KnownTurnItem {
+    use t3_protocol::orchestration::{CommandExecutionItem, ItemStatus, TurnItemBody};
+    let mut item = crate::build::run_item(
+        run,
+        preparation_item_id(ctx, &run.id),
+        ordinal,
+        ItemStatus::Running,
+        now,
+        TurnItemBody::CommandExecution(CommandExecutionItem {
+            input: WORKSPACE_PREPARATION_INPUT.to_owned(),
+            output: None,
+            output_omitted: None,
+            output_indicates_failure: None,
+            exit_code: None,
+            monitor: None,
+            completion_wake: None,
+        }),
+    );
+    item.title = Some(WORKSPACE_PREPARATION_INPUT.to_owned());
+    item
+}
+
+/// A run waiting on its workspace, with the row that shows it.
+fn preparing_run(
+    ctx: &Ctx,
+    run_id: &RunId,
+) -> Result<(Run, t3_protocol::orchestration::KnownTurnItem), Rejection> {
+    let not_preparing = || {
+        Rejection::Invalid(format!(
+            "Run {run_id} is not awaiting workspace preparation."
+        ))
+    };
+    let run = ctx
+        .projection
+        .runs
+        .iter()
+        .find(|run| &run.id == run_id && run.status == RunStatus::Preparing)
+        .cloned()
+        .ok_or_else(not_preparing)?;
+    let id = preparation_item_id(ctx, run_id);
+    let item = ctx
+        .projection
+        .turn_items
+        .iter()
+        .filter_map(t3_protocol::orchestration::TurnItem::known)
+        .find(|item| item.id == id)
+        .cloned()
+        .ok_or_else(not_preparing)?;
+    Ok((run, item))
+}
+
+/// `prepared-run.progress`: says which step the preparation is on.
+pub(crate) fn prepared_progress(
+    ctx: &mut Ctx,
+    run_id: &RunId,
+    phase: t3_protocol::orchestration::PreparationPhase,
+) -> Result<(), Rejection> {
+    let (run, mut item) = preparing_run(ctx, run_id)?;
+    item.title = Some(
+        match phase {
+            t3_protocol::orchestration::PreparationPhase::Worktree => "Preparing worktree",
+            t3_protocol::orchestration::PreparationPhase::Setup => "Starting setup script",
+        }
+        .to_owned(),
+    );
+    item.updated_at = ctx.now;
+    ctx.emit(Meta::run(&run), EventBody::TurnItemUpdated(item.into()));
+    Ok(())
+}
+
+/// `prepared-run.release`: the workspace is ready, so the run starts.
+pub(crate) fn prepared_release(ctx: &mut Ctx, run_id: &RunId) -> Result<(), Rejection> {
+    use t3_protocol::orchestration::ItemStatus;
+    let (run, mut item) = preparing_run(ctx, run_id)?;
+    let meta = Meta::run(&run);
+    let now = ctx.now;
+    ensure_root_scope(ctx, &run, &meta);
+    let scope_id = root_scope_id(&ctx.projection);
+    if let Some(mut node) = ctx
+        .projection
+        .nodes
+        .iter()
+        .find(|node| Some(&node.id) == run.root_node_id.as_ref())
+        .cloned()
+    {
+        node.checkpoint_scope_id = Some(scope_id);
+        ctx.emit(meta.clone(), EventBody::NodeUpdated(node));
+    }
+    item.status = ItemStatus::Completed;
+    item.title = Some("Workspace ready".to_owned());
+    if let t3_protocol::orchestration::TurnItemBody::CommandExecution(body) = &mut item.body {
+        body.output = Some("Workspace preparation completed.".to_owned());
+        body.exit_code = Some(0);
+    }
+    item.completed_at = Some(now);
+    item.updated_at = now;
+    ctx.emit(meta.clone(), EventBody::TurnItemUpdated(item.into()));
+    let mut started = run.clone();
+    started.status = RunStatus::Starting;
+    ctx.emit(meta, EventBody::RunUpdated(Box::new(started)));
+    let command_id = ctx.command_id().cloned();
+    if let Some(command_id) = command_id {
+        ctx.enqueue(
+            provider_turn_start_id(&command_id, run_id),
+            Effect::ProviderTurnStart {
+                run_id: run_id.clone(),
+            },
+        );
+    }
     Ok(())
 }
 

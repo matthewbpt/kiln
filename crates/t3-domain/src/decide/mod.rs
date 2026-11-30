@@ -88,6 +88,10 @@ pub fn decide(
             model_selection, ..
         } => thread::set_model_selection(&mut ctx, model_selection)?,
         Command::MessageDispatch(message) => message::dispatch(&mut ctx, message)?,
+        Command::PreparedRunProgress { run_id, phase, .. } => {
+            message::prepared_progress(&mut ctx, run_id, *phase)?
+        }
+        Command::PreparedRunRelease { run_id, .. } => message::prepared_release(&mut ctx, run_id)?,
         Command::RunInterrupt {
             run_id,
             reason,
@@ -158,6 +162,16 @@ fn target(
             thread_id,
         }
         | ThreadVisit {
+            command_id,
+            thread_id,
+            ..
+        }
+        | PreparedRunProgress {
+            command_id,
+            thread_id,
+            ..
+        }
+        | PreparedRunRelease {
             command_id,
             thread_id,
             ..
