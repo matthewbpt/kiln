@@ -7,6 +7,7 @@ mod diff_panel;
 mod environment_dialog;
 mod palette;
 mod question_card;
+mod settings;
 mod sidebar;
 mod terminal_dock;
 pub mod terminal_pane;
@@ -31,6 +32,9 @@ actions!(
     [
         NewThread,
         ToggleCommandPalette,
+        OpenSettings,
+        PaletteNext,
+        PalettePrevious,
         ToggleTerminal,
         ToggleDiff,
         NewTerminal,
@@ -68,6 +72,12 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(secondary!("d"), ToggleDiff, None),
         KeyBinding::new(secondary!("shift-j"), NewTerminal, None),
         KeyBinding::new(secondary!("q"), Quit, None),
+        KeyBinding::new(secondary!(","), OpenSettings, None),
+        // The palette's search field would otherwise keep the arrow keys for itself.
+        KeyBinding::new("down", PaletteNext, Some("Palette > Input")),
+        KeyBinding::new("up", PalettePrevious, Some("Palette > Input")),
+        KeyBinding::new("escape", CloseOverlay, Some("Palette > Input")),
+        KeyBinding::new("escape", CloseOverlay, Some("Settings > Input")),
         // Arrow keys navigate threads unless a text field has focus (the
         // field's own bindings win there); cmd/ctrl-alt works everywhere.
         KeyBinding::new("down", SelectNextThread, Some("Workspace && !Terminal")),
@@ -98,7 +108,10 @@ pub struct Workspace {
     question_inputs: HashMap<(RequestId, String), Entity<InputState>>,
     terminal_height: Pixels,
     terminal_command: Option<(String, Vec<String>)>,
-    palette_open: bool,
+    palette: Option<palette::PaletteState>,
+    settings_open: bool,
+    settings_rename: Option<settings::RenameState>,
+    preferences_path: Option<std::path::PathBuf>,
     add_environment: Option<AddEnvironmentDialog>,
     /// The selection the backend was last told about.
     backend_selection: Option<ThreadId>,
@@ -161,7 +174,10 @@ impl Workspace {
             question_inputs: HashMap::new(),
             terminal_height: terminal_dock::default_height(),
             terminal_command: None,
-            palette_open: false,
+            palette: None,
+            settings_open: false,
+            settings_rename: None,
+            preferences_path: None,
             add_environment: None,
             backend_selection: None,
             _updates: updates,
@@ -306,7 +322,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.execute(command);
-        self.palette_open = false;
+        self.palette = None;
         self.selection_changed(window, cx);
         self.composer.focus_handle(cx).focus(window, cx);
     }
@@ -326,18 +342,17 @@ impl Workspace {
         self.selection_changed(window, cx);
     }
 
-    fn toggle_palette(&mut self, _: &ToggleCommandPalette, _: &mut Window, cx: &mut Context<Self>) {
-        self.palette_open = !self.palette_open;
-        cx.notify();
-    }
-
-    fn close_overlay(&mut self, _: &CloseOverlay, _: &mut Window, cx: &mut Context<Self>) {
+    fn close_overlay(&mut self, _: &CloseOverlay, window: &mut Window, cx: &mut Context<Self>) {
         if self.add_environment.is_some() {
             self.add_environment = None;
             cx.notify();
-        } else if self.palette_open {
-            self.palette_open = false;
+        } else if self.settings_rename.is_some() {
+            self.settings_rename = None;
             cx.notify();
+        } else if self.settings_open {
+            self.close_settings(window, cx);
+        } else if self.palette.is_some() {
+            self.close_palette(window, cx);
         } else {
             cx.propagate();
         }
@@ -401,6 +416,9 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::select_next))
             .on_action(cx.listener(Self::select_previous))
             .on_action(cx.listener(Self::toggle_palette))
+            .on_action(cx.listener(Self::palette_next))
+            .on_action(cx.listener(Self::palette_previous))
+            .on_action(cx.listener(Self::open_settings_action))
             .on_action(cx.listener(Self::toggle_terminal))
             .on_action(cx.listener(Self::toggle_diff))
             .on_action(cx.listener(Self::new_terminal))
@@ -467,7 +485,10 @@ impl Render for Workspace {
             )
             .child(main)
             .children(self.render_diff_panel(cx))
-            .when(self.palette_open, |d| {
+            .when(self.settings_open, |d| {
+                d.child(self.render_settings(window, cx))
+            })
+            .when(self.palette.is_some(), |d| {
                 d.child(self.render_palette(window, cx))
             })
             .when(self.add_environment.is_some(), |d| {

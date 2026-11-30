@@ -1,0 +1,236 @@
+//! UI preferences kept across launches (`<home>/ui-preferences.json`): theme, default model,
+//! and the last model picked per project. Parsing is lenient: unknown or malformed parts are
+//! dropped rather than failing the launch.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use serde_json::{Value, json};
+
+use super::types::{ModelSelection, OptionValue, ProviderKind};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ThemePreference {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemePreference {
+    pub const ALL: [ThemePreference; 3] = [Self::System, Self::Light, Self::Dark];
+
+    pub fn wire(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|t| t.wire() == value)
+    }
+
+    /// system → light → dark → system.
+    pub fn next(self) -> Self {
+        match self {
+            Self::System => Self::Light,
+            Self::Light => Self::Dark,
+            Self::Dark => Self::System,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Preferences {
+    pub theme: ThemePreference,
+    pub default_model: Option<ModelSelection>,
+    /// Project id → the model last picked there.
+    pub last_models: BTreeMap<String, ModelSelection>,
+}
+
+/// Option selections as the wire sends them: `[{id, value}]`, or the legacy `{id: value}`.
+pub fn parse_options(value: &Value) -> Vec<(String, OptionValue)> {
+    let one = |id: &str, value: &Value| {
+        let id = id.trim();
+        match value {
+            Value::String(s) if !id.is_empty() && !s.trim().is_empty() => {
+                Some((id.to_owned(), OptionValue::Choice(s.trim().to_owned())))
+            }
+            Value::Bool(b) if !id.is_empty() => Some((id.to_owned(), OptionValue::Flag(*b))),
+            _ => None,
+        }
+    };
+    match value {
+        Value::Array(items) => items
+            .iter()
+            .filter_map(|item| one(item.get("id")?.as_str()?, item.get("value")?))
+            .collect(),
+        Value::Object(map) => map.iter().filter_map(|(k, v)| one(k, v)).collect(),
+        _ => Vec::new(),
+    }
+}
+
+pub fn options_json(options: &[(String, OptionValue)]) -> Value {
+    Value::Array(
+        options
+            .iter()
+            .map(|(id, value)| {
+                json!({"id": id, "value": match value {
+                    OptionValue::Choice(c) => Value::String(c.clone()),
+                    OptionValue::Flag(f) => Value::Bool(*f),
+                }})
+            })
+            .collect(),
+    )
+}
+
+fn model_json(model: &ModelSelection) -> Value {
+    json!({
+        "instanceId": model.instance_id,
+        "model": model.model,
+        "options": options_json(&model.options),
+    })
+}
+
+fn model_from_json(value: &Value) -> Option<ModelSelection> {
+    let instance_id = value.get("instanceId")?.as_str()?.to_owned();
+    let model = value.get("model")?.as_str()?.to_owned();
+    Some(ModelSelection {
+        provider: ProviderKind::from_instance(&instance_id),
+        instance_id,
+        model,
+        options: value.get("options").map(parse_options).unwrap_or_default(),
+    })
+}
+
+impl Preferences {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "theme": self.theme.wire(),
+            "defaultModel": self.default_model.as_ref().map(model_json),
+            "lastModels": self.last_models.iter()
+                .map(|(project, model)| (project.clone(), model_json(model)))
+                .collect::<serde_json::Map<_, _>>(),
+        })
+    }
+
+    pub fn from_json(value: &Value) -> Self {
+        Self {
+            theme: value
+                .get("theme")
+                .and_then(Value::as_str)
+                .and_then(ThemePreference::parse)
+                .unwrap_or_default(),
+            default_model: value.get("defaultModel").and_then(model_from_json),
+            last_models: value
+                .get("lastModels")
+                .and_then(Value::as_object)
+                .map(|map| {
+                    map.iter()
+                        .filter_map(|(k, v)| Some((k.clone(), model_from_json(v)?)))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Missing or unreadable files give the defaults.
+    pub fn load(path: &Path) -> Self {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .map(|v| Self::from_json(&v))
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let text = serde_json::to_string_pretty(&self.to_json()).unwrap_or_default();
+        // Write-then-rename so a crash never leaves half a file.
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, text)?;
+        std::fs::rename(&tmp, path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model(instance: &str, slug: &str, options: Vec<(String, OptionValue)>) -> ModelSelection {
+        ModelSelection {
+            provider: ProviderKind::from_instance(instance),
+            instance_id: instance.into(),
+            model: slug.into(),
+            options,
+        }
+    }
+
+    #[test]
+    fn preferences_round_trip_through_json_and_the_file() {
+        let prefs = Preferences {
+            theme: ThemePreference::Dark,
+            default_model: Some(model(
+                "claudeAgent",
+                "claude-opus-5-5",
+                vec![("effort".into(), OptionValue::Choice("high".into()))],
+            )),
+            last_models: [(
+                "p1".to_owned(),
+                model(
+                    "codex_work",
+                    "gpt-5.5",
+                    vec![("fast".into(), OptionValue::Flag(true))],
+                ),
+            )]
+            .into(),
+        };
+        assert_eq!(Preferences::from_json(&prefs.to_json()), prefs);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested/ui-preferences.json");
+        prefs.save(&path).unwrap();
+        assert_eq!(Preferences::load(&path), prefs);
+    }
+
+    #[test]
+    fn missing_malformed_or_partial_files_fall_back_to_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            Preferences::load(&dir.path().join("nope.json")),
+            Preferences::default()
+        );
+        let bad = dir.path().join("bad.json");
+        std::fs::write(&bad, "{not json").unwrap();
+        assert_eq!(Preferences::load(&bad), Preferences::default());
+        let partial = Preferences::from_json(&json!({
+            "theme": "neon",
+            "defaultModel": {"model": "x"},
+            "lastModels": {"p": {"instanceId": "codex", "model": "m"}, "q": 3}
+        }));
+        assert_eq!(partial.theme, ThemePreference::System);
+        assert_eq!(partial.default_model, None);
+        assert_eq!(partial.last_models.len(), 1);
+        assert_eq!(partial.last_models["p"].provider, ProviderKind::Codex);
+    }
+
+    #[test]
+    fn the_theme_cycles_system_light_dark() {
+        assert_eq!(ThemePreference::System.next(), ThemePreference::Light);
+        assert_eq!(ThemePreference::Light.next(), ThemePreference::Dark);
+        assert_eq!(ThemePreference::Dark.next(), ThemePreference::System);
+        assert_eq!(ThemePreference::parse("dark"), Some(ThemePreference::Dark));
+    }
+}

@@ -22,6 +22,7 @@ fn main() {
     let mut options = LaunchOptions::new(t3_server::default_home());
     let (mut select, mut dialog, mut wait, mut dark) = (None, false, 4u64, false);
     let (mut demo, mut terminal, mut diff) = (false, None::<String>, false);
+    let (mut palette, mut settings) = (None::<String>, false);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--pair" => options.pair = args.next(),
@@ -31,6 +32,8 @@ fn main() {
             "--dark" => dark = true,
             "--demo" => demo = true,
             "--diff" => diff = true,
+            "--settings" => settings = true,
+            "--palette" => palette = Some(args.next().unwrap_or_default()),
             "--terminal" => terminal = args.next(),
             "--no-embedded-server" => options.embedded = false,
             other => panic!("unknown argument {other}"),
@@ -99,6 +102,12 @@ fn main() {
                             }
                             if diff {
                                 ws.show_diff(cx);
+                            }
+                            if let Some(query) = &palette {
+                                ws.show_palette(query, window, cx);
+                            }
+                            if settings {
+                                ws.open_settings(window, cx);
                             }
                             if let Some(script) = &terminal {
                                 ws.set_terminal_command("sh", vec!["-c".into(), script.clone()]);

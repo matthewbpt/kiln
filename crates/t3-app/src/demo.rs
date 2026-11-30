@@ -253,7 +253,34 @@ impl Backend for DemoBackend {
                     }));
             }
             // The demo world has no servers to pair with.
-            Command::AddEnvironment { .. } | Command::RemoveEnvironment { .. } => {}
+            Command::AddEnvironment { .. }
+            | Command::RemoveEnvironment { .. }
+            | Command::ReconnectEnvironment { .. } => {}
+            Command::RenameEnvironment {
+                environment_id,
+                label,
+            } => {
+                let mut inner = self.inner.lock().unwrap();
+                let known = inner
+                    .snapshot
+                    .environments
+                    .iter()
+                    .find(|e| e.id == environment_id)
+                    .cloned();
+                if let Some(environment) = known {
+                    inner.broadcast(Update::EnvironmentUpserted(Environment {
+                        label,
+                        ..environment
+                    }));
+                }
+            }
+            Command::ArchiveThread { thread_id } => {
+                let mut inner = self.inner.lock().unwrap();
+                if let Some(mut shell) = inner.shell(&thread_id) {
+                    shell.archived = true;
+                    inner.broadcast(Update::ThreadUpserted(shell));
+                }
+            }
             // Answers are applied optimistically by the view-model; the scripted agent moves on
             // without them.
             Command::RespondToQuestion { .. } | Command::DismissQuestion { .. } => {}

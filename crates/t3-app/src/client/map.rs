@@ -12,9 +12,9 @@ use crate::model::diff::DiffRequest;
 use crate::model::question::answers_to_json;
 use crate::model::{
     ApprovalDecision, ApprovalState, Command, ConnectionState, Environment, EnvironmentId,
-    EnvironmentKind, ItemId, ItemKind, ModelSelection, OptionValue, PlanStep, PlanStepStatus,
-    Project, ProjectId, ProviderKind, Question, QuestionOption, QuestionState, RequestId,
-    RuntimeMode, SessionStatus, ThreadId, ThreadShell, ToolStatus, TranscriptItem,
+    EnvironmentKind, ItemId, ItemKind, ModelSelection, PlanStep, PlanStepStatus, Project,
+    ProjectId, ProviderKind, Question, QuestionOption, QuestionState, RequestId, RuntimeMode,
+    SessionStatus, ThreadId, ThreadShell, ToolStatus, TranscriptItem,
 };
 
 // ---- environments, projects, threads ---------------------------------------------------
@@ -70,27 +70,7 @@ pub fn model_selection(wire: &wire::ModelSelection) -> ModelSelection {
     }
 }
 
-/// Option selections as sent on the wire: `[{id, value}]`, or the legacy `{id: value}` object.
-pub fn option_selections(value: &Value) -> Vec<(String, OptionValue)> {
-    let one = |id: &str, value: &Value| {
-        let id = id.trim();
-        match value {
-            Value::String(s) if !id.is_empty() && !s.trim().is_empty() => {
-                Some((id.to_owned(), OptionValue::Choice(s.trim().to_owned())))
-            }
-            Value::Bool(b) if !id.is_empty() => Some((id.to_owned(), OptionValue::Flag(*b))),
-            _ => None,
-        }
-    };
-    match value {
-        Value::Array(items) => items
-            .iter()
-            .filter_map(|item| one(item.get("id")?.as_str()?, item.get("value")?))
-            .collect(),
-        Value::Object(map) => map.iter().filter_map(|(k, v)| one(k, v)).collect(),
-        _ => Vec::new(),
-    }
-}
+pub use crate::model::prefs::parse_options as option_selections;
 
 /// The wire selection for the composer's choice. When it is the one the thread already has, the
 /// server's own selection (instance id, options) is sent back untouched.
@@ -106,20 +86,8 @@ pub fn wire_model_selection(
     wire::ModelSelection {
         instance_id: choice.instance_id.as_str().into(),
         model: choice.model.clone(),
-        options: (!choice.options.is_empty()).then(|| {
-            Value::Array(
-                choice
-                    .options
-                    .iter()
-                    .map(|(id, value)| {
-                        serde_json::json!({"id": id, "value": match value {
-                            OptionValue::Choice(c) => Value::String(c.clone()),
-                            OptionValue::Flag(f) => Value::Bool(*f),
-                        }})
-                    })
-                    .collect(),
-            )
-        }),
+        options: (!choice.options.is_empty())
+            .then(|| crate::model::prefs::options_json(&choice.options)),
     }
 }
 
@@ -655,8 +623,14 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
             imported_native_thread: None,
             initial_message: None,
         }),
+        Command::ArchiveThread { thread_id } => Some(wire::Command::ThreadArchive {
+            command_id: command_id(),
+            thread_id: wire_ids::ThreadId::new(thread_id.as_str()),
+        }),
         Command::AddEnvironment { .. }
         | Command::RemoveEnvironment { .. }
+        | Command::RenameEnvironment { .. }
+        | Command::ReconnectEnvironment { .. }
         | Command::LoadDiff { .. } => None,
     }
 }

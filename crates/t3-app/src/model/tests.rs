@@ -854,3 +854,89 @@ fn dismissing_a_question_resolves_it_without_answers() {
     assert!(s.pending_question().is_none());
     assert_eq!(s.dismiss_question(&req), None, "only once");
 }
+
+fn plain_shortcut(key: &str) -> String {
+    format!("Mod+{key}")
+}
+
+#[test]
+fn the_palette_lists_actions_then_threads_newest_first_then_projects() {
+    let mut s = state();
+    let items = s.palette_items(&plain_shortcut);
+    let titles: Vec<_> = items.iter().map(|i| i.title.as_str()).collect();
+    // No thread selected: no terminal/diff/archive actions.
+    assert_eq!(
+        &titles[..5],
+        [
+            "New thread",
+            "Add environment…",
+            "Show archived threads",
+            "Switch theme",
+            "Open settings"
+        ]
+    );
+    // Threads newest first: a2 (5) > b1 (3) > r1 (2) > a1 (1).
+    let threads: Vec<_> = items
+        .iter()
+        .filter(|i| i.group == palette::PaletteGroup::Thread)
+        .map(|i| i.title.as_str())
+        .collect();
+    assert_eq!(threads, ["a2", "b1", "r1", "a1"]);
+    let a2 = items.iter().find(|i| i.title == "a2").unwrap();
+    assert_eq!(a2.subtitle, "a · local");
+    assert_eq!(
+        items.last().unwrap().target,
+        palette::PaletteTarget::NewThreadIn(ProjectId::new("r"))
+    );
+
+    s.select(&ThreadId::new("a1"));
+    let titles: Vec<_> = s
+        .palette_items(&plain_shortcut)
+        .into_iter()
+        .map(|i| i.title)
+        .collect();
+    assert!(titles.contains(&"Toggle terminal".to_owned()));
+    assert!(titles.contains(&"Toggle diff panel".to_owned()));
+    assert!(titles.contains(&"Archive thread: a1".to_owned()));
+}
+
+#[test]
+fn archived_threads_sort_last_in_the_palette_and_say_so() {
+    let mut s = state();
+    let mut archived = thread("b1", "b", 4);
+    archived.archived = true;
+    s.apply(Update::ThreadUpserted(archived));
+    let items = s.palette_items(&plain_shortcut);
+    let threads: Vec<_> = items
+        .iter()
+        .filter(|i| i.group == palette::PaletteGroup::Thread)
+        .collect();
+    assert_eq!(threads.last().unwrap().title, "b1");
+    assert_eq!(threads.last().unwrap().subtitle, "Archived · b · local");
+}
+
+#[test]
+fn archiving_the_selected_thread_selects_a_neighbour_and_sends_the_command() {
+    let mut s = state();
+    // Sidebar order (local first): a2, a1, b1, then remote r1.
+    s.select(&ThreadId::new("a2"));
+    assert_eq!(
+        s.archive_thread(&ThreadId::new("a2")),
+        Some(Command::ArchiveThread {
+            thread_id: ThreadId::new("a2")
+        })
+    );
+    assert!(s.thread(&ThreadId::new("a2")).unwrap().archived);
+    assert_eq!(s.selected(), Some(&ThreadId::new("a1")));
+    assert_eq!(
+        s.archive_thread(&ThreadId::new("a2")),
+        None,
+        "already archived"
+    );
+    assert_eq!(s.archive_thread(&ThreadId::new("nope")), None);
+
+    // The last thread falls back to the previous one.
+    s.select(&ThreadId::new("r1"));
+    s.archive_thread(&ThreadId::new("r1"));
+    assert_eq!(s.selected(), Some(&ThreadId::new("b1")));
+}

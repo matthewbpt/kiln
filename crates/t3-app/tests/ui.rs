@@ -443,3 +443,178 @@ fn a_diff_failure_is_shown_and_retry_asks_again(cx: &mut TestAppContext) {
         .count();
     assert_eq!(loads, 2);
 }
+
+#[gpui_kit::test]
+fn the_command_palette_opens_filters_and_runs_a_command(cx: &mut TestAppContext) {
+    let (window, workspace, _) = open(cx);
+    let step = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+        cx.update_window(window.into(), |_, window, cx| f(window, cx))
+            .unwrap();
+    };
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        assert!(!workspace.read(cx).palette_open());
+        window.press("secondary-k", cx);
+        window.render_frame(cx);
+        assert!(workspace.read(cx).palette_open());
+        assert!(window.try_find("command-palette").is_some());
+        // Unfiltered: every action and every thread.
+        let all = workspace.read(cx).palette_titles(cx);
+        assert!(all.contains(&"New thread".to_owned()));
+        assert!(all.contains(&"Port the sidebar to GPUI".to_owned()));
+        window.input("tgl dif", cx);
+    });
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        let titles = workspace.read(cx).palette_titles(cx);
+        assert_eq!(titles[0], "Toggle diff panel", "{titles:?}");
+        assert!(
+            !titles.contains(&"New thread".to_owned()),
+            "filtered: {titles:?}"
+        );
+    });
+    // Enter runs the top hit and closes the palette.
+    step(cx, &|window, cx| window.press("enter", cx));
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        assert!(!workspace.read(cx).palette_open());
+        assert!(workspace.read(cx).diff_open());
+    });
+}
+
+#[gpui_kit::test]
+fn the_palette_selects_threads_with_the_arrow_keys_and_escape_closes_it(cx: &mut TestAppContext) {
+    let (window, workspace, _) = open(cx);
+    let step = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+        cx.update_window(window.into(), |_, window, cx| f(window, cx))
+            .unwrap();
+    };
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        window.press("secondary-k", cx);
+        window.render_frame(cx);
+        window.input("relay", cx);
+    });
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        let titles = workspace.read(cx).palette_titles(cx);
+        assert_eq!(titles[0], "Explain the relay pairing flow");
+        window.press("down", cx);
+        window.press("up", cx);
+        window.press("enter", cx);
+    });
+    cx.update(|cx| {
+        assert_eq!(
+            workspace.read(cx).state().selected(),
+            Some(&ThreadId::new("t-relay"))
+        );
+    });
+    // Escape closes it without running anything.
+    step(cx, &|window, cx| {
+        window.press("secondary-k", cx);
+        window.render_frame(cx);
+        assert!(workspace.read(cx).palette_open());
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(!workspace.read(cx).palette_open());
+    });
+}
+
+#[gpui_kit::test]
+fn the_palette_archives_the_selected_thread(cx: &mut TestAppContext) {
+    let (window, workspace, commands) = open(cx);
+    let step = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+        cx.update_window(window.into(), |_, window, cx| f(window, cx))
+            .unwrap();
+    };
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        window.press("secondary-k", cx);
+        window.render_frame(cx);
+        window.input("archive thread:", cx);
+    });
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        window.press("enter", cx);
+    });
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        assert!(!workspace.read(cx).palette_open());
+    });
+    assert_eq!(
+        commands.borrow().clone(),
+        vec![Command::ArchiveThread {
+            thread_id: ThreadId::new("t-sidebar")
+        }]
+    );
+}
+
+#[gpui_kit::test]
+fn settings_change_the_theme_the_default_model_and_manage_environments(cx: &mut TestAppContext) {
+    use t3_app::model::{EnvironmentId, Preferences, ThemePreference};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ui-preferences.json");
+    let (window, workspace, commands) = open(cx);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        workspace.update(cx, |ws, cx| {
+            ws.set_preferences_file(path.clone(), window, cx)
+        });
+        window.click("open-settings", cx);
+        window.render_frame(cx);
+        assert!(workspace.read(cx).settings_open());
+        assert!(window.try_find("settings").is_some());
+
+        // Theme: persisted and applied.
+        window.click("theme-dark", cx);
+        window.render_frame(cx);
+        assert_eq!(t3_app::theme::preference(cx), ThemePreference::Dark);
+        assert_eq!(
+            gpui_kit::component::Theme::global(cx).mode,
+            gpui_kit::component::ThemeMode::Dark
+        );
+
+        // Remote environments get rename / reconnect / remove; the local one doesn't.
+        assert!(window.try_find("reconnect-env-devbox").is_some());
+        assert!(window.try_find("reconnect-env-local").is_none());
+        window.click("reconnect-env-devbox", cx);
+        window.click("remove-env-devbox", cx);
+    })
+    .unwrap();
+    assert_eq!(
+        commands.borrow().clone(),
+        vec![
+            Command::ReconnectEnvironment {
+                environment_id: EnvironmentId::new("env-devbox")
+            },
+            Command::RemoveEnvironment {
+                environment_id: EnvironmentId::new("env-devbox")
+            },
+        ]
+    );
+    assert_eq!(Preferences::load(&path).theme, ThemePreference::Dark);
+}
+
+#[gpui_kit::test]
+fn the_last_model_pick_is_remembered_per_project_in_the_preferences_file(cx: &mut TestAppContext) {
+    use t3_app::model::{OptionValue, Preferences};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ui-preferences.json");
+    let (window, workspace, _) = open(cx);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        workspace.update(cx, |ws, cx| {
+            ws.set_preferences_file(path.clone(), window, cx)
+        });
+        // An option pick counts as the project's last choice.
+        window.click("option-fastMode", cx);
+    })
+    .unwrap();
+    let prefs = Preferences::load(&path);
+    let last = &prefs.last_models["p-t3r"];
+    assert_eq!(last.model, "claude-opus-5-5");
+    assert_eq!(
+        last.options,
+        vec![("fastMode".to_owned(), OptionValue::Flag(true))]
+    );
+}

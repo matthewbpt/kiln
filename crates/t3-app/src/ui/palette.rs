@@ -1,59 +1,302 @@
-//! Command palette (stub): a modal list of a few commands and recent threads.
-//! Filtering and the full command set land with UI2.
+//! Command palette: fuzzy search over actions, threads and projects.
 
+use std::ops::Range;
+
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Icon, IconName, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{NewThread, Workspace};
+use super::{NewThread, PaletteNext, PalettePrevious, ToggleDiff, ToggleTerminal, Workspace};
+use crate::model::palette::{
+    PaletteAction, PaletteGroup, PaletteItem, PaletteTarget, Ranked, search,
+};
 use crate::theme::ActiveTokens as _;
 
-const RECENT_THREADS: usize = 6;
+const VISIBLE_ROWS: f32 = 9.;
+const ROW_HEIGHT: f32 = 34.;
+
+pub(super) struct PaletteState {
+    input: Entity<InputState>,
+    selected: usize,
+    scroll: ScrollHandle,
+    _subscription: Subscription,
+}
+
+/// `⌘N` on macOS, `Ctrl+N` elsewhere.
+pub(crate) fn shortcut_label(key: &str) -> String {
+    if cfg!(target_os = "macos") {
+        format!("⌘{key}")
+    } else {
+        format!("Ctrl+{key}")
+    }
+}
+
+/// Char indices → merged byte ranges of `text`.
+fn byte_ranges(text: &str, chars: &[usize]) -> Vec<Range<usize>> {
+    let offsets: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    let mut out: Vec<Range<usize>> = Vec::new();
+    for &c in chars {
+        let Some(&start) = offsets.get(c) else {
+            continue;
+        };
+        let end = offsets.get(c + 1).copied().unwrap_or(text.len());
+        match out.last_mut() {
+            Some(last) if last.end == start => last.end = end,
+            _ => out.push(start..end),
+        }
+    }
+    out
+}
 
 impl Workspace {
+    pub fn palette_open(&self) -> bool {
+        self.palette.is_some()
+    }
+
+    pub(super) fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Search threads, projects and commands…")
+        });
+        let subscription = cx.subscribe_in(
+            &input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    if let Some(palette) = &mut this.palette {
+                        palette.selected = 0;
+                    }
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => this.run_selected_palette_item(window, cx),
+                _ => {}
+            },
+        );
+        input.read(cx).focus_handle(cx).focus(window, cx);
+        self.palette = Some(PaletteState {
+            input,
+            selected: 0,
+            scroll: ScrollHandle::new(),
+            _subscription: subscription,
+        });
+        cx.notify();
+    }
+
+    /// Opens the palette with `query` typed in (scripted setups, screenshots).
+    pub fn show_palette(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_palette(window, cx);
+        if let Some(palette) = &self.palette {
+            palette.input.update(cx, |input, cx| {
+                input.set_value(query.to_owned(), window, cx)
+            });
+        }
+    }
+
+    pub(super) fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.take().is_some() {
+            // Hand focus back so shortcuts keep working.
+            self.focus.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn toggle_palette(
+        &mut self,
+        _: &super::ToggleCommandPalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.palette.is_some() {
+            self.close_palette(window, cx);
+        } else {
+            self.open_palette(window, cx);
+        }
+    }
+
+    /// The items and their ranking for the palette's current query.
+    fn palette_results(&self, cx: &App) -> (Vec<PaletteItem>, Vec<Ranked>) {
+        let query = self
+            .palette
+            .as_ref()
+            .map(|p| p.input.read(cx).value().to_string())
+            .unwrap_or_default();
+        let items = self.state.palette_items(&shortcut_label);
+        let ranked = search(&items, &query);
+        (items, ranked)
+    }
+
+    /// Items matching the palette's query, best first (tests, scripted use).
+    pub fn palette_titles(&self, cx: &App) -> Vec<String> {
+        let (items, ranked) = self.palette_results(cx);
+        ranked
+            .iter()
+            .map(|r| items[r.index].title.clone())
+            .collect()
+    }
+
+    pub(super) fn palette_next(&mut self, _: &PaletteNext, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_palette_selection(1, cx);
+    }
+
+    pub(super) fn palette_previous(
+        &mut self,
+        _: &PalettePrevious,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.move_palette_selection(-1, cx);
+    }
+
+    fn move_palette_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let (_, ranked) = self.palette_results(cx);
+        let Some(palette) = &mut self.palette else {
+            return;
+        };
+        if ranked.is_empty() {
+            return;
+        }
+        let last = ranked.len() - 1;
+        palette.selected = (palette.selected as isize + delta).clamp(0, last as isize) as usize;
+        palette.scroll.scroll_to_item(palette.selected);
+        cx.notify();
+    }
+
+    pub(super) fn run_selected_palette_item(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (items, ranked) = self.palette_results(cx);
+        let Some(selected) = self.palette.as_ref().map(|p| p.selected) else {
+            return;
+        };
+        if let Some(ranked) = ranked.get(selected) {
+            let target = items[ranked.index].target.clone();
+            self.run_palette_target(target, window, cx);
+        }
+    }
+
+    pub(super) fn run_palette_target(
+        &mut self,
+        target: PaletteTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_palette(window, cx);
+        match target {
+            PaletteTarget::Thread(id) => self.select_thread(&id, window, cx),
+            PaletteTarget::NewThreadIn(project) => self.new_thread_in(&project, window, cx),
+            PaletteTarget::Action(action) => match action {
+                PaletteAction::NewThread => self.new_thread(&NewThread, window, cx),
+                PaletteAction::ToggleTerminal => self.toggle_terminal(&ToggleTerminal, window, cx),
+                PaletteAction::ToggleDiff => self.toggle_diff(&ToggleDiff, window, cx),
+                PaletteAction::AddEnvironment => self.open_add_environment(window, cx),
+                PaletteAction::ArchiveThread => {
+                    if let Some(id) = self.state.selected().cloned() {
+                        let command = self.state.archive_thread(&id);
+                        self.execute(command);
+                        self.selection_changed(window, cx);
+                    }
+                }
+                PaletteAction::ToggleArchived => {
+                    self.state.toggle_show_archived();
+                    cx.notify();
+                }
+                PaletteAction::SwitchTheme => {
+                    let next = crate::theme::preference(cx).next();
+                    self.set_theme_preference(next, window, cx);
+                }
+                PaletteAction::OpenSettings => self.open_settings(window, cx),
+            },
+        }
+    }
+
     pub(super) fn render_palette(
         &mut self,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let tokens = *cx.tokens();
-        let archived_label = if self.state.show_archived() {
-            "Hide archived threads"
-        } else {
-            "Show archived threads"
-        };
-        let row = |id: SharedString, icon: IconName, label: SharedString| {
-            div()
-                .id(id)
-                .flex()
-                .items_center()
-                .gap_2()
-                .px_3()
-                .h(px(32.))
-                .rounded_md()
-                .text_sm()
-                .cursor_pointer()
-                .hover(|s| s.bg(tokens.accent))
-                .child(Icon::new(icon).small().text_color(tokens.muted_foreground))
-                .child(div().flex_1().truncate().child(label))
-        };
+        let (items, ranked) = self.palette_results(cx);
+        let palette = self.palette.as_ref().expect("palette is open");
+        let selected = palette.selected;
 
-        let mut threads: Vec<_> = self
-            .state
-            .sidebar()
-            .into_iter()
-            .flat_map(|e| e.projects)
-            .flat_map(|p| p.threads)
-            .map(|t| (t.id.clone(), t.title.clone(), t.updated_at))
-            .collect();
-        threads.sort_by_key(|t| std::cmp::Reverse(t.2));
-        threads.truncate(RECENT_THREADS);
+        let rows =
+            ranked.iter().enumerate().map(|(ix, hit)| {
+                let item = &items[hit.index];
+                let is_selected = ix == selected;
+                let target = item.target.clone();
+                let highlights = byte_ranges(&item.title, &hit.title_matches)
+                    .into_iter()
+                    .map(|range| {
+                        (
+                            range,
+                            HighlightStyle {
+                                color: Some(tokens.primary),
+                                font_weight: Some(FontWeight::BOLD),
+                                ..Default::default()
+                            },
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let icon = match item.group {
+                    PaletteGroup::Action => IconName::Asterisk,
+                    PaletteGroup::Thread => IconName::FileText,
+                    PaletteGroup::Project => IconName::Folder,
+                };
+                div()
+                    .id(SharedString::from(format!("palette-row-{ix}")))
+                    .test_support()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .h(px(ROW_HEIGHT))
+                    .rounded_md()
+                    .text_sm()
+                    .cursor_pointer()
+                    .when(is_selected, |d| d.bg(tokens.accent))
+                    .hover(|s| s.bg(tokens.accent))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.run_palette_target(target.clone(), window, cx)
+                    }))
+                    .child(Icon::new(icon).small().text_color(tokens.muted_foreground))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_baseline()
+                            .gap_2()
+                            .child(div().flex_none().max_w(relative(0.7)).truncate().child(
+                                StyledText::new(item.title.clone()).with_highlights(highlights),
+                            ))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(tokens.muted_foreground)
+                                    .child(item.subtitle.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(tokens.muted_foreground)
+                            .child(item.group.label().trim_end_matches('s').to_owned()),
+                    )
+            });
 
         let card = div()
             .id("command-palette")
+            .test_support()
+            .key_context("Palette")
             .flex()
             .flex_col()
-            .w(px(560.))
-            .max_h(px(420.))
+            .w(px(600.))
             .p_2()
             .rounded_xl()
             .border_1()
@@ -61,82 +304,57 @@ impl Workspace {
             .bg(tokens.popover)
             .shadow_lg()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(Input::new(&palette.input).appearance(false).bordered(false))
+            .child(div().h(px(1.)).my_1().bg(tokens.border))
             .child(
                 div()
-                    .px_3()
-                    .py_2()
-                    .mb_1()
-                    .border_b_1()
-                    .border_color(tokens.border)
-                    .text_color(tokens.muted_foreground)
-                    .child("Type a command… (search coming soon)"),
-            )
-            .child(
-                row(
-                    "palette-new-thread".into(),
-                    IconName::Plus,
-                    "New thread".into(),
-                )
-                .on_click(
-                    cx.listener(|this, _, window, cx| this.new_thread(&NewThread, window, cx)),
-                ),
-            )
-            .child(
-                row(
-                    "palette-add-environment".into(),
-                    IconName::Globe,
-                    "Add environment…".into(),
-                )
-                .on_click(cx.listener(|this, _, window, cx| this.open_add_environment(window, cx))),
-            )
-            .child(
-                row(
-                    "palette-archived".into(),
-                    IconName::Inbox,
-                    archived_label.into(),
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.state.toggle_show_archived();
-                    this.palette_open = false;
-                    cx.notify();
-                })),
-            )
-            .child(
-                div()
-                    .px_3()
-                    .pt_3()
-                    .pb_1()
-                    .text_xs()
-                    .text_color(tokens.muted_foreground)
-                    .child("Recent threads"),
-            )
-            .children(threads.into_iter().map(|(id, title, _)| {
-                row(
-                    format!("palette-thread-{}", id.as_str()).into(),
-                    IconName::FileText,
-                    title.into(),
-                )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.palette_open = false;
-                    this.select_thread(&id, window, cx);
-                }))
-            }));
+                    .id("palette-list")
+                    .flex()
+                    .flex_col()
+                    .max_h(px(VISIBLE_ROWS * ROW_HEIGHT))
+                    .overflow_y_scroll()
+                    .track_scroll(&palette.scroll)
+                    .children(rows)
+                    .when(ranked.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .p_4()
+                                .text_sm()
+                                .text_color(tokens.muted_foreground)
+                                .child("No matches"),
+                        )
+                    }),
+            );
 
         div()
             .id("palette-backdrop")
             .absolute()
             .inset_0()
             .flex()
+            .items_start()
             .justify_center()
             .pt(px(96.))
             .bg(black().opacity(0.25))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.palette_open = false;
-                    cx.notify();
-                }),
+                cx.listener(|this, _, window, cx| this.close_palette(window, cx)),
             )
             .child(card)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::byte_ranges;
+
+    #[test]
+    fn matched_chars_become_merged_byte_ranges_even_with_multibyte_text() {
+        assert_eq!(byte_ranges("New thread", &[0, 4, 5]), vec![0..1, 4..6]);
+        // "é" is two bytes; index 1 is the char after it.
+        assert_eq!(byte_ranges("éa", &[0, 1]), vec![0..3]);
+        assert_eq!(
+            byte_ranges("abc", &[7]),
+            Vec::<std::ops::Range<usize>>::new()
+        );
     }
 }

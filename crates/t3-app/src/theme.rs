@@ -5,7 +5,7 @@
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{App, Global, Hsla, Window, WindowAppearance, rgb, rgba};
 
-use crate::model::ThreadStatus;
+use crate::model::{ThemePreference, ThreadStatus};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Appearance {
@@ -215,11 +215,38 @@ pub fn apply(appearance: Appearance, cx: &mut App) {
     });
 }
 
-/// Applies the window's current appearance and re-applies on every change.
+/// The user's theme choice, kept as a global so the system-appearance observer can honor it.
+struct Choice(ThemePreference);
+
+impl Global for Choice {}
+
+pub fn preference(cx: &App) -> ThemePreference {
+    cx.try_global::<Choice>().map_or_default(|c| c.0)
+}
+
+/// Applies a theme choice: a fixed light/dark, or the window's current appearance.
+pub fn set_preference(preference: ThemePreference, window: &Window, cx: &mut App) {
+    cx.set_global(Choice(preference));
+    apply(resolve(preference, window.appearance().into()), cx);
+}
+
+/// The appearance a choice gives when the system is `system`.
+pub fn resolve(preference: ThemePreference, system: Appearance) -> Appearance {
+    match preference {
+        ThemePreference::System => system,
+        ThemePreference::Light => Appearance::Light,
+        ThemePreference::Dark => Appearance::Dark,
+    }
+}
+
+/// Applies the window's current appearance and re-applies on every system change (unless the
+/// user picked a fixed theme).
 pub fn follow_system_appearance(window: &mut Window, cx: &mut App) {
-    apply(window.appearance().into(), cx);
+    apply(resolve(preference(cx), window.appearance().into()), cx);
     window
-        .observe_window_appearance(|window, cx| apply(window.appearance().into(), cx))
+        .observe_window_appearance(|window, cx| {
+            apply(resolve(preference(cx), window.appearance().into()), cx)
+        })
         .detach();
 }
 
@@ -235,6 +262,14 @@ pub fn forced_appearance() -> Option<Appearance> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fixed_choice_overrides_the_system_appearance() {
+        use Appearance::{Dark, Light};
+        assert_eq!(resolve(ThemePreference::System, Dark), Dark);
+        assert_eq!(resolve(ThemePreference::Light, Dark), Light);
+        assert_eq!(resolve(ThemePreference::Dark, Light), Dark);
+    }
 
     #[test]
     fn light_and_dark_differ_and_idle_has_no_dot() {

@@ -20,7 +20,7 @@ pub(super) struct AddEnvironmentDialog {
 
 impl Workspace {
     pub fn open_add_environment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.palette_open = false;
+        self.palette = None;
         let target = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Pairing link, or host (192.168.1.5:3773)")
         });

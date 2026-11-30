@@ -54,8 +54,7 @@ impl Workspace {
                                         let (instance_id, slug) =
                                             (instance_id.clone(), slug.clone());
                                         let _ = entity.update(cx, |this, cx| {
-                                            this.state.select_composer_model(&instance_id, &slug);
-                                            cx.notify();
+                                            this.pick_composer_model(&instance_id, &slug, cx);
                                         });
                                     }),
                             );
@@ -296,8 +295,7 @@ fn render_option_picker(row: OptionRow, entity: WeakEntity<Workspace>) -> AnyEle
                 .on_click(move |_, _, cx| {
                     let id = id.clone();
                     let _ = entity.update(cx, |this, cx| {
-                        this.state.set_composer_option(&id, OptionValue::Flag(!on));
-                        cx.notify();
+                        this.pick_composer_option(&id, OptionValue::Flag(!on), cx);
                     });
                 });
             button.into_any_element()

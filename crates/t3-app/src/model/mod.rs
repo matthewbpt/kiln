@@ -8,6 +8,8 @@
 
 pub mod catalog;
 pub mod diff;
+pub mod palette;
+pub mod prefs;
 pub mod question;
 mod transcript;
 mod types;
@@ -20,6 +22,7 @@ use std::collections::{HashMap, HashSet};
 use chrono::{DateTime, Utc};
 
 pub use catalog::Catalog;
+pub use prefs::{Preferences, ThemePreference};
 pub use transcript::{Transcript, TranscriptChange};
 pub use types::*;
 
@@ -103,6 +106,18 @@ pub enum Command {
     DismissQuestion {
         thread_id: ThreadId,
         request_id: RequestId,
+    },
+    ArchiveThread {
+        thread_id: ThreadId,
+    },
+    /// Rename an environment locally (the server's own name is untouched).
+    RenameEnvironment {
+        environment_id: EnvironmentId,
+        label: String,
+    },
+    /// Retry connecting now.
+    ReconnectEnvironment {
+        environment_id: EnvironmentId,
     },
     /// Fetch a diff; answered by [`Update::DiffLoaded`].
     LoadDiff {
@@ -672,6 +687,18 @@ impl AppState {
             .unwrap_or_else(|| fallback_catalog())
     }
 
+    /// The catalog the settings' default-model picker offers: the local environment's, else any
+    /// environment's, else the built-in list.
+    pub fn settings_catalog(&self) -> &Catalog {
+        let local = self
+            .environments
+            .iter()
+            .filter(|e| e.kind == EnvironmentKind::Local)
+            .chain(self.environments.iter())
+            .find_map(|e| self.catalogs.get(&e.id).filter(|c| !c.is_empty()));
+        local.unwrap_or_else(|| fallback_catalog())
+    }
+
     /// Picks a model from the catalog (resetting its options).
     pub fn select_composer_model(&mut self, instance_id: &str, slug: &str) {
         if let Some(selection) = self.composer_catalog().select_model(instance_id, slug) {
@@ -778,6 +805,128 @@ impl AppState {
         }
         let thread_id = self.selected.clone()?;
         Some(Command::Stop { thread_id })
+    }
+
+    // ---- command palette -------------------------------------------------------------
+
+    /// Everything the palette lists, in default order: actions, then threads (newest first,
+    /// archived last), then "new thread in …" per project.
+    pub fn palette_items(&self, shortcut: &dyn Fn(&str) -> String) -> Vec<palette::PaletteItem> {
+        use palette::{PaletteAction as A, PaletteGroup, PaletteItem, PaletteTarget};
+        let mut items = Vec::new();
+        let has_projects = !self.projects.is_empty();
+        if has_projects {
+            items.push(PaletteItem::action(
+                A::NewThread,
+                "New thread",
+                &shortcut("N"),
+            ));
+        }
+        if self.selected.is_some() {
+            items.push(PaletteItem::action(
+                A::ToggleTerminal,
+                "Toggle terminal",
+                &shortcut("J"),
+            ));
+            items.push(PaletteItem::action(
+                A::ToggleDiff,
+                "Toggle diff panel",
+                &shortcut("D"),
+            ));
+        }
+        items.push(PaletteItem::action(
+            A::AddEnvironment,
+            "Add environment…",
+            "",
+        ));
+        if let Some(thread) = self.selected_thread().filter(|t| !t.archived) {
+            items.push(PaletteItem::action(
+                A::ArchiveThread,
+                &format!("Archive thread: {}", thread.title),
+                "",
+            ));
+        }
+        items.push(PaletteItem::action(
+            A::ToggleArchived,
+            if self.show_archived {
+                "Hide archived threads"
+            } else {
+                "Show archived threads"
+            },
+            "",
+        ));
+        items.push(PaletteItem::action(
+            A::SwitchTheme,
+            "Switch theme",
+            "system → light → dark",
+        ));
+        items.push(PaletteItem::action(
+            A::OpenSettings,
+            "Open settings",
+            &shortcut(","),
+        ));
+
+        let env_label = |project: &Project| {
+            self.environments
+                .iter()
+                .find(|e| e.id == project.environment_id)
+                .map(|e| e.label.clone())
+                .unwrap_or_default()
+        };
+        let mut threads: Vec<&ThreadShell> = self.threads.values().collect();
+        threads.sort_by(|a, b| {
+            a.archived
+                .cmp(&b.archived)
+                .then(b.updated_at.cmp(&a.updated_at))
+                .then(a.id.cmp(&b.id))
+        });
+        for thread in threads {
+            let Some(project) = self.project(&thread.project_id) else {
+                continue;
+            };
+            let mut subtitle = format!("{} · {}", project.name, env_label(project));
+            if thread.archived {
+                subtitle = format!("Archived · {subtitle}");
+            }
+            items.push(PaletteItem {
+                group: PaletteGroup::Thread,
+                title: thread.title.clone(),
+                subtitle,
+                target: PaletteTarget::Thread(thread.id.clone()),
+            });
+        }
+        for project in &self.projects {
+            items.push(PaletteItem {
+                group: PaletteGroup::Project,
+                title: format!("New thread in {}", project.name),
+                subtitle: env_label(project),
+                target: PaletteTarget::NewThreadIn(project.id.clone()),
+            });
+        }
+        items
+    }
+
+    /// Archives a thread (optimistically) and moves the selection to a neighbour.
+    pub fn archive_thread(&mut self, id: &ThreadId) -> Option<Command> {
+        if self.threads.get(id).is_none_or(|t| t.archived) {
+            return None;
+        }
+        let order = self.navigation_order();
+        let at = order.iter().position(|o| o == id);
+        if let Some(thread) = self.threads.get_mut(id) {
+            thread.archived = true;
+        }
+        if self.selected.as_ref() == Some(id) && !self.show_archived {
+            self.selected = at.and_then(|ix| {
+                order
+                    .get(ix + 1)
+                    .or_else(|| ix.checked_sub(1).and_then(|p| order.get(p)))
+                    .cloned()
+            });
+        }
+        Some(Command::ArchiveThread {
+            thread_id: id.clone(),
+        })
     }
 
     // ---- diff panel ------------------------------------------------------------------

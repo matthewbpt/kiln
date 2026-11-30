@@ -509,6 +509,33 @@ impl ClientBackend {
         });
     }
 
+    /// Renames a remote environment (the embedded server's "Local" label is fixed).
+    fn rename_environment(&self, id: &EnvironmentId, label: String) {
+        let label = label.trim().to_owned();
+        if label.is_empty() || self.shared.local_environment_id.as_deref() == Some(id.as_str()) {
+            return;
+        }
+        if let Err(error) = self.shared.registry.rename(id.as_str(), &label) {
+            tracing::warn!("renaming environment: {error}");
+            return;
+        }
+        let known = {
+            let hub = self.shared.hub.lock().unwrap();
+            hub.snapshot
+                .environments
+                .iter()
+                .find(|e| &e.id == id)
+                .cloned()
+        };
+        if let Some(environment) = known {
+            self.shared
+                .broadcast(Update::EnvironmentUpserted(Environment {
+                    label,
+                    ..environment
+                }));
+        }
+    }
+
     fn dispatch(&self, command: Command) {
         if let Command::CreateThread {
             thread_id,
@@ -535,8 +562,12 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::RespondToQuestion { thread_id, .. }
         | Command::DismissQuestion { thread_id, .. }
         | Command::LoadDiff { thread_id, .. }
+        | Command::ArchiveThread { thread_id }
         | Command::CreateThread { thread_id, .. } => thread_id.clone(),
-        Command::AddEnvironment { .. } | Command::RemoveEnvironment { .. } => return,
+        Command::AddEnvironment { .. }
+        | Command::RemoveEnvironment { .. }
+        | Command::RenameEnvironment { .. }
+        | Command::ReconnectEnvironment { .. } => return,
     };
     let Some(client) = shared.environment_of(&thread_id) else {
         shared.report_failure(&thread_id, "Could not send", "environment unavailable");
@@ -588,6 +619,15 @@ impl Backend for ClientBackend {
                     && let Err(error) = self.shared.registry.remove(environment_id.as_str())
                 {
                     tracing::warn!("removing environment: {error}");
+                }
+            }
+            Command::RenameEnvironment {
+                environment_id,
+                label,
+            } => self.rename_environment(&environment_id, label),
+            Command::ReconnectEnvironment { environment_id } => {
+                if let Some(client) = self.shared.registry.get(environment_id.as_str()) {
+                    client.wake();
                 }
             }
             other => self.dispatch(other),
