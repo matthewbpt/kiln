@@ -1,15 +1,22 @@
-//! A small JSON-RPC 2.0 peer over an NDJSON [`Transport`], in the style Codex's app-server and
-//! ACP agents speak it: the `"jsonrpc"` member is never written and is ignored when read.
+//! A small JSON-RPC peer over an NDJSON [`Transport`], shared by the Codex app-server and ACP
+//! adapters. The two differ in one thing: Codex's app-server leaves the `"jsonrpc"` member out
+//! ([`JsonRpcPeer::start`]), ACP agents write `"jsonrpc":"2.0"` on every frame
+//! ([`JsonRpcPeer::start_versioned`]). Either way the member is ignored when read.
 //!
 //! One reader task classifies every inbound frame. Responses resolve the matching
 //! [`JsonRpcPeer::request`] call; requests and notifications from the other side come out of
 //! the [`Inbound`] stream, where requests are answered with [`JsonRpcPeer::respond`]. Because
 //! responses never travel through the `Inbound` stream, a consumer may await a call while it
-//! still has server requests queued.
+//! still has server requests queued. (Inbound requests do queue on a bounded channel, so a
+//! consumer that stops reading it eventually stalls response routing too: a session actor always
+//! keeps reading.)
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
@@ -82,11 +89,23 @@ pub struct JsonRpcPeer {
     core: Arc<Core>,
     outbound: mpsc::Sender<Value>,
     handle: Arc<TransportHandle>,
+    /// Whether outbound frames carry `"jsonrpc":"2.0"`.
+    version_member: bool,
 }
 
 impl JsonRpcPeer {
-    /// Starts the reader task. The returned stream ends when the connection does.
+    /// Starts the reader task for a peer that leaves the `"jsonrpc"` member out (Codex). The
+    /// returned stream ends when the connection does.
     pub fn start(transport: Transport) -> (Self, mpsc::Receiver<Inbound>) {
+        Self::start_with(transport, false)
+    }
+
+    /// Like [`start`](Self::start), for a peer that writes `"jsonrpc":"2.0"` on every frame (ACP).
+    pub fn start_versioned(transport: Transport) -> (Self, mpsc::Receiver<Inbound>) {
+        Self::start_with(transport, true)
+    }
+
+    fn start_with(transport: Transport, version_member: bool) -> (Self, mpsc::Receiver<Inbound>) {
         let (outbound, mut frames, handle) = transport.into_parts();
         let core = Arc::new(Core {
             next_id: AtomicU64::new(1),
@@ -124,6 +143,7 @@ impl JsonRpcPeer {
                 core,
                 outbound,
                 handle: Arc::new(handle),
+                version_member,
             },
             inbound_rx,
         )
@@ -131,8 +151,18 @@ impl JsonRpcPeer {
 
     /// Sends a request and waits for its response. `Value::Null` params are omitted.
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, CallError> {
-        let (_guard, waiter) = self.send_request(method, params).await?;
-        waiter.await.unwrap_or(Err(CallError::Closed))
+        self.send_request(method, params).await?.await
+    }
+
+    /// Sends a request without waiting; the returned [`PendingCall`] resolves with its response.
+    /// Lets an actor keep serving the other side's requests while a long call (`session/prompt`)
+    /// runs. Dropping the call forgets it.
+    pub async fn request_deferred(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<PendingCall, CallError> {
+        self.send_request(method, params).await
     }
 
     /// Like [`request`](Self::request), but gives up after `timeout`; a late answer is dropped.
@@ -142,26 +172,30 @@ impl JsonRpcPeer {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, CallError> {
-        let (_guard, waiter) = self.send_request(method, params).await?;
-        match tokio::time::timeout(timeout, waiter).await {
-            Ok(outcome) => outcome.unwrap_or(Err(CallError::Closed)),
+        let pending = self.send_request(method, params).await?;
+        match tokio::time::timeout(timeout, pending).await {
+            Ok(outcome) => outcome,
             Err(_) => Err(CallError::Timeout),
         }
     }
 
     /// Sends a notification. `Value::Null` params are omitted.
     pub async fn notify(&self, method: &str, params: Value) -> Result<(), CallError> {
-        self.write(message(None, method, params)).await
+        self.write(self.message(None, method, params)).await
     }
 
     /// Answers a server request.
     pub async fn respond(&self, id: Value, result: Value) -> Result<(), CallError> {
-        self.write(json!({"id": id, "result": result})).await
+        self.write(self.envelope([("id", id), ("result", result)]))
+            .await
     }
 
     pub async fn respond_error(&self, id: Value, code: i64, text: &str) -> Result<(), CallError> {
-        self.write(json!({"id": id, "error": {"code": code, "message": text}}))
-            .await
+        self.write(self.envelope([
+            ("id", id),
+            ("error", json!({"code": code, "message": text})),
+        ]))
+        .await
     }
 
     /// Whatever the process said on stderr lately.
@@ -180,11 +214,7 @@ impl JsonRpcPeer {
             .map_err(|_| CallError::Closed)
     }
 
-    async fn send_request(
-        &self,
-        method: &str,
-        params: Value,
-    ) -> Result<(PendingGuard, oneshot::Receiver<Result<Value, CallError>>), CallError> {
+    async fn send_request(&self, method: &str, params: Value) -> Result<PendingCall, CallError> {
         let (tx, rx) = oneshot::channel();
         let id = {
             let mut state = self.core.state.lock().expect("state");
@@ -200,10 +230,63 @@ impl JsonRpcPeer {
             core: self.core.clone(),
             id,
         };
-        if self.write(message(Some(id), method, params)).await.is_err() {
+        if self
+            .write(self.message(Some(id), method, params))
+            .await
+            .is_err()
+        {
             return Err(CallError::Closed);
         }
-        Ok((guard, rx))
+        Ok(PendingCall { _guard: guard, rx })
+    }
+
+    /// A frame with the version member (when this peer writes it) ahead of `members`.
+    fn envelope<const N: usize>(&self, members: [(&str, Value); N]) -> Value {
+        let mut frame = Map::new();
+        if self.version_member {
+            frame.insert("jsonrpc".into(), json!("2.0"));
+        }
+        for (key, value) in members {
+            frame.insert(key.into(), value);
+        }
+        Value::Object(frame)
+    }
+
+    fn message(&self, id: Option<u64>, method: &str, params: Value) -> Value {
+        let mut frame = self.envelope([]);
+        let members = frame.as_object_mut().expect("an object");
+        if let Some(id) = id {
+            members.insert("id".into(), json!(id));
+        }
+        members.insert("method".into(), json!(method));
+        if !params.is_null() {
+            members.insert("params".into(), params);
+        }
+        frame
+    }
+}
+
+/// A request that is on the wire: await it for the response. Dropping it forgets the call, so a
+/// late answer is dropped.
+pub struct PendingCall {
+    _guard: PendingGuard,
+    rx: oneshot::Receiver<Result<Value, CallError>>,
+}
+
+impl PendingCall {
+    /// The response, if it has already arrived (without waiting for it).
+    pub fn try_response(&mut self) -> Option<Result<Value, CallError>> {
+        self.rx.try_recv().ok()
+    }
+}
+
+impl Future for PendingCall {
+    type Output = Result<Value, CallError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.rx)
+            .poll(cx)
+            .map(|outcome| outcome.unwrap_or(Err(CallError::Closed)))
     }
 }
 
@@ -221,18 +304,6 @@ impl Drop for PendingGuard {
             .pending
             .remove(&self.id);
     }
-}
-
-fn message(id: Option<u64>, method: &str, params: Value) -> Value {
-    let mut frame = Map::new();
-    if let Some(id) = id {
-        frame.insert("id".into(), json!(id));
-    }
-    frame.insert("method".into(), json!(method));
-    if !params.is_null() {
-        frame.insert("params".into(), params);
-    }
-    Value::Object(frame)
 }
 
 enum Frame {
