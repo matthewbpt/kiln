@@ -261,6 +261,20 @@ pub fn ws_schema_validator(def: &str) -> jsonschema::Validator {
     jsonschema::validator_for(&schema).unwrap()
 }
 
+pub fn http_schema_validator(def: &str) -> jsonschema::Validator {
+    let path = format!(
+        "{}/../../docs/reference/schemas/http-api.schema.json",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let doc: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let schema = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$defs": doc["definitions"],
+        "$ref": format!("#/$defs/{def}"),
+    });
+    jsonschema::validator_for(&schema).unwrap()
+}
+
 pub fn fixture(path: &str) -> Value {
     let path = format!(
         "{}/../../docs/reference/fixtures/{path}",

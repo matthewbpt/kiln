@@ -50,15 +50,15 @@ pub(crate) fn router(server: Arc<ServerState>, registry: Registry) -> Router {
         .route("/api/auth/websocket-ticket", post(websocket_ticket_legacy))
         .route("/api/auth/websocket-ticket/{use}", post(websocket_ticket))
         .route("/api/auth/pairing-token", post(pairing_token))
-        .route("/api/orchestration/shell", get(not_implemented))
-        .route("/api/orchestration/threads/{id}", get(not_implemented))
+        .route("/api/orchestration/shell", get(orchestration_shell))
+        .route("/api/orchestration/threads/{id}", get(orchestration_thread))
         .route(
             "/api/orchestration/threads/{id}/bounded",
-            get(not_implemented),
+            get(orchestration_thread_bounded),
         )
         .route(
             "/api/orchestration/threads/{id}/history",
-            get(not_implemented),
+            get(orchestration_thread_history),
         )
         .route(
             "/api/orchestration/threads/{id}/transcript",
@@ -342,7 +342,136 @@ async fn pairing_token(
     })
 }
 
-/// Snapshot routes are not implemented yet. A 501 without a `_tag` body makes clients fall back
+/// The checks every `/api/orchestration/*` route makes: a session with `orchestration:read` that
+/// speaks protocol 2.
+fn orchestration_guard(state: &AppState, headers: &HeaderMap) -> Result<(), HttpError> {
+    let session = authenticate(state, headers)?;
+    if !session.has_scope(AuthScope::OrchestrationRead) {
+        return Err(
+            EnvironmentHttpError::scope_required(AuthScope::OrchestrationRead, trace_id()).into(),
+        );
+    }
+    let version = ORCHESTRATION_PROTOCOL_VERSION.to_string();
+    let spoken = headers
+        .get(ORCHESTRATION_PROTOCOL_HEADER)
+        .and_then(|v| v.to_str().ok());
+    if spoken != Some(version.as_str()) {
+        return Err(EnvironmentHttpError::BadRequest {
+            message: format!("{ORCHESTRATION_PROTOCOL_HEADER} must be {version}."),
+        }
+        .into());
+    }
+    Ok(())
+}
+
+fn orchestration_failure(reason: &str, error: impl std::fmt::Display) -> HttpError {
+    tracing::warn!(reason, %error, "orchestration snapshot failed");
+    EnvironmentHttpError::internal(reason, trace_id()).into()
+}
+
+fn json_or(result: Result<serde_json::Value, HttpError>) -> Response {
+    no_store(match result {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => error.into_response(),
+    })
+}
+
+async fn orchestration_shell(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    json_or(
+        async {
+            orchestration_guard(&state, &headers)?;
+            let snapshot = state
+                .server
+                .orchestrator
+                .blocking(|store| store.shell_snapshot())
+                .await
+                .map_err(|e| orchestration_failure("orchestration_snapshot_failed", e))?;
+            serde_json::to_value(snapshot)
+                .map_err(|e| orchestration_failure("orchestration_snapshot_failed", e))
+        }
+        .await,
+    )
+}
+
+/// A thread's projection with the sequence it is consistent with; missing threads are the
+/// structured 404 clients read as "thread missing".
+async fn thread_snapshot_json(
+    state: &AppState,
+    thread_id: &str,
+    reason: &str,
+) -> Result<serde_json::Value, HttpError> {
+    let id = t3_protocol::ids::ThreadId::new(thread_id);
+    let (head, projection) = state
+        .server
+        .orchestrator
+        .blocking(move |store| store.thread_snapshot(&id))
+        .await
+        .map_err(|e| orchestration_failure(reason, e))?;
+    let projection = projection.ok_or_else(|| EnvironmentHttpError::ResourceNotFound {
+        code: "not_found".into(),
+        reason: "thread_not_found".into(),
+        trace_id: trace_id(),
+    })?;
+    Ok(serde_json::json!({"snapshotSequence": head, "projection": projection}))
+}
+
+async fn orchestration_thread(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    json_or(
+        async {
+            orchestration_guard(&state, &headers)?;
+            thread_snapshot_json(&state, &id, "orchestration_thread_snapshot_failed").await
+        }
+        .await,
+    )
+}
+
+/// Whole projections stand in for bounded windows: nothing older is left to page in.
+async fn orchestration_thread_bounded(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    json_or(
+        async {
+            orchestration_guard(&state, &headers)?;
+            let mut snapshot =
+                thread_snapshot_json(&state, &id, "orchestration_thread_bounded_snapshot_failed")
+                    .await?;
+            snapshot["historyCursor"] = serde_json::Value::Null;
+            snapshot["hasMoreHistory"] = false.into();
+            snapshot["latestLocalTurnOrdinal"] = serde_json::Value::Null;
+            Ok(snapshot)
+        }
+        .await,
+    )
+}
+
+async fn orchestration_thread_history(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    json_or(
+        async {
+            orchestration_guard(&state, &headers)?;
+            let snapshot =
+                thread_snapshot_json(&state, &id, "orchestration_thread_history_failed").await?;
+            Ok(serde_json::json!({
+                "snapshotSequence": snapshot["snapshotSequence"],
+                "items": [],
+                "nextCursor": null,
+                "hasMoreHistory": false,
+            }))
+        }
+        .await,
+    )
+}
+
+/// Snapshot routes not implemented yet (the transcript export). A 501 without a `_tag` body makes clients fall back
 /// to the socket snapshot (`docs/reference/protocol.md` §7).
 async fn not_implemented() -> StatusCode {
     StatusCode::NOT_IMPLEMENTED
