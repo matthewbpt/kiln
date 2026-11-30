@@ -65,7 +65,7 @@ impl History {
         if self.line_breaks > self.max_lines {
             // Drop whole lines, so the window starts after a line break.
             let excess = self.line_breaks - self.max_lines;
-            for (position, _) in self.text.match_indices('\n').nth(excess - 1) {
+            if let Some((position, _)) = self.text.match_indices('\n').nth(excess - 1) {
                 start = position + 1;
             }
         }

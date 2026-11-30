@@ -2,7 +2,7 @@
 //! the 20 s heartbeat and `frameParts` splitting. See `docs/reference/protocol.md` §2.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -63,6 +63,7 @@ struct InFlight {
 type InFlightMap = Arc<Mutex<HashMap<RequestId, InFlight>>>;
 
 static NEXT_FIBER_ID: AtomicI64 = AtomicI64::new(1);
+static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Serves RPC on `socket` until it closes or the session expires.
 pub(crate) async fn run(
@@ -77,6 +78,7 @@ pub(crate) async fn run(
     let writer = tokio::spawn(write_loop(sink, out_rx, options.clone()));
     let in_flight: InFlightMap = Arc::default();
     let finished = Arc::new(Notify::new());
+    let connection_id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
     let mut ended = false;
 
     let expires_in = (session.expires_at - chrono::Utc::now())
@@ -130,7 +132,8 @@ pub(crate) async fn run(
         for message in messages {
             match message {
                 ClientMessage::Request(request) if !ended => {
-                    start_request(request, &registry, &session, &in_flight, &out, &finished).await;
+                    start_request(request, &registry, &session, connection_id, &in_flight, &out, &finished)
+                        .await;
                 }
                 ClientMessage::Request(_) => {}
                 ClientMessage::Ack { request_id } => {
@@ -186,6 +189,7 @@ async fn start_request(
     request: Request,
     registry: &Registry,
     session: &Arc<Session>,
+    connection_id: u64,
     in_flight: &InFlightMap,
     out: &mpsc::Sender<Outgoing>,
     finished: &Arc<Notify>,
@@ -231,6 +235,7 @@ async fn start_request(
 
     let invocation = prepared(RpcContext {
         session: session.clone(),
+        connection_id,
     });
     let credit = matches!(invocation, Invocation::Stream(_))
         .then(|| Arc::new(Semaphore::new(STREAM_CREDIT)));

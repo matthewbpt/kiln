@@ -104,6 +104,7 @@ pub(crate) struct ServerState {
     pub heartbeat_interval: Duration,
     pub shutdown: watch::Receiver<bool>,
     pub orchestrator: Orchestrator,
+    pub terminals: terminal::TerminalManager,
 }
 
 /// A server that has loaded its home directory but is not listening yet.
@@ -154,6 +155,7 @@ impl App {
             heartbeat_interval: options.heartbeat_interval,
             shutdown: shutdown_rx,
             orchestrator,
+            terminals: terminal::TerminalManager::new(terminal::ManagerOptions::default()),
         };
         Ok(App {
             state: Arc::new(state),
@@ -178,6 +180,7 @@ impl App {
         let mut registry = Registry::default();
         methods::register(&mut registry, self.state.clone());
         orchestration_rpc::register(&mut registry, &self.state.orchestrator);
+        terminal::register(&mut registry, &self.state.terminals);
         registry
     }
 
@@ -247,6 +250,7 @@ impl App {
             task,
             workers,
             orchestrator,
+            terminals: self.state.terminals.clone(),
         })
     }
 }
@@ -257,6 +261,7 @@ pub struct RunningServer {
     task: tokio::task::JoinHandle<()>,
     workers: Vec<tokio::task::JoinHandle<()>>,
     orchestrator: Orchestrator,
+    terminals: terminal::TerminalManager,
 }
 
 impl RunningServer {
@@ -271,6 +276,7 @@ impl RunningServer {
         for worker in self.workers {
             let _ = worker.await;
         }
+        self.terminals.shutdown();
         for session in self.orchestrator.inner.sessions.drain() {
             session.close().await;
         }
