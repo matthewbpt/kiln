@@ -3,6 +3,7 @@
 //! worktrees. Outputs follow upstream's `outputSchema`s (`t3-mcp`'s `definitions.json`).
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -14,19 +15,36 @@ use t3_mcp::{
 use t3_protocol::ids::NodeId;
 use t3_protocol::ids::{ProjectId, ThreadId, encode_part};
 use t3_protocol::orchestration::{
-    Actor, Command, CreationSource, ModelSelection, RunStatus, ThreadProjection, ThreadShell,
-    WorkspaceStrategy,
+    Actor, Command, CreationSource, ItemStatus, ModelSelection, RunStatus, Subagent,
+    ThreadProjection, ThreadShell, WorkspaceStrategy,
 };
 
 use crate::orchestrator::{LaunchInput, Orchestrator};
+use crate::peer::RemoteDelegation;
 
 pub(crate) struct OrchestratorApi {
     orchestrator: Orchestrator,
+    /// Tasks for linked environments; without it such a task is refused.
+    remote: Option<Arc<RemoteDelegation>>,
 }
 
 impl OrchestratorApi {
     pub fn new(orchestrator: Orchestrator) -> Self {
-        OrchestratorApi { orchestrator }
+        OrchestratorApi {
+            orchestrator,
+            remote: None,
+        }
+    }
+
+    pub fn with_remote(mut self, remote: Arc<RemoteDelegation>) -> Self {
+        self.remote = Some(remote);
+        self
+    }
+
+    fn remote(&self) -> Result<&Arc<RemoteDelegation>, McpFailure> {
+        self.remote.as_ref().ok_or_else(|| {
+            McpFailure::capability_denied(t3_mcp::forward::LINKED_ENVIRONMENTS_OFF)
+        })
     }
 
     fn link(&self, thread_id: &str, title: &str) -> String {
@@ -128,6 +146,10 @@ impl OrchestratorApi {
             .iter()
             .find(|t| &t.id == task_id)
             .ok_or_else(not_found)?;
+        if let Some(remote) = t3_domain::RemoteTaskChild::of(task) {
+            let link = self.link(remote.thread_id.as_str(), remote_title(task, &remote));
+            return Ok(crate::peer::remote_task_json(task, &remote, &link));
+        }
         let child_id = task.child_thread_id.clone().ok_or_else(not_found)?;
         let child = self.projection(&child_id).await?;
         let snapshot = t3_domain::task_snapshot(&parent, &child, task_id).ok_or_else(not_found)?;
@@ -204,6 +226,23 @@ impl OrchestratorApi {
             tracing::debug!(%error, "task result not acknowledged");
         }
     }
+}
+
+/// The title a remote task's thread was launched with.
+fn remote_title<'a>(task: &'a Subagent, remote: &'a t3_domain::RemoteTaskChild) -> &'a str {
+    remote
+        .title
+        .as_deref()
+        .or(task.title.as_deref())
+        .unwrap_or("Remote task")
+}
+
+/// A status as it reads on the wire.
+pub(crate) fn status_name(status: ItemStatus) -> String {
+    serde_json::to_value(status)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
 }
 
 fn failure(error: impl std::fmt::Display) -> McpFailure {
@@ -625,6 +664,7 @@ impl T3Api for OrchestratorApi {
             }),
             // Work a peer link starts here stays within that link.
             link_origin: caller.link_origin(),
+            delegated_from: input.delegated_from.clone(),
         };
         let outcome = self
             .orchestrator
@@ -930,6 +970,17 @@ impl T3Api for OrchestratorApi {
             )
         })?;
         let target = request.target.clone().unwrap_or_default();
+        if let Some(environment) = target
+            .environment_id
+            .as_deref()
+            .filter(|environment| *environment != self.orchestrator.environment_id())
+        {
+            let task_id = self
+                .remote()?
+                .delegate(caller, &request, &parent, &run.id, &node, environment)
+                .await?;
+            return self.read_task(&thread.thread_id, &task_id, false).await;
+        }
         let instance = target
             .provider_instance_id
             .clone()
@@ -1077,6 +1128,12 @@ impl T3Api for OrchestratorApi {
             "completed" | "failed" | "cancelled" | "interrupted"
         ) {
             return Ok(json!({"taskId": input.task_id, "status": status}));
+        }
+        if task.remote_child.is_some() {
+            self.remote()?
+                .cancel(caller, &parent, task, input.reason.clone())
+                .await?;
+            return Ok(json!({"taskId": input.task_id, "status": "cancel_requested"}));
         }
         let dispose: Command = serde_json::from_value(json!({
             "type": "delegated_task.completion-delivery.dispose",

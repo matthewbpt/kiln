@@ -9,6 +9,7 @@
 mod ingest_map;
 mod launch;
 mod projects;
+mod remote;
 mod streams;
 
 pub(crate) use ingest_map::{EventMapper, failure};

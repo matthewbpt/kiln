@@ -470,7 +470,7 @@ impl Tool {
             }
             ToolId::ThreadSend => api.thread_send(caller, parse(arguments)?).await,
             ToolId::DelegateTask => {
-                return delegate::delegate_task(api, caller, parse(arguments)?).await;
+                return delegate::delegate_task(api, forwarder, caller, parse(arguments)?).await;
             }
             ToolId::TaskStatus => api.task_status(caller, parse(arguments)?).await,
             ToolId::TaskCancel => api.task_cancel(caller, parse(arguments)?).await,

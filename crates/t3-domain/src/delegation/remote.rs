@@ -6,7 +6,9 @@
 //! [`remote_complete`], which wakes the parent exactly as a finished child does.
 
 use serde::{Deserialize, Serialize};
-use t3_protocol::ids::{self, CommandId, EnvironmentId, NodeId, RunId, ThreadId};
+use t3_protocol::ids::{
+    self, CommandId, EnvironmentId, NodeId, ProviderDriverKind, RunId, ThreadId,
+};
 use t3_protocol::orchestration::{
     Actor, CompletionDeliveryState, CompletionWake, EventBody, ExecutionNode, ItemStatus,
     ModelSelection, NodeKind, NodeStatus, Subagent, SubagentItem, SubagentOrigin,
@@ -52,6 +54,8 @@ pub struct RemoteTaskRequest {
     pub parent_node_id: NodeId,
     pub task: String,
     pub title: Option<String>,
+    /// The driver the task is labelled with here (`remote`): it runs in another environment.
+    pub driver: ProviderDriverKind,
     pub model_selection: ModelSelection,
     pub remote_child: RemoteTaskChild,
     pub completion_wake: Option<CompletionWake>,
@@ -105,7 +109,7 @@ pub fn remote_request(
         parent_node_id: request.parent_node_id.clone(),
         origin: SubagentOrigin::AppOwned,
         created_by: Actor::Agent,
-        driver: caps.driver.clone(),
+        driver: request.driver.clone(),
         provider_instance_id: selection.instance_id.clone(),
         provider_thread_id: None,
         child_thread_id: None,
@@ -157,7 +161,7 @@ pub fn remote_request(
         provider_instance_id: Some(selection.instance_id.clone()),
         ..Meta::run(&run)
             .node(task_node_id.clone())
-            .driver(caps.driver.clone())
+            .driver(request.driver.clone())
     };
     let provider_turn = parent
         .provider_turns
@@ -174,7 +178,7 @@ pub fn remote_request(
         TurnItemBody::Subagent(SubagentItem {
             subagent_id: task_node_id.clone(),
             origin: SubagentOrigin::AppOwned,
-            driver: caps.driver.clone(),
+            driver: request.driver.clone(),
             provider_instance_id: selection.instance_id.clone(),
             child_thread_id: None,
             remote_child: Some(remote_value),

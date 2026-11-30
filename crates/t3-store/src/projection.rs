@@ -571,6 +571,27 @@ impl Store {
         })
     }
 
+    /// Delegated tasks that run in a linked environment and have no result yet, with the thread
+    /// they belong to: what a restarted server must follow again.
+    pub fn open_remote_tasks(&self) -> Result<Vec<(ThreadId, t3_protocol::orchestration::Subagent)>> {
+        self.read(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT thread_id, payload_json FROM projection_subagents
+                 WHERE json_extract(payload_json, '$.remoteChild') IS NOT NULL
+                   AND json_extract(payload_json, '$.result') IS NULL
+                 ORDER BY thread_id, id",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                let thread: String = row.get(0)?;
+                let json: String = row.get(1)?;
+                out.push((ThreadId::new(thread), serde_json::from_str(&json)?));
+            }
+            Ok(out)
+        })
+    }
+
     /// A live (not deleted) project.
     pub fn project(&self, project_id: &ProjectId) -> Result<Option<ProjectShell>> {
         self.read(|conn| {

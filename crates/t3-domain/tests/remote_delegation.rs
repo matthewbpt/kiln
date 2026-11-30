@@ -33,6 +33,7 @@ fn request(h: &Harness, wake: CompletionWake) -> RemoteTaskRequest {
         parent_node_id: ids::root_node(&run),
         task: "look at the other machine".into(),
         title: Some("Remote look".into()),
+        driver: "remote".into(),
         model_selection: h.projection().thread.model_selection.clone(),
         remote_child: RemoteTaskChild {
             environment_id: "env-b".into(),
@@ -85,6 +86,7 @@ fn a_remote_task_is_recorded_without_a_child_thread() {
     let task = &h.projection().subagents[0];
     assert_eq!(task.id, ids::delegated_task_node(&CommandId::from(COMMAND)));
     assert_eq!(task.child_thread_id, None);
+    assert_eq!(task.driver.as_str(), "remote");
     assert_eq!(task.status, ItemStatus::Running);
     assert_eq!(task.completion_wake, Some(CompletionWake::Always));
     let child = RemoteTaskChild::of(task).unwrap();

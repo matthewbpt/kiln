@@ -6,6 +6,7 @@
 use std::time::Duration;
 
 pub mod fake_provider;
+pub mod peers;
 pub mod rpc;
 
 use futures::{SinkExt, StreamExt};

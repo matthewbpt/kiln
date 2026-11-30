@@ -230,7 +230,10 @@ impl App {
             .mcp_endpoint
             .set(t3_mcp::mcp_endpoint(addr));
         let mcp = t3_mcp::McpServer::new(
-            std::sync::Arc::new(crate::mcp_api::OrchestratorApi::new(orchestrator.clone())),
+            std::sync::Arc::new(
+                crate::mcp_api::OrchestratorApi::new(orchestrator.clone())
+                    .with_remote(self.peer.remote_delegation()),
+            ),
             orchestrator.mcp_tokens().clone(),
         );
         let mcp = self.peer.attach(mcp);
@@ -259,6 +262,8 @@ impl App {
             self.options.effect_workers.max(1),
         );
         orchestrator.wake_effects();
+        // Tasks that were waiting on another environment when the last run stopped.
+        self.peer.remote_delegation().resume().await;
         let probe = orchestrator.clone();
         let cwd = PathBuf::from(&self.state.cwd);
         tokio::spawn(async move { probe.inner.providers.probe_models(cwd).await });

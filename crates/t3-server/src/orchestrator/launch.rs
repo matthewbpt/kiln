@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use t3_protocol::ids::ThreadId;
 use t3_protocol::orchestration::{
-    Actor, ChatAttachment, Command, CreationSource, InteractionMode, LinkOrigin, ModelSelection,
-    RuntimeMode, ThreadProjection, WorkspaceStrategy,
+    Actor, ChatAttachment, Command, CreationSource, InteractionMode, LinkOrigin, LinkedThread,
+    ModelSelection, RuntimeMode, ThreadProjection, WorkspaceStrategy,
 };
 use t3_store::{AggregateKind, CommandReceipt};
 
@@ -36,6 +36,10 @@ pub struct LaunchInput {
     /// The peer link that started this thread, stamped once and never changed.
     #[serde(default)]
     pub link_origin: Option<LinkOrigin>,
+    /// The thread in a linked environment that delegated this one. Honoured only with
+    /// `link_origin`, so a client cannot claim a remote parent.
+    #[serde(default)]
+    pub delegated_from: Option<LinkedThread>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -137,6 +141,7 @@ impl Orchestrator {
             "branch": branch,
             "worktreePath": worktree_path,
             "linkOrigin": input.link_origin,
+            "delegatedFrom": input.delegated_from,
         }))
         .map_err(|e| fail(e.to_string()))?;
         let mut sequence = self

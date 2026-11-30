@@ -1,0 +1,82 @@
+//! `delegate_task` to a linked environment: A's agent hands a task to B; B runs it as a thread of
+//! its own, and A's task follows it and wakes the parent with the result, as a local child does.
+
+mod support;
+
+use serde_json::json;
+use support::fake_provider::*;
+use support::peers::*;
+use t3_protocol::peer::McpClientAccess;
+
+fn running(projection: &serde_json::Value) -> bool {
+    projection["runs"][0]["status"] == "running"
+}
+
+#[tokio::test]
+async fn a_task_delegated_to_a_linked_environment_runs_there_and_wakes_the_parent_with_its_result()
+{
+    let mut a = Env::start("project-a").await;
+    let mut b = Env::start("project-b").await;
+    let b_env = link(&mut a, &b, McpClientAccess::Auto).await["environmentId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    a.fake.script(|ctx| hold_at(ctx, "parent", "parent done"));
+    let (mut agent, parent) = a.agent_thread("project-a", "full-access").await;
+    a.until(&parent, running).await;
+
+    b.fake.script(|ctx| reply(ctx, "remote result"));
+    let task = agent
+        .tool(
+            "delegate_task",
+            json!({"task": "do the remote work", "title": "Remote work", "mode": "async",
+                   "target": {"environmentId": b_env, "projectId": "project-b"}}),
+        )
+        .await
+        .expect("delegate");
+    assert_eq!(task["childThreadId"], json!(null));
+    assert_eq!(task["remoteChild"]["environmentId"], b_env);
+    let remote = task["remoteChild"]["threadId"].as_str().unwrap().to_owned();
+    assert!(
+        task["status"]
+            .as_str()
+            .is_some_and(|s| ["starting", "running"].contains(&s)),
+        "{task}"
+    );
+
+    // B runs it as a thread of its own that names its remote parent, within the link.
+    let thread = b.thread(&remote).await;
+    assert_eq!(thread["delegatedFrom"]["threadId"], parent);
+    assert_eq!(thread["delegatedFrom"]["title"], "Agent");
+    assert_eq!(thread["linkOrigin"]["access"], "auto");
+    assert_eq!(thread["title"], "Remote work");
+    b.until(&remote, |p| p["runs"][0]["status"] == "completed")
+        .await;
+    assert_eq!(b.fake.turns()[0].text, "do the remote work");
+
+    // The parent records the task, with no child thread here.
+    let projection = a.projection(&parent).await;
+    assert_eq!(projection["subagents"][0]["remoteChild"]["threadId"], remote);
+
+    // The result lands on the task while the parent is still busy ...
+    a.until(&parent, |p| {
+        p["subagents"][0]["result"] == "remote result"
+    })
+    .await;
+    // ... and wakes the parent when its own turn ends.
+    a.fake.script(|ctx| reply(ctx, "noted"));
+    a.fake.release("parent");
+    a.until(&parent, |p| p["runs"][1]["status"] == "completed")
+        .await;
+    let wake = a.fake.turns().last().unwrap().text.clone();
+    assert!(wake.contains("remote result") && wake.contains("Delegated task"), "{wake}");
+
+    // Reading the finished task reports it as a local child's would.
+    let status = agent
+        .tool("task_status", json!({"taskId": task["taskId"]}))
+        .await
+        .unwrap();
+    assert_eq!(status["status"], "completed");
+    assert_eq!(status["summary"], "remote result");
+    assert_eq!(status["remoteChild"]["threadId"], remote);
+}
