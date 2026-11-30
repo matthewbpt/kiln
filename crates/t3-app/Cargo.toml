@@ -27,7 +27,6 @@ qrcode.workspace = true
 serde.workspace = true
 url.workspace = true
 reqwest.workspace = true
-futures.workspace = true
 
 # gpui-kit only forwards `x11` on Linux. Enable Wayland on the platform crate
 # directly (feature unification turns it on for the whole graph).

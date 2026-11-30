@@ -7747,7 +7747,6 @@ dependencies = [
  "anyhow",
  "async-channel",
  "chrono",
- "futures",
  "gpui-kit",
  "gpui-pre-platform",
  "if-addrs",

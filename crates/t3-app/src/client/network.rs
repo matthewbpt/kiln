@@ -4,7 +4,6 @@
 
 use std::sync::Arc;
 
-use chrono::Utc;
 use t3_client::access::AccessState;
 use t3_client::environment::{AccessSubscription, EnvironmentClient};
 use t3_protocol::auth::{
@@ -217,14 +216,4 @@ async fn watch_network(shared: Arc<Shared>, host: Arc<ServerControl>) {
             } => if !alive { return },
         }
     }
-}
-
-/// The pairing link's address, for the UI to preselect: the first that is not this machine's.
-pub fn link_base(access: &NetworkAccess) -> Option<String> {
-    access.default_address().map(|a| a.url.clone())
-}
-
-/// When the pairing was made, for a "valid for N minutes" line.
-pub fn minutes_left(pairing: &CreatedPairing) -> i64 {
-    (pairing.expires_at - Utc::now()).num_minutes().max(0)
 }

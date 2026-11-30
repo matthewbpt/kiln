@@ -174,6 +174,55 @@ async fn revoking_a_device_closes_its_socket_and_ends_its_token() {
 }
 
 #[tokio::test]
+async fn a_device_cannot_revoke_its_own_session() {
+    let harness = Harness::start().await;
+    let mut rpc = harness.rpc().await;
+    let stream = rpc.subscribe("subscribeAuthAccess", json!({})).await;
+    let snapshot = rpc.next(stream).await;
+    let own = sessions(&snapshot)[0]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // A second device asks to revoke the very session it asks with.
+    let token = harness.exchange(&harness.pair(None)).await;
+    let state: Value = harness
+        .http
+        .get(harness.url("/api/auth/session"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let me = state["sessionId"].as_str().unwrap();
+    assert_ne!(me, own);
+    let (status, body) = post(
+        &harness,
+        &token,
+        "/api/auth/clients/revoke",
+        json!({"sessionId": me}),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["_tag"], "EnvironmentOperationForbiddenError");
+    assert_eq!(body["code"], "operation_forbidden");
+    assert_eq!(body["reason"], "current_session_revoke_not_allowed");
+    // Still alive.
+    let state: Value = harness
+        .http
+        .get(harness.url("/api/auth/session"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(state["authenticated"], true);
+}
+
+#[tokio::test]
 async fn revoke_others_keeps_the_asking_device() {
     let harness = Harness::start().await;
     let admin = harness.exchange(&harness.pair(None)).await;

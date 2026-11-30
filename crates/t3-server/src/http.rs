@@ -405,8 +405,16 @@ async fn revoke_client(
 ) -> Response {
     no_store(
         match (|| -> Result<AuthRevokeResult, HttpError> {
-            access_writer(&state, &headers)?;
+            let session = access_writer(&state, &headers)?;
             let input: AuthRevokeClientSessionInput = json_body(&body)?;
+            // As T3: a client cannot end the session it is asking with.
+            if input.session_id == session.id {
+                return Err(EnvironmentHttpError::operation_forbidden(
+                    "current_session_revoke_not_allowed",
+                    trace_id(),
+                )
+                .into());
+            }
             let revoked = state
                 .server
                 .auth_store
@@ -650,6 +658,8 @@ async fn websocket(
         )
             .into_response();
     }
+    // Before authenticating: a revocation between the two must still close this socket.
+    let revoked = state.server.connections.subscribe_revocations();
     let session = match params
         .get("wsTicket")
         .map(|t| t.trim())
@@ -677,7 +687,6 @@ async fn websocket(
     let shutdown = state.server.shutdown.clone();
     state.server.auth_store.record_connection(&session.id);
     let connected = state.server.connections.connect(&session.id);
-    let revoked = state.server.connections.subscribe_revocations();
     upgrade
         .max_message_size(MAX_FRAME_BYTES)
         .on_upgrade(move |socket| async move {

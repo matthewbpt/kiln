@@ -103,7 +103,10 @@ pub(crate) async fn run(
                 loop {
                     match revoked.recv().await {
                         Ok(id) if id == session.id => break,
-                        Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Ok(_) => {}
+                        // Missed news: it may have been this session's. Closing is safe, the
+                        // client reconnects and a revoked session is refused then.
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => break,
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                             std::future::pending::<()>().await;
                         }

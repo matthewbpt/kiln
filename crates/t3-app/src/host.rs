@@ -67,8 +67,9 @@ pub struct ServerControl {
 }
 
 impl ServerControl {
-    /// Settles where the server runs and starts it if it is ours to start. Never fails: a server
-    /// that could not start is reported as [`Hosting::Stopped`] with the reason.
+    /// Settles where the server runs and starts it if it is ours to start. Fails only when the home
+    /// cannot be opened; a server that could not start is reported as [`Hosting::Stopped`] with the
+    /// reason.
     pub async fn start(options: HostOptions) -> anyhow::Result<Arc<ServerControl>> {
         std::fs::create_dir_all(&options.home)
             .with_context(|| format!("creating {}", options.home.display()))?;

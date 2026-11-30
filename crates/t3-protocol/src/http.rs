@@ -43,6 +43,16 @@ pub enum EnvironmentHttpError {
         required_permission: Option<AuthScope>,
         trace_id: String,
     },
+    /// 403, `code: "operation_forbidden"`, `reason: current_session_revoke_not_allowed`.
+    #[serde(
+        rename = "EnvironmentOperationForbiddenError",
+        rename_all = "camelCase"
+    )]
+    OperationForbidden {
+        code: String,
+        reason: String,
+        trace_id: String,
+    },
     /// 404, `code: "not_found"`.
     #[serde(rename = "EnvironmentResourceNotFoundError", rename_all = "camelCase")]
     ResourceNotFound {
@@ -93,6 +103,15 @@ impl EnvironmentHttpError {
         }
     }
 
+    /// A refused operation (`current_session_revoke_not_allowed`).
+    pub fn operation_forbidden(reason: &str, trace_id: impl Into<String>) -> Self {
+        EnvironmentHttpError::OperationForbidden {
+            code: "operation_forbidden".into(),
+            reason: reason.into(),
+            trace_id: trace_id.into(),
+        }
+    }
+
     pub fn internal(reason: &str, trace_id: impl Into<String>) -> Self {
         EnvironmentHttpError::Internal {
             code: "internal_error".into(),
@@ -108,7 +127,8 @@ impl EnvironmentHttpError {
             EnvironmentHttpError::RequestInvalid { .. }
             | EnvironmentHttpError::BadRequest { .. } => 400,
             EnvironmentHttpError::AuthInvalid { .. } => 401,
-            EnvironmentHttpError::ScopeRequired { .. } => 403,
+            EnvironmentHttpError::ScopeRequired { .. }
+            | EnvironmentHttpError::OperationForbidden { .. } => 403,
             EnvironmentHttpError::ResourceNotFound { .. } => 404,
             EnvironmentHttpError::Internal { .. } => 500,
         }
