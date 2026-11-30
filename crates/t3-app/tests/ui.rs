@@ -360,3 +360,86 @@ fn answering_a_question_card_sends_the_answers_and_removes_the_card(cx: &mut Tes
         ]
     );
 }
+
+#[gpui_kit::test]
+fn the_diff_panel_requests_the_diff_renders_it_and_collapses_files(cx: &mut TestAppContext) {
+    use t3_app::model::diff::{DiffRequest, DiffScope, DiffState};
+    let (window, workspace, commands, _, pushed) = open_with_hooks(cx);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("diff-panel").is_none());
+        window.press("secondary-d", cx);
+        assert!(workspace.read(cx).diff_open());
+    })
+    .unwrap();
+    assert_eq!(
+        commands.borrow().clone(),
+        vec![Command::LoadDiff {
+            thread_id: ThreadId::new("t-sidebar"),
+            scope: DiffScope::FullThread,
+            request: DiffRequest::Full { to: 0 },
+        }]
+    );
+
+    // The server answers: the panel shows the files; the turn count lets a turn be picked.
+    let tx = pushed.borrow().clone().unwrap();
+    tx.try_send(Update::DiffLoaded {
+        thread_id: ThreadId::new("t-sidebar"),
+        scope: DiffScope::FullThread,
+        result: Ok(t3_app::demo::DEMO_DIFF.to_owned()),
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("diff-panel").is_some());
+        let diffs = workspace.read(cx).state().diffs();
+        let Some(DiffState::Loaded(parsed)) = diffs.state(&ThreadId::new("t-sidebar")) else {
+            panic!("expected a loaded diff");
+        };
+        assert_eq!(parsed.files.len(), 3);
+        // Collapse everything from the header button.
+        window.click("diff-collapse-all", cx);
+        let diffs = workspace.read(cx).state().diffs();
+        assert!(diffs.is_collapsed(
+            &ThreadId::new("t-sidebar"),
+            "crates/t3-app/src/ui/sidebar.rs"
+        ));
+        window.render_frame(cx);
+        // Closing hides the panel.
+        window.click("diff-close", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("diff-panel").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn a_diff_failure_is_shown_and_retry_asks_again(cx: &mut TestAppContext) {
+    use t3_app::model::diff::DiffScope;
+    let (window, _workspace, commands, _, pushed) = open_with_hooks(cx);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.press("secondary-d", cx);
+    })
+    .unwrap();
+    let tx = pushed.borrow().clone().unwrap();
+    tx.try_send(Update::DiffLoaded {
+        thread_id: ThreadId::new("t-sidebar"),
+        scope: DiffScope::FullThread,
+        result: Err("This server doesn't support diffs yet.".into()),
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("diff-retry", cx);
+    })
+    .unwrap();
+    let loads = commands
+        .borrow()
+        .iter()
+        .filter(|c| matches!(c, Command::LoadDiff { .. }))
+        .count();
+    assert_eq!(loads, 2);
+}

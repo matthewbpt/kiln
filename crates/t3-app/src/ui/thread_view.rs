@@ -68,7 +68,7 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .min_w_0()
+                    .min_w(px(200.))
                     .child(
                         div()
                             .id("thread-title")
@@ -76,13 +76,14 @@ impl Workspace {
                             .truncate()
                             .child(thread.title.clone()),
                     )
-                    .child(status_pill(status, &tokens)),
+                    .child(div().flex_none().child(status_pill(status, &tokens))),
             )
             .child(div().flex_1())
             .child(
                 div()
                     .flex()
-                    .flex_none()
+                    .min_w_0()
+                    .overflow_hidden()
                     .items_center()
                     .gap_2()
                     .text_xs()
@@ -99,6 +100,24 @@ impl Workspace {
                         format!("{} · {}", thread.model.provider.label(), thread.model.model),
                         &tokens,
                     )),
+            )
+            .child(
+                div()
+                    .id("toggle-diff")
+                    .flex_none()
+                    .cursor_pointer()
+                    .p_1()
+                    .rounded_md()
+                    .text_color(tokens.muted_foreground)
+                    .hover(|s| s.bg(tokens.accent))
+                    .tooltip(|window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new("Toggle changes")
+                            .build(window, cx)
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_diff(&super::ToggleDiff, window, cx)
+                    }))
+                    .child(Icon::new(IconName::PanelRight).small()),
             )
             .child(
                 div()

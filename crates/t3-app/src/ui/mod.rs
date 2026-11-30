@@ -3,6 +3,7 @@
 //! command palette) as `impl Workspace` blocks.
 
 mod composer;
+mod diff_panel;
 mod environment_dialog;
 mod palette;
 mod question_card;
@@ -31,6 +32,7 @@ actions!(
         NewThread,
         ToggleCommandPalette,
         ToggleTerminal,
+        ToggleDiff,
         NewTerminal,
         SelectNextThread,
         SelectPreviousThread,
@@ -63,6 +65,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(secondary!("n"), NewThread, None),
         KeyBinding::new(secondary!("k"), ToggleCommandPalette, None),
         KeyBinding::new(secondary!("j"), ToggleTerminal, None),
+        KeyBinding::new(secondary!("d"), ToggleDiff, None),
         KeyBinding::new(secondary!("shift-j"), NewTerminal, None),
         KeyBinding::new(secondary!("q"), Quit, None),
         // Arrow keys navigate threads unless a text field has focus (the
@@ -86,6 +89,11 @@ pub struct Workspace {
     sidebar_width: Pixels,
     resizing_sidebar: bool,
     resizing_terminal: bool,
+    resizing_diff: bool,
+    diff_open: bool,
+    diff_width: Pixels,
+    diff_rows: diff_panel::DiffRows,
+    diff_scroll: UniformListScrollHandle,
     terminals: HashMap<ThreadId, ThreadTerminals>,
     question_inputs: HashMap<(RequestId, String), Entity<InputState>>,
     terminal_height: Pixels,
@@ -144,6 +152,11 @@ impl Workspace {
             sidebar_width: px(272.),
             resizing_sidebar: false,
             resizing_terminal: false,
+            resizing_diff: false,
+            diff_open: false,
+            diff_width: diff_panel::default_width(),
+            diff_rows: Default::default(),
+            diff_scroll: UniformListScrollHandle::new(),
             terminals: HashMap::new(),
             question_inputs: HashMap::new(),
             terminal_height: terminal_dock::default_height(),
@@ -187,6 +200,14 @@ impl Workspace {
         }
         let state = &self.state;
         self.terminals.retain(|id, _| state.thread(id).is_some());
+        if self.diff_open
+            && self
+                .state
+                .selected()
+                .is_some_and(|id| outcome.turns_changed.contains(id))
+        {
+            self.load_diff();
+        }
         let selected = self.state.selected().cloned();
         self.sync_backend_selection();
         if selected != self.list_thread {
@@ -253,6 +274,12 @@ impl Workspace {
             let draft = self.state.draft().to_string();
             self.composer
                 .update(cx, |c, cx| c.set_value(draft, window, cx));
+        }
+        if self.diff_open
+            && let Some(thread) = self.state.selected()
+            && self.state.diffs().state(thread).is_none()
+        {
+            self.load_diff();
         }
         cx.notify();
     }
@@ -375,6 +402,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::select_previous))
             .on_action(cx.listener(Self::toggle_palette))
             .on_action(cx.listener(Self::toggle_terminal))
+            .on_action(cx.listener(Self::toggle_diff))
             .on_action(cx.listener(Self::new_terminal))
             .on_action(cx.listener(Self::close_overlay))
             .on_action(|_: &Quit, _, cx| cx.quit())
@@ -384,6 +412,12 @@ impl Render for Workspace {
                         .position
                         .x
                         .clamp(px(MIN_SIDEBAR_WIDTH), px(MAX_SIDEBAR_WIDTH));
+                    cx.notify();
+                }
+                if this.resizing_diff {
+                    let window_width = window.bounds().size.width;
+                    this.diff_width = (window_width - ev.position.x)
+                        .clamp(px(diff_panel::MIN_DIFF_WIDTH), window_width * 0.7);
                     cx.notify();
                 }
                 if this.resizing_terminal {
@@ -396,8 +430,9 @@ impl Render for Workspace {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    if this.resizing_sidebar || this.resizing_terminal {
+                    if this.resizing_sidebar || this.resizing_terminal || this.resizing_diff {
                         this.resizing_sidebar = false;
+                        this.resizing_diff = false;
                         this.resizing_terminal = false;
                         cx.notify();
                     }
@@ -431,6 +466,7 @@ impl Render for Workspace {
                     ),
             )
             .child(main)
+            .children(self.render_diff_panel(cx))
             .when(self.palette_open, |d| {
                 d.child(self.render_palette(window, cx))
             })

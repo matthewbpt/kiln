@@ -7,6 +7,7 @@
 //! to the backend. Nothing in here touches GPUI, so it is unit-tested directly.
 
 pub mod catalog;
+pub mod diff;
 pub mod question;
 mod transcript;
 mod types;
@@ -57,6 +58,17 @@ pub enum Update {
         environment_id: EnvironmentId,
         catalog: Catalog,
     },
+    /// How many turns (checkpoints) a thread has: the range diffs can cover.
+    TurnCount {
+        thread_id: ThreadId,
+        count: u64,
+    },
+    /// The server's answer to a [`Command::LoadDiff`]: the diff text, or why it failed.
+    DiffLoaded {
+        thread_id: ThreadId,
+        scope: diff::DiffScope,
+        result: Result<String, String>,
+    },
     /// The outcome of a [`Command::AddEnvironment`]: `None` on success.
     AddEnvironmentFinished {
         error: Option<String>,
@@ -92,6 +104,12 @@ pub enum Command {
         thread_id: ThreadId,
         request_id: RequestId,
     },
+    /// Fetch a diff; answered by [`Update::DiffLoaded`].
+    LoadDiff {
+        thread_id: ThreadId,
+        scope: diff::DiffScope,
+        request: diff::DiffRequest,
+    },
     RespondToApproval {
         thread_id: ThreadId,
         request_id: RequestId,
@@ -120,6 +138,8 @@ pub struct ApplyOutcome {
     pub transcript_changes: Vec<(ThreadId, TranscriptChange)>,
     /// Set by [`Update::AddEnvironmentFinished`]: `Err` carries the message to show.
     pub add_environment: Option<Result<(), String>>,
+    /// Threads whose turn count changed (an open diff should refresh).
+    pub turns_changed: Vec<ThreadId>,
 }
 
 /// Where a terminal for a thread can run.
@@ -170,6 +190,7 @@ pub struct AppState {
     orphan_draft: String,
     empty_transcript: Transcript,
     catalogs: HashMap<EnvironmentId, Catalog>,
+    diffs: diff::DiffPanelState,
     question_drafts: HashMap<RequestId, HashMap<String, question::DraftAnswer>>,
     /// The last model picked in each project: what its next new thread starts with.
     last_model: HashMap<ProjectId, ModelSelection>,
@@ -268,6 +289,16 @@ impl AppState {
             } => {
                 self.catalogs.insert(environment_id, catalog);
             }
+            Update::TurnCount { thread_id, count } => {
+                if self.diffs.set_turn_count(&thread_id, count) {
+                    out.turns_changed.push(thread_id);
+                }
+            }
+            Update::DiffLoaded {
+                thread_id,
+                scope,
+                result,
+            } => self.diffs.finish(&thread_id, scope, result),
             Update::AddEnvironmentFinished { error } => {
                 out.add_environment = Some(error.map_or(Ok(()), Err));
             }
@@ -304,6 +335,7 @@ impl AppState {
 
     fn remove_thread(&mut self, id: &ThreadId) {
         self.threads.remove(id);
+        self.diffs.forget(id);
         self.transcripts.remove(id);
         self.drafts.remove(id);
         self.composer_overrides.remove(id);
@@ -746,6 +778,16 @@ impl AppState {
         }
         let thread_id = self.selected.clone()?;
         Some(Command::Stop { thread_id })
+    }
+
+    // ---- diff panel ------------------------------------------------------------------
+
+    pub fn diffs(&self) -> &diff::DiffPanelState {
+        &self.diffs
+    }
+
+    pub fn diffs_mut(&mut self) -> &mut diff::DiffPanelState {
+        &mut self.diffs
     }
 
     // ---- questions ------------------------------------------------------------------

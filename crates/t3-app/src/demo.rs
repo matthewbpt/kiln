@@ -257,6 +257,19 @@ impl Backend for DemoBackend {
             // Answers are applied optimistically by the view-model; the scripted agent moves on
             // without them.
             Command::RespondToQuestion { .. } | Command::DismissQuestion { .. } => {}
+            Command::LoadDiff {
+                thread_id, scope, ..
+            } => {
+                let inner = self.inner.clone();
+                self.handle.spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    inner.lock().unwrap().broadcast(Update::DiffLoaded {
+                        thread_id,
+                        scope,
+                        result: Ok(DEMO_DIFF.to_owned()),
+                    });
+                });
+            }
         }
     }
 }
@@ -793,6 +806,54 @@ fn demo_catalog() -> Catalog {
         }),
     ])
 }
+
+/// A small realistic diff for the demo backend.
+pub const DEMO_DIFF: &str = "\
+diff --git a/crates/t3-app/src/ui/sidebar.rs b/crates/t3-app/src/ui/sidebar.rs
+index 3f2a1b0..9c4d7e1 100644
+--- a/crates/t3-app/src/ui/sidebar.rs
++++ b/crates/t3-app/src/ui/sidebar.rs
+@@ -1,8 +1,9 @@
+ //! Left sidebar: environment headers → collapsible projects → thread rows.
+ 
+ use chrono::{DateTime, Utc};
+-use gpui_kit::component::{Icon, IconName};
++use gpui_kit::component::{Icon, IconName, Sizable as _};
+ use gpui_kit::*;
++use gpui_kit::prelude::FluentBuilder as _;
+ 
+ use super::{NewThread, Workspace};
+ use crate::model::{ConnectionState, EnvironmentKind, ThreadShell};
+@@ -42,7 +43,7 @@ impl Workspace {
+         let mut list = div()
+             .id(\"sidebar-scroll\")
+             .flex()
+-            .flex_col()
++            .flex_col().gap_1()
+             .flex_1()
+             .min_h_0()
+             .overflow_y_scroll();
+diff --git a/crates/t3-app/src/model/diff.rs b/crates/t3-app/src/model/diff.rs
+new file mode 100644
+index 0000000..a1b2c3d
+--- /dev/null
++++ b/crates/t3-app/src/model/diff.rs
+@@ -0,0 +1,6 @@
++//! Unified diff text → files, hunks and lines.
++
++pub fn parse(text: &str) -> Vec<FileDiff> {
++    let mut files = Vec::new();
++    files
++}
+diff --git a/docs/old-notes.md b/docs/old-notes.md
+deleted file mode 100644
+index 7e8f9a0..0000000
+--- a/docs/old-notes.md
++++ /dev/null
+@@ -1,2 +0,0 @@
+-# Old notes
+-Superseded by PLAN.md.
+";
 
 #[cfg(test)]
 mod tests {

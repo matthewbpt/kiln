@@ -593,3 +593,77 @@ fn answering_dispatches_runtime_request_respond_with_the_answers_map_and_dismiss
     assert_eq!(json["type"], "thread.user-input.dismiss");
     assert_eq!(json["requestId"], "req-1");
 }
+
+#[test]
+fn diffs_are_fetched_with_the_servers_turn_count_ranges() {
+    let t = ThreadId::new("t1");
+    assert_eq!(
+        diff_rpc(&t, DiffRequest::Full { to: 4 }),
+        (
+            "orchestration.getFullThreadDiff",
+            json!({"threadId": "t1", "toTurnCount": 4})
+        )
+    );
+    assert_eq!(
+        diff_rpc(&t, DiffRequest::Turn { n: 3 }),
+        (
+            "orchestration.getTurnDiff",
+            json!({"threadId": "t1", "fromTurnCount": 2, "toTurnCount": 3})
+        )
+    );
+}
+
+#[test]
+fn the_diff_text_joins_the_thread_diff_and_prefixes_repository_paths() {
+    let patch = "diff --git a/x.rs b/x.rs\n--- a/x.rs\n+++ b/x.rs\n@@ -1 +1 @@\n-a\n+b\n";
+    assert_eq!(diff_text(&json!({"diff": patch})), patch);
+    let both = diff_text(&json!({
+        "diff": patch,
+        "repositories": [{"name": "api", "repositoryPath": "/w/api", "relativePath": "../api", "diff": patch}]
+    }));
+    let parsed = crate::model::diff::parse(&both);
+    let paths: Vec<_> = parsed.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, ["x.rs", "../api/x.rs"]);
+    // An empty thread diff with only repositories works too.
+    let only = diff_text(
+        &json!({"diff": "", "repositories": [{"name": "api", "repositoryPath": "/w/api", "relativePath": "api", "diff": patch}]}),
+    );
+    assert!(only.starts_with("diff --git a/api/x.rs b/api/x.rs"));
+}
+
+#[test]
+fn only_ready_checkpoints_count_as_turns() {
+    let mut value = serde_json::to_value(&projections()[0]).unwrap();
+    let checkpoints = value["checkpoints"].as_array().unwrap().clone();
+    assert!(!checkpoints.is_empty(), "the fixture has checkpoints");
+    let expected = checkpoints
+        .iter()
+        .filter(|c| c["status"] == "ready")
+        .filter_map(|c| c["appRunOrdinal"].as_u64())
+        .max()
+        .unwrap_or(0);
+    assert_eq!(
+        turn_count(&serde_json::from_value(value.clone()).unwrap()),
+        expected
+    );
+    for c in value["checkpoints"].as_array_mut().unwrap() {
+        c["status"] = json!("missing");
+    }
+    assert_eq!(turn_count(&serde_json::from_value(value).unwrap()), 0);
+}
+
+#[test]
+fn a_server_without_the_diff_rpcs_gives_a_plain_message() {
+    use t3_client::environment::MutationError;
+    assert_eq!(
+        diff_error(&MutationError::Defect(json!("unknown method"))),
+        "This server doesn't support diffs yet."
+    );
+    assert_eq!(
+        diff_error(&MutationError::Rejected {
+            message: "checkpoint missing".into(),
+            error: json!({})
+        }),
+        "checkpoint missing"
+    );
+}

@@ -8,6 +8,7 @@ use t3_client::supervisor::ConnectionState as Supervised;
 use t3_protocol::ids as wire_ids;
 use t3_protocol::orchestration as wire;
 
+use crate::model::diff::DiffRequest;
 use crate::model::question::answers_to_json;
 use crate::model::{
     ApprovalDecision, ApprovalState, Command, ConnectionState, Environment, EnvironmentId,
@@ -654,8 +655,103 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
             imported_native_thread: None,
             initial_message: None,
         }),
-        Command::AddEnvironment { .. } | Command::RemoveEnvironment { .. } => None,
+        Command::AddEnvironment { .. }
+        | Command::RemoveEnvironment { .. }
+        | Command::LoadDiff { .. } => None,
     }
+}
+
+/// The unary RPC (tag and payload) that fetches a diff.
+pub fn diff_rpc(thread_id: &ThreadId, request: DiffRequest) -> (&'static str, Value) {
+    match request {
+        DiffRequest::Full { to } => (
+            "orchestration.getFullThreadDiff",
+            serde_json::json!({"threadId": thread_id.as_str(), "toTurnCount": to}),
+        ),
+        DiffRequest::Turn { n } => (
+            "orchestration.getTurnDiff",
+            serde_json::json!({
+                "threadId": thread_id.as_str(),
+                "fromTurnCount": n.saturating_sub(1),
+                "toTurnCount": n
+            }),
+        ),
+    }
+}
+
+/// The patch text in a `ThreadTurnDiff` result: the thread folder's own diff, then each tracked
+/// repository's with its paths prefixed by where that repository lives.
+pub fn diff_text(result: &Value) -> String {
+    let mut out = result
+        .get("diff")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let repositories = result
+        .get("repositories")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten();
+    for repository in repositories {
+        let Some(diff) = repository.get("diff").and_then(Value::as_str) else {
+            continue;
+        };
+        let prefix = repository
+            .get("relativePath")
+            .and_then(Value::as_str)
+            .map(|p| p.trim_matches('/'))
+            .filter(|p| !p.is_empty() && *p != ".")
+            .or_else(|| repository.get("name").and_then(Value::as_str));
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        match prefix {
+            Some(prefix) => out.push_str(&prefix_diff_paths(diff, prefix)),
+            None => out.push_str(diff),
+        }
+    }
+    out
+}
+
+/// Rewrites `a/x b/x` headers and `---`/`+++` lines so paths carry `prefix/`.
+fn prefix_diff_paths(diff: &str, prefix: &str) -> String {
+    diff.split_inclusive('\n')
+        .map(|line| {
+            let body = line.trim_end_matches('\n');
+            let newline = &line[body.len()..];
+            if let Some(rest) = body.strip_prefix("diff --git a/") {
+                if let Some((old, new)) = rest.rsplit_once(" b/") {
+                    return format!("diff --git a/{prefix}/{old} b/{prefix}/{new}{newline}");
+                }
+            } else if let Some(path) = body.strip_prefix("--- a/") {
+                return format!("--- a/{prefix}/{path}{newline}");
+            } else if let Some(path) = body.strip_prefix("+++ b/") {
+                return format!("+++ b/{prefix}/{path}{newline}");
+            }
+            line.to_owned()
+        })
+        .collect()
+}
+
+/// What to tell the user when a diff request failed.
+pub fn diff_error(error: &t3_client::environment::MutationError) -> String {
+    use t3_client::environment::MutationError as E;
+    match error {
+        E::Defect(_) => "This server doesn't support diffs yet.".to_owned(),
+        E::NotConnected => "Not connected to the server.".to_owned(),
+        other => other.to_string(),
+    }
+}
+
+/// The number of turns a thread has: the highest checkpoint ordinal the server captured.
+pub fn turn_count(projection: &wire::ThreadProjection) -> u64 {
+    projection
+        .checkpoints
+        .iter()
+        .filter(|c| c.status == wire::CheckpointStatus::Ready)
+        .filter_map(|c| c.app_run_ordinal)
+        .max()
+        .unwrap_or(0)
 }
 
 /// `message.dispatch` carries no runtime mode, so a composer mode that differs from the

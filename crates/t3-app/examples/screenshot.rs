@@ -21,7 +21,7 @@ fn main() {
     let out = args.next().expect("output path");
     let mut options = LaunchOptions::new(t3_server::default_home());
     let (mut select, mut dialog, mut wait, mut dark) = (None, false, 4u64, false);
-    let (mut demo, mut terminal) = (false, None::<String>);
+    let (mut demo, mut terminal, mut diff) = (false, None::<String>, false);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--pair" => options.pair = args.next(),
@@ -30,6 +30,7 @@ fn main() {
             "--wait" => wait = args.next().and_then(|s| s.parse().ok()).unwrap_or(wait),
             "--dark" => dark = true,
             "--demo" => demo = true,
+            "--diff" => diff = true,
             "--terminal" => terminal = args.next(),
             "--no-embedded-server" => options.embedded = false,
             other => panic!("unknown argument {other}"),
@@ -95,6 +96,9 @@ fn main() {
                             }
                             if dialog {
                                 ws.open_add_environment(window, cx);
+                            }
+                            if diff {
+                                ws.show_diff(cx);
                             }
                             if let Some(script) = &terminal {
                                 ws.set_terminal_command("sh", vec!["-c".into(), script.clone()]);

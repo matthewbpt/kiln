@@ -410,7 +410,18 @@ async fn mirror_thread(shared: Arc<Shared>, thread_id: ThreadId, subscription: T
     let state = subscription.state().clone();
     let mut changes = state.subscribe();
     let mut prev: Option<Vec<TranscriptItem>> = None;
+    let mut turns: Option<u64> = None;
     loop {
+        let count = state.read().projection.as_ref().map(map::turn_count);
+        if let Some(count) = count
+            && turns != Some(count)
+        {
+            turns = Some(count);
+            shared.broadcast(Update::TurnCount {
+                thread_id: thread_id.clone(),
+                count,
+            });
+        }
         let next = state.read().projection.as_ref().map(map::transcript);
         if let Some(next) = next {
             for update in transcript_updates(&thread_id, prev.as_deref(), &next) {
@@ -523,6 +534,7 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::RespondToApproval { thread_id, .. }
         | Command::RespondToQuestion { thread_id, .. }
         | Command::DismissQuestion { thread_id, .. }
+        | Command::LoadDiff { thread_id, .. }
         | Command::CreateThread { thread_id, .. } => thread_id.clone(),
         Command::AddEnvironment { .. } | Command::RemoveEnvironment { .. } => return,
     };
@@ -530,6 +542,19 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         shared.report_failure(&thread_id, "Could not send", "environment unavailable");
         return;
     };
+    if let Command::LoadDiff { scope, request, .. } = &command {
+        let (tag, payload) = map::diff_rpc(&thread_id, *request);
+        let result = match client.call(tag, payload).await {
+            Ok(value) => Ok(map::diff_text(&value)),
+            Err(error) => Err(map::diff_error(&error)),
+        };
+        shared.broadcast(Update::DiffLoaded {
+            thread_id,
+            scope: *scope,
+            result,
+        });
+        return;
+    }
     let facts = shared.facts(&thread_id);
     let mut outgoing = Vec::new();
     outgoing.extend(map::runtime_mode_update(&command, &facts));
