@@ -18,7 +18,9 @@ use t3_protocol::orchestration::{
     ProviderSessionStatus, RuntimeRequest, TurnItem, TurnItemBody,
 };
 use t3_protocol::time::Timestamp;
-use t3_providers::events::{ProviderEvent, TurnItem as ProviderItem, TurnStatus};
+use t3_providers::events::{
+    ProviderEvent, TurnItem as ProviderItem, TurnItemKind as ProviderItemKind, TurnStatus,
+};
 
 #[derive(Default)]
 struct PendingRequest {
@@ -172,6 +174,11 @@ impl EventMapper {
     }
 
     fn item(&mut self, item: &ProviderItem, now: Timestamp) -> Vec<ProviderInput> {
+        // The domain owns the user's message (it wrote it when the prompt was dispatched); the
+        // adapter's echo carries no author or attachments, so it would not decode anyway.
+        if matches!(item.kind, ProviderItemKind::UserMessage { .. }) {
+            return vec![];
+        }
         let Some(run_id) = self.run_of(&item.provider_turn_id) else {
             return vec![];
         };
@@ -183,7 +190,7 @@ impl EventMapper {
             TurnItem::Unknown(_) => return vec![],
         };
         match &known.body {
-            // The domain owns the user's message and every request's lifecycle.
+            // Skipped above, before decoding.
             TurnItemBody::UserMessage(_) => vec![],
             TurnItemBody::ApprovalRequest(body) => {
                 let id = body.request_id.to_string();
@@ -358,10 +365,21 @@ impl EventMapper {
             }
             _ => {}
         }
+        let kind = object
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("?")
+            .to_owned();
         match serde_json::from_value::<TurnItem>(value) {
-            Ok(item) => Some(item),
+            Ok(wire) => Some(wire),
             Err(error) => {
-                tracing::warn!(%error, "provider item does not decode; dropped");
+                tracing::warn!(
+                    %error,
+                    kind,
+                    item_id = %item.id,
+                    driver = %self.driver,
+                    "provider item does not decode; dropped"
+                );
                 None
             }
         }
@@ -540,6 +558,218 @@ mod tests {
         );
     }
 
+    /// Every kind an adapter can emit, in its usual statuses. Each must decode into a wire item
+    /// (the user's message aside: the domain owns it, and the mapper skips it undecoded).
+    fn every_kind() -> Vec<TurnItemKind> {
+        use t3_providers::events::{
+            FailureClass, FileChangeEntry, PlanStep, PlanStepStatus, ProviderFailure,
+            UserInputOption, UserInputQuestion,
+        };
+        vec![
+            TurnItemKind::AssistantMessage {
+                text: "hi".into(),
+                streaming: false,
+            },
+            TurnItemKind::Reasoning {
+                text: "hmm".into(),
+                streaming: false,
+            },
+            TurnItemKind::ProposedPlan {
+                markdown: "# plan".into(),
+                streaming: false,
+            },
+            TurnItemKind::TodoList {
+                steps: vec![PlanStep {
+                    id: "1".into(),
+                    text: "do".into(),
+                    status: PlanStepStatus::Running,
+                }],
+            },
+            TurnItemKind::CommandExecution {
+                input: "ls".into(),
+                output: Some("a".into()),
+                exit_code: Some(0),
+            },
+            TurnItemKind::CommandExecution {
+                input: "ls".into(),
+                output: None,
+                exit_code: None,
+            },
+            TurnItemKind::FileChange {
+                file_name: "a.rs".into(),
+                old_str: Some("a".into()),
+                new_str: Some("b".into()),
+                diff_str: Some("@@".into()),
+                changes: vec![FileChangeEntry {
+                    operation: "update".into(),
+                    path: "a.rs".into(),
+                    old_path: None,
+                }],
+            },
+            TurnItemKind::FileChange {
+                file_name: "a.rs".into(),
+                old_str: None,
+                new_str: None,
+                diff_str: None,
+                changes: vec![],
+            },
+            TurnItemKind::WebSearch { patterns: None },
+            TurnItemKind::WebSearch {
+                patterns: Some(vec!["rust".into()]),
+            },
+            TurnItemKind::DynamicTool {
+                tool_name: "Read".into(),
+                input: json!({"file_path": "a"}),
+                output: Some(json!("text")),
+            },
+            TurnItemKind::DynamicTool {
+                tool_name: "Read".into(),
+                input: json!({}),
+                output: None,
+            },
+            TurnItemKind::ApprovalRequest {
+                request_id: "req".into(),
+                request_kind: RequestKind::Command,
+                prompt: None,
+                reason: Some("why".into()),
+            },
+            TurnItemKind::ApprovalRequest {
+                request_id: "req".into(),
+                request_kind: RequestKind::FileRead,
+                prompt: None,
+                reason: None,
+            },
+            TurnItemKind::ApprovalRequest {
+                request_id: "req".into(),
+                request_kind: RequestKind::FileChange,
+                prompt: None,
+                reason: None,
+            },
+            TurnItemKind::ApprovalRequest {
+                request_id: "req".into(),
+                request_kind: RequestKind::McpElicitation,
+                prompt: None,
+                reason: None,
+            },
+            TurnItemKind::ApprovalRequest {
+                request_id: "req".into(),
+                request_kind: RequestKind::Permission,
+                prompt: None,
+                reason: None,
+            },
+            TurnItemKind::UserInputRequest {
+                request_id: "req".into(),
+                questions: vec![UserInputQuestion {
+                    id: "q".into(),
+                    header: "h".into(),
+                    question: "?".into(),
+                    options: vec![UserInputOption {
+                        label: "a".into(),
+                        description: "d".into(),
+                        value: None,
+                        preview: None,
+                    }],
+                    multi_select: false,
+                    allow_custom_answer: Some(true),
+                    required: None,
+                }],
+            },
+            TurnItemKind::Error {
+                failure: ProviderFailure {
+                    class: FailureClass::ProviderError,
+                    message: "boom".into(),
+                    code: None,
+                    retryable: None,
+                },
+            },
+        ]
+    }
+
+    #[test]
+    fn every_item_kind_an_adapter_emits_decodes() {
+        for kind in every_kind() {
+            for status in [
+                ItemStatus::Idle,
+                ItemStatus::Pending,
+                ItemStatus::Running,
+                ItemStatus::Waiting,
+                ItemStatus::Completed,
+                ItemStatus::Failed,
+                ItemStatus::Cancelled,
+                ItemStatus::Interrupted,
+            ] {
+                let mut mapper = mapper();
+                let wire = mapper.wire_item(
+                    &match item(kind.clone(), status) {
+                        ProviderEvent::TurnItemUpdated { turn_item } => turn_item,
+                        _ => unreachable!(),
+                    },
+                    &"run-1".into(),
+                    now(),
+                );
+                assert!(wire.is_some(), "{kind:?} / {status:?} did not decode");
+            }
+        }
+    }
+
+    #[test]
+    fn every_request_kind_an_adapter_emits_opens() {
+        use t3_providers::events::{UserInputOption, UserInputQuestion};
+        for kind in [
+            RequestKind::Command,
+            RequestKind::FileRead,
+            RequestKind::FileChange,
+            RequestKind::McpElicitation,
+            RequestKind::Permission,
+            RequestKind::UserInput,
+        ] {
+            let mut mapper = mapper();
+            let request = ProviderEvent::RuntimeRequestUpdated {
+                runtime_request: ProviderRequest {
+                    id: "req-1".into(),
+                    provider_turn_id: "turn-1".into(),
+                    native_request_ref: Some("cli-1".into()),
+                    kind,
+                    status: RuntimeRequestStatus::Pending,
+                    decision: None,
+                    answers: None,
+                },
+            };
+            assert!(mapper.map(request, now()).is_empty());
+            let body = if kind == RequestKind::UserInput {
+                TurnItemKind::UserInputRequest {
+                    request_id: "req-1".into(),
+                    questions: vec![UserInputQuestion {
+                        id: "q".into(),
+                        header: "h".into(),
+                        question: "?".into(),
+                        options: vec![UserInputOption {
+                            label: "a".into(),
+                            description: "d".into(),
+                            value: None,
+                            preview: None,
+                        }],
+                        multi_select: false,
+                        allow_custom_answer: None,
+                        required: None,
+                    }],
+                }
+            } else {
+                TurnItemKind::ApprovalRequest {
+                    request_id: "req-1".into(),
+                    request_kind: kind,
+                    prompt: None,
+                    reason: None,
+                }
+            };
+            let inputs = mapper.map(item(body, ItemStatus::Waiting), now());
+            assert!(
+                matches!(&inputs[..], [ProviderInput::RuntimeRequestOpened { .. }]),
+                "{kind:?}: {inputs:?}"
+            );
+        }
+    }
+
     #[test]
     fn the_providers_user_message_is_not_written_twice() {
         let mut mapper = mapper();
@@ -558,5 +788,91 @@ mod tests {
                 )
                 .is_empty()
         );
+    }
+
+    /// Opt-in: a real Claude session (haiku) that reads, writes, runs a command and keeps a todo
+    /// list, every item of it mapped. A drop here is a decode bug between adapter and protocol.
+    ///
+    /// `cargo test -p t3-server --lib live_claude -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore = "spawns the real claude CLI and makes a model call"]
+    async fn live_claude_items_all_decode() {
+        use t3_providers::claude::ClaudeDriver;
+        use t3_providers::models::ModelSelection;
+        use t3_providers::provider::{
+            InstanceConfig, InteractionMode, NativeThread, OpenSessionInput, ProviderDriver,
+            RuntimeMode, RuntimePolicy, TurnInput, TurnMessage,
+        };
+
+        let cwd = std::env::temp_dir().join(format!("t3r-ingest-live-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&cwd).unwrap();
+        let instance = ClaudeDriver
+            .create(InstanceConfig {
+                instance_id: "claude-live".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let (session, mut events) = instance
+            .adapter()
+            .open_session(OpenSessionInput {
+                thread_id: "thread-1".into(),
+                cwd: cwd.clone(),
+                model_selection: ModelSelection::new("haiku"),
+                runtime_policy: RuntimePolicy {
+                    runtime_mode: RuntimeMode::FullAccess,
+                    interaction_mode: InteractionMode::Default,
+                },
+                native_thread: NativeThread::start_new(),
+                mcp: None,
+                additional_directories: vec![],
+                append_system_prompt: None,
+                title: None,
+            })
+            .await
+            .unwrap();
+        let mut mapper = mapper();
+        let prompt = "Do these in order, tersely: 1) use TodoWrite to plan two steps; \
+            2) use Write to create hello.txt containing 'hi'; 3) use Read to read it; \
+            4) use Edit to change 'hi' to 'bye'; 5) use Bash to run `cat hello.txt`; \
+            6) use WebSearch for 'rust language'. Then answer in one word.";
+        session
+            .start_turn(TurnInput {
+                provider_turn_id: "turn-1".into(),
+                message: TurnMessage {
+                    message_id: "msg-1".into(),
+                    text: prompt.into(),
+                },
+            })
+            .await
+            .unwrap();
+        let mut dropped = vec![];
+        let mut kinds = std::collections::BTreeSet::new();
+        let finished = tokio::time::timeout(std::time::Duration::from_secs(240), async {
+            while let Some(event) = events.recv().await {
+                if let ProviderEvent::TurnItemUpdated { turn_item } = &event {
+                    let kind = serde_json::to_value(&turn_item.kind).unwrap()["type"].clone();
+                    kinds.insert(kind.to_string());
+                    if !matches!(turn_item.kind, TurnItemKind::UserMessage { .. })
+                        && mapper
+                            .wire_item(turn_item, &"run-1".into(), now())
+                            .is_none()
+                    {
+                        dropped.push(format!("{turn_item:?}"));
+                    }
+                }
+                let done = matches!(event, ProviderEvent::TurnTerminal(_));
+                mapper.map(event, now());
+                if done {
+                    break;
+                }
+            }
+        })
+        .await;
+        session.close().await;
+        let _ = std::fs::remove_dir_all(&cwd);
+        println!("item kinds seen: {kinds:?}");
+        assert!(finished.is_ok(), "turn did not finish");
+        assert!(dropped.is_empty(), "items that do not decode: {dropped:#?}");
     }
 }

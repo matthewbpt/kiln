@@ -483,7 +483,7 @@ impl ActiveTurn {
                             .unwrap_or_else(|| format!("Step {}", index + 1)),
                         status: match step["status"].as_str() {
                             Some("completed") => PlanStepStatus::Completed,
-                            Some("inProgress") => PlanStepStatus::InProgress,
+                            Some("inProgress") => PlanStepStatus::Running,
                             _ => PlanStepStatus::Pending,
                         },
                     })

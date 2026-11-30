@@ -967,7 +967,7 @@ fn todo_steps(input: &Value) -> Vec<PlanStep> {
                 text: text.to_string(),
                 status: match todo["status"].as_str() {
                     Some("completed") => PlanStepStatus::Completed,
-                    Some("in_progress") => PlanStepStatus::InProgress,
+                    Some("in_progress") => PlanStepStatus::Running,
                     _ => PlanStepStatus::Pending,
                 },
             })

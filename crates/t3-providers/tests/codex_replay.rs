@@ -410,7 +410,7 @@ async fn plan_updates_become_a_todo_list() {
     assert_eq!(
         snapshots[0],
         json!([
-            {"id": "step-1", "text": "Inspect package.json", "status": "in_progress"},
+            {"id": "step-1", "text": "Inspect package.json", "status": "running"},
             {"id": "step-2", "text": "Inspect tsconfig.json", "status": "pending"},
             {"id": "step-3", "text": "Report completion", "status": "pending"},
         ])
