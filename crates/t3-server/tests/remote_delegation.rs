@@ -8,6 +8,19 @@ use support::fake_provider::*;
 use support::peers::*;
 use t3_protocol::peer::McpClientAccess;
 
+/// The answer fits the tool's upstream `outputSchema`, as a linked T3 reading it requires.
+fn fits(tool: &str, result: &serde_json::Value) {
+    let definitions: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("../../t3-mcp/src/definitions.json")).unwrap();
+    let schema = definitions.iter().find(|d| d["name"] == tool).unwrap()["outputSchema"].clone();
+    let errors: Vec<String> = jsonschema::validator_for(&schema)
+        .unwrap()
+        .iter_errors(result)
+        .map(|e| format!("{e} at {}", e.instance_path()))
+        .collect();
+    assert!(errors.is_empty(), "{tool}: {errors:?}\n{result}");
+}
+
 fn running(projection: &serde_json::Value) -> bool {
     projection["runs"][0]["status"] == "running"
 }
@@ -34,6 +47,7 @@ async fn a_task_delegated_to_a_linked_environment_runs_there_and_wakes_the_paren
         )
         .await
         .expect("delegate");
+    fits("delegate_task", &task);
     assert_eq!(task["childThreadId"], json!(null));
     assert_eq!(task["remoteChild"]["environmentId"], b_env);
     let remote = task["remoteChild"]["threadId"].as_str().unwrap().to_owned();
@@ -76,6 +90,7 @@ async fn a_task_delegated_to_a_linked_environment_runs_there_and_wakes_the_paren
         .tool("task_status", json!({"taskId": task["taskId"]}))
         .await
         .unwrap();
+    fits("task_status", &status);
     assert_eq!(status["status"], "completed");
     assert_eq!(status["summary"], "remote result");
     assert_eq!(status["remoteChild"]["threadId"], remote);
@@ -242,4 +257,74 @@ async fn a_task_that_a_linked_thread_delegates_stays_within_the_link() {
     assert_eq!(fenced["code"], "capability_denied");
     b.fake.release("grandchild");
     b.fake.release("remote");
+}
+
+#[tokio::test]
+async fn a_waiting_delegation_returns_the_remote_result_itself() {
+    let mut a = Env::start("project-a").await;
+    let mut b = Env::start("project-b").await;
+    let b_env = link(&mut a, &b, McpClientAccess::Auto).await["environmentId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    a.fake.script(|ctx| hold_at(ctx, "parent", "parent done"));
+    let (mut agent, parent) = a.agent_thread("project-a", "full-access").await;
+    a.until(&parent, running).await;
+    b.fake.script(|ctx| reply(ctx, "waited result"));
+    let done = agent
+        .tool(
+            "delegate_task",
+            json!({"task": "quick job", "mode": "wait", "timeoutMs": 20000,
+                   "target": {"environmentId": b_env, "projectId": "project-b"}}),
+        )
+        .await
+        .unwrap();
+    fits("delegate_task", &done);
+    assert_eq!(done["status"], "completed");
+    assert_eq!(done["summary"], "waited result");
+    assert_eq!(done["waitTimedOut"], false);
+    // The blocking call delivered it: no wake follows.
+    a.fake.release("parent");
+    a.until(&parent, |p| p["runs"][0]["status"] == "completed").await;
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert_eq!(a.projection(&parent).await["runs"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn delegating_to_an_environment_that_is_not_linked_or_with_a_worktree_is_refused() {
+    let mut a = Env::start("project-a").await;
+    let b = Env::start("project-b").await;
+    a.fake.script(|ctx| hold_at(ctx, "parent", "parent done"));
+    let (mut agent, parent) = a.agent_thread("project-a", "full-access").await;
+    a.until(&parent, running).await;
+    let unknown = agent
+        .tool(
+            "delegate_task",
+            json!({"task": "x", "target": {"environmentId": "nope"}}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(unknown["code"], "invalid_request");
+    assert_eq!(
+        unknown["message"],
+        "This environment is not linked to nope. t3_environment_links lists the linked ones."
+    );
+    let b_env = link(&mut a, &b, McpClientAccess::Auto).await["environmentId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let worktree = agent
+        .tool(
+            "delegate_task",
+            json!({"task": "x", "isolation": "worktree", "target": {"environmentId": b_env}}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(worktree["code"], "invalid_request");
+    assert!(
+        worktree["message"].as_str().unwrap().contains("isolation \"worktree\" is not supported"),
+        "{worktree}"
+    );
+    // Nothing was started there.
+    assert!(b.fake.turns().is_empty());
 }
