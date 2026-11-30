@@ -28,6 +28,31 @@ pub struct ProjectCreate {
     pub default_model_selection: Option<ModelSelection>,
 }
 
+/// The `project.update` arm of `ProjectMutation`. Only what the sidebar changes is modelled:
+/// a rename (`title`) and archiving (`archived`; threads and files are kept). A field left
+/// `None` is not sent, so the server keeps it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename = "project.update", rename_all = "camelCase")]
+pub struct ProjectUpdate {
+    pub command_id: CommandId,
+    pub project_id: ProjectId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived: Option<bool>,
+}
+
+/// The `project.delete` arm of `ProjectMutation`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename = "project.delete", rename_all = "camelCase")]
+pub struct ProjectDelete {
+    pub command_id: CommandId,
+    pub project_id: ProjectId,
+    /// Delete the project's threads with it, as T3's "Remove project" does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub force: Option<bool>,
+}
+
 /// `FilesystemBrowseInput`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

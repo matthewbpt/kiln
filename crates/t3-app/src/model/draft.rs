@@ -235,7 +235,7 @@ impl AppState {
         let mut projects: Vec<&Project> = self
             .projects
             .iter()
-            .filter(|p| !self.is_scratch(p))
+            .filter(|p| !p.archived && !self.is_scratch(p))
             .filter(|p| {
                 self.environment(&p.environment_id)
                     .is_some_and(|e| e.connection == ConnectionState::Connected)

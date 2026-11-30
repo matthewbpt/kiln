@@ -125,6 +125,12 @@ pub fn transcript_updates(
 
 // ---- the backend -----------------------------------------------------------------------
 
+/// What a refused command was about, so the server's view of it can be shown again.
+enum Failed<'a> {
+    Thread(&'a ThreadId),
+    Project(&'a ProjectId),
+}
+
 #[derive(Default)]
 struct Hub {
     subscribers: Vec<async_channel::Sender<Update>>,
@@ -133,6 +139,9 @@ struct Hub {
     /// Where each known thread lives.
     thread_env: HashMap<ThreadId, EnvironmentId>,
     project_env: HashMap<ProjectId, EnvironmentId>,
+    /// Threads the live stream dropped because they were archived (T3 lists those separately),
+    /// as archived shells: what to show again when un-archiving one fails.
+    dropped: HashMap<ThreadId, ThreadShell>,
 }
 
 impl Hub {
@@ -171,11 +180,17 @@ impl Hub {
                 if let Some(env) = self.project_env.get(&shell.project_id) {
                     self.thread_env.insert(shell.id.clone(), env.clone());
                 }
+                self.dropped.remove(&shell.id);
                 upsert(&mut s.threads, shell.clone(), |t| &t.id);
             }
             Update::ThreadRemoved(id) => {
+                if let Some(mut shell) = s.threads.iter().find(|t| &t.id == id).cloned() {
+                    shell.archived = true;
+                    self.dropped.insert(id.clone(), shell);
+                }
                 s.threads.retain(|t| &t.id != id);
-                self.thread_env.remove(id);
+                // Kept: an archived thread leaves the live stream but can still be unarchived
+                // or deleted, and those commands go to its environment.
             }
             Update::ProvidersUpdated {
                 environment_id,
@@ -330,6 +345,40 @@ impl Shared {
                 runtime_mode: Some(thread.runtime_mode),
             },
             None => map::ThreadFacts::default(),
+        }
+    }
+
+    /// A thread or project command the server refused: tell the user, and re-assert the
+    /// server's view of the thread so an optimistic change does not stay on screen.
+    fn report_action_failure(&self, what: Failed<'_>, title: &str, error: impl std::fmt::Display) {
+        tracing::warn!("{title}: {error}");
+        self.broadcast(Update::ActionFailed {
+            message: format!("{title}: {error}"),
+        });
+        match what {
+            Failed::Thread(id) => {
+                let known = {
+                    let hub = self.hub.lock().unwrap();
+                    hub.snapshot
+                        .threads
+                        .iter()
+                        .find(|t| &t.id == id)
+                        .or_else(|| hub.dropped.get(id))
+                        .cloned()
+                };
+                if let Some(shell) = known {
+                    self.broadcast(Update::ThreadUpserted(shell));
+                }
+            }
+            Failed::Project(id) => {
+                let known = {
+                    let hub = self.hub.lock().unwrap();
+                    hub.snapshot.projects.iter().find(|p| &p.id == id).cloned()
+                };
+                if let Some(project) = known {
+                    self.broadcast(Update::ProjectUpserted(project));
+                }
+            }
         }
     }
 
@@ -594,6 +643,43 @@ impl ClientBackend {
         });
     }
 
+    /// Sends a project command (rename, archive, remove); the shell stream brings the change
+    /// back. A refusal is reported to the user.
+    fn mutate_project(&self, command: Command) {
+        let (Some(title), Some(payload)) = (
+            map::action_failure_title(&command),
+            map::project_mutation(&command),
+        ) else {
+            return;
+        };
+        let project_id = match &command {
+            Command::RenameProject { project_id, .. }
+            | Command::SetProjectArchived { project_id, .. }
+            | Command::DeleteProject { project_id } => project_id.clone(),
+            _ => return,
+        };
+        let shared = self.shared.clone();
+        let client = {
+            let hub = shared.hub.lock().unwrap();
+            hub.project_env
+                .get(&project_id)
+                .and_then(|env| shared.registry.get(env.as_str()))
+        };
+        self.shared.handle.spawn(async move {
+            let failure = match client {
+                None => Some("The environment is not available.".to_owned()),
+                Some(client) => client
+                    .call(t3_protocol::project::PROJECTS_MUTATE, payload)
+                    .await
+                    .err()
+                    .map(|error| map::project_error(&error)),
+            };
+            if let Some(message) = failure {
+                shared.report_action_failure(Failed::Project(&project_id), title, message);
+            }
+        });
+    }
+
     /// Reads a project folder's git refs (the draft's base-branch picker).
     fn load_refs(&self, environment_id: EnvironmentId, cwd: String) {
         let shared = self.shared.clone();
@@ -771,11 +857,17 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::RespondToQuestion { thread_id, .. }
         | Command::DismissQuestion { thread_id, .. }
         | Command::LoadDiff { thread_id, .. }
-        | Command::ArchiveThread { thread_id } => thread_id.clone(),
+        | Command::ArchiveThread { thread_id }
+        | Command::UnarchiveThread { thread_id }
+        | Command::DeleteThread { thread_id }
+        | Command::RenameThread { thread_id, .. } => thread_id.clone(),
         Command::AddEnvironment { .. }
         | Command::CreateProject { .. }
         | Command::LaunchThread { .. }
         | Command::LoadRefs { .. }
+        | Command::RenameProject { .. }
+        | Command::SetProjectArchived { .. }
+        | Command::DeleteProject { .. }
         | Command::BrowseDirectory { .. }
         | Command::RemoveEnvironment { .. }
         | Command::RenameEnvironment { .. }
@@ -807,11 +899,16 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
     outgoing.extend(map::dispatch_command(&command, &facts));
     for wire_command in outgoing {
         if let Err(error) = client.dispatch(&wire_command).await {
-            shared.report_failure(
-                &thread_id,
-                &format!("{} failed", wire_command.command_type()),
-                error,
-            );
+            match map::action_failure_title(&command) {
+                Some(title) => {
+                    shared.report_action_failure(Failed::Thread(&thread_id), title, error)
+                }
+                None => shared.report_failure(
+                    &thread_id,
+                    &format!("{} failed", wire_command.command_type()),
+                    error,
+                ),
+            }
             return;
         }
     }
@@ -869,6 +966,9 @@ impl Backend for ClientBackend {
                 cwd,
             } => self.load_refs(environment_id, cwd),
             launch @ Command::LaunchThread { .. } => self.launch_thread(launch),
+            command @ (Command::RenameProject { .. }
+            | Command::SetProjectArchived { .. }
+            | Command::DeleteProject { .. }) => self.mutate_project(command),
             other => self.dispatch(other),
         }
     }

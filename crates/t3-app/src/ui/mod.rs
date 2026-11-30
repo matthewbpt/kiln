@@ -6,6 +6,7 @@ mod composer;
 mod diff_panel;
 mod draft;
 mod environment_dialog;
+mod manage;
 mod palette;
 mod project_dialog;
 mod question_card;
@@ -25,7 +26,8 @@ use gpui_kit::*;
 
 use crate::backend::Backend;
 use crate::model::{
-    AppState, Command, DraftTarget, ProjectId, RequestId, ThreadId, TranscriptChange, Update,
+    AppState, Command, Confirmation, DraftTarget, ProjectId, RequestId, ThreadId, TranscriptChange,
+    Update,
 };
 use crate::theme::ActiveTokens as _;
 use environment_dialog::AddEnvironmentDialog;
@@ -90,6 +92,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("up", PalettePrevious, Some("Palette > Input")),
         KeyBinding::new("escape", CloseOverlay, Some("Palette > Input")),
         KeyBinding::new("escape", CloseOverlay, Some("Settings > Input")),
+        KeyBinding::new("escape", CloseOverlay, Some("RenameDialog > Input")),
         // Arrow keys navigate threads unless a text field has focus (the
         // field's own bindings win there); cmd/ctrl-alt works everywhere.
         KeyBinding::new("down", SelectNextThread, Some("Workspace && !Terminal")),
@@ -127,10 +130,14 @@ pub struct Workspace {
     preferences_path: Option<std::path::PathBuf>,
     add_environment: Option<AddEnvironmentDialog>,
     add_project: Option<AddProjectDialog>,
+    rename: Option<manage::RenameDialog>,
+    confirm: Option<Confirmation>,
     /// The native folder picker is open: don't stack a second one.
     picking_project_folder: bool,
     /// A problem to show in the sidebar until dismissed (e.g. a failed add-project).
     notice: Option<String>,
+    /// A neutral confirmation to show in the sidebar until dismissed (e.g. "Path copied").
+    info: Option<String>,
     /// Projects the backend reported that we asked for: opened once the window is at hand.
     opened_projects: Vec<ProjectId>,
     /// A new-thread draft's thread has arrived: its composer takes over once the window is at hand.
@@ -209,8 +216,11 @@ impl Workspace {
             preferences_path: None,
             add_environment: None,
             add_project: None,
+            rename: None,
+            confirm: None,
             picking_project_folder: false,
             notice: None,
+            info: None,
             opened_projects: Vec::new(),
             launched: false,
             backend_selection: None,
@@ -250,6 +260,9 @@ impl Workspace {
         }
         if let Some(result) = outcome.link_environment {
             self.finish_link_environment(result);
+        }
+        if let Some(message) = outcome.action_error {
+            self.notice = Some(message);
         }
         if let Some(message) = outcome.add_project_error {
             self.finish_add_project_error(message);
@@ -453,7 +466,11 @@ impl Workspace {
     }
 
     fn close_overlay(&mut self, _: &CloseOverlay, window: &mut Window, cx: &mut Context<Self>) {
-        if self.add_environment.is_some() {
+        if self.confirm.is_some() {
+            self.close_confirm(cx);
+        } else if self.rename.is_some() {
+            self.close_rename(window, cx);
+        } else if self.add_environment.is_some() {
             self.add_environment = None;
             cx.notify();
         } else if self.add_project.is_some() {
@@ -611,6 +628,12 @@ impl Render for Workspace {
             })
             .when(self.add_project.is_some(), |d| {
                 d.child(self.render_add_project(window, cx))
+            })
+            .when(self.rename.is_some(), |d| {
+                d.child(self.render_rename(window, cx))
+            })
+            .when(self.confirm.is_some(), |d| {
+                d.child(self.render_confirm(window, cx))
             })
     }
 }

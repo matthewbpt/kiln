@@ -84,6 +84,8 @@ pub struct Project {
     pub environment_id: EnvironmentId,
     pub name: String,
     pub workspace_root: String,
+    /// Archived projects leave the sidebar (and every picker); their threads and files are kept.
+    pub archived: bool,
 }
 
 /// The folders a server found under a partly typed path (`filesystem.browse`).

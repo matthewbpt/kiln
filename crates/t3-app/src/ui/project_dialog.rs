@@ -180,8 +180,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         match self.state.add_project(environment_id, path) {
-            Ok(AddProject::Existing { command }) => {
+            Ok(AddProject::Existing { unarchive, command }) => {
                 self.add_project = None;
+                self.execute(unarchive);
                 self.show_new_thread(command, window, cx);
             }
             Ok(AddProject::Creating(command)) => {

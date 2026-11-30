@@ -9,11 +9,18 @@ use super::{
 };
 
 /// What adding a folder did.
+// `Command` carries a whole thread launch, so the two-command variant is the large one; this is
+// built once per add, not stored.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, PartialEq)]
 pub enum AddProject {
     /// The folder already is a project here: its latest thread is selected, or a new-thread
-    /// draft is open when it has none (`command` loads the draft's refs).
-    Existing { command: Option<Command> },
+    /// draft is open when it has none (`command` loads the draft's refs). Adding an archived
+    /// project's folder brings the project back: send `unarchive` first.
+    Existing {
+        unarchive: Option<Command>,
+        command: Option<Command>,
+    },
     /// Send this command. The project opens (with a new-thread draft) once the server reports it.
     Creating(Command),
 }
@@ -59,12 +66,25 @@ impl AppState {
 
         if let Some(existing) = self.find_project_by_path(environment_id, &path) {
             let project_id = existing.id.clone();
+            let archived = existing.archived;
             let latest = self
                 .threads
                 .values()
                 .filter(|t| t.project_id == project_id && !t.archived)
                 .max_by(|a, b| a.updated_at.cmp(&b.updated_at).then(b.id.cmp(&a.id)))
                 .map(|t| t.id.clone());
+            // Unarchived at once: the project is about to be opened.
+            let unarchive = if archived {
+                if let Some(project) = self.projects.iter_mut().find(|p| p.id == project_id) {
+                    project.archived = false;
+                }
+                Some(Command::SetProjectArchived {
+                    project_id: project_id.clone(),
+                    archived: false,
+                })
+            } else {
+                None
+            };
             let command = match latest {
                 Some(thread) => {
                     self.collapsed.remove(&project_id);
@@ -74,7 +94,7 @@ impl AppState {
                 }
                 None => self.start_draft(DraftTarget::Project(project_id)),
             };
-            return Ok(AddProject::Existing { command });
+            return Ok(AddProject::Existing { unarchive, command });
         }
 
         let project_id = ProjectId::new(uuid::Uuid::new_v4().to_string());

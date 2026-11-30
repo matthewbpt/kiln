@@ -11,6 +11,8 @@ pub enum PaletteAction {
     AddProject,
     AddEnvironment,
     ArchiveThread,
+    UnarchiveThread,
+    RenameThread,
     ToggleArchived,
     SwitchTheme,
     OpenSettings,

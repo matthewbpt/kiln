@@ -858,3 +858,63 @@ fn project_commands_need_no_thread_dispatch() {
     };
     assert!(dispatch_command(&create, &ThreadFacts::default()).is_none());
 }
+
+#[test]
+fn project_commands_become_projects_mutate_payloads() {
+    let strip = |mut v: Value| {
+        v.as_object_mut().unwrap().remove("commandId").unwrap();
+        v
+    };
+    let rename = Command::RenameProject {
+        project_id: ProjectId::new("p"),
+        title: "Shiny".into(),
+    };
+    assert_eq!(
+        strip(project_mutation(&rename).unwrap()),
+        json!({"type": "project.update", "projectId": "p", "title": "Shiny"})
+    );
+    let archive = Command::SetProjectArchived {
+        project_id: ProjectId::new("p"),
+        archived: true,
+    };
+    assert_eq!(
+        strip(project_mutation(&archive).unwrap()),
+        json!({"type": "project.update", "projectId": "p", "archived": true})
+    );
+    let delete = Command::DeleteProject {
+        project_id: ProjectId::new("p"),
+    };
+    assert_eq!(
+        strip(project_mutation(&delete).unwrap()),
+        json!({"type": "project.delete", "projectId": "p", "force": true})
+    );
+    // These go to projects.mutate, not the thread dispatcher.
+    for command in [&rename, &archive, &delete] {
+        assert!(dispatch_command(command, &ThreadFacts::default()).is_none());
+        assert!(action_failure_title(command).is_some());
+    }
+}
+
+#[test]
+fn thread_management_commands_dispatch_the_orchestration_commands() {
+    let facts = ThreadFacts::default();
+    let thread_id = ThreadId::new("t");
+    let value = |c: &Command| serde_json::to_value(dispatch_command(c, &facts).unwrap()).unwrap();
+
+    let rename = value(&Command::RenameThread {
+        thread_id: thread_id.clone(),
+        title: "Plan".into(),
+    });
+    assert_eq!(rename["type"], "thread.metadata.update");
+    assert_eq!(rename["threadId"], "t");
+    assert_eq!(rename["title"], "Plan");
+    assert_eq!(
+        value(&Command::UnarchiveThread {
+            thread_id: thread_id.clone()
+        })["type"],
+        "thread.unarchive"
+    );
+    let delete = value(&Command::DeleteThread { thread_id });
+    assert_eq!(delete["type"], "thread.delete");
+    assert_eq!(delete["threadId"], "t");
+}

@@ -23,6 +23,7 @@ fn project(id: &str, name: &str, env: &str, root: &str) -> Project {
         environment_id: EnvironmentId::new(env),
         name: name.to_owned(),
         workspace_root: root.to_owned(),
+        archived: false,
     }
 }
 

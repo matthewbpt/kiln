@@ -46,6 +46,17 @@ impl DemoInner {
                     None => s.threads.push(shell.clone()),
                 }
             }
+            Update::ProjectUpserted(project) => {
+                match s.projects.iter_mut().find(|p| p.id == project.id) {
+                    Some(p) => *p = project.clone(),
+                    None => s.projects.push(project.clone()),
+                }
+            }
+            Update::ProjectRemoved(id) => {
+                s.projects.retain(|p| &p.id != id);
+                s.threads.retain(|t| &t.project_id != id);
+            }
+            Update::ThreadRemoved(id) => s.threads.retain(|t| &t.id != id),
             Update::ItemUpserted { thread_id, item } => {
                 let items = transcript_mut(s, thread_id);
                 match items.iter_mut().find(|i| i.id == item.id) {
@@ -131,6 +142,21 @@ impl DemoBackend {
                 snapshot,
                 ..Default::default()
             })),
+        }
+    }
+
+    /// Edits a project and tells the view, as the server's shell stream would.
+    fn update_project(&self, id: &ProjectId, edit: impl FnOnce(&mut Project)) {
+        let mut inner = self.inner.lock().unwrap();
+        let found = inner
+            .snapshot
+            .projects
+            .iter()
+            .find(|p| &p.id == id)
+            .cloned();
+        if let Some(mut project) = found {
+            edit(&mut project);
+            inner.broadcast(Update::ProjectUpserted(project));
         }
     }
 
@@ -351,6 +377,7 @@ impl Backend for DemoBackend {
                         environment_id,
                         name: title,
                         workspace_root,
+                        archived: false,
                     }));
             }
             Command::BrowseDirectory {
@@ -398,6 +425,39 @@ impl Backend for DemoBackend {
                     shell.archived = true;
                     inner.broadcast(Update::ThreadUpserted(shell));
                 }
+            }
+            Command::UnarchiveThread { thread_id } => {
+                let mut inner = self.inner.lock().unwrap();
+                if let Some(mut shell) = inner.shell(&thread_id) {
+                    shell.archived = false;
+                    inner.broadcast(Update::ThreadUpserted(shell));
+                }
+            }
+            Command::RenameThread { thread_id, title } => {
+                let mut inner = self.inner.lock().unwrap();
+                if let Some(mut shell) = inner.shell(&thread_id) {
+                    shell.title = title;
+                    inner.broadcast(Update::ThreadUpserted(shell));
+                }
+            }
+            Command::DeleteThread { thread_id } => {
+                self.inner
+                    .lock()
+                    .unwrap()
+                    .broadcast(Update::ThreadRemoved(thread_id));
+            }
+            Command::RenameProject { project_id, title } => {
+                self.update_project(&project_id, |project| project.name = title);
+            }
+            Command::SetProjectArchived {
+                project_id,
+                archived,
+            } => self.update_project(&project_id, |project| project.archived = archived),
+            Command::DeleteProject { project_id } => {
+                self.inner
+                    .lock()
+                    .unwrap()
+                    .broadcast(Update::ProjectRemoved(project_id));
             }
             // Answers are applied optimistically by the view-model; the scripted agent moves on
             // without them.
@@ -890,18 +950,21 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
                 environment_id: EnvironmentId::new("env-local"),
                 name: "t3-rust".into(),
                 workspace_root: "~/Projects/t3-rust".into(),
+                archived: false,
             },
             Project {
                 id: ProjectId::new("p-t3code"),
                 environment_id: EnvironmentId::new("env-local"),
                 name: "t3code".into(),
                 workspace_root: "~/Projects/reference/t3code".into(),
+                archived: false,
             },
             Project {
                 id: ProjectId::new("p-api"),
                 environment_id: EnvironmentId::new("env-devbox"),
                 name: "api-server".into(),
                 workspace_root: "/srv/api-server".into(),
+                archived: false,
             },
         ],
         threads: vec![sidebar_thread, flaky, diff, archived, long, relay, remote],
