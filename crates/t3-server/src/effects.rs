@@ -149,8 +149,10 @@ pub(crate) fn spawn_workers(
         .collect()
 }
 
-/// Startup recovery: requeue replay-safe effects that were running, cancel the process-bound
-/// ones, and interrupt every run whose provider turn died with the old process.
+/// Startup recovery: requeue replay-safe effects that were running, retire the process-bound
+/// ones (running or still waiting: their provider session died with the process), interrupt
+/// every run whose provider turn died with the old process (which also cancels the requests it
+/// was waiting on), and replay delegation settlement the old process did not get to.
 pub(crate) async fn recover(orchestrator: &Orchestrator) {
     match orchestrator
         .blocking(|store| store.reconcile_outbox(REPLAY_SAFE_EFFECT_TYPES))
@@ -183,6 +185,8 @@ pub(crate) async fn recover(orchestrator: &Orchestrator) {
             }
         }
     }
+    // Results that landed just before the old process died, and the wakes they should cause.
+    orchestrator.settle_delegations_after_restart().await;
 }
 
 /// A provider session's record, as attached to a thread.
@@ -247,23 +251,8 @@ impl EffectHandler for OrchestratorEffects {
                 answers,
                 ..
             } => {
-                let live = self
-                    .orchestrator
-                    .inner
-                    .sessions
-                    .get(thread_id.as_str())
-                    .ok_or("The provider session is gone, so the request cannot be answered.")?;
-                let decision = decision
-                    .and_then(|d| serde_json::to_value(d).ok())
-                    .and_then(|d| serde_json::from_value(d).ok());
-                live.respond(RuntimeRequestResponse {
-                    request_id: request_id.to_string(),
-                    decision,
-                    feedback,
-                    answers,
-                })
-                .await
-                .map_err(text)
+                self.respond(thread_id, request_id, decision, feedback, answers)
+                    .await
             }
             Effect::CheckpointCapture { run_id, scope_id } => {
                 self.capture(thread_id, &run_id, &scope_id, false).await
@@ -566,40 +555,69 @@ impl OrchestratorEffects {
         Ok(live)
     }
 
+    /// The run a provider turn belongs to, if that run still owns the thread's turn. An effect
+    /// outlives the run it was meant for (a retry, a lost race, a restart), so every effect that
+    /// acts on a turn checks this first and does nothing for a run that is over.
+    fn open_run_of_turn(
+        projection: &t3_protocol::orchestration::ThreadProjection,
+        provider_turn_id: &ProviderTurnId,
+    ) -> Option<t3_protocol::orchestration::Run> {
+        let turn = projection
+            .provider_turns
+            .iter()
+            .find(|turn| &turn.id == provider_turn_id)?;
+        let run_id = projection
+            .nodes
+            .iter()
+            .find(|node| node.id == turn.node_id)?
+            .run_id
+            .as_ref()?;
+        projection
+            .runs
+            .iter()
+            .find(|run| &run.id == run_id)
+            .filter(|run| {
+                matches!(
+                    run.status,
+                    RunStatus::Preparing
+                        | RunStatus::Starting
+                        | RunStatus::Running
+                        | RunStatus::Waiting
+                )
+            })
+            .cloned()
+    }
+
     async fn interrupt(
         &self,
         thread_id: &ThreadId,
         provider_turn_id: ProviderTurnId,
     ) -> Result<(), String> {
-        match self.orchestrator.inner.sessions.get(thread_id.as_str()) {
-            Some(live) => live
+        let live = self.orchestrator.inner.sessions.get(thread_id.as_str());
+        if let Some(live) = live.filter(|live| live.has_turn(provider_turn_id.as_str())) {
+            return live
                 .interrupt_turn(provider_turn_id.to_string())
                 .await
-                .map_err(text),
-            None => {
-                // No process to stop (the server restarted): the run is over.
-                let projection = self
-                    .orchestrator
-                    .projection(thread_id)
-                    .await
-                    .map_err(text)?;
-                if let Some(run) = projection.and_then(|p| {
-                    p.runs
-                        .into_iter()
-                        .find(|r| matches!(r.status, RunStatus::Running | RunStatus::Starting))
-                }) {
-                    let input = ProviderInput::TurnCompleted {
-                        run_id: run.id,
-                        outcome: TurnOutcome::Interrupted,
-                    };
-                    self.orchestrator
-                        .ingest(thread_id, input)
-                        .await
-                        .map_err(text)?;
-                }
-                Ok(())
-            }
+                .map_err(text);
         }
+        // Nothing live owns the turn: it already ended, or its process is gone (a restart). Only
+        // that turn's own run is settled, and only if it is still open; a newer run is not ours.
+        let projection = self
+            .orchestrator
+            .projection(thread_id)
+            .await
+            .map_err(text)?;
+        if let Some(run) = projection.and_then(|p| Self::open_run_of_turn(&p, &provider_turn_id)) {
+            let input = ProviderInput::TurnCompleted {
+                run_id: run.id,
+                outcome: TurnOutcome::Interrupted,
+            };
+            self.orchestrator
+                .ingest(thread_id, input)
+                .await
+                .map_err(text)?;
+        }
+        Ok(())
     }
 
     async fn steer(
@@ -608,18 +626,28 @@ impl OrchestratorEffects {
         provider_turn_id: ProviderTurnId,
         message_id: t3_protocol::ids::MessageId,
     ) -> Result<(), String> {
-        let live = self
-            .orchestrator
-            .inner
-            .sessions
-            .get(thread_id.as_str())
-            .ok_or("The provider session is gone, so the message cannot be delivered.")?;
         let projection = self
             .orchestrator
             .projection(thread_id)
             .await
             .map_err(text)?
             .ok_or("The thread no longer exists.")?;
+        let live = self
+            .orchestrator
+            .inner
+            .sessions
+            .get(thread_id.as_str())
+            .filter(|live| live.has_turn(provider_turn_id.as_str()));
+        let Some(live) = live else {
+            // The turn is over: there is nobody to steer. A turn that should still be running
+            // but has no session is worth a retry.
+            return match Self::open_run_of_turn(&projection, &provider_turn_id) {
+                Some(_) => {
+                    Err("The provider session is gone, so the message cannot be delivered.".into())
+                }
+                None => Ok(()),
+            };
+        };
         let message = projection
             .messages
             .iter()
@@ -631,6 +659,60 @@ impl OrchestratorEffects {
                 message_id: message_id.to_string(),
                 text: message.text.clone(),
             },
+        })
+        .await
+        .map_err(text)
+    }
+
+    /// Hands a person's answer to the provider session that asked. An answer for a run that has
+    /// ended has nobody to hear it.
+    async fn respond(
+        &self,
+        thread_id: &ThreadId,
+        request_id: t3_protocol::ids::RuntimeRequestId,
+        decision: Option<t3_protocol::orchestration::ApprovalDecision>,
+        feedback: Option<String>,
+        answers: Option<serde_json::Map<String, Value>>,
+    ) -> Result<(), String> {
+        let projection = self
+            .orchestrator
+            .projection(thread_id)
+            .await
+            .map_err(text)?;
+        let run_is_open = projection.is_none_or(|p| {
+            p.runtime_requests
+                .iter()
+                .find(|request| request.id == request_id)
+                .and_then(|request| p.nodes.iter().find(|node| node.id == request.node_id))
+                .and_then(|node| node.run_id.as_ref())
+                .and_then(|run_id| p.runs.iter().find(|run| &run.id == run_id))
+                .is_some_and(|run| {
+                    matches!(
+                        run.status,
+                        RunStatus::Preparing
+                            | RunStatus::Starting
+                            | RunStatus::Running
+                            | RunStatus::Waiting
+                    )
+                })
+        });
+        if !run_is_open {
+            return Ok(());
+        }
+        let live = self
+            .orchestrator
+            .inner
+            .sessions
+            .get(thread_id.as_str())
+            .ok_or("The provider session is gone, so the request cannot be answered.")?;
+        let decision = decision
+            .and_then(|d| serde_json::to_value(d).ok())
+            .and_then(|d| serde_json::from_value(d).ok());
+        live.respond(RuntimeRequestResponse {
+            request_id: request_id.to_string(),
+            decision,
+            feedback,
+            answers,
         })
         .await
         .map_err(text)

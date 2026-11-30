@@ -41,6 +41,14 @@ impl LiveSession {
         }
     }
 
+    /// Whether this session still owns the provider turn (it has not ended).
+    pub fn has_turn(&self, provider_turn_id: &str) -> bool {
+        self.mapper
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .has_turn(provider_turn_id)
+    }
+
     pub fn set_pump(&self, handle: tokio::task::AbortHandle) {
         *self.pump.lock().unwrap() = Some(handle);
     }
