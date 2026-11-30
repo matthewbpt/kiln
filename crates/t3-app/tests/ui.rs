@@ -578,7 +578,11 @@ fn settings_change_the_theme_the_default_model_and_manage_environments(cx: &mut 
         assert!(window.try_find("reconnect-env-devbox").is_some());
         assert!(window.try_find("reconnect-env-local").is_none());
         window.click("reconnect-env-devbox", cx);
+        // Removing asks first.
         window.click("remove-env-devbox", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("confirm-dialog").is_some());
+        window.click("confirm-accept", cx);
     })
     .unwrap();
     assert_eq!(
@@ -1117,5 +1121,29 @@ fn a_seeded_ui_font_replaces_the_system_font_without_losing_the_registered_theme
             cx.theme().background,
             t3_app::theme::Tokens::for_appearance(t3_app::theme::Appearance::Light).background
         );
+    });
+}
+
+#[gpui_kit::test]
+fn the_empty_main_pane_has_a_button_that_starts_adding_a_project(cx: &mut TestAppContext) {
+    use t3_app::model::EnvironmentKind::Local;
+    let ((window, ..), _tx) = empty_world(cx, &[("local", Local)]);
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.click("empty-state-action", cx);
+    });
+    assert!(cx.did_prompt_for_paths(), "the folder picker opens");
+}
+
+#[gpui_kit::test]
+fn a_new_thread_says_what_to_do_until_the_first_message(cx: &mut TestAppContext) {
+    let (window, _workspace, _) = open(cx);
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        // A thread with a transcript has no hint; a brand new one does.
+        assert!(window.try_find("empty-transcript").is_none());
+        window.press("secondary-n", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("empty-transcript").is_some());
     });
 }

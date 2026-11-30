@@ -1587,3 +1587,47 @@ fn a_refused_command_is_reported_as_a_message() {
         Some("Failed to rename thread: nope")
     );
 }
+
+#[test]
+fn removing_an_environment_asks_first() {
+    let mut s = state();
+    let prompt = s
+        .environment_removal_prompt(&EnvironmentId::new("remote"))
+        .unwrap();
+    assert_eq!(prompt.title, "Remove environment \"remote\"?");
+    assert_eq!(
+        s.confirmed(&prompt.action),
+        Some(Command::RemoveEnvironment {
+            environment_id: EnvironmentId::new("remote")
+        })
+    );
+    assert!(
+        s.environment_removal_prompt(&EnvironmentId::new("gone"))
+            .is_none()
+    );
+}
+
+#[test]
+fn a_thread_archived_here_stays_when_the_server_drops_it_from_the_live_stream() {
+    let mut s = state();
+    s.archive_thread(&tid("a1"));
+    // Real servers answer an archive with a removal from the live shell stream.
+    s.apply(Update::ThreadRemoved(tid("a1")));
+    assert!(
+        s.thread(&tid("a1")).unwrap().archived,
+        "still listed as archived"
+    );
+    // Unarchiving brings it back through the live stream.
+    s.unarchive_thread(&tid("a1"));
+    s.apply(Update::ThreadUpserted(thread("a1", "a", 1)));
+    assert!(!s.thread(&tid("a1")).unwrap().archived);
+
+    // Deleting an archived thread does remove it.
+    s.archive_thread(&tid("a1"));
+    s.confirmed(&ConfirmedAction::DeleteThread(tid("a1")));
+    s.apply(Update::ThreadRemoved(tid("a1")));
+    assert!(s.thread(&tid("a1")).is_none());
+    // A live thread's removal is always a removal.
+    s.apply(Update::ThreadRemoved(tid("b1")));
+    assert!(s.thread(&tid("b1")).is_none());
+}

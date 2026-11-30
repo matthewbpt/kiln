@@ -5,7 +5,7 @@
 //! archiving and unarchiving are shown at once, as before. Deleting only moves the selection
 //! away: the row goes when the server says the thread is gone.
 
-use super::{AppState, Command, ProjectId, ThreadId};
+use super::{AppState, Command, EnvironmentId, ProjectId, ThreadId};
 
 /// Something destructive the user must confirm, and what to do once they have.
 #[derive(Clone, Debug, PartialEq)]
@@ -21,6 +21,7 @@ pub struct Confirmation {
 pub enum ConfirmedAction {
     DeleteProject(ProjectId),
     DeleteThread(ThreadId),
+    RemoveEnvironment(EnvironmentId),
 }
 
 fn plural(count: usize, one: &str, other: &str) -> String {
@@ -96,6 +97,21 @@ impl AppState {
         })
     }
 
+    /// What to ask before forgetting a paired environment (its projects and threads leave the
+    /// sidebar; the machine itself is untouched).
+    pub fn environment_removal_prompt(&self, id: &EnvironmentId) -> Option<Confirmation> {
+        let environment = self.environments.iter().find(|e| &e.id == id)?;
+        Some(Confirmation {
+            title: format!("Remove environment \"{}\"?", environment.label),
+            detail: vec![
+                "This computer forgets the pairing; its projects and threads leave the sidebar. Nothing on that machine is deleted."
+                    .into(),
+            ],
+            confirm_label: "Remove environment".into(),
+            action: ConfirmedAction::RemoveEnvironment(id.clone()),
+        })
+    }
+
     /// What to ask before deleting a thread.
     pub fn thread_deletion_prompt(&self, id: &ThreadId) -> Option<Confirmation> {
         let thread = self.threads.get(id)?;
@@ -112,6 +128,9 @@ impl AppState {
         match action {
             ConfirmedAction::DeleteProject(id) => self.delete_project(id),
             ConfirmedAction::DeleteThread(id) => self.delete_thread(id),
+            ConfirmedAction::RemoveEnvironment(id) => Some(Command::RemoveEnvironment {
+                environment_id: id.clone(),
+            }),
         }
     }
 
@@ -125,6 +144,7 @@ impl AppState {
 
     fn delete_thread(&mut self, id: &ThreadId) -> Option<Command> {
         self.threads.get(id)?;
+        self.deleting.insert(id.clone());
         if self.selected.as_ref() == Some(id) {
             self.selected = self.neighbour_of(id, |_| true);
         }

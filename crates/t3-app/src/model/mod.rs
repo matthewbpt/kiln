@@ -314,6 +314,8 @@ pub struct AppState {
     default_model: Option<ModelSelection>,
     /// The machines this computer's server is linked to, in the order it lists them.
     linked_environments: Vec<LinkedEnvironment>,
+    /// Threads the user confirmed deleting, until the server reports them gone.
+    deleting: HashSet<ThreadId>,
     /// A project we asked the server to create and will open once it shows up.
     pending_project: Option<ProjectId>,
 }
@@ -404,7 +406,14 @@ impl AppState {
                 self.pending_send.remove(&shell.id);
                 self.threads.insert(shell.id.clone(), shell);
             }
-            Update::ThreadRemoved(id) => self.remove_thread(&id),
+            Update::ThreadRemoved(id) => {
+                // A server drops an archived thread from its live shell stream; a thread archived
+                // here stays (as archived) unless it is being deleted.
+                let deleting = self.deleting.remove(&id);
+                if deleting || !self.threads.get(&id).is_some_and(|t| t.archived) {
+                    self.remove_thread(&id);
+                }
+            }
             Update::TranscriptLoaded { thread_id, items } => {
                 self.transcripts
                     .insert(thread_id.clone(), Transcript::new(items));

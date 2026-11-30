@@ -383,6 +383,14 @@ impl Workspace {
         self.ask(self.state.project_removal_prompt(id), cx);
     }
 
+    pub(super) fn ask_remove_environment(
+        &mut self,
+        id: &crate::model::EnvironmentId,
+        cx: &mut Context<Self>,
+    ) {
+        self.ask(self.state.environment_removal_prompt(id), cx);
+    }
+
     pub fn ask_delete_thread(&mut self, id: &ThreadId, cx: &mut Context<Self>) {
         self.ask(self.state.thread_deletion_prompt(id), cx);
     }

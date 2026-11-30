@@ -175,7 +175,8 @@ impl Hub {
             }
             Update::ThreadRemoved(id) => {
                 s.threads.retain(|t| &t.id != id);
-                self.thread_env.remove(id);
+                // Kept: an archived thread leaves the live stream but can still be unarchived
+                // or deleted, and those commands go to its environment.
             }
             Update::ProvidersUpdated {
                 environment_id,

@@ -1,5 +1,6 @@
 //! Main pane: thread header, virtualized transcript, composer.
 
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{Icon, IconName, Sizable as _, spinner::Spinner};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -28,24 +29,41 @@ impl Workspace {
             .bg(tokens.background);
 
         let Some(thread) = self.state.selected_thread().cloned() else {
+            let has_projects = self.state.has_projects();
+            let key = if cfg!(target_os = "macos") {
+                "⌘N"
+            } else {
+                "Ctrl+N"
+            };
+            let (message, button) = if has_projects {
+                (
+                    format!("Select a thread, or press {key} to start one"),
+                    "New thread",
+                )
+            } else {
+                (
+                    format!("Add a project to get started, or press {key} to pick a folder"),
+                    "Add project",
+                )
+            };
             return main.child(self.render_empty_header(&tokens)).child(
                 div()
                     .flex()
+                    .flex_col()
                     .flex_1()
                     .items_center()
                     .justify_center()
+                    .gap_3()
                     .text_color(tokens.muted_foreground)
+                    .child(message)
                     .child(
-                        match (self.state.has_projects(), cfg!(target_os = "macos")) {
-                            (false, true) => {
-                                "Add a project to get started: press ⌘N to pick a folder"
-                            }
-                            (false, false) => {
-                                "Add a project to get started: press Ctrl+N to pick a folder"
-                            }
-                            (true, true) => "Select a thread, or press ⌘N to start one",
-                            (true, false) => "Select a thread, or press Ctrl+N to start one",
-                        },
+                        Button::new("empty-state-action")
+                            .primary()
+                            .small()
+                            .label(button)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.new_thread(&super::NewThread, window, cx)
+                            })),
                     ),
             );
         };
@@ -160,7 +178,21 @@ impl Workspace {
                     .line_height(px(22.))
                     .flex_1()
                     .min_h_0()
-                    .child(list),
+                    .child(list)
+                    .when(self.state.transcript(&thread.id).items().is_empty(), |d| {
+                        d.child(
+                            div()
+                                .id("empty-transcript")
+                                .test_support()
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(tokens.muted_foreground)
+                                .child("Send a message to get started"),
+                        )
+                    }),
             )
             .child(self.render_composer(window, cx))
             .children(self.render_terminal_dock(cx))

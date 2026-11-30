@@ -65,11 +65,9 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Asks before forgetting an environment (as T3 does for its destructive actions).
     pub(super) fn remove_environment(&mut self, id: &EnvironmentId, cx: &mut Context<Self>) {
-        self.backend.execute(Command::RemoveEnvironment {
-            environment_id: id.clone(),
-        });
-        cx.notify();
+        self.ask_remove_environment(id, cx);
     }
 
     /// The backend's answer to [`Command::AddEnvironment`].
