@@ -584,6 +584,8 @@ fn settings_change_the_theme_the_default_model_and_manage_environments(cx: &mut 
     assert_eq!(
         commands.borrow().clone(),
         vec![
+            // Opening Settings reads the links again.
+            Command::RefreshLinks,
             Command::ReconnectEnvironment {
                 environment_id: EnvironmentId::new("env-devbox")
             },
@@ -593,6 +595,62 @@ fn settings_change_the_theme_the_default_model_and_manage_environments(cx: &mut 
         ]
     );
     assert_eq!(Preferences::load(&path).theme, ThemePreference::Dark);
+}
+
+#[gpui_kit::test]
+fn settings_list_the_linked_environments_and_unlink_one(cx: &mut TestAppContext) {
+    use t3_app::model::{LinkAccess, LinkStatus, LinkedEnvironment};
+    let link = |id: &str, label: &str, status| LinkedEnvironment {
+        environment_id: id.to_owned(),
+        label: label.to_owned(),
+        urls: vec![format!("http://{id}:3774")],
+        access: LinkAccess::Auto,
+        status,
+        expires_at: None,
+        last_error: None,
+    };
+    let (window, _workspace, commands, _, pushed) = open_with_hooks(cx);
+    let step = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+        cx.update_window(window.into(), |_, window, cx| f(window, cx))
+            .unwrap();
+    };
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        window.click("open-settings", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("settings-linked-environments").is_some());
+        assert!(window.try_find("settings-link-env-b").is_none(), "none yet");
+    });
+
+    // What the server reports is listed; an unreachable one still is.
+    let tx = pushed.borrow().clone().unwrap();
+    tx.try_send(Update::LinksLoaded(vec![
+        link("env-b", "Yoga", LinkStatus::Reachable),
+        link("env-c", "Box", LinkStatus::Unreachable),
+    ]))
+    .unwrap();
+    cx.run_until_parked();
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("settings-link-env-b").is_some());
+        assert!(window.try_find("settings-link-env-c").is_some());
+        window.click("unlink-env-b", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("settings-link-env-b").is_none(),
+            "gone at once"
+        );
+        assert!(window.try_find("settings-link-env-c").is_some());
+    });
+    assert_eq!(
+        commands.borrow().clone(),
+        vec![
+            Command::RefreshLinks,
+            Command::UnlinkEnvironment {
+                linked_environment_id: "env-b".into()
+            },
+        ]
+    );
 }
 
 #[gpui_kit::test]

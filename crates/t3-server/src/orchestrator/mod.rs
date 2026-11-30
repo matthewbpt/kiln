@@ -12,6 +12,7 @@ mod locks;
 mod managed;
 mod prepare;
 mod projects;
+mod remote;
 mod streams;
 
 pub(crate) use ingest_map::{EventMapper, failure};

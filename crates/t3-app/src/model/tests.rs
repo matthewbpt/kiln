@@ -940,3 +940,107 @@ fn archiving_the_selected_thread_selects_a_neighbour_and_sends_the_command() {
     s.archive_thread(&ThreadId::new("r1"));
     assert_eq!(s.selected(), Some(&ThreadId::new("b1")));
 }
+
+// ---- linked environments (Settings) ---------------------------------------------------
+
+fn link(id: &str, label: &str, status: LinkStatus) -> LinkedEnvironment {
+    LinkedEnvironment {
+        environment_id: id.to_owned(),
+        label: label.to_owned(),
+        urls: vec![format!("http://{id}:3774")],
+        access: LinkAccess::Auto,
+        status,
+        expires_at: None,
+        last_error: None,
+    }
+}
+
+#[test]
+fn the_links_the_server_reports_are_listed_in_its_order_and_replaced_by_the_next_report() {
+    let mut state = AppState::default();
+    assert!(state.linked_environments().is_empty());
+    state.apply(Update::LinksLoaded(vec![
+        link("env-b", "Yoga", LinkStatus::Reachable),
+        link("env-c", "Box", LinkStatus::Expired),
+    ]));
+    let labels: Vec<_> = state
+        .linked_environments()
+        .iter()
+        .map(|l| (l.label.as_str(), l.status))
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            ("Yoga", LinkStatus::Reachable),
+            ("Box", LinkStatus::Expired)
+        ]
+    );
+    state.apply(Update::LinksLoaded(vec![link(
+        "env-c",
+        "Box",
+        LinkStatus::Reachable,
+    )]));
+    assert_eq!(state.linked_environments().len(), 1);
+}
+
+#[test]
+fn linking_needs_something_typed_and_a_code_only_when_the_target_is_a_bare_host() {
+    let state = AppState::default();
+    assert_eq!(state.link_environment("  ", "abc", LinkAccess::Auto), None);
+    assert_eq!(
+        state.link_environment(
+            " http://100.64.0.5:3774/pair#token=ABCD ",
+            "",
+            LinkAccess::ReadOnly
+        ),
+        Some(Command::LinkEnvironment {
+            target: "http://100.64.0.5:3774/pair#token=ABCD".into(),
+            code: None,
+            access: LinkAccess::ReadOnly,
+        })
+    );
+    assert_eq!(
+        state.link_environment("100.64.0.5:3774", " ABCD-EFGH ", LinkAccess::default()),
+        Some(Command::LinkEnvironment {
+            target: "100.64.0.5:3774".into(),
+            code: Some("ABCD-EFGH".into()),
+            access: LinkAccess::ApprovalRequired,
+        })
+    );
+}
+
+#[test]
+fn unlinking_removes_the_row_at_once_and_asks_the_server_to_end_it() {
+    let mut state = AppState::default();
+    state.apply(Update::LinksLoaded(vec![
+        link("env-b", "Yoga", LinkStatus::Reachable),
+        link("env-c", "Box", LinkStatus::Reachable),
+    ]));
+    let command = state.unlink_environment("env-b");
+    assert_eq!(
+        command,
+        Command::UnlinkEnvironment {
+            linked_environment_id: "env-b".into()
+        }
+    );
+    let left: Vec<_> = state
+        .linked_environments()
+        .iter()
+        .map(|l| l.environment_id.as_str())
+        .collect();
+    assert_eq!(left, ["env-c"]);
+}
+
+#[test]
+fn the_outcome_of_linking_reaches_the_view() {
+    let mut state = AppState::default();
+    let ok = state.apply(Update::LinkEnvironmentFinished { error: None });
+    assert_eq!(ok.link_environment, Some(Ok(())));
+    let failed = state.apply(Update::LinkEnvironmentFinished {
+        error: Some("the code was refused".into()),
+    });
+    assert_eq!(
+        failed.link_environment,
+        Some(Err("the code was refused".into()))
+    );
+}

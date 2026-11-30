@@ -63,6 +63,17 @@ pub trait T3Api: Send + Sync + 'static {
 
     async fn thread_wait(&self, caller: &CallerContext, input: ThreadWaitInput) -> ToolResult;
 
+    /// Interrupts a thread's running turn, or with `stop` stops it as its Stop button does. The
+    /// implementation refuses a target running above `caller.limits` and one a link may not
+    /// touch (see [`crate::assert_target_within_limits`], [`crate::fence`]).
+    async fn thread_interrupt(
+        &self,
+        _caller: &CallerContext,
+        _input: ThreadInterruptInput,
+    ) -> ToolResult {
+        Err(unsupported("Interrupting threads"))
+    }
+
     async fn worktree_list(&self, caller: &CallerContext, input: WorktreeListInput) -> ToolResult;
 
     /// The calling thread's worktree.

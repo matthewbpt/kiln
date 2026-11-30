@@ -372,10 +372,57 @@ pub fn child_settled(
         status = ItemStatus::Interrupted;
     }
     let text = result_text(child, run);
+    let command_id = CommandId::new(format!(
+        "command:system:delegated-task-completion:{}:{}",
+        encode_part(task.id.as_str()),
+        encode_part(run.id.as_str())
+    ));
+    record_result(
+        parent,
+        task,
+        Finished {
+            status,
+            text,
+            provider_thread_id: run.provider_thread_id.clone(),
+            executed_model: None,
+        },
+        command_id,
+        caps,
+        now,
+        ids,
+    )
+}
+
+/// What a task ended as.
+pub(super) struct Finished {
+    pub status: ItemStatus,
+    pub text: String,
+    pub provider_thread_id: Option<t3_protocol::ids::ProviderThreadId>,
+    pub executed_model: Option<String>,
+}
+
+/// Records `finished` as the task's result on the parent: its row, node and transcript item,
+/// and the wake (`finalizeAppOwnedSubagentTask`). Shared by children here and remote tasks.
+pub(super) fn record_result(
+    parent: &ThreadProjection,
+    task: &Subagent,
+    finished: Finished,
+    command_id: CommandId,
+    caps: &Caps,
+    now: Timestamp,
+    ids: &mut dyn IdSource,
+) -> Result<Plan, Rejection> {
+    let Finished {
+        status,
+        text,
+        provider_thread_id,
+        executed_model,
+    } = finished;
     let updated = Subagent {
-        provider_thread_id: run.provider_thread_id.clone(),
+        provider_thread_id: provider_thread_id.clone(),
         status,
         result: Some(text.clone()),
+        executed_model: executed_model.or_else(|| task.executed_model.clone()),
         completed_at: Some(now),
         updated_at: now,
         ..task.clone()
@@ -384,11 +431,6 @@ pub fn child_settled(
         .run_id
         .as_ref()
         .and_then(|id| parent.runs.iter().find(|run| &run.id == id));
-    let command_id = CommandId::new(format!(
-        "command:system:delegated-task-completion:{}:{}",
-        encode_part(task.id.as_str()),
-        encode_part(run.id.as_str())
-    ));
     let delivery = plan_delivery(parent, parent_run, task, updated, ids);
     let mut ctx = Ctx::new(
         parent.clone(),
@@ -401,7 +443,7 @@ pub fn child_settled(
     if let Some(node) = parent.nodes.iter().find(|node| node.id == task.id) {
         let mut node = node.clone();
         node.status = node_status(status);
-        node.provider_thread_id = run.provider_thread_id.clone();
+        node.provider_thread_id = provider_thread_id;
         node.completed_at = Some(now);
         let meta = Meta {
             run_id: node.run_id.clone(),

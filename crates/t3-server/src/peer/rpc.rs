@@ -7,9 +7,27 @@ use serde::Deserialize;
 use t3_protocol::auth::AuthScope;
 use t3_protocol::peer::{PeerLinkCreateInput, PeerLinkError, PeerLinkRemoveInput};
 
+use super::client_pairing::PairingFor;
 use super::links::PeerLinks;
 use super::relay::{PeerThreadRelay, ThreadReadError};
 use crate::rpc::{Registry, RpcError, RpcResult};
+
+/// What the pairing is named after on the linked environment. (The session carries no client
+/// name here yet; upstream reads it from the client's Connections entry.)
+const CLIENT_LABEL: &str = "T3 Code client";
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PairClientInput {
+    environment_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PairLinkInput {
+    environment_id: String,
+    access: t3_protocol::peer::McpClientAccess,
+}
 
 #[derive(Deserialize)]
 struct Empty(#[allow(dead_code)] serde_json::Value);
@@ -60,6 +78,46 @@ pub(crate) fn register(registry: &mut Registry, links: Arc<PeerLinks>) {
                     Ok(link) => Ok(serde_json::to_value(link).expect("a link encodes")),
                     Err(error) => fail(error),
                 }
+            }
+        },
+    );
+    let pair_client = links.clone();
+    registry.register_unary(
+        "peerLinks.pairClient",
+        AuthScope::AccessWrite,
+        move |ctx, input: PairClientInput| {
+            let links = pair_client.clone();
+            async move {
+                // Never more than the client holds, nor more than a pairing grants.
+                let scopes = ctx.session.scopes.clone();
+                links
+                    .request_pairing(
+                        &input.environment_id,
+                        CLIENT_LABEL,
+                        PairingFor::Client { scopes },
+                    )
+                    .await
+                    .or_else(fail)
+            }
+        },
+    );
+    let pair_link = links.clone();
+    registry.register_unary(
+        "peerLinks.pairLink",
+        AuthScope::AccessWrite,
+        move |_, input: PairLinkInput| {
+            let links = pair_link.clone();
+            async move {
+                links
+                    .request_pairing(
+                        &input.environment_id,
+                        CLIENT_LABEL,
+                        PairingFor::Link {
+                            access: input.access,
+                        },
+                    )
+                    .await
+                    .or_else(fail)
             }
         },
     );

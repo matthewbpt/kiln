@@ -667,3 +667,39 @@ fn a_server_without_the_diff_rpcs_gives_a_plain_message() {
         "checkpoint missing"
     );
 }
+
+#[test]
+fn a_link_url_or_a_host_and_code_become_the_peer_link_payload() {
+    // The code rides in the link's fragment; the server gets its origin.
+    assert_eq!(
+        peer_link_request(
+            "http://100.64.0.5:3774/pair#token=ABCD-EFGH",
+            None,
+            LinkAccess::Auto
+        )
+        .unwrap(),
+        json!({"url": "http://100.64.0.5:3774", "pairingCode": "ABCD-EFGH", "access": "auto"})
+    );
+    assert_eq!(
+        peer_link_request("100.64.0.5:3774", Some(" abcd-efgh "), LinkAccess::ReadOnly).unwrap(),
+        json!({"url": "http://100.64.0.5:3774", "pairingCode": "abcd-efgh", "access": "read-only"})
+    );
+    // A bare host has no code to link with.
+    assert!(peer_link_request("100.64.0.5:3774", None, LinkAccess::Auto).is_err());
+}
+
+#[test]
+fn a_link_the_server_refuses_reads_as_its_own_message() {
+    use t3_client::environment::MutationError;
+    assert_eq!(
+        peer_link_error(&MutationError::Rejected {
+            message: "The pairing code was refused.".into(),
+            error: json!({})
+        }),
+        "The pairing code was refused."
+    );
+    assert_eq!(
+        peer_link_error(&MutationError::Defect(json!("unknown method"))),
+        "This server does not support linked environments."
+    );
+}

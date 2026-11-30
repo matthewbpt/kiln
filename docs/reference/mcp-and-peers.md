@@ -1052,10 +1052,66 @@ id, retries once on `404`, and parses JSON or SSE `data:` lines.
 - **Review follow-ups not done:** `T3-Sender-Thread` is parsed into `ClientCaller.sender_thread` but the
   orchestrator does not yet credit the sending thread; `linkedEnvironmentsEnabled` is a
   `ServerOptions` flag (default on), not a persisted setting.
-- **Not built:** the `t3_environment_link` card and `peerLinks.answerRequest`, `peerLinks.pairClient`/
-  `pairLink`, `POST /api/peer-link/client-pairing`, remote `delegate_task` (§3.7) and its follower,
-  `linkOrigin` inheritance by delegated children, `/api/links/thread/history` data (orchestrator has
-  no history paging; the route answers 500 `thread_read_failed`).
+- **Not built after PEER1** (see the PEER2 notes for what has since landed): the
+  `t3_environment_link` card and `peerLinks.answerRequest`.
 - **Oracle tests** (`tests/oracle_peers.rs`, `#[ignore]`) run both directions against `t3 serve`. They
   found one wire bug of ours: `t3_project_list` omitted the required `deletedAt`. A forwarded answer
   must fit the tool's `outputSchema` or the linking T3 refuses it; `tests/peers.rs` validates ours.
+
+**PEER2 notes (remote delegation, pairing, app).**
+
+- **Remote `delegate_task`.** `t3_mcp::delegate::check_remote_target` applies the forwarding
+  rules (links on, `assert_not_linked`, no `isolation:"worktree"`); the server does the rest in
+  `t3-server/src/peer/remote_delegation.rs` (`RemoteDelegation`). It picks instance/model (inherit,
+  or `target.driverKind` via the peer's `orchestrator_capabilities`), the project (named, the
+  parent's own id there, or the peer's only project; **no repository-identity matching**), then
+  forwards `t3_thread_launch` with `delegatedFrom` and `clientRequestId: delegate:<thread>:<key>`.
+  Inherited provider options travel only between full-access ends. It records the task with
+  `t3_domain::remote_request` (`delegated_task.remote.request`, driver `remote`, `childThreadId`
+  null, `remoteChild {environmentId, threadId, label, title, runId}`), and starts a follower.
+- **Follower.** One tokio task per open task: loops forwarded `t3_thread_wait {timeoutMs: 45000,
+  untilDelegatedWorkSettled: true}`, backing off 2 s → 5 min while the peer is unreachable. A
+  terminal run's answer is the last `assistant_message` of that run (`t3_thread_read`, newest page
+  first, then earlier ones; a failed run prefers its `error` item from the activity view). It ends
+  the task with `t3_domain::remote_complete`, which shares `record_result` with `child_settled`, so
+  the wake is exactly a local child's. Final refusals (`capability_denied`, `thread_not_found`,
+  `run_not_found`, unknown link) fail the task. All state is the stored `Subagent`: `Store::
+  open_remote_tasks` + `RemoteDelegation::resume` follow open tasks again after a restart; followers
+  stop with the server's shutdown signal.
+- **`task_status` / `task_cancel`.** `read_task` builds a remote task's JSON from the row alone
+  (`remoteChild` instead of `childThreadId`; fits `delegate_task`'s `outputSchema`). Cancel disposes
+  the delivery (so no wake), forwards `t3_thread_interrupt {stop:true}`, and ends the task as
+  `cancelled`. **Not built:** the stop owed to a peer that was unreachable (`stoppedThere`,
+  `stopCount`; a failed stop is only logged), and follow-ups to a finished remote task.
+- **`t3_thread_interrupt`** was missing from our MCP server (it is in the reference source, not in
+  the 0.1.13 oracle, so the oracle tests skip it). Definition from `orchestratorMcp.ts`; the handler
+  checks target modes and the link fence like `t3_thread_send`; `stop` dispatches `thread.stop`.
+- **Local children inherit `linkOrigin`**: `child_thread` clones the parent thread, so the child (and
+  its agent's token) stays in the link; a test pins it. `delegatedFrom` is cleared on children.
+- **History.** Threads are always sent whole in the first snapshot (`hasMoreHistory` is never set),
+  so `/api/links/thread/history` answers any cursor with the empty last page instead of a 500. Real
+  paging needs a bounded snapshot first.
+- **Pairing through a link.** `POST /api/peer-link/client-pairing` (link session, full access only,
+  no `Origin`) mints a 3-minute standard-scope credential for the client (scopes ∩ standard) or, with
+  `link:{access}`, a link code. `peerLinks.pairClient` / `.pairLink` (`access:write`) ask over the
+  link and answer `credential` or `unsupported {link_access|version|refused|unreachable}`. The
+  descriptor advertises `linkClientPairing` and `linkPairingForLink`. Missing: the managed-policy
+  `maxRuntimeMode` check (we have no managed policy) and the client's own name (fixed "T3 Code client").
+- **App.** Settings → "Linked environments" (`crates/t3-app/src/ui/settings.rs`): rows with status
+  dot, access, last error and Unlink; a form (link URL or host, code, access level) → `peerLinks.link`.
+  View-model in `model/links.rs`; backend maps to `peerLinks.list/link/unlink` on the embedded server.
+  **Not built:** opening relayed linked threads (read-only) from the sidebar: there is no list of a
+  peer's threads to show, and the natural entry (a remote task card) needs the transcript to render
+  `remoteChild` tasks and a `peerLinks.subscribeThread` consumer in `t3-client`.
+- **Tests.** `t3-domain/tests/remote_delegation.rs`; `t3-server/tests/remote_delegation.rs` (two
+  in-process servers: wake with result, wait mode, cancel, restart, refusals, link-origin
+  inheritance, output schemas); `peers.rs` (history route, pairing); `oracle_peers.rs` (ignored):
+  our agent delegates to a real `t3 serve` (`T3_ORACLE_RUN_AGENT=1` also runs a real one-word task
+  on `claude-haiku-5-5` and checks our task completes with its reply).
+- **Cross-machine smoke** (macOS ↔ `matthew-yoga`, tailnet): `t3r-server` built on Linux from the
+  branch; `t3r-server --home H serve --host <tailnet-ip> --port 3795` there, `environment link-code
+  --access auto --base-url http://<tailnet-ip>:3795` printed a code, `t3r-server environment link
+  http://<tailnet-ip>:3795 --pairing-code <code> --access auto` on the Mac linked, `environment list`
+  showed `Reachable`, and the link token got `403 not_a_full_access_link` from the pairing route and
+  `404 thread_not_found` from the history route across the network. No agent CLI was installed, so
+  no thread ran there; the delegate flow is covered by the in-process and oracle tests.

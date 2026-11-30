@@ -8,19 +8,22 @@
 //!   the child's work is over it records the result on the parent and queues the wake message.
 //! - [`delivery`]: acknowledge, dispose and wake-policy commands on the parent.
 //! - [`work_state`] and [`task_snapshot`]: what `task_status` reports.
+//! - [`remote_request`], [`remote_complete`]: tasks that run in a linked environment.
 //!
-//! Not modelled yet: `context-transfer.created` records, follow-ups to a finished child,
-//! worktree isolation (`defer_start` prepared runs), and remote tasks.
+//! Not modelled yet: `context-transfer.created` records, follow-ups to a finished child or
+//! remote task, worktree isolation (`defer_start` prepared runs).
 
 mod completion;
 mod delivery;
 mod progress;
+mod remote;
 mod request;
 mod wake;
 
 pub use completion::child_settled;
 pub(crate) use delivery::{acknowledge, dispose, wake_policy};
 pub use progress::{TaskSnapshot, TaskStatus, WorkState, task_snapshot, work_state};
+pub use remote::{RemoteTaskChild, RemoteTaskRequest, remote_complete, remote_request};
 pub(crate) use request::request;
 pub use wake::wake_settled;
 

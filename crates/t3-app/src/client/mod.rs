@@ -24,8 +24,8 @@ use tokio::task::JoinHandle;
 
 use crate::backend::{Backend, TerminalRequest};
 use crate::model::{
-    Catalog, Command, Environment, EnvironmentId, EnvironmentKind, ItemId, ItemKind, Project,
-    ProjectId, Snapshot, ThreadId, ThreadShell, TranscriptItem, Update,
+    Catalog, Command, Environment, EnvironmentId, EnvironmentKind, ItemId, ItemKind, LinkAccess,
+    Project, ProjectId, Snapshot, ThreadId, ThreadShell, TranscriptItem, Update,
 };
 use crate::terminal::remote::{RemoteCommand, RemoteLink};
 
@@ -512,6 +512,63 @@ impl ClientBackend {
         });
     }
 
+    /// The embedded server, which holds this computer's links.
+    fn local_client(&self) -> Option<Arc<EnvironmentClient>> {
+        self.shared
+            .registry
+            .get(self.shared.local_environment_id.as_deref()?)
+    }
+
+    /// Reads the links of this computer's server into the view.
+    fn refresh_links(&self) {
+        let shared = self.shared.clone();
+        let client = self.local_client();
+        self.shared.handle.spawn(async move {
+            refresh_links(&shared, client).await;
+        });
+    }
+
+    fn link_environment(&self, target: String, code: Option<String>, access: LinkAccess) {
+        let shared = self.shared.clone();
+        let client = self.local_client();
+        self.shared.handle.spawn(async move {
+            let result = match (
+                &client,
+                map::peer_link_request(&target, code.as_deref(), access),
+            ) {
+                (_, Err(error)) => Err(error),
+                (None, _) => Err("This computer's server is not running.".to_owned()),
+                (Some(client), Ok(payload)) => client
+                    .call("peerLinks.link", payload)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| map::peer_link_error(&e)),
+            };
+            shared.broadcast(Update::LinkEnvironmentFinished {
+                error: result.err(),
+            });
+            refresh_links(&shared, client).await;
+        });
+    }
+
+    fn unlink_environment(&self, linked_environment_id: String) {
+        let shared = self.shared.clone();
+        let client = self.local_client();
+        self.shared.handle.spawn(async move {
+            if let Some(client) = &client
+                && let Err(error) = client
+                    .call(
+                        "peerLinks.unlink",
+                        serde_json::json!({"environmentId": linked_environment_id}),
+                    )
+                    .await
+            {
+                tracing::warn!("unlinking: {}", map::peer_link_error(&error));
+            }
+            refresh_links(&shared, client).await;
+        });
+    }
+
     /// Renames a remote environment (the embedded server's "Local" label is fixed).
     fn rename_environment(&self, id: &EnvironmentId, label: String) {
         let label = label.trim().to_owned();
@@ -556,6 +613,22 @@ impl ClientBackend {
     }
 }
 
+/// Asks the embedded server for its links and tells the view. A server that cannot answer
+/// (not running, or too old for linked environments) leaves the list empty.
+async fn refresh_links(shared: &Arc<Shared>, client: Option<Arc<EnvironmentClient>>) {
+    let links = match client {
+        Some(client) => match client.call("peerLinks.list", serde_json::json!({})).await {
+            Ok(result) => crate::model::links::parse_links(&result),
+            Err(error) => {
+                tracing::debug!("listing links: {}", map::peer_link_error(&error));
+                Vec::new()
+            }
+        },
+        None => Vec::new(),
+    };
+    shared.broadcast(Update::LinksLoaded(links));
+}
+
 /// Maps one thread command to protocol commands and dispatches them in order.
 async fn run_command(shared: &Arc<Shared>, command: Command) {
     let thread_id = match &command {
@@ -570,7 +643,10 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         Command::AddEnvironment { .. }
         | Command::RemoveEnvironment { .. }
         | Command::RenameEnvironment { .. }
-        | Command::ReconnectEnvironment { .. } => return,
+        | Command::ReconnectEnvironment { .. }
+        | Command::RefreshLinks
+        | Command::LinkEnvironment { .. }
+        | Command::UnlinkEnvironment { .. } => return,
     };
     let Some(client) = shared.environment_of(&thread_id) else {
         shared.report_failure(&thread_id, "Could not send", "environment unavailable");
@@ -628,6 +704,15 @@ impl Backend for ClientBackend {
                 environment_id,
                 label,
             } => self.rename_environment(&environment_id, label),
+            Command::RefreshLinks => self.refresh_links(),
+            Command::LinkEnvironment {
+                target,
+                code,
+                access,
+            } => self.link_environment(target, code, access),
+            Command::UnlinkEnvironment {
+                linked_environment_id,
+            } => self.unlink_environment(linked_environment_id),
             Command::ReconnectEnvironment { environment_id } => {
                 if let Some(client) = self.shared.registry.get(environment_id.as_str()) {
                     client.wake();

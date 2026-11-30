@@ -7,6 +7,7 @@ use std::time::Duration;
 
 pub mod fake_provider;
 pub mod oracle;
+pub mod peers;
 pub mod rpc;
 
 pub use rpc::Rpc;

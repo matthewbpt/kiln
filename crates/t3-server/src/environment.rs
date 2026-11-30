@@ -84,6 +84,8 @@ pub fn descriptor(
                 "mcpApprovalCodes",
                 "peerLinkPairingCodes",
                 "threadProjectFromScratch",
+                "linkClientPairing",
+                "linkPairingForLink",
             ]
             .into_iter()
             .map(|flag| (flag.to_owned(), serde_json::Value::Bool(true)))

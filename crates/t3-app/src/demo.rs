@@ -255,7 +255,10 @@ impl Backend for DemoBackend {
             // The demo world has no servers to pair with.
             Command::AddEnvironment { .. }
             | Command::RemoveEnvironment { .. }
-            | Command::ReconnectEnvironment { .. } => {}
+            | Command::ReconnectEnvironment { .. }
+            | Command::RefreshLinks
+            | Command::LinkEnvironment { .. }
+            | Command::UnlinkEnvironment { .. } => {}
             Command::RenameEnvironment {
                 environment_id,
                 label,

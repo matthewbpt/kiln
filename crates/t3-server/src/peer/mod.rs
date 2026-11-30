@@ -9,10 +9,12 @@
 //! - **Linking** (we link to others): [`PeerLinks`] probes, signs in and stores the link;
 //!   [`PeerMcpClient`] forwards tool calls that name a linked environment.
 
+mod client_pairing;
 mod links;
 mod mcp_client;
 mod orchestrator_source;
 mod relay;
+mod remote_delegation;
 mod rpc;
 mod store;
 mod thread_routes;
@@ -29,6 +31,8 @@ pub use links::{
 };
 pub use mcp_client::PeerMcpClient;
 pub use relay::{PeerThreadRelay, ThreadReadError};
+pub(crate) use remote_delegation::task_json as remote_task_json;
+pub use remote_delegation::{RemoteDelegation, RetrySchedule};
 pub use store::{LinkStore, PEER_DB_FILE, StoredLink};
 pub use thread_routes::LinkedThreadSource;
 
@@ -67,6 +71,7 @@ pub struct PeerSupport {
     links: Arc<PeerLinks>,
     client: Arc<PeerMcpClient>,
     relay: Arc<PeerThreadRelay>,
+    remote: Arc<RemoteDelegation>,
     state: Arc<ServerState>,
     source: Arc<OnceLock<Arc<dyn LinkedThreadSource>>>,
 }
@@ -87,12 +92,20 @@ impl PeerSupport {
         let _ = source.set(Arc::new(orchestrator_source::OrchestratorThreadSource(
             state.orchestrator.clone(),
         )));
+        let client = Arc::new(PeerMcpClient::new(links.clone()));
+        let remote = RemoteDelegation::new(
+            state.orchestrator.clone(),
+            client.clone() as Arc<dyn PeerForwarder>,
+            state.shutdown.clone(),
+            RetrySchedule::default(),
+        );
         Ok(PeerSupport {
             authenticator: Arc::new(OAuthAuthenticator {
                 state: state.clone(),
                 links_enabled: enabled.shared(),
             }),
-            client: Arc::new(PeerMcpClient::new(links.clone())),
+            client,
+            remote,
             relay: Arc::new(PeerThreadRelay::new(links.clone())),
             enabled,
             oauth,
@@ -100,6 +113,11 @@ impl PeerSupport {
             state,
             source,
         })
+    }
+
+    /// Tasks delegated to linked environments, and the followers that wait for their results.
+    pub fn remote_delegation(&self) -> Arc<RemoteDelegation> {
+        self.remote.clone()
     }
 
     /// The links this environment holds to others.
@@ -122,13 +140,18 @@ impl PeerSupport {
 
     /// OAuth discovery and sign-in, and the read-only thread routes for links.
     pub(crate) fn routes(&self) -> Router {
-        crate::oauth::router(self.oauth.clone()).merge(thread_routes::router(
-            thread_routes::ThreadRoutes {
+        crate::oauth::router(self.oauth.clone())
+            .merge(client_pairing::router(
+                client_pairing::ClientPairingRoutes {
+                    state: self.state.clone(),
+                    enabled: self.enabled.clone(),
+                },
+            ))
+            .merge(thread_routes::router(thread_routes::ThreadRoutes {
                 state: self.state.clone(),
                 enabled: self.enabled.clone(),
                 source: self.source.clone(),
-            },
-        ))
+            }))
     }
 
     pub(crate) fn register(&self, registry: &mut Registry) {

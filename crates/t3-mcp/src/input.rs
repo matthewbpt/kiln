@@ -125,6 +125,19 @@ pub enum SendMode {
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ThreadInterruptInput {
+    pub thread_id: ThreadId,
+    /// `None`: the newest running turn.
+    pub run_id: Option<RunId>,
+    /// At most 2000 characters.
+    pub reason: Option<String>,
+    /// Stop the thread as its Stop button does: interrupt, hold the queue, stop its delegates.
+    pub stop: Option<bool>,
+    pub client_request_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ThreadSendInput {
     pub thread_id: ThreadId,
     pub message: String,

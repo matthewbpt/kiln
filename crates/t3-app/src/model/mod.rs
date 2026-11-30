@@ -8,6 +8,7 @@
 
 pub mod catalog;
 pub mod diff;
+pub mod links;
 pub mod palette;
 pub mod prefs;
 pub mod question;
@@ -22,6 +23,7 @@ use std::collections::{HashMap, HashSet};
 use chrono::{DateTime, Utc};
 
 pub use catalog::Catalog;
+pub use links::{LinkAccess, LinkStatus, LinkedEnvironment};
 pub use prefs::{Preferences, ThemePreference};
 pub use transcript::{Transcript, TranscriptChange};
 pub use types::*;
@@ -80,6 +82,12 @@ pub enum Update {
         thread_id: ThreadId,
         item_id: ItemId,
         delta: String,
+    },
+    /// The links this computer's server holds to other environments (`peerLinks.list`).
+    LinksLoaded(Vec<LinkedEnvironment>),
+    /// The outcome of a [`Command::LinkEnvironment`]: `None` on success.
+    LinkEnvironmentFinished {
+        error: Option<String>,
     },
 }
 
@@ -145,6 +153,20 @@ pub enum Command {
     RemoveEnvironment {
         environment_id: EnvironmentId,
     },
+    /// Ask the server for its links; answered by [`Update::LinksLoaded`].
+    RefreshLinks,
+    /// Link another environment to this computer's server: `target` is a link URL (with the
+    /// code in it), or a host when `code` is given. Answered by
+    /// [`Update::LinkEnvironmentFinished`].
+    LinkEnvironment {
+        target: String,
+        code: Option<String>,
+        access: LinkAccess,
+    },
+    /// Forget a link (and end its session there).
+    UnlinkEnvironment {
+        linked_environment_id: String,
+    },
 }
 
 /// What [`AppState::apply`] changed that a view may need to react to.
@@ -153,6 +175,8 @@ pub struct ApplyOutcome {
     pub transcript_changes: Vec<(ThreadId, TranscriptChange)>,
     /// Set by [`Update::AddEnvironmentFinished`]: `Err` carries the message to show.
     pub add_environment: Option<Result<(), String>>,
+    /// Set by [`Update::LinkEnvironmentFinished`]: `Err` carries the message to show.
+    pub link_environment: Option<Result<(), String>>,
     /// Threads whose turn count changed (an open diff should refresh).
     pub turns_changed: Vec<ThreadId>,
 }
@@ -216,6 +240,8 @@ pub struct AppState {
     last_model: HashMap<ProjectId, ModelSelection>,
     /// The user's default model (settings), used when a project has no last pick.
     default_model: Option<ModelSelection>,
+    /// The machines this computer's server is linked to, in the order it lists them.
+    linked_environments: Vec<LinkedEnvironment>,
 }
 
 fn fallback_catalog() -> &'static Catalog {
@@ -322,6 +348,10 @@ impl AppState {
             Update::AddEnvironmentFinished { error } => {
                 out.add_environment = Some(error.map_or(Ok(()), Err));
             }
+            Update::LinksLoaded(links) => self.linked_environments = links,
+            Update::LinkEnvironmentFinished { error } => {
+                out.link_environment = Some(error.map_or(Ok(()), Err));
+            }
             Update::AssistantDelta {
                 thread_id,
                 item_id,
@@ -379,6 +409,38 @@ impl AppState {
 
     pub fn environments(&self) -> &[Environment] {
         &self.environments
+    }
+
+    /// The machines this computer's server is linked to (Settings → Linked environments).
+    pub fn linked_environments(&self) -> &[LinkedEnvironment] {
+        &self.linked_environments
+    }
+
+    // ---- linked environments ----------------------------------------------------
+
+    /// The command that links the machine `target` names, or `None` while nothing is typed.
+    /// A link URL carries its code; a bare host needs `code`.
+    pub fn link_environment(
+        &self,
+        target: &str,
+        code: &str,
+        access: LinkAccess,
+    ) -> Option<Command> {
+        let (target, code) = (target.trim(), code.trim());
+        (!target.is_empty()).then(|| Command::LinkEnvironment {
+            target: target.to_owned(),
+            code: (!code.is_empty()).then(|| code.to_owned()),
+            access,
+        })
+    }
+
+    /// Forgets a link: gone from the list at once, and the command ends it on the server.
+    pub fn unlink_environment(&mut self, linked_environment_id: &str) -> Command {
+        self.linked_environments
+            .retain(|link| link.environment_id != linked_environment_id);
+        Command::UnlinkEnvironment {
+            linked_environment_id: linked_environment_id.to_owned(),
+        }
     }
 
     pub fn thread(&self, id: &ThreadId) -> Option<&ThreadShell> {

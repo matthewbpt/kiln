@@ -108,6 +108,7 @@ impl OrchestratorApi {
                     attachments: Vec::new(),
                 }),
                 link_origin: caller.link_origin(),
+                delegated_from: None,
             };
             let outcome = self
                 .orchestrator
