@@ -1296,3 +1296,23 @@ fn folder_names_and_paths_follow_t3s_rules() {
     );
     assert_eq!(resolve_project_path("..", Some("/a")), Ok("/".into()));
 }
+
+#[test]
+fn closing_the_dialog_stops_the_project_from_opening_itself_and_hides_its_stale_failure() {
+    let mut s = fresh();
+    let (cancelled, ..) = creating(s.add_project(&local(), "/a", t(0)));
+    s.forget_pending_project();
+    let out = s.apply(Update::ProjectCreateFailed {
+        project_id: cancelled.clone(),
+        message: "late".into(),
+    });
+    assert_eq!(out.add_project_error, None);
+    let out = s.apply(Update::ProjectUpserted(Project {
+        id: cancelled,
+        environment_id: local(),
+        name: "a".into(),
+        workspace_root: "/a".into(),
+    }));
+    assert_eq!(out.added_project, None, "it still joins the sidebar");
+    assert!(s.has_projects());
+}

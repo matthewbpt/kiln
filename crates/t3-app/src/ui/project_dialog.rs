@@ -40,6 +40,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.palette = None;
+        if self.picking_project_folder {
+            return;
+        }
         let Some(environment_id) = environment.or_else(|| self.state.add_project_target()) else {
             self.notice = Some("Connect to an environment first, then add a project.".into());
             cx.notify();
@@ -64,6 +67,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.picking_project_folder = true;
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -72,22 +76,25 @@ impl Workspace {
         });
         cx.spawn_in(window, async move |this, cx| {
             let outcome = picked.await;
-            this.update_in(cx, |this, window, cx| match outcome {
-                Ok(Ok(Some(paths))) => {
-                    if let Some(path) = paths.first() {
-                        this.submit_project_path(
-                            &environment_id,
-                            &path.to_string_lossy(),
-                            window,
-                            cx,
-                        );
+            this.update_in(cx, |this, window, cx| {
+                this.picking_project_folder = false;
+                match outcome {
+                    Ok(Ok(Some(paths))) => {
+                        if let Some(path) = paths.first() {
+                            this.submit_project_path(
+                                &environment_id,
+                                &path.to_string_lossy(),
+                                window,
+                                cx,
+                            );
+                        }
                     }
-                }
-                // Cancelled.
-                Ok(Ok(None)) => {}
-                // No native picker here (e.g. no desktop portal on Linux): type the path instead.
-                Ok(Err(_)) | Err(_) => {
-                    this.open_add_project_dialog(environment_id, "", window, cx);
+                    // Cancelled.
+                    Ok(Ok(None)) => {}
+                    // No native picker here (e.g. no desktop portal on Linux): type the path instead.
+                    Ok(Err(_)) | Err(_) => {
+                        this.open_add_project_dialog(environment_id, "", window, cx);
+                    }
                 }
             })
             .ok();
@@ -199,6 +206,13 @@ impl Workspace {
             }
             None => self.notice = Some(message),
         }
+    }
+
+    /// Closes the dialog; a create still in flight is no longer opened when it lands.
+    pub(super) fn close_add_project(&mut self, cx: &mut Context<Self>) {
+        self.add_project = None;
+        self.state.forget_pending_project();
+        cx.notify();
     }
 
     /// The backend refused to create the project.
@@ -393,10 +407,7 @@ impl Workspace {
                             .outline()
                             .small()
                             .label("Cancel")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.add_project = None;
-                                cx.notify();
-                            })),
+                            .on_click(cx.listener(|this, _, _, cx| this.close_add_project(cx))),
                     )
                     .child(
                         Button::new("add-project-submit")
@@ -421,10 +432,7 @@ impl Workspace {
             .bg(black().opacity(0.25))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.add_project = None;
-                    cx.notify();
-                }),
+                cx.listener(|this, _, _, cx| this.close_add_project(cx)),
             )
             .child(card)
     }

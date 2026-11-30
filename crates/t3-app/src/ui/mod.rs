@@ -117,6 +117,8 @@ pub struct Workspace {
     preferences_path: Option<std::path::PathBuf>,
     add_environment: Option<AddEnvironmentDialog>,
     add_project: Option<AddProjectDialog>,
+    /// The native folder picker is open: don't stack a second one.
+    picking_project_folder: bool,
     /// A problem to show in the sidebar until dismissed (e.g. a failed add-project).
     notice: Option<String>,
     /// Projects the backend reported that we asked for: opened once the window is at hand.
@@ -192,6 +194,7 @@ impl Workspace {
             preferences_path: None,
             add_environment: None,
             add_project: None,
+            picking_project_folder: false,
             notice: None,
             opened_projects: Vec::new(),
             backend_selection: None,
@@ -331,13 +334,14 @@ impl Workspace {
     }
 
     fn new_thread(&mut self, _: &NewThread, window: &mut Window, cx: &mut Context<Self>) {
-        // A thread needs a project: with none yet, adding one is the way forward.
-        if !self.state.has_projects() {
-            self.open_add_project(None, window, cx);
+        // A thread needs a project: with nowhere to put one, adding a project is the way forward.
+        let Some(command) = self.state.new_thread(Utc::now()) else {
+            if self.add_project.is_none() {
+                self.open_add_project(None, window, cx);
+            }
             return;
-        }
-        let command = self.state.new_thread(Utc::now());
-        self.thread_created(command, window, cx);
+        };
+        self.thread_created(Some(command), window, cx);
     }
 
     fn new_thread_in(&mut self, project: &ProjectId, window: &mut Window, cx: &mut Context<Self>) {
@@ -377,8 +381,7 @@ impl Workspace {
             self.add_environment = None;
             cx.notify();
         } else if self.add_project.is_some() {
-            self.add_project = None;
-            cx.notify();
+            self.close_add_project(cx);
         } else if self.settings_rename.is_some() {
             self.settings_rename = None;
             cx.notify();

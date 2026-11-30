@@ -350,10 +350,11 @@ impl AppState {
                 project_id,
                 message,
             } => {
+                // A refusal for a project we are no longer waiting on (cancelled, replaced) is stale.
                 if self.pending_project.as_ref() == Some(&project_id) {
                     self.pending_project = None;
+                    out.add_project_error = Some(message);
                 }
-                out.add_project_error = Some(message);
             }
             Update::DirectoryBrowsed {
                 environment_id,

@@ -101,6 +101,12 @@ impl AppState {
             .find(|p| comparable(&p.workspace_root) == wanted)
     }
 
+    /// Stops waiting to open the project being created (the user closed the dialog): it still
+    /// appears in the sidebar, but nothing is opened on the user's behalf.
+    pub fn forget_pending_project(&mut self) {
+        self.pending_project = None;
+    }
+
     /// Clears the pending project once it is in the list, handing back its id.
     pub(super) fn take_pending_project_if_present(&mut self) -> Option<ProjectId> {
         let pending = self.pending_project.as_ref()?;
