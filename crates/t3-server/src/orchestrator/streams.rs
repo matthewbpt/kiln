@@ -170,10 +170,11 @@ async fn shell_init(state: &mut ShellState) -> Result<(), RpcError> {
                 state.queue.push_back(Ok(ShellStreamItem::SnapshotRequired));
                 return Ok(());
             }
-            let snapshot = orchestrator
+            let mut snapshot = orchestrator
                 .blocking(|store| store.shell_snapshot())
                 .await
                 .map_err(internal)?;
+            orchestrator.enrich_projects(&mut snapshot.projects).await;
             state.tail.last = snapshot.snapshot_sequence;
             state.queue.push_back(Ok(ShellStreamItem::Snapshot {
                 snapshot: Box::new(snapshot),
@@ -242,9 +243,12 @@ async fn shell_updates(
             }
             Touched::Project(project_id) => {
                 let id = project_id.clone();
-                let project = orchestrator
+                let mut project = orchestrator
                     .blocking(move |store| store.project(&id))
                     .await?;
+                if let Some(project) = &mut project {
+                    orchestrator.enrich_project(project).await;
+                }
                 items.push(match project {
                     Some(project) => ShellStreamItem::ProjectUpdated {
                         sequence,

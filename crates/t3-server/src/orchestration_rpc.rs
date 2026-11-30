@@ -99,10 +99,11 @@ pub(crate) fn register(registry: &mut Registry, orchestrator: &Orchestrator) {
         move |_, _: Value| {
             let o = o.clone();
             async move {
-                let snapshot = o
+                let mut snapshot = o
                     .blocking(|store| store.shell_snapshot())
                     .await
                     .map_err(RpcError::defect)?;
+                o.enrich_projects(&mut snapshot.projects).await;
                 Ok(json!({
                     "schemaVersion": snapshot.schema_version,
                     "snapshotSequence": snapshot.snapshot_sequence,
