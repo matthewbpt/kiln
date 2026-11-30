@@ -11,8 +11,8 @@ use t3_protocol::ids::{
 };
 use t3_protocol::orchestration::{
     Actor, CompletionDeliveryState, CompletionWake, EventBody, ExecutionNode, ItemStatus,
-    ModelSelection, NodeKind, NodeStatus, Subagent, SubagentItem, SubagentOrigin,
-    ThreadProjection, TurnItemBody,
+    ModelSelection, NodeKind, NodeStatus, Subagent, SubagentItem, SubagentOrigin, ThreadProjection,
+    TurnItemBody,
 };
 use t3_protocol::time::Timestamp;
 
@@ -97,10 +97,14 @@ pub fn remote_request(
     let selection = &request.model_selection;
     let remote_value = serde_json::to_value(&request.remote_child)
         .map_err(|error| Rejection::Invalid(error.to_string()))?;
-    let task_title = request
-        .title
-        .clone()
-        .unwrap_or_else(|| super::request::thread_title(&parent.thread.title, None, &request.task, parent.subagents.len() + 1));
+    let task_title = request.title.clone().unwrap_or_else(|| {
+        super::request::thread_title(
+            &parent.thread.title,
+            None,
+            &request.task,
+            parent.subagents.len() + 1,
+        )
+    });
 
     let row = Subagent {
         id: task_node_id.clone(),

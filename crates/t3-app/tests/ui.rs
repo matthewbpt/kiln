@@ -636,7 +636,10 @@ fn settings_list_the_linked_environments_and_unlink_one(cx: &mut TestAppContext)
         assert!(window.try_find("settings-link-env-c").is_some());
         window.click("unlink-env-b", cx);
         window.render_frame(cx);
-        assert!(window.try_find("settings-link-env-b").is_none(), "gone at once");
+        assert!(
+            window.try_find("settings-link-env-b").is_none(),
+            "gone at once"
+        );
         assert!(window.try_find("settings-link-env-c").is_some());
     });
     assert_eq!(

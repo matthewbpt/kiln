@@ -970,7 +970,10 @@ fn the_links_the_server_reports_are_listed_in_its_order_and_replaced_by_the_next
         .collect();
     assert_eq!(
         labels,
-        [("Yoga", LinkStatus::Reachable), ("Box", LinkStatus::Expired)]
+        [
+            ("Yoga", LinkStatus::Reachable),
+            ("Box", LinkStatus::Expired)
+        ]
     );
     state.apply(Update::LinksLoaded(vec![link(
         "env-c",
@@ -985,7 +988,11 @@ fn linking_needs_something_typed_and_a_code_only_when_the_target_is_a_bare_host(
     let state = AppState::default();
     assert_eq!(state.link_environment("  ", "abc", LinkAccess::Auto), None);
     assert_eq!(
-        state.link_environment(" http://100.64.0.5:3774/pair#token=ABCD ", "", LinkAccess::ReadOnly),
+        state.link_environment(
+            " http://100.64.0.5:3774/pair#token=ABCD ",
+            "",
+            LinkAccess::ReadOnly
+        ),
         Some(Command::LinkEnvironment {
             target: "http://100.64.0.5:3774/pair#token=ABCD".into(),
             code: None,
@@ -1032,5 +1039,8 @@ fn the_outcome_of_linking_reaches_the_view() {
     let failed = state.apply(Update::LinkEnvironmentFinished {
         error: Some("the code was refused".into()),
     });
-    assert_eq!(failed.link_environment, Some(Err("the code was refused".into())));
+    assert_eq!(
+        failed.link_environment,
+        Some(Err("the code was refused".into()))
+    );
 }

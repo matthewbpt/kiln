@@ -529,7 +529,10 @@ impl ClientBackend {
         let shared = self.shared.clone();
         let client = self.local_client();
         self.shared.handle.spawn(async move {
-            let result = match (&client, map::peer_link_request(&target, code.as_deref(), access)) {
+            let result = match (
+                &client,
+                map::peer_link_request(&target, code.as_deref(), access),
+            ) {
                 (_, Err(error)) => Err(error),
                 (None, _) => Err("This computer's server is not running.".to_owned()),
                 (Some(client), Ok(payload)) => client

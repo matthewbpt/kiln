@@ -70,20 +70,24 @@ async fn a_task_delegated_to_a_linked_environment_runs_there_and_wakes_the_paren
 
     // The parent records the task, with no child thread here.
     let projection = a.projection(&parent).await;
-    assert_eq!(projection["subagents"][0]["remoteChild"]["threadId"], remote);
+    assert_eq!(
+        projection["subagents"][0]["remoteChild"]["threadId"],
+        remote
+    );
 
     // The result lands on the task while the parent is still busy ...
-    a.until(&parent, |p| {
-        p["subagents"][0]["result"] == "remote result"
-    })
-    .await;
+    a.until(&parent, |p| p["subagents"][0]["result"] == "remote result")
+        .await;
     // ... and wakes the parent when its own turn ends.
     a.fake.script(|ctx| reply(ctx, "noted"));
     a.fake.release("parent");
     a.until(&parent, |p| p["runs"][1]["status"] == "completed")
         .await;
     let wake = a.fake.turns().last().unwrap().text.clone();
-    assert!(wake.contains("remote result") && wake.contains("Delegated task"), "{wake}");
+    assert!(
+        wake.contains("remote result") && wake.contains("Delegated task"),
+        "{wake}"
+    );
 
     // Reading the finished task reports it as a local child's would.
     let status = agent
@@ -118,7 +122,8 @@ async fn a_running_remote_task_reads_as_running_and_cancelling_stops_the_thread_
         .unwrap();
     let task_id = task["taskId"].clone();
     let remote = task["remoteChild"]["threadId"].as_str().unwrap().to_owned();
-    b.until(&remote, |p| p["runs"][0]["status"] == "running").await;
+    b.until(&remote, |p| p["runs"][0]["status"] == "running")
+        .await;
 
     let status = agent
         .tool("task_status", json!({"taskId": task_id}))
@@ -129,7 +134,10 @@ async fn a_running_remote_task_reads_as_running_and_cancelling_stops_the_thread_
     assert!(status["next"].is_string());
 
     let cancelled = agent
-        .tool("task_cancel", json!({"taskId": task_id, "reason": "not needed"}))
+        .tool(
+            "task_cancel",
+            json!({"taskId": task_id, "reason": "not needed"}),
+        )
         .await
         .unwrap();
     assert_eq!(cancelled["status"], "cancel_requested");
@@ -146,9 +154,16 @@ async fn a_running_remote_task_reads_as_running_and_cancelling_stops_the_thread_
     // A cancelled task never wakes its parent.
     a.fake.script(|ctx| reply(ctx, "should not run"));
     a.fake.release("parent");
-    a.until(&parent, |p| p["runs"][0]["status"] == "completed").await;
+    a.until(&parent, |p| p["runs"][0]["status"] == "completed")
+        .await;
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    assert_eq!(a.projection(&parent).await["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        a.projection(&parent).await["runs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -162,7 +177,8 @@ async fn a_restarted_server_follows_its_open_remote_tasks_again() {
     a.fake.script(|ctx| hold_at(ctx, "parent", "parent done"));
     let (mut agent, parent) = a.agent_thread("project-a", "full-access").await;
     a.until(&parent, running).await;
-    b.fake.script(|ctx| hold_at(ctx, "remote", "survived the restart"));
+    b.fake
+        .script(|ctx| hold_at(ctx, "remote", "survived the restart"));
     let task = agent
         .tool(
             "delegate_task",
@@ -171,10 +187,12 @@ async fn a_restarted_server_follows_its_open_remote_tasks_again() {
         .await
         .unwrap();
     let remote = task["remoteChild"]["threadId"].as_str().unwrap().to_owned();
-    b.until(&remote, |p| p["runs"][0]["status"] == "running").await;
+    b.until(&remote, |p| p["runs"][0]["status"] == "running")
+        .await;
     // The parent's own turn ends; only the remote task is open.
     a.fake.release("parent");
-    a.until(&parent, |p| p["runs"][0]["status"] == "completed").await;
+    a.until(&parent, |p| p["runs"][0]["status"] == "completed")
+        .await;
 
     let mut a = a.restart().await;
     a.fake.script(|ctx| reply(ctx, "noted"));
@@ -222,13 +240,15 @@ async fn a_task_that_a_linked_thread_delegates_stays_within_the_link() {
         .await
         .unwrap();
     let remote = task["remoteChild"]["threadId"].as_str().unwrap().to_owned();
-    b.until(&remote, |p| p["runs"][0]["status"] == "running").await;
+    b.until(&remote, |p| p["runs"][0]["status"] == "running")
+        .await;
 
     // The agent of the thread on B delegates in turn.
     let opened = b.fake.opened().len();
     let config = b.fake.opened()[opened - 1].mcp.clone().unwrap();
     let mut remote_agent = Mcp::connect(&config.endpoint, &config.authorization_header).await;
-    b.fake.script(|ctx| hold_at(ctx, "grandchild", "grandchild done"));
+    b.fake
+        .script(|ctx| hold_at(ctx, "grandchild", "grandchild done"));
     let child_task = remote_agent
         .tool("delegate_task", json!({"task": "sub work"}))
         .await
@@ -243,7 +263,8 @@ async fn a_task_that_a_linked_thread_delegates_stays_within_the_link() {
     assert_eq!(child_thread["linkOrigin"]["access"], "auto");
 
     // Its own agent is fenced to the link as well.
-    b.until(&child, |p| p["runs"][0]["status"] == "running").await;
+    b.until(&child, |p| p["runs"][0]["status"] == "running")
+        .await;
     let opened = b.fake.opened().len();
     let config = b.fake.opened()[opened - 1].mcp.clone().unwrap();
     let mut child_agent = Mcp::connect(&config.endpoint, &config.authorization_header).await;
@@ -285,9 +306,16 @@ async fn a_waiting_delegation_returns_the_remote_result_itself() {
     assert_eq!(done["waitTimedOut"], false);
     // The blocking call delivered it: no wake follows.
     a.fake.release("parent");
-    a.until(&parent, |p| p["runs"][0]["status"] == "completed").await;
+    a.until(&parent, |p| p["runs"][0]["status"] == "completed")
+        .await;
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-    assert_eq!(a.projection(&parent).await["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        a.projection(&parent).await["runs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -322,7 +350,10 @@ async fn delegating_to_an_environment_that_is_not_linked_or_with_a_worktree_is_r
         .unwrap_err();
     assert_eq!(worktree["code"], "invalid_request");
     assert!(
-        worktree["message"].as_str().unwrap().contains("isolation \"worktree\" is not supported"),
+        worktree["message"]
+            .as_str()
+            .unwrap()
+            .contains("isolation \"worktree\" is not supported"),
         "{worktree}"
     );
     // Nothing was started there.

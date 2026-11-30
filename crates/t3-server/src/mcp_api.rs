@@ -42,9 +42,9 @@ impl OrchestratorApi {
     }
 
     fn remote(&self) -> Result<&Arc<RemoteDelegation>, McpFailure> {
-        self.remote.as_ref().ok_or_else(|| {
-            McpFailure::capability_denied(t3_mcp::forward::LINKED_ENVIRONMENTS_OFF)
-        })
+        self.remote
+            .as_ref()
+            .ok_or_else(|| McpFailure::capability_denied(t3_mcp::forward::LINKED_ENVIRONMENTS_OFF))
     }
 
     fn link(&self, thread_id: &str, title: &str) -> String {
@@ -861,23 +861,22 @@ impl T3Api for OrchestratorApi {
                 "status": if active.is_some() { "interrupt_requested" } else { "no_active_run" },
             }));
         }
-        let run = match &input.run_id {
-            Some(id) => Some(
-                projection
-                    .runs
-                    .iter()
-                    .find(|r| &r.id == id)
-                    .ok_or_else(|| {
+        let run =
+            match &input.run_id {
+                Some(id) => Some(projection.runs.iter().find(|r| &r.id == id).ok_or_else(
+                    || {
                         McpFailure::new(
                             FailureCode::RunNotFound,
                             format!("Run {id} was not found."),
                         )
-                    })?,
-            ),
-            None => active,
-        };
+                    },
+                )?),
+                None => active,
+            };
         let Some(run) = run else {
-            return Ok(json!({"threadId": input.thread_id, "runId": null, "status": "no_active_run"}));
+            return Ok(
+                json!({"threadId": input.thread_id, "runId": null, "status": "no_active_run"}),
+            );
         };
         if terminal(run.status) {
             return Ok(json!({

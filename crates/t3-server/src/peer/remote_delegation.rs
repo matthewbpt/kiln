@@ -23,9 +23,7 @@ use t3_mcp::{
     CallerContext, Capability, FailureCode, McpFailure, Modes, PeerForwarder, ToolResult,
 };
 use t3_protocol::ids::{CommandId, NodeId, RunId, ThreadId, encode_part};
-use t3_protocol::orchestration::{
-    ItemStatus, ModelSelection, Subagent, ThreadProjection,
-};
+use t3_protocol::orchestration::{ItemStatus, ModelSelection, Subagent, ThreadProjection};
 use tokio::sync::watch;
 
 use crate::mcp_api::OrchestratorApi;
@@ -196,7 +194,10 @@ impl RemoteDelegation {
         let capabilities = self
             .call(caller, "orchestrator_capabilities", environment, json!({}))
             .await?;
-        let providers = capabilities["providers"].as_array().cloned().unwrap_or_default();
+        let providers = capabilities["providers"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
         if let Some(named) = named {
             let found = providers
                 .iter()
@@ -280,7 +281,8 @@ impl RemoteDelegation {
             })?;
         // The other side cannot see that this thread already runs in an agent's own mode, so
         // inherited options (which may pick one) travel only between full-access ends.
-        let both_full = parent.thread.runtime_mode == t3_protocol::orchestration::RuntimeMode::FullAccess
+        let both_full = parent.thread.runtime_mode
+            == t3_protocol::orchestration::RuntimeMode::FullAccess
             && link.access == t3_protocol::peer::McpClientAccess::FullAccess;
         let options = target.options.clone().or_else(|| {
             (same_instance && model == inherited.model && both_full)
@@ -338,11 +340,10 @@ impl RemoteDelegation {
             title: Some(title),
             run_id: launched["runId"].as_str().map(RunId::from),
         };
-        let model_selection = serde_json::from_value::<ModelSelection>(
-            launched["modelSelection"].clone(),
-        )
-        .or_else(|_| serde_json::from_value(selection))
-        .map_err(|e| McpFailure::orchestration_error(e.to_string()))?;
+        let model_selection =
+            serde_json::from_value::<ModelSelection>(launched["modelSelection"].clone())
+                .or_else(|_| serde_json::from_value(selection))
+                .map_err(|e| McpFailure::orchestration_error(e.to_string()))?;
         let command_id = CommandId::new(format!(
             "command:mcp:{}:remote-delegate:{}",
             encode_part(&caller.request_namespace),
@@ -405,7 +406,10 @@ impl RemoteDelegation {
             "taskId": task.id,
         }))
         .map_err(|e| McpFailure::orchestration_error(e.to_string()))?;
-        self.orchestrator.dispatch(dispose).await.map_err(orchestration)?;
+        self.orchestrator
+            .dispatch(dispose)
+            .await
+            .map_err(orchestration)?;
         let mut arguments = json!({"threadId": remote.thread_id, "stop": true});
         if let Some(reason) = &reason {
             arguments["reason"] = json!(reason);
@@ -483,7 +487,11 @@ impl RemoteDelegation {
         }
     }
 
-    async fn open_task(&self, parent_id: &ThreadId, task_id: &NodeId) -> Option<(ThreadProjection, Subagent)> {
+    async fn open_task(
+        &self,
+        parent_id: &ThreadId,
+        task_id: &NodeId,
+    ) -> Option<(ThreadProjection, Subagent)> {
         let parent = self.orchestrator.projection(parent_id).await.ok()??;
         let task = parent.subagents.iter().find(|t| &t.id == task_id)?.clone();
         Some((parent, task))
@@ -533,7 +541,10 @@ impl RemoteDelegation {
         if let Some(run) = &remote.run_id {
             arguments["runId"] = json!(run);
         }
-        let waited = match self.call(caller, "t3_thread_wait", environment, arguments).await {
+        let waited = match self
+            .call(caller, "t3_thread_wait", environment, arguments)
+            .await
+        {
             Ok(waited) => waited,
             Err(failure) if is_final(&failure) => {
                 return self
@@ -618,12 +629,16 @@ impl RemoteDelegation {
                 arguments.insert("beforePosition".into(), before.clone());
             }
             let read = self
-                .call(caller, "t3_thread_read", environment, Value::Object(arguments))
+                .call(
+                    caller,
+                    "t3_thread_read",
+                    environment,
+                    Value::Object(arguments),
+                )
                 .await?;
             let items = read["items"].as_array().cloned().unwrap_or_default();
-            let of_run = |item: &&Value| {
-                run.is_none_or(|run| item["runId"].as_str() == Some(run.as_str()))
-            };
+            let of_run =
+                |item: &&Value| run.is_none_or(|run| item["runId"].as_str() == Some(run.as_str()));
             let found = failed
                 .then(|| {
                     items

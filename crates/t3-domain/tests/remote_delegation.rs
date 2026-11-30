@@ -50,7 +50,14 @@ fn record(h: &mut Harness, wake: CompletionWake) {
     let request = request(h, wake);
     h.tick(1000);
     let now = h.now();
-    let plan = remote_request(h.projection.as_ref().unwrap(), &request, &h.caps, now, &mut h.ids).unwrap();
+    let plan = remote_request(
+        h.projection.as_ref().unwrap(),
+        &request,
+        &h.caps,
+        now,
+        &mut h.ids,
+    )
+    .unwrap();
     h.commit(&plan);
 }
 
@@ -108,7 +115,14 @@ fn a_remote_task_is_recorded_without_a_child_thread() {
     // A retry records nothing new.
     let again = request(&h, CompletionWake::Always);
     let now = h.now();
-    let plan = remote_request(h.projection.as_ref().unwrap(), &again, &h.caps, now, &mut h.ids).unwrap();
+    let plan = remote_request(
+        h.projection.as_ref().unwrap(),
+        &again,
+        &h.caps,
+        now,
+        &mut h.ids,
+    )
+    .unwrap();
     assert!(plan.events.is_empty());
 }
 

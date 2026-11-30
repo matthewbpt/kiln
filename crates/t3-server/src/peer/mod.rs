@@ -31,8 +31,8 @@ pub use links::{
 };
 pub use mcp_client::PeerMcpClient;
 pub use relay::{PeerThreadRelay, ThreadReadError};
-pub use remote_delegation::{RemoteDelegation, RetrySchedule};
 pub(crate) use remote_delegation::task_json as remote_task_json;
+pub use remote_delegation::{RemoteDelegation, RetrySchedule};
 pub use store::{LinkStore, PEER_DB_FILE, StoredLink};
 pub use thread_routes::LinkedThreadSource;
 
@@ -141,17 +141,17 @@ impl PeerSupport {
     /// OAuth discovery and sign-in, and the read-only thread routes for links.
     pub(crate) fn routes(&self) -> Router {
         crate::oauth::router(self.oauth.clone())
-            .merge(client_pairing::router(client_pairing::ClientPairingRoutes {
-                state: self.state.clone(),
-                enabled: self.enabled.clone(),
-            }))
-            .merge(thread_routes::router(
-            thread_routes::ThreadRoutes {
+            .merge(client_pairing::router(
+                client_pairing::ClientPairingRoutes {
+                    state: self.state.clone(),
+                    enabled: self.enabled.clone(),
+                },
+            ))
+            .merge(thread_routes::router(thread_routes::ThreadRoutes {
                 state: self.state.clone(),
                 enabled: self.enabled.clone(),
                 source: self.source.clone(),
-            },
-        ))
+            }))
     }
 
     pub(crate) fn register(&self, registry: &mut Registry) {

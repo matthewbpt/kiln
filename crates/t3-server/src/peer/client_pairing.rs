@@ -18,8 +18,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use t3_protocol::auth::AuthScope;
 use t3_protocol::peer::{
-    McpClientAccess, PEER_LINK_CLIENT_PAIRING_ROUTE, PairingPurpose, PeerLinkError,
-    PeerLinkFailure,
+    McpClientAccess, PEER_LINK_CLIENT_PAIRING_ROUTE, PairingPurpose, PeerLinkError, PeerLinkFailure,
 };
 
 use super::links::{LINK_CLIENT_NAME_PREFIX, PeerLinks, probe_timeout};

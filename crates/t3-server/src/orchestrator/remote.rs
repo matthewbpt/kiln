@@ -64,7 +64,9 @@ impl Orchestrator {
     }
 
     /// The remote tasks that still wait for a result, after a restart.
-    pub(crate) async fn open_remote_tasks(&self) -> Result<Vec<(ThreadId, Subagent)>, DispatchError> {
+    pub(crate) async fn open_remote_tasks(
+        &self,
+    ) -> Result<Vec<(ThreadId, Subagent)>, DispatchError> {
         self.blocking(|store| store.open_remote_tasks()).await
     }
 

@@ -149,7 +149,10 @@ mod tests {
         assert_eq!(links[0].status, LinkStatus::Reachable);
         assert_eq!(links[0].urls, ["http://100.64.0.5:3774"]);
         assert_eq!(links[0].detail(), "Auto · Reachable");
-        assert_eq!(links[1].detail(), "Read only · Unreachable · did not answer");
+        assert_eq!(
+            links[1].detail(),
+            "Read only · Unreachable · did not answer"
+        );
         assert_eq!(parse_links(&json!({})), vec![]);
     }
 

@@ -3,10 +3,10 @@
 
 use std::time::Duration;
 
-use serde_json::{Value, json};
 use super::fake_provider::*;
 use super::rpc::Rpc;
 use super::{Harness, init_repo};
+use serde_json::{Value, json};
 use t3_protocol::peer::{McpClientAccess, PairingPurpose};
 use t3_server::auth::{PairingOptions, issue_pairing_credential};
 

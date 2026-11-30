@@ -347,7 +347,11 @@ async fn our_agent_delegates_a_task_to_a_real_t3_and_follows_it() {
         }
         assert_eq!(status["status"], "completed", "{status}");
         assert!(
-            status["summary"].as_str().unwrap().to_lowercase().contains("pong"),
+            status["summary"]
+                .as_str()
+                .unwrap()
+                .to_lowercase()
+                .contains("pong"),
             "{status}"
         );
     }

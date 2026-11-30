@@ -702,9 +702,19 @@ async fn a_full_access_link_pairs_a_client_and_links_a_third_environment() {
     assert_eq!(paired["urls"], json!([b.harness.base]));
     assert!(paired["expiresAt"].is_string());
     let code = paired["credential"].as_str().unwrap();
-    assert!(!b.harness.exchange_raw(code).await.status().is_client_error());
     assert!(
-        b.harness.exchange_raw(code).await.status().is_client_error(),
+        !b.harness
+            .exchange_raw(code)
+            .await
+            .status()
+            .is_client_error()
+    );
+    assert!(
+        b.harness
+            .exchange_raw(code)
+            .await
+            .status()
+            .is_client_error(),
         "single use"
     );
 
@@ -745,5 +755,8 @@ async fn a_full_access_link_pairs_a_client_and_links_a_third_environment() {
         .call("peerLinks.pairClient", json!({"environmentId": "nope"}))
         .await
         .unwrap_err();
-    assert_eq!(unknown["cause"][0]["error"]["reason"], "unknown_link", "{unknown}");
+    assert_eq!(
+        unknown["cause"][0]["error"]["reason"], "unknown_link",
+        "{unknown}"
+    );
 }

@@ -573,7 +573,9 @@ impl Store {
 
     /// Delegated tasks that run in a linked environment and have no result yet, with the thread
     /// they belong to: what a restarted server must follow again.
-    pub fn open_remote_tasks(&self) -> Result<Vec<(ThreadId, t3_protocol::orchestration::Subagent)>> {
+    pub fn open_remote_tasks(
+        &self,
+    ) -> Result<Vec<(ThreadId, t3_protocol::orchestration::Subagent)>> {
         self.read(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT thread_id, payload_json FROM projection_subagents
