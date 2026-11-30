@@ -420,3 +420,96 @@ async fn stopping_the_server_hangs_up_its_shells() {
     harness.server.shutdown().await;
     wait_gone(pid).await;
 }
+
+/// Same keys and JSON types, recursively; values are free. Arrays are compared element by element
+/// against the oracle's first element.
+fn assert_same_shape(ours: &Value, oracle: &Value, path: &str) {
+    match (ours, oracle) {
+        (Value::Object(a), Value::Object(b)) => {
+            let mut left: Vec<_> = a.keys().collect();
+            let mut right: Vec<_> = b.keys().collect();
+            left.sort();
+            right.sort();
+            assert_eq!(left, right, "keys differ at {path}: ours {ours}, oracle {oracle}");
+            for (key, value) in a {
+                assert_same_shape(value, &b[key], &format!("{path}.{key}"));
+            }
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            if let Some(template) = b.first() {
+                for (at, item) in a.iter().enumerate() {
+                    assert_same_shape(item, template, &format!("{path}[{at}]"));
+                }
+            }
+        }
+        (Value::String(_), Value::String(_))
+        | (Value::Number(_), Value::Number(_))
+        | (Value::Bool(_), Value::Bool(_))
+        | (Value::Null, Value::Null) => {}
+        _ => panic!("type differs at {path}: ours {ours}, oracle {oracle}"),
+    }
+}
+
+#[tokio::test]
+async fn frames_have_the_shapes_a_real_t3_server_sends() {
+    let oracle = support::fixture("ws/terminal-session.oracle.json");
+    let harness = Harness::start().await;
+    let mut rpc = harness.rpc().await;
+    let (_dir, cwd) = cwd();
+
+    let shape = |ours: &Value, name: &str| assert_same_shape(ours, &oracle[name], name);
+    shape(&rpc.ok("terminal.open", open_payload("term-1", &cwd)).await, "open");
+    let stream = rpc
+        .subscribe("terminal.attach", with(target("term-1"), json!({"cols": 100, "rows": 30})))
+        .await;
+    shape(&rpc.next(stream).await, "attachSnapshot");
+    rpc.ok("terminal.write", with(target("term-1"), json!({"data": "echo x\n"})))
+        .await;
+    shape(&rpc.next_matching(stream, |e| e["type"] == "output").await, "output");
+    rpc.ok("terminal.resize", with(target("term-1"), json!({"cols": 90, "rows": 20})))
+        .await;
+    shape(&rpc.next_matching(stream, |e| e["type"] == "activity").await, "activity");
+    rpc.ok("terminal.clear", target("term-1")).await;
+    shape(&rpc.next_matching(stream, |e| e["type"] == "cleared").await, "cleared");
+    let observed = rpc.subscribe("terminal.observe", target("term-1")).await;
+    shape(&rpc.next(observed).await, "observeSnapshot");
+
+    let meta = rpc.subscribe("subscribeTerminalMetadata", json!({})).await;
+    shape(&rpc.next(meta).await, "metadataSnapshot");
+    rpc.ok("terminal.write", with(target("term-1"), json!({"data": "exit 3\n"})))
+        .await;
+    shape(&rpc.next_matching(stream, |e| e["type"] == "exited").await, "exited");
+    shape(&rpc.next_matching(meta, |e| e["type"] == "upsert").await, "metadataUpsert");
+    rpc.ok("terminal.close", target("term-1")).await;
+    shape(&rpc.next_matching(stream, |e| e["type"] == "closed").await, "closed");
+    shape(&rpc.next_matching(meta, |e| e["type"] == "remove").await, "metadataRemove");
+
+    let errors = &oracle["errors"];
+    let err = |ours: Value, name: &str| assert_same_shape(&ours, &errors[name], name);
+    err(
+        rpc.call("terminal.write", with(target("nope"), json!({"data": "x"})))
+            .await
+            .unwrap_err(),
+        "sessionLookup",
+    );
+    err(
+        rpc.call("terminal.open", open_payload("t", "/definitely/not/here"))
+            .await
+            .unwrap_err(),
+        "cwdNotFound",
+    );
+    err(
+        rpc.call("terminal.open", open_payload("t", "/etc/hosts"))
+            .await
+            .unwrap_err(),
+        "cwdNotDirectory",
+    );
+    err(
+        rpc.call("terminal.open", with(open_payload("t", &cwd), json!({"cols": 0})))
+            .await
+            .unwrap_err(),
+        "invalidPayload",
+    );
+    let unknown = rpc.subscribe("terminal.observe", target("nope")).await;
+    err(rpc.exit(unknown).await, "observeUnknown");
+}
