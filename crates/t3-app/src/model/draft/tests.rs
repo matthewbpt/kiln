@@ -25,7 +25,9 @@ fn project(id: &str, name: &str, env: &str, root: &str) -> Project {
         name: name.to_owned(),
         workspace_root: root.to_owned(),
         archived: false,
-        repository: None,
+        repository_key: None,
+        repository_name: None,
+        repository_at_root: false,
         default_workspace: None,
     }
 }
@@ -33,11 +35,9 @@ fn project(id: &str, name: &str, env: &str, root: &str) -> Project {
 /// `project` is a checkout of the repository `key`.
 fn in_repo(project: Project, key: &str, at_root: bool) -> Project {
     Project {
-        repository: Some(Repository {
-            key: key.to_owned(),
-            display_name: Some(key.rsplit_once('/').unwrap().1.to_owned()),
-            at_root,
-        }),
+        repository_key: Some(key.to_owned()),
+        repository_name: Some(key.rsplit_once('/').unwrap().1.to_owned()),
+        repository_at_root: at_root,
         ..project
     }
 }
@@ -57,6 +57,7 @@ fn thread(id: &str, project: &str, updated: i64) -> ThreadShell {
         model: ModelSelection::new(ProviderKind::Codex, "gpt-5.5-codex"),
         runtime_mode: RuntimeMode::FullAccess,
         archived: false,
+        activity: ThreadActivity::default(),
     }
 }
 
@@ -217,28 +218,26 @@ fn projects_are_one_entry_by_repository_even_with_different_names_and_folders() 
 }
 
 #[test]
-fn projects_that_only_share_a_name_are_not_merged() {
+fn a_project_with_an_identity_is_not_merged_with_a_checkout_that_only_shares_its_name() {
     let mut s = world();
-    s.apply(Update::ProjectUpserted(project(
-        "other",
-        "t3-rust",
-        "yoga",
-        "/home/m/elsewhere",
-    )));
+    // `rust-yoga` lost its identity: only its title is left to match on, as in the sidebar.
     s.apply(Update::ProjectUpserted(project(
         "rust-yoga",
         "t3-rust",
         "yoga",
         "/home/m/t3-rust",
     )));
-    // `rust-yoga` lost its identity, so it no longer joins the repository; `other` never had one.
     let rows: Vec<_> = s
         .new_thread_choices()
         .into_iter()
         .filter(|c| c.title == "t3-rust")
         .map(|c| c.subtitle)
         .collect();
-    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert_eq!(
+        rows,
+        ["Local · /Users/m/t3-rust", "matthew-yoga · /home/m/t3-rust"],
+        "the identified repository and the unidentified same-named folder stay apart"
+    );
 }
 
 #[test]

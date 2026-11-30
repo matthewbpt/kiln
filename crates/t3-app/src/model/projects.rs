@@ -87,7 +87,7 @@ impl AppState {
             };
             let command = match latest {
                 Some(thread) => {
-                    self.collapsed.remove(&project_id);
+                    self.expand_project_group(&project_id);
                     self.selected = Some(thread);
                     self.stash_draft();
                     None

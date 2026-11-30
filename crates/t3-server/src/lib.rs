@@ -23,6 +23,7 @@ mod orchestration_rpc;
 pub mod orchestrator;
 pub mod peer;
 pub mod providers;
+mod repository_identity;
 pub mod rpc;
 pub mod runtime_state;
 mod session;

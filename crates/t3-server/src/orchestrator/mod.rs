@@ -6,7 +6,6 @@
 //! order. Provider reports ([`Orchestrator::ingest`]) take the same path without a receipt.
 //! See `docs/reference/orchestration.md` §0 and §2.6.
 
-mod identity;
 mod ingest_map;
 mod launch;
 mod locks;
@@ -94,8 +93,6 @@ pub(crate) struct Inner {
     pub mcp_endpoint: OnceLock<String>,
     /// Whether this home may hold scratch folders (it must not sit inside a git work tree).
     pub scratch_available: OnceLock<bool>,
-    /// Repository identities of project folders, enriched into shells on the way out.
-    pub(crate) identities: identity::IdentityCache,
     bus: broadcast::Sender<EventBatch>,
     /// Commit and publish happen under this, so batches reach the bus in sequence order.
     lane: Mutex<()>,
@@ -134,7 +131,6 @@ impl Orchestrator {
                 mcp_tokens: McpTokens::new(),
                 mcp_endpoint: OnceLock::new(),
                 scratch_available: OnceLock::new(),
-                identities: identity::IdentityCache::default(),
                 bus,
                 lane: Mutex::new(()),
                 locks: locks::KeyedLocks::default(),

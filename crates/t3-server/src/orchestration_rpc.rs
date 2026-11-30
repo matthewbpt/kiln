@@ -103,7 +103,7 @@ pub(crate) fn register(registry: &mut Registry, orchestrator: &Orchestrator) {
                     .blocking(|store| store.shell_snapshot())
                     .await
                     .map_err(RpcError::defect)?;
-                o.enrich_projects(&mut snapshot.projects).await;
+                crate::repository_identity::enrich(&mut snapshot.projects).await;
                 Ok(json!({
                     "schemaVersion": snapshot.schema_version,
                     "snapshotSequence": snapshot.snapshot_sequence,

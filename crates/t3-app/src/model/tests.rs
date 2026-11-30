@@ -23,7 +23,9 @@ fn project(id: &str, env: &str) -> Project {
         name: id.to_string(),
         workspace_root: format!("/src/{id}"),
         archived: false,
-        repository: None,
+        repository_key: None,
+        repository_name: None,
+        repository_at_root: false,
         default_workspace: None,
     }
 }
@@ -36,13 +38,15 @@ fn thread(id: &str, project: &str, updated: i64) -> ThreadShell {
         session: None,
         has_pending_approval: false,
         last_error: None,
-        created_at: t(0),
+        // The sidebar orders by when a thread last came back, which for these is `updated`.
+        created_at: t(updated),
         updated_at: t(updated),
         branch: None,
         worktree_path: None,
         model: ModelSelection::new(ProviderKind::Codex, "gpt-5.5-codex"),
         runtime_mode: RuntimeMode::FullAccess,
         archived: false,
+        activity: ThreadActivity::default(),
     }
 }
 
@@ -102,26 +106,12 @@ fn state() -> AppState {
     s
 }
 
-/// (environment, [(project, [thread])]) ids in sidebar order.
-type SidebarIds = Vec<(String, Vec<(String, Vec<String>)>)>;
-
-fn sidebar_ids(s: &AppState) -> SidebarIds {
-    s.sidebar()
-        .into_iter()
-        .map(|e| {
-            (
-                e.environment.id.0.clone(),
-                e.projects
-                    .into_iter()
-                    .map(|p| {
-                        (
-                            p.project.id.0.clone(),
-                            p.threads.iter().map(|t| t.id.0.clone()).collect(),
-                        )
-                    })
-                    .collect(),
-            )
-        })
+/// The ids of the threads in the merged list, newest first.
+fn list_ids(s: &AppState) -> Vec<String> {
+    s.sidebar_list()
+        .groups
+        .iter()
+        .flat_map(|g| g.rows.iter().map(|r| r.thread.id.0.clone()))
         .collect()
 }
 
@@ -129,21 +119,12 @@ fn ids(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| s.to_string()).collect()
 }
 
-// ---- sidebar grouping / ordering -------------------------------------------
+// ---- sidebar ordering ------------------------------------------------------
 
 #[test]
-fn sidebar_groups_by_environment_local_first_and_orders_threads_newest_first() {
+fn the_merged_list_spans_environments_newest_first() {
     let s = state();
-    assert_eq!(
-        sidebar_ids(&s),
-        vec![
-            (
-                "local".into(),
-                vec![("a".into(), ids(&["a2", "a1"])), ("b".into(), ids(&["b1"]))]
-            ),
-            ("remote".into(), vec![("r".into(), ids(&["r1"]))]),
-        ]
-    );
+    assert_eq!(list_ids(&s), ids(&["a2", "b1", "r1", "a1"]));
 }
 
 #[test]
@@ -154,24 +135,22 @@ fn thread_update_reorders_and_archived_threads_hide_until_toggled() {
     archived.archived = true;
     s.apply(Update::ThreadUpserted(archived));
 
-    assert_eq!(sidebar_ids(&s)[0].1[0], ("a".into(), ids(&["a1"])));
-    assert_eq!(s.sidebar()[0].projects[0].archived_count, 1);
+    assert_eq!(list_ids(&s), ids(&["a1", "b1", "r1"]));
+    assert_eq!(s.sidebar_list().archived_hidden, 1);
 
     s.toggle_show_archived();
-    assert_eq!(sidebar_ids(&s)[0].1[0], ("a".into(), ids(&["a1", "a2"])));
+    assert_eq!(list_ids(&s), ids(&["a1", "a2", "b1", "r1"]));
 }
 
 #[test]
-fn collapsed_project_hides_its_threads_from_list_and_navigation() {
+fn collapsed_machine_hides_its_threads_from_list_and_navigation() {
     let mut s = state();
-    s.toggle_project_collapsed(&ProjectId::new("a"));
-    let sidebar = s.sidebar();
-    assert!(sidebar[0].projects[0].collapsed);
-    assert!(sidebar[0].projects[0].threads.is_empty());
-    assert_eq!(
-        s.navigation_order(),
-        vec![ThreadId::new("b1"), ThreadId::new("r1")]
-    );
+    s.set_list_mode(SidebarListMode::ByMachine);
+    s.toggle_group_collapsed(&GroupKey::Machine(EnvironmentId::new("local")));
+    let list = s.sidebar_list();
+    assert!(list.groups[0].collapsed);
+    assert!(list.groups[0].rows.is_empty());
+    assert_eq!(s.navigation_order(), vec![ThreadId::new("r1")]);
 }
 
 // ---- selection & navigation -------------------------------------------------
@@ -185,15 +164,15 @@ fn select_next_and_previous_walk_the_visible_order_and_clamp() {
     s.select_next();
     s.select_next();
     s.select_next();
-    assert_eq!(s.selected(), Some(&ThreadId::new("r1")));
+    assert_eq!(s.selected(), Some(&ThreadId::new("a1")));
     s.select_next();
-    assert_eq!(s.selected(), Some(&ThreadId::new("r1")));
+    assert_eq!(s.selected(), Some(&ThreadId::new("a1")));
     s.select_previous();
-    assert_eq!(s.selected(), Some(&ThreadId::new("b1")));
+    assert_eq!(s.selected(), Some(&ThreadId::new("r1")));
 
     let mut s = state();
     s.select_previous();
-    assert_eq!(s.selected(), Some(&ThreadId::new("r1")));
+    assert_eq!(s.selected(), Some(&ThreadId::new("a1")));
 }
 
 #[test]
@@ -464,8 +443,9 @@ fn composer_submit_emits_send_appends_user_message_clears_draft_and_bumps_thread
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].id, message_id);
     assert!(matches!(&items[0].kind, ItemKind::UserMessage { text } if text == "fix the bug"));
-    // Bumped to the top of its project.
-    assert_eq!(sidebar_ids(&s)[0].1[0].1, ids(&["a1", "a2"]));
+    // Sending starts a run, so the thread moves to the Working shelf.
+    assert_eq!(s.sidebar_list().working.count, 1);
+    assert_eq!(list_ids(&s), ids(&["a2", "b1", "r1"]));
 
     // Running → the button becomes Stop and Enter does nothing.
     assert_eq!(s.composer_action(), ComposerAction::Stop);
@@ -552,18 +532,19 @@ fn a_new_thread_opens_a_draft_in_the_selected_threads_project_and_creates_nothin
     assert_eq!(draft.environment_id, EnvironmentId::new("local"));
     assert_eq!(s.selected(), None, "no thread is open on the draft page");
     assert_eq!(
-        sidebar_ids(&s)[0].1[1].1,
-        ids(&["b1"]),
+        list_ids(&s),
+        ids(&["a2", "b1", "r1", "a1"]),
         "no thread exists until the first send"
     );
 }
 
 #[test]
-fn starting_a_draft_expands_a_collapsed_project_and_ignores_unknown_projects() {
+fn starting_a_draft_expands_a_collapsed_group_and_ignores_unknown_projects() {
     let mut s = state();
-    s.toggle_project_collapsed(&ProjectId::new("a"));
+    s.set_list_mode(SidebarListMode::ByMachine);
+    s.toggle_group_collapsed(&GroupKey::Machine(EnvironmentId::new("local")));
     s.start_draft(DraftTarget::Project(ProjectId::new("a")));
-    assert!(!s.sidebar()[0].projects[0].collapsed);
+    assert!(!s.sidebar_list().groups[0].collapsed);
 
     let mut s = state();
     s.select(&ThreadId::new("a1"));
@@ -597,7 +578,7 @@ fn removing_an_environment_drops_its_projects_threads_and_selection() {
     let mut s = state();
     s.select(&ThreadId::new("r1"));
     s.apply(Update::EnvironmentRemoved(EnvironmentId::new("remote")));
-    assert_eq!(sidebar_ids(&s).len(), 1);
+    assert_eq!(s.environments().len(), 1);
     assert!(s.thread(&ThreadId::new("r1")).is_none());
     assert!(s.project(&ProjectId::new("r")).is_none());
     assert_eq!(s.selected(), None);
@@ -912,7 +893,7 @@ fn archived_threads_sort_last_in_the_palette_and_say_so() {
 #[test]
 fn archiving_the_selected_thread_selects_a_neighbour_and_sends_the_command() {
     let mut s = state();
-    // Sidebar order (local first): a2, a1, b1, then remote r1.
+    // List order (newest first, every machine): a2, b1, r1, a1.
     s.select(&ThreadId::new("a2"));
     assert_eq!(
         s.archive_thread(&ThreadId::new("a2")),
@@ -921,7 +902,7 @@ fn archiving_the_selected_thread_selects_a_neighbour_and_sends_the_command() {
         })
     );
     assert!(s.thread(&ThreadId::new("a2")).unwrap().archived);
-    assert_eq!(s.selected(), Some(&ThreadId::new("a1")));
+    assert_eq!(s.selected(), Some(&ThreadId::new("b1")));
     assert_eq!(
         s.archive_thread(&ThreadId::new("a2")),
         None,
@@ -930,9 +911,9 @@ fn archiving_the_selected_thread_selects_a_neighbour_and_sends_the_command() {
     assert_eq!(s.archive_thread(&ThreadId::new("nope")), None);
 
     // The last thread falls back to the previous one.
-    s.select(&ThreadId::new("r1"));
-    s.archive_thread(&ThreadId::new("r1"));
-    assert_eq!(s.selected(), Some(&ThreadId::new("b1")));
+    s.select(&ThreadId::new("a1"));
+    s.archive_thread(&ThreadId::new("a1"));
+    assert_eq!(s.selected(), Some(&ThreadId::new("r1")));
 }
 
 // ---- linked environments (Settings) ---------------------------------------------------
@@ -1098,7 +1079,9 @@ fn adding_a_folder_names_the_project_after_it_and_opens_it_with_a_new_thread_onc
         name: "t3-rust".into(),
         workspace_root: root,
         archived: false,
-        repository: None,
+        repository_key: None,
+        repository_name: None,
+        repository_at_root: false,
         default_workspace: None,
     }));
     assert_eq!(out.added_project, Some(project_id.clone()));
@@ -1209,7 +1192,9 @@ fn a_refused_create_reports_the_error_and_stops_waiting_for_the_project() {
         name: "nope".into(),
         workspace_root: "/nope".into(),
         archived: false,
-        repository: None,
+        repository_key: None,
+        repository_name: None,
+        repository_at_root: false,
         default_workspace: None,
     }));
     assert_eq!(out.added_project, None);
@@ -1314,7 +1299,9 @@ fn closing_the_dialog_stops_the_project_from_opening_itself_and_hides_its_stale_
         name: "a".into(),
         workspace_root: "/a".into(),
         archived: false,
-        repository: None,
+        repository_key: None,
+        repository_name: None,
+        repository_at_root: false,
         default_workspace: None,
     }));
     assert_eq!(out.added_project, None, "it still joins the sidebar");
@@ -1390,25 +1377,24 @@ fn an_archived_project_leaves_the_sidebar_until_archived_items_are_shown() {
     let mut shell = project("a", "local");
     shell.archived = true;
     s.apply(Update::ProjectUpserted(shell));
-    let local_projects = |s: &AppState| -> Vec<String> {
-        s.sidebar()
-            .into_iter()
-            .find(|e| e.environment.id == local())
-            .unwrap()
-            .projects
+    s.set_list_mode(SidebarListMode::ByMachine);
+    let local_group = |s: &AppState| {
+        let list = s.sidebar_list();
+        let group = list
+            .groups
             .iter()
-            .map(|p| p.project.id.0.clone())
-            .collect()
+            .find(|g| g.key == GroupKey::Machine(local()))
+            .unwrap();
+        (
+            group
+                .projects
+                .iter()
+                .map(|p| p.id.0.clone())
+                .collect::<Vec<_>>(),
+            group.archived_projects,
+        )
     };
-    assert_eq!(local_projects(&s), vec!["b"]);
-    assert_eq!(
-        s.sidebar()
-            .iter()
-            .find(|e| e.environment.id == local())
-            .unwrap()
-            .archived_projects,
-        1
-    );
+    assert_eq!(local_group(&s), (vec!["b".to_string()], 1));
     assert!(
         !s.navigation_order().contains(&tid("a1")),
         "keyboard navigation skips hidden projects"
@@ -1421,7 +1407,7 @@ fn an_archived_project_leaves_the_sidebar_until_archived_items_are_shown() {
     );
 
     s.toggle_show_archived();
-    assert_eq!(local_projects(&s), vec!["a", "b"]);
+    assert_eq!(local_group(&s), (vec!["a".to_string(), "b".to_string()], 0));
     assert_eq!(s.set_project_archived(&pid("a"), true), None, "already so");
     assert_eq!(
         s.set_project_archived(&pid("a"), false),
@@ -1530,14 +1516,14 @@ fn deleting_a_thread_asks_first_then_selects_a_neighbour() {
             thread_id: tid("a2")
         })
     );
-    assert_eq!(s.selected(), Some(&tid("a1")));
+    assert_eq!(s.selected(), Some(&tid("b1")));
     s.apply(Update::ThreadRemoved(tid("a2")));
     assert!(s.thread(&tid("a2")).is_none());
 
     // Deleting a thread that is not selected leaves the selection alone.
-    let command = s.confirmed(&ConfirmedAction::DeleteThread(tid("b1")));
+    let command = s.confirmed(&ConfirmedAction::DeleteThread(tid("a1")));
     assert!(command.is_some());
-    assert_eq!(s.selected(), Some(&tid("a1")));
+    assert_eq!(s.selected(), Some(&tid("b1")));
 }
 
 #[test]

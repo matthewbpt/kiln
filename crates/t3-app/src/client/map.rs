@@ -17,7 +17,7 @@ use crate::model::{
     ApprovalDecision, ApprovalState, Command, ConnectionState, DefaultWorkspace, DirectoryEntry,
     DirectoryListing, Environment, EnvironmentId, EnvironmentKind, GitRef, ItemId, ItemKind,
     ModelSelection, PlanStep, PlanStepStatus, Project, ProjectId, ProviderKind, Question,
-    QuestionOption, QuestionState, RefList, Repository, RequestId, RuntimeMode, SessionStatus,
+    QuestionOption, QuestionState, RefList, RequestId, RuntimeMode, SessionStatus, ThreadActivity,
     ThreadId, ThreadShell, ToolStatus, TranscriptItem, WorkspacePlan,
 };
 
@@ -55,7 +55,9 @@ pub fn project(environment_id: &EnvironmentId, shell: &wire::ProjectShell) -> Pr
         name: shell.title.clone(),
         workspace_root: shell.workspace_root.clone(),
         archived: matches!(&shell.archived_at, Some(Some(_))),
-        repository: repository(shell),
+        repository_key: repository_key(shell),
+        repository_name: repository_info(shell, "displayName"),
+        repository_at_root: repository_at_root(shell),
         default_workspace: match shell.default_thread_env_mode {
             Some(Some(wire::ThreadEnvMode::Local)) => Some(DefaultWorkspace::Local),
             Some(Some(wire::ThreadEnvMode::Worktree)) => Some(DefaultWorkspace::Worktree),
@@ -64,35 +66,55 @@ pub fn project(environment_id: &EnvironmentId, shell: &wire::ProjectShell) -> Pr
     }
 }
 
-/// The repository a project's shell names (`RepositoryIdentity`): grouped by the origin's key when
-/// the identity came from an upstream (`repositoryGroupingKeyOf`).
-fn repository(shell: &wire::ProjectShell) -> Option<Repository> {
+/// T3's `repositoryGroupingKeyOf`: what names the same repository on every machine. A fork's
+/// own remote (`origin`) wins over the remote the repository was identified by.
+fn repository_key(shell: &wire::ProjectShell) -> Option<String> {
     let identity = shell.repository_identity.as_ref()?.as_ref()?;
-    let text = |value: &Value, key: &str| {
+    let key = |value: &Value| {
         value
-            .get(key)
+            .get("canonicalKey")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .map(str::to_owned)
+    };
+    identity
+        .get("origin")
+        .and_then(key)
+        .or_else(|| key(identity))
+}
+
+/// A text field of the identity the repository key came from (the fork's origin when it has
+/// one, as `repositoryGroupingDisplayNameOf`).
+fn repository_info(shell: &wire::ProjectShell, field: &str) -> Option<String> {
+    let identity = shell.repository_identity.as_ref()?.as_ref()?;
+    let text = |value: &Value| {
+        value
+            .get(field)
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
     };
-    let at_root = text(identity, "rootPath")
-        .is_some_and(|root| comparable(&root) == comparable(&shell.workspace_root));
-    let (key, display_name) = match identity.get("origin").filter(|o| o.is_object()) {
-        Some(origin) => {
-            let key = text(origin, "canonicalKey")?;
-            let name = text(origin, "displayName").or_else(|| Some(key.clone()));
-            (key, name)
-        }
-        None => (
-            text(identity, "canonicalKey")?,
-            text(identity, "displayName"),
-        ),
-    };
-    Some(Repository {
-        key,
-        display_name,
-        at_root,
-    })
+    match identity.get("origin").filter(|o| o.is_object()) {
+        Some(origin) => text(origin).or_else(|| {
+            origin
+                .get("canonicalKey")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        }),
+        None => text(identity),
+    }
+}
+
+/// Whether the project's folder is the repository's top level.
+fn repository_at_root(shell: &wire::ProjectShell) -> bool {
+    shell
+        .repository_identity
+        .as_ref()
+        .and_then(Option::as_ref)
+        .and_then(|i| i.get("rootPath"))
+        .and_then(Value::as_str)
+        .is_some_and(|root| comparable(root) == comparable(&shell.workspace_root))
 }
 
 /// The provider a model selection belongs to.
@@ -184,6 +206,26 @@ pub fn thread_shell(shell: &wire::ThreadShell, archived: bool) -> ThreadShell {
         model: model_selection(&shell.model_selection),
         runtime_mode: runtime_mode(shell.runtime_mode),
         archived: archived || shell.archived_at.is_some(),
+        activity: thread_activity(shell),
+    }
+}
+
+fn thread_activity(shell: &wire::ThreadShell) -> ThreadActivity {
+    let flat = |value: &Option<Option<t3_protocol::time::Timestamp>>| value.flatten().map(at);
+    ThreadActivity {
+        run_requested_at: flat(&shell.latest_run_requested_at),
+        run_started_at: flat(&shell.latest_run_started_at),
+        run_completed_at: flat(&shell.latest_run_completed_at),
+        // Agents also post in the user role; only what the user wrote counts when the server
+        // can tell (`latestUserAuthoredMessageAt`), as in T3's sort.
+        last_user_message_at: match shell.latest_user_authored_message_at {
+            Some(authored) => authored.map(at),
+            None => shell.latest_user_message_at.map(at),
+        },
+        last_visited_at: flat(&shell.last_visited_at),
+        settled: shell.settled_override == Some(wire::SettledOverride::Settled),
+        settled_at: shell.settled_at.map(at),
+        unsettled_at: flat(&shell.unsettled_at),
     }
 }
 
@@ -650,6 +692,36 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
             command_id: command_id(),
             thread_id: wire_ids::ThreadId::new(thread_id.as_str()),
         }),
+        Command::VisitThread {
+            thread_id,
+            visited_at,
+            opened,
+        } => Some(wire::Command::ThreadVisit {
+            command_id: command_id(),
+            thread_id: wire_ids::ThreadId::new(thread_id.as_str()),
+            visited_at: visited_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            // Older servers ignore the flag and only move the read watermark.
+            opened: opened.then_some(true),
+            search_query: None,
+        }),
+        Command::SetThreadSettled {
+            thread_id,
+            settled: true,
+        } => Some(wire::Command::ThreadSettle {
+            command_id: command_id(),
+            thread_id: wire_ids::ThreadId::new(thread_id.as_str()),
+            expected_latest_run_id: None,
+            settled_at: None,
+        }),
+        Command::SetThreadSettled {
+            thread_id,
+            settled: false,
+        } => Some(wire::Command::ThreadUnsettle {
+            command_id: command_id(),
+            thread_id: wire_ids::ThreadId::new(thread_id.as_str()),
+            reason: "user".to_owned(),
+            restore_unsettled_at: None,
+        }),
         Command::DeleteThread { thread_id } => Some(wire::Command::ThreadDelete {
             command_id: command_id(),
             thread_id: wire_ids::ThreadId::new(thread_id.as_str()),
@@ -949,6 +1021,8 @@ pub fn action_failure_title(command: &Command) -> Option<&'static str> {
         Command::ArchiveThread { .. } => "Failed to archive thread",
         Command::UnarchiveThread { .. } => "Failed to unarchive thread",
         Command::DeleteThread { .. } => "Failed to delete thread",
+        Command::SetThreadSettled { settled: true, .. } => "Failed to settle thread",
+        Command::SetThreadSettled { settled: false, .. } => "Failed to unsettle thread",
         Command::RenameProject { .. } => "Failed to rename project",
         Command::SetProjectArchived { archived: true, .. } => "Failed to archive project",
         Command::SetProjectArchived {

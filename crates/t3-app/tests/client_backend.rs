@@ -689,28 +689,29 @@ async fn a_projects_repository_and_a_large_repositorys_refs_come_through_the_emb
     })
     .await;
     // The first update may predate the server's lookup; the identity follows on the next one.
-    let repository = match project.repository {
-        Some(repository) => repository,
-        None => {
-            let again = next(&rx, |u| match u {
-                Update::ProjectUpserted(p) if p.id == project_id && p.repository.is_some() => {
-                    Some(p.clone())
-                }
-                Update::Snapshot(s) => s
-                    .projects
-                    .iter()
-                    .find(|p| p.id == project_id && p.repository.is_some())
-                    .cloned(),
-                _ => None,
-            })
-            .await;
-            again.repository.unwrap()
-        }
+    let project = if project.repository_key.is_some() {
+        project
+    } else {
+        next(&rx, |u| match u {
+            Update::ProjectUpserted(p) if p.id == project_id && p.repository_key.is_some() => {
+                Some(p.clone())
+            }
+            Update::Snapshot(s) => s
+                .projects
+                .iter()
+                .find(|p| p.id == project_id && p.repository_key.is_some())
+                .cloned(),
+            _ => None,
+        })
+        .await
     };
-    assert_eq!(repository.key, "github.com/acme/widgets");
-    assert_eq!(repository.display_name.as_deref(), Some("Acme/Widgets"));
+    assert_eq!(
+        project.repository_key.as_deref(),
+        Some("github.com/acme/widgets")
+    );
+    assert_eq!(project.repository_name.as_deref(), Some("Acme/Widgets"));
     assert!(
-        repository.at_root,
+        project.repository_at_root,
         "the project is the repository's top level"
     );
 

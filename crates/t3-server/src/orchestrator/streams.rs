@@ -174,7 +174,7 @@ async fn shell_init(state: &mut ShellState) -> Result<(), RpcError> {
                 .blocking(|store| store.shell_snapshot())
                 .await
                 .map_err(internal)?;
-            orchestrator.enrich_projects(&mut snapshot.projects).await;
+            crate::repository_identity::enrich(&mut snapshot.projects).await;
             state.tail.last = snapshot.snapshot_sequence;
             state.queue.push_back(Ok(ShellStreamItem::Snapshot {
                 snapshot: Box::new(snapshot),
@@ -243,17 +243,18 @@ async fn shell_updates(
             }
             Touched::Project(project_id) => {
                 let id = project_id.clone();
-                let mut project = orchestrator
+                let project = orchestrator
                     .blocking(move |store| store.project(&id))
                     .await?;
-                if let Some(project) = &mut project {
-                    orchestrator.enrich_project(project).await;
-                }
                 items.push(match project {
-                    Some(project) => ShellStreamItem::ProjectUpdated {
-                        sequence,
-                        project: Box::new(project),
-                    },
+                    Some(mut project) => {
+                        crate::repository_identity::enrich(std::slice::from_mut(&mut project))
+                            .await;
+                        ShellStreamItem::ProjectUpdated {
+                            sequence,
+                            project: Box::new(project),
+                        }
+                    }
                     None => ShellStreamItem::ProjectRemoved {
                         sequence,
                         project_id,

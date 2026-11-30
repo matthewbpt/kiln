@@ -7,11 +7,12 @@
 //! [`Command::LaunchThread`] (`orchestration.launchThread`) carrying those choices.
 //!
 //! Like T3's web client, the pickers treat checkouts of one repository on different machines as
-//! one project (matched by the repository identity each server reports, not by name), remember
+//! one project (matched by the repository identity each server reports, as the sidebar does), remember
 //! each project's last workspace and base-branch choice, and keep an unsent draft while the user
 //! looks at another thread.
 
 use super::projects::comparable;
+use super::sidebar::project_group_key;
 use super::{
     AppState, Command, ConnectionState, DefaultWorkspace, Environment, EnvironmentId,
     EnvironmentKind, ItemId, ModelSelection, Project, ProjectId, RuntimeMode, ThreadId,
@@ -308,7 +309,7 @@ impl AppState {
             })
             .filter(|p| !p.archived && !self.is_scratch(p))
         {
-            let key = group_key(project);
+            let key = project_group_key(project);
             match groups.iter_mut().find(|(k, _)| *k == key) {
                 Some((_, members)) => members.push(project),
                 None => groups.push((key, vec![project])),
@@ -332,7 +333,7 @@ impl AppState {
         };
         here()
             .find(|p| Some(&p.id) == prefer)
-            .or_else(|| here().find(|p| p.repository.as_ref().is_some_and(|r| r.at_root)))
+            .or_else(|| here().find(|p| p.repository_at_root))
             .or_else(|| here().next())
     }
 
@@ -511,7 +512,7 @@ impl AppState {
             && self.draft_is_valid(&draft)
         {
             if let Some(project) = &draft.project_id {
-                self.collapsed.remove(project);
+                self.expand_project_group(project);
             }
             self.selected = None;
             self.new_draft = Some(draft);
@@ -519,14 +520,15 @@ impl AppState {
         }
         let (model, runtime_mode) = self.initial_selection(project_id.as_ref(), &environment_id);
         if let Some(project) = &project_id {
-            self.collapsed.remove(project);
+            self.expand_project_group(project);
         }
         self.selected = None;
         let project = project_id.as_ref().and_then(|id| self.project(id));
         let workspace = project.map_or(WorkspaceMode::CurrentCheckout, |p| {
             self.default_workspace(p)
         });
-        let base_branch = project.and_then(|p| self.last_base_branch.get(&group_key(p)).cloned());
+        let base_branch =
+            project.and_then(|p| self.last_base_branch.get(&project_group_key(p)).cloned());
         self.new_draft = Some(NewThreadDraft {
             environment_id,
             project_id,
@@ -559,7 +561,7 @@ impl AppState {
     /// its machine.
     fn draft_key(&self, environment: &EnvironmentId, project: Option<&ProjectId>) -> String {
         match project.and_then(|id| self.project(id)) {
-            Some(project) => group_key(project),
+            Some(project) => project_group_key(project),
             None => format!("none:{}", environment.as_str()),
         }
     }
@@ -602,7 +604,7 @@ impl AppState {
     /// own default (`defaultThreadEnvMode`), else its checkout.
     fn default_workspace(&self, project: &Project) -> WorkspaceMode {
         self.last_workspace
-            .get(&group_key(project))
+            .get(&project_group_key(project))
             .copied()
             .unwrap_or(match project.default_workspace {
                 Some(DefaultWorkspace::Worktree) => WorkspaceMode::NewWorktree,
@@ -671,11 +673,11 @@ impl AppState {
                 })
                 .collect();
         };
-        let key = group_key(project);
+        let key = project_group_key(project);
         let members: Vec<&Project> = self
             .project_groups()
             .into_iter()
-            .find(|members| members.iter().any(|p| group_key(p) == key))
+            .find(|members| members.iter().any(|p| project_group_key(p) == key))
             .unwrap_or_default();
         self.connected_environments()
             .into_iter()
@@ -778,7 +780,7 @@ impl AppState {
         if !allowed {
             return;
         }
-        let key = self.draft_project().map(group_key);
+        let key = self.draft_project().map(project_group_key);
         if let Some(draft) = &mut self.new_draft {
             draft.workspace = mode;
             draft.workspace_explicit = true;
@@ -933,7 +935,7 @@ impl AppState {
 
     /// The user's pick: remembered for the project's next draft.
     pub fn set_draft_base_branch(&mut self, name: &str) {
-        let key = self.draft_project().map(group_key);
+        let key = self.draft_project().map(project_group_key);
         if let Some(draft) = &mut self.new_draft {
             draft.base_branch = Some(name.to_owned());
         }
@@ -1099,7 +1101,7 @@ impl AppState {
             return None;
         }
         self.new_draft = None;
-        self.collapsed.remove(&shell.project_id);
+        self.expand_project_group(&shell.project_id);
         self.selected = Some(shell.id.clone());
         Some(shell.id.clone())
     }
@@ -1147,15 +1149,6 @@ impl AppState {
     }
 }
 
-/// What makes two projects the same one in the pickers: their repository (on any machine), or,
-/// with no identity, the project itself.
-fn group_key(project: &Project) -> String {
-    match &project.repository {
-        Some(repository) => format!("repo:{}", repository.key),
-        None => format!("project:{}", project.id.as_str()),
-    }
-}
-
 /// What a group of checkouts is called: their shared name, else the repository's.
 fn group_title(members: &[&Project], target: &Project) -> String {
     let same_name = members.iter().all(|p| p.name == target.name);
@@ -1164,7 +1157,7 @@ fn group_title(members: &[&Project], target: &Project) -> String {
     }
     members
         .iter()
-        .find_map(|p| p.repository.as_ref()?.display_name.clone())
+        .find_map(|p| p.repository_name.clone())
         .unwrap_or_else(|| target.name.clone())
 }
 

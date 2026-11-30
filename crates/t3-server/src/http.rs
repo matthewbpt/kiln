@@ -397,11 +397,7 @@ async fn orchestration_shell(State(state): State<AppState>, headers: HeaderMap) 
                 .blocking(|store| store.shell_snapshot())
                 .await
                 .map_err(|e| orchestration_failure("orchestration_snapshot_failed", e))?;
-            state
-                .server
-                .orchestrator
-                .enrich_projects(&mut snapshot.projects)
-                .await;
+            crate::repository_identity::enrich(&mut snapshot.projects).await;
             serde_json::to_value(snapshot)
                 .map_err(|e| orchestration_failure("orchestration_snapshot_failed", e))
         }
