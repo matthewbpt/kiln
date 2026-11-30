@@ -4,6 +4,7 @@
 
 mod composer;
 mod diff_panel;
+mod draft;
 mod environment_dialog;
 mod palette;
 mod project_dialog;
@@ -23,7 +24,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::backend::Backend;
-use crate::model::{AppState, Command, ProjectId, RequestId, ThreadId, TranscriptChange, Update};
+use crate::model::{
+    AppState, Command, DraftTarget, ProjectId, RequestId, ThreadId, TranscriptChange, Update,
+};
 use crate::theme::ActiveTokens as _;
 use environment_dialog::AddEnvironmentDialog;
 use project_dialog::AddProjectDialog;
@@ -33,6 +36,8 @@ actions!(
     t3r,
     [
         NewThread,
+        NewThreadInCurrentProject,
+        NewThreadWithoutProject,
         ToggleCommandPalette,
         OpenSettings,
         PaletteNext,
@@ -68,7 +73,12 @@ macro_rules! secondary {
 /// Registers the app's key bindings.
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
+        // New thread: choose a project first. Shift-N goes straight to the current project, and
+        // alt-N starts one without a project (T3's `chat.new`, `chat.newLocal`, …).
         KeyBinding::new(secondary!("n"), NewThread, None),
+        KeyBinding::new(secondary!("shift-o"), NewThread, None),
+        KeyBinding::new(secondary!("shift-n"), NewThreadInCurrentProject, None),
+        KeyBinding::new(secondary!("alt-n"), NewThreadWithoutProject, None),
         KeyBinding::new(secondary!("k"), ToggleCommandPalette, None),
         KeyBinding::new(secondary!("j"), ToggleTerminal, None),
         KeyBinding::new(secondary!("d"), ToggleDiff, None),
@@ -123,6 +133,8 @@ pub struct Workspace {
     notice: Option<String>,
     /// Projects the backend reported that we asked for: opened once the window is at hand.
     opened_projects: Vec<ProjectId>,
+    /// A new-thread draft's thread has arrived: its composer takes over once the window is at hand.
+    launched: bool,
     /// The selection the backend was last told about.
     backend_selection: Option<ThreadId>,
     _updates: Task<()>,
@@ -156,6 +168,9 @@ impl Workspace {
                     }
                     for project in std::mem::take(&mut this.opened_projects) {
                         this.open_added_project(&project, window, cx);
+                    }
+                    if std::mem::take(&mut this.launched) {
+                        this.draft_launched(window, cx);
                     }
                     cx.notify();
                 });
@@ -197,6 +212,7 @@ impl Workspace {
             picking_project_folder: false,
             notice: None,
             opened_projects: Vec::new(),
+            launched: false,
             backend_selection: None,
             _updates: updates,
             _subscriptions: subscriptions,
@@ -226,7 +242,7 @@ impl Workspace {
     fn apply_update(&mut self, update: Update, cx: &App) {
         let is_snapshot = matches!(update, Update::Snapshot(_));
         let outcome = self.state.apply(update);
-        if is_snapshot && self.state.selected().is_none() {
+        if is_snapshot && self.state.selected().is_none() && !self.state.is_drafting() {
             self.state.select_next();
         }
         if let Some(result) = outcome.add_environment {
@@ -242,6 +258,7 @@ impl Workspace {
             self.finish_directory_listing(&environment, partial, result, cx);
         }
         self.opened_projects.extend(outcome.added_project);
+        self.launched |= outcome.launched.is_some();
         let state = &self.state;
         self.terminals.retain(|id, _| state.thread(id).is_some());
         if self.diff_open
@@ -333,23 +350,66 @@ impl Workspace {
         self.selection_changed(window, cx);
     }
 
+    /// New thread: pick a project first. With nowhere to put a thread, adding a project is the
+    /// way forward.
     fn new_thread(&mut self, _: &NewThread, window: &mut Window, cx: &mut Context<Self>) {
-        // A thread needs a project: with nowhere to put one, adding a project is the way forward.
-        let Some(command) = self.state.new_thread(Utc::now()) else {
+        if self.state.new_thread_choices().is_empty() {
             if self.add_project.is_none() {
                 self.open_add_project(None, window, cx);
             }
             return;
-        };
-        self.thread_created(Some(command), window, cx);
+        }
+        self.open_new_thread_palette(window, cx);
     }
 
-    fn new_thread_in(&mut self, project: &ProjectId, window: &mut Window, cx: &mut Context<Self>) {
-        let command = self.state.new_thread_in(project, Utc::now());
-        self.thread_created(command, window, cx);
+    /// New thread in the current project, without asking (shift-click, ⇧⌘N).
+    pub(crate) fn new_thread_in_current_project(
+        &mut self,
+        _: &NewThreadInCurrentProject,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.state.current_target() {
+            Some(target) => self.start_draft_for(target, window, cx),
+            None => self.new_thread(&NewThread, window, cx),
+        }
     }
 
-    fn thread_created(
+    /// New thread with no project (⌥⌘N).
+    fn new_thread_without_project(
+        &mut self,
+        _: &NewThreadWithoutProject,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(environment) = self.state.no_project_target() {
+            self.start_draft_for(DraftTarget::NoProject(environment), window, cx);
+        }
+    }
+
+    /// Opens the new-thread page for a project.
+    pub(crate) fn new_thread_in(
+        &mut self,
+        project: &ProjectId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_draft_for(DraftTarget::Project(project.clone()), window, cx);
+    }
+
+    pub(crate) fn start_draft_for(
+        &mut self,
+        target: DraftTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let command = self.state.start_draft(target);
+        self.state_changed_by_new_thread(command, window, cx);
+    }
+
+    /// Shows whatever new-thread draft or thread the state is on now (after `start_draft`, or an
+    /// "add project" that opened an existing project).
+    pub(crate) fn state_changed_by_new_thread(
         &mut self,
         command: Option<Command>,
         window: &mut Window,
@@ -358,6 +418,17 @@ impl Workspace {
         self.execute(command);
         self.palette = None;
         self.selection_changed(window, cx);
+        let draft = self.state.draft().to_string();
+        self.composer
+            .update(cx, |c, cx| c.set_value(draft, window, cx));
+        self.composer.focus_handle(cx).focus(window, cx);
+    }
+
+    /// The thread a draft launched is open: its composer starts empty.
+    fn draft_launched(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.selection_changed(window, cx);
+        self.composer
+            .update(cx, |c, cx| c.set_value("", window, cx));
         self.composer.focus_handle(cx).focus(window, cx);
     }
 
@@ -396,7 +467,8 @@ impl Workspace {
 
     pub(crate) fn submit_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let command = self.state.submit_composer(Utc::now());
-        if command.is_some() {
+        // A draft keeps its text until the server has the thread (a refusal leaves it to resend).
+        if command.is_some() && !self.state.is_drafting() {
             self.composer
                 .update(cx, |c, cx| c.set_value("", window, cx));
             self.after_local_transcript_edit();
@@ -449,6 +521,8 @@ impl Render for Workspace {
             .key_context("Workspace")
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::new_thread))
+            .on_action(cx.listener(Self::new_thread_in_current_project))
+            .on_action(cx.listener(Self::new_thread_without_project))
             .on_action(cx.listener(Self::select_next))
             .on_action(cx.listener(Self::select_previous))
             .on_action(cx.listener(Self::toggle_palette))

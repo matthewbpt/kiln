@@ -2,7 +2,6 @@
 //! path field that completes folders from the server (`filesystem.browse`), like T3's web
 //! picker.
 
-use chrono::Utc;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Disableable as _, Sizable as _};
@@ -180,10 +179,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match self.state.add_project(environment_id, path, Utc::now()) {
+        match self.state.add_project(environment_id, path) {
             Ok(AddProject::Existing { command }) => {
                 self.add_project = None;
-                self.thread_created(command, window, cx);
+                self.state_changed_by_new_thread(command, window, cx);
             }
             Ok(AddProject::Creating(command)) => {
                 self.notice = None;

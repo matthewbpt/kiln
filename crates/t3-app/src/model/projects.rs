@@ -3,19 +3,18 @@
 //! name becomes the title, a folder that already is a project opens that project instead, and
 //! the new project is opened with a fresh thread once the server reports it.
 
-use chrono::{DateTime, Utc};
-
 use super::{
-    AppState, Command, ConnectionState, EnvironmentId, EnvironmentKind, Project, ProjectId,
+    AppState, Command, ConnectionState, DraftTarget, EnvironmentId, EnvironmentKind, Project,
+    ProjectId,
 };
 
 /// What adding a folder did.
 #[derive(Debug, PartialEq)]
 pub enum AddProject {
-    /// The folder already is a project here: its latest thread is selected, or `command`
-    /// starts a new one when it has none.
+    /// The folder already is a project here: its latest thread is selected, or a new-thread
+    /// draft is open when it has none (`command` loads the draft's refs).
     Existing { command: Option<Command> },
-    /// Send this command. The project opens (with a new thread) once the server reports it.
+    /// Send this command. The project opens (with a new-thread draft) once the server reports it.
     Creating(Command),
 }
 
@@ -44,7 +43,6 @@ impl AppState {
         &mut self,
         environment_id: &EnvironmentId,
         raw_path: &str,
-        now: DateTime<Utc>,
     ) -> Result<AddProject, String> {
         let Some(environment) = self.environments.iter().find(|e| &e.id == environment_id) else {
             return Err("The selected environment is not connected.".into());
@@ -71,9 +69,10 @@ impl AppState {
                 Some(thread) => {
                     self.collapsed.remove(&project_id);
                     self.selected = Some(thread);
+                    self.new_draft = None;
                     None
                 }
-                None => self.new_thread_in(&project_id, now),
+                None => self.start_draft(DraftTarget::Project(project_id)),
             };
             return Ok(AddProject::Existing { command });
         }
@@ -132,7 +131,7 @@ fn trim_trailing_separators(path: &str) -> &str {
     }
 }
 
-fn comparable(path: &str) -> String {
+pub(super) fn comparable(path: &str) -> String {
     trim_trailing_separators(path.trim()).to_owned()
 }
 

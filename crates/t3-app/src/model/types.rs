@@ -72,6 +72,10 @@ pub struct Environment {
     pub label: String,
     pub kind: EnvironmentKind,
     pub connection: ConnectionState,
+    /// Where this server keeps its "No project" threads (`scratchWorkspaceRoot` in its config):
+    /// `Some` means it can start a thread without a project, and the project whose folder this
+    /// is *is* that "No project" project.
+    pub scratch_root: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -24,8 +24,8 @@ use tokio::task::JoinHandle;
 
 use crate::backend::{Backend, TerminalRequest};
 use crate::model::{
-    Catalog, Command, Environment, EnvironmentId, EnvironmentKind, ItemId, ItemKind, LinkAccess,
-    Project, ProjectId, Snapshot, ThreadId, ThreadShell, TranscriptItem, Update,
+    Catalog, Command, Environment, EnvironmentId, EnvironmentKind, ItemId, ItemKind, LaunchTarget,
+    LinkAccess, Project, ProjectId, Snapshot, ThreadId, ThreadShell, TranscriptItem, Update,
 };
 use crate::terminal::remote::{RemoteCommand, RemoteLink};
 
@@ -378,7 +378,13 @@ async fn watch_environment(shared: Arc<Shared>, client: Arc<EnvironmentClient>) 
             EnvironmentKind::Local => LOCAL_LABEL.to_owned(),
             EnvironmentKind::Remote => client.record().label,
         };
-        let environment = map::environment(&id, &label, kind, &client.connection_state().get());
+        let environment = Environment {
+            scratch_root: client.config().read().as_ref().and_then(|c| {
+                let root = c.other.get("scratchWorkspaceRoot")?.as_str()?;
+                Some(root.to_owned())
+            }),
+            ..map::environment(&id, &label, kind, &client.connection_state().get())
+        };
         let updates = {
             let state = client.shell().read();
             mirror.sync(environment, &state)
@@ -564,6 +570,51 @@ impl ClientBackend {
         });
     }
 
+    /// Creates a thread from a new-thread draft's first send. The thread shows up through the
+    /// shell stream; a refusal comes back as [`Update::LaunchFailed`].
+    fn launch_thread(&self, command: Command) {
+        let Command::LaunchThread {
+            thread_id,
+            environment_id,
+            ..
+        } = &command
+        else {
+            return;
+        };
+        let (thread_id, client) = (
+            thread_id.clone(),
+            self.shared.registry.get(environment_id.as_str()),
+        );
+        let shared = self.shared.clone();
+        self.shared.handle.spawn(async move {
+            if let Err(message) = launch(client, &command).await {
+                tracing::warn!("starting thread {}: {message}", thread_id.as_str());
+                shared.broadcast(Update::LaunchFailed { thread_id, message });
+            }
+        });
+    }
+
+    /// Reads a project folder's git refs (the draft's base-branch picker).
+    fn load_refs(&self, environment_id: EnvironmentId, cwd: String) {
+        let shared = self.shared.clone();
+        let client = self.shared.registry.get(environment_id.as_str());
+        self.shared.handle.spawn(async move {
+            let result = match client {
+                None => Err("The environment is not available.".to_owned()),
+                Some(client) => client
+                    .call("vcs.listRefs", map::list_refs_input(&cwd))
+                    .await
+                    .map(|value| map::ref_list(&value))
+                    .map_err(|error| map::project_error(&error)),
+            };
+            shared.broadcast(Update::RefsLoaded {
+                environment_id,
+                cwd,
+                result,
+            });
+        });
+    }
+
     /// Lists the folders on an environment's machine under a partly typed path.
     fn browse_directory(&self, environment_id: EnvironmentId, partial_path: String) {
         let shared = self.shared.clone();
@@ -664,18 +715,6 @@ impl ClientBackend {
     }
 
     fn dispatch(&self, command: Command) {
-        if let Command::CreateThread {
-            thread_id,
-            project_id,
-            ..
-        } = &command
-        {
-            // The server hasn't echoed the thread yet; remember where it is going.
-            let mut hub = self.shared.hub.lock().unwrap();
-            if let Some(env) = hub.project_env.get(project_id).cloned() {
-                hub.thread_env.insert(thread_id.clone(), env);
-            }
-        }
         let _ = self.commands.send(command);
     }
 }
@@ -696,6 +735,33 @@ async fn refresh_links(shared: &Arc<Shared>, client: Option<Arc<EnvironmentClien
     shared.broadcast(Update::LinksLoaded(links));
 }
 
+/// `orchestration.launchThread` for a draft's first send; with no project, into the machine's
+/// "No project" project (`projects.ensureScratch` makes it on first use).
+async fn launch(client: Option<Arc<EnvironmentClient>>, command: &Command) -> Result<(), String> {
+    let Command::LaunchThread { target, .. } = command else {
+        return Ok(());
+    };
+    let client = client.ok_or("The environment is not available.")?;
+    let project_id = match target {
+        LaunchTarget::Project(project) => project.clone(),
+        LaunchTarget::NoProject => {
+            let made = client
+                .call("projects.ensureScratch", serde_json::json!({}))
+                .await
+                .map_err(|error| map::project_error(&error))?;
+            let id = made.get("projectId").and_then(serde_json::Value::as_str);
+            ProjectId::new(id.ok_or("This server did not say where to put the thread.")?)
+        }
+    };
+    let payload =
+        map::launch_input(command, &project_id).ok_or("The thread could not be described.")?;
+    client
+        .call("orchestration.launchThread", payload)
+        .await
+        .map(|_| ())
+        .map_err(|error| map::project_error(&error))
+}
+
 /// Maps one thread command to protocol commands and dispatches them in order.
 async fn run_command(shared: &Arc<Shared>, command: Command) {
     let thread_id = match &command {
@@ -705,10 +771,11 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::RespondToQuestion { thread_id, .. }
         | Command::DismissQuestion { thread_id, .. }
         | Command::LoadDiff { thread_id, .. }
-        | Command::ArchiveThread { thread_id }
-        | Command::CreateThread { thread_id, .. } => thread_id.clone(),
+        | Command::ArchiveThread { thread_id } => thread_id.clone(),
         Command::AddEnvironment { .. }
         | Command::CreateProject { .. }
+        | Command::LaunchThread { .. }
+        | Command::LoadRefs { .. }
         | Command::BrowseDirectory { .. }
         | Command::RemoveEnvironment { .. }
         | Command::RenameEnvironment { .. }
@@ -797,6 +864,11 @@ impl Backend for ClientBackend {
                 environment_id,
                 partial_path,
             } => self.browse_directory(environment_id, partial_path),
+            Command::LoadRefs {
+                environment_id,
+                cwd,
+            } => self.load_refs(environment_id, cwd),
+            launch @ Command::LaunchThread { .. } => self.launch_thread(launch),
             other => self.dispatch(other),
         }
     }

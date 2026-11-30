@@ -27,6 +27,9 @@ impl Workspace {
             .h_full()
             .bg(tokens.background);
 
+        if self.state.is_drafting() {
+            return self.render_draft_page(window, cx);
+        }
         let Some(thread) = self.state.selected_thread().cloned() else {
             return main.child(self.render_empty_header(&tokens)).child(
                 div()
