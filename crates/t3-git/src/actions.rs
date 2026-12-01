@@ -20,6 +20,19 @@ fn legacy_base_key(branch: &str) -> String {
     format!("branch.{branch}.gh-merge-base")
 }
 
+/// `git config` key recording which remote-tracking ref a branch was cut from.
+fn base_ref_key(branch: &str) -> String {
+    format!("branch.{branch}.t3-merge-base-ref")
+}
+
+/// Whether the full ref name (`refs/heads/x`) exists.
+async fn ref_exists(git: &Git, full: &str) -> Result<bool> {
+    Ok(git
+        .output(["show-ref", "--verify", "--quiet", full], None)
+        .await?
+        .success())
+}
+
 /// The first line of a `git config --get`, `None` when unset.
 async fn config_value(git: &Git, key: &str) -> Result<Option<String>> {
     let out = git.output(["config", "--get", key], None).await?;
@@ -49,12 +62,7 @@ pub async fn set_branch_base(
     let git = Git::new(cwd);
     git.run(["config", &base_key(branch), base]).await?;
     if let Some(base_ref) = base_ref.filter(|r| r.starts_with("refs/remotes/")) {
-        git.run([
-            "config",
-            &format!("branch.{branch}.t3-merge-base-ref"),
-            base_ref,
-        ])
-        .await?;
+        git.run(["config", &base_ref_key(branch), base_ref]).await?;
     }
     Ok(())
 }
@@ -66,19 +74,11 @@ pub async fn resolve_base(cwd: &Path, name: &str) -> Result<Option<(String, Stri
     }
     let git = Git::new(cwd);
     let local = format!("refs/heads/{name}");
-    if git
-        .output(["show-ref", "--verify", "--quiet", &local], None)
-        .await?
-        .success()
-    {
+    if ref_exists(&git, &local).await? {
         return Ok(Some((name.to_owned(), local)));
     }
     let remote = format!("refs/remotes/{name}");
-    if git
-        .output(["show-ref", "--verify", "--quiet", &remote], None)
-        .await?
-        .success()
-    {
+    if ref_exists(&git, &remote).await? {
         // `origin/main` names the branch `main` on the remote `origin`.
         let remotes = remote_names(&git).await?;
         let branch = remotes
@@ -132,18 +132,7 @@ pub async fn default_branch_name(cwd: &Path, remote: &str) -> Result<Option<Stri
         return Ok(Some(name.to_owned()));
     }
     for name in ["main", "master"] {
-        let found = git
-            .output(
-                [
-                    "show-ref",
-                    "--verify",
-                    "--quiet",
-                    &format!("refs/remotes/{remote}/{name}"),
-                ],
-                None,
-            )
-            .await?;
-        if found.success() {
+        if ref_exists(&git, &format!("refs/remotes/{remote}/{name}")).await? {
             return Ok(Some(name.to_owned()));
         }
     }
@@ -214,19 +203,8 @@ pub async fn default_ref(cwd: &Path) -> Result<Option<String>> {
 /// when one was recorded, else the remote's default branch. A short ref (`origin/main`, `dev`).
 pub async fn comparison_base(cwd: &Path, branch: &str) -> Result<Option<String>> {
     let git = Git::new(cwd);
-    let exists = |full: String| {
-        let git = git.clone();
-        async move {
-            Ok::<_, GitError>(
-                git.output(["show-ref", "--verify", "--quiet", &full], None)
-                    .await?
-                    .success(),
-            )
-        }
-    };
-    if let Some(configured) =
-        config_value(&git, &format!("branch.{branch}.t3-merge-base-ref")).await?
-        && exists(configured.clone()).await?
+    if let Some(configured) = config_value(&git, &base_ref_key(branch)).await?
+        && ref_exists(&git, &configured).await?
     {
         let short = configured
             .strip_prefix("refs/remotes/")
@@ -671,8 +649,7 @@ async fn record_upstream(git: &Git, branch: &str, remote: &str) -> bool {
 /// upstream when it is another branch, else the remote's default branch, else `main`.
 pub async fn resolve_pr_base(cwd: &Path, branch: &str) -> Result<(String, String)> {
     let git = Git::new(cwd);
-    if let Some(configured) =
-        config_value(&git, &format!("branch.{branch}.t3-merge-base-ref")).await?
+    if let Some(configured) = config_value(&git, &base_ref_key(branch)).await?
         && let Some(found) = resolve_base(cwd, configured.trim_start_matches("refs/heads/")).await?
     {
         return Ok((found.0, configured));
@@ -718,10 +695,7 @@ pub async fn range_context(cwd: &Path, base_ref: &str) -> Result<RangeContext> {
     let base = match primary_remote(cwd).await? {
         Some(remote) if !base_ref.starts_with("refs/") && !base_ref.contains('/') => {
             let tracking = format!("refs/remotes/{remote}/{base_ref}");
-            let found = git
-                .output(["show-ref", "--verify", "--quiet", &tracking], None)
-                .await?;
-            if found.success() {
+            if ref_exists(&git, &tracking).await? {
                 tracking
             } else {
                 base_ref.to_owned()

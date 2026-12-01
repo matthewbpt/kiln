@@ -207,7 +207,8 @@ impl Default for ClaudeCli {
     }
 }
 
-fn limit(text: &str, max: usize) -> String {
+/// `text` cut to `max` characters, with a note when it was cut.
+pub(super) fn limit(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_owned();
     }

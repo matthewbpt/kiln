@@ -20,14 +20,14 @@ use serde_json::{Map, Value, json};
 use t3_git::actions::{self, OutputStream, PushStatus};
 use t3_git::repo;
 use t3_protocol::auth::AuthScope;
-use t3_protocol::ids::{CommandId, ProjectId, ThreadId};
+use t3_protocol::ids::{CommandId, ThreadId};
 use t3_protocol::orchestration::{Command, LinkSource, parse_pull_request_url};
 use tokio::sync::mpsc;
 
 use crate::orchestrator::Orchestrator;
 use crate::pull_requests::{NewPullRequest, PullRequestSync, SourceControl, SourceError};
 use crate::rpc::{Registry, RpcError, RpcResult};
-use text::{CommitInput, PullRequestInput, TextGeneration};
+use text::{CommitInput, PullRequestInput, TextGeneration, limit};
 
 const TOAST_DESCRIPTION_MAX: usize = 72;
 const SHORT_SHA_LENGTH: usize = 7;
@@ -72,8 +72,6 @@ struct Input {
     feature_branch: Option<bool>,
     file_paths: Option<Vec<String>>,
     thread_id: Option<ThreadId>,
-    #[allow(dead_code)]
-    project_id: Option<ProjectId>,
 }
 
 /// How a pull request is named to the user: GitHub's are "PR"s; a host we cannot identify has
@@ -84,6 +82,15 @@ struct Terms {
 }
 
 impl Terms {
+    /// "a" or "an", for the short label.
+    fn article(self) -> &'static str {
+        if self.short.starts_with(['a', 'e', 'i', 'o', 'u']) {
+            "an"
+        } else {
+            "a"
+        }
+    }
+
     fn of(host: Option<&str>) -> Terms {
         Terms {
             short: if host.is_some_and(|h| h.contains("github")) {
@@ -549,11 +556,7 @@ impl Run<'_> {
                 operation,
                 format!(
                     "Current branch has not been pushed. Push before creating a {}.",
-                    if self.terms.short == "PR" {
-                        "PR"
-                    } else {
-                        "change request"
-                    }
+                    self.terms.short
                 ),
             ));
         }
@@ -730,7 +733,7 @@ impl Run<'_> {
             && !feature_branch
             && let Some(branch) = &initial.ref_name
         {
-            self.ensure_head_is_not_base(branch, &initial).await?;
+            self.ensure_head_is_not_base(branch).await?;
         }
 
         let commit = if wants_commit {
@@ -766,11 +769,7 @@ impl Run<'_> {
     }
 
     /// A pull request from the default branch to itself is nonsense: say so before committing.
-    async fn ensure_head_is_not_base(
-        &self,
-        branch: &str,
-        status: &repo::LocalStatus,
-    ) -> Result<(), ActionError> {
+    async fn ensure_head_is_not_base(&self, branch: &str) -> Result<(), ActionError> {
         let (base, _) = actions::resolve_pr_base(self.cwd, branch)
             .await
             .map_err(|e| git_error("GitVcsDriver.resolveBase", e))?;
@@ -783,7 +782,6 @@ impl Run<'_> {
         if base != target {
             return Ok(());
         }
-        let _ = status;
         if self
             .deps
             .source
@@ -798,12 +796,9 @@ impl Run<'_> {
         Err(manager(
             "runStackedAction",
             format!(
-                "{base} is the base branch. Check out a feature branch to create {}.",
-                if self.terms.short == "PR" {
-                    "a PR"
-                } else {
-                    "a change request"
-                }
+                "{base} is the base branch. Check out a feature branch to create {} {}.",
+                self.terms.article(),
+                self.terms.short
             ),
         ))
     }
@@ -811,7 +806,7 @@ impl Run<'_> {
     /// `buildCompletionToast`.
     async fn completion_toast(
         &self,
-        _branch: &Value,
+        branch_step: &Value,
         commit: &Value,
         push: &Value,
         pr: &Value,
@@ -872,7 +867,7 @@ impl Run<'_> {
             .flatten();
         let pushed_alone = matches!(action, Action::Push | Action::CommitPush)
             && push["status"] == "pushed"
-            && _branch["status"] != "created"
+            && branch_step["status"] != "created"
             && !on_default
             && explicit_pr_url.is_none()
             && final_status.as_ref().is_some_and(|s| s.has_upstream);
@@ -926,14 +921,6 @@ impl Run<'_> {
         toast["cta"] = cta;
         toast
     }
-}
-
-fn limit(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_owned();
-    }
-    let cut: String = text.chars().take(max).collect();
-    format!("{cut}\n\n[truncated]")
 }
 
 /// The repository's pull request template (GitHub's conventional places).

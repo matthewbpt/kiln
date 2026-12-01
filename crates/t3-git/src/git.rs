@@ -46,6 +46,10 @@ impl Git {
         }
     }
 
+    pub fn cwd(&self) -> &Path {
+        &self.cwd
+    }
+
     pub fn env(mut self, key: &str, value: impl Into<String>) -> Self {
         self.env.push((key.to_string(), value.into()));
         self

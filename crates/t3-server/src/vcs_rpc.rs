@@ -314,7 +314,11 @@ pub(crate) fn register(
             let lookup = status_lookup.clone();
             async move {
                 // A refresh asks the host afresh.
-                lookup.cache.lock().unwrap().clear();
+                lookup
+                    .cache
+                    .lock()
+                    .unwrap()
+                    .retain(|(folder, _), _| *folder != input.cwd);
                 let (mut result, remote) = status_parts(
                     &input.cwd,
                     (input.local_only != Some(true)).then_some(&lookup),

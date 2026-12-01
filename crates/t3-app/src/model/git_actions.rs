@@ -277,11 +277,6 @@ impl Quick {
 /// `resolveQuickAction`.
 pub fn quick_action(status: &GitStatus, busy: bool) -> Quick {
     let term = status.term();
-    let short = if status.github {
-        "PR"
-    } else {
-        "change request"
-    };
     let hint = |label: &str, hint: String| Quick::Hint {
         label: label.to_owned(),
         hint,
@@ -308,7 +303,7 @@ pub fn quick_action(status: &GitStatus, busy: bool) -> Quick {
         if open_pr || is_default {
             return run("Commit & push".into(), GitAction::CommitPush);
         }
-        return run(format!("Commit, push & {short}"), GitAction::CommitPushPr);
+        return run(format!("Commit, push & {term}"), GitAction::CommitPushPr);
     }
     if !status.has_upstream {
         if !status.has_primary_remote {
@@ -327,7 +322,7 @@ pub fn quick_action(status: &GitStatus, busy: bool) -> Quick {
         if open_pr || is_default {
             return run("Push".into(), GitAction::Push);
         }
-        return run(format!("Push & create {short}"), GitAction::CreatePr);
+        return run(format!("Push & create {term}"), GitAction::CreatePr);
     }
     if ahead && behind {
         return hint(
@@ -344,13 +339,13 @@ pub fn quick_action(status: &GitStatus, busy: bool) -> Quick {
         if open_pr || is_default {
             return run("Push".into(), GitAction::Push);
         }
-        return run(format!("Push & create {short}"), GitAction::CreatePr);
+        return run(format!("Push & create {term}"), GitAction::CreatePr);
     }
     if open_pr {
         return hint("Commit", "Branch is up to date. No action needed.".into());
     }
     if status.ahead_of_default_or_ahead() > 0 && !is_default {
-        return run(format!("Create {short}"), GitAction::CreatePr);
+        return run(format!("Create {term}"), GitAction::CreatePr);
     }
     hint("Commit", "Branch is up to date. No action needed.".into())
 }

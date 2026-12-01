@@ -150,12 +150,15 @@ and `create_pull_request` (`GhCli` runs `gh pr list --head` / `gh pr create --bo
 `TextGeneration` seam: `ClaudeCli` runs `claude -p` with T3's prompts and answers with `Heuristic`
 words (file names, commit subjects) when the CLI is missing or fails; tests use `Heuristic`.
 
+Not captured: the `created` / `opened_existing` PR results and the `open_pr` toast. A repository whose remote is a local path has no provider, so the real server stops at "No unknown source control provider is registered." Those shapes come from `GitManager.ts`, not from a capture; our tests drive them with `FakeSourceControl`.
+
 Not done:
 
 - No `hook_started` / `hook_finished` (hook output is sent unnamed); no push-hook approvals.
 - No private-remote publishing, fork push remotes, PR drafts or `createPullRequest`
   (`pullRequests.create`); no `git.resolvePullRequest` / `git.preparePullRequestThread` (checking
   out a PR into a thread).
+- GitHub is the only host (`gh`): no MR/"merge request" wording for GitLab, and the terms follow the remote's host name containing `github` (T3 uses the provider kind). The PR template is read from the working tree, not from the base ref. A PR whose URL does not parse is not linked (T3 falls back to the repository identity).
 - No "Publish repository" dialog (the button is a disabled hint).
 - Text generation model comes from nowhere: T3 reads `textGenerationModelSelection`; here it is
   Claude's `claude-haiku-5-5`. No commit-style settings (conventional commits, custom

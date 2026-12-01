@@ -72,47 +72,12 @@ pub struct RefPage {
     pub total_count: usize,
 }
 
-/// The branch a remote's `HEAD` points at (`refs/remotes/<remote>/HEAD`).
+/// The branch a remote treats as its default (see [`crate::actions::default_branch_name`]).
 async fn remote_default_branch(git: &Git, remote: &str) -> Option<String> {
-    let out = git
-        .output(
-            [
-                "symbolic-ref",
-                "--quiet",
-                &format!("refs/remotes/{remote}/HEAD"),
-            ],
-            None,
-        )
+    crate::actions::default_branch_name(git.cwd(), remote)
         .await
-        .ok()?;
-    if out.success() {
-        return Some(
-            line(&out.stdout)
-                .trim()
-                .strip_prefix(&format!("refs/remotes/{remote}/"))
-                .unwrap_or_default()
-                .to_owned(),
-        );
-    }
-    // A remote nobody cloned from has no `HEAD` here: `main` or `master` stand in, as in T3.
-    for name in ["main", "master"] {
-        let found = git
-            .output(
-                [
-                    "show-ref",
-                    "--verify",
-                    "--quiet",
-                    &format!("refs/remotes/{remote}/{name}"),
-                ],
-                None,
-            )
-            .await
-            .ok()?;
-        if found.success() {
-            return Some(name.to_owned());
-        }
-    }
-    None
+        .ok()
+        .flatten()
 }
 
 /// Local branches (newest commit first, the current one on top) then remote branches.
