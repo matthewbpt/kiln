@@ -15,8 +15,11 @@ use super::turn::{ActiveTurn, Events};
 use crate::error::{ProviderError, Result};
 use crate::events::{ProviderEvent, ProviderSessionState, SessionStatus};
 use crate::models::ProviderModel;
+use base64::Engine as _;
+
 use crate::provider::{
-    OpenSessionInput, ProviderSession, RuntimePolicy, RuntimeRequestResponse, SteerInput, TurnInput,
+    OpenSessionInput, ProviderSession, RuntimePolicy, RuntimeRequestResponse, SteerInput,
+    TurnInput, TurnMessage, image_mime_from_bytes,
 };
 use crate::transport::Transport;
 
@@ -258,6 +261,8 @@ impl Actor {
         if self.turn.is_some() {
             return Err(ProviderError::TurnInProgress);
         }
+        // Unreadable attachments fail before the turn exists, so nothing is left half started.
+        let content = message_content(&input.message).await?;
         let mut out = Vec::new();
         let turn = ActiveTurn::start(
             &input.provider_turn_id,
@@ -269,8 +274,7 @@ impl Actor {
         self.turn = Some(turn);
         self.emit(out);
         let uuid = uuid::Uuid::new_v4().to_string();
-        self.write(user_message(&input.message.text, &uuid, false))
-            .await
+        self.write(user_message(content, &uuid, false)).await
     }
 
     fn active_turn(&mut self, turn_id: &str) -> Result<&mut ActiveTurn> {
@@ -281,14 +285,14 @@ impl Actor {
     }
 
     async fn steer(&mut self, input: SteerInput) -> Result<()> {
+        let content = message_content(&input.message).await?;
         let uuid = uuid::Uuid::new_v4().to_string();
         let mut out = Vec::new();
         self.active_turn(&input.provider_turn_id)?
             .steer(&input.message, &uuid, &mut out);
         self.emit(out);
         // "now" would cancel tools in flight; T3 steers with "next" (`ClaudeAdapterV2.ts:15308`).
-        self.write(user_message(&input.message.text, &uuid, true))
-            .await
+        self.write(user_message(content, &uuid, true)).await
     }
 
     async fn interrupt(&mut self, turn_id: &str) -> Result<()> {
@@ -435,11 +439,46 @@ impl Actor {
     }
 }
 
+/// The message's content: its text, or, with attachments, content blocks: each native image as a
+/// base64 image block, then the text with the saved paths (`makeClaudeUserMessageWithAttachments`).
+async fn message_content(message: &TurnMessage) -> Result<Value> {
+    if message.attachments.is_empty() {
+        return Ok(Value::String(message.text.clone()));
+    }
+    let mut blocks = Vec::new();
+    for attachment in message.attachments.iter().filter(|a| a.kind == "image") {
+        if !attachment.is_native_image() {
+            return Err(ProviderError::Protocol(format!(
+                "Unsupported Claude image attachment type '{}'",
+                attachment.mime_type
+            )));
+        }
+        let bytes = tokio::fs::read(&attachment.path).await.map_err(|error| {
+            ProviderError::Protocol(format!(
+                "Failed to read attachment '{}': {error}",
+                attachment.id
+            ))
+        })?;
+        let media_type = image_mime_from_bytes(&bytes)
+            .map_or_else(|| attachment.mime_type.to_ascii_lowercase(), str::to_owned);
+        blocks.push(json!({
+            "type": "image",
+            "source": {"type": "base64", "media_type": media_type,
+                "data": base64::engine::general_purpose::STANDARD.encode(&bytes)},
+        }));
+    }
+    let text = message.text_with_attachment_paths();
+    if !text.is_empty() {
+        blocks.push(json!({"type": "text", "text": text}));
+    }
+    Ok(Value::Array(blocks))
+}
+
 /// An `SDKUserMessage` line. The uuid lets results echo which prompts Claude read.
-fn user_message(text: &str, uuid: &str, steer: bool) -> Value {
+fn user_message(content: Value, uuid: &str, steer: bool) -> Value {
     let mut message = json!({
         "type": "user",
-        "message": {"role": "user", "content": text},
+        "message": {"role": "user", "content": content},
         "parent_tool_use_id": null,
     });
     if steer {

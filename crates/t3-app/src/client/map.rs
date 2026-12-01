@@ -544,6 +544,7 @@ fn transcript_item(
             m.message_id.as_str(),
             ItemKind::UserMessage {
                 text: m.text.clone(),
+                attachments: m.attachments.iter().map(Into::into).collect(),
             },
         ),
         B::AssistantMessage(m) => {
@@ -888,6 +889,8 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
             text,
             model,
             runtime_mode: _,
+            // Uploaded first; the backend puts the uploaded attachments in.
+            attachments: _,
         } => Some(wire::Command::MessageDispatch(Box::new(
             wire::MessageDispatch {
                 notification: None,
@@ -1086,6 +1089,7 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
         Command::AddEnvironment { .. }
         | Command::CreateProject { .. }
         | Command::LaunchThread { .. }
+        | Command::LoadAttachment { .. }
         | Command::LoadRefs { .. }
         | Command::ListDirectory { .. }
         | Command::ReadFile { .. }
@@ -1235,7 +1239,11 @@ pub fn create_project_mutation(
 /// builds it (`startThreadTurn` with a bootstrap): the title is seeded from the message and the
 /// server may replace it, and the workspace strategy says whether the thread works in the
 /// project's folder, an existing worktree, or a worktree the server prepares.
-pub fn launch_input(command: &Command, project_id: &ProjectId) -> Option<Value> {
+pub fn launch_input(
+    command: &Command,
+    project_id: &ProjectId,
+    attachments: &[wire::ChatAttachment],
+) -> Option<Value> {
     let Command::LaunchThread {
         thread_id,
         message_id,
@@ -1262,7 +1270,7 @@ pub fn launch_input(command: &Command, project_id: &ProjectId) -> Option<Value> 
         "initialMessage": {
             "messageId": message_id.as_str(),
             "text": text,
-            "attachments": [],
+            "attachments": attachments,
         },
     }))
 }

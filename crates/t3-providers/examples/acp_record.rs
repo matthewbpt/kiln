@@ -89,6 +89,7 @@ async fn main() {
             message: TurnMessage {
                 message_id: "msg-1".into(),
                 text: prompt.into(),
+                ..Default::default()
             },
         })
         .await

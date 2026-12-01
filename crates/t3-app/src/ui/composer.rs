@@ -92,6 +92,7 @@ impl Workspace {
                 .into_any_element(),
         };
 
+        let strip = self.render_composer_attachments(cx);
         let card = div()
             .id("composer-card")
             .test_support()
@@ -104,12 +105,29 @@ impl Workspace {
             .border_color(tokens.input)
             .bg(tokens.card)
             .shadow_sm()
+            // Files dropped from the desktop become attachments.
+            .drag_over::<ExternalPaths>({
+                let highlight = tokens.primary;
+                move |style, _, _, _| style.border_color(highlight)
+            })
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.attach_paths(paths.paths().to_vec(), cx);
+            }))
+            .when_some(strip, |card, strip| card.child(strip))
             .child(
                 div().px_2().pt_2().child(
                     Textarea::new(&self.composer)
                         .aria_label("Message")
                         .appearance(false)
-                        .bordered(false),
+                        .bordered(false)
+                        .on_paste({
+                            let entity = entity.clone();
+                            move |clipboard, _, cx| {
+                                entity
+                                    .update(cx, |this, cx| this.paste_attachments(clipboard, cx))
+                                    .unwrap_or(false)
+                            }
+                        }),
                 ),
             )
             .child(
@@ -120,6 +138,7 @@ impl Workspace {
                     .gap_1()
                     .px_2()
                     .pb_2()
+                    .child(super::attachments::attach_button(cx))
                     .child(model_picker)
                     .children(option_pickers)
                     .when(!drafting, |d| d.child(mode_picker))

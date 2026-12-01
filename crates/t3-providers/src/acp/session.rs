@@ -23,9 +23,10 @@ use crate::models::{
 };
 use crate::provider::{
     InteractionMode, NativeThread, OpenSessionInput, ProviderSession, RuntimeMode, RuntimePolicy,
-    RuntimeRequestResponse, TurnInput,
+    RuntimeRequestResponse, TurnInput, TurnMessage, image_mime_from_bytes,
 };
 use crate::transport::Transport;
+use base64::Engine as _;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(120);
 /// After `session/cancel` the agent should end the prompt; if it never answers, end the turn.
@@ -87,6 +88,7 @@ pub(super) async fn open(
         instruction_state: None,
         append_prompt: input.append_system_prompt.clone(),
         has_mcp: input.mcp.is_some(),
+        image_prompts: false,
         mode_before_plan: None,
         turn: None,
         prompt_rx: None,
@@ -179,6 +181,8 @@ struct Actor {
     instruction_state: Option<(InteractionMode, bool)>,
     append_prompt: Option<String>,
     has_mcp: bool,
+    /// The agent accepted `promptCapabilities.image` in its handshake.
+    image_prompts: bool,
     /// The agent mode to return to when plan mode ends.
     mode_before_plan: Option<String>,
     turn: Option<ActiveTurn>,
@@ -348,6 +352,7 @@ impl Actor {
             check(version).map_err(ProviderError::Protocol)?;
         }
         let capabilities = &initialize["agentCapabilities"];
+        self.image_prompts = capabilities["promptCapabilities"]["image"] == true;
         if let Some(method) = flavor.authenticate_method {
             self.call_mapped("authenticate", json!({"methodId": method}))
                 .await?;
@@ -633,6 +638,30 @@ impl Actor {
 
     /// First prompt, and any prompt after the interaction mode or MCP presence changed,
     /// carries T3's instructions (`t3AcpPromptWithInstructions`).
+    /// Native images as ACP image blocks, when the agent takes image prompts. Otherwise the saved
+    /// path in the message text is how the agent reaches them.
+    async fn image_blocks(&self, message: &TurnMessage) -> Result<Vec<Value>> {
+        let mut blocks = Vec::new();
+        if !self.image_prompts {
+            return Ok(blocks);
+        }
+        for attachment in message.attachments.iter().filter(|a| a.is_native_image()) {
+            let bytes = tokio::fs::read(&attachment.path).await.map_err(|error| {
+                ProviderError::Protocol(format!(
+                    "Failed to read attachment '{}': {error}",
+                    attachment.id
+                ))
+            })?;
+            blocks.push(json!({
+                "type": "image",
+                "data": base64::engine::general_purpose::STANDARD.encode(&bytes),
+                "mimeType": image_mime_from_bytes(&bytes)
+                    .map_or_else(|| attachment.mime_type.to_ascii_lowercase(), str::to_owned),
+            }));
+        }
+        Ok(blocks)
+    }
+
     fn prompt_text(&mut self, text: &str) -> String {
         // Native slash commands must stay at the start of the prompt.
         if text.trim_start().starts_with('/') {
@@ -662,6 +691,7 @@ impl Actor {
         if self.turn.is_some() {
             return Err(ProviderError::TurnInProgress);
         }
+        let images = self.image_blocks(&input.message).await?;
         let mut out = Vec::new();
         self.turn = Some(ActiveTurn::start(
             &input.provider_turn_id,
@@ -671,10 +701,12 @@ impl Actor {
             &mut out,
         ));
         self.emit(out);
-        let text = self.prompt_text(&input.message.text);
+        let text = self.prompt_text(&input.message.text_with_attachment_paths());
+        let mut prompt = vec![json!({"type": "text", "text": text})];
+        prompt.extend(images);
         let params = json!({
             "sessionId": self.session_id,
-            "prompt": [{"type": "text", "text": text}],
+            "prompt": prompt,
         });
         match self.peer.request_deferred("session/prompt", params).await {
             Ok(rx) => {

@@ -1031,6 +1031,7 @@ mod tests {
         let message = TurnMessage {
             message_id: "m".into(),
             text: "t".into(),
+            ..Default::default()
         };
         let mut out = Vec::new();
         let mut turn = ActiveTurn::start("turn", "thread", None, &message, &mut out);

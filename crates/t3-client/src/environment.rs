@@ -109,7 +109,7 @@ impl AccessSubscription {
 
 pub struct EnvironmentClient {
     record: Mutex<EnvironmentRecord>,
-    http: reqwest::Client,
+    pub(crate) http: reqwest::Client,
     access: Mutex<Weak<AccessInner>>,
     supervisor: Supervisor,
     shell: Observable<ShellState>,
