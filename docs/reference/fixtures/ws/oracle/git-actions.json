@@ -1,0 +1,636 @@
+{
+ "status-clean": {
+  "frames": [
+   {
+    "Ok": {
+     "isRepo": true,
+     "hasPrimaryRemote": true,
+     "isDefaultRef": true,
+     "refName": "main",
+     "hasWorkingTreeChanges": false,
+     "workingTree": {
+      "rootPath": "<CWD>",
+      "files": [],
+      "insertions": 0,
+      "deletions": 0
+     },
+     "branchChanges": {
+      "baseRef": "origin/main",
+      "insertions": 0,
+      "deletions": 0
+     },
+     "hasUpstream": true,
+     "aheadCount": 0,
+     "behindCount": 0,
+     "aheadOfDefaultCount": 0,
+     "pr": null,
+     "refsDigest": "<DIGEST>"
+    }
+   }
+  ],
+  "exit": null
+ },
+ "commit-clean": {
+  "frames": [
+   {
+    "actionId": "a1",
+    "cwd": "<CWD>",
+    "action": "commit",
+    "kind": "action_started",
+    "phases": [
+     "commit"
+    ]
+   },
+   {
+    "actionId": "a1",
+    "cwd": "<CWD>",
+    "action": "commit",
+    "kind": "phase_started",
+    "phase": "commit",
+    "label": "Committing..."
+   },
+   {
+    "actionId": "a1",
+    "cwd": "<CWD>",
+    "action": "commit",
+    "kind": "action_finished",
+    "result": {
+     "action": "commit",
+     "branch": {
+      "status": "skipped_not_requested"
+     },
+     "commit": {
+      "status": "skipped_no_changes"
+     },
+     "push": {
+      "status": "skipped_not_requested"
+     },
+     "pr": {
+      "status": "skipped_not_requested"
+     },
+     "toast": {
+      "title": "Done",
+      "cta": {
+       "kind": "none"
+      }
+     }
+    }
+   }
+  ],
+  "exit": {
+   "_tag": "Success",
+   "value": null
+  }
+ },
+ "commit-feature": {
+  "frames": [
+   {
+    "actionId": "a2",
+    "cwd": "<CWD>",
+    "action": "commit",
+    "kind": "action_started",
+    "phases": [
+     "branch",
+     "commit"
+    ]
+   },
+   {
+    "actionId": "a2",
+    "cwd": "<CWD>",
+    "action": "commit",
+    "kind": "phase_started",
+    "phase": "branch",
+    "label": "Preparing feature branch..."
+   },
+   {
+    "actionId": "a2",
+    "cwd": "<CWD>",
+    "action": "commit",
+    "kind": "phase_started",
+    "phase": "commit",
+    "label": "Committing..."
+   },
+   {
+    "actionId": "a2",
+    "cwd": "<CWD>",
+    "action": "commit",
+    "kind": "hook_output",
+    "hookName": null,
+    "stream": "stdout",
+    "text": "[feature/add-b <SHORT>] Add b"
+   },
+   {
+    "actionId": "a2",
+    "cwd": "<CWD>",
+    "action": "commit",
+    "kind": "hook_output",
+    "hookName": null,
+    "stream": "stdout",
+    "text": "1 file changed, 1 insertion(+)"
+   },
+   {
+    "actionId": "a2",
+    "cwd": "<CWD>",
+    "action": "commit",
+    "kind": "hook_output",
+    "hookName": null,
+    "stream": "stdout",
+    "text": "create mode 100644 b.txt"
+   },
+   {
+    "actionId": "a2",
+    "cwd": "<CWD>",
+    "action": "commit",
+    "kind": "action_finished",
+    "result": {
+     "action": "commit",
+     "branch": {
+      "status": "created",
+      "name": "feature/add-b"
+     },
+     "commit": {
+      "status": "created",
+      "commitSha": "<SHA>",
+      "subject": "Add b"
+     },
+     "push": {
+      "status": "skipped_not_requested"
+     },
+     "pr": {
+      "status": "skipped_not_requested"
+     },
+     "toast": {
+      "title": "Committed <SHORT>",
+      "description": "Add b",
+      "cta": {
+       "kind": "run_action",
+       "label": "Push",
+       "action": {
+        "kind": "push"
+       }
+      }
+     }
+    }
+   }
+  ],
+  "exit": {
+   "_tag": "Success",
+   "value": null
+  }
+ },
+ "status-after-commit": {
+  "frames": [
+   {
+    "Ok": {
+     "isRepo": true,
+     "hasPrimaryRemote": true,
+     "isDefaultRef": false,
+     "refName": "feature/add-b",
+     "hasWorkingTreeChanges": false,
+     "workingTree": {
+      "rootPath": "<CWD>",
+      "files": [],
+      "insertions": 0,
+      "deletions": 0
+     },
+     "branchChanges": {
+      "baseRef": "origin/main",
+      "insertions": 1,
+      "deletions": 0
+     },
+     "hasUpstream": false,
+     "aheadCount": 1,
+     "behindCount": 0,
+     "aheadOfDefaultCount": 1,
+     "pr": null,
+     "refsDigest": "<DIGEST>"
+    }
+   }
+  ],
+  "exit": null
+ },
+ "push-new": {
+  "frames": [
+   {
+    "actionId": "a3",
+    "cwd": "<CWD>",
+    "action": "push",
+    "kind": "action_started",
+    "phases": [
+     "push"
+    ]
+   },
+   {
+    "actionId": "a3",
+    "cwd": "<CWD>",
+    "action": "push",
+    "kind": "phase_started",
+    "phase": "push",
+    "label": "Pushing..."
+   },
+   {
+    "actionId": "a3",
+    "cwd": "<CWD>",
+    "action": "push",
+    "kind": "action_finished",
+    "result": {
+     "action": "push",
+     "branch": {
+      "status": "skipped_not_requested"
+     },
+     "commit": {
+      "status": "skipped_not_requested"
+     },
+     "push": {
+      "status": "pushed",
+      "branch": "feature/add-b",
+      "upstreamBranch": "origin/feature/add-b",
+      "setUpstream": true
+     },
+     "pr": {
+      "status": "skipped_not_requested"
+     },
+     "toast": {
+      "title": "Pushed to origin/feature/add-b",
+      "cta": {
+       "kind": "run_action",
+       "label": "Create change request",
+       "action": {
+        "kind": "create_pr"
+       }
+      }
+     }
+    }
+   }
+  ],
+  "exit": {
+   "_tag": "Success",
+   "value": null
+  }
+ },
+ "push-again": {
+  "frames": [
+   {
+    "actionId": "a4",
+    "cwd": "<CWD>",
+    "action": "push",
+    "kind": "action_started",
+    "phases": [
+     "push"
+    ]
+   },
+   {
+    "actionId": "a4",
+    "cwd": "<CWD>",
+    "action": "push",
+    "kind": "phase_started",
+    "phase": "push",
+    "label": "Pushing..."
+   },
+   {
+    "actionId": "a4",
+    "cwd": "<CWD>",
+    "action": "push",
+    "kind": "action_finished",
+    "result": {
+     "action": "push",
+     "branch": {
+      "status": "skipped_not_requested"
+     },
+     "commit": {
+      "status": "skipped_not_requested"
+     },
+     "push": {
+      "status": "skipped_up_to_date",
+      "branch": "feature/add-b",
+      "upstreamBranch": "origin/feature/add-b"
+     },
+     "pr": {
+      "status": "skipped_not_requested"
+     },
+     "toast": {
+      "title": "Done",
+      "cta": {
+       "kind": "none"
+      }
+     }
+    }
+   }
+  ],
+  "exit": {
+   "_tag": "Success",
+   "value": null
+  }
+ },
+ "commit-push-files": {
+  "frames": [
+   {
+    "actionId": "a5",
+    "cwd": "<CWD>",
+    "action": "commit_push",
+    "kind": "action_started",
+    "phases": [
+     "commit",
+     "push"
+    ]
+   },
+   {
+    "actionId": "a5",
+    "cwd": "<CWD>",
+    "action": "commit_push",
+    "kind": "phase_started",
+    "phase": "commit",
+    "label": "Committing..."
+   },
+   {
+    "actionId": "a5",
+    "cwd": "<CWD>",
+    "action": "commit_push",
+    "kind": "hook_output",
+    "hookName": null,
+    "stream": "stdout",
+    "text": "[feature/add-b <SHORT>] Add c"
+   },
+   {
+    "actionId": "a5",
+    "cwd": "<CWD>",
+    "action": "commit_push",
+    "kind": "hook_output",
+    "hookName": null,
+    "stream": "stdout",
+    "text": "1 file changed, 1 insertion(+)"
+   },
+   {
+    "actionId": "a5",
+    "cwd": "<CWD>",
+    "action": "commit_push",
+    "kind": "hook_output",
+    "hookName": null,
+    "stream": "stdout",
+    "text": "create mode 100644 c.txt"
+   },
+   {
+    "actionId": "a5",
+    "cwd": "<CWD>",
+    "action": "commit_push",
+    "kind": "phase_started",
+    "phase": "push",
+    "label": "Pushing..."
+   },
+   {
+    "actionId": "a5",
+    "cwd": "<CWD>",
+    "action": "commit_push",
+    "kind": "action_finished",
+    "result": {
+     "action": "commit_push",
+     "branch": {
+      "status": "skipped_not_requested"
+     },
+     "commit": {
+      "status": "created",
+      "commitSha": "<SHA>",
+      "subject": "Add c"
+     },
+     "push": {
+      "status": "pushed",
+      "branch": "feature/add-b",
+      "upstreamBranch": "origin/feature/add-b",
+      "setUpstream": false
+     },
+     "pr": {
+      "status": "skipped_not_requested"
+     },
+     "toast": {
+      "title": "Pushed <SHORT> to origin/feature/add-b",
+      "description": "Add c",
+      "cta": {
+       "kind": "run_action",
+       "label": "Create change request",
+       "action": {
+        "kind": "create_pr"
+       }
+      }
+     }
+    }
+   }
+  ],
+  "exit": {
+   "_tag": "Success",
+   "value": null
+  }
+ },
+ "status-final": {
+  "frames": [
+   {
+    "Ok": {
+     "isRepo": true,
+     "hasPrimaryRemote": true,
+     "isDefaultRef": false,
+     "refName": "feature/add-b",
+     "hasWorkingTreeChanges": true,
+     "workingTree": {
+      "rootPath": "<CWD>",
+      "files": [
+       {
+        "path": "d.txt",
+        "insertions": 0,
+        "deletions": 0
+       }
+      ],
+      "insertions": 0,
+      "deletions": 0
+     },
+     "branchChanges": {
+      "baseRef": "origin/main",
+      "insertions": 3,
+      "deletions": 0
+     },
+     "hasUpstream": true,
+     "aheadCount": 0,
+     "behindCount": 0,
+     "aheadOfDefaultCount": 2,
+     "pr": null,
+     "refsDigest": "<DIGEST>"
+    }
+   }
+  ],
+  "exit": null
+ },
+ "create-pr": {
+  "frames": [
+   {
+    "actionId": "a6",
+    "cwd": "<CWD>",
+    "action": "create_pr",
+    "kind": "action_started",
+    "phases": [
+     "pr"
+    ]
+   },
+   {
+    "actionId": "a6",
+    "cwd": "<CWD>",
+    "action": "create_pr",
+    "kind": "phase_started",
+    "phase": "pr",
+    "label": "Preparing change request..."
+   },
+   {
+    "actionId": "a6",
+    "cwd": "<CWD>",
+    "action": "create_pr",
+    "kind": "phase_started",
+    "phase": "pr",
+    "label": "Generating change request content..."
+   },
+   {
+    "actionId": "a6",
+    "cwd": "<CWD>",
+    "action": "create_pr",
+    "kind": "phase_started",
+    "phase": "pr",
+    "label": "Creating change request..."
+   },
+   {
+    "actionId": "a6",
+    "cwd": "<CWD>",
+    "action": "create_pr",
+    "kind": "action_failed",
+    "phase": "pr",
+    "message": "Source control provider unknown failed in createChangeRequest: No unknown source control provider is registered."
+   }
+  ],
+  "exit": {
+   "_tag": "Failure",
+   "cause": [
+    {
+     "_tag": "Fail",
+     "error": {
+      "_tag": "SourceControlProviderError",
+      "provider": "unknown",
+      "operation": "createChangeRequest",
+      "cwd": "<CWD>",
+      "reference": "feature/add-b",
+      "detail": "No unknown source control provider is registered."
+     }
+    }
+   ]
+  }
+ },
+ "push-main-up-to-date": {
+  "frames": [
+   {
+    "actionId": "a7",
+    "cwd": "<CWD>",
+    "action": "push",
+    "kind": "action_started",
+    "phases": [
+     "push"
+    ]
+   },
+   {
+    "actionId": "a7",
+    "cwd": "<CWD>",
+    "action": "push",
+    "kind": "phase_started",
+    "phase": "push",
+    "label": "Pushing..."
+   },
+   {
+    "actionId": "a7",
+    "cwd": "<CWD>",
+    "action": "push",
+    "kind": "action_finished",
+    "result": {
+     "action": "push",
+     "branch": {
+      "status": "skipped_not_requested"
+     },
+     "commit": {
+      "status": "skipped_not_requested"
+     },
+     "push": {
+      "status": "skipped_up_to_date",
+      "branch": "main",
+      "upstreamBranch": "origin/main"
+     },
+     "pr": {
+      "status": "skipped_not_requested"
+     },
+     "toast": {
+      "title": "Done",
+      "cta": {
+       "kind": "none"
+      }
+     }
+    }
+   }
+  ],
+  "exit": {
+   "_tag": "Success",
+   "value": null
+  }
+ },
+ "push-detached": {
+  "frames": [
+   {
+    "actionId": "a8",
+    "cwd": "<CWD>",
+    "action": "push",
+    "kind": "action_started",
+    "phases": [
+     "push"
+    ]
+   },
+   {
+    "actionId": "a8",
+    "cwd": "<CWD>",
+    "action": "push",
+    "kind": "action_failed",
+    "phase": null,
+    "message": "Git manager failed in runStackedAction: Cannot push from detached HEAD."
+   }
+  ],
+  "exit": {
+   "_tag": "Failure",
+   "cause": [
+    {
+     "_tag": "Fail",
+     "error": {
+      "_tag": "GitManagerError",
+      "operation": "runStackedAction",
+      "cwd": "<CWD>",
+      "detail": "Cannot push from detached HEAD."
+     }
+    }
+   ]
+  }
+ },
+ "feature-branch-push": {
+  "frames": [
+   {
+    "actionId": "a9",
+    "cwd": "<CWD>",
+    "action": "push",
+    "kind": "action_failed",
+    "phase": null,
+    "message": "Git manager failed in runStackedAction: Feature-branch checkout is only supported for commit actions."
+   }
+  ],
+  "exit": {
+   "_tag": "Failure",
+   "cause": [
+    {
+     "_tag": "Fail",
+     "error": {
+      "_tag": "GitManagerError",
+      "operation": "runStackedAction",
+      "cwd": "<CWD>",
+      "detail": "Feature-branch checkout is only supported for commit actions."
+     }
+    }
+   ]
+  }
+ }
+}

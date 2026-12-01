@@ -24,7 +24,8 @@ use tokio::process::Command;
 use tokio::sync::Semaphore;
 
 use super::source::{
-    Availability, BranchPullRequest, PullRequestSummary, SourceControl, SourceError,
+    Availability, BranchPullRequest, NewPullRequest, OpenPullRequest, PullRequestSummary,
+    SourceControl, SourceError,
 };
 
 const CONCURRENCY: usize = 4;
@@ -103,6 +104,12 @@ impl GhCli {
 pub fn classify_failure(stderr: &str) -> SourceError {
     let text = stderr.trim();
     let lower = text.to_lowercase();
+    if lower.contains(
+        "none of the git remotes configured for this repository point to a known github host",
+    ) || lower.contains("no git remotes found")
+    {
+        return SourceError::UnknownProvider;
+    }
     if lower.contains("rate limit") || lower.contains("abuse detection") {
         return SourceError::RateLimited { retry_at: None };
     }
@@ -181,6 +188,72 @@ impl SourceControl for GhCli {
         parse_list(&output)
     }
 
+    async fn open_pull_request(
+        &self,
+        cwd: &Path,
+        branch: &str,
+    ) -> Result<Option<OpenPullRequest>, SourceError> {
+        let output = self
+            .run(
+                cwd,
+                &[
+                    "pr",
+                    "list",
+                    "--head",
+                    branch,
+                    "--state",
+                    "open",
+                    "--limit",
+                    "1",
+                    "--json",
+                    "number,url,title,baseRefName,headRefName",
+                ],
+            )
+            .await?;
+        parse_open(&output)
+    }
+
+    async fn create_pull_request(
+        &self,
+        cwd: &Path,
+        request: &NewPullRequest,
+    ) -> Result<String, SourceError> {
+        // The body goes through a file, so no argument carries user text past the shell's limits.
+        let body = tempfile::NamedTempFile::new().map_err(|e| {
+            SourceError::Failed(format!("could not write the pull request body: {e}"))
+        })?;
+        std::fs::write(body.path(), &request.body).map_err(|e| {
+            SourceError::Failed(format!("could not write the pull request body: {e}"))
+        })?;
+        let body_path = body.path().display().to_string();
+        let mut args = vec![
+            "pr",
+            "create",
+            "--base",
+            &request.base_branch,
+            "--head",
+            &request.head_branch,
+            "--title",
+            &request.title,
+            "--body-file",
+            &body_path,
+        ];
+        if request.draft {
+            args.push("--draft");
+        }
+        let output = self.run(cwd, &args).await?;
+        // `gh pr create` prints the new pull request's URL, last.
+        output
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|l| parse_pull_request_url(l).is_some())
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                SourceError::Failed("the GitHub CLI did not say where the pull request is".into())
+            })
+    }
+
     async fn availability(&self, host: &str) -> Availability {
         let cwd = std::env::temp_dir();
         if let Err(SourceError::CliMissing) = self.run(&cwd, &["--version"]).await {
@@ -198,6 +271,29 @@ impl SourceControl for GhCli {
             Err(_) => Availability::Unknown,
         }
     }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OpenEntry {
+    number: u64,
+    url: String,
+    title: String,
+    base_ref_name: String,
+    head_ref_name: String,
+}
+
+/// `gh pr list --state open --json …`: the first entry.
+pub fn parse_open(output: &str) -> Result<Option<OpenPullRequest>, SourceError> {
+    let entries: Vec<OpenEntry> = serde_json::from_str(output)
+        .map_err(|e| SourceError::Failed(format!("unreadable pull request list: {e}")))?;
+    Ok(entries.into_iter().next().map(|e| OpenPullRequest {
+        number: e.number,
+        url: e.url,
+        title: e.title,
+        base_branch: e.base_ref_name,
+        head_branch: e.head_ref_name,
+    }))
 }
 
 /// `gh auth status --json hosts`: ready when some account on the host is active and working.

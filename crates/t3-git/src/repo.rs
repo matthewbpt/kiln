@@ -85,13 +85,34 @@ async fn remote_default_branch(git: &Git, remote: &str) -> Option<String> {
         )
         .await
         .ok()?;
-    out.success().then(|| {
-        line(&out.stdout)
-            .trim()
-            .strip_prefix(&format!("refs/remotes/{remote}/"))
-            .unwrap_or_default()
-            .to_owned()
-    })
+    if out.success() {
+        return Some(
+            line(&out.stdout)
+                .trim()
+                .strip_prefix(&format!("refs/remotes/{remote}/"))
+                .unwrap_or_default()
+                .to_owned(),
+        );
+    }
+    // A remote nobody cloned from has no `HEAD` here: `main` or `master` stand in, as in T3.
+    for name in ["main", "master"] {
+        let found = git
+            .output(
+                [
+                    "show-ref",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/remotes/{remote}/{name}"),
+                ],
+                None,
+            )
+            .await
+            .ok()?;
+        if found.success() {
+            return Some(name.to_owned());
+        }
+    }
+    None
 }
 
 /// Local branches (newest commit first, the current one on top) then remote branches.
@@ -248,6 +269,18 @@ pub struct LocalStatus {
     pub has_upstream: bool,
     pub ahead_count: u64,
     pub behind_count: u64,
+    /// Commits the branch has that the default branch does not.
+    pub ahead_of_default_count: u64,
+    /// What the branch changes against the branch it was cut from (committed and not).
+    pub branch_changes: Option<BranchChanges>,
+}
+
+/// `branchChanges`: the line counts against `base_ref` (`origin/main`), when there is a base.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct BranchChanges {
+    pub base_ref: Option<String>,
+    pub insertions: u64,
+    pub deletions: u64,
 }
 
 pub async fn local_status(cwd: &Path) -> Result<LocalStatus> {
@@ -323,6 +356,23 @@ pub async fn local_status(cwd: &Path) -> Result<LocalStatus> {
         behind = parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
         ahead = parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
     }
+    let default_ref = crate::actions::default_ref(cwd).await?;
+    let ahead_of_default_count = match (&default_ref, &ref_name) {
+        (Some(base), Some(_)) => crate::actions::ahead_of(cwd, base).await?,
+        _ => 0,
+    };
+    // A branch nobody has pushed is ahead of what it was cut from.
+    let base_ref = match &ref_name {
+        Some(branch) => crate::actions::comparison_base(cwd, branch).await?,
+        None => None,
+    };
+    if !has_upstream && let Some(base) = &base_ref {
+        ahead = crate::actions::ahead_of(cwd, base).await?;
+    }
+    let branch_changes = match &base_ref {
+        Some(base) => Some(crate::actions::changes_against(cwd, base).await?),
+        None => None,
+    };
     Ok(LocalStatus {
         is_repo: true,
         has_primary_remote: page.has_primary_remote,
@@ -335,6 +385,8 @@ pub async fn local_status(cwd: &Path) -> Result<LocalStatus> {
         has_upstream,
         ahead_count: ahead,
         behind_count: behind,
+        ahead_of_default_count,
+        branch_changes,
     })
 }
 

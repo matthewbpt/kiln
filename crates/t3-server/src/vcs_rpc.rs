@@ -1,8 +1,10 @@
 //! `vcs.*` and the branch/status streams: what mobile's branch picker, status bar and
 //! new-worktree flow call. Shapes and defaults were captured from a real T3 server.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use futures::{Stream, StreamExt, stream};
 use serde::Deserialize;
@@ -12,6 +14,7 @@ use t3_git::repo::{self, ListRefs, LocalStatus, RefKind};
 use t3_protocol::auth::AuthScope;
 
 use crate::orchestrator::Orchestrator;
+use crate::pull_requests::{OpenPullRequest, SourceControl};
 use crate::rpc::{Registry, RpcError, RpcResult};
 
 /// How often the status and branch streams look at the repository again.
@@ -20,6 +23,54 @@ const POLL: Duration = Duration::from_secs(2);
 #[derive(Deserialize)]
 struct Cwd {
     cwd: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RefreshInput {
+    cwd: String,
+    local_only: Option<bool>,
+}
+
+/// How long a branch's pull request answer is reused: the status streams poll every few
+/// seconds, and the host should not be asked that often.
+const PR_TTL: Duration = Duration::from_secs(30);
+
+/// A branch's open pull request, asked of the host at most once per [`PR_TTL`].
+#[derive(Clone)]
+struct PullRequestLookup {
+    source: Arc<dyn SourceControl>,
+    cache: Arc<Mutex<HashMap<(String, String), (Instant, Option<OpenPullRequest>)>>>,
+}
+
+impl PullRequestLookup {
+    fn new(source: Arc<dyn SourceControl>) -> Self {
+        Self {
+            source,
+            cache: Arc::default(),
+        }
+    }
+
+    async fn of(&self, cwd: &str, branch: &str) -> Option<OpenPullRequest> {
+        let key = (cwd.to_owned(), branch.to_owned());
+        if let Some((at, answer)) = self.cache.lock().unwrap().get(&key)
+            && at.elapsed() < PR_TTL
+        {
+            return answer.clone();
+        }
+        // A host that cannot answer reads as no pull request, and is asked again later.
+        let answer = self
+            .source
+            .open_pull_request(Path::new(cwd), branch)
+            .await
+            .ok()
+            .flatten();
+        self.cache
+            .lock()
+            .unwrap()
+            .insert(key, (Instant::now(), answer.clone()));
+        answer
+    }
 }
 
 #[derive(Deserialize)]
@@ -85,17 +136,30 @@ fn local_json(status: &LocalStatus) -> Value {
             "insertions": status.insertions,
             "deletions": status.deletions,
         },
-        "branchChanges": {"baseRef": null, "insertions": 0, "deletions": 0},
+        "branchChanges": status.branch_changes.as_ref().map(|c| json!({
+            "baseRef": c.base_ref, "insertions": c.insertions, "deletions": c.deletions,
+        })).unwrap_or_else(|| json!({"baseRef": null, "insertions": 0, "deletions": 0})),
     })
 }
 
-fn remote_json(status: &LocalStatus) -> Value {
+fn pr_json(pr: &OpenPullRequest) -> Value {
+    json!({
+        "number": pr.number, "title": pr.title, "url": pr.url,
+        "baseRef": pr.base_branch, "headRef": pr.head_branch, "state": "open",
+    })
+}
+
+async fn remote_json(status: &LocalStatus, cwd: &str, lookup: Option<&PullRequestLookup>) -> Value {
+    let pr = match (lookup, &status.ref_name) {
+        (Some(lookup), Some(branch)) if status.has_primary_remote => lookup.of(cwd, branch).await,
+        _ => None,
+    };
     json!({
         "hasUpstream": status.has_upstream,
         "aheadCount": status.ahead_count,
         "behindCount": status.behind_count,
-        "aheadOfDefaultCount": 0,
-        "pr": null,
+        "aheadOfDefaultCount": status.ahead_of_default_count,
+        "pr": pr.as_ref().map(pr_json),
     })
 }
 
@@ -116,27 +180,57 @@ async fn refs_digest(cwd: &Path) -> String {
     hex::encode(hash.finalize())[..32].to_owned()
 }
 
-/// One repository's status as a stream: a snapshot, then an update whenever it changes.
-fn status_stream(cwd: String) -> impl Stream<Item = RpcResult<Value>> {
-    stream::unfold((cwd, None::<Value>), |(cwd, last)| async move {
-        loop {
-            if last.is_some() {
-                tokio::time::sleep(POLL).await;
+/// `sourceControlProvider`, when the repository's remote is on a host we know is GitHub.
+async fn provider_json(cwd: &Path) -> Option<Value> {
+    let remote = t3_git::actions::primary_remote(cwd).await.ok().flatten()?;
+    let url = t3_git::actions::remote_url(cwd, &remote)
+        .await
+        .ok()
+        .flatten()?;
+    let host = crate::git_actions::remote_host(&url)?;
+    host.contains("github")
+        .then(|| json!({"kind": "github", "name": "GitHub", "baseUrl": format!("https://{host}")}))
+}
+
+/// The status of one folder: what is local, what is remote.
+async fn status_parts(cwd: &str, lookup: Option<&PullRequestLookup>) -> (Value, Value) {
+    let status = repo::local_status(Path::new(cwd)).await.unwrap_or_default();
+    let mut local = local_json(&status);
+    if let Some(provider) = provider_json(Path::new(cwd)).await {
+        // After `isRepo`, as T3 orders them.
+        let mut ordered = serde_json::Map::new();
+        for (key, value) in local.as_object().cloned().unwrap_or_default() {
+            ordered.insert(key.clone(), value);
+            if key == "isRepo" {
+                ordered.insert("sourceControlProvider".into(), provider.clone());
             }
-            let status = repo::local_status(Path::new(&cwd))
-                .await
-                .unwrap_or_default();
-            let (local, remote) = (local_json(&status), remote_json(&status));
-            let now = json!({"local": local, "remote": remote});
-            let event = match &last {
-                None => json!({"_tag": "snapshot", "local": local, "remote": remote}),
-                Some(previous) if previous == &now => continue,
-                Some(previous) if previous["local"] != now["local"] => {
-                    json!({"_tag": "localUpdated", "local": local})
+        }
+        local = Value::Object(ordered);
+    }
+    (local, remote_json(&status, cwd, lookup).await)
+}
+
+/// One repository's status as a stream: a snapshot, then an update whenever it changes.
+fn status_stream(cwd: String, lookup: PullRequestLookup) -> impl Stream<Item = RpcResult<Value>> {
+    stream::unfold((cwd, None::<Value>), move |(cwd, last)| {
+        let lookup = lookup.clone();
+        async move {
+            loop {
+                if last.is_some() {
+                    tokio::time::sleep(POLL).await;
                 }
-                Some(_) => json!({"_tag": "remoteUpdated", "remote": remote}),
-            };
-            return Some((Ok(event), (cwd, Some(now))));
+                let (local, remote) = status_parts(&cwd, Some(&lookup)).await;
+                let now = json!({"local": local, "remote": remote});
+                let event = match &last {
+                    None => json!({"_tag": "snapshot", "local": local, "remote": remote}),
+                    Some(previous) if previous == &now => continue,
+                    Some(previous) if previous["local"] != now["local"] => {
+                        json!({"_tag": "localUpdated", "local": local})
+                    }
+                    Some(_) => json!({"_tag": "remoteUpdated", "remote": remote}),
+                };
+                return Some((Ok(event), (cwd, Some(now))));
+            }
         }
     })
 }
@@ -158,7 +252,12 @@ fn branch_stream(cwd: String) -> impl Stream<Item = RpcResult<Value>> {
     })
 }
 
-pub(crate) fn register(registry: &mut Registry, orchestrator: &Orchestrator) {
+pub(crate) fn register(
+    registry: &mut Registry,
+    orchestrator: &Orchestrator,
+    source: Arc<dyn SourceControl>,
+) {
+    let lookup = PullRequestLookup::new(source);
     registry.register_unary(
         "vcs.listRefs",
         AuthScope::OrchestrationRead,
@@ -204,23 +303,26 @@ pub(crate) fn register(registry: &mut Registry, orchestrator: &Orchestrator) {
             Ok(result)
         },
     );
+    let status_lookup = lookup.clone();
     registry.register_unary(
         "vcs.refreshStatus",
         AuthScope::OrchestrationRead,
-        |_, input: Cwd| async move {
-            let status = repo::local_status(Path::new(&input.cwd))
-                .await
-                .map_err(|e| git_error("GitVcsDriver.status", &input.cwd, e))?;
-            let mut result = local_json(&status);
-            for (key, value) in remote_json(&status)
-                .as_object()
-                .cloned()
-                .unwrap_or_default()
-            {
-                result[key] = value;
+        move |_, input: RefreshInput| {
+            let lookup = status_lookup.clone();
+            async move {
+                // A refresh asks the host afresh.
+                lookup.cache.lock().unwrap().clear();
+                let (mut result, remote) = status_parts(
+                    &input.cwd,
+                    (input.local_only != Some(true)).then_some(&lookup),
+                )
+                .await;
+                for (key, value) in remote.as_object().cloned().unwrap_or_default() {
+                    result[key] = value;
+                }
+                result["refsDigest"] = json!(refs_digest(Path::new(&input.cwd)).await);
+                Ok(result)
             }
-            result["refsDigest"] = json!(refs_digest(Path::new(&input.cwd)).await);
-            Ok(result)
         },
     );
     registry.register_unary(
@@ -328,7 +430,7 @@ pub(crate) fn register(registry: &mut Registry, orchestrator: &Orchestrator) {
     registry.register_stream(
         "subscribeVcsStatus",
         AuthScope::OrchestrationRead,
-        |_, input: Cwd| status_stream(input.cwd),
+        move |_, input: Cwd| status_stream(input.cwd, lookup.clone()),
     );
     registry.register_stream(
         "subscribeVcsBranch",

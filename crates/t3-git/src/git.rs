@@ -102,6 +102,51 @@ impl Git {
         })
     }
 
+    /// Run, handing every line git prints to `on_line` as it arrives (`false` for stdout, `true`
+    /// for stderr), and return the output whatever the exit code. Hooks print here.
+    pub async fn output_lines<I, S>(
+        &self,
+        args: I,
+        mut on_line: impl FnMut(bool, String) + Send,
+    ) -> Result<Output>
+    where
+        I: IntoIterator<Item = S> + Clone,
+        S: AsRef<OsStr>,
+    {
+        use tokio::io::{AsyncBufReadExt as _, BufReader};
+        let mut child = self.command(args).spawn()?;
+        let mut stdout = BufReader::new(child.stdout.take().expect("stdout piped")).lines();
+        let mut stderr = BufReader::new(child.stderr.take().expect("stderr piped")).lines();
+        let (mut out, mut err) = (String::new(), String::new());
+        let (mut stdout_open, mut stderr_open) = (true, true);
+        while stdout_open || stderr_open {
+            tokio::select! {
+                line = stdout.next_line(), if stdout_open => match line? {
+                    Some(line) => {
+                        out.push_str(&line);
+                        out.push('\n');
+                        on_line(false, line);
+                    }
+                    None => stdout_open = false,
+                },
+                line = stderr.next_line(), if stderr_open => match line? {
+                    Some(line) => {
+                        err.push_str(&line);
+                        err.push('\n');
+                        on_line(true, line);
+                    }
+                    None => stderr_open = false,
+                },
+            }
+        }
+        let status = child.wait().await?;
+        Ok(Output {
+            stdout: out,
+            stderr: err,
+            code: status.code(),
+        })
+    }
+
     /// Run and return stdout, failing on a non-zero exit.
     pub async fn run<I, S>(&self, args: I) -> Result<String>
     where

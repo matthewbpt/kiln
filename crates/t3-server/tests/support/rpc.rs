@@ -130,6 +130,17 @@ impl Rpc {
         out
     }
 
+    /// A stream that ends by itself: every item it delivered, then its `Exit`.
+    pub async fn finish(&mut self, stream: u64) -> (Vec<Value>, Value) {
+        let exit = self.exit(stream).await;
+        let items = self
+            .items
+            .remove(&stream)
+            .map(Vec::from)
+            .unwrap_or_default();
+        (items, exit)
+    }
+
     /// Interrupts a stream (client unsubscribes).
     pub async fn interrupt(&mut self, id: u64) {
         self.ws
