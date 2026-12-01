@@ -7,6 +7,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
+use super::notifications::{NotificationMode, NotificationSettings};
 use super::types::{ModelSelection, OptionValue, ProviderKind};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -113,6 +114,7 @@ pub struct Preferences {
     pub theme: ThemePreference,
     pub sidebar_mode: SidebarListMode,
     pub confirmations: Confirmations,
+    pub notifications: NotificationSettings,
     pub default_model: Option<ModelSelection>,
     /// Project id → the model last picked there.
     pub last_models: BTreeMap<String, ModelSelection>,
@@ -181,6 +183,8 @@ impl Preferences {
             "confirmThreadArchive": self.confirmations.thread_archive,
             "confirmThreadDelete": self.confirmations.thread_delete,
             "confirmThreadUnpin": self.confirmations.thread_unpin,
+            "notificationMode": self.notifications.mode.wire(),
+            "inAppNotificationsEnabled": self.notifications.in_app,
             "defaultModel": self.default_model.as_ref().map(model_json),
             "lastModels": self.last_models.iter()
                 .map(|(project, model)| (project.clone(), model_json(model)))
@@ -210,6 +214,17 @@ impl Preferences {
                     thread_delete: flag("confirmThreadDelete", default.thread_delete),
                     thread_unpin: flag("confirmThreadUnpin", default.thread_unpin),
                 }
+            },
+            notifications: NotificationSettings {
+                mode: value
+                    .get("notificationMode")
+                    .and_then(Value::as_str)
+                    .and_then(NotificationMode::parse)
+                    .unwrap_or_default(),
+                in_app: value
+                    .get("inAppNotificationsEnabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or_default(),
             },
             default_model: value.get("defaultModel").and_then(model_from_json),
             last_models: value
@@ -267,6 +282,10 @@ mod tests {
                 thread_archive: true,
                 thread_delete: false,
                 thread_unpin: true,
+            },
+            notifications: NotificationSettings {
+                mode: NotificationMode::NotificationsAndSound,
+                in_app: true,
             },
             default_model: Some(model(
                 "claudeAgent",
@@ -329,6 +348,27 @@ mod tests {
                 ..defaults
             }
         );
+    }
+
+    #[test]
+    fn notification_settings_use_t3s_keys_and_default_to_off() {
+        assert_eq!(
+            Preferences::from_json(&json!({})).notifications,
+            NotificationSettings::default()
+        );
+        let json = Preferences {
+            notifications: NotificationSettings {
+                mode: NotificationMode::Sound,
+                in_app: true,
+            },
+            ..Preferences::default()
+        }
+        .to_json();
+        assert_eq!(json["notificationMode"], "sound");
+        assert_eq!(json["inAppNotificationsEnabled"], true);
+        // An unknown mode falls back to off rather than failing the load.
+        let odd = Preferences::from_json(&json!({"notificationMode": "loud"}));
+        assert_eq!(odd.notifications.mode, NotificationMode::Off);
     }
 
     #[test]

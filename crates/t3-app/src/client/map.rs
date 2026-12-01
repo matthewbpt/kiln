@@ -441,6 +441,10 @@ fn pull_requests(shell: &wire::ThreadShell) -> ThreadPullRequests {
 }
 
 fn thread_activity(shell: &wire::ThreadShell) -> ThreadActivity {
+    let tasks = shell
+        .pending_background_tasks
+        .as_deref()
+        .unwrap_or_default();
     let flat = |value: &Option<Option<t3_protocol::time::Timestamp>>| value.flatten().map(at);
     ThreadActivity {
         run_requested_at: flat(&shell.latest_run_requested_at),
@@ -474,7 +478,36 @@ fn thread_activity(shell: &wire::ThreadShell) -> ThreadActivity {
         plan_ready: shell.interaction_mode == wire::InteractionMode::Plan
             && shell.has_actionable_proposed_plan,
         run_active: shell.activity_run_status.flatten().is_some(),
+        pending_request_id: shell
+            .pending_runtime_request
+            .as_ref()
+            .map(|request| request.id.as_str().to_owned()),
+        latest_run_id: shell
+            .latest_run_id
+            .as_ref()
+            .map(|id| id.as_str().to_owned()),
+        // An idle thread reads as waiting in T3, so only a completed run is done.
+        latest_run_ok: shell.latest_run_id.is_some()
+            && shell.status == wire::ShellThreadStatus::Completed,
+        stop_requested: shell.latest_run_stop_requested == Some(true),
+        background_wake: shell.latest_run_background_wake == Some(true),
+        background_hold: background_work_holds_completion(tasks),
+        monitor_holds_wake: shell.latest_run_background_wake == Some(true)
+            && tasks.iter().any(|task| {
+                task.kind == wire::PendingBackgroundTaskKind::Monitor
+                    && !task.task_id.starts_with("pull-request-watch:")
+            }),
+        usage_limited: shell.last_error_class == Some(Some(wire::ProviderFailureClass::UsageLimit)),
     }
+}
+
+/// T3's `backgroundWorkHoldsCompletion`: an awaited task, a subagent or a background task keeps
+/// a thread from being done (commands and monitors only when the agent awaits them).
+fn background_work_holds_completion(tasks: &[wire::PendingBackgroundTask]) -> bool {
+    use wire::PendingBackgroundTaskKind as K;
+    tasks.iter().any(|task| {
+        task.awaited == Some(true) || matches!(task.kind, K::Subagent | K::BackgroundTask)
+    })
 }
 
 // ---- transcript -------------------------------------------------------------------------
@@ -511,6 +544,7 @@ fn transcript_item(
             m.message_id.as_str(),
             ItemKind::UserMessage {
                 text: m.text.clone(),
+                attachments: m.attachments.iter().map(Into::into).collect(),
             },
         ),
         B::AssistantMessage(m) => {
@@ -855,6 +889,8 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
             text,
             model,
             runtime_mode: _,
+            // Uploaded first; the backend puts the uploaded attachments in.
+            attachments: _,
         } => Some(wire::Command::MessageDispatch(Box::new(
             wire::MessageDispatch {
                 notification: None,
@@ -1071,6 +1107,7 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
         Command::AddEnvironment { .. }
         | Command::CreateProject { .. }
         | Command::LaunchThread { .. }
+        | Command::LoadAttachment { .. }
         | Command::LoadRefs { .. }
         | Command::LoadGitStatus { .. }
         | Command::RunGitAction { .. }
@@ -1223,7 +1260,11 @@ pub fn create_project_mutation(
 /// builds it (`startThreadTurn` with a bootstrap): the title is seeded from the message and the
 /// server may replace it, and the workspace strategy says whether the thread works in the
 /// project's folder, an existing worktree, or a worktree the server prepares.
-pub fn launch_input(command: &Command, project_id: &ProjectId) -> Option<Value> {
+pub fn launch_input(
+    command: &Command,
+    project_id: &ProjectId,
+    attachments: &[wire::ChatAttachment],
+) -> Option<Value> {
     let Command::LaunchThread {
         thread_id,
         message_id,
@@ -1250,7 +1291,7 @@ pub fn launch_input(command: &Command, project_id: &ProjectId) -> Option<Value> 
         "initialMessage": {
             "messageId": message_id.as_str(),
             "text": text,
-            "attachments": [],
+            "attachments": attachments,
         },
     }))
 }

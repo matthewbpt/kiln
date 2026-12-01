@@ -107,6 +107,7 @@ fn main() {
                     theme::follow_system_appearance(window, cx);
                     let workspace = cx.new(|cx| {
                         let mut workspace = Workspace::new(backend, window, cx);
+                        workspace.set_notification_delivery(t3_app::notify::platform());
                         if let Some(path) = preferences_path {
                             workspace.set_preferences_file(path, window, cx);
                         }

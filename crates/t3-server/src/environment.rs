@@ -86,9 +86,14 @@ pub fn descriptor(
                 "threadProjectFromScratch",
                 "linkClientPairing",
                 "linkPairingForLink",
+                "attachmentUploads",
             ]
             .into_iter()
             .map(|flag| (flag.to_owned(), serde_json::Value::Bool(true)))
+            .chain([(
+                "fileAttachments".to_owned(),
+                serde_json::json!({"maxUploadBytes": crate::attachments::MAX_FILE_BYTES}),
+            )])
             .collect(),
         },
     }

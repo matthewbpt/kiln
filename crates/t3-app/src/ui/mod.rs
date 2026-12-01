@@ -3,6 +3,7 @@
 //! command palette) as `impl Workspace` blocks.
 
 mod archived;
+mod attachments;
 mod branch_picker;
 mod composer;
 mod confirm_settings;
@@ -11,8 +12,10 @@ mod draft;
 mod environment_dialog;
 mod files;
 mod git_actions;
+mod keymap;
 mod manage;
 mod network;
+mod notifications;
 mod palette;
 mod project_dialog;
 mod project_settings;
@@ -28,6 +31,7 @@ mod thread_view;
 
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use chrono::Utc;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
@@ -39,8 +43,10 @@ use crate::model::{
     AppState, Command, Confirmation, DraftTarget, ProjectId, RequestId, ThreadId, TranscriptChange,
     Update,
 };
+use crate::notify::{Delivery, NullDelivery};
 use crate::theme::ActiveTokens as _;
 use environment_dialog::AddEnvironmentDialog;
+pub use keymap::Platform;
 use project_dialog::AddProjectDialog;
 use terminal_dock::ThreadTerminals;
 
@@ -77,65 +83,18 @@ const CLOCK_MIN: std::time::Duration = std::time::Duration::from_millis(200);
 const MIN_SIDEBAR_WIDTH: f32 = 200.;
 const MAX_SIDEBAR_WIDTH: f32 = 480.;
 
-/// `cmd-<key>` on macOS, `ctrl-<key>` elsewhere (`KeyBinding::new` can't
-/// resolve `secondary-` without the OS).
-#[cfg(target_os = "macos")]
-macro_rules! secondary {
-    ($key:literal) => {
-        concat!("cmd-", $key)
-    };
-}
-#[cfg(not(target_os = "macos"))]
-macro_rules! secondary {
-    ($key:literal) => {
-        concat!("ctrl-", $key)
-    };
+/// Registers the app's key bindings for this OS.
+pub fn bind_keys(cx: &mut App) {
+    bind_keys_for(Platform::current(), cx);
 }
 
-/// Registers the app's key bindings.
-pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys([
-        // New thread: choose a project first. Shift-N goes straight to the current project, and
-        // alt-N starts one without a project (T3's `chat.new`, `chat.newLocal`, …).
-        KeyBinding::new(secondary!("n"), NewThread, None),
-        KeyBinding::new(secondary!("shift-o"), NewThread, None),
-        KeyBinding::new(secondary!("shift-n"), NewThreadInCurrentProject, None),
-        KeyBinding::new(secondary!("alt-n"), NewThreadWithoutProject, None),
-        KeyBinding::new(secondary!("k"), ToggleCommandPalette, None),
-        KeyBinding::new(secondary!("j"), ToggleTerminal, None),
-        KeyBinding::new(secondary!("d"), ToggleDiff, None),
-        KeyBinding::new(secondary!("shift-e"), ToggleFiles, None),
-        KeyBinding::new(secondary!("shift-j"), NewTerminal, None),
-        // File tabs. The editor's own find takes ⌘F once it has focus.
-        KeyBinding::new(secondary!("w"), CloseFileTab, Some("Workspace")),
-        KeyBinding::new(secondary!("shift-]"), NextFileTab, Some("Workspace")),
-        KeyBinding::new(secondary!("shift-["), PreviousFileTab, Some("Workspace")),
-        KeyBinding::new(secondary!("f"), FindInFile, Some("Workspace && !Input")),
-        KeyBinding::new(secondary!("q"), Quit, None),
-        KeyBinding::new(secondary!(","), OpenSettings, None),
-        // The palette's search field would otherwise keep the arrow keys for itself.
-        KeyBinding::new("down", PaletteNext, Some("Palette > Input")),
-        KeyBinding::new("up", PalettePrevious, Some("Palette > Input")),
-        KeyBinding::new("escape", CloseOverlay, Some("Palette > Input")),
-        KeyBinding::new("escape", CloseOverlay, Some("Settings > Input")),
-        KeyBinding::new("escape", CloseOverlay, Some("RenameDialog > Input")),
-        KeyBinding::new("escape", CloseOverlay, Some("InlineRename > Input")),
-        KeyBinding::new("escape", CloseOverlay, Some("CustomSnooze > Input")),
-        KeyBinding::new("escape", CloseOverlay, Some("ProjectSettings > Input")),
-        // Arrow keys navigate threads unless a text field has focus (the
-        // field's own bindings win there); cmd/ctrl-alt works everywhere.
-        KeyBinding::new("down", SelectNextThread, Some("Workspace && !Terminal")),
-        KeyBinding::new("up", SelectPreviousThread, Some("Workspace && !Terminal")),
-        KeyBinding::new(secondary!("alt-down"), SelectNextThread, None),
-        KeyBinding::new(secondary!("alt-up"), SelectPreviousThread, None),
-        KeyBinding::new("escape", CloseOverlay, Some("Workspace && !Terminal")),
-        // Tab and ⇧Tab are shell keys (completion, back-tab). The window root binds them to
-        // focus navigation (`gpui_base`'s `Root`, `tab` → `Tab`), and a matching binding is
-        // dispatched before the pane's `on_key_down` ever sees the key, so unbind them under the
-        // terminal (the deeper context wins) and let the pane send them to the PTY.
-        KeyBinding::new("tab", NoAction, Some("Terminal")),
-        KeyBinding::new("shift-tab", NoAction, Some("Terminal")),
-    ]);
+/// Registers the key bindings of `platform` (tests bind the Linux table on a Mac host).
+pub fn bind_keys_for(platform: Platform, cx: &mut App) {
+    let bindings: Vec<KeyBinding> = keymap::bindings(platform)
+        .into_iter()
+        .map(|b| b.into_key_binding(cx))
+        .collect();
+    cx.bind_keys(bindings);
 }
 
 pub struct Workspace {
@@ -146,6 +105,10 @@ pub struct Workspace {
     transcript: ListState,
     /// Thread whose transcript `transcript` currently mirrors.
     list_thread: Option<ThreadId>,
+    /// Decoded images for the composer's thumbnails and the transcript's, by attachment key.
+    images: HashMap<String, Arc<Image>>,
+    /// Images pasted so far: names the next (`pasted-image-N.png`).
+    pasted_images: u32,
     sidebar_width: Pixels,
     resizing_sidebar: bool,
     resizing_terminal: bool,
@@ -196,6 +159,13 @@ pub struct Workspace {
     launched: bool,
     /// The selection the backend was last told about.
     backend_selection: Option<ThreadId>,
+    /// How desktop notifications and alert sounds reach the user.
+    delivery: Rc<dyn Delivery>,
+    /// Whether the window is the one in front (notifications for what you can see are skipped).
+    window_active: bool,
+    /// Where a clicked notification reports its thread (it may be clicked from any thread).
+    notification_clicks: async_channel::Sender<ThreadId>,
+    _notification_clicks: Task<()>,
     _updates: Task<()>,
     /// Wakes the sidebar when a snooze ends or a thread's time in Working runs out.
     _clock: Task<()>,
@@ -214,6 +184,7 @@ impl Workspace {
             cx.subscribe_in(&composer, window, Self::on_composer_event),
             // Coming back to the window reads what finished while it was in the background.
             cx.observe_window_activation(window, |this, window, cx| {
+                this.window_active = window.is_window_active();
                 this.flush_visits(window, false);
                 cx.notify();
             }),
@@ -240,6 +211,7 @@ impl Workspace {
                     if std::mem::take(&mut this.launched) {
                         this.draft_launched(window, cx);
                     }
+                    this.process_notifications(Utc::now());
                     this.flush_visits(window, false);
                     cx.notify();
                 });
@@ -256,6 +228,8 @@ impl Workspace {
                     let now = Utc::now();
                     this.state.tick(now);
                     this.state.expire_git_notices(now);
+                    // A wake completion's grace may have run out.
+                    this.process_notifications(now);
                     cx.notify();
                     let wake = [this.state.next_wake(now), this.state.git_notice_wake()]
                         .into_iter()
@@ -276,6 +250,18 @@ impl Workspace {
             }
         });
 
+        let (notification_clicks, clicked) = async_channel::unbounded::<ThreadId>();
+        let clicks = cx.spawn_in(window, async move |this, cx| {
+            while let Ok(thread) = clicked.recv().await {
+                let handled = this.update_in(cx, |this, window, cx| {
+                    this.open_from_notification(&thread, window, cx)
+                });
+                if handled.is_err() {
+                    break;
+                }
+            }
+        });
+
         let transcript = ListState::new(0, ListAlignment::Top, px(1200.));
         transcript.set_follow_mode(FollowMode::Tail);
 
@@ -286,6 +272,8 @@ impl Workspace {
             composer,
             transcript,
             list_thread: None,
+            images: HashMap::new(),
+            pasted_images: 0,
             sidebar_width: px(272.),
             resizing_sidebar: false,
             resizing_terminal: false,
@@ -324,6 +312,10 @@ impl Workspace {
             opened_projects: Vec::new(),
             launched: false,
             backend_selection: None,
+            delivery: Rc::new(NullDelivery),
+            window_active: window.is_window_active(),
+            notification_clicks,
+            _notification_clicks: clicks,
             _updates: updates,
             _clock: clock,
             _subscriptions: subscriptions,
@@ -341,6 +333,11 @@ impl Workspace {
     }
 
     /// Current text in the composer field.
+    /// The message the window is showing as a notice, if any.
+    pub fn notice(&self) -> Option<&str> {
+        self.notice.as_deref()
+    }
+
     pub fn composer_value(&self, cx: &App) -> String {
         self.composer.read(cx).value().to_string()
     }
@@ -353,6 +350,9 @@ impl Workspace {
     fn apply_update(&mut self, update: Update, cx: &App) {
         let is_snapshot = matches!(update, Update::Snapshot(_));
         let outcome = self.state.apply(update);
+        for load in self.state.take_attachment_loads() {
+            self.backend.execute(load);
+        }
         if is_snapshot && self.state.selected().is_none() && !self.state.is_drafting() {
             self.state.select_next();
         }
@@ -472,6 +472,10 @@ impl Workspace {
     fn selection_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_backend_selection();
         self.flush_visits(window, true);
+        // Opening a thread answers its toasts.
+        if let Some(thread) = self.state.selected().cloned() {
+            self.state.close_toasts_of(&thread);
+        }
         if self.state.selected() != self.list_thread.as_ref() {
             self.sync_transcript_list();
             let draft = self.state.draft().to_string();
@@ -797,6 +801,9 @@ impl Render for Workspace {
             })
             .when(self.confirm.is_some(), |d| {
                 d.child(self.render_confirm(window, cx))
+            })
+            .when(!self.state.toasts().is_empty(), |d| {
+                d.child(self.render_toasts(cx))
             })
     }
 }

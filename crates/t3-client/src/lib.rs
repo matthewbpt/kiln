@@ -40,6 +40,7 @@
 //! ```
 
 pub mod access;
+pub mod attachments;
 pub mod connection;
 pub mod credentials;
 pub mod environment;

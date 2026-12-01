@@ -262,19 +262,27 @@ impl Workspace {
     ) -> AnyElement {
         let element_id = SharedString::from(format!("item-{}", item.id.as_str()));
         match &item.kind {
-            ItemKind::UserMessage { text } => div()
-                .flex()
-                .justify_end()
-                .child(
-                    div()
-                        .max_w(relative(0.8))
-                        .px_4()
-                        .py_2p5()
-                        .rounded_xl()
-                        .bg(tokens.message_surface)
-                        .child(text.clone()),
-                )
-                .into_any_element(),
+            ItemKind::UserMessage { text, attachments } => {
+                let attachments = self.render_message_attachments(attachments, tokens);
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_end()
+                    .gap_2()
+                    .when_some(attachments, |d, a| d.child(a))
+                    .when(!text.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .max_w(relative(0.8))
+                                .px_4()
+                                .py_2p5()
+                                .rounded_xl()
+                                .bg(tokens.message_surface)
+                                .child(text.clone()),
+                        )
+                    })
+                    .into_any_element()
+            }
             ItemKind::AssistantMessage {
                 markdown,
                 streaming,

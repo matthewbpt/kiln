@@ -7,6 +7,9 @@
 //!       [--list-mode merged|byMachine|byProject] [--open-shelves]
 //!       [--files] [--open PATH]... [--expand DIR]... [--source] [--tab N] [--size WxH]
 //!       [--git commit|confirm:ACTION|run:ACTION]...
+//!       [--attach] [--send-attached]
+//! `--attach` puts a generated image and a text file in the composer; `--send-attached` also
+//! sends them (with `--demo`, so the transcript shows them as sent).
 //! `--diff` / `--files` / `--tasks` open the right panel on Changes / Files / Tasks;
 //! `--select-thread ID` opens a thread by id (tasks are not in the sidebar list).
 //! Env: T3R_HOME (use a temp dir!).
@@ -55,6 +58,26 @@ fn capture_x11_window(out: &str) -> Result<(), String> {
         .ok_or_else(|| format!("import exited {status}"))
 }
 
+/// An image (a gradient with a disc) and a text file, to attach.
+fn sample_attachments() -> Vec<(&'static str, &'static str, Vec<u8>)> {
+    let image = image::RgbaImage::from_fn(320, 220, |x, y| {
+        let inside = (x as f32 - 160.).hypot(y as f32 - 110.) < 60.;
+        if inside {
+            image::Rgba([250, 204, 21, 255])
+        } else {
+            image::Rgba([(x * 255 / 320) as u8, 90, (y * 255 / 220) as u8, 255])
+        }
+    });
+    let mut png = std::io::Cursor::new(Vec::new());
+    image
+        .write_to(&mut png, image::ImageFormat::Png)
+        .expect("encode");
+    vec![
+        ("screenshot.png", "image/png", png.into_inner()),
+        ("notes.txt", "text/plain", b"remember the milk\n".to_vec()),
+    ]
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let out = args.next().expect("output path");
@@ -71,6 +94,7 @@ fn main() {
         (false, Vec::<String>::new(), Vec::<String>::new());
     let (mut source, mut tab) = (false, None::<usize>);
     let mut git = Vec::<String>::new();
+    let (mut attach, mut send_attached) = (false, false);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--pair" => options.pair = args.next(),
@@ -91,6 +115,11 @@ fn main() {
             "--open" => open_files.extend(args.next()),
             "--expand" => expand.extend(args.next()),
             "--source" => source = true,
+            "--attach" => attach = true,
+            "--send-attached" => {
+                attach = true;
+                send_attached = true;
+            }
             "--size" => {
                 size_arg = args.next().and_then(|s| {
                     let (w, h) = s.split_once('x')?;
@@ -187,6 +216,14 @@ fn main() {
                             if source {
                                 ws.set_file_mode(t3_app::model::ViewMode::Source, cx);
                             }
+                            if attach {
+                                for (name, mime, bytes) in sample_attachments() {
+                                    ws.attach_bytes(name, mime, bytes.into(), cx);
+                                }
+                                if send_attached {
+                                    ws.send_for_screenshot(window, cx);
+                                }
+                            }
                             if let Some(n) = tab {
                                 ws.activate_nth_tab_for_screenshot(n, cx);
                             }
@@ -216,6 +253,10 @@ fn main() {
                     });
                 }
                 cx.background_executor().timer(Duration::from_secs(3)).await;
+                // Images decode off the main thread after the first draw that asks for them: draw
+                // once to start them, give them a moment, then draw the frame to save.
+                let _ = window.update(cx, |_, window, cx| window.draw(cx).clear(cx));
+                cx.background_executor().timer(Duration::from_secs(1)).await;
                 let image = window.update(cx, |_, window, cx| {
                     // The window may not be ticking frames while unfocused: draw explicitly.
                     let needed = window.draw(cx);

@@ -385,6 +385,7 @@ fn sending_a_message_dispatches_message_dispatch_with_the_composers_model() {
         text: "Fix the build".into(),
         model: codex("gpt-5.4"),
         runtime_mode: RuntimeMode::FullAccess,
+        attachments: Vec::new(),
     };
     let wire = dispatch_command(
         &command,
@@ -482,6 +483,7 @@ fn launch(workspace: WorkspacePlan) -> Command {
         model: codex("gpt-5.4"),
         runtime_mode: RuntimeMode::ApprovalRequired,
         workspace,
+        attachments: Vec::new(),
     }
 }
 
@@ -492,6 +494,7 @@ fn a_drafts_first_send_becomes_launch_thread_input_like_the_web_clients() {
             branch: Some("main".into()),
         }),
         &ProjectId::new("p1"),
+        &[],
     )
     .unwrap();
     assert_eq!(input["threadId"], "t9");
@@ -516,7 +519,8 @@ fn a_drafts_first_send_becomes_launch_thread_input_like_the_web_clients() {
 #[test]
 fn the_workspace_choices_map_to_the_three_launch_strategies() {
     let strategy = |plan| {
-        launch_input(&launch(plan), &ProjectId::new("p1")).unwrap()["workspaceStrategy"].clone()
+        launch_input(&launch(plan), &ProjectId::new("p1"), &[]).unwrap()["workspaceStrategy"]
+            .clone()
     };
     assert_eq!(
         strategy(WorkspacePlan::Root { branch: None }),
@@ -552,7 +556,7 @@ fn a_launch_goes_into_the_project_the_server_named_when_there_is_no_project() {
     if let Command::LaunchThread { target, .. } = &mut command {
         *target = LaunchTarget::NoProject;
     }
-    let input = launch_input(&command, &ProjectId::new("scratch-1")).unwrap();
+    let input = launch_input(&command, &ProjectId::new("scratch-1"), &[]).unwrap();
     assert_eq!(input["projectId"], "scratch-1");
 }
 
@@ -614,6 +618,7 @@ fn a_changed_composer_mode_is_applied_before_the_message() {
         text: "go".into(),
         model: codex("gpt-5.4"),
         runtime_mode: RuntimeMode::ApprovalRequired,
+        attachments: Vec::new(),
     };
     let facts = |mode| ThreadFacts {
         runtime_mode: mode,
@@ -1704,4 +1709,75 @@ fn a_native_subagent_and_a_remote_task_are_told_apart() {
             label: Some("Yoga".into()),
         })
     );
+}
+
+#[test]
+fn a_thread_shell_carries_what_desktop_notifications_key_on() {
+    let at = |s: &str| s.parse::<t3_protocol::time::Timestamp>().unwrap();
+    let task = |kind: &str, task_id: &str, awaited: bool| -> wire::PendingBackgroundTask {
+        serde_json::from_value(json!({
+            "kind": kind, "taskId": task_id, "awaited": awaited.then_some(true)
+        }))
+        .unwrap()
+    };
+
+    // The delegated fixture thread has an approval pending: its id is carried.
+    let delegated = thread_shell(&self::shell().threads[1], false).activity;
+    assert!(delegated.pending_request_id.is_some());
+
+    let mut shell = self::shell().threads[0].clone();
+    shell.status = wire::ShellThreadStatus::Completed;
+    shell.latest_run_id = Some(t3_protocol::ids::RunId::new("run-9"));
+    shell.latest_run_completed_at = Some(Some(at("2026-01-01T10:00:00.000Z")));
+    shell.activity_run_status = None;
+    shell.latest_run_stop_requested = Some(true);
+    shell.latest_run_background_wake = Some(true);
+    shell.pending_background_tasks = Some(vec![task("monitor", "mon-1", false)]);
+    let a = thread_shell(&shell, false).activity;
+    assert_eq!(a.latest_run_id.as_deref(), Some("run-9"));
+    assert!(a.latest_run_ok, "completed");
+    assert!(a.stop_requested && a.background_wake);
+    assert!(
+        a.monitor_holds_wake,
+        "a monitor holds a wake run's completion"
+    );
+    assert!(
+        !a.background_hold,
+        "a plain monitor does not hold the thread"
+    );
+    assert!(!a.usage_limited);
+
+    // A pull request watch is a monitor that never holds a wake completion.
+    shell.pending_background_tasks = Some(vec![task("monitor", "pull-request-watch:1", false)]);
+    assert!(!thread_shell(&shell, false).activity.monitor_holds_wake);
+
+    // An awaited command, a subagent and a background task hold the thread open.
+    for (kind, awaited) in [
+        ("command", true),
+        ("subagent", false),
+        ("background_task", false),
+    ] {
+        shell.pending_background_tasks = Some(vec![task(kind, "t", awaited)]);
+        assert!(
+            thread_shell(&shell, false).activity.background_hold,
+            "{kind}"
+        );
+    }
+    shell.pending_background_tasks = Some(vec![task("command", "t", false)]);
+    assert!(!thread_shell(&shell, false).activity.background_hold);
+
+    // Only a completed run is completed: an idle thread reads as waiting in T3, and a failed or
+    // rolled-back run is not one either.
+    shell.status = wire::ShellThreadStatus::Idle;
+    assert!(!thread_shell(&shell, false).activity.latest_run_ok);
+    shell.status = wire::ShellThreadStatus::Failed;
+    shell.last_error_class = Some(Some(wire::ProviderFailureClass::UsageLimit));
+    let failed = thread_shell(&shell, false).activity;
+    assert!(!failed.latest_run_ok && failed.usage_limited);
+    shell.status = wire::ShellThreadStatus::RolledBack;
+    assert!(!thread_shell(&shell, false).activity.latest_run_ok);
+    // No run at all: nothing completed.
+    shell.status = wire::ShellThreadStatus::Idle;
+    shell.latest_run_id = None;
+    assert!(!thread_shell(&shell, false).activity.latest_run_ok);
 }
