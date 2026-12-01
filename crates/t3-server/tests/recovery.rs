@@ -304,7 +304,13 @@ async fn a_child_that_finished_as_the_server_died_is_settled_on_the_next_boot() 
     let harness = Harness::start_fake_in(home, &fake).await;
     let mut rpc = harness.rpc().await;
     // The parent's own run died with the process; the child's result wakes it with a new run.
-    let woken = wait_for(&mut rpc, &parent, |p| p["runs"][1]["status"] == "completed").await;
+    // Settling a finished wake is a follow-up commit after the run's own, so wait for the
+    // delivery too: the run completing alone is visible a moment before it.
+    let woken = wait_for(&mut rpc, &parent, |p| {
+        p["runs"][1]["status"] == "completed"
+            && p["subagents"][0]["completionDelivery"]["state"] == "delivered"
+    })
+    .await;
     assert_eq!(woken["runs"][0]["status"], "interrupted");
     let wake = fake.turns().pop().expect("the wake turn");
     assert!(wake.text.contains("Delegated task"), "{}", wake.text);

@@ -21,6 +21,8 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let out = args.next().expect("output path");
     let mut options = LaunchOptions::new(t3_server::default_home());
+    // Never the app's real port: a screenshot must not collide with a running t3r-server.
+    options.port = 0;
     let (mut select, mut dialog, mut wait, mut dark) = (None, false, 4u64, false);
     let (mut demo, mut terminal, mut diff) = (false, None::<String>, false);
     let (mut palette, mut settings) = (None::<String>, false);

@@ -11,6 +11,7 @@ pub mod diff;
 pub mod draft;
 pub mod links;
 pub mod manage;
+pub mod network;
 pub mod palette;
 pub mod prefs;
 pub mod projects;
@@ -33,6 +34,7 @@ pub use draft::{
 };
 pub use links::{LinkAccess, LinkStatus, LinkedEnvironment};
 pub use manage::{Confirmation, ConfirmedAction};
+pub use network::{CreatedPairing, NetworkAccess};
 pub use prefs::{Preferences, SidebarListMode, ThemePreference};
 pub use projects::AddProject;
 pub use sidebar::{GroupKey, SidebarGroup, SidebarList, SidebarRow, SidebarShelf};
@@ -113,6 +115,10 @@ pub enum Update {
     },
     /// The links this computer's server holds to other environments (`peerLinks.list`).
     LinksLoaded(Vec<LinkedEnvironment>),
+    /// This computer's server as Settings shows it: addresses, paired devices.
+    NetworkAccessChanged(Box<NetworkAccess>),
+    /// The answer to a [`Command::CreatePairingLink`].
+    PairingLinkCreated(Result<CreatedPairing, String>),
     /// The outcome of a [`Command::LinkEnvironment`]: `None` on success.
     LinkEnvironmentFinished {
         error: Option<String>,
@@ -258,6 +264,28 @@ pub enum Command {
     RemoveEnvironment {
         environment_id: EnvironmentId,
     },
+    /// Look at the network addresses again (answered by [`Update::NetworkAccessChanged`]).
+    RefreshNetworkAccess,
+    /// Let devices on the network connect to this computer's server (or only this computer).
+    /// Restarts the server; failures come back as [`Update::ActionFailed`].
+    SetRemoteAccess {
+        enabled: bool,
+    },
+    /// Make a one-time pairing link for `base_url` (one of the server's addresses); answered by
+    /// [`Update::PairingLinkCreated`].
+    CreatePairingLink {
+        base_url: String,
+    },
+    /// End a paired device's session.
+    RevokeDevice {
+        session_id: String,
+    },
+    /// Cancel a pairing code that has not been used.
+    RevokePairingLink {
+        id: String,
+    },
+    /// End every paired device's session but this app's own.
+    RevokeOtherDevices,
     /// Ask the server for its links; answered by [`Update::LinksLoaded`].
     RefreshLinks,
     /// Link another environment to this computer's server: `target` is a link URL (with the
@@ -350,6 +378,8 @@ pub struct AppState {
     default_model: Option<ModelSelection>,
     /// The machines this computer's server is linked to, in the order it lists them.
     linked_environments: Vec<LinkedEnvironment>,
+    network: Option<NetworkAccess>,
+    created_pairing: Option<Result<CreatedPairing, String>>,
     /// Threads the user confirmed deleting, until the server reports them gone.
     deleting: HashSet<ThreadId>,
     /// A project we asked the server to create and will open once it shows up.
@@ -504,6 +534,8 @@ impl AppState {
                 out.add_environment = Some(error.map_or(Ok(()), Err));
             }
             Update::LinksLoaded(links) => self.linked_environments = links,
+            Update::NetworkAccessChanged(network) => self.network = Some(*network),
+            Update::PairingLinkCreated(result) => self.created_pairing = Some(result),
             Update::LinkEnvironmentFinished { error } => {
                 out.link_environment = Some(error.map_or(Ok(()), Err));
             }
@@ -568,6 +600,21 @@ impl AppState {
     /// The machines this computer's server is linked to (Settings → Linked environments).
     pub fn linked_environments(&self) -> &[LinkedEnvironment] {
         &self.linked_environments
+    }
+
+    /// This computer's server as Settings shows it; `None` until known, or when the app has no
+    /// server of its own (demo, remote-only).
+    pub fn network_access(&self) -> Option<&NetworkAccess> {
+        self.network.as_ref()
+    }
+
+    /// The pairing link made last (or why it failed), until [`AppState::clear_created_pairing`].
+    pub fn created_pairing(&self) -> Option<&Result<CreatedPairing, String>> {
+        self.created_pairing.as_ref()
+    }
+
+    pub fn clear_created_pairing(&mut self) {
+        self.created_pairing = None;
     }
 
     // ---- linked environments ----------------------------------------------------

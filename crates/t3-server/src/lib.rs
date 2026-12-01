@@ -10,6 +10,7 @@
 //! # Ok(()) }
 //! ```
 
+mod access;
 pub mod auth;
 pub mod cli;
 pub mod effects;
@@ -115,6 +116,7 @@ pub(crate) struct ServerState {
     pub shutdown: watch::Receiver<bool>,
     pub orchestrator: Orchestrator,
     pub terminals: terminal::TerminalManager,
+    pub connections: Arc<access::Connections>,
 }
 
 /// A server that has loaded its home directory but is not listening yet.
@@ -168,6 +170,7 @@ impl App {
             shutdown: shutdown_rx,
             orchestrator,
             terminals: terminal::TerminalManager::new(terminal::ManagerOptions::default()),
+            connections: Arc::new(access::Connections::new()),
         };
         let state = Arc::new(state);
         let peer = Arc::new(
@@ -197,6 +200,7 @@ impl App {
     pub fn default_registry(&self) -> Registry {
         let mut registry = Registry::default();
         methods::register(&mut registry, self.state.clone());
+        access::register(&mut registry, self.state.clone());
         orchestration_rpc::register(&mut registry, &self.state.orchestrator);
         self.peer.register(&mut registry);
         workspace::register(&mut registry, &self.state.orchestrator);

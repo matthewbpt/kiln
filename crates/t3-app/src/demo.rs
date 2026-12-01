@@ -400,6 +400,12 @@ impl Backend for DemoBackend {
             Command::AddEnvironment { .. }
             | Command::RemoveEnvironment { .. }
             | Command::ReconnectEnvironment { .. }
+            | Command::RefreshNetworkAccess
+            | Command::SetRemoteAccess { .. }
+            | Command::CreatePairingLink { .. }
+            | Command::RevokeDevice { .. }
+            | Command::RevokePairingLink { .. }
+            | Command::RevokeOtherDevices
             | Command::RefreshLinks
             | Command::LinkEnvironment { .. }
             | Command::UnlinkEnvironment { .. } => {}

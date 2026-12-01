@@ -72,6 +72,7 @@ pub(crate) async fn run(
     session: Arc<Session>,
     options: SessionOptions,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
+    mut revoked: tokio::sync::broadcast::Receiver<String>,
 ) {
     let (sink, mut incoming) = socket.split();
     let (out, out_rx) = mpsc::channel::<Outgoing>(64);
@@ -98,6 +99,23 @@ pub(crate) async fn run(
                 break;
             }
             () = finished.notified(), if ended => continue,
+            () = async {
+                loop {
+                    match revoked.recv().await {
+                        Ok(id) if id == session.id => break,
+                        Ok(_) => {}
+                        // Missed news: it may have been this session's. Closing is safe, the
+                        // client reconnects and a revoked session is refused then.
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => break,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                }
+            } => {
+                let _ = out.send(Outgoing::Close(1008, "session revoked")).await;
+                break;
+            }
             () = async { let _ = shutdown.wait_for(|stopping| *stopping).await; } => {
                 let _ = out.send(Outgoing::Close(1001, "server shutting down")).await;
                 break;

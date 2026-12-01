@@ -710,6 +710,12 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
         | Command::RemoveEnvironment { .. }
         | Command::RenameEnvironment { .. }
         | Command::ReconnectEnvironment { .. }
+        | Command::RefreshNetworkAccess
+        | Command::SetRemoteAccess { .. }
+        | Command::CreatePairingLink { .. }
+        | Command::RevokeDevice { .. }
+        | Command::RevokePairingLink { .. }
+        | Command::RevokeOtherDevices
         | Command::RefreshLinks
         | Command::LinkEnvironment { .. }
         | Command::UnlinkEnvironment { .. }

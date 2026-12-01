@@ -75,6 +75,11 @@ type Hooked = (
 );
 
 fn open_with_hooks(cx: &mut TestAppContext) -> Hooked {
+    open_sized(cx, size(px(1200.), px(800.)))
+}
+
+/// A window of `window_size`: tall ones show a whole scrolling card without scrolling it.
+fn open_sized(cx: &mut TestAppContext, window_size: gpui_kit::Size<gpui_kit::Pixels>) -> Hooked {
     cx.update(t3_app::init);
     let backend = RecordingBackend::default();
     let commands = backend.commands.clone();
@@ -86,7 +91,7 @@ fn open_with_hooks(cx: &mut TestAppContext) -> Hooked {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds {
                     origin: Point::default(),
-                    size: size(px(1200.), px(800.)),
+                    size: window_size,
                 })),
                 ..Default::default()
             },
@@ -600,6 +605,7 @@ fn settings_change_the_theme_the_default_model_and_manage_environments(cx: &mut 
         vec![
             // Opening Settings reads the links again.
             Command::RefreshLinks,
+            Command::RefreshNetworkAccess,
             Command::ReconnectEnvironment {
                 environment_id: EnvironmentId::new("env-devbox")
             },
@@ -660,8 +666,140 @@ fn settings_list_the_linked_environments_and_unlink_one(cx: &mut TestAppContext)
         commands.borrow().clone(),
         vec![
             Command::RefreshLinks,
+            Command::RefreshNetworkAccess,
             Command::UnlinkEnvironment {
                 linked_environment_id: "env-b".into()
+            },
+        ]
+    );
+}
+
+#[gpui_kit::test]
+fn settings_show_network_access_make_a_pairing_link_and_revoke_a_device(cx: &mut TestAppContext) {
+    use t3_app::model::CreatedPairing;
+    use t3_app::model::network::{
+        Address, AddressKind, Hosting, NetworkAccess, PairedDevice, PendingPairing,
+    };
+    let (window, _workspace, commands, _, pushed) = open_sized(cx, size(px(1200.), px(2600.)));
+    let step = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+        cx.update_window(window.into(), |_, window, cx| f(window, cx))
+            .unwrap();
+    };
+    let network = |remote_access: bool| NetworkAccess {
+        hosting: Hosting::Embedded,
+        port: 3774,
+        remote_access,
+        restarting: false,
+        notice: None,
+        addresses: vec![
+            Address {
+                kind: AddressKind::ThisMachine,
+                label: "This machine".into(),
+                description: String::new(),
+                url: "http://127.0.0.1:3774".into(),
+            },
+            Address {
+                kind: AddressKind::LocalNetwork,
+                label: "Local network".into(),
+                description: String::new(),
+                url: "http://192.168.1.20:3774".into(),
+            },
+        ],
+        devices: vec![
+            PairedDevice {
+                session_id: "me".into(),
+                label: "T3 Rust".into(),
+                device_type: "desktop".into(),
+                os: Some("macOS".into()),
+                connected: true,
+                current: true,
+                issued_at: Utc::now(),
+                last_connected_at: Some(Utc::now()),
+            },
+            PairedDevice {
+                session_id: "phone".into(),
+                label: "Matt's iPhone".into(),
+                device_type: "mobile".into(),
+                os: Some("iOS".into()),
+                connected: false,
+                current: false,
+                issued_at: Utc::now(),
+                last_connected_at: None,
+            },
+        ],
+        pending: vec![PendingPairing {
+            id: "link-1".into(),
+            label: None,
+            expires_at: Utc::now() + chrono::Duration::minutes(4),
+        }],
+        devices_error: None,
+    };
+    step(cx, &|window, cx| {
+        window.click("open-settings", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("settings-network-access").is_none(),
+            "nothing until the server reports"
+        );
+    });
+
+    let tx = pushed.borrow().clone().unwrap();
+    tx.try_send(Update::NetworkAccessChanged(Box::new(network(false))))
+        .unwrap();
+    cx.run_until_parked();
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("settings-network-access").is_some());
+        assert!(window.try_find("device-phone").is_some());
+        assert!(window.try_find("device-me").is_some());
+        assert!(
+            window.try_find("revoke-me").is_none(),
+            "this app is not revocable"
+        );
+        assert!(window.try_find("pending-link-1").is_some());
+
+        // Inside the card, not pushed out of it by the text beside it.
+        let card = window.find("settings").bounds();
+        assert!(card.contains(&window.find("network-access-switch").bounds().center()));
+        // The switch asks to let other devices in.
+        window.click("network-access-switch", cx);
+        // A pairing link is made for the first address beyond this computer.
+        window.click("create-pairing-link", cx);
+    });
+    let link = CreatedPairing {
+        url: "http://192.168.1.20:3774/pair#token=ABCDEFGH2345".into(),
+        app_link: "t3code://pair?pairingUrl=x".into(),
+        base_url: "http://192.168.1.20:3774".into(),
+        expires_at: Utc::now() + chrono::Duration::minutes(5),
+    };
+    tx.try_send(Update::PairingLinkCreated(Ok(link))).unwrap();
+    cx.run_until_parked();
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("pairing-link").is_some(),
+            "link and QR code shown"
+        );
+        window.click("revoke-phone", cx);
+        window.click("cancel-pending-link-1", cx);
+        window.click("dismiss-pairing-link", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("pairing-link").is_none());
+    });
+    assert_eq!(
+        commands.borrow().clone(),
+        vec![
+            Command::RefreshLinks,
+            Command::RefreshNetworkAccess,
+            Command::SetRemoteAccess { enabled: true },
+            Command::CreatePairingLink {
+                base_url: "http://192.168.1.20:3774".into()
+            },
+            Command::RevokeDevice {
+                session_id: "phone".into()
+            },
+            Command::RevokePairingLink {
+                id: "link-1".into()
             },
         ]
     );
