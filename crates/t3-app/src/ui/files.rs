@@ -1,4 +1,4 @@
-//! The file viewer: the project tree in the sidebar, the tab bar over the main view and the
+//! The file viewer: the project tree in the right panel, the tab bar over the main view and the
 //! viewers (rendered markdown, a read-only code editor, placeholders). What is open and expanded
 //! lives in [`crate::model::files`]; files are listed and read through the thread's own server.
 
@@ -13,9 +13,11 @@ use gpui_kit::component::{Icon, IconName, Sizable as _, spinner::Spinner};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::diff_panel::icon_button;
+use super::right_panel::TOOLBAR_HEIGHT;
 use super::{CloseFileTab, FindInFile, NextFileTab, PreviousFileTab, Workspace};
 use crate::model::files::{
-    self as model, FileRef, IconKind, RowKind, SidebarPanel, TabId, TabInfo, TreeRow, ViewMode,
+    self as model, FileRef, IconKind, RowKind, TabId, TabInfo, TreeRow, ViewMode,
 };
 use crate::model::{Command, FileBody};
 use crate::theme::{ActiveTokens as _, Tokens, mono_font};
@@ -42,17 +44,10 @@ impl FileViewer {
 impl Workspace {
     // ---- intents ---------------------------------------------------------------------------
 
-    fn run(&self, commands: Vec<Command>) {
+    pub(super) fn run(&self, commands: Vec<Command>) {
         for command in commands {
             self.execute(Some(command));
         }
-    }
-
-    /// Switches the sidebar between the thread list and the file tree.
-    pub fn show_sidebar_panel(&mut self, panel: SidebarPanel, cx: &mut Context<Self>) {
-        let commands = self.state.show_sidebar_panel(panel);
-        self.run(commands);
-        cx.notify();
     }
 
     /// Opens `path` (relative to the selected thread's folder) in a tab.
@@ -176,7 +171,7 @@ impl Workspace {
         });
     }
 
-    /// Shows `file` in the sidebar's tree: the Files list with its folders open, scrolled to it.
+    /// Shows `file` in the right panel's tree: its folders open, scrolled to it.
     pub fn reveal_in_tree(&mut self, file: &FileRef, cx: &mut Context<Self>) {
         let commands = self.state.reveal_file(file);
         self.run(commands);
@@ -280,68 +275,30 @@ impl Workspace {
         }
     }
 
-    // ---- sidebar -----------------------------------------------------------------------------
-
-    /// The Threads | Files switch under the sidebar's title.
-    pub(super) fn render_panel_switcher(&self, tokens: &Tokens, cx: &mut Context<Self>) -> Div {
-        let current = self.state.sidebar_panel();
-        let tab = |panel: SidebarPanel, id: &'static str, label: &'static str| {
-            let active = current == panel;
-            div()
-                .id(id)
-                .test_support()
-                .flex()
-                .flex_1()
-                .items_center()
-                .justify_center()
-                .h(px(24.))
-                .rounded(px(5.))
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .cursor_pointer()
-                .when(active, |d| {
-                    d.bg(tokens.sidebar_row_selected)
-                        .shadow_xs()
-                        .text_color(tokens.foreground)
-                })
-                .when(!active, |d| {
-                    d.text_color(tokens.sidebar_muted_foreground)
-                        .hover(|s| s.text_color(tokens.foreground))
-                })
-                .on_click(cx.listener(move |this, _, _, cx| this.show_sidebar_panel(panel, cx)))
-                .child(label)
-        };
-        div()
-            .flex()
-            .flex_none()
-            .gap_0p5()
-            .mx_2()
-            .mb_2()
-            .p_0p5()
-            .rounded_md()
-            .bg(tokens.accent)
-            .child(tab(
-                SidebarPanel::Threads,
-                "sidebar-panel-threads",
-                "Threads",
-            ))
-            .child(tab(SidebarPanel::Files, "sidebar-panel-files", "Files"))
-    }
+    // ---- right panel -------------------------------------------------------------------------
 
     /// The project tree: the selected thread's worktree (else its project's folder) on its own
     /// machine, folders listed as they are opened.
-    pub(super) fn render_file_tree(&mut self, tokens: &Tokens, cx: &mut Context<Self>) -> Div {
-        let body = div().flex().flex_col().flex_1().min_h_0();
+    pub(super) fn render_files_view(
+        &mut self,
+        tokens: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> (Option<Div>, AnyElement) {
         let Some(root) = self.state.selected_file_root() else {
-            return body.child(
+            return (
+                None,
                 div()
                     .id("file-tree-empty")
                     .test_support()
-                    .px_4()
-                    .pt_4()
-                    .text_xs()
-                    .text_color(tokens.sidebar_muted_foreground)
-                    .child("Select a thread to browse its files."),
+                    .flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .p_4()
+                    .text_sm()
+                    .text_color(tokens.muted_foreground)
+                    .child("Select a thread to browse its files.")
+                    .into_any_element(),
             );
         };
         let machine = (self.state.environments().len() > 1)
@@ -396,49 +353,46 @@ impl Workspace {
         .track_scroll(&self.tree_scroll)
         .size_full();
 
-        body.child(
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap_1p5()
-                .px_3()
-                .pb_1()
-                .text_xs()
-                .text_color(tokens.sidebar_muted_foreground)
-                .child(Icon::new(IconName::FolderOpen).xsmall())
-                .child(
-                    div()
-                        .id("file-tree-root")
-                        .test_support()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(tokens.sidebar_foreground)
-                        .child(root.name().to_owned()),
-                )
-                .when_some(machine, |d, machine| {
-                    d.child(div().flex_none().child(machine))
-                })
-                .child(
-                    Button::new("refresh-file-tree")
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::RefreshCw)
-                        .tooltip("Refresh files")
-                        .on_click(cx.listener(|this, _, _, cx| this.refresh_file_tree(cx))),
-                ),
-        )
-        .child(
-            div()
-                .id("file-tree-list")
-                .flex_1()
-                .min_h_0()
-                .px_2()
-                .pb_2()
-                .child(list),
-        )
+        let toolbar = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1p5()
+            .h(px(TOOLBAR_HEIGHT))
+            .px_3()
+            .border_b_1()
+            .border_color(tokens.border)
+            .text_xs()
+            .text_color(tokens.muted_foreground)
+            .child(Icon::new(IconName::FolderOpen).xsmall())
+            .child(
+                div()
+                    .id("file-tree-root")
+                    .test_support()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(tokens.foreground)
+                    .child(root.name().to_owned()),
+            )
+            .when_some(machine, |d, machine| {
+                d.child(div().flex_none().child(machine))
+            })
+            .child(
+                icon_button("refresh-file-tree", IconName::RefreshCw, tokens)
+                    .on_click(cx.listener(|this, _, _, cx| this.refresh_file_tree(cx))),
+            );
+        let body = div()
+            .id("file-tree-list")
+            .test_support()
+            .flex_1()
+            .min_h_0()
+            .px_2()
+            .py_1()
+            .child(list)
+            .into_any_element();
+        (Some(toolbar), body)
     }
 
     // ---- main view ---------------------------------------------------------------------------
@@ -890,8 +844,8 @@ fn tree_row(
             let (icon, color) = file_icon(IconKind::Folder, *expanded, tokens);
             base(format!("tree-row-{path}"))
                 .cursor_pointer()
-                .text_color(tokens.sidebar_foreground)
-                .hover(|s| s.bg(tokens.sidebar_row_hover))
+                .text_color(tokens.foreground)
+                .hover(|s| s.bg(tokens.accent))
                 .when(row.ignored, |d| d.opacity(0.5))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.toggle_file_dir(&path, cx);
@@ -904,7 +858,7 @@ fn tree_row(
                         IconName::ChevronRight
                     })
                     .size(px(12.))
-                    .text_color(tokens.sidebar_muted_foreground),
+                    .text_color(tokens.muted_foreground),
                 )
                 .child(div().flex_none().text_color(color).child(icon))
                 .child(div().truncate().child(row.name.clone()))
@@ -915,13 +869,13 @@ fn tree_row(
             base(format!("tree-row-{path}"))
                 .cursor_pointer()
                 .when(active, |d| {
-                    d.bg(tokens.sidebar_row_selected)
+                    d.bg(tokens.border)
                         .shadow_xs()
                         .text_color(tokens.foreground)
                 })
                 .when(!active, |d| {
-                    d.text_color(tokens.sidebar_foreground.opacity(0.9))
-                        .hover(|s| s.bg(tokens.sidebar_row_hover))
+                    d.text_color(tokens.foreground.opacity(0.9))
+                        .hover(|s| s.bg(tokens.accent))
                 })
                 .when(row.ignored, |d| d.opacity(0.5))
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -936,17 +890,13 @@ fn tree_row(
         }
         RowKind::Loading => base(format!("tree-loading-{path}"))
             .text_xs()
-            .text_color(tokens.sidebar_muted_foreground)
-            .child(
-                Spinner::new()
-                    .xsmall()
-                    .color(tokens.sidebar_muted_foreground),
-            )
+            .text_color(tokens.muted_foreground)
+            .child(Spinner::new().xsmall().color(tokens.muted_foreground))
             .child("Loading…")
             .into_any_element(),
         RowKind::Empty => base(format!("tree-empty-{path}"))
             .text_xs()
-            .text_color(tokens.sidebar_muted_foreground)
+            .text_color(tokens.muted_foreground)
             .child("Empty")
             .into_any_element(),
         RowKind::Failed(message) => base(format!("tree-failed-{path}"))
@@ -961,7 +911,7 @@ fn tree_row(
 
 /// The icon and its color for a kind of file or folder.
 fn file_icon(kind: IconKind, open: bool, tokens: &Tokens) -> (Icon, Hsla) {
-    let muted = tokens.sidebar_muted_foreground;
+    let muted = tokens.muted_foreground;
     let (icon, color): (Icon, Hsla) = match kind {
         IconKind::Folder => (
             Icon::new(if open {

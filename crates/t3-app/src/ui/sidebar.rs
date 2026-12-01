@@ -14,7 +14,7 @@ use super::manage::{ProjectMenu, project_group_menu, thread_menu};
 use super::{NewThread, NewThreadInCurrentProject, Workspace};
 use crate::model::{
     ConnectionState, EnvironmentId, EnvironmentKind, GroupKey, SidebarGroup, SidebarListMode,
-    SidebarPanel, SidebarRow, SidebarShelf, ThreadId, snooze,
+    SidebarRow, SidebarShelf, ThreadId, snooze,
 };
 use crate::theme::{ActiveTokens as _, Tokens};
 
@@ -188,7 +188,6 @@ impl Workspace {
             );
         }
 
-        let files_panel = self.state.sidebar_panel() == SidebarPanel::Files;
         let archived_total = sidebar.archived_hidden;
         let show_archived = self.state.show_archived();
         // Working and Settled sit under the list, whatever the layout, so what is running (and
@@ -282,13 +281,8 @@ impl Workspace {
                             .child("New thread"),
                     ),
             )
-            .child(self.render_panel_switcher(&tokens, cx))
-            .child(if files_panel {
-                self.render_file_tree(&tokens, cx).into_any_element()
-            } else {
-                list.into_any_element()
-            })
-            .when(!files_panel, |d| d.child(shelves))
+            .child(list)
+            .child(shelves)
             .when_some(self.info.clone(), |d, info| {
                 d.child(
                     div()

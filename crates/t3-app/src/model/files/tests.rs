@@ -526,11 +526,18 @@ fn a_threads_files_are_its_worktrees_else_its_projects_folder() {
 #[test]
 fn showing_the_files_lists_the_selected_threads_top_level() {
     let mut state = world();
-    assert_eq!(state.sidebar_panel(), SidebarPanel::Threads);
+    // The panel starts closed, on the changes.
+    assert_eq!(
+        state.right_panel(),
+        RightPanel {
+            open: false,
+            view: PanelView::Changes
+        }
+    );
     // Nothing to list with no thread selected.
-    assert!(state.show_sidebar_panel(SidebarPanel::Files).is_empty());
+    assert!(state.show_right_panel(PanelView::Files).is_empty());
     state.select(&tid("worktree"));
-    let commands = state.show_sidebar_panel(SidebarPanel::Files);
+    let commands = state.show_right_panel(PanelView::Files);
     assert_eq!(
         commands,
         vec![Command::ListDirectory {
@@ -539,10 +546,10 @@ fn showing_the_files_lists_the_selected_threads_top_level() {
             directory: String::new(),
         }]
     );
-    // Back to the threads and again: it is not listed twice.
-    state.show_sidebar_panel(SidebarPanel::Threads);
-    assert!(state.show_sidebar_panel(SidebarPanel::Files).is_empty());
-    // Selecting another thread with the Files list up lists that thread's folder.
+    // The changes view and back: it is not listed twice.
+    assert!(state.show_right_panel(PanelView::Changes).is_empty());
+    assert!(state.show_right_panel(PanelView::Files).is_empty());
+    // Selecting another thread with the files on screen lists that thread's folder.
     state.select(&tid("remote"));
     assert!(matches!(
         state.ensure_tree().as_slice(),
@@ -552,10 +559,38 @@ fn showing_the_files_lists_the_selected_threads_top_level() {
 }
 
 #[test]
+fn the_tree_is_only_listed_while_it_is_on_screen() {
+    let mut state = world();
+    state.select(&tid("plain"));
+    // Closed, or on the changes: selecting a thread lists nothing.
+    assert!(state.ensure_tree().is_empty());
+    state.show_right_panel(PanelView::Changes);
+    state.select(&tid("worktree"));
+    assert!(state.ensure_tree().is_empty());
+    // Opening the files lists the folder of whatever is selected.
+    assert!(matches!(
+        state.show_right_panel(PanelView::Files).as_slice(),
+        [Command::ListDirectory { cwd, .. }] if cwd == "/wt/feature"
+    ));
+    // Closed with the files up last: nothing is listed for a new selection until it is opened.
+    state.close_right_panel();
+    state.select(&tid("remote"));
+    assert!(state.ensure_tree().is_empty());
+    assert_eq!(state.right_panel().view, PanelView::Files);
+    assert!(matches!(
+        state.toggle_right_panel().as_slice(),
+        [Command::ListDirectory { cwd, .. }] if cwd == "/srv/r"
+    ));
+    assert!(state.right_panel().shows_files());
+    assert!(state.toggle_right_panel().is_empty());
+    assert!(!state.right_panel().open);
+}
+
+#[test]
 fn listings_and_reads_from_the_server_reach_the_tree_and_the_open_file() {
     let mut state = world();
     state.select(&tid("plain"));
-    state.show_sidebar_panel(SidebarPanel::Files);
+    state.show_right_panel(PanelView::Files);
     state.apply(Update::DirectoryListed {
         environment_id: eid("local"),
         cwd: "/src/p".into(),
@@ -608,7 +643,7 @@ fn close_shortcut_does_nothing_on_the_chat_and_rereads_the_tab_it_lands_on() {
 fn a_finished_turn_refreshes_the_open_file_and_the_visible_tree() {
     let mut state = world();
     state.select(&tid("plain"));
-    state.show_sidebar_panel(SidebarPanel::Files);
+    state.show_right_panel(PanelView::Files);
     state.apply(Update::DirectoryListed {
         environment_id: eid("local"),
         cwd: "/src/p".into(),
@@ -627,8 +662,8 @@ fn a_finished_turn_refreshes_the_open_file_and_the_visible_tree() {
             .iter()
             .any(|c| matches!(c, Command::ListDirectory { directory, .. } if directory.is_empty()))
     );
-    // With the threads list up the tree is left alone.
-    state.show_sidebar_panel(SidebarPanel::Threads);
+    // With the changes up (or the panel closed) the tree is left alone.
+    state.show_right_panel(PanelView::Changes);
     assert!(
         state
             .refresh_files_after_turn(&tid("plain"))

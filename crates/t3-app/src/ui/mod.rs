@@ -17,6 +17,7 @@ mod project_dialog;
 mod project_settings;
 mod pull_requests;
 mod question_card;
+mod right_panel;
 mod settings;
 mod sidebar;
 mod terminal_dock;
@@ -53,6 +54,7 @@ actions!(
         PalettePrevious,
         ToggleTerminal,
         ToggleDiff,
+        ToggleFiles,
         NewTerminal,
         CloseFileTab,
         NextFileTab,
@@ -100,6 +102,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(secondary!("k"), ToggleCommandPalette, None),
         KeyBinding::new(secondary!("j"), ToggleTerminal, None),
         KeyBinding::new(secondary!("d"), ToggleDiff, None),
+        KeyBinding::new(secondary!("shift-e"), ToggleFiles, None),
         KeyBinding::new(secondary!("shift-j"), NewTerminal, None),
         // File tabs. The editor's own find takes ⌘F once it has focus.
         KeyBinding::new(secondary!("w"), CloseFileTab, Some("Workspace")),
@@ -138,15 +141,14 @@ pub struct Workspace {
     sidebar_width: Pixels,
     resizing_sidebar: bool,
     resizing_terminal: bool,
-    resizing_diff: bool,
-    diff_open: bool,
-    diff_width: Pixels,
+    resizing_right_panel: bool,
+    right_panel_width: Pixels,
     diff_rows: diff_panel::DiffRows,
     diff_scroll: UniformListScrollHandle,
     /// The text and editors of the files open as tabs, as far as they have been shown.
     file_viewers: HashMap<crate::model::FileRef, files::FileViewer>,
     tree_scroll: UniformListScrollHandle,
-    /// The visible rows of the sidebar's file tree, as last drawn.
+    /// The visible rows of the right panel's file tree, as last drawn.
     tree_rows: Rc<Vec<crate::model::TreeRow>>,
     /// The path of the file in view, for highlighting its row.
     tree_active: Option<String>,
@@ -270,9 +272,8 @@ impl Workspace {
             sidebar_width: px(272.),
             resizing_sidebar: false,
             resizing_terminal: false,
-            resizing_diff: false,
-            diff_open: false,
-            diff_width: diff_panel::default_width(),
+            resizing_right_panel: false,
+            right_panel_width: right_panel::default_width(),
             diff_rows: Default::default(),
             diff_scroll: UniformListScrollHandle::new(),
             file_viewers: HashMap::new(),
@@ -355,7 +356,7 @@ impl Workspace {
         self.launched |= outcome.launched.is_some();
         let state = &self.state;
         self.terminals.retain(|id, _| state.thread(id).is_some());
-        if self.diff_open
+        if self.state.right_panel().shows_changes()
             && self
                 .state
                 .selected()
@@ -447,7 +448,7 @@ impl Workspace {
             self.composer
                 .update(cx, |c, cx| c.set_value(draft, window, cx));
         }
-        if self.diff_open
+        if self.state.right_panel().shows_changes()
             && let Some(thread) = self.state.selected()
             && self.state.diffs().state(thread).is_none()
         {
@@ -664,6 +665,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::open_settings_action))
             .on_action(cx.listener(Self::toggle_terminal))
             .on_action(cx.listener(Self::toggle_diff))
+            .on_action(cx.listener(Self::toggle_files))
             .on_action(cx.listener(Self::new_terminal))
             .on_action(cx.listener(Self::close_overlay))
             .on_action(cx.listener(Self::close_file_tab_action))
@@ -679,10 +681,10 @@ impl Render for Workspace {
                         .clamp(px(MIN_SIDEBAR_WIDTH), px(MAX_SIDEBAR_WIDTH));
                     cx.notify();
                 }
-                if this.resizing_diff {
+                if this.resizing_right_panel {
                     let window_width = window.bounds().size.width;
-                    this.diff_width = (window_width - ev.position.x)
-                        .clamp(px(diff_panel::MIN_DIFF_WIDTH), window_width * 0.7);
+                    this.right_panel_width = (window_width - ev.position.x)
+                        .clamp(px(right_panel::MIN_PANEL_WIDTH), window_width * 0.7);
                     cx.notify();
                 }
                 if this.resizing_terminal {
@@ -695,9 +697,10 @@ impl Render for Workspace {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    if this.resizing_sidebar || this.resizing_terminal || this.resizing_diff {
+                    if this.resizing_sidebar || this.resizing_terminal || this.resizing_right_panel
+                    {
                         this.resizing_sidebar = false;
-                        this.resizing_diff = false;
+                        this.resizing_right_panel = false;
                         this.resizing_terminal = false;
                         cx.notify();
                     }
@@ -731,7 +734,7 @@ impl Render for Workspace {
                     ),
             )
             .child(main)
-            .children(self.render_diff_panel(cx))
+            .children(self.render_right_panel(cx))
             .when(self.settings_open, |d| {
                 d.child(self.render_settings(window, cx))
             })

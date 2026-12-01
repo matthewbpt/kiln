@@ -1,4 +1,4 @@
-//! Browsing a thread's files: the lazily loaded project tree (sidebar) and the files open as tabs
+//! Browsing a thread's files: the lazily loaded project tree (right panel) and the files open as tabs
 //! beside the chat (main view). Everything goes through the thread's own server (`projects.*`),
 //! so a remote machine's files work like local ones; nothing here touches GPUI or the disk.
 //!
@@ -538,17 +538,37 @@ struct ThreadFiles {
     active: Option<FileRef>,
 }
 
-/// Which list the sidebar shows.
+/// What the right panel shows: the thread's changes or its project's file tree.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum SidebarPanel {
+pub enum PanelView {
     #[default]
-    Threads,
+    Changes,
     Files,
+}
+
+/// The right panel: whether it is open, and the view it was last on (kept while it is closed, so
+/// it opens on that view again).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RightPanel {
+    pub open: bool,
+    pub view: PanelView,
+}
+
+impl RightPanel {
+    /// The file tree is on screen.
+    pub fn shows_files(&self) -> bool {
+        self.open && self.view == PanelView::Files
+    }
+
+    /// The diff is on screen.
+    pub fn shows_changes(&self) -> bool {
+        self.open && self.view == PanelView::Changes
+    }
 }
 
 #[derive(Debug, Default)]
 pub struct FilesState {
-    panel: SidebarPanel,
+    panel: RightPanel,
     trees: HashMap<WorkspaceRoot, FileTree>,
     tabs: HashMap<ThreadId, ThreadFiles>,
     docs: HashMap<FileRef, FileDoc>,
@@ -571,7 +591,7 @@ fn read_command(file: &FileRef) -> Command {
 }
 
 impl FilesState {
-    pub fn panel(&self) -> SidebarPanel {
+    pub fn panel(&self) -> RightPanel {
         self.panel
     }
 
@@ -591,15 +611,28 @@ impl FilesState {
         dirs.into_iter().map(|d| list_command(root, d)).collect()
     }
 
-    /// Switches the sidebar; showing the files lists the top level of `root` if it has not been.
-    pub fn show_panel(
-        &mut self,
-        panel: SidebarPanel,
-        root: Option<&WorkspaceRoot>,
-    ) -> Vec<Command> {
-        self.panel = panel;
-        match (panel, root) {
-            (SidebarPanel::Files, Some(root)) => {
+    /// Opens the right panel on `view`; showing the files lists the top level of `root` if it has
+    /// not been.
+    pub fn show_panel(&mut self, view: PanelView, root: Option<&WorkspaceRoot>) -> Vec<Command> {
+        self.panel = RightPanel { open: true, view };
+        self.list_visible_tree(root)
+    }
+
+    /// Closes the right panel; it opens on the same view again.
+    pub fn close_panel(&mut self) {
+        self.panel.open = false;
+    }
+
+    /// Opens the panel on the view it was last on, or closes it.
+    pub fn toggle_panel(&mut self, root: Option<&WorkspaceRoot>) -> Vec<Command> {
+        self.panel.open = !self.panel.open;
+        self.list_visible_tree(root)
+    }
+
+    /// Lists the top level of `root` when the file tree is on screen and has not been listed.
+    pub fn list_visible_tree(&mut self, root: Option<&WorkspaceRoot>) -> Vec<Command> {
+        match root {
+            Some(root) if self.panel.shows_files() => {
                 let dirs = self.tree_mut(root).open_root();
                 Self::list_all(root, dirs)
             }
@@ -617,9 +650,12 @@ impl FilesState {
         Self::list_all(root, dirs)
     }
 
-    /// Shows `file` in the tree: the Files list, its folders open.
+    /// Shows `file` in the tree: the right panel on Files, its folders open.
     pub fn reveal(&mut self, file: &FileRef) -> Vec<Command> {
-        self.panel = SidebarPanel::Files;
+        self.panel = RightPanel {
+            open: true,
+            view: PanelView::Files,
+        };
         let dirs = self.tree_mut(&file.root).reveal(&file.path);
         Self::list_all(&file.root, dirs)
     }
@@ -871,21 +907,31 @@ impl AppState {
         &mut self.files
     }
 
-    pub fn sidebar_panel(&self) -> SidebarPanel {
+    /// The right panel: open or not, and which view it is on.
+    pub fn right_panel(&self) -> RightPanel {
         self.files.panel()
     }
 
-    pub fn show_sidebar_panel(&mut self, panel: SidebarPanel) -> Vec<Command> {
+    /// Opens the right panel on `view` (the Files view lists the selected thread's folder).
+    pub fn show_right_panel(&mut self, view: PanelView) -> Vec<Command> {
         let root = self.selected_file_root();
-        self.files.show_panel(panel, root.as_ref())
+        self.files.show_panel(view, root.as_ref())
     }
 
-    /// Lists the selected thread's top level once the Files list is up for a new selection.
+    pub fn close_right_panel(&mut self) {
+        self.files.close_panel();
+    }
+
+    /// Opens the right panel on the view it was last on, or closes it.
+    pub fn toggle_right_panel(&mut self) -> Vec<Command> {
+        let root = self.selected_file_root();
+        self.files.toggle_panel(root.as_ref())
+    }
+
+    /// Lists the selected thread's top level once the file tree is up for a new selection.
     pub fn ensure_tree(&mut self) -> Vec<Command> {
-        if self.files.panel() != SidebarPanel::Files {
-            return Vec::new();
-        }
-        self.show_sidebar_panel(SidebarPanel::Files)
+        let root = self.selected_file_root();
+        self.files.list_visible_tree(root.as_ref())
     }
 
     pub fn toggle_file_dir(&mut self, dir: &str) -> Vec<Command> {
@@ -961,7 +1007,7 @@ impl AppState {
     pub fn refresh_files_after_turn(&mut self, thread: &ThreadId) -> Vec<Command> {
         let mut commands = self.files.reload_active(thread);
         if self.selected.as_ref() == Some(thread)
-            && self.files.panel() == SidebarPanel::Files
+            && self.files.panel().shows_files()
             && let Some(root) = self.file_root_of(thread)
         {
             commands.extend(self.files.refresh_tree(&root));
