@@ -236,6 +236,23 @@ pub async fn establish(
                     event: ServerConfigEvent::Snapshot { config },
                     ..
                 }) => sink.set(Some(*config)),
+                Ok(ServerConfigStreamEvent {
+                    event: ServerConfigEvent::ProviderStatuses { payload },
+                    ..
+                }) => {
+                    if let Some(providers) = payload.get("providers").and_then(Value::as_array) {
+                        sink.update(|current| {
+                            let Some(cfg) = current.as_mut() else {
+                                return (false, ());
+                            };
+                            if cfg.providers == *providers {
+                                return (false, ());
+                            }
+                            cfg.providers = providers.clone();
+                            (true, ())
+                        });
+                    }
+                }
                 Ok(_) => {}
                 Err(error) => {
                     // The TS client drops the session on an undecodable update and reconnects.
@@ -428,5 +445,61 @@ mod tests {
             handshake.await.unwrap().err().unwrap(),
             ConnectError::Timeout
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn provider_statuses_update_replaces_config_providers_and_notifies_subscribers() {
+        let (io, mut peer) = socket();
+        let config = Observable::new(None);
+        let handshake = tokio::spawn({
+            let config = config.clone();
+            async move { establish(io, SessionConfig::default(), "env-1", &config).await }
+        });
+        next_request(&mut peer).await;
+        peer.to_client
+            .send(
+                json!({"_tag":"Chunk","requestId":0,"values":[config_snapshot("env-1")]})
+                    .to_string(),
+            )
+            .await
+            .unwrap();
+        let _connection = handshake.await.unwrap().unwrap();
+        assert!(config.read().as_ref().unwrap().providers.is_empty());
+
+        let mut sub = config.subscribe();
+        let updated_providers = json!([
+            {
+                "instanceId": "antigravity",
+                "driver": "antigravity",
+                "displayName": "Antigravity",
+                "models": [{"slug": "gemini-3.8-flash", "name": "Gemini 3.8 Flash"}]
+            }
+        ]);
+        peer.to_client
+            .send(
+                json!({
+                    "_tag": "Chunk",
+                    "requestId": 0,
+                    "values": [{
+                        "version": 1,
+                        "type": "providerStatuses",
+                        "payload": {"providers": updated_providers}
+                    }]
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), sub.changed())
+                .await
+                .expect("subscriber notified of providerStatuses")
+        );
+        let config_guard = config.read();
+        let providers = &config_guard.as_ref().unwrap().providers;
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0]["instanceId"], "antigravity");
+        assert_eq!(providers[0]["models"][0]["slug"], "gemini-3.8-flash");
     }
 }

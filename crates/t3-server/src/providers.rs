@@ -130,10 +130,17 @@ impl ProviderRegistry {
         for spec in &self.specs {
             match spec.instance.list_models(cwd.clone()).await {
                 Ok(models) if !models.is_empty() => {
-                    self.models
-                        .write()
-                        .unwrap()
-                        .insert(spec.instance_id.clone(), models);
+                    let changed = {
+                        let mut guard = self.models.write().unwrap();
+                        let same = guard.get(&spec.instance_id) == Some(&models);
+                        if !same {
+                            guard.insert(spec.instance_id.clone(), models);
+                        }
+                        !same
+                    };
+                    if changed {
+                        self.changes.send_modify(|revision| *revision += 1);
+                    }
                 }
                 Ok(_) => {}
                 Err(error) => {
