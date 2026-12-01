@@ -1761,9 +1761,10 @@ fn a_thread_shell_carries_what_desktop_notifications_key_on() {
     shell.pending_background_tasks = Some(vec![task("command", "t", false)]);
     assert!(!thread_shell(&shell, false).activity.background_hold);
 
-    // Idle after a run reads as completed; a failed or rolled-back run does not.
+    // Only a completed run is completed: an idle thread reads as waiting in T3, and a failed or
+    // rolled-back run is not one either.
     shell.status = wire::ShellThreadStatus::Idle;
-    assert!(thread_shell(&shell, false).activity.latest_run_ok);
+    assert!(!thread_shell(&shell, false).activity.latest_run_ok);
     shell.status = wire::ShellThreadStatus::Failed;
     shell.last_error_class = Some(Some(wire::ProviderFailureClass::UsageLimit));
     let failed = thread_shell(&shell, false).activity;

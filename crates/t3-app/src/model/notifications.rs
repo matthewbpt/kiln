@@ -23,7 +23,7 @@ use super::types::{SessionStatus, ThreadId, ThreadShell};
 
 /// How long a background-wake completion waits for a final wake to follow (T3's
 /// `RELEASED_COMPLETION_GRACE_MS`).
-pub const WAKE_GRACE: Duration = Duration::milliseconds(5_000);
+pub(super) const WAKE_GRACE: Duration = Duration::milliseconds(5_000);
 
 /// The most in-app toasts shown at once; the oldest give way.
 const MAX_TOASTS: usize = 4;
@@ -158,7 +158,7 @@ pub struct Alert {
 
 /// Where the user is, which decides how an alert is shown.
 #[derive(Clone, Copy, Debug)]
-pub struct Context<'a> {
+pub struct Viewer<'a> {
     pub window_focused: bool,
     pub open_thread: Option<&'a ThreadId>,
 }
@@ -176,17 +176,13 @@ pub struct Presentation {
 /// The sound plays whenever the mode has one. A toast is for a window that is in front but
 /// showing another thread; a system notification is for a window that is not in front. A thread
 /// the user is looking at, in a window in front, is already seen.
-pub fn present(
-    alert: &Alert,
-    settings: NotificationSettings,
-    context: Context<'_>,
-) -> Presentation {
+pub fn present(alert: &Alert, settings: NotificationSettings, viewer: Viewer<'_>) -> Presentation {
     let toast =
-        settings.in_app && context.window_focused && context.open_thread != Some(&alert.thread);
+        settings.in_app && viewer.window_focused && viewer.open_thread != Some(&alert.thread);
     Presentation {
         sound: settings.mode.has_sound().then(|| alert.reason.sound()),
         toast,
-        desktop: !toast && settings.mode.has_desktop() && !context.window_focused,
+        desktop: !toast && settings.mode.has_desktop() && !viewer.window_focused,
     }
 }
 
@@ -223,8 +219,20 @@ impl Silence {
     }
 }
 
+/// What a thread's own subagents are waiting on (T3's `pendingSubagentRequest`): they have no row
+/// of their own, so their parent speaks for them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChildRequest {
+    Approval,
+    Input,
+}
+
 /// T3's `resolveSidebarThreadStatus` as far as notifications read it, and the run's outcome.
-fn observe_shell(shell: &ThreadShell, now: DateTime<Utc>) -> (Observation, Silence) {
+fn observe_shell(
+    shell: &ThreadShell,
+    child: Option<ChildRequest>,
+    now: DateTime<Utc>,
+) -> (Observation, Silence) {
     let a = &shell.activity;
     let working = a.run_active
         || matches!(
@@ -232,13 +240,15 @@ fn observe_shell(shell: &ThreadShell, now: DateTime<Utc>) -> (Observation, Silen
             Some(SessionStatus::Starting | SessionStatus::Running)
         );
     let request = a.pending_request.as_ref();
-    let reason = if request.is_some_and(|r| !r.is_question) {
+    let own_approval = request.is_some_and(|r| !r.is_question);
+    let own_input = request.is_some_and(|r| r.is_question);
+    let reason = if own_approval || child == Some(ChildRequest::Approval) {
         Some(Reason::Approval)
-    } else if request.is_some() {
+    } else if own_input || child == Some(ChildRequest::Input) {
         Some(Reason::Input)
     } else if a.pending_guest_messages > 0 {
         Some(Reason::GuestRequest)
-    } else if working || a.background_hold {
+    } else if working {
         None
     } else if shell.session == Some(SessionStatus::Error) {
         Some(if a.usage_limited {
@@ -249,9 +259,11 @@ fn observe_shell(shell: &ThreadShell, now: DateTime<Utc>) -> (Observation, Silen
     } else {
         None
     };
-    // Only an approval or a question has an id; a guest or a failure is told by its run.
+    // Only the thread's own approval or question has an id (a subagent's is told by kind, a guest
+    // or a failure by its run).
     let request_id = match reason {
-        Some(Reason::Approval | Reason::Input) => a.pending_request_id.clone(),
+        Some(Reason::Approval) if own_approval => a.pending_request_id.clone(),
+        Some(Reason::Input) if own_input => a.pending_request_id.clone(),
         _ => None,
     };
     let attention = reason.map(|reason| match &request_id {
@@ -318,7 +330,7 @@ struct Seen {
 /// Remembers what each thread last looked like and says when a change is worth an alert
 /// (T3's `createThreadNotificationGate` and the coordinator around it).
 #[derive(Default)]
-pub struct Watcher {
+pub(super) struct Watcher {
     seen: HashMap<ThreadId, Seen>,
     /// The newest completion already alerted, or deliberately skipped.
     handled: HashMap<ThreadId, DateTime<Utc>>,
@@ -331,16 +343,18 @@ pub struct Watcher {
 impl Watcher {
     /// Takes the threads as they are now (only the ones that have their own row) and returns
     /// the alerts their changes earn. Threads not passed are forgotten.
-    pub fn observe<'a>(
+    fn observe<'a>(
         &mut self,
         threads: impl IntoIterator<Item = &'a ThreadShell>,
+        children: &HashMap<ThreadId, ChildRequest>,
         now: DateTime<Utc>,
     ) -> Vec<Alert> {
         let mut alerts = Vec::new();
         let mut present = HashSet::new();
         for shell in threads {
             present.insert(shell.id.clone());
-            let (observation, silence) = observe_shell(shell, now);
+            let (observation, silence) =
+                observe_shell(shell, children.get(&shell.id).copied(), now);
             if let Some(seen) = self.seen.get_mut(&shell.id)
                 && seen.observation == observation
                 && seen.silence == silence
@@ -380,7 +394,7 @@ impl Watcher {
     }
 
     /// The wake completions whose grace has run out.
-    pub fn poll(&mut self, now: DateTime<Utc>) -> Vec<Alert> {
+    fn poll(&mut self, now: DateTime<Utc>) -> Vec<Alert> {
         let due: Vec<ThreadId> = self
             .releases
             .iter()
@@ -405,12 +419,12 @@ impl Watcher {
     }
 
     /// When [`Self::poll`] next has something.
-    pub fn next_wake(&self) -> Option<DateTime<Utc>> {
+    pub(super) fn next_wake(&self) -> Option<DateTime<Utc>> {
         self.releases.values().map(|(_, due)| *due).min()
     }
 
     /// Forgets everything: the next sighting of every thread is a silent baseline again.
-    pub fn clear(&mut self) {
+    fn clear(&mut self) {
         *self = Self::default();
     }
 
@@ -453,7 +467,8 @@ impl Watcher {
             return None;
         }
         self.releases.remove(id);
-        // The first sighting, archived or snoozed threads, and stopped runs never alert a completion.
+        // A first sighting, an archived or snoozed thread and a stopped run never alert a
+        // completion: what they finished is marked as handled.
         if prior.is_none() || silence.any() {
             self.skip(id, next.completed_at);
         }
@@ -488,13 +503,13 @@ pub struct Toast {
 
 /// The toasts on screen, oldest first.
 #[derive(Default)]
-pub struct Toasts {
+pub(super) struct Toasts {
     next_id: u64,
     items: Vec<Toast>,
 }
 
 impl Toasts {
-    pub fn push(&mut self, alert: Alert) {
+    fn push(&mut self, alert: Alert) {
         self.next_id += 1;
         self.items.push(Toast {
             id: self.next_id,
@@ -505,25 +520,25 @@ impl Toasts {
         }
     }
 
-    pub fn items(&self) -> &[Toast] {
+    fn items(&self) -> &[Toast] {
         &self.items
     }
 
-    pub fn dismiss(&mut self, id: u64) {
+    fn dismiss(&mut self, id: u64) {
         self.items.retain(|t| t.id != id);
     }
 
     /// Opening a thread answers its toasts.
-    pub fn close_thread(&mut self, thread: &ThreadId) {
+    fn close_thread(&mut self, thread: &ThreadId) {
         self.items.retain(|t| &t.alert.thread != thread);
     }
 
     /// Drops the toasts of threads that no longer exist.
-    pub fn retain_threads(&mut self, keep: impl Fn(&ThreadId) -> bool) {
+    fn retain_threads(&mut self, keep: impl Fn(&ThreadId) -> bool) {
         self.items.retain(|t| keep(&t.alert.thread));
     }
 
-    pub fn clear(&mut self) {
+    fn clear(&mut self) {
         self.items.clear();
     }
 }
@@ -553,14 +568,38 @@ impl AppState {
         if !self.notification_settings.enabled() {
             return Vec::new();
         }
-        let listed: Vec<&ThreadShell> = self
-            .threads
-            .values()
-            .filter(|thread| self.is_listed(thread))
-            .collect();
-        let mut alerts = self.watcher.observe(listed, now);
+        let mut listed: Vec<&ThreadShell> = Vec::new();
+        // What the threads without a row of their own wait on, told under their listed ancestor.
+        let mut children: HashMap<ThreadId, ChildRequest> = HashMap::new();
+        for thread in self.threads.values() {
+            if self.is_listed(thread) {
+                listed.push(thread);
+                continue;
+            }
+            let Some(request) = &thread.activity.pending_request else {
+                continue;
+            };
+            if thread.archived {
+                continue;
+            }
+            let ancestor = self.listed_ancestor(&thread.id);
+            if ancestor == thread.id {
+                continue;
+            }
+            let kind = if request.is_question {
+                ChildRequest::Input
+            } else {
+                ChildRequest::Approval
+            };
+            // An approval outranks a question, as in T3.
+            let entry = children.entry(ancestor).or_insert(kind);
+            if kind == ChildRequest::Approval {
+                *entry = kind;
+            }
+        }
+        let mut alerts = self.watcher.observe(listed, &children, now);
         alerts.extend(self.watcher.poll(now));
-        // Unlisted threads left the list above, which also forgot their toasts' sources.
+        // A toast for a thread that is gone has nothing to open.
         let threads = &self.threads;
         self.toasts.retain_threads(|id| threads.contains_key(id));
         alerts

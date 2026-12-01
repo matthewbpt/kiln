@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use chrono::TimeZone;
 
 use super::*;
@@ -74,9 +76,17 @@ fn completed(id: &str, at: i64) -> ThreadShell {
     s
 }
 
+fn observe<'a>(
+    w: &mut Watcher,
+    threads: impl IntoIterator<Item = &'a ThreadShell>,
+    now: DateTime<Utc>,
+) -> Vec<Alert> {
+    w.observe(threads, &HashMap::new(), now)
+}
+
 /// Feeds one thread and returns the reasons alerted.
 fn feed(w: &mut Watcher, shell: &ThreadShell, now: i64) -> Vec<Reason> {
-    w.observe([shell], t(now))
+    observe(w, [shell], t(now))
         .into_iter()
         .map(|a| a.reason)
         .collect()
@@ -97,7 +107,7 @@ fn a_first_sighting_is_a_silent_baseline_whatever_state_it_is_in() {
 fn a_completion_alerts_once_with_the_thread_title() {
     let mut w = Watcher::default();
     feed(&mut w, &working("a"), 0);
-    let alerts = w.observe([&completed("a", 5)], t(6));
+    let alerts = observe(&mut w, [&completed("a", 5)], t(6));
     assert_eq!(
         alerts,
         vec![Alert {
@@ -181,6 +191,26 @@ fn a_request_beats_a_failure_and_a_working_thread_is_not_failed() {
 }
 
 #[test]
+fn a_failure_is_not_hidden_by_background_work_but_a_completion_is_held() {
+    let mut w = Watcher::default();
+    feed(&mut w, &working("a"), 0);
+    let mut held = failed("a", "run-2");
+    held.activity.background_hold = true;
+    assert_eq!(feed(&mut w, &held, 1), [Reason::Failed]);
+}
+
+#[test]
+fn an_idle_thread_is_waiting_not_completed() {
+    // The shell mapper only sets `latest_run_ok` for a completed run; an idle thread after a run
+    // reads as waiting in T3 and never alerts a completion.
+    let mut w = Watcher::default();
+    feed(&mut w, &working("a"), 0);
+    let mut idle = completed("a", 5);
+    idle.activity.latest_run_ok = false;
+    assert!(feed(&mut w, &idle, 6).is_empty());
+}
+
+#[test]
 fn archived_threads_never_alert_and_do_not_replay_when_unarchived() {
     let mut w = Watcher::default();
     feed(&mut w, &working("a"), 0);
@@ -230,14 +260,14 @@ fn a_background_wake_completion_waits_out_the_grace() {
     let mut woke = completed("a", 5);
     woke.activity.background_wake = true;
     let now = t(6);
-    assert!(w.observe([&woke], now).is_empty());
+    assert!(observe(&mut w, [&woke], now).is_empty());
     assert_eq!(w.next_wake(), Some(now + WAKE_GRACE));
     assert!(
         w.poll(now + WAKE_GRACE - Duration::milliseconds(1))
             .is_empty()
     );
     // The same wake seen again does not restart the wait.
-    assert!(w.observe([&woke], now + Duration::seconds(2)).is_empty());
+    assert!(observe(&mut w, [&woke], now + Duration::seconds(2)).is_empty());
     assert_eq!(w.next_wake(), Some(now + WAKE_GRACE));
     let alerts = w.poll(now + WAKE_GRACE);
     assert_eq!(alerts.len(), 1);
@@ -252,11 +282,11 @@ fn a_follow_up_wake_run_cancels_the_waiting_completion() {
     feed(&mut w, &working("a"), 0);
     let mut woke = completed("a", 5);
     woke.activity.background_wake = true;
-    w.observe([&woke], t(6));
+    observe(&mut w, [&woke], t(6));
     // The final wake starts within the grace.
     let mut next = working("a");
     next.activity.background_wake = true;
-    w.observe([&next], t(6) + Duration::seconds(1));
+    observe(&mut w, [&next], t(6) + Duration::seconds(1));
     assert_eq!(w.next_wake(), None);
     assert!(w.poll(t(7)).is_empty());
 }
@@ -272,7 +302,7 @@ fn a_monitor_holding_a_wake_run_open_is_not_a_completion() {
     assert_eq!(w.next_wake(), None);
     // The monitor ends: now it is a completion (after the wake grace).
     woke.activity.monitor_holds_wake = false;
-    w.observe([&woke], t(7));
+    observe(&mut w, [&woke], t(7));
     assert_eq!(w.poll(t(7) + WAKE_GRACE).len(), 1);
 }
 
@@ -290,7 +320,7 @@ fn background_work_holding_a_thread_defers_its_completion() {
 fn threads_that_leave_the_list_are_forgotten_and_return_as_baselines() {
     let mut w = Watcher::default();
     feed(&mut w, &completed("a", 5), 0);
-    assert!(w.observe([], t(1)).is_empty());
+    assert!(observe(&mut w, [], t(1)).is_empty());
     // Back with a completion it has not been told of: a first sighting again, silent.
     assert!(feed(&mut w, &completed("a", 9), 2).is_empty());
     feed(&mut w, &working("a"), 3);
@@ -306,8 +336,9 @@ fn threads_that_leave_the_list_are_forgotten_and_return_as_baselines() {
 #[test]
 fn several_threads_alert_independently_in_one_pass() {
     let mut w = Watcher::default();
-    w.observe([&working("a"), &working("b"), &working("c")], t(0));
-    let alerts = w.observe(
+    observe(&mut w, [&working("a"), &working("b"), &working("c")], t(0));
+    let alerts = observe(
+        &mut w,
         [&completed("a", 5), &asking("b", "r", false), &working("c")],
         t(6),
     );
@@ -330,7 +361,7 @@ fn a_title_change_alone_alerts_nothing_but_the_alert_carries_the_new_title() {
     assert!(feed(&mut w, &renamed, 1).is_empty());
     let mut done = completed("a", 5);
     done.title = "Renamed".into();
-    assert_eq!(w.observe([&done], t(6))[0].body, "Renamed");
+    assert_eq!(observe(&mut w, [&done], t(6))[0].body, "Renamed");
 }
 
 fn settings(mode: NotificationMode, in_app: bool) -> NotificationSettings {
@@ -348,7 +379,7 @@ fn alert(thread: &str, reason: Reason) -> Alert {
 #[test]
 fn presentation_follows_t3s_rules_for_focus_and_the_open_thread() {
     let open = tid("open");
-    let ctx = |focused: bool| Context {
+    let ctx = |focused: bool| Viewer {
         window_focused: focused,
         open_thread: Some(&open),
     };
@@ -386,7 +417,7 @@ fn presentation_follows_t3s_rules_for_focus_and_the_open_thread() {
         }
     );
     // No open thread (new-thread page): every thread is "another".
-    let none = Context {
+    let none = Viewer {
         window_focused: true,
         open_thread: None,
     };
@@ -574,4 +605,46 @@ fn turning_the_in_app_toasts_off_clears_them_and_a_removed_thread_loses_its_toas
     s.push_toast(alert("a", Reason::Approval));
     s.set_notification_settings(settings(NotificationMode::Notifications, false));
     assert!(s.toasts().is_empty());
+}
+
+#[test]
+fn a_parent_hears_what_its_subagent_asks_once_per_stretch() {
+    let mut s = world(vec![working("parent"), working("child")]);
+    let child_of = |mut child: ThreadShell| {
+        child.lineage.subagent = true;
+        child.lineage.parent = Some(tid("parent"));
+        child
+    };
+    s.apply(Update::ThreadUpserted(child_of(working("child"))));
+    s.set_notification_settings(settings(NotificationMode::Notifications, false));
+    s.take_alerts(t(1));
+
+    // The child asks for an approval: the parent alerts (the child has no row of its own).
+    s.apply(Update::ThreadUpserted(child_of(asking(
+        "child", "r1", false,
+    ))));
+    let alerts = s.take_alerts(t(2));
+    assert_eq!(
+        alerts
+            .iter()
+            .map(|a| (a.thread.clone(), a.reason))
+            .collect::<Vec<_>>(),
+        [(tid("parent"), Reason::Approval)]
+    );
+    assert!(s.take_alerts(t(3)).is_empty(), "not again");
+    // A second request from the same child is told apart only by kind (no id): same kind, quiet;
+    // a question after the approval is news.
+    s.apply(Update::ThreadUpserted(child_of(asking(
+        "child", "r2", true,
+    ))));
+    assert_eq!(s.take_alerts(t(4))[0].reason, Reason::Input);
+    // The child's own requests never alert under the child's name.
+    assert!(s.take_alerts(t(5)).is_empty());
+    // Answered; asking again later is news again.
+    s.apply(Update::ThreadUpserted(child_of(working("child"))));
+    s.take_alerts(t(6));
+    s.apply(Update::ThreadUpserted(child_of(asking(
+        "child", "r3", false,
+    ))));
+    assert_eq!(s.take_alerts(t(7))[0].reason, Reason::Approval);
 }

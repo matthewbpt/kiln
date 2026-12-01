@@ -13,8 +13,8 @@ use std::rc::Rc;
 
 use crate::model::notifications::Sound;
 
-/// A system notification: T3 shows the reason as the title and the thread's title as the body,
-/// silently (sound is a separate setting, played through [`Delivery::play`]).
+/// A system notification: T3 shows the reason as the title and the thread's title as the body.
+/// Sound is a separate setting, played through [`Delivery::play`], so a notification carries none.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Desktop {
     pub title: String,

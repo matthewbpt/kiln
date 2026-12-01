@@ -11,7 +11,7 @@ use gpui_kit::component::{IconName, Sizable as _};
 use gpui_kit::*;
 
 use super::Workspace;
-use crate::model::notifications::{Context as Where, Reason, Sound, present};
+use crate::model::notifications::{Reason, Sound, Viewer, present};
 use crate::model::{NotificationMode, NotificationSettings, ThreadId};
 use crate::notify::{Delivery, Desktop};
 use crate::theme::ActiveTokens as _;
@@ -54,7 +54,7 @@ impl Workspace {
             let shown = present(
                 &alert,
                 settings,
-                Where {
+                Viewer {
                     window_focused: self.window_active,
                     open_thread: self.state.selected(),
                 },

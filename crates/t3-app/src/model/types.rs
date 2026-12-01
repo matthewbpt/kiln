@@ -347,8 +347,7 @@ pub struct ThreadActivity {
     pub pending_request_id: Option<String>,
     /// The thread's latest run, so a failure is told from an earlier one.
     pub latest_run_id: Option<String>,
-    /// The latest run ended normally: completed, or the thread is idle after one (not failed,
-    /// stopped or rolled back).
+    /// The latest run completed (not failed, stopped or rolled back; an idle thread is waiting).
     pub latest_run_ok: bool,
     /// The user asked the latest run to stop: its ending is not worth a notification.
     pub stop_requested: bool,
