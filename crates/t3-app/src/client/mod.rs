@@ -26,7 +26,7 @@ use tokio::task::JoinHandle;
 use crate::backend::{Backend, TerminalRequest};
 use crate::model::{
     Catalog, Command, Environment, EnvironmentId, EnvironmentKind, ItemId, ItemKind, LaunchTarget,
-    LinkAccess, Project, ProjectId, Snapshot, ThreadId, ThreadShell, TranscriptItem, Update,
+    LinkAccess, Project, ProjectId, Snapshot, Task, ThreadId, ThreadShell, TranscriptItem, Update,
 };
 use crate::terminal::remote::{RemoteCommand, RemoteLink};
 
@@ -485,6 +485,7 @@ async fn mirror_thread(shared: Arc<Shared>, thread_id: ThreadId, subscription: T
     let mut changes = state.subscribe();
     let mut prev: Option<Vec<TranscriptItem>> = None;
     let mut turns: Option<u64> = None;
+    let mut tasks: Option<Vec<Task>> = None;
     loop {
         let count = state.read().projection.as_ref().map(map::turn_count);
         if let Some(count) = count
@@ -494,6 +495,16 @@ async fn mirror_thread(shared: Arc<Shared>, thread_id: ThreadId, subscription: T
             shared.broadcast(Update::TurnCount {
                 thread_id: thread_id.clone(),
                 count,
+            });
+        }
+        let next_tasks = state.read().projection.as_ref().map(map::tasks);
+        if let Some(next_tasks) = next_tasks
+            && tasks.as_ref() != Some(&next_tasks)
+        {
+            tasks = Some(next_tasks.clone());
+            shared.broadcast(Update::TasksLoaded {
+                thread_id: thread_id.clone(),
+                tasks: next_tasks,
             });
         }
         let next = state.read().projection.as_ref().map(map::transcript);

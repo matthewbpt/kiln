@@ -370,6 +370,38 @@ pub struct ThreadShell {
     pub activity: ThreadActivity,
     /// Linked pull requests and the one the branch has (empty when the thread has none).
     pub pull_requests: ThreadPullRequests,
+    /// Whose child this thread is, if anyone's (wire `lineage` and `delegatedFrom`).
+    pub lineage: Lineage,
+}
+
+/// Where a thread sits relative to others. T3 lists only threads that nobody else drives:
+/// subagents (delegated tasks and provider-native ones), side chats and workflow steps live
+/// inside their parent's view (`isListedThreadLineage`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Lineage {
+    /// The thread this one was forked or spawned from.
+    pub parent: Option<ThreadId>,
+    /// `relationshipToParent == "subagent"`: a task or subagent of `parent`.
+    pub subagent: bool,
+    pub side_chat: bool,
+    pub workflow_step: bool,
+    /// Set when a thread in a linked environment delegated this one.
+    pub delegated_from: Option<DelegatedFrom>,
+}
+
+/// The thread in a linked environment that delegated a task (`delegatedFrom`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DelegatedFrom {
+    pub environment_id: EnvironmentId,
+    pub thread_id: ThreadId,
+    pub title: String,
+}
+
+impl Lineage {
+    /// T3's `isListedThreadLineage`: whether the thread has its own row in thread lists.
+    pub fn is_listed(&self) -> bool {
+        !self.subagent && !self.side_chat && !self.workflow_step
+    }
 }
 
 impl ThreadShell {

@@ -59,6 +59,7 @@ fn thread(id: &str, project: &str) -> ThreadShell {
             ..ThreadActivity::default()
         },
         pull_requests: Default::default(),
+        lineage: Default::default(),
     }
 }
 

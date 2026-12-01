@@ -21,6 +21,7 @@ pub mod pull_requests;
 pub mod question;
 pub mod sidebar;
 pub mod snooze;
+mod tasks;
 mod transcript;
 mod types;
 
@@ -51,6 +52,7 @@ pub use pull_requests::{
     BadgeKind, PullRequestBadge, PullRequestRef, PullRequestState, ThreadPullRequests,
 };
 pub use sidebar::{GroupKey, SidebarGroup, SidebarList, SidebarRow, SidebarShelf};
+pub use tasks::{RemoteTask, Task, TaskStatus};
 pub use transcript::{Transcript, TranscriptChange};
 pub use types::*;
 
@@ -86,6 +88,12 @@ pub enum Update {
     ItemUpserted {
         thread_id: ThreadId,
         item: TranscriptItem,
+    },
+    /// The subagents a thread's projection lists (delegated tasks and native subagents), as of
+    /// now: replaces what was held for the thread.
+    TasksLoaded {
+        thread_id: ThreadId,
+        tasks: Vec<Task>,
     },
     /// The environment's providers and models (its server config changed).
     ProvidersUpdated {
@@ -465,6 +473,8 @@ pub struct AppState {
     projects: Vec<Project>,
     threads: HashMap<ThreadId, ThreadShell>,
     transcripts: HashMap<ThreadId, Transcript>,
+    /// The subagent rows each thread's projection lists (see [`tasks`]).
+    tasks: HashMap<ThreadId, Vec<Task>>,
     selected: Option<ThreadId>,
     /// Groups of the thread list the user closed.
     collapsed: HashSet<GroupKey>,
@@ -649,6 +659,7 @@ impl AppState {
                 self.sync_pending_approval(&thread_id);
                 out.transcript_changes.push((thread_id, change));
             }
+            Update::TasksLoaded { thread_id, tasks } => self.set_tasks(thread_id, tasks),
             Update::ProvidersUpdated {
                 environment_id,
                 catalog,
@@ -737,6 +748,7 @@ impl AppState {
         self.diffs.forget(id);
         self.files.forget_thread(id);
         self.transcripts.remove(id);
+        self.tasks.remove(id);
         self.drafts.remove(id);
         self.composer_overrides.remove(id);
         self.pending_send.remove(id);
@@ -912,10 +924,12 @@ impl AppState {
         if order.is_empty() {
             return;
         }
+        // Inside a task, the list's place is the thread that started it.
         let current = self
             .selected
             .as_ref()
-            .and_then(|id| order.iter().position(|o| o == id));
+            .map(|id| self.listed_ancestor(id))
+            .and_then(|id| order.iter().position(|o| *o == id));
         let ix = match current {
             Some(ix) => ix.saturating_add_signed(delta).min(order.len() - 1),
             None if delta > 0 => 0,
@@ -1260,7 +1274,11 @@ impl AppState {
                 .map(|e| e.label.clone())
                 .unwrap_or_default()
         };
-        let mut threads: Vec<&ThreadShell> = self.threads.values().collect();
+        let mut threads: Vec<&ThreadShell> = self
+            .threads
+            .values()
+            .filter(|thread| self.is_listed(thread))
+            .collect();
         threads.sort_by(|a, b| {
             a.archived
                 .cmp(&b.archived)

@@ -91,6 +91,7 @@ impl Workspace {
             .border_b_1()
             .border_color(tokens.border)
             .window_control_area(WindowControlArea::Drag)
+            .children(self.back_to_parent(&thread.id, &tokens, cx))
             .child(
                 div()
                     .flex()
@@ -134,6 +135,7 @@ impl Workspace {
                         &tokens,
                     )),
             )
+            .children(self.tasks_button(&thread.id, &tokens, cx))
             .child(
                 div()
                     .id("toggle-diff")

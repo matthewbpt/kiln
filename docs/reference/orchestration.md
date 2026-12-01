@@ -151,6 +151,61 @@ There are two kinds of delegated thread (`:610-622`):
   (`app_owned`) can. Their thread id is derived as `thread:delegated-task:<commandId>`
   (`IdAllocator.ts:291-294`).
 
+### 1.4a Where delegated children show (and where they do not)
+
+Verified against t3code (`R` = `packages/contracts/src/orchestrationV2.ts`, `TS` =
+`packages/client-runtime/src/state/threadShell.ts`):
+
+- **A `delegate_task` child is a thread with `lineage.relationshipToParent: "subagent"`**,
+  `lineage.parentThreadId` = the parent and `forkedFrom: {type:"node", nodeId}`
+  (`makeSubagentChildThread`, `packages/provider-core/src/server/subagentProjection.ts:60-90`).
+  Provider-native subagents (Claude's Task tool, Codex agents) go through the same function, so
+  they are also `subagent` threads, told apart only by `creationSource: "provider"` (`R:618`) and
+  the `origin` of their `subagents` row (`provider_native` vs `app_owned`).
+- **Thread lists never show them.** `isListedThreadLineage` (`R:203`) is false for
+  `relationshipToParent === "subagent"`, `sideChat === true` and `workflowStep === true`
+  ("Subagents and side chats live inside their parent's view … never in thread lists",
+  `R:199-202`). The web sidebar filters with it through `isShownUnderParent`
+  (`TS:65-71` → `Sidebar.logic.ts:600-620`, the Working/Settled/pinned groups and delete-fallback
+  at `:1385-1400`), the command palette does too (`CommandPalette.logic.ts:470-480`), as do the
+  mobile list (`threadListV2.ts:386,772`), the background announcer and idle compaction.
+  Nothing else is needed: the shell stream still *sends* these threads
+  (`ShellStream.ts:239-262` may omit idle subagent shells from a trimmed snapshot, which is why the client must not assume every child is present).
+- **Remote delegation is the one exception.** A task a *linked environment* delegated here has
+  `delegatedFrom` set (`R:146`, listed state `isDelegatedAppThread` `R:611`), but its lineage is
+  a plain, listed thread on that machine. `delegatedUnderParentAtom` (`TS:763-790`) hides it from
+  lists **only when the delegating parent's environment is also connected in this client and the
+  parent is not archived**; otherwise it keeps its own row so the work is never out of reach
+  (`TS:57-64`).
+- **Where they are shown instead:** inside the parent. The thread's projection lists
+  `subagents` rows (`OrchestrationV2Subagent`, `R:1038`) and the details panel's lineage section
+  (`ThreadRelationshipsControl.tsx:552-610`) joins them to child threads by `childThreadId`. A
+  subagent thread opens in the right panel by default, in the main view with Cmd/Ctrl-click
+  (`docs/user/subagents.md`, "Side panel vs. main view"; setting "Open subagents and side chats in",
+  `settingsSearch.ts:854`). An open child is represented in the sidebar by its nearest listed
+  ancestor (`resolveListedAncestorThreadRef`, `TS:73-100`) and shows the parent through
+  `lineage.parentThreadId` (`ChatView.tsx:919-929`). Provider-native children are read-only
+  (`R:617`); delegated ones have a composer.
+- **Explicit new threads stay in the list.** `t3_thread_launch` / `create_threads` make plain
+  top-level threads (no lineage; `delegate_task` is the only tool that sets
+  `relationshipToParent: "subagent"`), so they are listed.
+- Differences from the request's description: T3 hides *every* `subagent` thread, including
+  provider-native ones, not just `delegate_task` ones (and side chats / workflow steps too); and
+  T3's own surface for them is the thread-details "Agents/lineage" section plus subagent cards in
+  the transcript and a right-panel tab, not a dedicated sidebar list.
+
+**Our client (UI12).** `crates/t3-app` reads the same wire fields: `ThreadShell.lineage`
+(`parentThreadId`, `relationshipToParent`, `sideChat`, `workflowStep`) and `delegatedFrom`;
+`Lineage::is_listed` is `isListedThreadLineage`, `AppState::is_listed` adds the
+`delegatedUnderParent` rule (parent thread known, in the delegating environment, not archived).
+The sidebar, keyboard navigation and palette use it. The right panel has a Tasks view: rows come
+from the selected thread's `subagents` projection rows (status, model, `remoteChild`, origin),
+plus children found by lineage in the shell list that the projection has not reported yet.
+Clicking a row selects the child thread in the main view; the child's header shows a way back to
+its parent (`task_parent`), and the sidebar highlights the parent's row. Left out: opening a
+`remoteChild` task (its thread lives on another machine; T3 reads it through the relay) and
+Subagent rows without a `childThreadId` (listed, not clickable).
+
 ### 1.5 Run (one user turn) and RunAttempt
 
 `OrchestrationV2Run` (`:822-868`):

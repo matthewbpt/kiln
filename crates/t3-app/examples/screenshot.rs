@@ -5,6 +5,7 @@
 //!       [--dialog] [--wait SECS] [--dark] [--no-embedded-server] [--demo]
 //!       [--terminal SCRIPT] [--palette [QUERY]] [--settings] [--diff]
 //!       [--list-mode merged|byMachine|byProject] [--open-shelves]
+//!       [--tasks] [--select-thread ID]
 //!       [--files] [--open PATH]... [--expand DIR]... [--source] [--tab N]
 //! Env: T3R_HOME (use a temp dir!).
 //! Linux: GPUI cannot render offscreen there, so the example falls back to capturing the live X11
@@ -65,6 +66,7 @@ fn main() {
     let (mut files, mut open_files, mut expand) =
         (false, Vec::<String>::new(), Vec::<String>::new());
     let (mut source, mut tab) = (false, None::<usize>);
+    let (mut tasks, mut select_thread) = (false, None::<String>);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--pair" => options.pair = args.next(),
@@ -74,6 +76,8 @@ fn main() {
             "--dark" => dark = true,
             "--demo" => demo = true,
             "--diff" => diff = true,
+            "--tasks" => tasks = true,
+            "--select-thread" => select_thread = args.next(),
             "--settings" => settings = true,
             "--palette" => palette = Some(args.next().unwrap_or_default()),
             "--terminal" => terminal = args.next(),
@@ -152,6 +156,13 @@ fn main() {
                                     ws.select_thread(&id, window, cx);
                                 }
                             }
+                            if let Some(id) = &select_thread {
+                                ws.select_thread(
+                                    &t3_app::model::ThreadId::new(id.as_str()),
+                                    window,
+                                    cx,
+                                );
+                            }
                             if files {
                                 ws.show_sidebar_panel(t3_app::model::SidebarPanel::Files, cx);
                             }
@@ -172,6 +183,9 @@ fn main() {
                             }
                             if diff {
                                 ws.show_diff(cx);
+                            }
+                            if tasks {
+                                ws.show_tasks(cx);
                             }
                             if let Some(query) = &palette {
                                 ws.show_palette(query, window, cx);

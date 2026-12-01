@@ -51,6 +51,7 @@ fn thread(id: &str, project: &str) -> ThreadShell {
         archived: false,
         activity: ThreadActivity::default(),
         pull_requests: Default::default(),
+        lineage: Default::default(),
     }
 }
 
@@ -826,4 +827,143 @@ fn pinned_projects_lead_the_by_project_list() {
         ["app", "notes", "docs"],
         "pinned ones by name, then the rest"
     );
+}
+
+// ---- tasks and subagents are not in the list --------------------------------------------
+
+/// A thread a parent started with `delegate_task` (or a provider spawned): `subagent` lineage.
+fn task_of(id: &str, project: &str, parent: &str) -> ThreadShell {
+    let mut shell = thread(id, project);
+    shell.lineage = Lineage {
+        parent: Some(ThreadId::new(parent)),
+        subagent: true,
+        ..Default::default()
+    };
+    shell
+}
+
+fn every_row_id(list: &SidebarList<'_>) -> Vec<String> {
+    let mut all = row_ids(&list.pinned);
+    for group in &list.groups {
+        all.extend(row_ids(&group.rows));
+    }
+    for shelf in [&list.working, &list.snoozed, &list.settled] {
+        all.extend(row_ids(&shelf.rows));
+    }
+    all
+}
+
+#[test]
+fn delegated_children_are_in_no_list_mode() {
+    let mut s = world(vec![
+        finished("parent", "app-mac", 1, 5),
+        task_of("child", "app-mac", "parent"),
+    ]);
+    for mode in [
+        SidebarListMode::Merged,
+        SidebarListMode::ByMachine,
+        SidebarListMode::ByProject,
+    ] {
+        s.set_list_mode(mode);
+        assert_eq!(
+            every_row_id(&s.sidebar_list()),
+            ids(&["parent"]),
+            "{mode:?}"
+        );
+    }
+}
+
+#[test]
+fn delegated_children_are_not_in_working_settled_pinned_or_snoozed() {
+    let mut running = task_of("running", "app-mac", "parent");
+    running.session = Some(SessionStatus::Running);
+    running.activity.run_requested_at = Some(t(3));
+    let mut done = task_of("done", "app-mac", "parent");
+    done.activity.settled = true;
+    done.activity.settled_at = Some(t(4));
+    let mut pinned = task_of("pinned", "app-mac", "parent");
+    pinned.activity.pinned_at = Some(t(2));
+    let mut snoozed = task_of("snoozed", "app-mac", "parent");
+    snoozed.activity.snoozed_until = Some(t(10_000));
+    let s = world(vec![
+        finished("parent", "app-mac", 1, 5),
+        running,
+        done,
+        pinned,
+        snoozed,
+    ]);
+    let list = s.sidebar_list_at(t(6));
+    assert_eq!(every_row_id(&list), ids(&["parent"]));
+    assert_eq!(list.working.count, 0);
+    assert_eq!(list.settled.count, 0);
+}
+
+#[test]
+fn keyboard_navigation_skips_delegated_children() {
+    let mut s = world(vec![
+        finished("a", "app-mac", 1, 5),
+        task_of("child", "app-mac", "a"),
+        finished("b", "app-mac", 1, 4),
+    ]);
+    assert_eq!(
+        s.navigation_order(),
+        vec![ThreadId::new("a"), ThreadId::new("b")]
+    );
+    s.select(&ThreadId::new("child"));
+    // From inside a task, "next" moves on from the thread that started it.
+    s.select_next();
+    assert_eq!(s.selected(), Some(&ThreadId::new("b")));
+}
+
+#[test]
+fn side_chats_and_workflow_steps_are_not_listed_either() {
+    let mut chat = thread("chat", "app-mac");
+    chat.lineage.side_chat = true;
+    let mut step = thread("step", "app-mac");
+    step.lineage.workflow_step = true;
+    let s = world(vec![thread("plain", "app-mac"), chat, step]);
+    assert_eq!(every_row_id(&s.sidebar_list()), ids(&["plain"]));
+}
+
+#[test]
+fn a_fork_keeps_its_own_row() {
+    let mut fork = thread("fork", "app-mac");
+    fork.lineage.parent = Some(ThreadId::new("parent"));
+    let s = world(vec![thread("parent", "app-mac"), fork]);
+    assert_eq!(every_row_id(&s.sidebar_list()).len(), 2);
+}
+
+#[test]
+fn a_task_delegated_from_a_known_thread_is_under_it_and_otherwise_listed() {
+    let delegated = |id: &str, project: &str, parent: &str| {
+        let mut shell = thread(id, project);
+        shell.lineage.delegated_from = Some(DelegatedFrom {
+            environment_id: EnvironmentId::new("mac"),
+            thread_id: ThreadId::new(parent),
+            title: "From the Mac".into(),
+        });
+        shell
+    };
+    let s = world(vec![
+        thread("parent", "app-mac"),
+        delegated("under", "notes", "parent"),
+        delegated("orphan", "notes", "elsewhere"),
+    ]);
+    assert_eq!(
+        every_row_id(&s.sidebar_list()).len(),
+        2,
+        "{:?}",
+        every_row_id(&s.sidebar_list())
+    );
+    let listed = every_row_id(&s.sidebar_list());
+    assert!(listed.contains(&"orphan".to_string()));
+    assert!(!listed.contains(&"under".to_string()));
+}
+
+#[test]
+fn archived_children_are_not_counted_as_hidden_archives() {
+    let mut child = task_of("child", "app-mac", "parent");
+    child.archived = true;
+    let s = world(vec![thread("parent", "app-mac"), child]);
+    assert_eq!(s.sidebar_list().archived_hidden, 0);
 }

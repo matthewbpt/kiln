@@ -818,6 +818,8 @@ peer-link session.
   `remoteChild`, `status`, `result`, `completionWake`, and
   `completionDelivery { state: pending|claimed|delivered|acknowledged|disposed, observedByRunId }`.
 
+A delegated child never appears in thread lists (`isListedThreadLineage` is false for `relationshipToParent: "subagent"`); it is shown inside its parent. Details and citations: `orchestration.md` §1.4a.
+
 The child runs with the parent's modes or narrower. A child is itself a thread caller with
 `subagent: true` and may delegate further.
 

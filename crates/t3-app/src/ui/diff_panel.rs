@@ -70,12 +70,12 @@ impl Workspace {
         }
     }
 
-    pub(super) fn render_diff_panel(
-        &mut self,
-        cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement + use<>> {
+    pub(super) fn render_diff_panel(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.diff_open {
             return None;
+        }
+        if self.right_view == super::tasks_panel::RightView::Tasks {
+            return self.render_tasks_panel(cx);
         }
         let tokens = *cx.tokens();
         let thread = self.state.selected()?.clone();
@@ -209,88 +209,131 @@ impl Workspace {
                 .child(Icon::new(icon).small())
         };
         let toggle_thread = thread.clone();
-
-        Some(
+        let working = self.state.active_task_count(&thread);
+        let header = right_panel_header(
+            self.right_tabs(working, &tokens, cx),
             div()
-                .id("diff-panel")
-                .test_support()
                 .flex()
-                .flex_row()
-                .flex_none()
-                .w(self.diff_width)
-                .h_full()
-                .border_l_1()
-                .border_color(tokens.border)
-                .bg(tokens.background)
-                .child(
-                    // Drag handle straddling the left border.
-                    div()
-                        .id("diff-resize")
-                        .flex_none()
-                        .w(px(5.))
-                        .ml(px(-3.))
-                        .h_full()
-                        .cursor_col_resize()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.resizing_diff = true;
-                                cx.stop_propagation();
-                                cx.notify();
-                            }),
-                        ),
-                )
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .gap_2()
+                .child(scope_picker)
                 .child(
                     div()
-                        .flex()
-                        .flex_col()
                         .flex_1()
                         .min_w_0()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_none()
-                                .items_center()
-                                .gap_2()
-                                .h(px(TITLEBAR_HEIGHT))
-                                .px_3()
-                                .border_b_1()
-                                .border_color(tokens.border)
-                                .window_control_area(WindowControlArea::Drag)
-                                .child(div().font_weight(FontWeight::SEMIBOLD).child("Changes"))
-                                .child(scope_picker)
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_xs()
-                                        .text_color(tokens.muted_foreground)
-                                        .child(summary),
-                                )
-                                .child(
-                                    icon_button("diff-collapse-all", IconName::ChevronsUpDown)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.state.diffs_mut().toggle_all(&toggle_thread);
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(icon_button("diff-refresh", IconName::RefreshCw).on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.load_diff();
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(icon_button("diff-close", IconName::Close).on_click(
-                                    cx.listener(|this, _, window, cx| {
-                                        this.toggle_diff(&ToggleDiff, window, cx)
-                                    }),
-                                )),
-                        )
-                        .child(body),
+                        .truncate()
+                        .text_xs()
+                        .text_color(tokens.muted_foreground)
+                        .child(summary),
+                )
+                .child(
+                    icon_button("diff-collapse-all", IconName::ChevronsUpDown).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.state.diffs_mut().toggle_all(&toggle_thread);
+                            cx.notify();
+                        }),
+                    ),
+                )
+                .child(
+                    icon_button("diff-refresh", IconName::RefreshCw).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.load_diff();
+                            cx.notify();
+                        },
+                    )),
+                ),
+            cx,
+        );
+        Some(right_panel_shell(self.diff_width, header, body, cx))
+    }
+}
+
+/// The right panel's title bar: its view switch, what the view puts beside it, and the close
+/// button.
+pub(super) fn right_panel_header(
+    tabs: impl IntoElement,
+    middle: impl IntoElement,
+    cx: &mut Context<Workspace>,
+) -> AnyElement {
+    let tokens = *cx.tokens();
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_2()
+        .h(px(TITLEBAR_HEIGHT))
+        .px_3()
+        .border_b_1()
+        .border_color(tokens.border)
+        .window_control_area(WindowControlArea::Drag)
+        .child(tabs)
+        .child(middle)
+        .child(
+            div()
+                .id("diff-close")
+                .test_support()
+                .cursor_pointer()
+                .p_1()
+                .rounded_md()
+                .text_color(tokens.muted_foreground)
+                .hover(|s| s.bg(tokens.accent))
+                .child(Icon::new(IconName::Close).small())
+                .on_click(
+                    cx.listener(|this, _, window, cx| this.toggle_diff(&ToggleDiff, window, cx)),
                 ),
         )
-    }
+        .into_any_element()
+}
+
+/// The right panel's frame: the drag handle on its left border, the header and the view.
+pub(super) fn right_panel_shell(
+    width: Pixels,
+    header: impl IntoElement,
+    body: impl IntoElement,
+    cx: &mut Context<Workspace>,
+) -> AnyElement {
+    let tokens = *cx.tokens();
+    div()
+        .id("diff-panel")
+        .test_support()
+        .flex()
+        .flex_row()
+        .flex_none()
+        .w(width)
+        .h_full()
+        .border_l_1()
+        .border_color(tokens.border)
+        .bg(tokens.background)
+        .child(
+            // Drag handle straddling the left border.
+            div()
+                .id("diff-resize")
+                .flex_none()
+                .w(px(5.))
+                .ml(px(-3.))
+                .h_full()
+                .cursor_col_resize()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.resizing_diff = true;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .child(header)
+                .child(body),
+        )
+        .into_any_element()
 }
 
 fn centered(child: impl IntoElement, _: &Tokens) -> AnyElement {

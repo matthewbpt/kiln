@@ -180,6 +180,10 @@ impl Backend for DemoBackend {
         let (tx, rx) = async_channel::unbounded();
         let mut inner = self.inner.lock().unwrap();
         let _ = tx.try_send(Update::Snapshot(inner.snapshot.clone()));
+        let _ = tx.try_send(Update::TasksLoaded {
+            thread_id: ThreadId::new("t-sidebar"),
+            tasks: demo_tasks(),
+        });
         inner.subscribers.push(tx);
         rx
     }
@@ -331,6 +335,7 @@ impl Backend for DemoBackend {
                         archived: false,
                         activity: Default::default(),
                         pull_requests: Default::default(),
+                        lineage: Default::default(),
                     }));
                 self.execute(Command::SendMessage {
                     thread_id,
@@ -882,6 +887,7 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
             archived: false,
             activity: ThreadActivity::default(),
             pull_requests: Default::default(),
+            lineage: Default::default(),
         };
 
     let mut sidebar_thread = shell("t-sidebar", "p-t3r", "Port the sidebar to GPUI", 2, &claude);
@@ -963,6 +969,41 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
         &codex,
     );
     remote.branch = Some("chore/tokio-bump".into());
+
+    // Tasks the sidebar thread started: they are not in the thread list, only in its Tasks view.
+    let task_of = |id: &str, parent: &str, title: &str, model: &ModelSelection| {
+        let mut task = shell(id, "p-t3r", title, 4, model);
+        task.lineage = Lineage {
+            parent: Some(ThreadId::new(parent)),
+            subagent: true,
+            ..Default::default()
+        };
+        task
+    };
+    let mut task_layout = task_of(
+        "t-task-layout",
+        "t-sidebar",
+        "Audit the sidebar row layout",
+        &codex,
+    );
+    task_layout.session = Some(SessionStatus::Running);
+    let mut task_tests = task_of(
+        "t-task-tests",
+        "t-sidebar",
+        "Write the thread list tests",
+        &ModelSelection::new(ProviderKind::ClaudeAgent, "claude-sonnet-5-5"),
+    );
+    task_tests.activity.run_completed_at = Some(mins(6));
+    let mut task_composer = task_of("t-task-composer", "t-sidebar", "Port the composer", &codex);
+    task_composer.session = Some(SessionStatus::Error);
+    task_composer.last_error = Some("Provider exited with status 1".into());
+    let mut task_nested = task_of(
+        "t-task-nested",
+        "t-task-layout",
+        "Measure row heights at 3 widths",
+        &codex,
+    );
+    task_nested.session = Some(SessionStatus::Running);
 
     let item = |id: &str, kind: ItemKind| TranscriptItem {
         id: ItemId::new(id),
@@ -1223,6 +1264,10 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
             long,
             relay,
             remote,
+            task_layout,
+            task_tests,
+            task_composer,
+            task_nested,
         ],
         transcripts: vec![
             (ThreadId::new("t-sidebar"), sidebar_items),
@@ -1232,6 +1277,43 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
         ],
         catalogs: vec![(EnvironmentId::new("env-local"), demo_catalog())],
     }
+}
+
+/// The subagent rows the sidebar thread's projection would list besides its delegated tasks: a
+/// native subagent (no thread of its own) and a task a linked machine runs.
+pub fn demo_tasks() -> Vec<Task> {
+    vec![
+        Task {
+            id: "native-explore".into(),
+            title: "Explore: who calls the sidebar builder".into(),
+            child: None,
+            provider: Some(ProviderKind::ClaudeAgent),
+            model: Some("claude-opus-5-5".into()),
+            status: TaskStatus::Done,
+            native: true,
+            machine: None,
+            remote: None,
+            started_at: Some(Utc::now() - chrono::Duration::minutes(9)),
+            summary: Some("Three call sites, all in ui/sidebar.rs".into()),
+        },
+        Task {
+            id: "remote-bench".into(),
+            title: "Run the benchmarks on the devbox".into(),
+            child: None,
+            provider: Some(ProviderKind::Codex),
+            model: Some("gpt-5.5-codex".into()),
+            status: TaskStatus::Working,
+            native: false,
+            machine: None,
+            remote: Some(RemoteTask {
+                environment_id: "env-devbox".into(),
+                thread_id: "far-bench".into(),
+                label: None,
+            }),
+            started_at: Some(Utc::now() - chrono::Duration::minutes(2)),
+            summary: None,
+        },
+    ]
 }
 
 /// A server-style provider list: Claude with effort + fast mode, Codex, and a broken instance.
@@ -1338,7 +1420,7 @@ mod tests {
         let rt = rt();
         let backend = DemoBackend::new(rt.handle().clone());
         let rx = backend.subscribe();
-        assert!(matches!(rx.try_recv(), Ok(Update::Snapshot(s)) if s.threads.len() == 10));
+        assert!(matches!(rx.try_recv(), Ok(Update::Snapshot(s)) if s.threads.len() == 14));
     }
 
     #[test]

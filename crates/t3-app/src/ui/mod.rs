@@ -19,6 +19,7 @@ mod pull_requests;
 mod question_card;
 mod settings;
 mod sidebar;
+mod tasks_panel;
 mod terminal_dock;
 pub mod terminal_pane;
 mod thread_view;
@@ -140,6 +141,8 @@ pub struct Workspace {
     resizing_terminal: bool,
     resizing_diff: bool,
     diff_open: bool,
+    /// What the open right panel shows.
+    right_view: tasks_panel::RightView,
     diff_width: Pixels,
     diff_rows: diff_panel::DiffRows,
     diff_scroll: UniformListScrollHandle,
@@ -272,6 +275,7 @@ impl Workspace {
             resizing_terminal: false,
             resizing_diff: false,
             diff_open: false,
+            right_view: Default::default(),
             diff_width: diff_panel::default_width(),
             diff_rows: Default::default(),
             diff_scroll: UniformListScrollHandle::new(),
