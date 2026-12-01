@@ -130,8 +130,8 @@ fn streamed_changes_become_item_upserts() {
     let prev = items();
     let mut next = prev.clone();
     // The last item changes in place and a new one is appended.
-    if let ItemKind::AssistantMessage { markdown, .. } | ItemKind::UserMessage { text: markdown } =
-        &mut next.last_mut().unwrap().kind
+    if let ItemKind::AssistantMessage { markdown, .. }
+    | ItemKind::UserMessage { text: markdown, .. } = &mut next.last_mut().unwrap().kind
     {
         markdown.push_str(" more");
     } else if let ItemKind::ToolCall { detail, .. } = &mut next.last_mut().unwrap().kind {
@@ -140,7 +140,10 @@ fn streamed_changes_become_item_upserts() {
     next.push(TranscriptItem {
         id: ItemId::new("new"),
         created_at: Utc.timestamp_opt(1_800_000_000, 0).unwrap(),
-        kind: ItemKind::UserMessage { text: "hi".into() },
+        kind: ItemKind::UserMessage {
+            text: "hi".into(),
+            attachments: Vec::new(),
+        },
     });
     let updates = transcript_updates(&tid(), Some(&prev), &next);
     let upserted: Vec<_> = updates

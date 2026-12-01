@@ -132,6 +132,7 @@ mod tests {
                     created_at: Utc.timestamp_opt(1_790_000_000, 0).unwrap(),
                     kind: ItemKind::UserMessage {
                         text: "fix the build".into(),
+                        attachments: Vec::new(),
                     },
                 }],
             )],

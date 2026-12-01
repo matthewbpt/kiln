@@ -730,6 +730,36 @@ impl ClientBackend {
         });
     }
 
+    /// Fetches an image a message carries, for its thumbnail.
+    fn load_attachment(&self, thread_id: ThreadId, attachment: crate::model::MessageAttachment) {
+        let shared = self.shared.clone();
+        let client = shared.environment_of(&thread_id);
+        self.shared.handle.spawn(async move {
+            let result = match client {
+                None => Err("The environment is not available.".to_owned()),
+                Some(client) => {
+                    let wire = t3_protocol::orchestration::ChatAttachment {
+                        kind: "image".into(),
+                        id: wire_ids::ChatAttachmentId::new(attachment.id.as_str()),
+                        name: attachment.name.clone(),
+                        mime_type: attachment.mime_type.clone(),
+                        size_bytes: attachment.size_bytes,
+                        source: None,
+                    };
+                    client
+                        .fetch_attachment(&wire)
+                        .await
+                        .map(Arc::<[u8]>::from)
+                        .map_err(|error| error.to_string())
+                }
+            };
+            shared.broadcast(Update::AttachmentLoaded {
+                attachment_id: attachment.id,
+                result,
+            });
+        });
+    }
+
     /// Reads the archived threads of an environment (the archived browser).
     fn load_archived(&self, environment_id: EnvironmentId) {
         let shared = self.shared.clone();
@@ -959,10 +989,16 @@ async fn refresh_links(shared: &Arc<Shared>, client: Option<Arc<EnvironmentClien
 /// `orchestration.launchThread` for a draft's first send; with no project, into the machine's
 /// "No project" project (`projects.ensureScratch` makes it on first use).
 async fn launch(client: Option<Arc<EnvironmentClient>>, command: &Command) -> Result<(), String> {
-    let Command::LaunchThread { target, .. } = command else {
+    let Command::LaunchThread {
+        target,
+        attachments,
+        ..
+    } = command
+    else {
         return Ok(());
     };
     let client = client.ok_or("The environment is not available.")?;
+    let uploaded = upload_all(&client, attachments).await?;
     let project_id = match target {
         LaunchTarget::Project(project) => project.clone(),
         LaunchTarget::NoProject => {
@@ -974,19 +1010,52 @@ async fn launch(client: Option<Arc<EnvironmentClient>>, command: &Command) -> Re
             ProjectId::new(id.ok_or("This server did not say where to put the thread.")?)
         }
     };
-    let payload =
-        map::launch_input(command, &project_id).ok_or("The thread could not be described.")?;
-    client
+    let payload = map::launch_input(command, &project_id, &uploaded)
+        .ok_or("The thread could not be described.")?;
+    let launched = client
         .call("orchestration.launchThread", payload)
         .await
         .map(|_| ())
-        .map_err(|error| map::project_error(&error))
+        .map_err(|error| map::project_error(&error));
+    if launched.is_err() {
+        discard_all(&client, &uploaded).await;
+    }
+    launched
+}
+
+/// Puts a message's files on the server before the message is sent. All or nothing: when one
+/// fails the ones already up are dropped again and the message is not sent.
+async fn upload_all(
+    client: &EnvironmentClient,
+    attachments: &[t3_client::attachments::OutgoingAttachment],
+) -> Result<Vec<t3_protocol::orchestration::ChatAttachment>, String> {
+    let mut uploaded = Vec::new();
+    for attachment in attachments {
+        match client.upload_attachment(attachment).await {
+            Ok(done) => uploaded.push(done),
+            Err(error) => {
+                discard_all(client, &uploaded).await;
+                return Err(format!("Could not upload {}: {error}", attachment.name));
+            }
+        }
+    }
+    Ok(uploaded)
+}
+
+async fn discard_all(
+    client: &EnvironmentClient,
+    uploaded: &[t3_protocol::orchestration::ChatAttachment],
+) {
+    for attachment in uploaded {
+        client.discard_attachment(attachment).await;
+    }
 }
 
 /// Maps one thread command to protocol commands and dispatches them in order.
 async fn run_command(shared: &Arc<Shared>, command: Command) {
     let thread_id = match &command {
         Command::SendMessage { thread_id, .. }
+        | Command::LoadAttachment { thread_id, .. }
         | Command::Stop { thread_id }
         | Command::RespondToApproval { thread_id, .. }
         | Command::RespondToQuestion { thread_id, .. }
@@ -1053,7 +1122,22 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
     let mut outgoing = Vec::new();
     outgoing.extend(map::runtime_mode_update(&command, &facts));
     outgoing.extend(map::dispatch_command(&command, &facts));
-    for wire_command in outgoing {
+    let mut uploaded = Vec::new();
+    if let Command::SendMessage { attachments, .. } = &command
+        && !attachments.is_empty()
+    {
+        match upload_all(&client, attachments).await {
+            Ok(done) => uploaded = done,
+            Err(error) => {
+                shared.report_failure(&thread_id, "Could not send", error);
+                return;
+            }
+        }
+    }
+    for mut wire_command in outgoing {
+        if let t3_protocol::orchestration::Command::MessageDispatch(message) = &mut wire_command {
+            message.attachments = std::mem::take(&mut uploaded);
+        }
         if let Err(error) = client.dispatch(&wire_command).await {
             // Reading a thread is bookkeeping: a refusal is nothing to tell the user.
             if matches!(command, Command::VisitThread { .. }) {
@@ -1147,6 +1231,10 @@ impl Backend for ClientBackend {
                 path,
             } => self.read_file(environment_id, cwd, path),
             launch @ Command::LaunchThread { .. } => self.launch_thread(launch),
+            Command::LoadAttachment {
+                thread_id,
+                attachment,
+            } => self.load_attachment(thread_id, attachment),
             command @ (Command::RenameProject { .. }
             | Command::SetProjectArchived { .. }
             | Command::SetProjectPinned { .. }

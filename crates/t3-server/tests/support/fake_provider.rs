@@ -20,6 +20,7 @@ pub struct TurnCtx {
     pub provider_turn_id: String,
     pub native_thread_id: String,
     pub text: String,
+    pub attachments: Vec<TurnAttachment>,
     pub cwd: PathBuf,
 }
 
@@ -235,6 +236,7 @@ impl ProviderSession for FakeSession {
             provider_turn_id: input.provider_turn_id.clone(),
             native_thread_id: self.native.clone(),
             text: input.message.text.clone(),
+            attachments: input.message.attachments.clone(),
             cwd: self.cwd.clone(),
         };
         let script = {

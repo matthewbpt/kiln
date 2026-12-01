@@ -355,6 +355,7 @@ async fn steering_joins_the_running_turn() {
             message: TurnMessage {
                 message_id: "msg-2".into(),
                 text: prompts[1].clone(),
+                ..Default::default()
             },
         })
         .await
@@ -594,6 +595,7 @@ async fn cancelling_an_approval_during_a_steer_ends_the_turn_interrupted() {
             message: TurnMessage {
                 message_id: "msg-2".into(),
                 text: prompts[1].clone(),
+                ..Default::default()
             },
         })
         .await
@@ -648,5 +650,78 @@ async fn a_failing_terminal_reason_fails_a_success_result() {
         failure.message,
         "Claude stopped: the prompt exceeds the model's context window. Run /compact or start a new thread."
     );
+    session.close().await;
+}
+
+/// `simple` with its one expected prompt replaced, so the replay checks the exact stdin frame.
+fn replay_expecting(content: serde_json::Value) -> t3_providers::claude::replay::ClaudeReplay {
+    let path = format!(
+        "{}/tests/fixtures/claude/simple.ndjson",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let text = std::fs::read_to_string(path).unwrap();
+    let lines: Vec<String> = text
+        .lines()
+        .map(|line| {
+            let mut entry: serde_json::Value = serde_json::from_str(line).unwrap();
+            if entry["label"] == "prompt.offer:1" {
+                entry["frame"]["message"]["message"]["content"] = content.clone();
+            }
+            entry.to_string()
+        })
+        .collect();
+    t3_providers::claude::replay::ClaudeReplay::parse(&lines.join("\n"), WORKSPACE).unwrap()
+}
+
+const PNG_1X1: &[u8] = &[
+    0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, b'I', b'H', b'D', b'R',
+];
+
+#[tokio::test]
+async fn a_message_with_attachments_reaches_claude_as_image_blocks_and_saved_paths() {
+    use base64::Engine as _;
+    use t3_providers::provider::{TurnAttachment, TurnInput};
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("shot.png");
+    let notes = dir.path().join("notes.txt");
+    std::fs::write(&image, PNG_1X1).unwrap();
+    std::fs::write(&notes, "hello").unwrap();
+    let replay = replay_expecting(json!([
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png",
+            "data": base64::engine::general_purpose::STANDARD.encode(PNG_1X1)}},
+        {"type": "text", "text": format!(
+            "what is this?\n\n[Attached image \"shot.png\" is saved at: {}]\n\n[Attached file \"notes.txt\" is saved at: {}]",
+            image.display(), notes.display())},
+    ]));
+    let (session, mut events) = open(&replay, RuntimeMode::FullAccess).await;
+
+    session
+        .start_turn(TurnInput {
+            provider_turn_id: "turn-1".into(),
+            message: TurnMessage {
+                message_id: "msg-1".into(),
+                text: "what is this?".into(),
+                attachments: vec![
+                    TurnAttachment {
+                        kind: "image".into(),
+                        id: "t-1".into(),
+                        name: "shot.png".into(),
+                        mime_type: "image/png".into(),
+                        path: image,
+                    },
+                    TurnAttachment {
+                        kind: "file".into(),
+                        id: "t-2".into(),
+                        name: "notes.txt".into(),
+                        mime_type: "text/plain".into(),
+                        path: notes,
+                    },
+                ],
+            },
+        })
+        .await
+        .unwrap();
+    collect_turn(&mut events).await;
+    replay.script.finished().await.unwrap();
     session.close().await;
 }

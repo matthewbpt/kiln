@@ -119,6 +119,8 @@ pub struct BranchSearch {
 /// The new-thread page's state.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NewThreadDraft {
+    /// Images and files waiting to go with the first message.
+    pub attachments: super::ComposerAttachments,
     pub environment_id: EnvironmentId,
     /// `None`: no project.
     pub project_id: Option<ProjectId>,
@@ -530,6 +532,7 @@ impl AppState {
         let base_branch =
             project.and_then(|p| self.last_base_branch.get(&project_group_key(p)).cloned());
         self.new_draft = Some(NewThreadDraft {
+            attachments: Default::default(),
             environment_id,
             project_id,
             text: String::new(),
@@ -576,7 +579,8 @@ impl AppState {
         let Some(mut draft) = self.new_draft.take() else {
             return;
         };
-        if draft.text.trim().is_empty() && draft.launching.is_none() {
+        if draft.text.trim().is_empty() && draft.attachments.is_empty() && draft.launching.is_none()
+        {
             return;
         }
         // Answers that arrive while it is set aside are dropped, so nothing may stay awaited; the
@@ -1061,7 +1065,7 @@ impl AppState {
     pub(super) fn draft_can_send(&self) -> bool {
         self.new_draft.as_ref().is_some_and(|d| {
             d.launching.is_none()
-                && !d.text.trim().is_empty()
+                && (!d.text.trim().is_empty() || !d.attachments.is_empty())
                 && self.draft_workspace_plan().is_some()
         })
     }
@@ -1077,6 +1081,8 @@ impl AppState {
         let thread_id = ThreadId::new(uuid::Uuid::new_v4().to_string());
         draft.launching = Some(thread_id.clone());
         draft.error = None;
+        // Kept until the server has the thread: a refused launch leaves the draft to resend.
+        let attachments = draft.attachments.outgoing();
         let command = Command::LaunchThread {
             thread_id,
             message_id: ItemId::new(uuid::Uuid::new_v4().to_string()),
@@ -1089,6 +1095,7 @@ impl AppState {
             model: draft.model.clone(),
             runtime_mode: draft.runtime_mode,
             workspace,
+            attachments,
         };
         Some(command)
     }

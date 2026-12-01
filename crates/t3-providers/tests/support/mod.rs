@@ -77,6 +77,7 @@ pub fn turn(turn_id: &str, message_id: &str, text: &str) -> TurnInput {
         message: TurnMessage {
             message_id: message_id.into(),
             text: text.into(),
+            ..Default::default()
         },
     }
 }

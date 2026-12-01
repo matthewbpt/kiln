@@ -7,6 +7,7 @@
 //! to the backend. Nothing in here touches GPUI, so it is unit-tested directly.
 
 pub mod archived;
+pub mod attachments;
 pub mod catalog;
 pub mod checkpoints;
 pub mod diff;
@@ -15,6 +16,7 @@ pub mod files;
 pub mod links;
 pub mod manage;
 pub mod network;
+pub mod notifications;
 pub mod palette;
 pub mod prefs;
 pub mod projects;
@@ -34,6 +36,7 @@ use std::collections::{HashMap, HashSet};
 use chrono::{DateTime, Utc};
 
 pub use archived::{ArchivedSnapshot, ArchivedView};
+pub use attachments::{ComposerAttachment, ComposerAttachments, ComposerTarget, Preview};
 pub use catalog::Catalog;
 pub use checkpoints::{PendingRevert, RevertPoint, ThreadCheckpoints};
 pub use draft::{
@@ -48,6 +51,7 @@ pub use files::{
 pub use links::{LinkAccess, LinkStatus, LinkedEnvironment};
 pub use manage::{Confirmation, ConfirmedAction};
 pub use network::{CreatedPairing, NetworkAccess};
+pub use notifications::{Alert, NotificationMode, NotificationSettings};
 pub use prefs::{Confirmations, Preferences, SidebarListMode, ThemePreference};
 pub use projects::AddProject;
 pub use pull_requests::{
@@ -179,6 +183,12 @@ pub enum Update {
         environment_id: EnvironmentId,
         result: Result<ArchivedSnapshot, String>,
     },
+    /// An image's bytes (`assets.createUrl` then the signed GET), answering a
+    /// [`Command::LoadAttachment`].
+    AttachmentLoaded {
+        attachment_id: String,
+        result: Result<std::sync::Arc<[u8]>, String>,
+    },
     /// A [`Command::LaunchThread`] the server refused (or could not be asked): the thread was
     /// never created.
     LaunchFailed {
@@ -197,6 +207,14 @@ pub enum Command {
         text: String,
         model: ModelSelection,
         runtime_mode: RuntimeMode,
+        /// Uploaded before the message is sent.
+        attachments: Vec<t3_client::attachments::OutgoingAttachment>,
+    },
+    /// Fetch an image a message carries, for its thumbnail; answered by
+    /// [`Update::AttachmentLoaded`].
+    LoadAttachment {
+        thread_id: ThreadId,
+        attachment: MessageAttachment,
     },
     Stop {
         thread_id: ThreadId,
@@ -340,6 +358,7 @@ pub enum Command {
         model: ModelSelection,
         runtime_mode: RuntimeMode,
         workspace: WorkspacePlan,
+        attachments: Vec<t3_client::attachments::OutgoingAttachment>,
     },
     /// List a project's git refs (`vcs.listRefs`); answered by [`Update::RefsLoaded`].
     LoadRefs {
@@ -499,10 +518,20 @@ pub struct AppState {
     working_holds: HashMap<ThreadId, sidebar::WorkingHold>,
     /// Which thread actions ask first.
     confirmations: Confirmations,
+    /// Which alerts are watched for and how they are shown (see [`notifications`]).
+    notification_settings: notifications::NotificationSettings,
+    watcher: notifications::Watcher,
+    toasts: notifications::Toasts,
     /// The thread whose opening the server has been told about.
     visit_opened: Option<ThreadId>,
     expanded_items: HashSet<ItemId>,
     drafts: HashMap<ThreadId, String>,
+    /// The files waiting in each thread's composer.
+    composer_attachments: HashMap<ThreadId, ComposerAttachments>,
+    /// Thumbnails of the images messages carry, by attachment id.
+    previews: HashMap<String, Preview>,
+    /// Fetches the model wants made; the view hands them to the backend.
+    pending_loads: Vec<Command>,
     composer_overrides: HashMap<ThreadId, (ModelSelection, RuntimeMode)>,
     /// Threads with a send in flight that the backend hasn't reported on yet.
     pending_send: HashSet<ThreadId>,
@@ -662,6 +691,9 @@ impl AppState {
                 }
             }
             Update::TranscriptLoaded { thread_id, items } => {
+                for item in &items {
+                    self.want_previews(&thread_id, &item.kind);
+                }
                 self.transcripts
                     .insert(thread_id.clone(), Transcript::new(items));
                 self.sync_pending_approval(&thread_id);
@@ -669,15 +701,31 @@ impl AppState {
                     .push((thread_id, TranscriptChange::Reset));
             }
             Update::ItemUpserted { thread_id, item } => {
-                let change = self
-                    .transcripts
-                    .entry(thread_id.clone())
-                    .or_default()
-                    .upsert(item);
+                let transcript = self.transcripts.entry(thread_id.clone()).or_default();
+                let change = transcript.upsert(item);
+                // After the upsert: it keeps the bytes a message sent from here already has.
+                let (TranscriptChange::Inserted(ix) | TranscriptChange::Updated(ix)) = change
+                else {
+                    unreachable!("an upsert inserts or updates")
+                };
+                let kind = transcript.items()[ix].kind.clone();
+                self.want_previews(&thread_id, &kind);
                 self.sync_pending_approval(&thread_id);
                 out.transcript_changes.push((thread_id, change));
             }
             Update::TasksLoaded { thread_id, tasks } => self.set_tasks(thread_id, tasks),
+            Update::AttachmentLoaded {
+                attachment_id,
+                result,
+            } => {
+                self.previews.insert(
+                    attachment_id,
+                    match result {
+                        Ok(bytes) => Preview::Ready(bytes),
+                        Err(error) => Preview::Failed(error),
+                    },
+                );
+            }
             Update::ProvidersUpdated {
                 environment_id,
                 catalog,
@@ -998,6 +1046,115 @@ impl AppState {
         }
     }
 
+    // ---- composer attachments (see `attachments`) ---------------------------------------
+
+    /// The files waiting in the open composer (a thread's, or the new-thread page's).
+    pub fn composer_attachments(&self) -> &[ComposerAttachment] {
+        if let Some(draft) = &self.new_draft {
+            return draft.attachments.items();
+        }
+        self.selected
+            .as_ref()
+            .and_then(|id| self.composer_attachments.get(id))
+            .map_or(&[], ComposerAttachments::items)
+    }
+
+    /// The composer that is open now.
+    pub fn composer_target(&self) -> ComposerTarget {
+        if self.new_draft.is_some() {
+            ComposerTarget::Draft
+        } else {
+            self.selected
+                .clone()
+                .map_or(ComposerTarget::Nothing, ComposerTarget::Thread)
+        }
+    }
+
+    fn attachments_of(&mut self, target: &ComposerTarget) -> Option<&mut ComposerAttachments> {
+        match target {
+            ComposerTarget::Draft => self.new_draft.as_mut().map(|d| &mut d.attachments),
+            ComposerTarget::Thread(id) if self.threads.contains_key(id) => {
+                Some(self.composer_attachments.entry(id.clone()).or_default())
+            }
+            _ => None,
+        }
+    }
+
+    /// Adds a pasted, dropped or picked file to the open composer; `Err` says why it cannot be
+    /// sent.
+    pub fn add_composer_attachment(
+        &mut self,
+        name: &str,
+        mime_type: &str,
+        bytes: std::sync::Arc<[u8]>,
+    ) -> Result<(), String> {
+        let target = self.composer_target();
+        self.add_composer_attachment_to(&target, name, mime_type, bytes)
+    }
+
+    /// Adds a file to the composer it was meant for, which may no longer be the open one. `Err`
+    /// also when that composer is gone (its thread deleted, its draft closed).
+    pub fn add_composer_attachment_to(
+        &mut self,
+        target: &ComposerTarget,
+        name: &str,
+        mime_type: &str,
+        bytes: std::sync::Arc<[u8]>,
+    ) -> Result<(), String> {
+        let attachments = self
+            .attachments_of(target)
+            .ok_or_else(|| format!("'{name}' was not attached: that message is no longer open."))?;
+        attachments.add(name, mime_type, bytes).map(|_| ())
+    }
+
+    pub fn remove_composer_attachment(&mut self, id: u64) {
+        let target = self.composer_target();
+        if let Some(attachments) = self.attachments_of(&target) {
+            attachments.remove(id);
+        }
+    }
+
+    /// The bytes to draw an attachment's thumbnail from, if this computer has them.
+    pub fn attachment_preview(
+        &self,
+        attachment: &MessageAttachment,
+    ) -> Option<std::sync::Arc<[u8]>> {
+        attachment
+            .local
+            .clone()
+            .or_else(|| match self.previews.get(&attachment.id) {
+                Some(Preview::Ready(bytes)) => Some(bytes.clone()),
+                _ => None,
+            })
+    }
+
+    /// Whether fetching an attachment's bytes failed (the thumbnail shows a placeholder).
+    pub fn attachment_failed(&self, attachment: &MessageAttachment) -> bool {
+        matches!(self.previews.get(&attachment.id), Some(Preview::Failed(_)))
+    }
+
+    /// The thumbnails messages need that are not here yet. Each is asked for once.
+    pub fn take_attachment_loads(&mut self) -> Vec<Command> {
+        std::mem::take(&mut self.pending_loads)
+    }
+
+    fn want_previews(&mut self, thread_id: &ThreadId, kind: &ItemKind) {
+        let ItemKind::UserMessage { attachments, .. } = kind else {
+            return;
+        };
+        for attachment in attachments.iter().filter(|a| a.needs_fetch()) {
+            if self.previews.contains_key(&attachment.id) {
+                continue;
+            }
+            self.previews
+                .insert(attachment.id.clone(), Preview::Loading);
+            self.pending_loads.push(Command::LoadAttachment {
+                thread_id: thread_id.clone(),
+                attachment: attachment.clone(),
+            });
+        }
+    }
+
     fn composer_selection(&self, id: &ThreadId) -> Option<(ModelSelection, RuntimeMode)> {
         self.composer_overrides.get(id).cloned().or_else(|| {
             self.threads
@@ -1153,7 +1310,8 @@ impl AppState {
             ComposerAction::Stop
         } else {
             ComposerAction::Send {
-                enabled: self.selected.is_some() && !self.draft().trim().is_empty(),
+                enabled: self.selected.is_some()
+                    && (!self.draft().trim().is_empty() || !self.composer_attachments().is_empty()),
             }
         }
     }
@@ -1172,6 +1330,11 @@ impl AppState {
         let (model, runtime_mode) = self.composer_selection(&thread_id)?;
         let text = self.draft().trim().to_string();
         let message_id = ItemId::new(uuid::Uuid::new_v4().to_string());
+        let (attachments, shown) = self
+            .composer_attachments
+            .remove(&thread_id)
+            .map(|mut a| a.take())
+            .unwrap_or_default();
 
         self.drafts.remove(&thread_id);
         self.transcripts
@@ -1180,7 +1343,10 @@ impl AppState {
             .upsert(TranscriptItem {
                 id: message_id.clone(),
                 created_at: now,
-                kind: ItemKind::UserMessage { text: text.clone() },
+                kind: ItemKind::UserMessage {
+                    text: text.clone(),
+                    attachments: shown,
+                },
             });
         if let Some(shell) = self.threads.get_mut(&thread_id) {
             shell.updated_at = now;
@@ -1192,6 +1358,7 @@ impl AppState {
             text,
             model,
             runtime_mode,
+            attachments,
         })
     }
 
@@ -1413,7 +1580,7 @@ impl AppState {
             return;
         };
         let text = match self.transcript(thread).get(message).map(|i| &i.kind) {
-            Some(ItemKind::UserMessage { text }) => text.clone(),
+            Some(ItemKind::UserMessage { text, .. }) => text.clone(),
             _ => return,
         };
         let can_restore_files = self

@@ -373,6 +373,112 @@ fn tab_and_shift_tab_reach_the_shell_and_keep_focus_in_the_terminal(cx: &mut Tes
     }
 }
 
+/// On Linux the app's shortcut modifier is Ctrl, the shell's too. While the terminal has focus
+/// every plain ctrl-<letter> the app binds must reach the PTY (ctrl-d is EOF, ctrl-w deletes a
+/// word, …), and the app shortcuts stay reachable as ctrl-shift-<letter>. The Linux table is
+/// bound on top of the host's here, so this runs on a Mac.
+#[gpui_kit::test]
+fn linux_terminal_gets_ctrl_chords_and_app_shortcuts_move_to_ctrl_shift(cx: &mut TestAppContext) {
+    use t3_app::ui::Platform;
+    cx.executor().allow_parking();
+    let (window, workspace, _) = open(cx);
+    cx.update(|cx| t3_app::ui::bind_keys_for(Platform::Linux, cx));
+    let step = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+        cx.update_window(window.into(), |_, window, cx| f(window, cx))
+            .unwrap();
+    };
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        workspace.update(cx, |ws, _| {
+            ws.set_terminal_command(
+                "sh",
+                vec![
+                    "-c".into(),
+                    "stty raw -echo; echo ready; \
+                     while true; do echo got:$(dd bs=1 count=1 2>/dev/null | od -An -tx1); done"
+                        .into(),
+                ],
+            );
+        });
+        window.press("secondary-j", cx);
+        window.render_frame(cx);
+    });
+    assert!(
+        wait_until(cx, |cx| screen(cx, &workspace).contains("ready")),
+        "{:?}",
+        screen(cx, &workspace)
+    );
+    let focus_terminal = |cx: &mut TestAppContext| {
+        step(cx, &|window, cx| {
+            let pane = workspace.read(cx).active_terminal().unwrap();
+            let handle = pane.read(cx).focus_handle().clone();
+            handle.focus(window, cx);
+            window.render_frame(cx);
+        });
+    };
+    focus_terminal(cx);
+    let got = |cx: &mut TestAppContext| -> Vec<String> {
+        screen(cx, &workspace)
+            .lines()
+            .filter_map(|l| l.split_once("got:").map(|(_, b)| b.trim().to_string()))
+            .collect()
+    };
+
+    let mut expected: Vec<&str> = Vec::new();
+    for (key, byte) in [
+        ("ctrl-d", "04"),
+        ("ctrl-w", "17"),
+        ("ctrl-k", "0b"),
+        ("ctrl-n", "0e"),
+        ("ctrl-f", "06"),
+        ("ctrl-j", "0a"),
+        ("ctrl-q", "11"),
+    ] {
+        step(cx, &|window, cx| {
+            window.press(key, cx);
+            window.render_frame(cx);
+        });
+        expected.push(byte);
+        assert!(
+            wait_until(cx, |cx| got(cx).len() >= expected.len()),
+            "{key} should reach the shell as {byte}: {:?}",
+            screen(cx, &workspace)
+        );
+        assert_eq!(got(cx), expected, "{key} bytes");
+        // …and the app did not act on it.
+        assert!(workspace.read_with(cx, |ws, _| ws.terminal_open()), "{key}");
+        assert!(!workspace.read_with(cx, |ws, _| ws.palette_open()), "{key}");
+        assert!(
+            !workspace.read_with(cx, |ws, _| ws.right_panel_open()),
+            "{key}"
+        );
+    }
+
+    // The app shortcuts, as ctrl-shift-<letter>, run the app action and send nothing to the shell.
+    focus_terminal(cx);
+    step(cx, &|window, cx| window.press("ctrl-shift-d", cx));
+    assert!(workspace.read_with(cx, |ws, _| ws.right_panel_open()));
+    step(cx, &|window, cx| window.press("ctrl-shift-d", cx));
+    assert!(!workspace.read_with(cx, |ws, _| ws.right_panel_open()));
+    focus_terminal(cx);
+    step(cx, &|window, cx| window.press("ctrl-shift-k", cx));
+    assert!(workspace.read_with(cx, |ws, _| ws.palette_open()));
+    step(cx, &|window, cx| window.press("escape", cx));
+    assert!(!workspace.read_with(cx, |ws, _| ws.palette_open()));
+    focus_terminal(cx);
+    // A marker byte: anything the shortcuts leaked to the PTY would show up before it.
+    step(cx, &|window, cx| window.press("ctrl-r", cx));
+    expected.push("12");
+    assert!(
+        wait_until(cx, |cx| got(cx).len() >= expected.len()),
+        "{:?}",
+        screen(cx, &workspace)
+    );
+    assert_eq!(got(cx), expected, "ctrl-shift chords send nothing");
+    step(cx, &|window, cx| window.press("ctrl-shift-j", cx));
+    assert!(!workspace.read_with(cx, |ws, _| ws.terminal_open()));
+}
+
 /// The end-to-end case behind the bug report: a real interactive bash completes a command on Tab.
 #[gpui_kit::test]
 fn tab_completes_a_command_in_a_real_shell(cx: &mut TestAppContext) {
@@ -2831,4 +2937,297 @@ fn the_diff_shortcut_opens_changes_even_after_the_panel_was_left_on_tasks(cx: &m
             .iter()
             .any(|c| matches!(c, Command::LoadDiff { .. }))
     );
+}
+
+// ---- desktop notifications ------------------------------------------------------------------
+
+/// The demo's running thread `t-flaky`, as it is after `change`.
+fn flaky_after(change: impl FnOnce(&mut t3_app::model::ThreadShell)) -> Update {
+    let mut shell = demo_snapshot(Utc::now())
+        .threads
+        .into_iter()
+        .find(|t| t.id == ThreadId::new("t-flaky"))
+        .unwrap();
+    shell.activity.latest_run_id = Some("run-1".into());
+    change(&mut shell);
+    Update::ThreadUpserted(shell)
+}
+
+fn finished(shell: &mut t3_app::model::ThreadShell) {
+    shell.session = Some(t3_app::model::SessionStatus::Ready);
+    shell.activity.latest_run_ok = true;
+    shell.activity.run_completed_at = Some(
+        chrono::DateTime::parse_from_rfc3339("2026-01-01T10:00:00Z")
+            .unwrap()
+            .to_utc(),
+    );
+}
+
+#[gpui_kit::test]
+fn a_finished_background_thread_notifies_and_clicking_the_notification_opens_it(
+    cx: &mut TestAppContext,
+) {
+    use t3_app::model::{NotificationMode, NotificationSettings};
+    use t3_app::notify::{Desktop, FakeDelivery};
+    let (window, workspace, _, _, pushed) = open_with_hooks(cx);
+    let delivery = FakeDelivery::new();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        workspace.update(cx, |ws, cx| {
+            ws.set_notification_delivery(delivery.clone());
+            ws.set_notification_settings(
+                NotificationSettings {
+                    mode: NotificationMode::NotificationsAndSound,
+                    in_app: false,
+                },
+                cx,
+            );
+        });
+    })
+    .unwrap();
+    let tx = pushed.borrow().clone().unwrap();
+
+    // Still running with a changed title: nothing to say.
+    tx.try_send(flaky_after(|s| s.title = "Fix the flaky test".into()))
+        .unwrap();
+    cx.run_until_parked();
+    assert!(delivery.shown().is_empty() && delivery.played().is_empty());
+
+    tx.try_send(flaky_after(|s| {
+        s.title = "Fix the flaky test".into();
+        finished(s);
+    }))
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        delivery.shown(),
+        [Desktop {
+            title: "Thread completed".into(),
+            body: "Fix the flaky test".into()
+        }]
+    );
+    assert_eq!(
+        delivery.played(),
+        [t3_app::model::notifications::Sound::Completion]
+    );
+
+    // The same thread again is not news.
+    tx.try_send(flaky_after(finished)).unwrap();
+    cx.run_until_parked();
+    assert_eq!(delivery.shown().len(), 1);
+
+    // Clicking the notification opens the thread.
+    cx.update(|cx| {
+        assert_eq!(
+            workspace.read(cx).state().selected(),
+            Some(&ThreadId::new("t-sidebar"))
+        );
+    });
+    delivery.click(0);
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert_eq!(
+            workspace.read(cx).state().selected(),
+            Some(&ThreadId::new("t-flaky"))
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn nothing_notifies_while_the_modes_are_off(cx: &mut TestAppContext) {
+    use t3_app::notify::FakeDelivery;
+    let (window, workspace, _, _, pushed) = open_with_hooks(cx);
+    let delivery = FakeDelivery::new();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        workspace.update(cx, |ws, _| ws.set_notification_delivery(delivery.clone()));
+    })
+    .unwrap();
+    let tx = pushed.borrow().clone().unwrap();
+    tx.try_send(flaky_after(|_| {})).unwrap();
+    tx.try_send(flaky_after(finished)).unwrap();
+    cx.run_until_parked();
+    assert!(delivery.shown().is_empty() && delivery.played().is_empty());
+}
+
+#[gpui_kit::test]
+fn a_window_in_front_shows_a_toast_for_another_thread_and_opening_it_closes_the_toast(
+    cx: &mut TestAppContext,
+) {
+    use t3_app::model::{NotificationMode, NotificationSettings, PendingRequest};
+    use t3_app::notify::FakeDelivery;
+    let (window, workspace, _, _, pushed) = open_with_hooks(cx);
+    let delivery = FakeDelivery::new();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        workspace.update(cx, |ws, cx| {
+            ws.set_notification_delivery(delivery.clone());
+            ws.set_window_active(true);
+            ws.set_notification_settings(
+                NotificationSettings {
+                    mode: NotificationMode::Notifications,
+                    in_app: true,
+                },
+                cx,
+            );
+        });
+    })
+    .unwrap();
+    let tx = pushed.borrow().clone().unwrap();
+    tx.try_send(flaky_after(|s| {
+        s.activity.pending_request = Some(PendingRequest {
+            is_question: true,
+            created_at: Utc::now(),
+        });
+        s.activity.pending_request_id = Some("req-1".into());
+    }))
+    .unwrap();
+    cx.run_until_parked();
+    // In front: a toast, not a system notification.
+    assert!(delivery.shown().is_empty());
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let toasts = workspace.read(cx).state().toasts().to_vec();
+        assert_eq!(toasts.len(), 1);
+        assert_eq!(toasts[0].alert.body, "Fix flaky checkpoint test");
+        assert!(window.try_find("toast-1").is_some());
+        window.click("toast-open-1", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            workspace.read(cx).state().selected(),
+            Some(&ThreadId::new("t-flaky"))
+        );
+        assert!(workspace.read(cx).state().toasts().is_empty());
+        assert!(window.try_find("toast-1").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn settings_choose_the_notification_mode_and_the_in_app_toggle_and_keep_them(
+    cx: &mut TestAppContext,
+) {
+    use t3_app::model::{NotificationMode, Preferences};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ui-preferences.json");
+    let (window, workspace, _, _, _) = open_sized(cx, size(px(1200.), px(2600.)));
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        workspace.update(cx, |ws, cx| {
+            ws.set_preferences_file(path.clone(), window, cx)
+        });
+        window.click("open-settings", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("settings-notifications").is_some());
+        // Off until chosen, as in T3.
+        assert!(!workspace.read(cx).state().notification_settings().enabled());
+        window.click("notify-mode-notifications-and-sound", cx);
+        window.click("notify-in-app-switch", cx);
+        window.render_frame(cx);
+        let settings = workspace.read(cx).state().notification_settings();
+        assert_eq!(settings.mode, NotificationMode::NotificationsAndSound);
+        assert!(settings.in_app);
+    })
+    .unwrap();
+    let saved = Preferences::load(&path).notifications;
+    assert_eq!(saved.mode, NotificationMode::NotificationsAndSound);
+    assert!(saved.in_app);
+}
+
+// ---- attachments ------------------------------------------------------------------------
+
+const PNG: &[u8] =
+    b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89";
+
+#[gpui_kit::test]
+fn pasting_an_image_adds_a_thumbnail_that_goes_with_the_next_message_and_can_be_removed(
+    cx: &mut TestAppContext,
+) {
+    let (window, workspace, commands) = open(cx);
+    let step = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+        cx.update_window(window.into(), |_, window, cx| f(window, cx))
+            .unwrap();
+    };
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        window.click("thread-t-relay", cx);
+        workspace
+            .read(cx)
+            .composer_focus_handle(cx)
+            .focus(window, cx);
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_image(
+            &gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, PNG.to_vec()),
+        ));
+    });
+    step(cx, &|window, cx| window.press("secondary-v", cx));
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        let attachments = workspace.read(cx).state().composer_attachments().to_vec();
+        assert_eq!(attachments.len(), 1, "the paste became an attachment");
+        assert_eq!(attachments[0].mime_type, "image/png");
+        assert_eq!(attachments[0].name, "pasted-image-1.png");
+        // The thumbnail is on screen, with its remove button.
+        window.find(format!("attachment-{}", attachments[0].id));
+    });
+
+    // Remove it with its ×, paste again, and send with some text.
+    step(cx, &|window, cx| {
+        let id = workspace.read(cx).state().composer_attachments()[0].id;
+        window.click(format!("attachment-remove-{id}"), cx);
+        assert!(workspace.read(cx).state().composer_attachments().is_empty());
+        // Clicking the × took the focus.
+        workspace
+            .read(cx)
+            .composer_focus_handle(cx)
+            .focus(window, cx);
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_image(
+            &gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, PNG.to_vec()),
+        ));
+    });
+    step(cx, &|window, cx| window.press("secondary-v", cx));
+    step(cx, &|window, cx| window.input("what is this?", cx));
+    step(cx, &|window, cx| window.press("enter", cx));
+
+    let sent = commands.borrow().clone();
+    let Command::SendMessage {
+        text, attachments, ..
+    } = &sent[0]
+    else {
+        panic!("expected SendMessage, got {sent:?}");
+    };
+    assert_eq!(text, "what is this?");
+    assert_eq!(attachments.len(), 1);
+    assert_eq!(&*attachments[0].bytes, PNG);
+    cx.update(|cx| assert!(workspace.read(cx).state().composer_attachments().is_empty()));
+}
+
+#[gpui_kit::test]
+fn a_dropped_file_becomes_a_chip_and_an_unsendable_one_is_a_notice(cx: &mut TestAppContext) {
+    let (window, workspace, _) = open(cx);
+    let dir = tempfile::tempdir().unwrap();
+    let notes = dir.path().join("notes.txt");
+    std::fs::write(&notes, "hello").unwrap();
+    let bmp = dir.path().join("old.bmp");
+    std::fs::write(&bmp, "bmp").unwrap();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("thread-t-relay", cx);
+        workspace.update(cx, |w, cx| {
+            w.attach_paths(vec![notes.clone(), bmp.clone()], cx)
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let attachments = workspace.read(cx).state().composer_attachments().to_vec();
+        assert_eq!(attachments.len(), 1, "{attachments:?}");
+        assert_eq!(attachments[0].name, "notes.txt");
+        assert_eq!(attachments[0].mime_type, "text/plain");
+        assert_eq!(
+            workspace.read(cx).notice(),
+            Some("'old.bmp' is an image type that cannot be sent.")
+        );
+    })
+    .unwrap();
 }

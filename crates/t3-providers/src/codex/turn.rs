@@ -1307,6 +1307,7 @@ mod tests {
             &TurnMessage {
                 message_id: "m".into(),
                 text: "hi".into(),
+                ..Default::default()
             },
             &mut out,
         )

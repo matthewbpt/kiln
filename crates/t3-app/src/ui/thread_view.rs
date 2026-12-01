@@ -258,7 +258,8 @@ impl Workspace {
     ) -> AnyElement {
         let element_id = SharedString::from(format!("item-{}", item.id.as_str()));
         match &item.kind {
-            ItemKind::UserMessage { text } => {
+            ItemKind::UserMessage { text, attachments } => {
+                let attachments = self.render_message_attachments(attachments, tokens);
                 // "Edit from here": back to before this message (T3's pencil on a user message).
                 let can_edit = self
                     .list_thread
@@ -294,13 +295,25 @@ impl Workspace {
                     })
                     .child(
                         div()
-                            .max_w(relative(0.8))
-                            .px_4()
-                            .py_2p5()
-                            .rounded_xl()
-                            .bg(tokens.message_surface)
-                            .child(text.clone()),
+                            .flex()
+                            .flex_col()
+                            .items_end()
+                            .gap_2()
+                            .min_w_0()
+                            .when_some(attachments, |d, a| d.child(a))
+                            .when(!text.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .max_w(relative(0.8))
+                                        .px_4()
+                                        .py_2p5()
+                                        .rounded_xl()
+                                        .bg(tokens.message_surface)
+                                        .child(text.clone()),
+                                )
+                            }),
                     )
+                    .into_any_element()
                     .into_any_element()
             }
             ItemKind::AssistantMessage {

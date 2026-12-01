@@ -9,6 +9,7 @@ pub mod host;
 pub mod launch;
 pub mod model;
 pub mod network;
+pub mod notify;
 pub mod terminal;
 pub mod theme;
 pub mod ui;

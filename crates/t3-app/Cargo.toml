@@ -32,6 +32,8 @@ reqwest.workspace = true
 # directly (feature unification turns it on for the whole graph).
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_platform = { workspace = true, features = ["wayland", "x11"] }
+# Desktop notifications over D-Bus (macOS shells out to osascript instead).
+notify-rust.workspace = true
 
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }

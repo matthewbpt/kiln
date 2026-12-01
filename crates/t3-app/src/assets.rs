@@ -22,6 +22,7 @@ icon_assets!(
         GitPullRequestClosed,
         GitPullRequestDraft,
         Layers,
+        Paperclip,
     ]
 );
 

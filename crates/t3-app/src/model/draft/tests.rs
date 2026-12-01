@@ -1290,3 +1290,41 @@ fn a_thread_title_comes_from_the_first_line_of_the_message() {
     assert_eq!(title_from(&long), format!("{}...", "x".repeat(50)));
     assert_eq!(title_from(&"é".repeat(50)), "é".repeat(50));
 }
+
+#[test]
+fn a_new_thread_draft_launches_with_its_attachments() {
+    let mut s = drafting();
+    s.set_draft("");
+    assert_eq!(
+        s.composer_action(),
+        ComposerAction::Send { enabled: false },
+        "nothing to send yet"
+    );
+    s.add_composer_attachment(
+        "shot.png",
+        "image/png",
+        std::sync::Arc::from(&b"\x89PNG\r\n\x1a\nxx"[..]),
+    )
+    .unwrap();
+    assert_eq!(s.composer_action(), ComposerAction::Send { enabled: true });
+    let Command::LaunchThread {
+        attachments, text, ..
+    } = launch(s.submit_composer(t(1)))
+    else {
+        panic!("a launch");
+    };
+    assert_eq!(text, "");
+    assert_eq!(attachments.len(), 1);
+    assert_eq!(attachments[0].mime_type, "image/png");
+}
+
+#[test]
+fn a_draft_with_only_an_attachment_is_kept_when_the_user_looks_elsewhere() {
+    let mut s = drafting();
+    s.add_composer_attachment("n.txt", "text/plain", std::sync::Arc::from(&b"hi"[..]))
+        .unwrap();
+    s.select(&ThreadId::new("n1"));
+    assert_eq!(s.stashed_draft_count(), 1);
+    s.start_draft(DraftTarget::Project(ProjectId::new("rust")));
+    assert_eq!(s.composer_attachments().len(), 1);
+}
