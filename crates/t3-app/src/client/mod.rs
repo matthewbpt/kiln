@@ -972,6 +972,7 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::MarkThreadUnread { thread_id }
         | Command::RegenerateThreadTitle { thread_id }
         | Command::SetThreadAutoSettle { thread_id, .. }
+        | Command::UnlinkPullRequest { thread_id, .. }
         | Command::DeleteThread { thread_id }
         | Command::RenameThread { thread_id, .. } => thread_id.clone(),
         Command::AddEnvironment { .. }

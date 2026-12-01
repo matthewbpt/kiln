@@ -17,6 +17,11 @@ icon_assets!(
         FileText,
         FileType,
         FileLock,
+        GitMerge,
+        GitPullRequestArrow,
+        GitPullRequestClosed,
+        GitPullRequestDraft,
+        Layers,
     ]
 );
 

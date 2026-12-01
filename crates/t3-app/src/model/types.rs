@@ -4,6 +4,7 @@
 
 use chrono::{DateTime, Utc};
 
+pub use super::pull_requests::ThreadPullRequests;
 pub use super::question::{Question, QuestionOption};
 
 macro_rules! string_id {
@@ -367,6 +368,8 @@ pub struct ThreadShell {
     pub runtime_mode: RuntimeMode,
     pub archived: bool,
     pub activity: ThreadActivity,
+    /// Linked pull requests and the one the branch has (empty when the thread has none).
+    pub pull_requests: ThreadPullRequests,
 }
 
 impl ThreadShell {

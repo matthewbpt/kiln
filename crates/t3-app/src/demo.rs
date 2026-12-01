@@ -330,6 +330,7 @@ impl Backend for DemoBackend {
                         runtime_mode,
                         archived: false,
                         activity: Default::default(),
+                        pull_requests: Default::default(),
                     }));
                 self.execute(Command::SendMessage {
                     thread_id,
@@ -559,6 +560,14 @@ impl Backend for DemoBackend {
                 let mut inner = self.inner.lock().unwrap();
                 if let Some(mut shell) = inner.shell(&thread_id) {
                     shell.activity.auto_settle_disabled = !enabled;
+                    inner.broadcast(Update::ThreadUpserted(shell));
+                }
+            }
+            Command::UnlinkPullRequest { thread_id, url } => {
+                let mut inner = self.inner.lock().unwrap();
+                if let Some(mut shell) = inner.shell(&thread_id) {
+                    shell.pull_requests = ThreadPullRequests::default();
+                    let _ = url;
                     inner.broadcast(Update::ThreadUpserted(shell));
                 }
             }
@@ -827,6 +836,32 @@ fn tool_item(id: &str, status: ToolStatus, detail: &str) -> TranscriptItem {
 /// A small but representative world: a local environment with two projects
 /// (one with a long thread to exercise the virtualized transcript) and a
 /// remote environment.
+/// Linked pull requests for the demo threads: `(number, state)`, the last one current.
+fn demo_pull_requests(prs: &[(u64, PullRequestState)]) -> ThreadPullRequests {
+    let links: Vec<PullRequestRef> = prs
+        .iter()
+        .map(|(number, state)| PullRequestRef {
+            number: *number,
+            repository: "pingdotgg/t3code".into(),
+            url: format!("https://github.com/pingdotgg/t3code/pull/{number}"),
+            title: Some(format!("Pull request {number}")),
+            state: Some(*state),
+            watching: false,
+        })
+        .collect();
+    ThreadPullRequests {
+        current: links.len().checked_sub(1),
+        badge: prs.last().map(|(_, state)| PullRequestBadge {
+            state: *state,
+            kind: BadgeKind::PullRequest {
+                others: prs.len() - 1,
+            },
+        }),
+        links,
+        branch: None,
+    }
+}
+
 pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
     let mins = |m: i64| now - chrono::Duration::minutes(m);
     let codex = ModelSelection::new(ProviderKind::Codex, "gpt-5.5-codex");
@@ -847,6 +882,7 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
             runtime_mode: RuntimeMode::FullAccess,
             archived: false,
             activity: ThreadActivity::default(),
+            pull_requests: Default::default(),
         };
 
     let mut sidebar_thread = shell("t-sidebar", "p-t3r", "Port the sidebar to GPUI", 2, &claude);
@@ -854,6 +890,8 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
     sidebar_thread.worktree_path = Some("~/.t3/worktrees/t3-rust/ui1".into());
     sidebar_thread.runtime_mode = RuntimeMode::ApprovalRequired;
     sidebar_thread.has_pending_approval = true;
+
+    sidebar_thread.pull_requests = demo_pull_requests(&[(482, PullRequestState::Open)]);
 
     let mut flaky = shell("t-flaky", "p-t3r", "Fix flaky checkpoint test", 5, &codex);
     flaky.session = Some(SessionStatus::Running);
@@ -866,6 +904,7 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
         48,
         &codex,
     );
+    diff.pull_requests = demo_pull_requests(&[(477, PullRequestState::Draft)]);
     diff.session = Some(SessionStatus::Error);
     diff.last_error = Some("Provider exited with status 1".into());
 

@@ -116,6 +116,11 @@ impl Workspace {
                     .gap_2()
                     .text_xs()
                     .text_color(tokens.muted_foreground)
+                    .children(super::pull_requests::header_chip(
+                        "thread-pull-request",
+                        &thread.pull_requests,
+                        &tokens,
+                    ))
                     .child(chip(IconName::Folder, project, &tokens))
                     .when_some(thread.branch.clone(), |d, b| {
                         d.child(chip(IconName::Network, b, &tokens))

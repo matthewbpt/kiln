@@ -14,13 +14,13 @@ use crate::model::diff::DiffRequest;
 use crate::model::projects::comparable;
 use crate::model::question::answers_to_json;
 use crate::model::{
-    ApprovalDecision, ApprovalState, ArchivedSnapshot, Command, ConnectionState, DefaultWorkspace,
-    DirectoryEntry, DirectoryListing, EntryKind, Environment, EnvironmentId, EnvironmentKind,
-    FileBody, FileEntry, GitRef, ItemId, ItemKind, ModelSelection, PendingRequest, PlanStep,
-    PlanStepStatus, Project, ProjectChange, ProjectId, ProjectScript, ProjectSettings,
-    ProviderKind, Question, QuestionOption, QuestionState, RefList, RequestId, RuntimeMode,
-    SessionStatus, ThreadActivity, ThreadId, ThreadShell, ToolStatus, TranscriptItem,
-    WorkspacePlan,
+    ApprovalDecision, ApprovalState, ArchivedSnapshot, BadgeKind, Command, ConnectionState,
+    DefaultWorkspace, DirectoryEntry, DirectoryListing, EntryKind, Environment, EnvironmentId,
+    EnvironmentKind, FileBody, FileEntry, GitRef, ItemId, ItemKind, ModelSelection, PendingRequest,
+    PlanStep, PlanStepStatus, Project, ProjectChange, ProjectId, ProjectScript, ProjectSettings,
+    ProviderKind, PullRequestBadge, PullRequestRef, PullRequestState, Question, QuestionOption,
+    QuestionState, RefList, RequestId, RuntimeMode, SessionStatus, ThreadActivity, ThreadId,
+    ThreadPullRequests, ThreadShell, ToolStatus, TranscriptItem, WorkspacePlan,
 };
 
 // ---- environments, projects, threads ---------------------------------------------------
@@ -283,6 +283,71 @@ pub fn thread_shell(shell: &wire::ThreadShell, archived: bool) -> ThreadShell {
         runtime_mode: runtime_mode(shell.runtime_mode),
         archived: archived || shell.archived_at.is_some(),
         activity: thread_activity(shell),
+        pull_requests: pull_requests(shell),
+    }
+}
+
+/// The thread's pull requests as the badge and chip read them. The current link, the badge and
+/// the order of the list come from the same `t3-protocol` helpers the server uses.
+fn pull_requests(shell: &wire::ThreadShell) -> ThreadPullRequests {
+    let links = wire::thread_links(
+        shell.pull_requests.as_deref(),
+        shell.linked_pull_request.as_ref().and_then(|l| l.as_ref()),
+    );
+    let state_of = |link: &wire::PullRequestLink| {
+        link.snapshot.as_ref().map(|snapshot| match snapshot.state {
+            wire::PullRequestState::Open if snapshot.is_draft => PullRequestState::Draft,
+            wire::PullRequestState::Open => PullRequestState::Open,
+            wire::PullRequestState::Closed => PullRequestState::Closed,
+            wire::PullRequestState::Merged => PullRequestState::Merged,
+        })
+    };
+    let reference = |link: &wire::PullRequestLink| PullRequestRef {
+        number: link.number,
+        repository: link.repository.clone(),
+        url: link.url.clone(),
+        title: link.snapshot.as_ref().map(|s| s.title.clone()),
+        state: state_of(link),
+        watching: link.watch.is_some(),
+    };
+    // One stack after another, the most recently updated first.
+    let updated = |link: &wire::PullRequestLink| {
+        link.snapshot
+            .as_ref()
+            .and_then(|s| s.updated_at.clone())
+            .unwrap_or_else(|| link.linked_at.clone())
+    };
+    let mut chains = wire::chains(&links);
+    chains.sort_by_key(|chain| std::cmp::Reverse(chain.layers.iter().map(|l| updated(l)).max()));
+    let ordered: Vec<&wire::PullRequestLink> = chains
+        .iter()
+        .flat_map(|chain| chain.layers.iter().copied())
+        .collect();
+    let current = wire::current_link(&links);
+    ThreadPullRequests {
+        links: ordered.iter().map(|link| reference(link)).collect(),
+        current: current.and_then(|current| {
+            ordered
+                .iter()
+                .position(|link| link.key().same_as(&current.key()))
+        }),
+        badge: wire::pull_request_badge(&links).map(|badge| PullRequestBadge {
+            state: match badge.state {
+                wire::BadgeState::Open => PullRequestState::Open,
+                wire::BadgeState::Draft => PullRequestState::Draft,
+                wire::BadgeState::Closed => PullRequestState::Closed,
+                wire::BadgeState::Merged => PullRequestState::Merged,
+            },
+            kind: match badge.kind {
+                wire::BadgeKind::Stack { layers } => BadgeKind::Stack { layers },
+                wire::BadgeKind::PullRequest { others } => BadgeKind::PullRequest { others },
+            },
+        }),
+        branch: shell
+            .branch_pull_request
+            .clone()
+            .flatten()
+            .map(|branch| (branch.number, branch.url)),
     }
 }
 
@@ -852,6 +917,17 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
                 enabled: *enabled,
             })
         }
+        Command::UnlinkPullRequest { thread_id, url } => {
+            // The key the server knows the link by is the one its URL names.
+            let key = wire::parse_pull_request_url(url)?;
+            Some(wire::Command::ThreadPullRequestUnlink {
+                command_id: command_id(),
+                thread_id: wire_ids::ThreadId::new(thread_id.as_str()),
+                host: key.host,
+                repository: key.repository,
+                number: key.number,
+            })
+        }
         Command::RegenerateThreadTitle { thread_id } => Some(wire::Command::ThreadMetadataUpdate {
             command_id: command_id(),
             thread_id: wire_ids::ThreadId::new(thread_id.as_str()),
@@ -1216,6 +1292,7 @@ pub fn action_failure_title(command: &Command) -> Option<&'static str> {
         Command::MarkThreadUnread { .. } => "Failed to mark thread unread",
         Command::RegenerateThreadTitle { .. } => "Failed to regenerate title",
         Command::SetThreadAutoSettle { .. } => "Failed to update auto-settle",
+        Command::UnlinkPullRequest { .. } => "Failed to unlink pull request",
         Command::SetProjectPinned { pinned: true, .. } => "Failed to pin project",
         Command::SetProjectPinned { pinned: false, .. } => "Failed to unpin project",
         Command::UpdateProject { .. } => "Failed to save project settings",

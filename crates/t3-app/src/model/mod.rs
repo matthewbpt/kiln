@@ -17,6 +17,7 @@ pub mod network;
 pub mod palette;
 pub mod prefs;
 pub mod projects;
+pub mod pull_requests;
 pub mod question;
 pub mod sidebar;
 pub mod snooze;
@@ -46,6 +47,9 @@ pub use manage::{Confirmation, ConfirmedAction};
 pub use network::{CreatedPairing, NetworkAccess};
 pub use prefs::{Confirmations, Preferences, SidebarListMode, ThemePreference};
 pub use projects::AddProject;
+pub use pull_requests::{
+    BadgeKind, PullRequestBadge, PullRequestRef, PullRequestState, ThreadPullRequests,
+};
 pub use sidebar::{GroupKey, SidebarGroup, SidebarList, SidebarRow, SidebarShelf};
 pub use transcript::{Transcript, TranscriptChange};
 pub use types::*;
@@ -242,6 +246,11 @@ pub enum Command {
     SetThreadAutoSettle {
         thread_id: ThreadId,
         enabled: bool,
+    },
+    /// `thread.pull-request.unlink`: stop tracking this pull request (by its URL) on the thread.
+    UnlinkPullRequest {
+        thread_id: ThreadId,
+        url: String,
     },
     RenameThread {
         thread_id: ThreadId,

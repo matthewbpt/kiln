@@ -58,6 +58,7 @@ fn thread(id: &str, project: &str) -> ThreadShell {
             last_visited_at: Some(t(5)),
             ..ThreadActivity::default()
         },
+        pull_requests: Default::default(),
     }
 }
 
@@ -410,4 +411,39 @@ fn an_older_answer_does_not_drop_rows_the_user_just_removed() {
         result: Ok(after),
     });
     assert_eq!(s.archived_list().groups[0].threads.len(), 1);
+}
+
+#[test]
+fn only_a_linked_pull_request_of_a_live_thread_can_be_unlinked() {
+    let url = "https://github.com/acme/app/pull/7";
+    let linked = |archived: bool| {
+        let mut t = thread(if archived { "archived" } else { "live" }, "p");
+        t.archived = archived;
+        t.pull_requests = ThreadPullRequests {
+            links: vec![PullRequestRef {
+                number: 7,
+                repository: "acme/app".into(),
+                url: url.into(),
+                title: None,
+                state: None,
+                watching: false,
+            }],
+            ..ThreadPullRequests::default()
+        };
+        t
+    };
+    let s = state(vec![linked(false), linked(true), thread("plain", "p")]);
+    assert_eq!(
+        s.unlink_pull_request(&tid("live"), url),
+        Some(Command::UnlinkPullRequest {
+            thread_id: tid("live"),
+            url: url.into()
+        })
+    );
+    assert_eq!(
+        s.unlink_pull_request(&tid("live"), "https://elsewhere/pull/1"),
+        None
+    );
+    assert_eq!(s.unlink_pull_request(&tid("archived"), url), None);
+    assert_eq!(s.unlink_pull_request(&tid("plain"), url), None);
 }
