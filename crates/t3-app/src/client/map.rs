@@ -14,13 +14,14 @@ use crate::model::diff::DiffRequest;
 use crate::model::projects::comparable;
 use crate::model::question::answers_to_json;
 use crate::model::{
-    ApprovalDecision, ApprovalState, ArchivedSnapshot, BadgeKind, Command, ConnectionState,
-    DefaultWorkspace, DirectoryEntry, DirectoryListing, EntryKind, Environment, EnvironmentId,
-    EnvironmentKind, FileBody, FileEntry, GitRef, ItemId, ItemKind, ModelSelection, PendingRequest,
-    PlanStep, PlanStepStatus, Project, ProjectChange, ProjectId, ProjectScript, ProjectSettings,
-    ProviderKind, PullRequestBadge, PullRequestRef, PullRequestState, Question, QuestionOption,
-    QuestionState, RefList, RequestId, RuntimeMode, SessionStatus, ThreadActivity, ThreadId,
-    ThreadPullRequests, ThreadShell, ToolStatus, TranscriptItem, WorkspacePlan,
+    ApprovalDecision, ApprovalState, ArchivedSnapshot, BadgeKind, ChangedFile, Command,
+    ConnectionState, DefaultWorkspace, DirectoryEntry, DirectoryListing, EntryKind, Environment,
+    EnvironmentId, EnvironmentKind, FileBody, FileEntry, GitRef, ItemId, ItemKind, ModelSelection,
+    PendingRequest, PlanStep, PlanStepStatus, Project, ProjectChange, ProjectId, ProjectScript,
+    ProjectSettings, ProviderKind, PullRequestBadge, PullRequestRef, PullRequestState, Question,
+    QuestionOption, QuestionState, RefList, RequestId, RevertPoint, RuntimeMode, SessionStatus,
+    ThreadActivity, ThreadCheckpoints, ThreadId, ThreadPullRequests, ThreadShell, ToolStatus,
+    TranscriptItem, TurnChanges, WorkspacePlan,
 };
 use crate::model::{DelegatedFrom, Lineage, RemoteTask, Task, TaskStatus};
 
@@ -634,6 +635,45 @@ fn transcript_item(
                     .unwrap_or_default(),
             ),
         ),
+        B::Checkpoint(c) => {
+            if c.files.is_empty() {
+                return None;
+            }
+            // The turn this checkpoint closes: the diff views address it by its run's ordinal.
+            let turn = projection
+                .checkpoints
+                .iter()
+                .find(|checkpoint| checkpoint.id == c.checkpoint_id)
+                .and_then(|checkpoint| checkpoint.app_run_ordinal)?;
+            let files: Vec<ChangedFile> = c
+                .files
+                .iter()
+                .map(|f| ChangedFile {
+                    path: f.path.clone(),
+                    additions: f.additions,
+                    deletions: f.deletions,
+                })
+                .collect();
+            // A prefix of the files may be all the wire carries; the totals cover the rest.
+            let (total_files, additions, deletions) = match &c.files_total {
+                Some(totals) => (totals.count, totals.additions, totals.deletions),
+                None => (
+                    files.len() as u64,
+                    files.iter().map(|f| f.additions).sum(),
+                    files.iter().map(|f| f.deletions).sum(),
+                ),
+            };
+            (
+                item.id.as_str(),
+                ItemKind::TurnChanges(TurnChanges {
+                    turn,
+                    files,
+                    total_files,
+                    additions,
+                    deletions,
+                }),
+            )
+        }
         B::UserInputRequest(r) => {
             let request = projection
                 .runtime_requests
@@ -849,6 +889,18 @@ pub struct ThreadFacts {
 pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::Command> {
     let command_id = || wire_ids::CommandId::new(uuid::Uuid::new_v4().to_string());
     match command {
+        Command::RevertToTurn {
+            thread_id,
+            checkpoint_id,
+            scope_id,
+            restore_files,
+        } => Some(wire::Command::CheckpointRollback {
+            restore_files: Some(*restore_files),
+            command_id: command_id(),
+            thread_id: wire_ids::ThreadId::new(thread_id.as_str()),
+            scope_id: wire_ids::CheckpointScopeId::new(scope_id.as_str()),
+            checkpoint_id: wire_ids::CheckpointId::new(checkpoint_id.as_str()),
+        }),
         Command::SendMessage {
             thread_id,
             message_id,
@@ -1369,6 +1421,7 @@ pub fn project_mutation(command: &Command) -> Option<serde_json::Value> {
 pub fn action_failure_title(command: &Command) -> Option<&'static str> {
     Some(match command {
         Command::RenameThread { .. } => "Failed to rename thread",
+        Command::RevertToTurn { .. } => "Failed to rewind thread",
         Command::ArchiveThread { .. } => "Failed to archive thread",
         Command::UnarchiveThread { .. } => "Failed to unarchive thread",
         Command::DeleteThread { .. } => "Failed to delete thread",
@@ -1529,15 +1582,111 @@ pub fn diff_error(error: &t3_client::environment::MutationError) -> String {
     }
 }
 
-/// The number of turns a thread has: the highest checkpoint ordinal the server captured.
-pub fn turn_count(projection: &wire::ThreadProjection) -> u64 {
-    projection
+/// The turns of a thread that have a diff: those with a ready checkpoint in the thread's own
+/// scope. Turn counts are run ordinals, so a rewound-and-continued thread skips some.
+pub fn turns(projection: &wire::ThreadProjection) -> Vec<u64> {
+    let mut turns: Vec<u64> = projection
         .checkpoints
         .iter()
         .filter(|c| c.status == wire::CheckpointStatus::Ready)
+        .filter(|c| is_thread_scope(projection, &c.scope_id))
         .filter_map(|c| c.app_run_ordinal)
-        .max()
-        .unwrap_or(0)
+        .collect();
+    turns.sort_unstable();
+    turns.dedup();
+    turns
+}
+
+/// A repository tracked beside the thread's folder has checkpoints of its own; they follow the
+/// thread's and are never a place to rewind to.
+fn is_thread_scope(
+    projection: &wire::ThreadProjection,
+    scope: &wire_ids::CheckpointScopeId,
+) -> bool {
+    projection
+        .checkpoint_scopes
+        .iter()
+        .find(|s| &s.id == scope)
+        .is_none_or(|s| s.repository_path.is_none())
+}
+
+/// A thread's checkpoints for the UI: its turns, and where each user message can rewind to
+/// (T3's `deriveRevertTurnCountByUserMessageId`). A message rewinds to the state after the
+/// previous *visible* run (rolled-back runs are not visible), or the thread's start for the
+/// first one; a run that has no checkpoint, or is still going, offers nothing.
+pub fn checkpoints(projection: &wire::ThreadProjection) -> ThreadCheckpoints {
+    use std::collections::{HashMap, HashSet};
+    let rewindable = |c: &&wire::Checkpoint| {
+        c.status != wire::CheckpointStatus::Stale && is_thread_scope(projection, &c.scope_id)
+    };
+    let mut by_run: HashMap<&wire_ids::RunId, &wire::Checkpoint> = HashMap::new();
+    for checkpoint in projection.checkpoints.iter().filter(rewindable) {
+        if let (Some(run), Some(_)) = (&checkpoint.run_id, checkpoint.app_run_ordinal) {
+            by_run.insert(run, checkpoint);
+        }
+    }
+    let start = projection
+        .checkpoints
+        .iter()
+        .filter(rewindable)
+        .rfind(|c| c.ordinal_within_scope == 0 && c.app_run_ordinal.is_none());
+    let unsettled: HashSet<&wire_ids::RunId> = projection
+        .runs
+        .iter()
+        .filter(|run| {
+            matches!(
+                run.status,
+                wire::RunStatus::Queued
+                    | wire::RunStatus::Preparing
+                    | wire::RunStatus::Starting
+                    | wire::RunStatus::Running
+                    | wire::RunStatus::Waiting
+            )
+        })
+        .map(|run| &run.id)
+        .collect();
+
+    let mut rows: Vec<&wire::ProjectedTurnItem> = projection.visible_turn_items.iter().collect();
+    rows.sort_by_key(|row| row.position);
+    let mut reverts = HashMap::new();
+    let mut targets: HashMap<&wire_ids::RunId, Option<&wire::Checkpoint>> = HashMap::new();
+    let mut previous: Option<&wire_ids::RunId> = None;
+    for item in rows.into_iter().filter_map(|row| row.item.known()) {
+        let Some(run) = &item.run_id else { continue };
+        if !targets.contains_key(run) {
+            let target = match previous {
+                None => start,
+                Some(previous) => by_run.get(previous).copied(),
+            };
+            targets.insert(run, target);
+            previous = Some(run);
+        }
+        let wire::TurnItemBody::UserMessage(message) = &item.body else {
+            continue;
+        };
+        if !matches!(
+            message.input_intent,
+            wire::InputIntent::TurnStart | wire::InputIntent::QueuedTurn
+        ) || unsettled.contains(run)
+        {
+            continue;
+        }
+        if let Some(Some(target)) = targets.get(run) {
+            reverts.insert(
+                ItemId::new(message.message_id.as_str()),
+                RevertPoint {
+                    turn: target.app_run_ordinal.unwrap_or(0),
+                    checkpoint_id: target.id.to_string(),
+                    scope_id: target.scope_id.to_string(),
+                    files_restorable: target.status == wire::CheckpointStatus::Ready,
+                },
+            );
+        }
+    }
+    ThreadCheckpoints {
+        turns: turns(projection),
+        reverts,
+    }
 }
 
 /// `message.dispatch` carries no runtime mode, so a composer mode that differs from the

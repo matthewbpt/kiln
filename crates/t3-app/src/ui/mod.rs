@@ -17,6 +17,7 @@ mod project_dialog;
 mod project_settings;
 mod pull_requests;
 mod question_card;
+mod revert;
 mod right_panel;
 mod settings;
 mod sidebar;
@@ -579,6 +580,8 @@ impl Workspace {
     fn close_overlay(&mut self, _: &CloseOverlay, window: &mut Window, cx: &mut Context<Self>) {
         if self.confirm.is_some() {
             self.close_confirm(cx);
+        } else if self.state.pending_revert().is_some() {
+            self.close_revert(cx);
         } else if self.inline_rename.is_some() {
             self.cancel_inline_rename(window, cx);
         } else if self.custom_snooze.is_some() {
@@ -768,6 +771,9 @@ impl Render for Workspace {
             })
             .when(self.confirm.is_some(), |d| {
                 d.child(self.render_confirm(window, cx))
+            })
+            .when(self.state.pending_revert().is_some(), |d| {
+                d.child(self.render_revert(window, cx))
             })
     }
 }

@@ -64,7 +64,7 @@ impl Workspace {
         };
         let diffs = self.state.diffs();
         let scope = diffs.scope(&thread);
-        let turns = diffs.turn_count(&thread);
+        let turns: Vec<u64> = diffs.turns(&thread).to_vec();
         let state = diffs.state(&thread).cloned();
 
         let (summary, body): (String, AnyElement) = match &state {
@@ -166,9 +166,10 @@ impl Workspace {
             .dropdown_menu(move |mut menu, _, _| {
                 let mut scopes = vec![(DiffScope::FullThread, "All turns".to_owned())];
                 scopes.extend(
-                    (1..=turns)
+                    turns
+                        .iter()
                         .rev()
-                        .map(|n| (DiffScope::Turn(n), format!("Turn {n}"))),
+                        .map(|&n| (DiffScope::Turn(n), format!("Turn {n}"))),
                 );
                 for (option, label) in scopes {
                     let entity = entity.clone();

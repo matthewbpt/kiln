@@ -23,7 +23,7 @@ mod settlement;
 mod shell;
 
 pub use caps::{Caps, TurnCaps};
-pub use decide::decide;
+pub use decide::{SHARED_WORKSPACE_RESTORE_MESSAGE, decide};
 pub use delegation::{
     RemoteTaskChild, RemoteTaskRequest, TaskSnapshot, TaskStatus, WAKE_INLINE_BYTES, WorkState,
     child_settled, remote_complete, remote_request, task_snapshot, wake_settled, wake_text,
@@ -31,8 +31,8 @@ pub use delegation::{
 };
 pub use effect::{Effect, PendingEffect, TitleKind};
 pub use ids::{IdSource, SequentialIds};
-pub use ingest::{ProviderInput, TurnOutcome, TurnStarted, ingest};
-pub use projection::{apply, empty_projection};
+pub use ingest::{ProviderInput, RollbackApplied, TurnOutcome, TurnStarted, ingest};
+pub use projection::{apply, empty_projection, refresh_visible_turn_items};
 pub use rejection::Rejection;
 pub use settlement::{
     AutoSettleRules, auto_settlement_at, is_auto_settlement_candidate, is_snoozed,

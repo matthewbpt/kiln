@@ -324,20 +324,27 @@ pub enum DiffState {
 /// collapsed files.
 #[derive(Debug, Default)]
 pub struct DiffPanelState {
-    turn_counts: std::collections::HashMap<ThreadId, u64>,
+    /// The turns that have a diff, by thread (they have gaps after a rewind).
+    turns: std::collections::HashMap<ThreadId, Vec<u64>>,
     scopes: std::collections::HashMap<ThreadId, DiffScope>,
     results: std::collections::HashMap<(ThreadId, DiffScope), DiffState>,
     collapsed: std::collections::HashSet<(ThreadId, String)>,
 }
 
 impl DiffPanelState {
-    /// Records the number of turns (checkpoints) a thread has; `true` when it changed.
-    pub fn set_turn_count(&mut self, thread: &ThreadId, count: u64) -> bool {
-        self.turn_counts.insert(thread.clone(), count) != Some(count)
+    /// Records which turns (checkpoints) a thread has; `true` when that changed.
+    pub fn set_turns(&mut self, thread: &ThreadId, turns: Vec<u64>) -> bool {
+        self.turns.insert(thread.clone(), turns.clone()) != Some(turns)
     }
 
+    /// The turns that have a diff, oldest first.
+    pub fn turns(&self, thread: &ThreadId) -> &[u64] {
+        self.turns.get(thread).map_or(&[], Vec::as_slice)
+    }
+
+    /// The latest turn: how far "all turns" reaches.
     pub fn turn_count(&self, thread: &ThreadId) -> u64 {
-        self.turn_counts.get(thread).copied().unwrap_or(0)
+        self.turns(thread).last().copied().unwrap_or(0)
     }
 
     pub fn scope(&self, thread: &ThreadId) -> DiffScope {
@@ -385,7 +392,7 @@ impl DiffPanelState {
 
     /// Forgets everything about a removed thread.
     pub fn forget(&mut self, thread: &ThreadId) {
-        self.turn_counts.remove(thread);
+        self.turns.remove(thread);
         self.scopes.remove(thread);
         self.results.retain(|(t, _), _| t != thread);
         self.collapsed.retain(|(t, _)| t != thread);
@@ -541,7 +548,7 @@ Binary files a/logo.png and b/logo.png differ
     fn the_panel_loads_the_current_scope_once_and_keeps_results_per_scope() {
         let t = ThreadId::new("t1");
         let mut panel = DiffPanelState::default();
-        panel.set_turn_count(&t, 3);
+        panel.set_turns(&t, vec![1, 2, 3]);
         let Some(Command::LoadDiff { scope, request, .. }) = panel.load(&t) else {
             panic!("expected a load");
         };
@@ -588,9 +595,12 @@ Binary files a/logo.png and b/logo.png differ
             Some(&DiffState::Loading),
             "a retry shows loading"
         );
-        assert!(panel.set_turn_count(&t, 2));
-        assert!(!panel.set_turn_count(&t, 2));
-        assert!(panel.set_turn_count(&t, 3));
+        assert!(panel.set_turns(&t, vec![1, 2]));
+        assert!(!panel.set_turns(&t, vec![1, 2]));
+        assert!(panel.set_turns(&t, vec![1, 3]));
+        // After a rewind the turns have gaps; "all turns" reaches the latest ordinal.
+        assert_eq!(panel.turn_count(&t), 3);
+        assert_eq!(panel.turns(&t), [1, 3]);
     }
 
     #[test]

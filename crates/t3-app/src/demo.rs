@@ -638,6 +638,8 @@ impl Backend for DemoBackend {
             // Answers are applied optimistically by the view-model; the scripted agent moves on
             // without them.
             Command::RespondToQuestion { .. } | Command::DismissQuestion { .. } => {}
+            // The scripted threads have no checkpoints to rewind.
+            Command::RevertToTurn { .. } => {}
             Command::LoadDiff {
                 thread_id, scope, ..
             } => {
@@ -947,6 +949,10 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
     );
     put_away.activity.settled = true;
     put_away.activity.settled_at = Some(mins(60 * 29));
+    // A thread in a worktree of its own with two finished turns, each with its changed files:
+    // what "edit from here" and "view diff" are for.
+    review.worktree_path = Some("~/.t3/worktrees/t3-rust/migration".into());
+    review.branch = Some("t3/migration-plan".into());
     let long = shell(
         "t-long",
         "p-t3code",
@@ -1171,6 +1177,84 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
         ),
     ];
 
+    let changes = |id: &str, turn: u64, files: &[(&str, u64, u64)]| {
+        item(
+            id,
+            ItemKind::TurnChanges(TurnChanges {
+                turn,
+                total_files: files.len() as u64,
+                additions: files.iter().map(|f| f.1).sum(),
+                deletions: files.iter().map(|f| f.2).sum(),
+                files: files
+                    .iter()
+                    .map(|(path, additions, deletions)| ChangedFile {
+                        path: (*path).into(),
+                        additions: *additions,
+                        deletions: *deletions,
+                    })
+                    .collect(),
+            }),
+        )
+    };
+    let review_items = vec![
+        item(
+            "r1",
+            ItemKind::UserMessage {
+                text: "Draft the migration plan for the orchestration tables.".into(),
+            },
+        ),
+        item(
+            "r2",
+            ItemKind::AssistantMessage {
+                markdown: "I wrote the plan to `docs/migration.md`: four steps, each reversible."
+                    .into(),
+                streaming: false,
+            },
+        ),
+        changes("r3", 1, &[("docs/migration.md", 48, 0)]),
+        item(
+            "r4",
+            ItemKind::UserMessage {
+                text: "Add a rollback section and link it from the README.".into(),
+            },
+        ),
+        item(
+            "r5",
+            ItemKind::AssistantMessage {
+                markdown: "Added **Rollback** to the plan and a link from the README.".into(),
+                streaming: false,
+            },
+        ),
+        changes(
+            "r6",
+            2,
+            &[("docs/migration.md", 17, 2), ("README.md", 1, 0)],
+        ),
+    ];
+    let review_checkpoints = ThreadCheckpoints {
+        turns: vec![1, 2],
+        reverts: [
+            (
+                ItemId::new("r1"),
+                RevertPoint {
+                    turn: 0,
+                    checkpoint_id: "demo:0".into(),
+                    scope_id: "demo".into(),
+                    files_restorable: true,
+                },
+            ),
+            (
+                ItemId::new("r4"),
+                RevertPoint {
+                    turn: 1,
+                    checkpoint_id: "demo:1".into(),
+                    scope_id: "demo".into(),
+                    files_restorable: true,
+                },
+            ),
+        ]
+        .into(),
+    };
     let mut long_items = Vec::new();
     for i in 0..150 {
         long_items.push(item(
@@ -1274,7 +1358,9 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
             (ThreadId::new("t-flaky"), flaky_items),
             (ThreadId::new("t-diff"), diff_items),
             (ThreadId::new("t-long"), long_items),
+            (ThreadId::new("t-review"), review_items),
         ],
+        checkpoints: vec![(ThreadId::new("t-review"), review_checkpoints)],
         catalogs: vec![(EnvironmentId::new("env-local"), demo_catalog())],
     }
 }
@@ -1334,6 +1420,7 @@ fn demo_catalog() -> Catalog {
         serde_json::json!({
             "instanceId": "claudeAgent", "driver": "claudeAgent", "displayName": "Claude",
             "enabled": true, "installed": true, "status": "ready",
+            "supportsConversationRollback": true,
             "models": [
                 model("claude-opus-5-5", "Claude Opus 5.5", true, &[&effort, &fast]),
                 model("claude-sonnet-5-5", "Claude Sonnet 5.5", false, &[&effort]),

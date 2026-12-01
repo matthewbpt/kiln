@@ -187,7 +187,7 @@ impl Orchestrator {
         instance_id: &str,
         workspace_root: String,
     ) -> Caps {
-        let (driver, turns) = match self.inner.providers.get(instance_id) {
+        let (driver, turns, can_rollback_thread) = match self.inner.providers.get(instance_id) {
             Some(spec) => {
                 let capabilities = spec.instance.adapter().capabilities().clone();
                 let turns = serde_json::to_value(&capabilities.turns)
@@ -198,15 +198,20 @@ impl Orchestrator {
                     })
                     .map(|t| TurnCaps::from(&t))
                     .unwrap_or_default();
-                (spec.driver.clone(), turns)
+                (
+                    spec.driver.clone(),
+                    turns,
+                    capabilities.threads.can_rollback_thread,
+                )
             }
-            None => ("unknown".to_owned(), TurnCaps::default()),
+            None => ("unknown".to_owned(), TurnCaps::default(), false),
         };
         Caps {
             driver: driver.into(),
             provider_session_id: Self::provider_session_id(thread_id, instance_id),
             workspace_root,
             turns,
+            can_rollback_thread,
         }
     }
 
@@ -588,32 +593,135 @@ impl Orchestrator {
         Ok(())
     }
 
-    /// The patch between two turn counts of a thread: checkpoint `from` against checkpoint `to`.
+    /// The patch between two turn counts of a thread (`CheckpointDiffQuery.getTurnDiff`): the
+    /// checkpoint of turn `from` (0: the thread's start) against turn `to`'s. Turn counts are run
+    /// ordinals, so a thread rewound and continued has gaps (1, 3).
     pub(crate) async fn turn_diff(
         &self,
         thread_id: &ThreadId,
         from: u64,
         to: u64,
-    ) -> Result<String, String> {
+        ignore_whitespace: bool,
+    ) -> Result<String, TurnDiffError> {
+        use t3_protocol::orchestration::{CheckpointScopeKind, CheckpointStatus, RunStatus};
+        if from == to {
+            return Ok(String::new());
+        }
         let projection = self
             .projection(thread_id)
             .await
-            .map_err(|e| e.to_string())?
-            .ok_or("was not found")?;
+            .ok()
+            .flatten()
+            .ok_or_else(|| {
+                TurnDiffError::new(
+                    "CheckpointThreadNotFoundError",
+                    format!(
+                        "Checkpoint invariant violation in CheckpointDiffQuery.getTurnDiff: Thread '{thread_id}' not found."
+                    ),
+                )
+            })?;
+        let completed: std::collections::HashSet<_> = projection
+            .runs
+            .iter()
+            .filter(|run| run.status == RunStatus::Completed)
+            .map(|run| &run.id)
+            .collect();
+        let turn_checkpoints: Vec<_> = projection
+            .checkpoints
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c.status,
+                    CheckpointStatus::Ready | CheckpointStatus::Missing
+                )
+            })
+            .filter(|c| c.app_run_ordinal.is_some())
+            .filter(|c| c.run_id.as_ref().is_some_and(|id| completed.contains(id)))
+            .collect();
+        let max = turn_checkpoints
+            .iter()
+            .filter_map(|c| c.app_run_ordinal)
+            .max()
+            .unwrap_or(0);
+        let unavailable = |turn: u64, reason: &str| {
+            TurnDiffError::new(
+                "CheckpointTurnRangeUnavailableError",
+                format!("Checkpoint unavailable for thread {thread_id} turn {turn}: {reason}"),
+            )
+        };
+        if to > max {
+            return Err(unavailable(
+                to,
+                &format!(
+                    "Turn diff range exceeds current turn count: requested {to}, current {max}."
+                ),
+            ));
+        }
+        let ref_unavailable = |turn: u64| {
+            TurnDiffError::new(
+                "CheckpointRefUnavailableError",
+                format!(
+                    "Checkpoint unavailable for thread {thread_id} turn {turn}: Checkpoint ref is unavailable for turn {turn}."
+                ),
+            )
+        };
+        let to_checkpoint = turn_checkpoints
+            .iter()
+            .find(|c| c.app_run_ordinal == Some(to))
+            .ok_or_else(|| ref_unavailable(to))?;
         let scope = projection
             .checkpoint_scopes
             .iter()
-            .find(|s| s.kind == t3_protocol::orchestration::CheckpointScopeKind::RootRun)
-            .ok_or("has no checkpoints")?;
-        let reference = |n: u64| t3_git::checkpoint::checkpoint_ref(scope.id.as_str(), n as u32);
-        t3_git::checkpoint::diff_checkpoints(
+            .find(|s| s.id == to_checkpoint.scope_id)
+            .ok_or_else(|| {
+                TurnDiffError::new(
+                    "CheckpointWorkspacePathMissingError",
+                    format!(
+                        "Checkpoint invariant violation in CheckpointDiffQuery.getTurnDiff: Workspace path missing for thread '{thread_id}' when computing turn diff."
+                    ),
+                )
+            })?;
+        // A folder that is not a repository records missing checkpoints: an empty patch.
+        if to_checkpoint.status == CheckpointStatus::Missing {
+            return Ok(String::new());
+        }
+        let from_ref = if from == 0 {
+            let root = projection
+                .checkpoint_scopes
+                .iter()
+                .find(|s| s.kind == CheckpointScopeKind::RootRun)
+                .ok_or_else(|| ref_unavailable(from))?;
+            t3_git::checkpoint::checkpoint_ref(root.id.as_str(), 0)
+        } else {
+            // The checkpoint just before it in the scope (a baseline counts), else the one of
+            // that turn.
+            let parent = (from + 1 == to)
+                .then(|| {
+                    projection.checkpoints.iter().find(|c| {
+                        c.status == CheckpointStatus::Ready
+                            && c.scope_id == to_checkpoint.scope_id
+                            && c.ordinal_within_scope + 1 == to_checkpoint.ordinal_within_scope
+                    })
+                })
+                .flatten();
+            parent
+                .or_else(|| {
+                    turn_checkpoints.iter().copied().find(|c| {
+                        c.status == CheckpointStatus::Ready && c.app_run_ordinal == Some(from)
+                    })
+                })
+                .map(|c| c.git_ref.to_string())
+                .ok_or_else(|| ref_unavailable(from))?
+        };
+        t3_git::checkpoint::diff_checkpoints_with(
             std::path::Path::new(&scope.cwd),
-            &reference(from),
-            &reference(to),
+            &from_ref,
+            to_checkpoint.git_ref.as_str(),
+            ignore_whitespace,
         )
         .await
         .map(|diff| diff.patch)
-        .map_err(|e| format!("could not be diffed: {e}"))
+        .map_err(|error| TurnDiffError::new("VcsProcessExitError", error.to_string()))
     }
 
     pub(crate) async fn projection(
@@ -623,6 +731,20 @@ impl Orchestrator {
         let id = thread_id.clone();
         self.blocking(move |store| store.thread_projection(&id))
             .await
+    }
+}
+
+/// Why a turn diff could not be produced: the tag of T3's `CheckpointServiceError` and its
+/// message, which the wire carries as `cause`.
+#[derive(Debug)]
+pub(crate) struct TurnDiffError {
+    pub name: &'static str,
+    pub message: String,
+}
+
+impl TurnDiffError {
+    fn new(name: &'static str, message: String) -> Self {
+        Self { name, message }
     }
 }
 

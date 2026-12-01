@@ -67,6 +67,9 @@ pub(crate) struct ActiveTurn {
     pending: PendingRequests<PendingPermission>,
     steers: Vec<PendingSteer>,
     interrupted: bool,
+    /// The uuid of the last assistant message of the conversation itself (not a subagent's):
+    /// where `--resume-session-at` can rewind to.
+    cursor: Option<String>,
 }
 
 impl ActiveTurn {
@@ -88,6 +91,7 @@ impl ActiveTurn {
             pending: PendingRequests::default(),
             steers: Vec::new(),
             interrupted: false,
+            cursor: None,
         };
         out.push(ProviderEvent::TurnUpdated {
             turn: turn.provider_turn(TurnStatus::Running),
@@ -184,7 +188,14 @@ impl ActiveTurn {
         match frame["type"].as_str()? {
             // Subagent token streams are not surfaced; their snapshots are.
             "stream_event" if parent.is_none() => self.on_stream_event(&frame["event"], out),
-            "assistant" => self.on_assistant(&frame["message"], parent, out),
+            "assistant" => {
+                if parent.is_none()
+                    && let Some(uuid) = frame["uuid"].as_str()
+                {
+                    self.cursor = Some(uuid.to_owned());
+                }
+                self.on_assistant(&frame["message"], parent, out)
+            }
             "user" => self.on_tool_results(frame, out),
             "result" => return self.on_result(frame, out),
             _ => {}
@@ -539,6 +550,7 @@ impl ActiveTurn {
             failure,
             thread_disposition,
             usage,
+            native_turn_id: self.cursor.clone(),
         }
     }
 

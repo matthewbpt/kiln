@@ -198,6 +198,7 @@ fn kinds(items: &[TranscriptItem]) -> Vec<&'static str> {
             ItemKind::Question { .. } => "question",
             ItemKind::Plan { .. } => "plan",
             ItemKind::Error { .. } => "error",
+            ItemKind::TurnChanges(_) => "changes",
         })
         .collect()
 }
@@ -802,25 +803,140 @@ fn the_diff_text_joins_the_thread_diff_and_prefixes_repository_paths() {
     assert!(only.starts_with("diff --git a/api/x.rs b/api/x.rs"));
 }
 
-#[test]
-fn only_ready_checkpoints_count_as_turns() {
-    let mut value = serde_json::to_value(&projections()[0]).unwrap();
-    let checkpoints = value["checkpoints"].as_array().unwrap().clone();
-    assert!(!checkpoints.is_empty(), "the fixture has checkpoints");
-    let expected = checkpoints
-        .iter()
-        .filter(|c| c["status"] == "ready")
-        .filter_map(|c| c["appRunOrdinal"].as_u64())
-        .max()
-        .unwrap_or(0);
-    assert_eq!(
-        turn_count(&serde_json::from_value(value.clone()).unwrap()),
-        expected
+/// A real T3 server's projections of one worktree thread: two turns, a revert to turn 1 with its
+/// files, then a third turn (`docs/reference/fixtures/ws/oracle/checkpoints.json`).
+fn oracle(key: &str) -> wire::ThreadProjection {
+    let path = format!(
+        "{}/../../docs/reference/fixtures/ws/oracle/checkpoints.json",
+        env!("CARGO_MANIFEST_DIR")
     );
+    let all: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    serde_json::from_value(all[key].clone()).unwrap()
+}
+
+#[test]
+fn turns_are_the_ready_checkpoints_and_skip_what_a_rewind_made_stale() {
+    assert_eq!(turns(&oracle("afterTurn2")), [1, 2]);
+    // The rewound turn's checkpoint is stale: only turn 1 has a diff.
+    assert_eq!(turns(&oracle("afterRollback")), [1]);
+    // Turn counts are run ordinals, so the next turn is 3 and there is a gap.
+    assert_eq!(turns(&oracle("afterTurn3")), [1, 3]);
+
+    let mut value = serde_json::to_value(oracle("afterTurn2")).unwrap();
     for c in value["checkpoints"].as_array_mut().unwrap() {
         c["status"] = json!("missing");
     }
-    assert_eq!(turn_count(&serde_json::from_value(value).unwrap()), 0);
+    assert!(turns(&serde_json::from_value(value).unwrap()).is_empty());
+}
+
+#[test]
+fn each_user_message_rewinds_to_the_turn_before_it() {
+    let projection = oracle("afterTurn2");
+    let found = checkpoints(&projection);
+    let mut points: Vec<_> = found.reverts.iter().collect();
+    points.sort_by_key(|(_, point)| point.turn);
+    let turns: Vec<_> = points
+        .iter()
+        .map(|(_, p)| (p.turn, p.files_restorable))
+        .collect();
+    // The first message goes back to the thread's start (the baseline), the second to turn 1.
+    assert_eq!(turns, [(0, true), (1, true)]);
+    let first_message = projection
+        .visible_turn_items
+        .iter()
+        .filter_map(|row| row.item.known())
+        .find_map(|item| match &item.body {
+            wire::TurnItemBody::UserMessage(m) => Some(ItemId::new(m.message_id.as_str())),
+            _ => None,
+        })
+        .unwrap();
+    let point = &found.reverts[&first_message];
+    assert!(
+        point.checkpoint_id.ends_with(":name:0"),
+        "{}",
+        point.checkpoint_id
+    );
+    assert!(point.scope_id.starts_with("checkpoint-scope:thread:"));
+}
+
+#[test]
+fn a_rewound_thread_offers_only_what_is_still_in_the_transcript() {
+    // Turn 2 is rolled back: its message and diff are gone, the first turn's remain.
+    let rewound = checkpoints(&oracle("afterRollback"));
+    assert_eq!(rewound.reverts.len(), 1);
+    assert_eq!(rewound.reverts.values().next().unwrap().turn, 0);
+    // After a new turn (ordinal 3) its message rewinds to turn 1, the last kept one.
+    let continued = checkpoints(&oracle("afterTurn3"));
+    let mut rewinds: Vec<_> = continued.reverts.values().map(|p| p.turn).collect();
+    rewinds.sort_unstable();
+    assert_eq!(rewinds, [0, 1]);
+}
+
+#[test]
+fn a_running_turns_message_has_no_rewind_point() {
+    let mut value = serde_json::to_value(oracle("afterTurn2")).unwrap();
+    value["runs"][1]["status"] = json!("running");
+    let found = checkpoints(&serde_json::from_value(value).unwrap());
+    assert_eq!(found.reverts.len(), 1, "only the finished first turn");
+}
+
+#[test]
+fn a_turns_checkpoint_item_becomes_its_changed_files() {
+    let items = transcript(&oracle("afterTurn2"));
+    let changes: Vec<&TurnChanges> = items
+        .iter()
+        .filter_map(|i| match &i.kind {
+            ItemKind::TurnChanges(c) => Some(c),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(changes.len(), 2);
+    assert_eq!(changes[0].turn, 1);
+    assert_eq!(changes[0].files[0].path, "one.txt");
+    assert_eq!(
+        (
+            changes[0].total_files,
+            changes[0].additions,
+            changes[0].deletions
+        ),
+        (1, 1, 0)
+    );
+    assert_eq!(changes[1].turn, 2);
+    assert_eq!(changes[1].files[0].path, "two.txt");
+
+    // Rolled-back runs leave the transcript with their changes.
+    let after: Vec<_> = transcript(&oracle("afterRollback"))
+        .into_iter()
+        .filter_map(|i| match i.kind {
+            ItemKind::TurnChanges(c) => Some(c.turn),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(after, [1]);
+    let continued: Vec<_> = transcript(&oracle("afterTurn3"))
+        .into_iter()
+        .filter_map(|i| match i.kind {
+            ItemKind::TurnChanges(c) => Some(c.turn),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(continued, [1, 3]);
+}
+
+#[test]
+fn reverting_dispatches_checkpoint_rollback_with_the_files_choice() {
+    let command = Command::RevertToTurn {
+        thread_id: ThreadId::new("t1"),
+        checkpoint_id: "checkpoint:x:name:1".into(),
+        scope_id: "checkpoint-scope:x".into(),
+        restore_files: true,
+    };
+    let json = as_json(&dispatch_command(&command, &ThreadFacts::default()).unwrap());
+    assert_eq!(json["type"], "checkpoint.rollback");
+    assert_eq!(json["threadId"], "t1");
+    assert_eq!(json["checkpointId"], "checkpoint:x:name:1");
+    assert_eq!(json["scopeId"], "checkpoint-scope:x");
+    assert_eq!(json["restoreFiles"], true);
 }
 
 #[test]

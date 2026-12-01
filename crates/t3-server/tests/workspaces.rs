@@ -84,8 +84,16 @@ async fn a_turn_in_a_new_worktree_changes_files_there_and_lands_a_checkpoint_wit
     assert!(std::path::Path::new(&worktree).join("new.txt").exists());
     assert!(!repo.path().join("new.txt").exists());
 
-    let checkpoint = &done["checkpoints"][0];
+    // The baseline before the run (ordinal 0), then the run's own checkpoint.
+    assert_eq!(done["checkpoints"][0]["ordinalWithinScope"], 0);
+    assert_eq!(done["checkpoints"][0]["appRunOrdinal"], Value::Null);
+    assert_eq!(done["checkpoints"][0]["status"], "ready");
+    let checkpoint = &done["checkpoints"][1];
     assert_eq!(checkpoint["status"], "ready");
+    assert_eq!(
+        checkpoint["parentCheckpointId"],
+        done["checkpoints"][0]["id"]
+    );
     assert_eq!(checkpoint["files"][0]["path"], "new.txt");
     assert_eq!(checkpoint["files"][0]["additions"], 2);
 
@@ -128,7 +136,9 @@ async fn a_checkpoint_lands_even_when_the_workspace_is_not_a_git_repository() {
         p["runs"][0]["checkpointId"].is_string()
     })
     .await;
-    assert_eq!(done["checkpoints"][0]["status"], "error");
+    // As T3 records them for a folder that is not a repository.
+    assert_eq!(done["checkpoints"][0]["status"], "missing");
+    assert_eq!(done["checkpoints"][1]["status"], "missing");
     assert_eq!(done["runs"][0]["status"], "completed");
 }
 

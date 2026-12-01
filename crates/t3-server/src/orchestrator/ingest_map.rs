@@ -14,8 +14,8 @@ use t3_protocol::ids::{
     message_from_provider_item, root_node, turn_item_from_provider_item,
 };
 use t3_protocol::orchestration::{
-    ConversationMessage, ProviderFailure, ProviderFailureClass, ProviderSession,
-    ProviderSessionStatus, RuntimeRequest, TurnItem, TurnItemBody,
+    ConversationMessage, NativeRefStrength, ProviderFailure, ProviderFailureClass, ProviderRef,
+    ProviderSession, ProviderSessionStatus, RuntimeRequest, TurnItem, TurnItemBody,
 };
 use t3_protocol::time::Timestamp;
 use t3_providers::events::{
@@ -152,7 +152,22 @@ impl EventMapper {
                         )
                     }
                 };
-                vec![ProviderInput::TurnCompleted { run_id, outcome }]
+                let mut inputs = Vec::new();
+                // Where the conversation stands now: what a rollback to this turn resumes at.
+                if let Some(native_id) = terminal.native_turn_id {
+                    inputs.push(ProviderInput::TurnCursor {
+                        run_id: run_id.clone(),
+                        native_turn_ref: ProviderRef {
+                            driver: self.driver.as_str().into(),
+                            native_id: Some(native_id),
+                            strength: NativeRefStrength::Weak,
+                            fingerprint: None,
+                            ordinal: None,
+                        },
+                    });
+                }
+                inputs.push(ProviderInput::TurnCompleted { run_id, outcome });
+                inputs
             }
             // Already known when the turn was started, owned by the domain, or not stored.
             ProviderEvent::SessionUpdated { session } => self.session_update(session, now),
@@ -536,6 +551,7 @@ mod tests {
                 failure: None,
                 thread_disposition: ThreadDisposition::Reusable,
                 usage: None,
+                native_turn_id: None,
             })
         };
         assert!(
@@ -828,6 +844,7 @@ mod tests {
                 additional_directories: vec![],
                 append_system_prompt: None,
                 title: None,
+                resume_session_at: None,
             })
             .await
             .unwrap();

@@ -216,6 +216,8 @@ impl FakeSession {
             failure: None,
             thread_disposition: ThreadDisposition::Reusable,
             usage: None,
+            // Like Claude's last assistant message uuid: where a rollback resumes.
+            native_turn_id: (status == TurnStatus::Completed).then(|| format!("cursor:{turn_id}")),
         })
     }
 }
@@ -374,6 +376,8 @@ pub fn terminal(ctx: &TurnCtx, status: TurnStatus) -> Step {
         failure: None,
         thread_disposition: ThreadDisposition::Reusable,
         usage: None,
+        native_turn_id: (status == TurnStatus::Completed)
+            .then(|| format!("cursor:{}", ctx.provider_turn_id)),
     }))
 }
 

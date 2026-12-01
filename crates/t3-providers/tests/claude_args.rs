@@ -19,6 +19,7 @@ fn input(native_thread: NativeThread, runtime_policy: RuntimePolicy) -> OpenSess
         additional_directories: vec![],
         append_system_prompt: None,
         title: None,
+        resume_session_at: None,
     }
 }
 
@@ -132,6 +133,28 @@ fn resumed_plan_mode_thread_without_thinking() {
             "--settings",
             r#"{"alwaysThinkingEnabled":false}"#,
         ]
+    );
+}
+
+#[test]
+fn a_rewound_thread_resumes_at_the_kept_message() {
+    let mut input = input(
+        NativeThread::Resume("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".into()),
+        RuntimePolicy {
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+        },
+    );
+    input.resume_session_at = Some("99999999-8888-4777-8666-555555555555".into());
+    let spec = launch_spec(&PathBuf::from("claude"), &input, &[]);
+    let position = |flag: &str| spec.args.iter().position(|a| a == flag).unwrap();
+    assert_eq!(
+        spec.args[position("--resume") + 1],
+        "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+    );
+    assert_eq!(
+        spec.args[position("--resume-session-at") + 1],
+        "99999999-8888-4777-8666-555555555555"
     );
 }
 

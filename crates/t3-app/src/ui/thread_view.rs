@@ -258,19 +258,51 @@ impl Workspace {
     ) -> AnyElement {
         let element_id = SharedString::from(format!("item-{}", item.id.as_str()));
         match &item.kind {
-            ItemKind::UserMessage { text } => div()
-                .flex()
-                .justify_end()
-                .child(
-                    div()
-                        .max_w(relative(0.8))
-                        .px_4()
-                        .py_2p5()
-                        .rounded_xl()
-                        .bg(tokens.message_surface)
-                        .child(text.clone()),
-                )
-                .into_any_element(),
+            ItemKind::UserMessage { text } => {
+                // "Edit from here": back to before this message (T3's pencil on a user message).
+                let can_edit = self
+                    .list_thread
+                    .as_ref()
+                    .is_some_and(|thread| self.state.revert_point(thread, &item.id).is_some());
+                let message = item.id.clone();
+                div()
+                    .group("user-message")
+                    .flex()
+                    .items_start()
+                    .justify_end()
+                    .gap_1()
+                    .when(can_edit, |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .invisible()
+                                .group_hover("user-message", |s| s.visible())
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "edit-from-{}",
+                                        item.id.as_str()
+                                    )))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Undo2)
+                                    .tooltip("Edit from here")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.begin_revert(&message, cx)
+                                    })),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .max_w(relative(0.8))
+                            .px_4()
+                            .py_2p5()
+                            .rounded_xl()
+                            .bg(tokens.message_surface)
+                            .child(text.clone()),
+                    )
+                    .into_any_element()
+            }
             ItemKind::AssistantMessage {
                 markdown,
                 streaming,
@@ -480,6 +512,99 @@ impl Workspace {
                         )
                 }))
                 .into_any_element(),
+            ItemKind::TurnChanges(changes) => {
+                let turn = changes.turn;
+                let more = changes
+                    .total_files
+                    .saturating_sub(changes.files.len() as u64);
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .px_3()
+                    .py_2()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(tokens.border)
+                    .bg(tokens.card)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_sm()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(format!(
+                                        "Changed {} file{}",
+                                        changes.total_files,
+                                        if changes.total_files == 1 { "" } else { "s" }
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_xs()
+                                    .text_color(tokens.success_foreground)
+                                    .child(format!("+{}", changes.additions)),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_xs()
+                                    .text_color(tokens.error_foreground)
+                                    .child(format!("\u{2212}{}", changes.deletions)),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "diff-{}",
+                                    item.id.as_str()
+                                )))
+                                .ghost()
+                                .xsmall()
+                                .label("View diff")
+                                .on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.open_turn_diff(turn, cx)
+                                    }),
+                                ),
+                            ),
+                    )
+                    .children(changes.files.iter().map(|file| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_xs()
+                            .font_family(mono_font())
+                            .text_color(tokens.muted_foreground)
+                            .child(div().flex_1().min_w_0().truncate().child(file.path.clone()))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_color(tokens.success_foreground)
+                                    .child(format!("+{}", file.additions)),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_color(tokens.error_foreground)
+                                    .child(format!("\u{2212}{}", file.deletions)),
+                            )
+                    }))
+                    .when(more > 0, |d| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(tokens.muted_foreground)
+                                .child(format!("and {more} more")),
+                        )
+                    })
+                    .into_any_element()
+            }
             ItemKind::Error { message } => div()
                 .flex()
                 .items_start()
