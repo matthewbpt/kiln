@@ -379,3 +379,64 @@ fn marking_unread_needs_a_finished_run() {
         "{refused}"
     );
 }
+
+#[test]
+fn auto_settle_settles_an_untouched_thread_at_the_time_it_was_decided_for() {
+    let mut h = Harness::with_thread();
+    let snapshot_at = h.now().to_string();
+    h.tick(1_000);
+    let plan = h
+        .dispatch(cmd(
+            "thread.auto-settle",
+            json!({"snapshotAt": snapshot_at, "settledAt": "2026-01-01T00:00:00.000Z"}),
+        ))
+        .unwrap();
+    assert_eq!(event_types(&plan), ["thread.settled"]);
+    let shell = h.shell();
+    assert_eq!(shell.settled_override, Some(SettledOverride::Settled));
+    assert_eq!(
+        shell.settled_at.unwrap().to_string(),
+        "2026-01-01T00:00:00.000Z"
+    );
+}
+
+#[test]
+fn auto_settle_yields_to_changes_since_the_sweep_and_to_the_users_own_choice() {
+    let mut h = Harness::with_thread();
+    let before = h.now().to_string();
+    h.tick(1_000);
+    // A rename after the sweep looked: the thread changed, so it is left alone.
+    h.dispatch(cmd("thread.metadata.update", json!({"title": "Renamed"})))
+        .unwrap();
+    let refused = h
+        .dispatch(cmd("thread.auto-settle", json!({"snapshotAt": before})))
+        .unwrap_err();
+    assert!(refused.to_string().contains("changed before"), "{refused}");
+
+    // Any explicit override (even the user bringing it back) opts out.
+    h.tick(1_000);
+    let now = h.now().to_string();
+    h.dispatch(cmd("thread.unsettle", json!({"reason": "user"})))
+        .unwrap();
+    h.tick(1_000);
+    let refused = h
+        .dispatch(cmd("thread.auto-settle", json!({"snapshotAt": now})))
+        .unwrap_err();
+    assert!(refused.to_string().contains("changed before"), "{refused}");
+}
+
+#[test]
+fn auto_settle_set_opts_a_thread_out_and_back_in() {
+    let mut h = Harness::with_thread();
+    let plan = h
+        .dispatch(cmd("thread.auto-settle.set", json!({"enabled": false})))
+        .unwrap();
+    assert_eq!(event_types(&plan), ["thread.auto-settle-set"]);
+    assert!(h.projection().thread.auto_settle_disabled_at.flatten().is_some());
+
+    let plan = h
+        .dispatch(cmd("thread.auto-settle.set", json!({"enabled": true})))
+        .unwrap();
+    assert_eq!(event_types(&plan), ["thread.auto-settle-set"]);
+    assert!(h.projection().thread.auto_settle_disabled_at.flatten().is_none());
+}

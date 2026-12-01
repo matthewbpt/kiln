@@ -142,6 +142,9 @@ fn now() -> String {
 
 fn server_config(state: &ServerState) -> ServerConfig {
     let home = state.home.display();
+    let mut settings = default_server_settings();
+    settings["sidebarAutoSettleAfterDays"] =
+        serde_json::json!(crate::settlement::configured_days(&state.home));
     ServerConfig {
         environment: state.descriptor.clone(),
         auth: state.auth.clone(),
@@ -162,7 +165,7 @@ fn server_config(state: &ServerState) -> ServerConfig {
             otlp_metrics_enabled: false,
             otlp_logs_enabled: false,
         },
-        settings: default_server_settings(),
+        settings,
         server_time: Some(now()),
         other: managed_roots(&state.orchestrator),
     }

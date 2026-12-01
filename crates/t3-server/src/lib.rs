@@ -28,6 +28,7 @@ pub mod rpc;
 pub mod runtime_state;
 mod session;
 mod sessions;
+pub mod settlement;
 pub mod terminal;
 mod vcs_rpc;
 mod workspace;
@@ -269,11 +270,16 @@ impl App {
                 tracing::error!(%error, "server stopped");
             }
         });
-        let workers = effects::spawn_workers(
+        let mut workers = effects::spawn_workers(
             &orchestrator,
             self.state.shutdown.clone(),
             self.options.effect_workers.max(1),
         );
+        workers.push(settlement::spawn(
+            orchestrator.clone(),
+            settlement::configured_days(&self.state.home),
+            self.state.shutdown.clone(),
+        ));
         orchestrator.wake_effects();
         // Tasks that were waiting on another environment when the last run stopped.
         self.peer.remote_delegation().resume().await;

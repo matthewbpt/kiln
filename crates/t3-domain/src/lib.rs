@@ -19,6 +19,7 @@ mod ingest;
 mod projection;
 mod query;
 mod rejection;
+mod settlement;
 mod shell;
 
 pub use caps::{Caps, TurnCaps};
@@ -33,6 +34,7 @@ pub use ids::{IdSource, SequentialIds};
 pub use ingest::{ProviderInput, TurnOutcome, TurnStarted, ingest};
 pub use projection::{apply, empty_projection};
 pub use rejection::Rejection;
+pub use settlement::{auto_settlement_at, is_auto_settlement_candidate, is_snoozed};
 pub use shell::thread_shell;
 
 use t3_protocol::orchestration::DomainEvent;

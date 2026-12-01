@@ -65,6 +65,12 @@ pub fn decide(
             settled_at,
             ..
         } => thread::settle(&mut ctx, expected_latest_run_id.as_ref(), *settled_at)?,
+        Command::ThreadAutoSettle {
+            snapshot_at,
+            settled_at,
+            ..
+        } => thread::auto_settle(&mut ctx, *snapshot_at, *settled_at)?,
+        Command::ThreadAutoSettleSet { enabled, .. } => thread::auto_settle_set(&mut ctx, *enabled),
         Command::ThreadUnsettle {
             restore_unsettled_at,
             ..
@@ -151,6 +157,16 @@ fn target(
             ..
         }
         | ThreadUnsettle {
+            command_id,
+            thread_id,
+            ..
+        }
+        | ThreadAutoSettle {
+            command_id,
+            thread_id,
+            ..
+        }
+        | ThreadAutoSettleSet {
             command_id,
             thread_id,
             ..
