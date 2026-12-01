@@ -156,13 +156,12 @@ impl EnvironmentClient {
         upload: &OutgoingAttachment,
     ) -> Result<ChatAttachment, AttachmentError> {
         let size = upload.bytes.len() as u64;
-        let (kind, mime) = match check(&upload.name, &upload.mime_type, size)
-            .map_err(AttachmentError::Refused)?
-        {
-            Classified::Image(mime) => ("image", mime),
-            Classified::File(mime) => ("file", mime),
-            Classified::Unsupported => unreachable!("check refuses them"),
-        };
+        let (kind, mime) =
+            match check(&upload.name, &upload.mime_type, size).map_err(AttachmentError::Refused)? {
+                Classified::Image(mime) => ("image", mime),
+                Classified::File(mime) => ("file", mime),
+                Classified::Unsupported => unreachable!("check refuses them"),
+            };
         let minted = self
             .call(
                 "attachments.createUploadUrl",

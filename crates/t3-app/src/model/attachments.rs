@@ -64,12 +64,7 @@ impl ComposerAttachments {
 
     /// Adds a file. The same bytes under the same name and type are not added twice (a repeated
     /// paste). `Err` says why the file cannot be attached.
-    pub fn add(
-        &mut self,
-        name: &str,
-        mime_type: &str,
-        bytes: Arc<[u8]>,
-    ) -> Result<u64, String> {
+    pub fn add(&mut self, name: &str, mime_type: &str, bytes: Arc<[u8]>) -> Result<u64, String> {
         let classified = rules::check(name, mime_type, bytes.len() as u64)?;
         let (kind, mime) = match classified.clone() {
             Classified::Image(mime) => (AttachmentKind::Image, mime),
@@ -215,10 +210,22 @@ mod tests {
     #[test]
     fn a_file_the_server_would_refuse_is_refused_here_with_a_reason() {
         let mut list = ComposerAttachments::default();
-        assert!(list.add("x.bmp", "image/bmp", bytes(b"bmp")).unwrap_err().contains("cannot be sent"));
-        assert!(list.add("e.txt", "text/plain", bytes(b"")).unwrap_err().contains("empty"));
+        assert!(
+            list.add("x.bmp", "image/bmp", bytes(b"bmp"))
+                .unwrap_err()
+                .contains("cannot be sent")
+        );
+        assert!(
+            list.add("e.txt", "text/plain", bytes(b""))
+                .unwrap_err()
+                .contains("empty")
+        );
         let big: Arc<[u8]> = Arc::from(vec![0u8; 10 * 1024 * 1024 + 1]);
-        assert!(list.add("big.png", "image/png", big.clone()).unwrap_err().contains("10 MB"));
+        assert!(
+            list.add("big.png", "image/png", big.clone())
+                .unwrap_err()
+                .contains("10 MB")
+        );
         // The same size is fine for a file (50 MB limit).
         assert!(list.add("big.bin", "application/octet-stream", big).is_ok());
         assert_eq!(list.items().len(), 1);
@@ -228,11 +235,19 @@ mod tests {
     fn an_untyped_drag_is_typed_by_its_extension_and_svg_is_a_file() {
         let mut list = ComposerAttachments::default();
         list.add("photo.JPG", "", bytes(b"jpg")).unwrap();
-        list.add("logo.svg", "image/svg+xml", bytes(b"<svg/>")).unwrap();
-        let kinds: Vec<_> = list.items().iter().map(|a| (a.mime_type.as_str(), a.kind)).collect();
+        list.add("logo.svg", "image/svg+xml", bytes(b"<svg/>"))
+            .unwrap();
+        let kinds: Vec<_> = list
+            .items()
+            .iter()
+            .map(|a| (a.mime_type.as_str(), a.kind))
+            .collect();
         assert_eq!(
             kinds,
-            [("image/jpeg", AttachmentKind::Image), ("image/svg+xml", AttachmentKind::File)]
+            [
+                ("image/jpeg", AttachmentKind::Image),
+                ("image/svg+xml", AttachmentKind::File)
+            ]
         );
     }
 

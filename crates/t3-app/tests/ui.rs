@@ -2835,7 +2835,8 @@ fn the_diff_shortcut_opens_changes_even_after_the_panel_was_left_on_tasks(cx: &m
 
 // ---- attachments ------------------------------------------------------------------------
 
-const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89";
+const PNG: &[u8] =
+    b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89";
 
 #[gpui_kit::test]
 fn pasting_an_image_adds_a_thumbnail_that_goes_with_the_next_message_and_can_be_removed(
@@ -2853,10 +2854,9 @@ fn pasting_an_image_adds_a_thumbnail_that_goes_with_the_next_message_and_can_be_
             .read(cx)
             .composer_focus_handle(cx)
             .focus(window, cx);
-        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_image(&gpui_kit::Image::from_bytes(
-            gpui_kit::ImageFormat::Png,
-            PNG.to_vec(),
-        )));
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_image(
+            &gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, PNG.to_vec()),
+        ));
     });
     step(cx, &|window, cx| window.press("secondary-v", cx));
     step(cx, &|window, cx| {
@@ -2879,10 +2879,9 @@ fn pasting_an_image_adds_a_thumbnail_that_goes_with_the_next_message_and_can_be_
             .read(cx)
             .composer_focus_handle(cx)
             .focus(window, cx);
-        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_image(&gpui_kit::Image::from_bytes(
-            gpui_kit::ImageFormat::Png,
-            PNG.to_vec(),
-        )));
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_image(
+            &gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, PNG.to_vec()),
+        ));
     });
     step(cx, &|window, cx| window.press("secondary-v", cx));
     step(cx, &|window, cx| window.input("what is this?", cx));
@@ -2912,7 +2911,9 @@ fn a_dropped_file_becomes_a_chip_and_an_unsendable_one_is_a_notice(cx: &mut Test
     cx.update_window(window.into(), |_, window, cx| {
         window.render_frame(cx);
         window.click("thread-t-relay", cx);
-        workspace.update(cx, |w, cx| w.attach_paths(vec![notes.clone(), bmp.clone()], cx));
+        workspace.update(cx, |w, cx| {
+            w.attach_paths(vec![notes.clone(), bmp.clone()], cx)
+        });
     })
     .unwrap();
     cx.run_until_parked();

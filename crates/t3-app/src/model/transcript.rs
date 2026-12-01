@@ -45,8 +45,13 @@ impl Transcript {
             Some(&ix) => {
                 let mut item = item;
                 if let (
-                    ItemKind::UserMessage { attachments: shown, .. },
-                    ItemKind::UserMessage { attachments: incoming, .. },
+                    ItemKind::UserMessage {
+                        attachments: shown, ..
+                    },
+                    ItemKind::UserMessage {
+                        attachments: incoming,
+                        ..
+                    },
                 ) = (&self.items[ix].kind, &mut item.kind)
                 {
                     super::attachments::carry_local_bytes(shown, incoming);

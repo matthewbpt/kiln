@@ -730,7 +730,7 @@ impl ClientBackend {
                     client
                         .fetch_attachment(&wire)
                         .await
-                        .map(|bytes| Arc::<[u8]>::from(bytes))
+                        .map(Arc::<[u8]>::from)
                         .map_err(|error| error.to_string())
                 }
             };

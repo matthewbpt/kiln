@@ -130,10 +130,8 @@ fn streamed_changes_become_item_upserts() {
     let prev = items();
     let mut next = prev.clone();
     // The last item changes in place and a new one is appended.
-    if let ItemKind::AssistantMessage { markdown, .. } | ItemKind::UserMessage {
-        text: markdown, ..
-    } =
-        &mut next.last_mut().unwrap().kind
+    if let ItemKind::AssistantMessage { markdown, .. }
+    | ItemKind::UserMessage { text: markdown, .. } = &mut next.last_mut().unwrap().kind
     {
         markdown.push_str(" more");
     } else if let ItemKind::ToolCall { detail, .. } = &mut next.last_mut().unwrap().kind {

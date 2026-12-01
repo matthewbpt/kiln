@@ -1300,10 +1300,17 @@ fn a_new_thread_draft_launches_with_its_attachments() {
         ComposerAction::Send { enabled: false },
         "nothing to send yet"
     );
-    s.add_composer_attachment("shot.png", "image/png", std::sync::Arc::from(&b"\x89PNG\r\n\x1a\nxx"[..]))
-        .unwrap();
+    s.add_composer_attachment(
+        "shot.png",
+        "image/png",
+        std::sync::Arc::from(&b"\x89PNG\r\n\x1a\nxx"[..]),
+    )
+    .unwrap();
     assert_eq!(s.composer_action(), ComposerAction::Send { enabled: true });
-    let Command::LaunchThread { attachments, text, .. } = launch(s.submit_composer(t(1))) else {
+    let Command::LaunchThread {
+        attachments, text, ..
+    } = launch(s.submit_composer(t(1)))
+    else {
         panic!("a launch");
     };
     assert_eq!(text, "");

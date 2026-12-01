@@ -1061,11 +1061,17 @@ impl AppState {
     }
 
     /// The bytes to draw an attachment's thumbnail from, if this computer has them.
-    pub fn attachment_preview(&self, attachment: &MessageAttachment) -> Option<std::sync::Arc<[u8]>> {
-        attachment.local.clone().or_else(|| match self.previews.get(&attachment.id) {
-            Some(Preview::Ready(bytes)) => Some(bytes.clone()),
-            _ => None,
-        })
+    pub fn attachment_preview(
+        &self,
+        attachment: &MessageAttachment,
+    ) -> Option<std::sync::Arc<[u8]>> {
+        attachment
+            .local
+            .clone()
+            .or_else(|| match self.previews.get(&attachment.id) {
+                Some(Preview::Ready(bytes)) => Some(bytes.clone()),
+                _ => None,
+            })
     }
 
     /// Whether fetching an attachment's bytes failed (the thumbnail shows a placeholder).
@@ -1086,7 +1092,8 @@ impl AppState {
             if self.previews.contains_key(&attachment.id) {
                 continue;
             }
-            self.previews.insert(attachment.id.clone(), Preview::Loading);
+            self.previews
+                .insert(attachment.id.clone(), Preview::Loading);
             self.pending_loads.push(Command::LoadAttachment {
                 thread_id: thread_id.clone(),
                 attachment: attachment.clone(),

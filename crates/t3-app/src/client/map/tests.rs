@@ -519,7 +519,8 @@ fn a_drafts_first_send_becomes_launch_thread_input_like_the_web_clients() {
 #[test]
 fn the_workspace_choices_map_to_the_three_launch_strategies() {
     let strategy = |plan| {
-        launch_input(&launch(plan), &ProjectId::new("p1"), &[]).unwrap()["workspaceStrategy"].clone()
+        launch_input(&launch(plan), &ProjectId::new("p1"), &[]).unwrap()["workspaceStrategy"]
+            .clone()
     };
     assert_eq!(
         strategy(WorkspacePlan::Root { branch: None }),

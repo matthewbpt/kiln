@@ -909,7 +909,8 @@ async fn a_workspaces_files_are_listed_folder_by_folder_and_read_through_the_ser
     launched.shutdown().await;
 }
 
-const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89";
+const PNG: &[u8] =
+    b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89";
 
 fn outgoing(name: &str, mime: &str, bytes: &[u8]) -> t3_client::attachments::OutgoingAttachment {
     t3_client::attachments::OutgoingAttachment {
@@ -928,7 +929,12 @@ fn message_with_attachments(
     move |update| match update {
         Update::ItemUpserted {
             thread_id,
-            item: TranscriptItem { id, kind: ItemKind::UserMessage { attachments, .. }, .. },
+            item:
+                TranscriptItem {
+                    id,
+                    kind: ItemKind::UserMessage { attachments, .. },
+                    ..
+                },
         } if *thread_id == thread && *id == item && !attachments.is_empty() => {
             Some(attachments.clone())
         }
@@ -997,9 +1003,10 @@ async fn a_drafts_attachments_are_uploaded_with_the_launch_and_a_followup_can_fe
         attachment: sent[0].clone(),
     });
     let bytes = next(&rx, |u| match u {
-        Update::AttachmentLoaded { attachment_id, result } if *attachment_id == sent[0].id => {
-            Some(result.clone().expect("the image loads"))
-        }
+        Update::AttachmentLoaded {
+            attachment_id,
+            result,
+        } if *attachment_id == sent[0].id => Some(result.clone().expect("the image loads")),
         _ => None,
     })
     .await;
@@ -1031,13 +1038,20 @@ async fn a_message_whose_upload_fails_is_not_sent_and_says_why() {
         runtime_mode: RuntimeMode::FullAccess,
         workspace: WorkspacePlan::Root { branch: None },
         // Over the 10 MB image limit: refused before any byte is sent.
-        attachments: vec![outgoing("big.png", "image/png", &vec![0u8; 11 * 1024 * 1024])],
+        attachments: vec![outgoing(
+            "big.png",
+            "image/png",
+            &vec![0u8; 11 * 1024 * 1024],
+        )],
     });
     let message = next(&rx, |u| match u {
         Update::LaunchFailed { message, .. } => Some(message.clone()),
         _ => None,
     })
     .await;
-    assert!(message.contains("big.png") && message.contains("10 MB"), "{message}");
+    assert!(
+        message.contains("big.png") && message.contains("10 MB"),
+        "{message}"
+    );
     launched.shutdown().await;
 }

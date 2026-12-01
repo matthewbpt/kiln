@@ -321,7 +321,8 @@ async fn uploads_and_sends_an_attachment_through_a_real_t3_server() {
         .expect("pairing with the real server");
     wait_for(client.connection_state(), |s| *s == ConnectionState::Ready).await;
 
-    let png: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89";
+    let png: &[u8] =
+        b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89";
     let image = client
         .upload_attachment(&OutgoingAttachment {
             name: "pixel.png".into(),
@@ -392,10 +393,16 @@ async fn uploads_and_sends_an_attachment_through_a_real_t3_server() {
     assert_eq!(message.attachments.len(), 2);
     for (claimed, sent) in message.attachments.iter().zip([&image, &notes]) {
         assert!(!claimed.id.as_str().starts_with("pending-"), "{claimed:?}");
-        assert_eq!((&claimed.name, claimed.size_bytes), (&sent.name, sent.size_bytes));
+        assert_eq!(
+            (&claimed.name, claimed.size_bytes),
+            (&sent.name, sent.size_bytes)
+        );
     }
     assert_eq!(
-        client.fetch_attachment(&message.attachments[0]).await.unwrap(),
+        client
+            .fetch_attachment(&message.attachments[0])
+            .await
+            .unwrap(),
         png
     );
 }

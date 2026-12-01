@@ -579,9 +579,7 @@ impl AppState {
         let Some(mut draft) = self.new_draft.take() else {
             return;
         };
-        if draft.text.trim().is_empty()
-            && draft.attachments.is_empty()
-            && draft.launching.is_none()
+        if draft.text.trim().is_empty() && draft.attachments.is_empty() && draft.launching.is_none()
         {
             return;
         }

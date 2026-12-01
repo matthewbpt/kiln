@@ -50,13 +50,17 @@ fn a_dropped_path_is_typed_by_its_extension() {
     assert_eq!(guess_mime("a.jpeg"), "image/jpeg");
     assert_eq!(guess_mime("Makefile"), "application/octet-stream");
     // The guess feeds the classifier, so a dropped photo is an image and an unknown file a file.
-    assert_eq!(classify("a.webp", guess_mime("a.webp")), Classified::Image("image/webp".into()));
-    assert_eq!(classify("a.rs", guess_mime("a.rs")), Classified::File("application/octet-stream".into()));
+    assert_eq!(
+        classify("a.webp", guess_mime("a.webp")),
+        Classified::Image("image/webp".into())
+    );
+    assert_eq!(
+        classify("a.rs", guess_mime("a.rs")),
+        Classified::File("application/octet-stream".into())
+    );
 }
 
-async fn connected(
-    server: &TestServer,
-) -> Arc<t3_client::environment::EnvironmentClient> {
+async fn connected(server: &TestServer) -> Arc<t3_client::environment::EnvironmentClient> {
     let registry = registry();
     let target =
         PairingTarget::from_host_and_code(&server.addr.to_string(), &server.pairing_code())

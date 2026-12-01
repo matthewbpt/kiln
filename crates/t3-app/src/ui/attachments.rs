@@ -35,6 +35,11 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Sends the open composer as it is (the screenshot example).
+    pub fn send_for_screenshot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.submit_composer(window, cx);
+    }
+
     /// Reads files from disk (a drop, the picker, files copied in Finder) and adds them.
     pub fn attach_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         for path in paths {
@@ -81,7 +86,8 @@ impl Workspace {
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = picked.await {
-                this.update(cx, |this, cx| this.attach_paths(paths, cx)).ok();
+                this.update(cx, |this, cx| this.attach_paths(paths, cx))
+                    .ok();
             }
         })
         .detach();
@@ -142,7 +148,10 @@ impl Workspace {
     }
 
     /// The thumbnails and chips above the composer's text, or nothing when it has no files.
-    pub(super) fn render_composer_attachments(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_composer_attachments(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let items: Vec<ComposerAttachment> = self.state.composer_attachments().to_vec();
         if items.is_empty() {
             return None;
@@ -174,7 +183,8 @@ impl Workspace {
                     }));
                 let body = match item.kind {
                     AttachmentKind::Image => {
-                        let image = self.image_for(&format!("composer-{id}"), &item.mime_type, &item.bytes);
+                        let image =
+                            self.image_for(&format!("composer-{id}"), &item.mime_type, &item.bytes);
                         thumbnail(image, THUMBNAIL, &tokens).into_any_element()
                     }
                     AttachmentKind::File => {
@@ -219,7 +229,8 @@ impl Workspace {
                 AttachmentKind::Image => {
                     match self.state.attachment_preview(attachment) {
                         Some(bytes) => {
-                            let image = self.image_for(&attachment.id, &attachment.mime_type, &bytes);
+                            let image =
+                                self.image_for(&attachment.id, &attachment.mime_type, &bytes);
                             thumbnail(image, TRANSCRIPT_THUMBNAIL, tokens).into_any_element()
                         }
                         // Still on its way, or it could not be fetched: a placeholder of the same
@@ -282,7 +293,11 @@ fn placeholder(name: &str, failed: bool, tokens: &Tokens) -> Div {
         .text_color(tokens.muted_foreground)
         .child(Icon::new(FileIcon::FileImage).small())
         .child(div().max_w_full().truncate().child(name.to_owned()))
-        .child(if failed { "Could not load" } else { "Loading…" })
+        .child(if failed {
+            "Could not load"
+        } else {
+            "Loading…"
+        })
 }
 
 fn file_chip(name: &str, size: u64, tokens: &Tokens) -> Div {
