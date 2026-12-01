@@ -257,9 +257,15 @@ impl AttachmentStore {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             let partial = name.ends_with(".part");
-            let max_age = if partial {
+            // A thread's own file can be named like an upload (a thread called `pending-x`): only
+            // an id whose thread segment is exactly `pending` is one.
+            let is_pending_upload = name
+                .rsplit_once('.')
+                .and_then(|(stem, _)| parse_parts(stem))
+                .is_some_and(|parts| parts.segment == PENDING_SEGMENT);
+            let max_age = if partial && name.starts_with("pending-") {
                 PARTIAL_MAX_AGE_MS
-            } else if name.starts_with("pending-") {
+            } else if !partial && is_pending_upload {
                 PENDING_MAX_AGE_MS
             } else {
                 continue;
@@ -1114,6 +1120,23 @@ mod tests {
         assert_eq!(image_size(&gif), Some((16, 32)));
         let jpeg = [0xff, 0xd8, 0xff, 0xc0, 0, 11, 8, 0, 0x20, 0, 0x30, 3, 0, 0];
         assert_eq!(image_size(&jpeg), Some((48, 32)));
+    }
+
+    #[test]
+    fn the_sweep_removes_only_stale_pending_uploads_never_a_threads_files() {
+        let (_dir, store) = store();
+        let uuid = "0457b914-3208-48de-86a6-71531af65cd9";
+        // A thread whose own id starts with "pending-" owns files named like pending uploads.
+        let thread_file = store.dir().join(format!("pending-x-{uuid}.png"));
+        let stale_upload = store.dir().join(format!("pending-{uuid}.png"));
+        let stale_part = store.dir().join(format!("pending-{uuid}.png.abc.part"));
+        for path in [&thread_file, &stale_upload, &stale_part] {
+            std::fs::write(path, b"x").unwrap();
+        }
+        let far_future = now_ms() + 3 * 24 * 60 * 60_000;
+        assert_eq!(store.sweep_stale(far_future), 2);
+        assert!(thread_file.exists());
+        assert!(!stale_upload.exists() && !stale_part.exists());
     }
 
     #[test]

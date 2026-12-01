@@ -34,7 +34,7 @@ use std::collections::{HashMap, HashSet};
 use chrono::{DateTime, Utc};
 
 pub use archived::{ArchivedSnapshot, ArchivedView};
-pub use attachments::{ComposerAttachment, ComposerAttachments, Preview};
+pub use attachments::{ComposerAttachment, ComposerAttachments, ComposerTarget, Preview};
 pub use catalog::Catalog;
 pub use draft::{
     BranchChoice, BranchPicker, BranchSearch, DraftTarget, GitRef, LaunchTarget, MachineChoice,
@@ -1032,12 +1032,25 @@ impl AppState {
             .map_or(&[], ComposerAttachments::items)
     }
 
-    fn attachments_mut(&mut self) -> Option<&mut ComposerAttachments> {
-        if let Some(draft) = &mut self.new_draft {
-            return Some(&mut draft.attachments);
+    /// The composer that is open now.
+    pub fn composer_target(&self) -> ComposerTarget {
+        if self.new_draft.is_some() {
+            ComposerTarget::Draft
+        } else {
+            self.selected
+                .clone()
+                .map_or(ComposerTarget::Nothing, ComposerTarget::Thread)
         }
-        let id = self.selected.clone()?;
-        Some(self.composer_attachments.entry(id).or_default())
+    }
+
+    fn attachments_of(&mut self, target: &ComposerTarget) -> Option<&mut ComposerAttachments> {
+        match target {
+            ComposerTarget::Draft => self.new_draft.as_mut().map(|d| &mut d.attachments),
+            ComposerTarget::Thread(id) if self.threads.contains_key(id) => {
+                Some(self.composer_attachments.entry(id.clone()).or_default())
+            }
+            _ => None,
+        }
     }
 
     /// Adds a pasted, dropped or picked file to the open composer; `Err` says why it cannot be
@@ -1048,14 +1061,28 @@ impl AppState {
         mime_type: &str,
         bytes: std::sync::Arc<[u8]>,
     ) -> Result<(), String> {
+        let target = self.composer_target();
+        self.add_composer_attachment_to(&target, name, mime_type, bytes)
+    }
+
+    /// Adds a file to the composer it was meant for, which may no longer be the open one. `Err`
+    /// also when that composer is gone (its thread deleted, its draft closed).
+    pub fn add_composer_attachment_to(
+        &mut self,
+        target: &ComposerTarget,
+        name: &str,
+        mime_type: &str,
+        bytes: std::sync::Arc<[u8]>,
+    ) -> Result<(), String> {
         let attachments = self
-            .attachments_mut()
-            .ok_or_else(|| "Open a thread first.".to_owned())?;
+            .attachments_of(target)
+            .ok_or_else(|| format!("'{name}' was not attached: that message is no longer open."))?;
         attachments.add(name, mime_type, bytes).map(|_| ())
     }
 
     pub fn remove_composer_attachment(&mut self, id: u64) {
-        if let Some(attachments) = self.attachments_mut() {
+        let target = self.composer_target();
+        if let Some(attachments) = self.attachments_of(&target) {
             attachments.remove(id);
         }
     }

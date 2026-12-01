@@ -1,0 +1,25 @@
+{
+ "assetUrlMissing": {
+  "method": "assets.createUrl",
+  "payload": {"resource": {"_tag": "attachment", "attachmentId": "pending-00000000-0000-4000-8000-000000000000"}},
+  "exit": {
+   "_tag": "Failure",
+   "cause": [{"_tag": "Fail", "error": {"_tag": "AssetAttachmentNotFoundError", "resource": {"_tag": "attachment", "attachmentId": "pending-00000000-0000-4000-8000-000000000000"}}}]
+  }
+ },
+ "deleteUnknown": {
+  "method": "attachments.delete",
+  "payload": {"attachmentId": "pending-00000000-0000-4000-8000-000000000000"},
+  "exit": {"_tag": "Success", "value": null}
+ },
+ "uploadUrlUnsupportedImageType": {
+  "method": "attachments.createUploadUrl",
+  "payload": {"type": "image", "name": "pixel.gif", "mimeType": "image/bmp", "sizeBytes": 10},
+  "exit": {"_tag": "Failure", "cause": [{"_tag": "Die"}]}
+ },
+ "uploadUrlImageTooBig": {
+  "method": "attachments.createUploadUrl",
+  "payload": {"type": "image", "name": "big.png", "mimeType": "image/png", "sizeBytes": 20000000},
+  "exit": {"_tag": "Failure", "cause": [{"_tag": "Die"}]}
+ }
+}

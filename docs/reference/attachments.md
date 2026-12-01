@@ -5,7 +5,8 @@ it (ticket F1). Sources: `apps/server/src/{attachmentStore,attachmentPaths,asset
 assets/AssetAccess,http,ws}.ts`, `orchestration-v2/{AttachmentClaims,ThreadMessageIntake}.ts`,
 `packages/contracts/src/{chatAttachment,assets}.ts`, `packages/provider-core/src/server/
 attachmentPrompt.ts`, the adapters, and `packages/client-runtime/src/state/attachment*.ts`.
-Frames below were captured from a real T3 0.1.13 server (`crates/t3-server/tests/attachments_oracle.rs`).
+Frames below were captured from a real T3 0.1.13 server (`crates/t3-server/tests/attachments_oracle.rs`;
+the exits are kept in `fixtures/ws/oracle/attachments.json` and checked by `tests/attachments.rs`).
 
 ## 1. The wire
 
@@ -120,4 +121,6 @@ Screenshots: `img/attachments-composer.png`, `img/attachments-sent.png`
 - Pasted-text attachments (`source: pasted-text`), snap-shot sources, video previews, image zoom,
   HEIC conversion, restoring drafts' attachments across restarts.
 - Drag and drop targets only the composer card (T3 also accepts drops over the thread).
+- A message whose upload fails is not sent, and its composer has already been emptied: the files are
+  lost (the transcript shows the error). The decoded-image cache of the view is never evicted.
 - Linked-environment launches refuse attachments (as in `t3-mcp/forward.rs`).

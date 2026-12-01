@@ -12,7 +12,7 @@ use gpui_kit::*;
 
 use super::Workspace;
 use crate::model::files::format_bytes;
-use crate::model::{AttachmentKind, ComposerAttachment, MessageAttachment};
+use crate::model::{AttachmentKind, ComposerAttachment, ComposerTarget, MessageAttachment};
 use crate::theme::{ActiveTokens as _, Tokens};
 
 /// Side of a thumbnail, in the composer and in the transcript (fixed, so a message's height is
@@ -29,7 +29,22 @@ impl Workspace {
         bytes: Arc<[u8]>,
         cx: &mut Context<Self>,
     ) {
-        if let Err(message) = self.state.add_composer_attachment(name, mime_type, bytes) {
+        let target = self.state.composer_target();
+        self.attach_bytes_to(&target, name, mime_type, bytes, cx);
+    }
+
+    fn attach_bytes_to(
+        &mut self,
+        target: &ComposerTarget,
+        name: &str,
+        mime_type: &str,
+        bytes: Arc<[u8]>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(message) = self
+            .state
+            .add_composer_attachment_to(target, name, mime_type, bytes)
+        {
             self.notice = Some(message);
         }
         cx.notify();
@@ -42,6 +57,8 @@ impl Workspace {
 
     /// Reads files from disk (a drop, the picker, files copied in Finder) and adds them.
     pub fn attach_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        // Reading takes a moment: the files belong to the composer that is open now.
+        let target = self.state.composer_target();
         for path in paths {
             let name = path
                 .file_name()
@@ -60,10 +77,11 @@ impl Workspace {
                 continue;
             }
             let read = cx.background_spawn(async move { std::fs::read(&path) });
+            let target = target.clone();
             cx.spawn(async move |this, cx| {
                 let outcome = read.await;
                 this.update(cx, |this, cx| match outcome {
-                    Ok(bytes) => this.attach_bytes(&name, mime, Arc::from(bytes), cx),
+                    Ok(bytes) => this.attach_bytes_to(&target, &name, mime, Arc::from(bytes), cx),
                     Err(error) => {
                         this.notice = Some(format!("Could not read '{name}': {error}"));
                         cx.notify();

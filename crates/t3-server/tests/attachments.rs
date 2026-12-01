@@ -186,6 +186,33 @@ async fn deleting_a_pending_upload_removes_it_and_a_missing_one_has_a_typed_erro
     );
 }
 
+/// Exits captured from a real T3 server (`fixtures/ws/oracle/attachments.json`): the typed error
+/// and the null result match exactly; a rejected input is a defect on both (its text differs).
+#[tokio::test]
+async fn failures_and_results_match_a_real_t3_server() {
+    let harness = Harness::start().await;
+    let mut rpc = harness.rpc().await;
+    for (name, case) in support::fixture("ws/oracle/attachments.json")
+        .as_object()
+        .unwrap()
+    {
+        let actual = match rpc
+            .call(case["method"].as_str().unwrap(), case["payload"].clone())
+            .await
+        {
+            Ok(value) => json!({"_tag": "Success", "value": value}),
+            Err(exit) => exit,
+        };
+        let expected = &case["exit"];
+        if expected["cause"][0]["_tag"] == "Die" {
+            assert_eq!(actual["_tag"], "Failure", "{name}");
+            assert_eq!(actual["cause"][0]["_tag"], "Die", "{name}");
+        } else {
+            assert_eq!(&actual, expected, "{name}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn the_environment_descriptor_advertises_attachment_uploads() {
     let harness = Harness::start().await;

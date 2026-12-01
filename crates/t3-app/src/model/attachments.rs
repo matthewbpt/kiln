@@ -28,6 +28,16 @@ impl AttachmentKind {
     }
 }
 
+/// Which composer a file is for, fixed when it is added: reading a file takes a moment, and the
+/// user may have opened another thread by then.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ComposerTarget {
+    Thread(super::ThreadId),
+    /// The new-thread page.
+    Draft,
+    Nothing,
+}
+
 /// One file waiting in the composer.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ComposerAttachment {
@@ -50,7 +60,12 @@ impl ComposerAttachment {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ComposerAttachments {
     items: Vec<ComposerAttachment>,
-    next_id: u64,
+}
+
+/// Ids are unique across every composer, so a view can key what it draws by them.
+fn next_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 impl ComposerAttachments {
@@ -90,8 +105,7 @@ impl ComposerAttachments {
             })
             .collect();
         rules::fits(&existing, &(classified, bytes.len() as u64))?;
-        self.next_id += 1;
-        let id = self.next_id;
+        let id = next_id();
         self.items.push(ComposerAttachment {
             id,
             name: name.to_owned(),

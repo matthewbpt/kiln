@@ -1859,3 +1859,44 @@ fn images_the_server_has_are_fetched_once_and_a_sent_message_keeps_its_own_bytes
     };
     assert_eq!(s.attachment_preview(&stored[0]), Some(png()));
 }
+
+#[test]
+fn attachment_ids_are_unique_across_composers_so_thumbnails_never_swap() {
+    let mut s = state();
+    let (a1, a2) = (ThreadId::new("a1"), ThreadId::new("a2"));
+    let mut ids = Vec::new();
+    for thread in [&a1, &a2] {
+        s.select(thread);
+        s.add_composer_attachment("x.png", "image/png", png())
+            .unwrap();
+        let Some(Command::SendMessage { .. }) = s.submit_composer(t(10)) else {
+            panic!("a send");
+        };
+        let ItemKind::UserMessage { attachments, .. } = &s.transcript(thread).items()[0].kind
+        else {
+            panic!("a user message");
+        };
+        ids.push(attachments[0].id.clone());
+    }
+    assert_ne!(
+        ids[0], ids[1],
+        "both composers' first file must not share a cache key"
+    );
+}
+
+#[test]
+fn a_file_read_after_the_user_moved_on_goes_to_the_composer_it_was_added_to() {
+    let mut s = state();
+    let (a1, a2) = (ThreadId::new("a1"), ThreadId::new("a2"));
+    s.select(&a1);
+    let target = s.composer_target();
+    s.select(&a2);
+    s.add_composer_attachment_to(&target, "late.png", "image/png", png())
+        .unwrap();
+    assert!(
+        s.composer_attachments().is_empty(),
+        "a2's composer is untouched"
+    );
+    s.select(&a1);
+    assert_eq!(s.composer_attachments().len(), 1);
+}
