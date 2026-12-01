@@ -245,9 +245,61 @@ pub fn platform_ui_font(cx: &App) -> Option<gpui_kit::SharedString> {
     if cfg!(target_os = "macos") {
         return None;
     }
+    pick_ui_font(installed_font_names(cx)).map(Into::into)
+}
+
+/// Every installed family, asked of the text system once.
+fn installed_font_names(cx: &App) -> &'static [String] {
     static INSTALLED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    let installed = INSTALLED.get_or_init(|| cx.text_system().all_font_names());
-    pick_ui_font(installed).map(Into::into)
+    INSTALLED.get_or_init(|| cx.text_system().all_font_names())
+}
+
+/// Monospace families to try off macOS, in order: the desktops' own, then common ones.
+const MONO_FONT_CANDIDATES: &[&str] = &[
+    "Adwaita Mono",
+    "Ubuntu Sans Mono",
+    "Ubuntu Mono",
+    "JetBrains Mono",
+    "Noto Sans Mono",
+    "DejaVu Sans Mono",
+    "Liberation Mono",
+    "Cascadia Mono",
+    "Source Code Pro",
+    "Fira Mono",
+    "Hack",
+    "Courier New",
+];
+
+/// What the terminal and code blocks ask for when none of [`MONO_FONT_CANDIDATES`] is
+/// installed (GPUI then falls back to whatever it can find).
+const MONO_FONT_FALLBACK: &str = "DejaVu Sans Mono";
+
+/// The first of [`MONO_FONT_CANDIDATES`] that is installed.
+pub fn pick_mono_font(installed: &[String]) -> Option<&'static str> {
+    MONO_FONT_CANDIDATES
+        .iter()
+        .copied()
+        .find(|candidate| installed.iter().any(|name| name == candidate))
+}
+
+static MONO_FONT: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+/// Chooses the monospace family from the installed ones (once; the first call wins). Off macOS
+/// only: macOS keeps Menlo. Call at startup, before [`mono_font`] is first used.
+pub fn init_mono_font(cx: &App) {
+    if cfg!(target_os = "macos") {
+        return;
+    }
+    let _ = MONO_FONT.set(pick_mono_font(installed_font_names(cx)).unwrap_or(MONO_FONT_FALLBACK));
+}
+
+/// The monospace family for the terminal, code blocks and diffs.
+pub fn mono_font() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Menlo"
+    } else {
+        MONO_FONT.get().copied().unwrap_or(MONO_FONT_FALLBACK)
+    }
 }
 
 /// Makes gpui-component's theme start on `family` instead of `.SystemUIFont`, before
@@ -349,7 +401,7 @@ mod tests {
 
 #[cfg(test)]
 mod font_tests {
-    use super::pick_ui_font;
+    use super::{pick_mono_font, pick_ui_font};
 
     fn installed(names: &[&str]) -> Vec<String> {
         names.iter().map(|n| n.to_string()).collect()
@@ -365,6 +417,23 @@ mod font_tests {
             pick_ui_font(&installed(&["Liberation Sans", "DejaVu Sans"])),
             Some("DejaVu Sans")
         );
+    }
+
+    #[test]
+    fn the_first_installed_monospace_candidate_is_used() {
+        assert_eq!(
+            pick_mono_font(&installed(&["Liberation Mono", "DejaVu Sans Mono", "Hack"])),
+            Some("DejaVu Sans Mono")
+        );
+        assert_eq!(
+            pick_mono_font(&installed(&["Noto Sans Mono", "Ubuntu Mono"])),
+            Some("Ubuntu Mono")
+        );
+        assert_eq!(
+            pick_mono_font(&installed(&["Papyrus", "DejaVu Sans"])),
+            None
+        );
+        assert_eq!(pick_mono_font(&[]), None);
     }
 
     #[test]

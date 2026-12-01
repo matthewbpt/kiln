@@ -9,6 +9,13 @@ use t3_app::model::*;
 use t3_server::auth::{PairingOptions, issue_pairing_credential};
 use t3_server::{App, ServerOptions};
 
+/// Tests never take the app's real port: each server listens on a free one.
+fn local_options(home: &std::path::Path) -> LaunchOptions {
+    let mut options = LaunchOptions::new(home.to_path_buf());
+    options.port = 0;
+    options
+}
+
 /// Reads updates until `pick` accepts one.
 async fn next<T>(
     rx: &async_channel::Receiver<Update>,
@@ -43,7 +50,7 @@ async fn the_embedded_server_pairs_automatically_and_appears_as_local_then_remot
     let home = tempfile::tempdir().unwrap();
     let launched = launch(
         tokio::runtime::Handle::current(),
-        LaunchOptions::new(home.path().to_path_buf()),
+        local_options(home.path()),
     )
     .await
     .unwrap();
@@ -83,7 +90,10 @@ async fn the_embedded_server_pairs_automatically_and_appears_as_local_then_remot
     let saved = std::fs::read_dir(home.path().join("environments"))
         .unwrap()
         .count();
-    assert_eq!(saved, 1, "only the remote is persisted, not Local");
+    assert_eq!(
+        saved, 2,
+        "the remote and Local (kept so its session is reused)"
+    );
 
     launched.backend.execute(Command::RemoveEnvironment {
         environment_id: added.id.clone(),
@@ -97,7 +107,8 @@ async fn the_embedded_server_pairs_automatically_and_appears_as_local_then_remot
         std::fs::read_dir(home.path().join("environments"))
             .unwrap()
             .count(),
-        0
+        1,
+        "Local stays"
     );
 
     // The local environment cannot be removed from the UI.
@@ -112,7 +123,7 @@ async fn the_embedded_server_pairs_automatically_and_appears_as_local_then_remot
 #[tokio::test]
 async fn a_bad_code_reports_an_error_and_adds_nothing() {
     let home = tempfile::tempdir().unwrap();
-    let mut options = LaunchOptions::new(home.path().to_path_buf());
+    let mut options = local_options(home.path());
     options.embedded = false;
     let launched = launch(tokio::runtime::Handle::current(), options)
         .await
@@ -141,7 +152,7 @@ async fn adding_a_project_creates_it_on_the_server_and_refusals_come_back_as_err
     let home = tempfile::tempdir().unwrap();
     let launched = launch(
         tokio::runtime::Handle::current(),
-        LaunchOptions::new(home.path().to_path_buf()),
+        local_options(home.path()),
     )
     .await
     .unwrap();
@@ -261,7 +272,7 @@ async fn a_remote_terminal_streams_a_servers_shell_into_the_vt_and_takes_input()
     let home = tempfile::tempdir().unwrap();
     let launched = launch(
         tokio::runtime::Handle::current(),
-        LaunchOptions::new(home.path().to_path_buf()),
+        local_options(home.path()),
     )
     .await
     .unwrap();
@@ -338,7 +349,7 @@ async fn renaming_archiving_and_removing_projects_and_threads_works_against_a_re
     let home = tempfile::tempdir().unwrap();
     let launched = launch(
         tokio::runtime::Handle::current(),
-        LaunchOptions::new(home.path().to_path_buf()),
+        local_options(home.path()),
     )
     .await
     .unwrap();
@@ -473,7 +484,7 @@ async fn a_drafts_first_send_launches_a_thread_in_a_new_worktree_and_in_no_proje
     let home = tempfile::tempdir().unwrap();
     let launched = launch(
         tokio::runtime::Handle::current(),
-        LaunchOptions::new(home.path().to_path_buf()),
+        local_options(home.path()),
     )
     .await
     .unwrap();
@@ -511,6 +522,8 @@ async fn a_drafts_first_send_launches_a_thread_in_a_new_worktree_and_in_no_proje
     launched.backend.execute(Command::LoadRefs {
         environment_id: local.id.clone(),
         cwd: root.clone(),
+        query: String::new(),
+        cursor: 0,
     });
     let refs = next(&rx, |u| match u {
         Update::RefsLoaded {
@@ -642,6 +655,113 @@ async fn a_drafts_first_send_launches_a_thread_in_a_new_worktree_and_in_no_proje
     })
     .await;
     assert!(message.contains("does not exist"), "{message}");
+
+    launched.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_projects_repository_and_a_large_repositorys_refs_come_through_the_embedded_server() {
+    let home = tempfile::tempdir().unwrap();
+    let launched = launch(
+        tokio::runtime::Handle::current(),
+        LaunchOptions::new(home.path().to_path_buf()),
+    )
+    .await
+    .unwrap();
+    let rx = launched.backend.subscribe();
+    assert!(matches!(rx.recv().await.unwrap(), Update::Snapshot(_)));
+    let local = next(&rx, |u| connected(u, "Local")).await;
+
+    // A checkout of acme/widgets with more branches than one page holds.
+    let repo = repository();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    };
+    git(&["remote", "add", "origin", "git@github.com:Acme/Widgets.git"]);
+    for n in 0..130 {
+        git(&["update-ref", &format!("refs/heads/topic-{n:03}"), "HEAD"]);
+    }
+    let root = repo.path().canonicalize().unwrap().display().to_string();
+    let project_id = ProjectId::new("p-widgets");
+    launched.backend.execute(Command::CreateProject {
+        environment_id: local.id.clone(),
+        project_id: project_id.clone(),
+        title: "widgets".into(),
+        workspace_root: root.clone(),
+    });
+    let project = next(&rx, |u| match u {
+        Update::ProjectUpserted(p) if p.id == project_id => Some(p.clone()),
+        _ => None,
+    })
+    .await;
+    // The first update may predate the server's lookup; the identity follows on the next one.
+    let project = if project.repository_key.is_some() {
+        project
+    } else {
+        next(&rx, |u| match u {
+            Update::ProjectUpserted(p) if p.id == project_id && p.repository_key.is_some() => {
+                Some(p.clone())
+            }
+            Update::Snapshot(s) => s
+                .projects
+                .iter()
+                .find(|p| p.id == project_id && p.repository_key.is_some())
+                .cloned(),
+            _ => None,
+        })
+        .await
+    };
+    assert_eq!(
+        project.repository_key.as_deref(),
+        Some("github.com/acme/widgets")
+    );
+    assert_eq!(project.repository_name.as_deref(), Some("Acme/Widgets"));
+    assert!(
+        project.repository_at_root,
+        "the project is the repository's top level"
+    );
+
+    // The first page holds a hundred refs and says there are more.
+    let ask = |query: &str, cursor: u64| {
+        launched.backend.execute(Command::LoadRefs {
+            environment_id: local.id.clone(),
+            cwd: root.clone(),
+            query: query.to_owned(),
+            cursor,
+        })
+    };
+    let wait = |query: &'static str, cursor: u64| {
+        next(&rx, move |u| match u {
+            Update::RefsLoaded {
+                query: q,
+                cursor: c,
+                result: Ok(list),
+                ..
+            } if q == query && *c == cursor => Some(list.clone()),
+            _ => None,
+        })
+    };
+    ask("", 0);
+    let first = wait("", 0).await;
+    assert_eq!(first.refs.len(), 100);
+    assert_eq!(first.total_count, 131, "main and 130 topics");
+    assert_eq!(first.next_cursor, Some(100));
+
+    ask("", 100);
+    let second = wait("", 100).await;
+    assert_eq!(second.refs.len(), 31);
+    assert_eq!(second.next_cursor, None);
+
+    // The machine searches: only matching refs, with their own count.
+    ask("topic-12", 0);
+    let found = wait("topic-12", 0).await;
+    assert_eq!(found.total_count, 10, "topic-120 … topic-129");
+    assert!(found.refs.iter().all(|r| r.name.contains("topic-12")));
 
     launched.shutdown().await;
 }

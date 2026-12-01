@@ -68,8 +68,12 @@ impl Workspace {
                 move |mut menu, _, _| {
                     for machine in &machines {
                         let (id, entity) = (machine.environment_id.clone(), entity.clone());
+                        let label = match &machine.path {
+                            Some(path) => format!("{} · {path}", machine.label),
+                            None => machine.label.clone(),
+                        };
                         menu = menu.item(
-                            PopupMenuItem::new(machine.label.clone())
+                            PopupMenuItem::new(label)
                                 .checked(machine.selected)
                                 .on_click(move |_, _, cx| {
                                     let id = id.clone();
@@ -133,38 +137,7 @@ impl Workspace {
             }
             button
                 .dropdown_caret(true)
-                .dropdown_menu({
-                    let entity = entity.clone();
-                    move |mut menu, _, _| {
-                        for choice in &branch.choices {
-                            let (name, entity) = (choice.name.clone(), entity.clone());
-                            menu = menu.item(
-                                PopupMenuItem::new(choice.name.clone())
-                                    .checked(choice.selected)
-                                    .on_click(move |_, _, cx| {
-                                        let name = name.clone();
-                                        let _ = entity.update(cx, |this, cx| {
-                                            this.state.set_draft_base_branch(&name);
-                                            cx.notify();
-                                        });
-                                    }),
-                            );
-                        }
-                        menu = menu.separator();
-                        let on = branch.start_from_origin;
-                        let entity = entity.clone();
-                        menu.item(
-                            PopupMenuItem::new("Start from origin")
-                                .checked(on)
-                                .on_click(move |_, _, cx| {
-                                    let _ = entity.update(cx, |this, cx| {
-                                        this.state.set_draft_start_from_origin(!on);
-                                        cx.notify();
-                                    });
-                                }),
-                        )
-                    }
-                })
+                .on_click(cx.listener(|this, _, window, cx| this.open_branch_picker(window, cx)))
                 .into_any_element()
         });
 

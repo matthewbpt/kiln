@@ -482,13 +482,7 @@ impl Workspace {
     }
 }
 
-pub(crate) fn mono_font() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "Menlo"
-    } else {
-        "DejaVu Sans Mono"
-    }
-}
+pub(crate) use crate::theme::mono_font;
 
 pub(crate) fn code_block(text: &str, tokens: &Tokens) -> Div {
     div()

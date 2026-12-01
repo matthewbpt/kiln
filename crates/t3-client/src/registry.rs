@@ -81,6 +81,31 @@ impl EnvironmentRegistry {
         self.add(record)
     }
 
+    /// Whether the server still accepts `record`'s token (`GET /api/auth/session`): `false` for a
+    /// revoked or expired session, and when the server cannot be reached.
+    pub async fn session_is_live(&self, record: &EnvironmentRecord) -> bool {
+        let url = format!(
+            "{}api/auth/session",
+            crate::http::base_url(&record.base_url)
+        );
+        let Ok(response) = self
+            .http
+            .get(url)
+            .bearer_auth(&record.token)
+            .timeout(std::time::Duration::from_secs(5))
+            .send()
+            .await
+        else {
+            return false;
+        };
+        let Ok(body) = response.json::<serde_json::Value>().await else {
+            return false;
+        };
+        body.get("authenticated")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+    }
+
     /// Changes an environment's display label (persisted; the connection is untouched).
     pub fn rename(&self, environment_id: &str, label: &str) -> Result<(), RegistryError> {
         let Some(client) = self.get(environment_id) else {

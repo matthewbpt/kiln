@@ -1004,7 +1004,7 @@ message, approve requests and stop a turn.
 
 | # | route | notes |
 |---|---|---|
-| 1 | `GET /.well-known/t3/environment` | `orchestrationProtocolVersion: 2`. `capabilities: {repositoryIdentity:false, connectionProbe:true}`. Add `accessTokenRenewal` only once DPoP is implemented. |
+| 1 | `GET /.well-known/t3/environment` | `orchestrationProtocolVersion: 2`. `capabilities: {repositoryIdentity:true, connectionProbe:true}` (project shells carry `repositoryIdentity`, resolved from git remotes and enriched on the way out; never stored). Add `accessTokenRenewal` only once DPoP is implemented. |
 | 2 | `POST /oauth/token` | Bootstrap → Bearer, form-encoded. 12-character one-time codes, 5-min TTL. 30-day opaque tokens. |
 | 3 | `POST /api/auth/websocket-ticket/rpc` | Also the bare `/api/auth/websocket-ticket`. 5-minute ticket. |
 | 4 | `GET /api/auth/session` | Lets the client read its permissions. |

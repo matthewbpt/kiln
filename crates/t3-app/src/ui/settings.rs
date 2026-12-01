@@ -128,6 +128,7 @@ impl Workspace {
         }
         // The links may have changed since the list was last read (they expire, or answer).
         self.backend.execute(Command::RefreshLinks);
+        self.backend.execute(Command::RefreshNetworkAccess);
         self.refresh_archived();
         cx.notify();
     }
@@ -201,6 +202,8 @@ impl Workspace {
     pub(super) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = false;
         self.settings_rename = None;
+        // A pairing link is a credential: it does not linger behind a closed card.
+        self.state.clear_created_pairing();
         self.focus.focus(window, cx);
         cx.notify();
     }
@@ -602,6 +605,7 @@ impl Workspace {
                             ),
                         ),
                 )
+                .children(self.render_network_section(cx))
                 .child(
                     div()
                         .id("settings-linked-environments")

@@ -393,6 +393,135 @@ pub struct AuthPairingCredentialResult {
     pub access: Option<crate::peer::McpClientAccess>,
 }
 
+/// Who a client session says it is (`AuthClientMetadata`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthClientMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip_address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_agent: Option<String>,
+    pub device_type: ClientDeviceType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser: Option<String>,
+}
+
+/// A pairing code that has not been used yet (`AuthPairingLink`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthPairingLink {
+    pub id: String,
+    pub scopes: Vec<AuthScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<Vec<AuthScope>>,
+    pub subject: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub created_at: Timestamp,
+    pub expires_at: Timestamp,
+}
+
+/// A paired device's session (`AuthClientSession`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthClientSession {
+    pub session_id: String,
+    pub subject: String,
+    pub scopes: Vec<AuthScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<Vec<AuthScope>>,
+    pub method: ServerAuthSessionMethod,
+    pub client: AuthClientMetadata,
+    pub issued_at: Timestamp,
+    pub expires_at: Timestamp,
+    pub last_connected_at: Option<Timestamp>,
+    /// Has a socket open right now.
+    pub connected: bool,
+    /// This is the session asking.
+    pub current: bool,
+}
+
+/// Everything `subscribeAuthAccess` starts with (`AuthAccessSnapshot`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthAccessSnapshot {
+    pub pairing_links: Vec<AuthPairingLink>,
+    pub client_sessions: Vec<AuthClientSession>,
+}
+
+/// One item of `subscribeAuthAccess` (`AuthAccessStreamEvent`). Servers may send a fresh
+/// `snapshot` instead of the incremental kinds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum AuthAccessStreamEvent {
+    Snapshot {
+        version: u8,
+        revision: u64,
+        payload: AuthAccessSnapshot,
+    },
+    PairingLinkUpserted {
+        version: u8,
+        revision: u64,
+        payload: AuthPairingLink,
+    },
+    PairingLinkRemoved {
+        version: u8,
+        revision: u64,
+        payload: AuthPairingLinkRemoved,
+    },
+    ClientUpserted {
+        version: u8,
+        revision: u64,
+        payload: AuthClientSession,
+    },
+    ClientRemoved {
+        version: u8,
+        revision: u64,
+        payload: AuthClientRemoved,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AuthPairingLinkRemoved {
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthClientRemoved {
+    pub session_id: String,
+}
+
+/// `POST /api/auth/pairing-links/revoke` body.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AuthRevokePairingLinkInput {
+    pub id: String,
+}
+
+/// `POST /api/auth/clients/revoke` body.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthRevokeClientSessionInput {
+    pub session_id: String,
+}
+
+/// Success of the two revoke routes above.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthRevokeResult {
+    pub revoked: bool,
+}
+
+/// Success of `POST /api/auth/clients/revoke-others`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthRevokeOthersResult {
+    pub revoked_count: u64,
+}
+
 /// The characters of a pairing code (no 0/1/I/O).
 pub const PAIRING_CODE_ALPHABET: &str = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 pub const PAIRING_CODE_LENGTH: usize = 12;

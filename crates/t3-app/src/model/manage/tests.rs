@@ -29,6 +29,9 @@ fn project(id: &str, env: &str) -> Project {
         workspace_root: format!("/src/{id}"),
         archived: false,
         repository_key: None,
+        repository_name: None,
+        repository_at_root: false,
+        default_workspace: None,
         pinned: false,
         settings: Default::default(),
     }
@@ -257,7 +260,7 @@ fn pinning_a_project_and_saving_its_settings() {
     );
     assert_eq!(s.set_project_pinned(&pid("p"), false), None);
 
-    let change = ProjectChange::DefaultThreadEnvMode(Some(ThreadEnvMode::Worktree));
+    let change = ProjectChange::DefaultThreadEnvMode(Some(DefaultWorkspace::Worktree));
     assert_eq!(
         s.update_project(&pid("p"), change.clone()),
         Some(Command::UpdateProject {

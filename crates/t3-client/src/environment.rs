@@ -10,6 +10,7 @@ use t3_protocol::orchestration::{Command, DispatchCommandResult};
 use t3_protocol::server_config::ServerConfig;
 use tokio::task::JoinHandle;
 
+use crate::access::{self, AccessState};
 use crate::connection::Connector;
 use crate::credentials::EnvironmentRecord;
 use crate::observable::Observable;
@@ -82,8 +83,34 @@ impl ThreadSubscription {
     }
 }
 
+struct AccessInner {
+    state: Observable<AccessState>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for AccessInner {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// A live subscription to who has access to the environment. Clones share it; the stream is
+/// interrupted when the last one is dropped.
+#[derive(Clone)]
+pub struct AccessSubscription {
+    inner: Arc<AccessInner>,
+}
+
+impl AccessSubscription {
+    pub fn state(&self) -> &Observable<AccessState> {
+        &self.inner.state
+    }
+}
+
 pub struct EnvironmentClient {
     record: Mutex<EnvironmentRecord>,
+    http: reqwest::Client,
+    access: Mutex<Weak<AccessInner>>,
     supervisor: Supervisor,
     shell: Observable<ShellState>,
     shell_task: JoinHandle<()>,
@@ -102,6 +129,8 @@ impl EnvironmentClient {
         let shell_task = subscription::spawn(shell.clone(), supervisor.session());
         EnvironmentClient {
             record: Mutex::new(record),
+            http: reqwest::Client::new(),
+            access: Mutex::new(Weak::new()),
             supervisor,
             shell,
             shell_task,
@@ -143,6 +172,47 @@ impl EnvironmentClient {
         threads.insert(thread_id.clone(), Arc::downgrade(&inner));
         threads.retain(|_, weak| weak.strong_count() > 0);
         ThreadSubscription { inner }
+    }
+
+    /// Subscribes to the environment's access list (`subscribeAuthAccess`, needs `access:read`).
+    /// Subscribing again while a handle is alive shares it.
+    pub fn subscribe_access(&self) -> AccessSubscription {
+        let mut slot = self.access.lock().unwrap();
+        if let Some(inner) = slot.upgrade() {
+            return AccessSubscription { inner };
+        }
+        let state = Observable::new(AccessState::default());
+        let task = subscription::spawn(state.clone(), self.supervisor.session());
+        let inner = Arc::new(AccessInner { state, task });
+        *slot = Arc::downgrade(&inner);
+        AccessSubscription { inner }
+    }
+
+    /// Mints a one-time pairing code (`POST /api/auth/pairing-token`, needs `access:write`).
+    pub async fn create_pairing_credential(
+        &self,
+        label: Option<String>,
+    ) -> Result<t3_protocol::auth::AuthPairingCredentialResult, MutationError> {
+        let record = self.record();
+        access::create_pairing_credential(&self.http, &record.base_url, &record.token, label).await
+    }
+
+    /// Cancels an unused pairing code; `false` when it was already gone.
+    pub async fn revoke_pairing_link(&self, id: &str) -> Result<bool, MutationError> {
+        let record = self.record();
+        access::revoke_pairing_link(&self.http, &record.base_url, &record.token, id).await
+    }
+
+    /// Ends a paired device's session; `false` when it was already gone.
+    pub async fn revoke_client_session(&self, session_id: &str) -> Result<bool, MutationError> {
+        let record = self.record();
+        access::revoke_client(&self.http, &record.base_url, &record.token, session_id).await
+    }
+
+    /// Ends every device session but this client's; how many it ended.
+    pub async fn revoke_other_client_sessions(&self) -> Result<u64, MutationError> {
+        let record = self.record();
+        access::revoke_other_clients(&self.http, &record.base_url, &record.token).await
     }
 
     /// `orchestration.dispatchCommand`: returns the commit sequence.

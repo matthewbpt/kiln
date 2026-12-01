@@ -328,10 +328,11 @@ impl AppState {
 
     /// Saves one setting of a project. `None` when it would not change anything.
     pub fn update_project(&self, id: &ProjectId, change: ProjectChange) -> Option<Command> {
-        let settings = &self.project(id)?.settings;
+        let project = self.project(id)?;
+        let settings = &project.settings;
         let unchanged = match &change {
             ProjectChange::DefaultModel(model) => &settings.default_model == model,
-            ProjectChange::DefaultThreadEnvMode(mode) => settings.default_thread_env_mode == *mode,
+            ProjectChange::DefaultThreadEnvMode(mode) => project.default_workspace == *mode,
             ProjectChange::AutoPull(on) => settings.auto_pull == *on,
             ProjectChange::Scripts(scripts) => &settings.scripts == scripts,
         };

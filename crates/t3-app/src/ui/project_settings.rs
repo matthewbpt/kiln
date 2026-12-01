@@ -12,7 +12,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::Workspace;
-use crate::model::{ModelSelection, ProjectChange, ProjectId, ProjectScript, ThreadEnvMode};
+use crate::model::{DefaultWorkspace, ModelSelection, ProjectChange, ProjectId, ProjectScript};
 use crate::theme::ActiveTokens as _;
 
 pub(super) struct ProjectSettingsDialog {
@@ -308,19 +308,19 @@ impl Workspace {
             });
 
         // Where new threads start.
-        let mode = project.settings.default_thread_env_mode;
+        let mode = project.default_workspace;
         let mode_row = div().flex().gap_1().children(
             [
                 ("default", "Follow the default", None),
                 (
                     "local",
-                    ThreadEnvMode::Local.label(),
-                    Some(ThreadEnvMode::Local),
+                    DefaultWorkspace::Local.label(),
+                    Some(DefaultWorkspace::Local),
                 ),
                 (
                     "worktree",
-                    ThreadEnvMode::Worktree.label(),
-                    Some(ThreadEnvMode::Worktree),
+                    DefaultWorkspace::Worktree.label(),
+                    Some(DefaultWorkspace::Worktree),
                 ),
             ]
             .into_iter()

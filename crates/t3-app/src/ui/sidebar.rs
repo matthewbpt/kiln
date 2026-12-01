@@ -696,6 +696,7 @@ impl Workspace {
 
     /// The Working or Settled shelf: a header with the count, and the rows when open (or the
     /// open thread alone, so it stays in sight).
+    #[allow(clippy::too_many_arguments)]
     fn shelf(
         &self,
         id: &'static str,

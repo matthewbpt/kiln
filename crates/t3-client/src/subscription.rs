@@ -9,10 +9,12 @@ use serde_json::Value;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+use crate::access::AccessState;
 use crate::observable::Observable;
 use crate::session::{RpcError, RpcSession};
 use crate::shell::{Applied, ShellState};
 use crate::thread::ThreadState;
+use t3_protocol::auth::AuthAccessStreamEvent;
 use t3_protocol::orchestration::{ShellStreamItem, ThreadStreamItem};
 
 /// A projection fed by one stream method.
@@ -66,6 +68,26 @@ impl Projection for ThreadState {
     }
     fn apply(&mut self, item: ThreadStreamItem) -> Applied {
         ThreadState::apply(self, item)
+    }
+}
+
+impl Projection for AccessState {
+    type Item = AuthAccessStreamEvent;
+    const TAG: &'static str = "subscribeAuthAccess";
+
+    fn request(&self) -> Value {
+        serde_json::json!({})
+    }
+    fn stream_opened(&mut self) {
+        AccessState::stream_opened(self);
+    }
+    fn stream_closed(&mut self, error: Option<String>) {
+        AccessState::stream_closed(self, error);
+    }
+    // The stream always starts with a snapshot: there is no cursor.
+    fn forget_cursor(&mut self) {}
+    fn apply(&mut self, item: AuthAccessStreamEvent) -> Applied {
+        AccessState::apply(self, item)
     }
 }
 

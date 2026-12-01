@@ -90,41 +90,33 @@ pub struct Project {
     /// canonical key of the fork's origin, else of the repository). `None` when the server did
     /// not resolve one (no git remote, or a server that never does).
     pub repository_key: Option<String>,
+    /// The repository's `owner/name`, for naming a group whose folders are named differently.
+    pub repository_name: Option<String>,
+    /// The project's folder is its repository's top level (not a sub-folder of it).
+    pub repository_at_root: bool,
+    /// The project's own `defaultThreadEnvMode`: where a new thread starts. `None` leaves it to
+    /// the default (the current checkout).
+    pub default_workspace: Option<DefaultWorkspace>,
     /// Pinned projects lead the by-project list and every project picker.
     pub pinned: bool,
     /// What the project settings page edits.
     pub settings: ProjectSettings,
 }
 
-/// How new threads of a project start (T3's `ThreadEnvMode`).
+/// `ThreadEnvMode`: where a new thread works by default.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ThreadEnvMode {
-    /// In the project's own folder.
+pub enum DefaultWorkspace {
+    /// The project's own folder.
     Local,
-    /// In a fresh git worktree.
+    /// A worktree of its own.
     Worktree,
 }
 
-impl ThreadEnvMode {
-    pub fn wire(self) -> &'static str {
-        match self {
-            Self::Local => "local",
-            Self::Worktree => "worktree",
-        }
-    }
-
+impl DefaultWorkspace {
     pub fn label(self) -> &'static str {
         match self {
             Self::Local => "Current checkout",
             Self::Worktree => "New worktree",
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "local" => Some(Self::Local),
-            "worktree" => Some(Self::Worktree),
-            _ => None,
         }
     }
 }
@@ -143,13 +135,12 @@ pub struct ProjectScript {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
-/// The editable settings of a project (T3's project settings page).
+/// The editable settings of a project (T3's project settings page) beyond what the list needs.
+/// Where new threads start is [`Project::default_workspace`].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ProjectSettings {
     /// The model new threads start with (`None`: follow the app's last pick).
     pub default_model: Option<ModelSelection>,
-    /// Where new threads start (`None`: follow the environment's default).
-    pub default_thread_env_mode: Option<ThreadEnvMode>,
     /// Fast-forward the default branch from its upstream when it is clean.
     pub auto_pull: bool,
     pub scripts: Vec<ProjectScript>,

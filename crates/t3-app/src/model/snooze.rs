@@ -100,9 +100,9 @@ fn plural(count: u32, unit: &str) -> String {
 
 /// "In 3 hours", "In 90 minutes", "In 2 days": the largest unit that divides evenly.
 fn duration_label(minutes: u32) -> String {
-    if minutes % (24 * 60) == 0 {
+    if minutes.is_multiple_of(24 * 60) {
         plural(minutes / (24 * 60), "day")
-    } else if minutes % 60 == 0 {
+    } else if minutes.is_multiple_of(60) {
         plural(minutes / 60, "hour")
     } else {
         plural(minutes, "minute")
@@ -480,7 +480,7 @@ mod tests {
         let by_id = |id: &str| presets.iter().find(|p| p.id == id).unwrap().until;
         assert_eq!(
             by_id("after:60"),
-            (now.clone() + Duration::hours(1)).with_timezone(&Utc)
+            (now + Duration::hours(1)).with_timezone(&Utc)
         );
         assert_eq!(
             by_id("at:tomorrow:09:00"),
@@ -520,25 +520,13 @@ mod tests {
     fn custom_snoozes_take_a_duration_or_a_local_time() {
         let now = local(2026, 12, 2, 14, 0);
         let utc = |d: DateTime<FixedOffset>| Some(d.with_timezone(&Utc));
-        assert_eq!(
-            parse_custom("90", &now),
-            utc(now.clone() + Duration::minutes(90))
-        );
-        assert_eq!(
-            parse_custom("45m", &now),
-            utc(now.clone() + Duration::minutes(45))
-        );
-        assert_eq!(
-            parse_custom("3h", &now),
-            utc(now.clone() + Duration::hours(3))
-        );
-        assert_eq!(
-            parse_custom("2 d", &now),
-            utc(now.clone() + Duration::days(2))
-        );
+        assert_eq!(parse_custom("90", &now), utc(now + Duration::minutes(90)));
+        assert_eq!(parse_custom("45m", &now), utc(now + Duration::minutes(45)));
+        assert_eq!(parse_custom("3h", &now), utc(now + Duration::hours(3)));
+        assert_eq!(parse_custom("2 d", &now), utc(now + Duration::days(2)));
         assert_eq!(
             parse_custom("1h30m", &now),
-            utc(now.clone() + Duration::minutes(90))
+            utc(now + Duration::minutes(90))
         );
         assert_eq!(
             parse_custom("2026-12-25 09:00", &now),

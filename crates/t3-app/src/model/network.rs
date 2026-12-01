@@ -1,0 +1,173 @@
+//! Network access to this computer's own server, as Settings shows it: the addresses it answers
+//! on, the paired devices (with revoke), and the link that pairs another one.
+
+use chrono::{DateTime, Utc};
+
+/// How this computer's server runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hosting {
+    /// In this app.
+    Embedded,
+    /// A `t3r-server` of the same home that was already running; the app uses it.
+    Attached,
+    Stopped,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddressKind {
+    /// This computer only.
+    ThisMachine,
+    /// The local network.
+    LocalNetwork,
+    Tailscale,
+    Vpn,
+}
+
+/// One address the server answers on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Address {
+    pub kind: AddressKind,
+    pub label: String,
+    pub description: String,
+    /// `http://host:port`.
+    pub url: String,
+}
+
+/// A paired device's session.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PairedDevice {
+    pub session_id: String,
+    pub label: String,
+    /// `desktop`, `mobile`, …
+    pub device_type: String,
+    pub os: Option<String>,
+    pub connected: bool,
+    /// This app's own session: it cannot be revoked from here.
+    pub current: bool,
+    pub issued_at: DateTime<Utc>,
+    pub last_connected_at: Option<DateTime<Utc>>,
+}
+
+/// A pairing code that has been made but not used.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingPairing {
+    pub id: String,
+    pub label: Option<String>,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// What Settings shows about this computer's server.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NetworkAccess {
+    pub hosting: Hosting,
+    pub port: u16,
+    /// Whether devices on the network (not just this computer) can connect now.
+    pub remote_access: bool,
+    /// A restart (switching network access) is under way.
+    pub restarting: bool,
+    /// Why the server is not where it was expected, or not running.
+    pub notice: Option<String>,
+    pub addresses: Vec<Address>,
+    pub devices: Vec<PairedDevice>,
+    pub pending: Vec<PendingPairing>,
+    /// The device list could not be read (this app's session lacks the access scope, or the
+    /// server is unreachable).
+    pub devices_error: Option<String>,
+}
+
+impl NetworkAccess {
+    /// Network access can be switched here only when this app runs the server.
+    pub fn can_toggle(&self) -> bool {
+        self.hosting == Hosting::Embedded && !self.restarting
+    }
+
+    /// The address a pairing link is made for when none is picked: the first beyond this
+    /// computer, else loopback.
+    pub fn default_address(&self) -> Option<&Address> {
+        self.addresses
+            .iter()
+            .find(|address| address.kind != AddressKind::ThisMachine)
+            .or_else(|| self.addresses.first())
+    }
+
+    pub fn other_devices(&self) -> usize {
+        self.devices.iter().filter(|device| !device.current).count()
+    }
+}
+
+/// A pairing link just made: scan the QR code or paste the link into the other device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreatedPairing {
+    /// `http://host:port/pair#token=CODE`.
+    pub url: String,
+    /// `t3code://pair?pairingUrl=…`, which the T3 mobile app opens.
+    pub app_link: String,
+    /// The address the link points at.
+    pub base_url: String,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// "Last seen" wording for a device row.
+pub fn last_seen(device: &PairedDevice, now: DateTime<Utc>) -> String {
+    if device.connected {
+        return "Connected now".to_owned();
+    }
+    match device.last_connected_at {
+        None => "Never connected".to_owned(),
+        Some(at) => {
+            let minutes = (now - at).num_minutes().max(0);
+            let ago = if minutes < 1 {
+                "just now".to_owned()
+            } else if minutes < 60 {
+                format!("{minutes} min ago")
+            } else if minutes < 60 * 24 {
+                format!("{} h ago", minutes / 60)
+            } else {
+                format!("{} d ago", minutes / (60 * 24))
+            };
+            format!("Last connected {ago}")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    fn device(connected: bool, last: Option<i64>) -> PairedDevice {
+        PairedDevice {
+            session_id: "s".into(),
+            label: "iPhone".into(),
+            device_type: "mobile".into(),
+            os: Some("iOS".into()),
+            connected,
+            current: false,
+            issued_at: Utc.timestamp_opt(0, 0).unwrap(),
+            last_connected_at: last.map(|s| Utc.timestamp_opt(s, 0).unwrap()),
+        }
+    }
+
+    #[test]
+    fn last_seen_reads_naturally() {
+        let now = Utc.timestamp_opt(100_000, 0).unwrap();
+        assert_eq!(last_seen(&device(true, None), now), "Connected now");
+        assert_eq!(last_seen(&device(false, None), now), "Never connected");
+        assert_eq!(
+            last_seen(&device(false, Some(100_000 - 30)), now),
+            "Last connected just now"
+        );
+        assert_eq!(
+            last_seen(&device(false, Some(100_000 - 5 * 60)), now),
+            "Last connected 5 min ago"
+        );
+        assert_eq!(
+            last_seen(&device(false, Some(100_000 - 3 * 3600)), now),
+            "Last connected 3 h ago"
+        );
+        assert_eq!(
+            last_seen(&device(false, Some(100_000 - 2 * 86_400)), now),
+            "Last connected 2 d ago"
+        );
+    }
+}

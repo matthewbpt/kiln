@@ -75,6 +75,11 @@ type Hooked = (
 );
 
 fn open_with_hooks(cx: &mut TestAppContext) -> Hooked {
+    open_sized(cx, size(px(1200.), px(800.)))
+}
+
+/// A window of `window_size`: tall ones show a whole scrolling card without scrolling it.
+fn open_sized(cx: &mut TestAppContext, window_size: gpui_kit::Size<gpui_kit::Pixels>) -> Hooked {
     cx.update(t3_app::init);
     let backend = RecordingBackend::default();
     let commands = backend.commands.clone();
@@ -86,7 +91,7 @@ fn open_with_hooks(cx: &mut TestAppContext) -> Hooked {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds {
                     origin: Point::default(),
-                    size: size(px(1200.), px(800.)),
+                    size: window_size,
                 })),
                 ..Default::default()
             },
@@ -600,6 +605,7 @@ fn settings_change_the_theme_the_default_model_and_manage_environments(cx: &mut 
         vec![
             // Opening Settings reads the links again.
             Command::RefreshLinks,
+            Command::RefreshNetworkAccess,
             // ... and the archive of every connected machine.
             Command::LoadArchived {
                 environment_id: EnvironmentId::new("env-local")
@@ -667,14 +673,152 @@ fn settings_list_the_linked_environments_and_unlink_one(cx: &mut TestAppContext)
         commands.borrow().clone(),
         vec![
             Command::RefreshLinks,
+            Command::RefreshNetworkAccess,
             Command::LoadArchived {
-                environment_id: EnvironmentId::new("env-local")
+                environment_id: t3_app::model::EnvironmentId::new("env-local")
             },
             Command::LoadArchived {
-                environment_id: EnvironmentId::new("env-devbox")
+                environment_id: t3_app::model::EnvironmentId::new("env-devbox")
             },
             Command::UnlinkEnvironment {
                 linked_environment_id: "env-b".into()
+            },
+        ]
+    );
+}
+
+#[gpui_kit::test]
+fn settings_show_network_access_make_a_pairing_link_and_revoke_a_device(cx: &mut TestAppContext) {
+    use t3_app::model::CreatedPairing;
+    use t3_app::model::network::{
+        Address, AddressKind, Hosting, NetworkAccess, PairedDevice, PendingPairing,
+    };
+    let (window, _workspace, commands, _, pushed) = open_sized(cx, size(px(1200.), px(2600.)));
+    let step = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+        cx.update_window(window.into(), |_, window, cx| f(window, cx))
+            .unwrap();
+    };
+    let network = |remote_access: bool| NetworkAccess {
+        hosting: Hosting::Embedded,
+        port: 3774,
+        remote_access,
+        restarting: false,
+        notice: None,
+        addresses: vec![
+            Address {
+                kind: AddressKind::ThisMachine,
+                label: "This machine".into(),
+                description: String::new(),
+                url: "http://127.0.0.1:3774".into(),
+            },
+            Address {
+                kind: AddressKind::LocalNetwork,
+                label: "Local network".into(),
+                description: String::new(),
+                url: "http://192.168.1.20:3774".into(),
+            },
+        ],
+        devices: vec![
+            PairedDevice {
+                session_id: "me".into(),
+                label: "T3 Rust".into(),
+                device_type: "desktop".into(),
+                os: Some("macOS".into()),
+                connected: true,
+                current: true,
+                issued_at: Utc::now(),
+                last_connected_at: Some(Utc::now()),
+            },
+            PairedDevice {
+                session_id: "phone".into(),
+                label: "Matt's iPhone".into(),
+                device_type: "mobile".into(),
+                os: Some("iOS".into()),
+                connected: false,
+                current: false,
+                issued_at: Utc::now(),
+                last_connected_at: None,
+            },
+        ],
+        pending: vec![PendingPairing {
+            id: "link-1".into(),
+            label: None,
+            expires_at: Utc::now() + chrono::Duration::minutes(4),
+        }],
+        devices_error: None,
+    };
+    step(cx, &|window, cx| {
+        window.click("open-settings", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("settings-network-access").is_none(),
+            "nothing until the server reports"
+        );
+    });
+
+    let tx = pushed.borrow().clone().unwrap();
+    tx.try_send(Update::NetworkAccessChanged(Box::new(network(false))))
+        .unwrap();
+    cx.run_until_parked();
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("settings-network-access").is_some());
+        assert!(window.try_find("device-phone").is_some());
+        assert!(window.try_find("device-me").is_some());
+        assert!(
+            window.try_find("revoke-me").is_none(),
+            "this app is not revocable"
+        );
+        assert!(window.try_find("pending-link-1").is_some());
+
+        // Inside the card, not pushed out of it by the text beside it.
+        let card = window.find("settings").bounds();
+        assert!(card.contains(&window.find("network-access-switch").bounds().center()));
+        // The switch asks to let other devices in.
+        window.click("network-access-switch", cx);
+        // A pairing link is made for the first address beyond this computer.
+        window.click("create-pairing-link", cx);
+    });
+    let link = CreatedPairing {
+        url: "http://192.168.1.20:3774/pair#token=ABCDEFGH2345".into(),
+        app_link: "t3code://pair?pairingUrl=x".into(),
+        base_url: "http://192.168.1.20:3774".into(),
+        expires_at: Utc::now() + chrono::Duration::minutes(5),
+    };
+    tx.try_send(Update::PairingLinkCreated(Ok(link))).unwrap();
+    cx.run_until_parked();
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("pairing-link").is_some(),
+            "link and QR code shown"
+        );
+        window.click("revoke-phone", cx);
+        window.click("cancel-pending-link-1", cx);
+        window.click("dismiss-pairing-link", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("pairing-link").is_none());
+    });
+    assert_eq!(
+        commands.borrow().clone(),
+        vec![
+            Command::RefreshLinks,
+            Command::RefreshNetworkAccess,
+            Command::LoadArchived {
+                environment_id: t3_app::model::EnvironmentId::new("env-local")
+            },
+            Command::LoadArchived {
+                environment_id: t3_app::model::EnvironmentId::new("env-devbox")
+            },
+            Command::SetRemoteAccess { enabled: true },
+            Command::CreatePairingLink {
+                base_url: "http://192.168.1.20:3774".into()
+            },
+            Command::RevokeDevice {
+                session_id: "phone".into()
+            },
+            Command::RevokePairingLink {
+                id: "link-1".into()
             },
         ]
     );
@@ -785,6 +929,9 @@ fn a_new_thread_with_no_projects_opens_the_folder_picker_and_the_picked_folder_b
         workspace_root: "/Users/me/code/app".into(),
         archived: false,
         repository_key: None,
+        repository_name: None,
+        repository_at_root: false,
+        default_workspace: None,
         pinned: false,
         settings: Default::default(),
     }))
@@ -795,7 +942,9 @@ fn a_new_thread_with_no_projects_opens_the_folder_picker_and_the_picked_folder_b
         commands.borrow().last(),
         Some(&Command::LoadRefs {
             environment_id: t3_app::model::EnvironmentId::new("local"),
-            cwd: "/Users/me/code/app".into()
+            cwd: "/Users/me/code/app".into(),
+            query: String::new(),
+            cursor: 0,
         })
     );
     step(cx, &|window, cx| {
@@ -1350,6 +1499,8 @@ fn the_first_send_from_a_draft_launches_the_thread_and_the_server_report_opens_i
     tx.try_send(Update::RefsLoaded {
         environment_id: EnvironmentId::new("env-local"),
         cwd: "~/Projects/t3-rust".into(),
+        query: String::new(),
+        cursor: 0,
         result: Ok(RefList {
             is_repo: true,
             has_primary_remote: true,
@@ -1359,6 +1510,8 @@ fn the_first_send_from_a_draft_launches_the_thread_and_the_server_report_opens_i
                 current: true,
                 is_default: true,
             }],
+            next_cursor: None,
+            total_count: 1,
         }),
     })
     .unwrap();
@@ -1670,4 +1823,274 @@ fn a_run_that_finishes_unseen_moves_its_thread_to_the_top_with_done_until_it_is_
         visits.contains(&(ThreadId::new("t-long"), true)),
         "{visits:?}"
     );
+}
+
+// ---- UI7: composer width, repositories across machines, branch search, kept drafts -----------
+
+/// The demo's `p-t3r` (this computer) and `p-api` (devbox) as two checkouts of one repository.
+fn one_repository_on_two_machines(tx: &async_channel::Sender<Update>) {
+    let mut world = demo_snapshot(Utc::now());
+    for project in &mut world.projects {
+        if project.id.as_str() == "p-t3r" || project.id.as_str() == "p-api" {
+            project.repository_key = Some("github.com/acme/t3-rust".into());
+            project.repository_at_root = true;
+        }
+    }
+    tx.try_send(Update::Snapshot(world)).unwrap();
+}
+
+fn width_of(window: &gpui_kit::Window, id: &'static str) -> f32 {
+    f32::from(window.find(id).bounds().size.width)
+}
+
+#[gpui_kit::test]
+fn the_composer_fills_the_page_up_to_its_maximum_on_the_new_thread_page_and_in_a_thread(
+    cx: &mut TestAppContext,
+) {
+    let (window, _, _) = open(cx);
+    let in_thread = std::cell::Cell::new(0.);
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        in_thread.set(width_of(window, "composer-card"));
+    });
+    // The window is 1200 wide with a sidebar: the card is at its 736 maximum, not a sliver.
+    assert!(
+        in_thread.get() >= 700.,
+        "thread composer: {}",
+        in_thread.get()
+    );
+
+    step_in(cx, window, &|window, cx| {
+        window.press("secondary-shift-n", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("new-thread-page").is_some());
+        let on_draft = width_of(window, "composer-card");
+        assert!(on_draft >= 700., "draft composer: {on_draft}");
+        assert_eq!(on_draft, in_thread.get(), "the same composer on both pages");
+    });
+}
+
+#[gpui_kit::test]
+fn the_composer_shrinks_with_a_narrow_window_instead_of_overflowing(cx: &mut TestAppContext) {
+    let (window, _, _, _, _) = open_sized(cx, size(px(700.), px(800.)));
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.press("secondary-shift-n", cx);
+        window.render_frame(cx);
+        let card = window.find("composer-card").bounds();
+        assert!(card.size.width > px(300.), "{:?}", card.size);
+        assert!(card.size.width < px(736.), "{:?}", card.size);
+        assert!(card.right() <= px(700.), "inside the window: {card:?}");
+    });
+}
+
+#[gpui_kit::test]
+fn a_repository_on_two_machines_is_one_chooser_row_and_the_machine_picker_lists_both(
+    cx: &mut TestAppContext,
+) {
+    let (window, workspace, _, _, pushed) = open_with_hooks(cx);
+    let tx = pushed.borrow().clone().unwrap();
+    one_repository_on_two_machines(&tx);
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.press("secondary-n", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            workspace.read(cx).palette_titles(cx),
+            ["t3-rust", "t3code"],
+            "api-server is the same repository as t3-rust"
+        );
+    });
+    step_in(cx, window, &|window, cx| window.press("secondary-1", cx));
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        let machines = workspace.read(cx).state().draft_machines();
+        let rows: Vec<_> = machines
+            .iter()
+            .map(|m| (m.label.as_str(), m.path.as_deref().unwrap_or("")))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("This Mac", "~/Projects/t3-rust"),
+                ("devbox", "/srv/api-server")
+            ]
+        );
+    });
+}
+
+fn refs_page(from: usize, count: usize, next: Option<u64>, total: u64) -> t3_app::model::RefList {
+    t3_app::model::RefList {
+        is_repo: true,
+        has_primary_remote: true,
+        refs: (from..from + count)
+            .map(|n| t3_app::model::GitRef {
+                name: if n == 0 {
+                    "main".into()
+                } else {
+                    format!("branch-{n:03}")
+                },
+                is_remote: false,
+                current: n == 0,
+                is_default: n == 0,
+            })
+            .collect(),
+        next_cursor: next,
+        total_count: total,
+    }
+}
+
+#[gpui_kit::test]
+fn the_base_branch_picker_searches_and_pages_through_a_large_repository(cx: &mut TestAppContext) {
+    use t3_app::model::{EnvironmentId, Project};
+    let (window, workspace, commands, _, pushed) = open_with_hooks(cx);
+    let tx = pushed.borrow().clone().unwrap();
+    // A project that starts new threads in a worktree, so the base-branch picker is up.
+    let mut world = demo_snapshot(Utc::now());
+    for project in &mut world.projects {
+        if project.id.as_str() == "p-t3r" {
+            *project = Project {
+                default_workspace: Some(t3_app::model::DefaultWorkspace::Worktree),
+                ..project.clone()
+            };
+        }
+    }
+    tx.try_send(Update::Snapshot(world)).unwrap();
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.press("secondary-shift-n", cx);
+        window.render_frame(cx);
+    });
+    let refs_for = |query: &str, cursor: u64, list: t3_app::model::RefList| Update::RefsLoaded {
+        environment_id: EnvironmentId::new("env-local"),
+        cwd: "~/Projects/t3-rust".into(),
+        query: query.to_owned(),
+        cursor,
+        result: Ok(list),
+    };
+    tx.try_send(refs_for("", 0, refs_page(0, 100, Some(100), 250)))
+        .unwrap();
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("branch-picker").is_none());
+        window.click("draft-branch", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("branch-picker").is_some(),
+            "the branch button opens the picker"
+        );
+        assert!(!window.find_all("branch-row-99").is_empty());
+        assert!(
+            window.find_all("branch-row-100").is_empty(),
+            "the first page only"
+        );
+    });
+
+    // Scrolling to the end of the list asks for the next page (and there is a row for it too).
+    step_in(cx, window, &|window, cx| {
+        assert!(!window.find_all("branch-load-more").is_empty());
+        window.scroll(
+            "branch-list",
+            gpui_kit::ScrollDelta::Pixels(Point {
+                x: px(0.),
+                y: px(-5000.),
+            }),
+            cx,
+        );
+        window.render_frame(cx);
+        window.render_frame(cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        commands.borrow().iter().any(|c| matches!(
+            c,
+            Command::LoadRefs { query, cursor: 100, .. } if query.is_empty()
+        )),
+        "{:?}",
+        commands.borrow().last()
+    );
+    tx.try_send(refs_for("", 100, refs_page(100, 100, Some(200), 250)))
+        .unwrap();
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(
+            !window.find_all("branch-row-199").is_empty(),
+            "both pages are listed"
+        );
+    });
+
+    // Typing searches on the machine rather than in what is loaded.
+    step_in(cx, window, &|window, cx| window.input("branch-24", cx));
+    assert!(
+        commands.borrow().iter().any(|c| matches!(
+            c,
+            Command::LoadRefs { query, cursor: 0, .. } if query == "branch-24"
+        )),
+        "{:?}",
+        commands.borrow().last()
+    );
+    let mut found = refs_page(240, 10, None, 10);
+    found.refs.reverse();
+    tx.try_send(refs_for("branch-24", 0, found)).unwrap();
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(!window.find_all("branch-row-9").is_empty());
+        assert!(
+            window.find_all("branch-row-10").is_empty(),
+            "only the matches"
+        );
+        window.click("branch-row-0", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("branch-picker").is_none(),
+            "picking closes it"
+        );
+        let draft = workspace
+            .read(cx)
+            .state()
+            .new_thread_draft()
+            .cloned()
+            .unwrap();
+        assert_eq!(draft.base_branch.as_deref(), Some("branch-249"));
+        // Closing the picker went back to the project's own list.
+        assert_eq!(draft.branch_search, None, "the search is cleared");
+    });
+}
+
+#[gpui_kit::test]
+fn an_unsent_draft_is_still_there_after_visiting_another_thread(cx: &mut TestAppContext) {
+    let (window, workspace, _) = open(cx);
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.press("secondary-shift-n", cx);
+        window.render_frame(cx);
+        workspace
+            .read(cx)
+            .composer_focus_handle(cx)
+            .focus(window, cx);
+        window.input("a half-written idea", cx);
+    });
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        // Any thread will do: the draft was started from t-sidebar's project, which is where
+        // ⇧⌘N goes again from t-sidebar.
+        window.click("thread-t-sidebar", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("new-thread-page").is_none());
+        assert_eq!(
+            workspace.read(cx).composer_value(cx),
+            "",
+            "the thread's own composer"
+        );
+        // Back to the same project: the message is where it was left.
+        window.press("secondary-shift-n", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("new-thread-page").is_some());
+        assert_eq!(workspace.read(cx).composer_value(cx), "a half-written idea");
+    });
 }

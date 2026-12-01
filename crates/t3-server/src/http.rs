@@ -14,10 +14,11 @@ use axum::routing::{get, post};
 use rand::Rng;
 use t3_protocol::auth::{
     ACCESS_TOKEN_TYPE, AccessTokenKind, AuthAccessTokenResult, AuthPairingCredentialRequest,
-    AuthPairingCredentialResult, AuthScope, AuthSessionState, AuthTokenExchangeRequest,
-    AuthWebSocketTicketResult, BootstrapTokenType, ServerAuthSessionMethod,
-    TOKEN_EXCHANGE_GRANT_TYPE, WebSocketTicketUse, format_oauth_scope, parse_oauth_scope,
-    scope_response,
+    AuthPairingCredentialResult, AuthRevokeClientSessionInput, AuthRevokeOthersResult,
+    AuthRevokePairingLinkInput, AuthRevokeResult, AuthScope, AuthSessionState,
+    AuthTokenExchangeRequest, AuthWebSocketTicketResult, BootstrapTokenType,
+    ServerAuthSessionMethod, TOKEN_EXCHANGE_GRANT_TYPE, WebSocketTicketUse, format_oauth_scope,
+    parse_oauth_scope, scope_response,
 };
 use t3_protocol::http::{
     EnvironmentHttpError, ORCHESTRATION_PROTOCOL_HEADER, ORCHESTRATION_PROTOCOL_QUERY_PARAM,
@@ -50,6 +51,12 @@ pub(crate) fn router(server: Arc<ServerState>, registry: Registry) -> Router {
         .route("/api/auth/websocket-ticket", post(websocket_ticket_legacy))
         .route("/api/auth/websocket-ticket/{use}", post(websocket_ticket))
         .route("/api/auth/pairing-token", post(pairing_token))
+        .route("/api/auth/pairing-links/revoke", post(revoke_pairing_link))
+        .route("/api/auth/clients/revoke", post(revoke_client))
+        .route(
+            "/api/auth/clients/revoke-others",
+            post(revoke_other_clients),
+        )
         .route("/api/orchestration/shell", get(orchestration_shell))
         .route("/api/orchestration/threads/{id}", get(orchestration_thread))
         .route(
@@ -353,6 +360,97 @@ async fn pairing_token(
     })
 }
 
+/// The session behind the request, which must hold `access:write`.
+fn access_writer(state: &AppState, headers: &HeaderMap) -> Result<Session, HttpError> {
+    let session = authenticate(state, headers)?;
+    if !session.has_scope(AuthScope::AccessWrite) {
+        return Err(
+            EnvironmentHttpError::scope_required(AuthScope::AccessWrite, trace_id()).into(),
+        );
+    }
+    Ok(session)
+}
+
+fn json_body<T: serde::de::DeserializeOwned>(body: &str) -> Result<T, HttpError> {
+    serde_json::from_str(body).map_err(|error| {
+        EnvironmentHttpError::BadRequest {
+            message: error.to_string(),
+        }
+        .into()
+    })
+}
+
+async fn revoke_pairing_link(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    no_store(
+        match (|| -> Result<AuthRevokeResult, HttpError> {
+            access_writer(&state, &headers)?;
+            let input: AuthRevokePairingLinkInput = json_body(&body)?;
+            let revoked = state.server.auth_store.revoke_pairing_link(&input.id)?;
+            Ok(AuthRevokeResult { revoked })
+        })() {
+            Ok(result) => Json(result).into_response(),
+            Err(error) => error.into_response(),
+        },
+    )
+}
+
+async fn revoke_client(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    no_store(
+        match (|| -> Result<AuthRevokeResult, HttpError> {
+            let session = access_writer(&state, &headers)?;
+            let input: AuthRevokeClientSessionInput = json_body(&body)?;
+            // As T3: a client cannot end the session it is asking with.
+            if input.session_id == session.id {
+                return Err(EnvironmentHttpError::operation_forbidden(
+                    "current_session_revoke_not_allowed",
+                    trace_id(),
+                )
+                .into());
+            }
+            let revoked = state
+                .server
+                .auth_store
+                .revoke_client_session(&input.session_id)?;
+            if revoked {
+                state.server.connections.revoked(&input.session_id);
+            }
+            Ok(AuthRevokeResult { revoked })
+        })() {
+            Ok(result) => Json(result).into_response(),
+            Err(error) => error.into_response(),
+        },
+    )
+}
+
+async fn revoke_other_clients(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    no_store(
+        match (|| -> Result<AuthRevokeOthersResult, HttpError> {
+            let session = access_writer(&state, &headers)?;
+            let ids = state
+                .server
+                .auth_store
+                .revoke_other_client_sessions(&session.id)?;
+            for id in &ids {
+                state.server.connections.revoked(id);
+            }
+            Ok(AuthRevokeOthersResult {
+                revoked_count: ids.len() as u64,
+            })
+        })() {
+            Ok(result) => Json(result).into_response(),
+            Err(error) => error.into_response(),
+        },
+    )
+}
+
 /// The checks every `/api/orchestration/*` route makes: a session with `orchestration:read` that
 /// speaks protocol 2.
 fn orchestration_guard(state: &AppState, headers: &HeaderMap) -> Result<(), HttpError> {
@@ -561,6 +659,8 @@ async fn websocket(
         )
             .into_response();
     }
+    // Before authenticating: a revocation between the two must still close this socket.
+    let revoked = state.server.connections.subscribe_revocations();
     let session = match params
         .get("wsTicket")
         .map(|t| t.trim())
@@ -586,9 +686,14 @@ async fn websocket(
     };
     let registry = state.registry.clone();
     let shutdown = state.server.shutdown.clone();
+    state.server.auth_store.record_connection(&session.id);
+    let connected = state.server.connections.connect(&session.id);
     upgrade
         .max_message_size(MAX_FRAME_BYTES)
-        .on_upgrade(move |socket| session::run(socket, registry, session, options, shutdown))
+        .on_upgrade(move |socket| async move {
+            session::run(socket, registry, session, options, shutdown, revoked).await;
+            drop(connected);
+        })
 }
 
 #[cfg(test)]
