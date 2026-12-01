@@ -2815,6 +2815,88 @@ fn the_badge_follows_the_pull_request_and_clicking_it_does_not_select_the_row(
     });
 }
 
+// ---- F6: linked issues ------------------------------------------------------------------------
+
+#[gpui_kit::test]
+fn a_thread_with_a_linked_issue_shows_its_badge_and_a_header_chip(cx: &mut TestAppContext) {
+    use t3_app::model::{IssueStatus, IssueTone};
+    let (window, workspace, commands, _, pushed) = open_with_hooks(cx);
+    cx.run_until_parked();
+    // The state of the open thread's issue was asked for, through the backend.
+    let asked: Vec<String> = commands
+        .borrow()
+        .iter()
+        .filter_map(|c| match c {
+            Command::LoadIssue { link, .. } => Some(link.key.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(asked.contains(&"481".to_owned()), "{asked:?}");
+    let id = workspace.read_with(cx, |ws, _| {
+        ws.state()
+            .thread(&ThreadId::new("t-sidebar"))
+            .unwrap()
+            .issues
+            .links[0]
+            .id
+            .clone()
+    });
+    pushed
+        .borrow()
+        .clone()
+        .unwrap()
+        .try_send(Update::IssueLoaded {
+            id,
+            result: Ok(IssueStatus {
+                state: "Open".into(),
+                tone: IssueTone::Open,
+                title: "Sidebar rows lose their unread dot".into(),
+                author: Some("sam".into()),
+                comment_count: 2,
+                created_at: "2026-11-30T14:43:12Z".into(),
+                scope: "pingdotgg/t3code".into(),
+            }),
+        })
+        .unwrap();
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        // The demo's open thread links an issue; one without has neither.
+        assert!(window.try_find("issue-t-sidebar").is_some());
+        assert!(window.try_find("issue-t-relay").is_none());
+        assert!(
+            window.try_find("thread-issue").is_some(),
+            "the header names it"
+        );
+        let state = workspace.read(cx).state();
+        let thread = state.thread(&ThreadId::new("t-sidebar")).unwrap();
+        assert_eq!(
+            state.thread_issue_status(thread).map(|s| s.state.clone()),
+            Some("Open".to_owned())
+        );
+        window.click("thread-t-relay", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("thread-issue").is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn clicking_the_issue_badge_does_not_select_the_row(cx: &mut TestAppContext) {
+    let (window, workspace, _) = open(cx);
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.click("thread-t-relay", cx);
+        window.render_frame(cx);
+        let before = workspace.read(cx).state().selected().cloned();
+        // The diff thread links two issues: one badge, counting them, on a row not selected.
+        assert!(window.try_find("issue-t-diff").is_some());
+        window.click("issue-t-diff", cx);
+        window.render_frame(cx);
+        assert_eq!(workspace.read(cx).state().selected().cloned(), before);
+    });
+}
+
 // ---- tasks and subagents -----------------------------------------------------------------
 
 #[gpui_kit::test]

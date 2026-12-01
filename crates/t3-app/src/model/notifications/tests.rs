@@ -38,6 +38,7 @@ fn done(id: &str) -> ThreadShell {
             ..ThreadActivity::default()
         },
         pull_requests: Default::default(),
+        issues: Default::default(),
         lineage: Default::default(),
     }
 }
