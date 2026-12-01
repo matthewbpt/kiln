@@ -7957,6 +7957,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "t3-domain",
  "t3-protocol",
  "tempfile",
  "thiserror 2.0.21",

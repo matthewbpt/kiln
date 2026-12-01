@@ -4,6 +4,7 @@
 //! Commands are split by what they act on: `thread` (lifecycle and flags), `message`
 //! (dispatch, run creation, steering), `run` (interrupt, stop, runtime requests) and `queue`.
 
+mod checkpoint;
 mod issue;
 mod message;
 mod pull_request;
@@ -17,6 +18,7 @@ use t3_protocol::time::Timestamp;
 use crate::ctx::{Ctx, Origin};
 use crate::{Caps, IdSource, Plan, Rejection};
 
+pub use checkpoint::SHARED_WORKSPACE_RESTORE_MESSAGE;
 pub(crate) use message::dispatch as dispatch_message;
 pub(crate) use queue::cancel as cancel_queued_run_by_id;
 pub(crate) use queue::{hold_queue, start_next_queued};
@@ -180,6 +182,12 @@ pub fn decide(
             message::prepared_progress(&mut ctx, run_id, *phase)?
         }
         Command::PreparedRunRelease { run_id, .. } => message::prepared_release(&mut ctx, run_id)?,
+        Command::CheckpointRollback {
+            scope_id,
+            checkpoint_id,
+            restore_files,
+            ..
+        } => checkpoint::rollback(&mut ctx, scope_id, checkpoint_id, *restore_files)?,
         Command::RunInterrupt {
             run_id,
             reason,
@@ -344,6 +352,11 @@ fn target(
             ..
         }
         | ThreadModelSelectionSet {
+            command_id,
+            thread_id,
+            ..
+        }
+        | CheckpointRollback {
             command_id,
             thread_id,
             ..

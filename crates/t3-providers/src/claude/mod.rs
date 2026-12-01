@@ -181,7 +181,8 @@ impl ProviderInstance for ClaudeInstance {
 }
 
 /// `ClaudeProviderCapabilitiesV2` (`ClaudeAdapterV2.ts:656-751`), with the operations this
-/// adapter does not implement yet (rollback, fork, background wait) switched off.
+/// adapter does not implement yet (fork, background wait) switched off. Rollback is done by
+/// resuming the session at the kept turn's last message (`--resume-session-at`).
 pub static CLAUDE_CAPABILITIES: ProviderCapabilities = ProviderCapabilities {
     sessions: SessionCapabilities {
         supports_multiple_provider_threads_per_session: false,
@@ -193,7 +194,7 @@ pub static CLAUDE_CAPABILITIES: ProviderCapabilities = ProviderCapabilities {
     threads: ThreadCapabilities {
         can_create_empty_thread: true,
         can_read_thread_snapshot: false,
-        can_rollback_thread: false,
+        can_rollback_thread: true,
         can_fork_thread: false,
         can_fork_from_turn: false,
         can_fork_from_subagent_thread: false,
@@ -262,8 +263,8 @@ pub static CLAUDE_CAPABILITIES: ProviderCapabilities = ProviderCapabilities {
     checkpointing: CheckpointCapabilities {
         app_can_checkpoint_filesystem: true,
         supports_nested_checkpoint_scopes: true,
-        provider_can_rollback_conversation: false,
-        provider_rollback_returns_snapshot: false,
+        provider_can_rollback_conversation: true,
+        provider_rollback_returns_snapshot: true,
         provider_can_read_conversation_snapshot: false,
     },
     identity: IdentityCapabilities {

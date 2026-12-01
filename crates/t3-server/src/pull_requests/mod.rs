@@ -23,7 +23,7 @@ pub use gh::GhCli;
 pub(crate) use rpc::register;
 pub use source::{
     Availability, BranchPullRequest, CreatedIssue, IssueQuery, IssueRead, IssueTarget, NewIssue,
-    PullRequestSummary, SourceControl, SourceError,
+    NewPullRequest, OpenPullRequest, PullRequestSummary, SourceControl, SourceError,
 };
 pub use sync::{
     PullRequestSync, QUIET_AFTER, QUIET_SYNC_INTERVAL, SLOW_SYNC_INTERVAL, Scope, SweepReport,

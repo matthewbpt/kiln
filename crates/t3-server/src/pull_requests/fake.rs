@@ -11,7 +11,7 @@ use t3_protocol::orchestration::{PullRequestKey, PullRequestState};
 
 use super::source::{
     Availability, BranchPullRequest, CreatedIssue, IssueQuery, IssueRead, IssueTarget, NewIssue,
-    PullRequestSummary, SourceControl, SourceError,
+    NewPullRequest, OpenPullRequest, PullRequestSummary, SourceControl, SourceError,
 };
 
 /// What a test did to the issues through the fake, in order. Nothing leaves the process.
@@ -29,6 +29,10 @@ struct State {
     availability: Option<Availability>,
     summary_calls: Vec<String>,
     branch_calls: Vec<String>,
+    open: HashMap<String, OpenPullRequest>,
+    /// What creating a pull request answers: a URL, or why it failed.
+    create_answer: Option<Result<String, SourceError>>,
+    created: Vec<(String, NewPullRequest)>,
     issues: HashMap<String, Result<IssueRead, SourceError>>,
     issue_reads: Vec<String>,
     issue_list_calls: Vec<String>,
@@ -60,6 +64,21 @@ impl FakeSourceControl {
 
     pub fn set_availability(&self, availability: Availability) {
         self.state().availability = Some(availability);
+    }
+
+    /// The open pull request `branch` has from now on.
+    pub fn set_open(&self, branch: &str, pull_request: OpenPullRequest) {
+        self.state().open.insert(branch.to_owned(), pull_request);
+    }
+
+    /// What opening a pull request answers from now on (default: `https://github.com/acme/app/pull/1`).
+    pub fn set_create_answer(&self, answer: Result<String, SourceError>) {
+        self.state().create_answer = Some(answer);
+    }
+
+    /// Every pull request opened, with the folder it was asked from.
+    pub fn created(&self) -> Vec<(String, NewPullRequest)> {
+        self.state().created.clone()
     }
 
     /// The `host/repository#number` of every summary read, in order.
@@ -118,6 +137,44 @@ impl SourceControl for FakeSourceControl {
         let mut state = self.state();
         state.branch_calls.push(branch.to_owned());
         state.branches.get(branch).cloned().unwrap_or(Ok(None))
+    }
+
+    async fn open_pull_request(
+        &self,
+        _cwd: &Path,
+        branch: &str,
+    ) -> Result<Option<OpenPullRequest>, SourceError> {
+        Ok(self.state().open.get(branch).cloned())
+    }
+
+    async fn create_pull_request(
+        &self,
+        cwd: &Path,
+        request: &NewPullRequest,
+    ) -> Result<String, SourceError> {
+        let mut state = self.state();
+        state
+            .created
+            .push((cwd.display().to_string(), request.clone()));
+        let answer = state
+            .create_answer
+            .clone()
+            .unwrap_or_else(|| Ok("https://github.com/acme/app/pull/1".to_owned()));
+        if answer.is_ok() {
+            // The host now has it open.
+            let number = parse_number(answer.as_deref().unwrap_or_default());
+            state.open.insert(
+                request.head_branch.clone(),
+                OpenPullRequest {
+                    number,
+                    url: answer.clone().unwrap_or_default(),
+                    title: request.title.clone(),
+                    base_branch: request.base_branch.clone(),
+                    head_branch: request.head_branch.clone(),
+                },
+            );
+        }
+        answer
     }
 
     async fn issue(&self, _cwd: &Path, target: &IssueTarget) -> Result<IssueRead, SourceError> {
@@ -245,6 +302,13 @@ impl SourceControl for FakeSourceControl {
             .clone()
             .unwrap_or(Availability::Ready)
     }
+}
+
+fn parse_number(url: &str) -> u64 {
+    url.rsplit('/')
+        .next()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(1)
 }
 
 /// A summary with sensible defaults, for tests.

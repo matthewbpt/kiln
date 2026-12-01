@@ -39,6 +39,8 @@ pub fn options(home: &std::path::Path) -> ServerOptions {
     options.providers = t3_server::providers::ProviderSetup::Explicit(Vec::new());
     // Never the real `gh`: tests do not touch the network. A silent fake knows no pull requests.
     options.source_control = Some(Arc::new(t3_server::pull_requests::FakeSourceControl::new()));
+    // Never a model: commit messages and pull request text come from the plain-words writer.
+    options.text_generation = Some(Arc::new(t3_server::git_actions::text::Heuristic));
     options
 }
 

@@ -265,6 +265,22 @@ impl EffectHandler for OrchestratorEffects {
             Effect::CheckpointCapture { run_id, scope_id } => {
                 self.capture(thread_id, &run_id, &scope_id, false).await
             }
+            Effect::ProviderThreadRollback {
+                restore_files,
+                provider_thread_id,
+                checkpoint_id,
+                scope_id,
+            } => {
+                self.rollback(
+                    thread_id,
+                    record.command_id.clone(),
+                    &provider_thread_id,
+                    &checkpoint_id,
+                    &scope_id,
+                    restore_files,
+                )
+                .await
+            }
             Effect::ThreadTitleGenerate { kind } => {
                 self.title(thread_id, &record.effect_id, kind).await
             }
@@ -290,6 +306,33 @@ impl EffectHandler for OrchestratorEffects {
         }
     }
 }
+
+/// Why a rollback could not be done: the message the thread shows, and the detail for the log.
+struct RollbackFailure {
+    message: String,
+    detail: String,
+}
+
+impl RollbackFailure {
+    /// A refusal whose reason the user can act on.
+    fn invalid(message: &str) -> Self {
+        Self {
+            message: message.to_owned(),
+            detail: message.to_owned(),
+        }
+    }
+
+    /// Anything else (git, the file system): T3 shows its generic message and logs the rest.
+    fn unexpected(error: impl std::fmt::Display) -> Self {
+        Self {
+            message: ROLLBACK_FAILED_MESSAGE.to_owned(),
+            detail: error.to_string(),
+        }
+    }
+}
+
+/// `ROLLBACK_FAILED_MESSAGE` in T3's `CheckpointRollbackService`.
+const ROLLBACK_FAILED_MESSAGE: &str = "The provider could not roll back this conversation. Try again; if it keeps failing, check the provider and server logs.";
 
 impl OrchestratorEffects {
     async fn fail_run(&self, thread_id: &ThreadId, run_id: RunId, message: &str) {
@@ -465,6 +508,16 @@ impl OrchestratorEffects {
             .find_map(|pt| pt.native_thread_ref.as_ref()?.native_id.clone())
             .map(NativeThread::Resume)
             .unwrap_or_else(NativeThread::start_new);
+        // A rewound (or just finished) Claude thread resumes at its head, not at the newest
+        // message in its transcript, which a rollback may have discarded.
+        let resume_session_at = match (&native, spec.driver == "claudeAgent") {
+            (NativeThread::Resume(_), true) => projection
+                .provider_threads
+                .iter()
+                .filter(|pt| Some(&pt.id) == run.provider_thread_id.as_ref())
+                .find_map(|pt| pt.native_conversation_head_ref.as_ref()?.native_id.clone()),
+            _ => None,
+        };
         let mcp = orchestrator.inner.mcp_endpoint.get().map(|endpoint| {
             orchestrator.inner.mcp_tokens.revoke_thread(&thread.id);
             let mut grant = t3_mcp::TokenGrant::new(
@@ -502,6 +555,7 @@ impl OrchestratorEffects {
             additional_directories: Vec::new(),
             append_system_prompt: None,
             title: Some(thread.title.clone()),
+            resume_session_at,
         };
         let (session, mut events) = spec
             .instance
@@ -744,7 +798,10 @@ impl OrchestratorEffects {
     }
 
     /// Snapshots the workspace before a run, so the turn's changes can be diffed. Best effort,
-    /// with a short budget: a turn starts without one rather than wait.
+    /// with a short budget: a turn starts without one rather than wait. When no checkpoint
+    /// already stands for the state before the run (the first run's, or the one after a rollback
+    /// made it stale) a baseline checkpoint records it, as T3 does, so "before this message" is
+    /// a place to rewind to.
     async fn capture_baseline(
         &self,
         projection: &t3_protocol::orchestration::ThreadProjection,
@@ -758,19 +815,62 @@ impl OrchestratorEffects {
         else {
             return;
         };
-        let reference = t3_git::checkpoint::checkpoint_ref(
-            scope_id.as_str(),
-            run.ordinal.saturating_sub(1) as u32,
-        );
+        let ordinal = run.ordinal.saturating_sub(1);
+        let reference = t3_git::checkpoint::checkpoint_ref(scope_id.as_str(), ordinal as u32);
+        let already = projection.checkpoints.iter().any(|c| {
+            c.scope_id == scope_id
+                && c.ordinal_within_scope == ordinal
+                && c.status == CheckpointStatus::Ready
+        });
         let cwd = PathBuf::from(&scope.cwd);
+        // Never over a checkpoint that exists: ref `n-1` is the previous run's own snapshot, and
+        // what changed between the turns belongs to the next turn's diff, as in T3.
+        if already {
+            return;
+        }
         let capture = t3_git::checkpoint::capture_checkpoint(&cwd, &reference);
-        if let Ok(Err(error)) | Err(error) = tokio::time::timeout(Duration::from_secs(10), capture)
+        let captured = match tokio::time::timeout(Duration::from_secs(10), capture).await {
+            Ok(Ok(_)) => true,
+            Ok(Err(error)) => {
+                tracing::debug!(%error, "no baseline checkpoint");
+                false
+            }
+            Err(_) => {
+                tracing::debug!("baseline checkpoint timed out");
+                false
+            }
+        };
+        let Some(node_id) = run.root_node_id.clone() else {
+            return;
+        };
+        let baseline = Checkpoint {
+            id: ids::checkpoint(&scope_id, &ordinal.to_string()),
+            thread_id: projection.thread.id.clone(),
+            scope_id: scope_id.clone(),
+            run_id: None,
+            node_id,
+            parent_checkpoint_id: None,
+            ordinal_within_scope: ordinal,
+            app_run_ordinal: None,
+            git_ref: reference.into(),
+            status: if captured {
+                CheckpointStatus::Ready
+            } else {
+                CheckpointStatus::Missing
+            },
+            files: Vec::new(),
+            files_total: None,
+            captured_at: self.orchestrator.now(),
+        };
+        if let Err(error) = self
+            .orchestrator
+            .ingest(
+                &projection.thread.id,
+                ProviderInput::BaselineCaptured(baseline),
+            )
             .await
-            .map(|r| r.map_err(text))
-            .map_err(|_| "timed out".to_owned())
-            .map(|r| r.map(|_| ()))
         {
-            tracing::debug!(%error, "no baseline checkpoint");
+            tracing::warn!(%error, "could not record the baseline checkpoint");
         }
     }
 
@@ -840,6 +940,10 @@ impl OrchestratorEffects {
         };
         let (status, files) = match captured {
             Ok(Ok(files)) => (CheckpointStatus::Ready, files),
+            // A folder that is not a repository has no snapshot to take, by design.
+            Ok(Err(_)) if t3_git::repo::repository_root(&cwd).await.is_none() => {
+                (CheckpointStatus::Missing, Vec::new())
+            }
             Ok(Err(error)) => {
                 tracing::warn!(%error, "checkpoint capture failed; landing an error checkpoint");
                 (CheckpointStatus::Error, Vec::new())
@@ -849,14 +953,18 @@ impl OrchestratorEffects {
                 (CheckpointStatus::Error, Vec::new())
             }
         };
+        // The checkpoint before it: the previous run's, or the baseline taken before this run.
         let parent = projection
             .checkpoints
             .iter()
-            .filter(|c| &c.scope_id == scope_id)
-            .max_by_key(|c| c.ordinal_within_scope)
+            .find(|c| {
+                &c.scope_id == scope_id
+                    && c.ordinal_within_scope + 1 == ordinal
+                    && c.status == CheckpointStatus::Ready
+            })
             .map(|c| c.id.clone());
         let checkpoint = Checkpoint {
-            id: ids::checkpoint(scope_id, &format!("ordinal-{ordinal}")),
+            id: ids::checkpoint(scope_id, &ordinal.to_string()),
             thread_id: thread_id.clone(),
             scope_id: scope_id.clone(),
             run_id: Some(run_id.clone()),
@@ -880,6 +988,213 @@ impl OrchestratorEffects {
             )
             .await
             .map_err(text)
+    }
+
+    /// `checkpoint.rollback`: rewinds the provider's conversation to the checkpoint's turn and,
+    /// unless told not to, the files to what the checkpoint captured. A failure is recorded on
+    /// the thread (`rollbackFailure`) instead of retried: a retry would fail the same way.
+    async fn rollback(
+        &self,
+        thread_id: &ThreadId,
+        command_id: Option<t3_protocol::ids::CommandId>,
+        provider_thread_id: &t3_protocol::ids::ProviderThreadId,
+        checkpoint_id: &t3_protocol::ids::CheckpointId,
+        scope_id: &t3_protocol::ids::CheckpointScopeId,
+        restore_files: Option<bool>,
+    ) -> Result<(), String> {
+        let orchestrator = &self.orchestrator;
+        let Some(projection) = orchestrator.projection(thread_id).await.map_err(text)? else {
+            return Ok(());
+        };
+        if projection.thread.deleted_at.is_some() {
+            return Ok(());
+        }
+        // The request this effect belongs to; a newer one has superseded it otherwise.
+        let Some(request_id) = command_id else {
+            return Ok(());
+        };
+        if projection.thread.rollback_request_id.as_ref() != Some(&request_id) {
+            return Ok(());
+        }
+        // The provider cannot rewind under a turn started since the request.
+        if projection.runs.iter().any(|run| {
+            matches!(
+                run.status,
+                RunStatus::Starting | RunStatus::Running | RunStatus::Waiting
+            )
+        }) {
+            return Err("A turn is running; the rollback waits for it.".into());
+        }
+        match self
+            .try_rollback(
+                &request_id,
+                &projection,
+                provider_thread_id,
+                checkpoint_id,
+                scope_id,
+                restore_files != Some(false),
+            )
+            .await
+        {
+            Ok(applied) => {
+                orchestrator
+                    .ingest(thread_id, ProviderInput::RollbackApplied(applied))
+                    .await
+                    .map_err(text)?;
+            }
+            Err(failure) => {
+                tracing::warn!(%thread_id, %checkpoint_id, detail = %failure.detail, "rollback failed");
+                orchestrator
+                    .ingest(
+                        thread_id,
+                        ProviderInput::RollbackFailed {
+                            request_id,
+                            message: failure.message,
+                        },
+                    )
+                    .await
+                    .map_err(text)?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn try_rollback(
+        &self,
+        request_id: &t3_protocol::ids::CommandId,
+        projection: &t3_protocol::orchestration::ThreadProjection,
+        provider_thread_id: &t3_protocol::ids::ProviderThreadId,
+        checkpoint_id: &t3_protocol::ids::CheckpointId,
+        scope_id: &t3_protocol::ids::CheckpointScopeId,
+        restore_files: bool,
+    ) -> Result<t3_domain::RollbackApplied, RollbackFailure> {
+        use t3_protocol::orchestration::{NativeRefStrength, ProviderThreadStatus};
+        let thread = &projection.thread;
+        let provider_thread = projection
+            .provider_threads
+            .iter()
+            .find(|p| &p.id == provider_thread_id)
+            .ok_or_else(|| RollbackFailure::invalid("The provider thread is gone."))?;
+        if thread.active_provider_thread_id.as_ref() != Some(&provider_thread.id) {
+            return Err(RollbackFailure::invalid(
+                "The thread's provider changed before the rollback could run.",
+            ));
+        }
+        let checkpoint = projection
+            .checkpoints
+            .iter()
+            .find(|c| &c.id == checkpoint_id && &c.scope_id == scope_id)
+            .ok_or_else(|| RollbackFailure::invalid("The checkpoint is gone."))?;
+        let scope = projection
+            .checkpoint_scopes
+            .iter()
+            .find(|s| &s.id == scope_id)
+            .ok_or_else(|| RollbackFailure::invalid("The checkpoint scope is gone."))?;
+        let target = checkpoint.app_run_ordinal.unwrap_or(0);
+        let rolling_back = projection.runs.iter().any(|run| {
+            run.ordinal > target
+                && matches!(
+                    run.status,
+                    RunStatus::Completed
+                        | RunStatus::Interrupted
+                        | RunStatus::Failed
+                        | RunStatus::Cancelled
+                )
+        });
+
+        // Where the conversation resumes: the kept turn's last message, or a fresh session.
+        let mut rewound = provider_thread.clone();
+        if rolling_back {
+            if target == 0 {
+                rewound.native_thread_ref = None;
+                rewound.native_conversation_head_ref = None;
+            } else {
+                let kept = projection
+                    .runs
+                    .iter()
+                    .find(|run| run.ordinal == target && run.status != RunStatus::RolledBack)
+                    .ok_or_else(|| RollbackFailure::invalid("The target turn is gone."))?;
+                let cursor = projection
+                    .provider_turns
+                    .iter()
+                    .find(|turn| {
+                        turn.run_attempt_id.is_some()
+                            && turn.run_attempt_id == kept.active_attempt_id
+                    })
+                    .and_then(|turn| turn.native_turn_ref.clone())
+                    .and_then(|r| r.native_id)
+                    .ok_or_else(|| {
+                        RollbackFailure::invalid(
+                            "This turn has no recorded resume point (it ran before rewinding was supported), so the conversation cannot be rewound to it.",
+                        )
+                    })?;
+                rewound.native_conversation_head_ref =
+                    Some(t3_protocol::orchestration::ProviderRef {
+                        driver: provider_thread.driver.clone(),
+                        native_id: Some(cursor),
+                        strength: NativeRefStrength::Weak,
+                        fingerprint: None,
+                        ordinal: None,
+                    });
+            }
+            rewound.status = ProviderThreadStatus::Idle;
+        }
+
+        if restore_files {
+            let cwd = PathBuf::from(&scope.cwd);
+            let own = thread.worktree_path.as_deref().map(PathBuf::from);
+            let isolated = own.is_some_and(|own| match (own.canonicalize(), cwd.canonicalize()) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => own == cwd,
+            });
+            if !isolated {
+                return Err(RollbackFailure::invalid(
+                    t3_domain::SHARED_WORKSPACE_RESTORE_MESSAGE,
+                ));
+            }
+            if checkpoint.status != CheckpointStatus::Ready {
+                return Err(RollbackFailure::invalid(
+                    "The checkpoint has no snapshot to restore the files from.",
+                ));
+            }
+            match t3_git::checkpoint::restore_checkpoint(&cwd, checkpoint.git_ref.as_str()).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(RollbackFailure::invalid(
+                        "The checkpoint's snapshot no longer exists, so the files cannot be restored.",
+                    ));
+                }
+                Err(error) => return Err(RollbackFailure::unexpected(error)),
+            }
+            // The refs of the discarded turns are not a place to go back to any more.
+            for stale in projection.checkpoints.iter().filter(|c| {
+                &c.scope_id == scope_id
+                    && c.status == CheckpointStatus::Ready
+                    && c.app_run_ordinal.is_some_and(|o| o > target)
+            }) {
+                let _ = t3_git::checkpoint::delete_checkpoint(&cwd, stale.git_ref.as_str()).await;
+            }
+        }
+
+        // The live session still holds the discarded conversation: the next turn reopens it
+        // resuming at the kept message.
+        let orchestrator = &self.orchestrator;
+        if rolling_back && let Some(live) = orchestrator.inner.sessions.get(thread.id.as_str()) {
+            orchestrator
+                .inner
+                .sessions
+                .remove_if(thread.id.as_str(), &live);
+            orchestrator
+                .record_session_end(&thread.id, &live, ProviderSessionStatus::Stopped, None)
+                .await;
+            live.close().await;
+        }
+        Ok(t3_domain::RollbackApplied {
+            request_id: request_id.clone(),
+            scope_id: scope_id.clone(),
+            target_ordinal: target,
+            provider_thread: rewound,
+        })
     }
 
     /// Names a thread after the start of its first message (a stand-in for a model-written title).

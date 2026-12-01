@@ -81,6 +81,26 @@ impl BranchPullRequest {
     }
 }
 
+/// A branch's open pull request, as the stacked git action reports it (`findOpenPr`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpenPullRequest {
+    pub number: u64,
+    pub url: String,
+    pub title: String,
+    pub base_branch: String,
+    pub head_branch: String,
+}
+
+/// A pull request to open (`createChangeRequest`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewPullRequest {
+    pub base_branch: String,
+    pub head_branch: String,
+    pub title: String,
+    pub body: String,
+    pub draft: bool,
+}
+
 /// An issue named on a host: `scope` is `owner/repo`, `key` the issue number.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IssueTarget {
@@ -146,6 +166,9 @@ pub enum SourceError {
     /// `retry_at` is the host's reset time when it gave one.
     #[error("GitHub API rate limit exceeded.")]
     RateLimited { retry_at: Option<DateTime<Utc>> },
+    /// The folder's remotes are not on a host this server can talk to.
+    #[error("No source control provider is registered for this repository's remotes.")]
+    UnknownProvider,
     #[error("{0}")]
     Failed(String),
 }
@@ -185,6 +208,20 @@ pub trait SourceControl: Debug + Send + Sync + 'static {
         cwd: &Path,
         branch: &str,
     ) -> Result<Option<BranchPullRequest>, SourceError>;
+
+    /// The open pull request whose head is `branch`, if any.
+    async fn open_pull_request(
+        &self,
+        cwd: &Path,
+        branch: &str,
+    ) -> Result<Option<OpenPullRequest>, SourceError>;
+
+    /// Opens a pull request on the host (the branch must already be pushed) and returns its URL.
+    async fn create_pull_request(
+        &self,
+        cwd: &Path,
+        request: &NewPullRequest,
+    ) -> Result<String, SourceError>;
 
     async fn availability(&self, host: &str) -> Availability;
 

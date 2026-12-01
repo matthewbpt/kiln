@@ -99,6 +99,7 @@ impl IssueError {
                 reason: Some("rate-limited"),
                 retry_at: retry_at.map(|at| at.timestamp_millis()),
             },
+            SourceError::UnknownProvider => Self::unsupported(),
             SourceError::Failed(message) => Self::op(operation, message.clone()),
         }
     }

@@ -201,7 +201,12 @@ pub async fn delete_checkpoint(cwd: &Path, checkpoint_ref: &str) -> Result<()> {
     Ok(())
 }
 
-async fn diff_revisions(cwd: &Path, from: &str, to: &str) -> Result<CheckpointDiff> {
+async fn diff_revisions(
+    cwd: &Path,
+    from: &str,
+    to: &str,
+    ignore_whitespace: bool,
+) -> Result<CheckpointDiff> {
     let git = Git::new(cwd);
     let run = |format: &'static [&'static str]| {
         let git = git.clone();
@@ -214,6 +219,9 @@ async fn diff_revisions(cwd: &Path, from: &str, to: &str) -> Result<CheckpointDi
                 "diff",
             ];
             a.extend_from_slice(format);
+            if ignore_whitespace {
+                a.push("--ignore-all-space");
+            }
             a.extend([
                 "--no-color",
                 "--no-ext-diff",
@@ -237,10 +245,22 @@ async fn diff_revisions(cwd: &Path, from: &str, to: &str) -> Result<CheckpointDi
 
 /// Diff two checkpoints (`from` → `to`).
 pub async fn diff_checkpoints(cwd: &Path, from_ref: &str, to_ref: &str) -> Result<CheckpointDiff> {
+    diff_checkpoints_with(cwd, from_ref, to_ref, false).await
+}
+
+/// [`diff_checkpoints`], optionally with `--ignore-all-space` (what the diff views ask for by
+/// default).
+pub async fn diff_checkpoints_with(
+    cwd: &Path,
+    from_ref: &str,
+    to_ref: &str,
+    ignore_whitespace: bool,
+) -> Result<CheckpointDiff> {
     diff_revisions(
         cwd,
         &format!("{from_ref}^{{commit}}"),
         &format!("{to_ref}^{{commit}}"),
+        ignore_whitespace,
     )
     .await
 }
@@ -249,7 +269,7 @@ pub async fn diff_checkpoints(cwd: &Path, from_ref: &str, to_ref: &str) -> Resul
 /// any ref.
 pub async fn diff_checkpoint_to_worktree(cwd: &Path, from_ref: &str) -> Result<CheckpointDiff> {
     let (tree, _) = snapshot_tree(cwd).await?;
-    diff_revisions(cwd, &format!("{from_ref}^{{commit}}"), &tree).await
+    diff_revisions(cwd, &format!("{from_ref}^{{commit}}"), &tree, false).await
 }
 
 /// Restore the files under `cwd` to `checkpoint_ref`: tracked files are reset, files the

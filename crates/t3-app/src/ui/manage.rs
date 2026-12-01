@@ -1094,7 +1094,7 @@ impl Workspace {
 }
 
 /// A dimmed full-window backdrop with `card` near the top; clicking the backdrop closes it.
-fn backdrop(
+pub(super) fn backdrop(
     id: &'static str,
     card: impl IntoElement,
     close: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,

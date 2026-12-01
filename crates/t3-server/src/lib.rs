@@ -16,6 +16,7 @@ pub mod auth;
 pub mod cli;
 pub mod effects;
 pub mod environment;
+pub mod git_actions;
 mod http;
 pub mod issues;
 mod mcp_api;
@@ -94,6 +95,9 @@ pub struct ServerOptions {
     pub linked_environments: bool,
     /// How pull requests are read from their code host. `None`: the GitHub CLI (`gh`).
     pub source_control: Option<Arc<dyn pull_requests::SourceControl>>,
+    /// Who writes commit messages and pull request text for git actions. `None`: the Claude CLI,
+    /// with plain words when it is missing or fails.
+    pub text_generation: Option<Arc<dyn git_actions::text::TextGeneration>>,
 }
 
 impl ServerOptions {
@@ -109,6 +113,7 @@ impl ServerOptions {
             effect_workers: 4,
             linked_environments: true,
             source_control: None,
+            text_generation: None,
         }
     }
 }
@@ -235,8 +240,25 @@ impl App {
         orchestration_rpc::register(&mut registry, &self.state.orchestrator);
         self.peer.register(&mut registry);
         workspace::register(&mut registry, &self.state.orchestrator);
-        vcs_rpc::register(&mut registry, &self.state.orchestrator);
+        vcs_rpc::register(
+            &mut registry,
+            &self.state.orchestrator,
+            self.pull_requests.source().clone(),
+        );
         pull_requests::register(&mut registry, &self.state.orchestrator, &self.pull_requests);
+        git_actions::register(
+            &mut registry,
+            git_actions::Deps {
+                source: self.pull_requests.source().clone(),
+                text: self
+                    .options
+                    .text_generation
+                    .clone()
+                    .unwrap_or_else(|| Arc::new(git_actions::text::ClaudeCli::default())),
+                orchestrator: self.state.orchestrator.clone(),
+                sync: self.pull_requests.clone(),
+            },
+        );
         issues::register(&mut registry, &self.state.orchestrator, &self.issues);
         terminal::register(&mut registry, &self.state.terminals);
         attachments::register(&mut registry, &self.state.attachments);
