@@ -509,7 +509,6 @@ pub enum IssueCall {
     Comment {
         target: IssueTarget,
         body: String,
-        audience: Option<String>,
     },
     SetState {
         target: IssueTarget,
@@ -545,7 +544,6 @@ pub struct IssueArguments {
     pub body: Option<String>,
     pub labels: Option<Vec<String>>,
     pub assignees: Option<Vec<String>>,
-    pub audience: Option<String>,
 }
 
 #[cfg(test)]

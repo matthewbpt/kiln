@@ -135,9 +135,14 @@ mod tests {
 
     #[test]
     fn parses_github_issue_urls_and_nothing_else() {
-        let parsed = parse_issue_url("https://GitHub.com/Acme/App/issues/42#issuecomment-1").unwrap();
+        let parsed =
+            parse_issue_url("https://GitHub.com/Acme/App/issues/42#issuecomment-1").unwrap();
         assert_eq!(
-            (parsed.host.as_str(), parsed.scope.as_str(), parsed.key.as_str()),
+            (
+                parsed.host.as_str(),
+                parsed.scope.as_str(),
+                parsed.key.as_str()
+            ),
             ("github.com", "acme/app", "42")
         );
         assert!(parse_issue_url("https://github.com/acme/app/pull/42").is_none());

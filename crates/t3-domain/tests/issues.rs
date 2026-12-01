@@ -39,9 +39,15 @@ fn linking_appends_a_link_and_emits_the_whole_thread() {
     assert_eq!(links.len(), 1);
     let link = &links[0];
     // The host is stored lower-cased, the scope as the command wrote it.
-    assert_eq!((link.host.as_str(), link.scope.as_str()), ("github.com", "Acme/App"));
+    assert_eq!(
+        (link.host.as_str(), link.scope.as_str()),
+        ("github.com", "Acme/App")
+    );
     assert_eq!(link.source, IssueLinkSource::Agent);
-    assert_eq!((link.display_key.as_str(), link.title.as_str()), ("#12", "Crash on start"));
+    assert_eq!(
+        (link.display_key.as_str(), link.title.as_str()),
+        ("#12", "Crash on start")
+    );
     assert_eq!(link.linked_at, h.now().to_string());
     assert_eq!(h.shell().issues.unwrap().len(), 1);
 }
@@ -106,9 +112,7 @@ fn unlinking_removes_the_link_and_an_absent_one_is_not_activity() {
         .unwrap();
     assert!(h.projection().thread.issues.as_ref().unwrap().is_empty());
     let settled_at = h.projection().thread.updated_at;
-    let plan = h
-        .dispatch(cmd("thread.issue.unlink", json!({})))
-        .unwrap();
+    let plan = h.dispatch(cmd("thread.issue.unlink", json!({}))).unwrap();
     assert_eq!(event_types(&plan), ["thread.issue-synced"]);
     assert_eq!(h.projection().thread.updated_at, settled_at);
 }

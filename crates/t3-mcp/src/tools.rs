@@ -750,7 +750,6 @@ impl Tool {
                     ToolId::CommentOnIssue => IssueCall::Comment {
                         target: args.target,
                         body: args.body.ok_or_else(|| missing("body"))?,
-                        audience: args.audience,
                     },
                     ToolId::SetIssueState => IssueCall::SetState {
                         target: args.target,

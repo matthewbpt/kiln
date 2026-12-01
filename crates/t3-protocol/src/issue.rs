@@ -129,6 +129,8 @@ pub struct IssueComment {
     pub body: String,
     pub created_at: String,
     pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reactions: Option<Vec<serde_json::Value>>,
 }
 
 /// `IssueLinkedPullRequest`: a change request the tracker says closes or mentions the issue.
@@ -171,7 +173,7 @@ impl IssueCapabilities {
         assignees: false,
         reactions: false,
         templates: false,
-        linked_pull_requests: true,
+        linked_pull_requests: false,
         events: false,
         search: true,
     };
@@ -204,6 +206,9 @@ pub struct IssueDetail {
     pub states: Vec<IssueState>,
     pub viewer: Option<String>,
     pub body: String,
+    /// Absent from a tracker with no reactions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reactions: Option<Vec<serde_json::Value>>,
     pub comments: Vec<IssueComment>,
     /// Where older comments carry on; null once the conversation is whole.
     pub comments_cursor: Option<String>,
@@ -230,6 +235,55 @@ pub struct IssueListProjectError {
     pub project_id: ProjectId,
     pub project_title: String,
     pub message: String,
+}
+
+/// `IssueScopeRef`: a scope a listing covers, with one project that reads it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IssueScopeRef {
+    pub project_id: ProjectId,
+    pub tracker: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    pub scope: String,
+}
+
+/// `IssueListResult`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IssueListResult {
+    pub viewers: std::collections::BTreeMap<String, String>,
+    pub trackers: Vec<IssueTrackerSummary>,
+    pub entries: Vec<IssueListEntry>,
+    pub errors: Vec<IssueListProjectError>,
+    pub next_cursors: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<Vec<IssueScopeRef>>,
+}
+
+/// `IssueCommentsPage`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IssueCommentsPage {
+    pub comments: Vec<IssueComment>,
+    pub next_cursor: Option<String>,
+}
+
+/// One thread of `IssueLinkedThreadsResult`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IssueLinkedThread {
+    pub id: crate::ids::ThreadId,
+    pub project_id: ProjectId,
+    pub title: String,
+    pub archived_at: Option<String>,
+    pub settled: bool,
+}
+
+/// `IssueLinkedThreadsResult`: the threads an issue is linked to, most recently active first.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueLinkedThreadsResult {
+    pub threads: Vec<IssueLinkedThread>,
 }
 
 #[cfg(test)]
@@ -282,9 +336,23 @@ mod tests {
         assert_eq!(
             keys,
             [
-                "tracker", "host", "scope", "key", "displayKey", "title", "url", "author", "state",
-                "createdAt", "updatedAt", "closedAt", "assignees", "labels", "commentCount",
-                "projectId", "projectTitle"
+                "tracker",
+                "host",
+                "scope",
+                "key",
+                "displayKey",
+                "title",
+                "url",
+                "author",
+                "state",
+                "createdAt",
+                "updatedAt",
+                "closedAt",
+                "assignees",
+                "labels",
+                "commentCount",
+                "projectId",
+                "projectTitle"
             ]
         );
     }

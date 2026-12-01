@@ -17,7 +17,9 @@ pub mod cli;
 pub mod effects;
 pub mod environment;
 mod http;
+pub mod issues;
 mod mcp_api;
+mod mcp_issues;
 mod mcp_manage;
 mod mcp_pull_requests;
 mod methods;
@@ -136,6 +138,7 @@ pub struct App {
     extra_routes: Option<axum::Router>,
     peer: Arc<peer::PeerSupport>,
     pull_requests: pull_requests::PullRequestSync,
+    issues: issues::IssueService,
 }
 
 impl App {
@@ -201,6 +204,7 @@ impl App {
             .source_control
             .clone()
             .unwrap_or_else(|| Arc::new(pull_requests::GhCli::default()));
+        let issues = issues::IssueService::new(state.orchestrator.clone(), source.clone());
         let pull_requests = pull_requests::PullRequestSync::new(state.orchestrator.clone(), source);
         Ok(App {
             state,
@@ -209,6 +213,7 @@ impl App {
             extra_routes: None,
             peer,
             pull_requests,
+            issues,
         })
     }
 
@@ -232,6 +237,7 @@ impl App {
         workspace::register(&mut registry, &self.state.orchestrator);
         vcs_rpc::register(&mut registry, &self.state.orchestrator);
         pull_requests::register(&mut registry, &self.state.orchestrator, &self.pull_requests);
+        issues::register(&mut registry, &self.state.orchestrator, &self.issues);
         terminal::register(&mut registry, &self.state.terminals);
         attachments::register(&mut registry, &self.state.attachments);
         registry
@@ -280,7 +286,8 @@ impl App {
             std::sync::Arc::new(
                 crate::mcp_api::OrchestratorApi::new(orchestrator.clone())
                     .with_remote(self.peer.remote_delegation())
-                    .with_pull_requests(self.pull_requests.clone()),
+                    .with_pull_requests(self.pull_requests.clone())
+                    .with_issues(self.issues.clone()),
             ),
             orchestrator.mcp_tokens().clone(),
         );
@@ -338,6 +345,7 @@ impl App {
             orchestrator,
             terminals: self.state.terminals.clone(),
             pull_requests: self.pull_requests,
+            issues: self.issues,
         })
     }
 }
@@ -350,6 +358,7 @@ pub struct RunningServer {
     orchestrator: Orchestrator,
     terminals: terminal::TerminalManager,
     pull_requests: pull_requests::PullRequestSync,
+    issues: issues::IssueService,
 }
 
 impl RunningServer {
@@ -383,6 +392,10 @@ impl RunningServer {
     }
 
     /// The pull request tracking service, for sweeps a test or tool wants to run itself.
+    pub fn issues(&self) -> &issues::IssueService {
+        &self.issues
+    }
+
     pub fn pull_requests(&self) -> &pull_requests::PullRequestSync {
         &self.pull_requests
     }

@@ -211,7 +211,10 @@ async fn a_linked_issue_reads_back_through_the_issues_rpcs() {
     .await;
     let shell = client.shell().get();
     let thread = shell.threads.get(&ThreadId::new("issues-thread")).unwrap();
-    capture("shell_issues", &serde_json::to_value(&thread.issues).unwrap());
+    capture(
+        "shell_issues",
+        &serde_json::to_value(&thread.issues).unwrap(),
+    );
 
     let linked = client
         .call(
@@ -243,11 +246,17 @@ async fn a_linked_issue_reads_back_through_the_issues_rpcs() {
         &json!({"error": format!("{missing:?}")}),
     );
     let comments = client
-        .call("issues.comments", json!({
+        .call(
+            "issues.comments",
+            json!({
             "projectId": project_id, "tracker": "github", "host": "github.com",
-            "scope": "pingdotgg/t3code", "key": "46825", "cursor": "x"}))
+            "scope": "pingdotgg/t3code", "key": "46825", "cursor": "x"}),
+        )
         .await;
-    capture("issues_comments_bad_cursor", &json!({"result": format!("{comments:?}")}));
+    capture(
+        "issues_comments_bad_cursor",
+        &json!({"result": format!("{comments:?}")}),
+    );
 
     // Optionally keep the server up so its `/mcp` issue tools can be driven from outside.
     if let Some(seconds) = std::env::var("T3_HOLD_SECS")
