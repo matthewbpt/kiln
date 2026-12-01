@@ -453,7 +453,7 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::byte_ranges;
+    use super::{byte_ranges, shortcut_label};
 
     #[test]
     fn matched_chars_become_merged_byte_ranges_even_with_multibyte_text() {
@@ -464,5 +464,17 @@ mod tests {
             byte_ranges("abc", &[7]),
             Vec::<std::ops::Range<usize>>::new()
         );
+    }
+
+    #[test]
+    fn shortcut_labels_spell_shift_and_alt() {
+        let (plain, shift, both) = if cfg!(target_os = "macos") {
+            ("⌘N", "⇧⌘E", "⌥⇧⌘E")
+        } else {
+            ("Ctrl+N", "Ctrl+Shift+E", "Ctrl+Alt+Shift+E")
+        };
+        assert_eq!(shortcut_label("N"), plain);
+        assert_eq!(shortcut_label("⇧E"), shift);
+        assert_eq!(shortcut_label("⌥⇧E"), both);
     }
 }

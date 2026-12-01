@@ -1,4 +1,4 @@
-//! Browsing a thread's files: the lazily loaded project tree (sidebar) and the files open as tabs
+//! Browsing a thread's files: the lazily loaded project tree (right panel) and the files open as tabs
 //! beside the chat (main view). Everything goes through the thread's own server (`projects.*`),
 //! so a remote machine's files work like local ones; nothing here touches GPUI or the disk.
 //!
