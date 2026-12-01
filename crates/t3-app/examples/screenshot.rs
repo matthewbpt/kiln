@@ -6,6 +6,8 @@
 //!       [--terminal SCRIPT] [--palette [QUERY]] [--settings] [--diff]
 //!       [--list-mode merged|byMachine|byProject] [--open-shelves]
 //! Env: T3R_HOME (use a temp dir!).
+//! Linux: GPUI cannot render offscreen there, so the example falls back to capturing the live X11
+//! window with `import`/`xwininfo`; run it as `env -u WAYLAND_DISPLAY ...` (XWayland).
 
 use std::rc::Rc;
 use std::time::Duration;
@@ -16,6 +18,38 @@ use t3_app::demo::DemoBackend;
 use t3_app::launch::{LaunchOptions, launch};
 use t3_app::theme;
 use t3_app::ui::Workspace;
+
+/// Linux fallback for `render_to_image`: captures the example's window with ImageMagick `import`.
+/// Needs the X11 backend (`env -u WAYLAND_DISPLAY`, i.e. XWayland) plus `xwininfo` and `import`.
+fn capture_x11_window(out: &str) -> Result<(), String> {
+    let run = |program: &str, args: &[&str]| {
+        std::process::Command::new(program)
+            .args(args)
+            .output()
+            .map_err(|error| format!("{program}: {error}"))
+    };
+    let tree = run("xwininfo", &["-root", "-tree"])?;
+    let tree = String::from_utf8_lossy(&tree.stdout);
+    // The window is titled "t3r" in the app and untitled in this example: take either, as long as
+    // it is a real window (not one of the 1x1 helper windows).
+    let id = tree
+        .lines()
+        .filter(|line| line.contains("(has no name): ()") || line.contains("\"t3r\": ()"))
+        .filter(|line| {
+            line.split_whitespace()
+                .find(|word| word.contains('+') && !word.starts_with("0x"))
+                .and_then(|geometry| geometry.split_once('x'))
+                .and_then(|(width, _)| width.parse::<u32>().ok())
+                .is_some_and(|width| width > 100)
+        })
+        .find_map(|line| line.split_whitespace().next())
+        .ok_or("no X11 window to capture (run with WAYLAND_DISPLAY unset)")?;
+    let status = run("import", &["-window", id, out])?.status;
+    status
+        .success()
+        .then_some(())
+        .ok_or_else(|| format!("import exited {status}"))
+}
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -140,7 +174,18 @@ fn main() {
                         image.save(&out).expect("save png");
                         eprintln!("saved {out}");
                     }
-                    other => eprintln!("render_to_image failed: {other:?}"),
+                    other => {
+                        eprintln!("render_to_image failed: {other:?}");
+                        // GPUI's Linux platform cannot render offscreen: grab the live window.
+                        if cfg!(target_os = "linux") {
+                            match capture_x11_window(&out) {
+                                Ok(()) => {
+                                    eprintln!("saved {out} (captured with ImageMagick import)")
+                                }
+                                Err(error) => eprintln!("window capture failed: {error}"),
+                            }
+                        }
+                    }
                 }
                 cx.update(|cx| cx.quit());
             })
