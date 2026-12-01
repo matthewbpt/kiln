@@ -65,6 +65,9 @@ pub struct Snapshot {
 }
 
 /// A change pushed by the backend.
+// Updates are sent and applied once; a thread shell is the common one, so boxing it would only
+// add an allocation to every upsert.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug)]
 pub enum Update {
     Snapshot(Snapshot),

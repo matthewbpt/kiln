@@ -194,7 +194,7 @@ macro_rules! event_bodies {
 event_bodies! {
     ThreadCreated(Box<AppThread>) = "thread.created",
     /// One link of the thread's `pullRequests`, replacing the one with its key.
-    ThreadPullRequestLinkUpdated(PullRequestLink) = "thread.pull-request-link-updated",
+    ThreadPullRequestLinkUpdated(Box<PullRequestLink>) = "thread.pull-request-link-updated",
     ThreadVisitRecorded(ThreadVisit) = "thread.visit-recorded",
     RunCreated(Box<Run>) = "run.created",
     RunUpdated(Box<Run>) = "run.updated",

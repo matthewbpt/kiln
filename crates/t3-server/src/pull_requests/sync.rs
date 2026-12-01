@@ -7,7 +7,6 @@
 //! and a rate-limited host is left alone until its pause ends.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -332,7 +331,7 @@ impl PullRequestSync {
         let key = first.key();
         let host = key.normalized().host;
         // A project folder may be written with `~`.
-        let cwd = PathBuf::from(crate::workspace::expand_home(root));
+        let cwd = crate::workspace::expand_home(root);
         let summary = match self.inner.source.summary(&cwd, &key, &first.url).await {
             Ok(summary) => summary,
             Err(error) => {

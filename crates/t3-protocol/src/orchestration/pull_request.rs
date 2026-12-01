@@ -793,7 +793,9 @@ mod tests {
         let merged = link(1, "a", "main", PullRequestState::Merged);
         let closed = link(2, "b", "main", PullRequestState::Closed);
         assert_eq!(
-            pull_request_badge(&[merged.clone()]).unwrap().state,
+            pull_request_badge(std::slice::from_ref(&merged))
+                .unwrap()
+                .state,
             BadgeState::Merged
         );
         let badge = pull_request_badge(&[merged, closed]).unwrap();

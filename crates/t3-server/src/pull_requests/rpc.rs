@@ -2,8 +2,6 @@
 //! `linkedThreads` and `preview`. The rest of the family (detail panel, review, merge) is not
 //! served yet.
 
-use std::path::PathBuf;
-
 use serde::Deserialize;
 use serde_json::{Value, json};
 use t3_protocol::auth::AuthScope;
@@ -49,9 +47,9 @@ async fn key_of(orchestrator: &Orchestrator, reference: &Reference) -> Option<Pu
                 .await
                 .ok()
                 .filter(|root| !root.is_empty())?;
-            let identity = t3_git::identity::resolve_repository_identity(&PathBuf::from(
-                crate::workspace::expand_home(&root),
-            ))
+            let identity = t3_git::identity::resolve_repository_identity(
+                &crate::workspace::expand_home(&root),
+            )
             .await?;
             identity.canonical_key.split('/').next()?.to_owned()
         }
@@ -186,7 +184,7 @@ pub(crate) fn register(
                     "https://{}/{}/pull/{}",
                     key.host, key.repository, key.number
                 );
-                let cwd = PathBuf::from(crate::workspace::expand_home(&root));
+                let cwd = crate::workspace::expand_home(&root);
                 let summary = s
                     .source()
                     .summary(&cwd, &key, &url)

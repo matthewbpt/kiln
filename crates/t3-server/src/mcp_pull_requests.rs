@@ -5,8 +5,6 @@
 //! UI's. Listing reads the thread. Failures use the orchestrator's `OrchestratorMcpFailure` shape
 //! (T3 has a tagged error per case; the messages are the same).
 
-use std::path::PathBuf;
-
 use serde_json::{Value, json};
 use t3_mcp::input::*;
 use t3_mcp::{CallerContext, McpFailure, ToolResult};
@@ -138,10 +136,9 @@ impl OrchestratorApi {
             .await
             .ok()
             .filter(|root| !root.is_empty())?;
-        let identity = t3_git::identity::resolve_repository_identity(&PathBuf::from(
-            crate::workspace::expand_home(&root),
-        ))
-        .await?;
+        let identity =
+            t3_git::identity::resolve_repository_identity(&crate::workspace::expand_home(&root))
+                .await?;
         identity.canonical_key.split('/').next().map(str::to_owned)
     }
 
@@ -431,7 +428,7 @@ impl OrchestratorApi {
             .workspace_root_of(thread.thread.project_id.as_str())
             .await
             .ok()?;
-        let cwd = PathBuf::from(crate::workspace::expand_home(&root));
+        let cwd = crate::workspace::expand_home(&root);
         sync.source()
             .summary(&cwd, &target.key, &target.url)
             .await

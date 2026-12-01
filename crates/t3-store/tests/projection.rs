@@ -274,7 +274,8 @@ fn a_link_update_changes_the_stored_pull_request_without_moving_the_thread() {
     let thread_id = created.thread_id.clone();
     let mut update = created.clone();
     update.id = "event:link-updated".into();
-    update.body = EventBody::ThreadPullRequestLinkUpdated(link(PullRequestState::Merged, "After"));
+    update.body =
+        EventBody::ThreadPullRequestLinkUpdated(Box::new(link(PullRequestState::Merged, "After")));
     events.push(NewEvent::Thread(update));
     t.store
         .commit(Commit {

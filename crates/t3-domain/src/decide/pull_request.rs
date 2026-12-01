@@ -185,7 +185,10 @@ pub(super) fn link_sync(ctx: &mut Ctx, command: &Command) -> Result<(), Rejectio
     updated.snapshot = Some(snapshot.clone());
     updated.stack = stack.clone();
     let meta = Meta::thread(&ctx.projection.thread);
-    ctx.emit(meta, EventBody::ThreadPullRequestLinkUpdated(updated));
+    ctx.emit(
+        meta,
+        EventBody::ThreadPullRequestLinkUpdated(Box::new(updated)),
+    );
     Ok(())
 }
 

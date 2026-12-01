@@ -74,7 +74,7 @@ impl PullRequestSync {
             let Some(root) = roots.get(&thread.project_id) else {
                 continue;
             };
-            let project_dir = PathBuf::from(crate::workspace::expand_home(root));
+            let project_dir = crate::workspace::expand_home(root);
             // A worktree folder can outlive its `.git`; the project's folder answers for it.
             let cwd = match &thread.worktree_path {
                 Some(worktree) if std::path::Path::new(worktree).join(".git").exists() => {
@@ -113,9 +113,9 @@ impl PullRequestSync {
         _snapshot_sequence: u64,
     ) -> usize {
         let first = &group[0];
-        let Some(identity) = t3_git::identity::resolve_repository_identity(&PathBuf::from(
-            crate::workspace::expand_home(&first.root),
-        ))
+        let Some(identity) = t3_git::identity::resolve_repository_identity(
+            &crate::workspace::expand_home(&first.root),
+        )
         .await
         else {
             return 0;

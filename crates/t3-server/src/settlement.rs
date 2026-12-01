@@ -260,6 +260,6 @@ mod tests {
             "null days overrides to never"
         );
         assert_eq!(rules("p2").after_days, Some(2));
-        assert_eq!(rules("p2").on_merge, false, "unnamed keys inherit");
+        assert!(!rules("p2").on_merge, "unnamed keys inherit");
     }
 }
