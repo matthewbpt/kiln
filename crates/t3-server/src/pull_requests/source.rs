@@ -1,0 +1,140 @@
+//! The seam to a code host: what pull request tracking needs to ask, and how it can fail.
+//!
+//! [`crate::pull_requests::GhCli`] answers through the GitHub CLI; tests answer with
+//! [`crate::pull_requests::FakeSourceControl`]. Nothing else in the server talks to a host.
+
+use std::fmt::Debug;
+use std::path::Path;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use t3_protocol::orchestration::{
+    ChecksState, Mergeability, PullRequestActor, PullRequestKey, PullRequestSnapshot,
+    PullRequestState, ReviewDecision,
+};
+
+/// What the host said about one pull request (T3's `PullRequestSummary`, minus what threads do
+/// not keep).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PullRequestSummary {
+    pub url: String,
+    pub state: PullRequestState,
+    pub title: String,
+    pub head_branch: String,
+    pub base_branch: String,
+    pub is_draft: bool,
+    pub created_at: String,
+    pub updated_at: String,
+    pub closed_at: Option<String>,
+    pub merged_at: Option<String>,
+    pub author: Option<PullRequestActor>,
+    pub additions: Option<u64>,
+    pub deletions: Option<u64>,
+    pub changed_files: Option<u64>,
+    pub review_decision: Option<ReviewDecision>,
+    pub checks_state: Option<ChecksState>,
+    pub mergeability: Mergeability,
+}
+
+impl PullRequestSummary {
+    /// The snapshot a link keeps (`snapshotFieldsOf`), stamped with when it was read.
+    pub fn snapshot(&self, synced_at: &str) -> PullRequestSnapshot {
+        PullRequestSnapshot {
+            state: self.state,
+            title: self.title.clone(),
+            head_branch: self.head_branch.clone(),
+            base_branch: self.base_branch.clone(),
+            is_draft: self.is_draft,
+            updated_at: Some(self.updated_at.clone()),
+            synced_at: synced_at.to_owned(),
+            closed_at: Some(self.closed_at.clone()),
+            merged_at: Some(self.merged_at.clone()),
+            author: self.author.clone().map(Some),
+            additions: self.additions,
+            deletions: self.deletions,
+            changed_files: self.changed_files,
+            review_decision: Some(self.review_decision),
+            checks_state: Some(self.checks_state),
+            mergeability: Some(self.mergeability),
+            rebase_required: None,
+        }
+    }
+}
+
+/// The pull request a branch has on the host (`GitBranchPullRequest`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BranchPullRequest {
+    pub number: u64,
+    pub url: String,
+    pub state: PullRequestState,
+    pub updated_at: String,
+    pub closed_at: Option<String>,
+    pub merged_at: Option<String>,
+}
+
+impl BranchPullRequest {
+    /// `host/owner/repo`, from the pull request's URL.
+    pub fn repository_key(&self) -> Option<String> {
+        let key = t3_protocol::orchestration::parse_pull_request_url(&self.url)?;
+        Some(format!("{}/{}", key.host, key.repository))
+    }
+}
+
+/// Why the host could not answer.
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+pub enum SourceError {
+    /// The CLI is not installed.
+    #[error(
+        "No GitHub credential: install the GitHub CLI (https://cli.github.com) and run `gh auth login`."
+    )]
+    CliMissing,
+    #[error("No GitHub credential for {host}: run `gh auth login --hostname {host}`.")]
+    NotSignedIn { host: String },
+    /// The host has no such pull request, or the credential cannot see it.
+    #[error("GitHub could not find the pull request, or the credential cannot see it.")]
+    NotFound,
+    /// `retry_at` is the host's reset time when it gave one.
+    #[error("GitHub API rate limit exceeded.")]
+    RateLimited { retry_at: Option<DateTime<Utc>> },
+    #[error("{0}")]
+    Failed(String),
+}
+
+impl SourceError {
+    /// Asking again will not help until someone installs or signs in, or the host changes its mind.
+    pub fn is_unavailable(&self) -> bool {
+        matches!(
+            self,
+            SourceError::CliMissing | SourceError::NotSignedIn { .. } | SourceError::NotFound
+        )
+    }
+}
+
+/// Whether the CLI for a host is there and signed in (`gh --version`, `gh auth status`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Availability {
+    Ready,
+    CliMissing,
+    SignedOut,
+    Unknown,
+}
+
+#[async_trait]
+pub trait SourceControl: Debug + Send + Sync + 'static {
+    /// Reads one pull request. `cwd` is a checkout of the project the link belongs to.
+    async fn summary(
+        &self,
+        cwd: &Path,
+        key: &PullRequestKey,
+        url: &str,
+    ) -> Result<PullRequestSummary, SourceError>;
+
+    /// The pull request `branch` has on the host: the open one, else the most recently updated.
+    async fn branch_pull_request(
+        &self,
+        cwd: &Path,
+        branch: &str,
+    ) -> Result<Option<BranchPullRequest>, SourceError>;
+
+    async fn availability(&self, host: &str) -> Availability;
+}

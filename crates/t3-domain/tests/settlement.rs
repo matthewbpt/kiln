@@ -5,8 +5,10 @@ mod support;
 use chrono::{DateTime, Duration, Utc};
 use serde_json::json;
 use support::*;
-use t3_domain::{auto_settlement_at, is_snoozed};
-use t3_protocol::orchestration::ThreadShell;
+use t3_domain::{AutoSettleRules, auto_settlement_at, is_snoozed};
+use t3_protocol::orchestration::{
+    LinkSource, PullRequestLink, PullRequestSnapshot, PullRequestState, ThreadShell,
+};
 use t3_protocol::time::Timestamp;
 
 fn at(base: DateTime<Utc>, days: i64) -> Timestamp {
@@ -144,4 +146,282 @@ fn a_snooze_ends_early_when_the_thread_needs_the_user() {
     );
     shell.latest_run_completed_at = Some(Some(Timestamp::new(now - Duration::hours(1))));
     assert!(!is_snoozed(&shell, now), "it failed after the snooze: woke");
+}
+
+// ---- pull requests ---------------------------------------------------------------------------
+
+fn snapshot(state: PullRequestState, ended: Option<DateTime<Utc>>) -> PullRequestSnapshot {
+    let ended = ended.map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+    PullRequestSnapshot {
+        state,
+        title: "T".into(),
+        head_branch: "feature".into(),
+        base_branch: "main".into(),
+        is_draft: false,
+        updated_at: None,
+        synced_at: "2026-01-01T00:00:00.000Z".into(),
+        closed_at: Some(ended.clone()),
+        merged_at: Some(if state == PullRequestState::Merged {
+            ended
+        } else {
+            None
+        }),
+        author: None,
+        additions: None,
+        deletions: None,
+        changed_files: None,
+        review_decision: None,
+        checks_state: None,
+        mergeability: None,
+        rebase_required: None,
+    }
+}
+
+/// A link made `linked_days` after the thread, whose pull request is in `state` since `ended_days`.
+fn link_at(
+    shell: &ThreadShell,
+    number: u64,
+    state: Option<PullRequestState>,
+    linked_days: i64,
+    ended_days: i64,
+) -> PullRequestLink {
+    let base = shell.created_at.as_datetime();
+    PullRequestLink {
+        host: "github.com".into(),
+        repository: "acme/app".into(),
+        number,
+        url: format!("https://github.com/acme/app/pull/{number}"),
+        repository_web_url: None,
+        source: LinkSource::Agent,
+        linked_at: at(base, linked_days).to_string(),
+        snapshot: state.map(|state| {
+            let ended =
+                (state != PullRequestState::Open).then(|| base + Duration::days(ended_days));
+            snapshot(state, ended)
+        }),
+        stack: None,
+        watch: None,
+        ended_watch: None,
+    }
+}
+
+fn rules(after_days: Option<u32>, on_merge: bool, keep: bool) -> AutoSettleRules {
+    AutoSettleRules {
+        after_days,
+        on_merge,
+        keep_pull_requests: keep,
+    }
+}
+
+#[test]
+fn a_thread_settles_when_its_pull_request_ends_dated_to_its_last_activity() {
+    for state in [PullRequestState::Merged, PullRequestState::Closed] {
+        // Idle only a day: the inactivity rule would not settle it.
+        let (mut shell, now) = idle_thread(2);
+        shell.pull_requests = Some(vec![link_at(&shell, 7, Some(state), 0, 1)]);
+        assert_eq!(
+            auto_settlement_at(&shell, now, rules(Some(7), true, false)),
+            Some(shell.created_at),
+            "{state:?}"
+        );
+        // It does not need the inactivity setting at all.
+        assert_eq!(
+            auto_settlement_at(&shell, now, rules(None, true, false)),
+            Some(shell.created_at)
+        );
+    }
+}
+
+#[test]
+fn a_merge_settles_only_with_the_setting_but_a_close_always_does() {
+    let (mut shell, now) = idle_thread(2);
+    shell.pull_requests = Some(vec![link_at(
+        &shell,
+        7,
+        Some(PullRequestState::Merged),
+        0,
+        1,
+    )]);
+    assert_eq!(
+        auto_settlement_at(&shell, now, rules(Some(7), false, false)),
+        None
+    );
+    shell.pull_requests = Some(vec![link_at(
+        &shell,
+        7,
+        Some(PullRequestState::Closed),
+        0,
+        1,
+    )]);
+    assert!(auto_settlement_at(&shell, now, rules(Some(7), false, false)).is_some());
+}
+
+#[test]
+fn an_open_or_unread_pull_request_holds_the_thread() {
+    let (mut shell, now) = idle_thread(2);
+    let merged = link_at(&shell, 7, Some(PullRequestState::Merged), 0, 1);
+    // One of two still open: the merge of the other settles nothing.
+    shell.pull_requests = Some(vec![
+        merged.clone(),
+        link_at(&shell, 8, Some(PullRequestState::Open), 0, 0),
+    ]);
+    assert_eq!(
+        auto_settlement_at(&shell, now, rules(Some(7), true, false)),
+        None
+    );
+    // Unread (no snapshot yet): wait for the answer, whatever else is true.
+    shell.pull_requests = Some(vec![merged, link_at(&shell, 9, None, 0, 0)]);
+    assert_eq!(
+        auto_settlement_at(&shell, now, rules(Some(7), true, false)),
+        None
+    );
+    let (mut idle_long, now) = idle_thread(400);
+    idle_long.pull_requests = Some(vec![link_at(&idle_long, 9, None, 0, 0)]);
+    assert_eq!(
+        auto_settlement_at(&idle_long, now, rules(Some(7), true, false)),
+        None
+    );
+    // Only inactivity settles a thread whose pull request is open.
+    idle_long.pull_requests = Some(vec![link_at(
+        &idle_long,
+        9,
+        Some(PullRequestState::Open),
+        0,
+        0,
+    )]);
+    assert!(auto_settlement_at(&idle_long, now, rules(Some(7), true, false)).is_some());
+}
+
+#[test]
+fn the_pull_request_that_ended_last_decides() {
+    let (mut shell, now) = idle_thread(5);
+    shell.pull_requests = Some(vec![
+        link_at(&shell, 1, Some(PullRequestState::Merged), 0, 1),
+        link_at(&shell, 2, Some(PullRequestState::Closed), 0, 3),
+    ]);
+    // The closed one ended last, and a close settles even with the merge setting off.
+    assert!(auto_settlement_at(&shell, now, rules(None, false, false)).is_some());
+    shell.pull_requests = Some(vec![
+        link_at(&shell, 1, Some(PullRequestState::Closed), 0, 1),
+        link_at(&shell, 2, Some(PullRequestState::Merged), 0, 3),
+    ]);
+    assert_eq!(
+        auto_settlement_at(&shell, now, rules(None, false, false)),
+        None
+    );
+}
+
+#[test]
+fn a_thread_the_user_resumed_after_the_pull_request_ended_stays() {
+    let (mut shell, now) = idle_thread(5);
+    shell.pull_requests = Some(vec![link_at(
+        &shell,
+        7,
+        Some(PullRequestState::Merged),
+        0,
+        1,
+    )]);
+    shell.latest_user_authored_message_at = Some(Some(at(shell.created_at.as_datetime(), 2)));
+    assert_eq!(
+        auto_settlement_at(&shell, now, rules(Some(7), true, false)),
+        None
+    );
+    // A message from before it ended changes nothing.
+    shell.latest_user_authored_message_at = Some(Some(at(shell.created_at.as_datetime(), 0)));
+    assert!(auto_settlement_at(&shell, now, rules(Some(7), true, false)).is_some());
+}
+
+#[test]
+fn a_link_added_after_its_pull_request_ended_records_finished_work() {
+    // Linked on day 3, merged on day 1: it is history, not an outcome the thread awaits.
+    let (mut shell, now) = idle_thread(5);
+    shell.pull_requests = Some(vec![link_at(
+        &shell,
+        7,
+        Some(PullRequestState::Merged),
+        3,
+        1,
+    )]);
+    assert_eq!(
+        auto_settlement_at(&shell, now, rules(Some(7), true, false)),
+        None
+    );
+    let (mut shell, now) = idle_thread(10);
+    shell.pull_requests = Some(vec![link_at(
+        &shell,
+        7,
+        Some(PullRequestState::Merged),
+        3,
+        1,
+    )]);
+    assert!(
+        auto_settlement_at(&shell, now, rules(Some(7), true, false)).is_some(),
+        "inactivity still applies"
+    );
+}
+
+#[test]
+fn keeping_pull_request_threads_turns_off_the_inactivity_rule_for_them() {
+    let (mut shell, now) = idle_thread(30);
+    assert!(
+        auto_settlement_at(&shell, now, rules(Some(7), true, true)).is_some(),
+        "no pull request"
+    );
+    shell.pull_requests = Some(vec![link_at(&shell, 7, Some(PullRequestState::Open), 0, 0)]);
+    assert_eq!(
+        auto_settlement_at(&shell, now, rules(Some(7), true, true)),
+        None
+    );
+    assert!(auto_settlement_at(&shell, now, rules(Some(7), true, false)).is_some());
+    // The branch's pull request counts too.
+    shell.pull_requests = Some(vec![]);
+    shell.branch_pull_request = Some(Some(t3_protocol::orchestration::LinkedPullRequest {
+        project_id: "project-1".into(),
+        repository: "acme/app".into(),
+        number: 9,
+        url: "https://github.com/acme/app/pull/9".into(),
+    }));
+    assert_eq!(
+        auto_settlement_at(&shell, now, rules(Some(7), true, true)),
+        None
+    );
+    // A merged one still settles it: keeping is about inactivity.
+    shell.pull_requests = Some(vec![link_at(
+        &shell,
+        7,
+        Some(PullRequestState::Merged),
+        0,
+        1,
+    )]);
+    assert!(auto_settlement_at(&shell, now, rules(Some(7), true, true)).is_some());
+}
+
+#[test]
+fn a_dismissed_stack_member_is_not_a_pull_request() {
+    let (mut shell, now) = idle_thread(30);
+    let mut dismissed = link_at(&shell, 7, Some(PullRequestState::Open), 0, 0);
+    dismissed.source = LinkSource::StackDismissed;
+    shell.pull_requests = Some(vec![dismissed]);
+    assert!(auto_settlement_at(&shell, now, rules(Some(7), true, true)).is_some());
+}
+
+#[test]
+fn links_that_ended_together_are_decided_by_the_first() {
+    let (mut shell, now) = idle_thread(5);
+    let base = shell.created_at.as_datetime();
+    let mut merged = link_at(&shell, 1, Some(PullRequestState::Merged), 0, 1);
+    let mut closed = link_at(&shell, 2, Some(PullRequestState::Closed), 0, 1);
+    // Same end time.
+    let ended = (base + Duration::days(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    for link in [&mut merged, &mut closed] {
+        let s = link.snapshot.as_mut().unwrap();
+        s.closed_at = Some(Some(ended.clone()));
+        s.merged_at = Some((s.state == PullRequestState::Merged).then(|| ended.clone()));
+    }
+    shell.pull_requests = Some(vec![merged, closed]);
+    // The merged one is first: with settle-on-merge off it does not settle.
+    assert_eq!(
+        auto_settlement_at(&shell, now, rules(None, false, false)),
+        None
+    );
 }

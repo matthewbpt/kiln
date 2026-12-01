@@ -22,7 +22,10 @@ fn first_line(title: &str) -> String {
 
 /// The caller may act on this thread: it is within the caller's mode limits and, for a fenced
 /// peer link, was started by the same link.
-fn within_limits(caller: &CallerContext, projection: &ThreadProjection) -> Result<(), McpFailure> {
+pub(crate) fn within_limits(
+    caller: &CallerContext,
+    projection: &ThreadProjection,
+) -> Result<(), McpFailure> {
     t3_mcp::fence::assert_same_link(caller, projection.thread.link_origin.as_ref())?;
     assert_target_within_limits(
         caller.limits,
@@ -34,7 +37,10 @@ fn within_limits(caller: &CallerContext, projection: &ThreadProjection) -> Resul
     )
 }
 
-fn target_thread(caller: &CallerContext, asked: Option<&ThreadId>) -> Result<ThreadId, McpFailure> {
+pub(crate) fn target_thread(
+    caller: &CallerContext,
+    asked: Option<&ThreadId>,
+) -> Result<ThreadId, McpFailure> {
     asked
         .cloned()
         .or_else(|| caller.thread.as_ref().map(|t| t.thread_id.clone()))

@@ -2420,3 +2420,75 @@ mod files {
         assert_eq!(dirs, ["", "src", "src/ui"]);
     }
 }
+
+// ---- GH1: pull requests ------------------------------------------------------------------------
+
+#[gpui_kit::test]
+fn a_thread_with_a_pull_request_shows_its_badge_and_a_header_chip(cx: &mut TestAppContext) {
+    let (window, workspace, _) = open(cx);
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        // The demo's open thread has an open pull request; one without has no badge.
+        assert!(window.try_find("pull-request-t-sidebar").is_some());
+        assert!(window.try_find("pull-request-t-relay").is_none());
+        assert!(
+            window.try_find("thread-pull-request").is_some(),
+            "the header names it"
+        );
+        assert_eq!(
+            workspace.read(cx).state().selected(),
+            Some(&ThreadId::new("t-sidebar"))
+        );
+        // Another thread has no chip.
+        window.click("thread-t-relay", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("thread-pull-request").is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn the_badge_follows_the_pull_request_and_clicking_it_does_not_select_the_row(
+    cx: &mut TestAppContext,
+) {
+    use t3_app::model::{
+        BadgeKind, PullRequestBadge, PullRequestRef, PullRequestState, ThreadPullRequests,
+    };
+    let (window, workspace, _, _, pushed) = open_with_hooks(cx);
+    let tx = pushed.borrow().clone().unwrap();
+    let mut shell = workspace.read_with(cx, |ws, _| {
+        ws.state()
+            .thread(&ThreadId::new("t-relay"))
+            .unwrap()
+            .clone()
+    });
+    shell.pull_requests = ThreadPullRequests {
+        links: vec![PullRequestRef {
+            number: 12,
+            repository: "acme/app".into(),
+            url: "https://github.com/acme/app/pull/12".into(),
+            title: Some("Add things".into()),
+            state: Some(PullRequestState::Merged),
+            watching: false,
+        }],
+        current: Some(0),
+        badge: Some(PullRequestBadge {
+            state: PullRequestState::Merged,
+            kind: BadgeKind::PullRequest { others: 0 },
+        }),
+        branch: None,
+    };
+    tx.try_send(Update::ThreadUpserted(shell)).unwrap();
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("pull-request-t-relay").is_some());
+        let before = workspace.read(cx).state().selected().cloned();
+        window.click("pull-request-t-relay", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            workspace.read(cx).state().selected().cloned(),
+            before,
+            "the badge click is about the pull request, not the thread"
+        );
+    });
+}

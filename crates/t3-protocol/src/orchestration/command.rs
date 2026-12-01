@@ -13,6 +13,9 @@ use super::common::{
     DelegatedCompletionRef, IdleCompaction, InteractionMode, LinkOrigin, LinkedThread,
     ModelSelection, ProviderFailure, RuntimeMode, SourcePlanRef, WorkflowOrigin, WorkspaceStrategy,
 };
+use super::pull_request::{
+    LinkSource, LinkedPullRequest, PullRequestSnapshot, PullRequestStack, WatchUntil,
+};
 use super::records::Notification;
 use crate::ids::{
     CheckpointId, CheckpointScopeId, CommandId, GuestMessageId, MessageId, NodeId, ProjectId,
@@ -201,15 +204,64 @@ commands! {
         limit_recovery: Option<Option<Value>>,
         /// Link (object) or unlink (null) a pull request, kept as sent.
         #[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]
-        linked_pull_request: Option<Option<Value>>,
+        linked_pull_request: Option<Option<LinkedPullRequest>>,
     },
-    ThreadPullRequestLink = "thread.pull-request.link" (Map<String, Value>),
-    ThreadPullRequestUnlink = "thread.pull-request.unlink" (Map<String, Value>),
-    ThreadPullRequestLinkSync = "thread.pull-request-link.sync" (Map<String, Value>),
+    ThreadPullRequestLink = "thread.pull-request.link" {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        host: String,
+        repository: String,
+        number: u64,
+        url: String,
+        source: LinkSource,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repository_web_url: Option<String>,
+    },
+    ThreadPullRequestUnlink = "thread.pull-request.unlink" {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        host: String,
+        repository: String,
+        number: u64,
+    },
+    ThreadPullRequestLinkSync = "thread.pull-request-link.sync" {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        host: String,
+        repository: String,
+        number: u64,
+        snapshot: PullRequestSnapshot,
+        stack: Option<PullRequestStack>,
+    },
     ThreadIssueLink = "thread.issue.link" (Map<String, Value>),
     ThreadIssueUnlink = "thread.issue.unlink" (Map<String, Value>),
-    ThreadPullRequestWatch = "thread.pull-request.watch" (Map<String, Value>),
-    ThreadPullRequestSync = "thread.pull-request.sync" (Map<String, Value>),
+    ThreadPullRequestWatch = "thread.pull-request.watch" {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        host: String,
+        repository: String,
+        number: u64,
+        watching: bool,
+        /// With `watching`, how long the watch holds its thread; absent keeps the current one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<WatchUntil>,
+        /// Whether CI was pending with no failure yet when the watch started.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checks_pending: Option<bool>,
+        /// Links the pull request first when the thread has no visible link to it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        link: Option<WatchLinkRequest>,
+    },
+    ThreadPullRequestSync = "thread.pull-request.sync" {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        project_id: ProjectId,
+        snapshot_sequence: u64,
+        expected: PullRequestSyncExpected,
+        branch_pull_request: Option<LinkedPullRequest>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        linked_pull_request: Option<LinkedPullRequest>,
+    },
     ThreadTitleRegenerationComplete = "thread.title.regeneration.complete" (Map<String, Value>),
     ThreadRuntimeModeSet = "thread.runtime-mode.set" {
         command_id: CommandId,
@@ -532,4 +584,26 @@ pub enum ForkSourcePoint {
     LatestStable,
     Run { run_id: RunId },
     Checkpoint { checkpoint_id: CheckpointId },
+}
+
+/// `thread.pull-request.watch`'s `link`: how to link the pull request when it is not yet.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchLinkRequest {
+    pub url: String,
+    pub source: LinkSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_web_url: Option<String>,
+}
+
+/// What a `thread.pull-request.sync` read when it looked; the sync is refused if any of it
+/// changed since.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestSyncExpected {
+    pub workspace_root: String,
+    pub branch: Option<String>,
+    pub worktree_path: Option<String>,
+    pub linked_pull_request: Option<LinkedPullRequest>,
+    pub branch_pull_request: Option<LinkedPullRequest>,
 }

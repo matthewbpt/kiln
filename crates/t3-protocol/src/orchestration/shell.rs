@@ -8,6 +8,7 @@ use super::common::{
     ProviderFailureClass, RuntimeMode, ThreadHistoryOrigin, WorkflowOrigin,
 };
 use super::provider::{PendingBackgroundTask, ProviderGoal};
+use super::pull_request::{LinkedPullRequest, PullRequestLink};
 use super::records::{MessageRole, RuntimeRequestKind};
 use super::run::RunStatus;
 use super::thread::{SettledOverride, ThreadForkedFrom, ThreadLineage, TitleRegeneration};
@@ -37,15 +38,15 @@ pub struct ThreadShell {
         skip_serializing_if = "Option::is_none",
         with = "double_option"
     )]
-    pub linked_pull_request: Option<Option<Value>>,
+    pub linked_pull_request: Option<Option<LinkedPullRequest>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pull_requests: Option<Vec<Value>>,
+    pub pull_requests: Option<Vec<PullRequestLink>>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         with = "double_option"
     )]
-    pub branch_pull_request: Option<Option<Value>>,
+    pub branch_pull_request: Option<Option<LinkedPullRequest>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issues: Option<Vec<Value>>,
     pub lineage: ThreadLineage,

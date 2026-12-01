@@ -386,6 +386,85 @@ pub struct ThreadUpdateInput {
     pub client_request_id: Option<String>,
 }
 
+/// The pull request a tool names: a `url`, or a `repository` (and `host`) with a `number`.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestTarget {
+    pub url: Option<String>,
+    pub repository: Option<String>,
+    pub number: Option<u64>,
+    /// Default: the thread's project's host.
+    pub host: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PullRequestStateFilter {
+    Open,
+    Closed,
+    Merged,
+}
+
+/// The pull request tools of one thread (`link_pull_request` … `unwatch_pull_request`). The
+/// thread is `thread_id`, else the calling one.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "tool", rename_all = "snake_case")]
+pub enum PullRequestCall {
+    Link {
+        thread_id: Option<ThreadId>,
+        target: PullRequestTarget,
+    },
+    LinkMany {
+        thread_id: Option<ThreadId>,
+        urls: Vec<String>,
+    },
+    Unlink {
+        thread_id: Option<ThreadId>,
+        target: PullRequestTarget,
+    },
+    /// Unlinks every link whose last known state is in `states`.
+    UnlinkByState {
+        thread_id: Option<ThreadId>,
+        states: Vec<PullRequestStateFilter>,
+    },
+    List {
+        thread_id: Option<ThreadId>,
+        /// Empty: no filter.
+        states: Vec<PullRequestStateFilter>,
+        cursor: Option<String>,
+    },
+    /// `until` is how long the watch holds its thread (`checks`, else `merged`).
+    Watch {
+        thread_id: Option<ThreadId>,
+        target: PullRequestTarget,
+        until: Option<PullRequestWatchUntil>,
+    },
+    Unwatch {
+        thread_id: Option<ThreadId>,
+        target: PullRequestTarget,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PullRequestWatchUntil {
+    Checks,
+    Merged,
+}
+
+/// The arguments the pull request tools share, as sent.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestArguments {
+    pub thread_id: Option<ThreadId>,
+    #[serde(flatten)]
+    pub target: PullRequestTarget,
+    pub until: Option<PullRequestWatchUntil>,
+    pub urls: Option<Vec<String>>,
+    pub states: Option<Vec<PullRequestStateFilter>>,
+    pub cursor: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

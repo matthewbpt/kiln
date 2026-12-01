@@ -1180,6 +1180,20 @@ fn organizing_commands_dispatch_the_orchestration_commands() {
     });
     assert_eq!(auto["type"], "thread.auto-settle.set");
     assert_eq!(auto["enabled"], false);
+    let unlink = value(&Command::UnlinkPullRequest {
+        thread_id: thread_id.clone(),
+        url: "https://github.com/Acme/App/pull/7".into(),
+    });
+    assert_eq!(unlink["type"], "thread.pull-request.unlink");
+    assert_eq!(
+        (
+            unlink["host"].as_str(),
+            unlink["repository"].as_str(),
+            unlink["number"].as_u64()
+        ),
+        (Some("github.com"), Some("acme/app"), Some(7)),
+        "the key is the URL's, lower-cased"
+    );
     let regenerate = value(&Command::RegenerateThreadTitle { thread_id });
     assert_eq!(regenerate["type"], "thread.metadata.update");
     assert_eq!(regenerate["regenerateTitle"], true);
@@ -1458,4 +1472,140 @@ fn a_binary_files_size_comes_from_its_metadata() {
         Some(48213)
     );
     assert_eq!(metadata_size(&json!({"entries": [null]})), None);
+}
+
+// ---- pull requests -----------------------------------------------------------------------
+
+fn pull_request_link(number: u64, state: &str, head: &str, base: &str, draft: bool) -> Value {
+    json!({
+        "host": "github.com", "repository": "acme/app", "number": number,
+        "url": format!("https://github.com/acme/app/pull/{number}"),
+        "source": "agent", "linkedAt": format!("2026-01-01T00:00:0{number}.000Z"),
+        "snapshot": {"state": state, "title": format!("PR {number}"), "headBranch": head,
+            "baseBranch": base, "isDraft": draft, "updatedAt": format!("2026-01-01T00:00:0{number}Z"),
+            "syncedAt": "2026-01-01T01:00:00.000Z"},
+        "stack": null,
+    })
+}
+
+fn shell_with_pull_requests(links: Vec<Value>, branch: Option<u64>) -> wire::ThreadShell {
+    let mut value = serde_json::to_value(&shell().threads[0]).unwrap();
+    value["pullRequests"] = Value::Array(links);
+    value["linkedPullRequest"] = Value::Null;
+    value["branchPullRequest"] = branch.map_or(Value::Null, |n| {
+        json!({"projectId": "project-a", "repository": "acme/app", "number": n,
+               "url": format!("https://github.com/acme/app/pull/{n}")})
+    });
+    serde_json::from_value(value).unwrap()
+}
+
+#[test]
+fn a_thread_without_pull_requests_has_no_badge() {
+    let mapped = thread_shell(&shell_with_pull_requests(vec![], None), false);
+    assert!(mapped.pull_requests.is_empty());
+    assert_eq!(mapped.pull_requests.badge_text(), None);
+}
+
+#[test]
+fn a_linked_pull_request_maps_to_a_badge_with_its_state() {
+    let open = thread_shell(
+        &shell_with_pull_requests(vec![pull_request_link(7, "open", "a", "main", false)], None),
+        false,
+    );
+    assert_eq!(
+        open.pull_requests.badge_state(),
+        Some(PullRequestState::Open)
+    );
+    assert_eq!(open.pull_requests.badge_text().as_deref(), Some("7"));
+    assert_eq!(open.pull_requests.links[0].title.as_deref(), Some("PR 7"));
+    assert_eq!(
+        open.pull_requests.badge_url(),
+        Some("https://github.com/acme/app/pull/7")
+    );
+    let draft = thread_shell(
+        &shell_with_pull_requests(vec![pull_request_link(7, "open", "a", "main", true)], None),
+        false,
+    );
+    assert_eq!(
+        draft.pull_requests.badge_state(),
+        Some(PullRequestState::Draft)
+    );
+    let merged = thread_shell(
+        &shell_with_pull_requests(
+            vec![pull_request_link(7, "merged", "a", "main", false)],
+            None,
+        ),
+        false,
+    );
+    assert_eq!(
+        merged.pull_requests.badge_state(),
+        Some(PullRequestState::Merged)
+    );
+    assert_eq!(merged.pull_requests.chip().unwrap().1, "PR #7 · Merged");
+}
+
+#[test]
+fn several_pull_requests_collapse_into_one_badge_naming_the_current_one() {
+    let mapped = thread_shell(
+        &shell_with_pull_requests(
+            vec![
+                pull_request_link(7, "merged", "a", "main", false),
+                pull_request_link(9, "open", "z", "main", false),
+            ],
+            None,
+        ),
+        false,
+    );
+    let prs = &mapped.pull_requests;
+    assert_eq!(
+        prs.badge_state(),
+        Some(PullRequestState::Open),
+        "one is still open"
+    );
+    assert_eq!(prs.badge_text().as_deref(), Some("+2"));
+    assert_eq!(
+        prs.current_link().unwrap().number,
+        9,
+        "the open one is current"
+    );
+    assert_eq!(prs.links.len(), 2);
+}
+
+#[test]
+fn stacked_pull_requests_make_a_stack_badge() {
+    let mapped = thread_shell(
+        &shell_with_pull_requests(
+            vec![
+                pull_request_link(1, "open", "b1", "main", false),
+                pull_request_link(2, "open", "b2", "b1", false),
+                pull_request_link(3, "open", "b3", "b2", false),
+            ],
+            None,
+        ),
+        false,
+    );
+    let prs = &mapped.pull_requests;
+    assert_eq!(prs.badge_text().as_deref(), Some("3"));
+    assert_eq!(
+        prs.badge_tooltip().as_deref(),
+        Some("Stack of 3 pull requests, open")
+    );
+    assert_eq!(
+        prs.current_link().unwrap().number,
+        3,
+        "the top of the stack"
+    );
+    let numbers: Vec<u64> = prs.links.iter().map(|l| l.number).collect();
+    assert_eq!(numbers, [1, 2, 3], "bottom first");
+}
+
+#[test]
+fn a_branchs_unlinked_pull_request_shows_as_a_plain_number() {
+    let mapped = thread_shell(&shell_with_pull_requests(vec![], Some(5)), false);
+    assert_eq!(mapped.pull_requests.badge_text().as_deref(), Some("5"));
+    assert_eq!(
+        mapped.pull_requests.badge_url(),
+        Some("https://github.com/acme/app/pull/5")
+    );
+    assert!(mapped.pull_requests.links.is_empty());
 }

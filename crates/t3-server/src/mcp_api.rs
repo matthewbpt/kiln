@@ -15,8 +15,8 @@ use t3_mcp::{
 use t3_protocol::ids::NodeId;
 use t3_protocol::ids::{ProjectId, ThreadId, encode_part};
 use t3_protocol::orchestration::{
-    Actor, Command, CreationSource, ItemStatus, ModelSelection, RunStatus, Subagent,
-    ThreadProjection, ThreadShell, WorkspaceStrategy,
+    Actor, Command, CreationSource, ItemStatus, ModelSelection, PullRequestLink, RunStatus,
+    Subagent, ThreadProjection, ThreadShell, WorkspaceStrategy, thread_links, visible_links,
 };
 
 use crate::orchestrator::{LaunchInput, Orchestrator};
@@ -26,6 +26,8 @@ pub(crate) struct OrchestratorApi {
     pub(crate) orchestrator: Orchestrator,
     /// Tasks for linked environments; without it such a task is refused.
     remote: Option<Arc<RemoteDelegation>>,
+    /// Reads a pull request as a watch starts; without it a watch is recorded unread.
+    pub(crate) pull_requests: Option<crate::pull_requests::PullRequestSync>,
 }
 
 impl OrchestratorApi {
@@ -33,7 +35,13 @@ impl OrchestratorApi {
         OrchestratorApi {
             orchestrator,
             remote: None,
+            pull_requests: None,
         }
+    }
+
+    pub fn with_pull_requests(mut self, sync: crate::pull_requests::PullRequestSync) -> Self {
+        self.pull_requests = Some(sync);
+        self
     }
 
     pub fn with_remote(mut self, remote: Arc<RemoteDelegation>) -> Self {
@@ -75,6 +83,10 @@ impl OrchestratorApi {
     fn thread_item(&self, shell: &ThreadShell) -> Value {
         let v = serde_json::to_value(shell).unwrap_or(Value::Null);
         let get = |key: &str| v.get(key).cloned().unwrap_or(Value::Null);
+        let links = thread_links(
+            shell.pull_requests.as_deref(),
+            shell.linked_pull_request.as_ref().and_then(|l| l.as_ref()),
+        );
         let settled = get("settledOverride") == json!("settled");
         let snoozed = !get("snoozedUntil").is_null();
         json!({
@@ -92,6 +104,9 @@ impl OrchestratorApi {
             "runtimeMode": get("runtimeMode"),
             "interactionMode": get("interactionMode"),
             "linkedPullRequest": get("linkedPullRequest"),
+            "pullRequests": open_pull_requests(shell),
+            "pullRequestCount": links.iter().filter(|l| l.is_visible()).count(),
+            "openPullRequestCount": links.iter().filter(|l| l.is_visible() && l.is_open()).count(),
             "titleRegeneration": null,
             "branch": get("branch"),
             "worktreePath": get("worktreePath"),
@@ -247,6 +262,43 @@ pub(crate) fn status_name(status: ItemStatus) -> String {
 
 pub(crate) fn failure(error: impl std::fmt::Display) -> McpFailure {
     McpFailure::orchestration_error(error.to_string())
+}
+
+/// Up to five open linked pull requests, watched first and then newest (`threadPullRequests`);
+/// `list_thread_pull_requests` pages all of them.
+fn open_pull_requests(shell: &ThreadShell) -> Vec<Value> {
+    let links = thread_links(
+        shell.pull_requests.as_deref(),
+        shell.linked_pull_request.as_ref().and_then(|l| l.as_ref()),
+    );
+    let updated = |link: &PullRequestLink| {
+        let at = link
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.updated_at.as_deref())
+            .unwrap_or(&link.linked_at);
+        chrono::DateTime::parse_from_rfc3339(at)
+            .map(|at| at.timestamp_millis())
+            .unwrap_or(0)
+    };
+    let mut open: Vec<&PullRequestLink> = visible_links(&links).filter(|l| l.is_open()).collect();
+    open.sort_by(|a, b| {
+        b.watch
+            .is_some()
+            .cmp(&a.watch.is_some())
+            .then(updated(b).cmp(&updated(a)))
+    });
+    open.into_iter()
+        .take(5)
+        .map(|link| {
+            json!({
+                "host": link.key().normalized().host, "repository": link.repository,
+                "number": link.number, "url": link.url, "source": link.source,
+                "state": link.state(), "watching": link.watch.is_some(),
+                "watchStartedAt": link.watch.as_ref().map(|w| w.started_at.clone()),
+            })
+        })
+        .collect()
 }
 
 fn page<T: Clone>(items: &[T], cursor: Option<u64>, limit: Option<u64>) -> (Vec<T>, Value) {
@@ -1211,6 +1263,14 @@ impl T3Api for OrchestratorApi {
 
     async fn thread_update(&self, caller: &CallerContext, input: ThreadUpdateInput) -> ToolResult {
         self.thread_update_impl(caller, input).await
+    }
+
+    async fn thread_pull_requests(
+        &self,
+        caller: &CallerContext,
+        call: PullRequestCall,
+    ) -> ToolResult {
+        self.thread_pull_requests_impl(caller, call).await
     }
 
     async fn task_cancel(&self, caller: &CallerContext, input: TaskCancelInput) -> ToolResult {

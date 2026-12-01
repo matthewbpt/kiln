@@ -226,8 +226,11 @@ pub fn apply(projection: &mut ThreadProjection, event: &DomainEvent) {
                 |a, b| a.id == b.id,
             );
         }
-        // The link lives on pull-request fields this build only passes through.
-        EventBody::ThreadPullRequestLinkUpdated(_) | EventBody::Unknown { .. } => {}
+        // A poll's new snapshot is not activity: `updatedAt` stays.
+        EventBody::ThreadPullRequestLinkUpdated(link) => {
+            projection.thread.apply_pull_request_link_update(link);
+        }
+        EventBody::Unknown { .. } => {}
     }
 }
 

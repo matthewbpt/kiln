@@ -477,6 +477,7 @@ fn world() -> AppState {
             runtime_mode: RuntimeMode::FullAccess,
             archived: false,
             activity: ThreadActivity::default(),
+            pull_requests: Default::default(),
         }
     };
     let mut state = AppState::default();

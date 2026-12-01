@@ -50,6 +50,7 @@ fn thread(id: &str, project: &str) -> ThreadShell {
         runtime_mode: RuntimeMode::FullAccess,
         archived: false,
         activity: ThreadActivity::default(),
+        pull_requests: Default::default(),
     }
 }
 

@@ -224,3 +224,91 @@ fn a_project_and_a_thread_snapshot_can_be_read_by_id() {
     assert_eq!(head, t.store.head_sequence().unwrap());
     assert_eq!(projection.unwrap().thread.id, thread_id);
 }
+
+#[test]
+fn a_link_update_changes_the_stored_pull_request_without_moving_the_thread() {
+    use t3_protocol::orchestration::{
+        LinkSource, PullRequestLink, PullRequestSnapshot, PullRequestState,
+    };
+
+    let t = common::open();
+    let mut events = common::busiest_thread_events();
+    let link = |state: PullRequestState, title: &str| PullRequestLink {
+        host: "github.com".into(),
+        repository: "acme/app".into(),
+        number: 7,
+        url: "https://github.com/acme/app/pull/7".into(),
+        repository_web_url: None,
+        source: LinkSource::Agent,
+        linked_at: "2026-11-29T11:00:00.000Z".into(),
+        snapshot: Some(PullRequestSnapshot {
+            state,
+            title: title.into(),
+            head_branch: "feature".into(),
+            base_branch: "main".into(),
+            is_draft: false,
+            updated_at: Some("2026-11-29T11:30:00Z".into()),
+            synced_at: "2026-11-29T11:31:00.000Z".into(),
+            closed_at: None,
+            merged_at: None,
+            author: None,
+            additions: None,
+            deletions: None,
+            changed_files: None,
+            review_decision: None,
+            checks_state: None,
+            mergeability: None,
+            rebase_required: None,
+        }),
+        stack: None,
+        watch: None,
+        ended_watch: None,
+    };
+    // Every event that carries the whole thread would otherwise replace its links again.
+    for event in &mut events {
+        let NewEvent::Thread(event) = event else {
+            continue;
+        };
+        match &mut event.body {
+            EventBody::ThreadCreated(thread) => {
+                thread.pull_requests = Some(vec![link(PullRequestState::Open, "Before")]);
+            }
+            EventBody::ThreadChanged(_, thread) => {
+                thread.pull_requests = Some(vec![link(PullRequestState::Open, "Before")]);
+            }
+            _ => {}
+        }
+    }
+    let NewEvent::Thread(created) = &events[0] else {
+        unreachable!()
+    };
+    let thread_id = created.thread_id.clone();
+    let created = created.clone();
+    let mut update = created;
+    update.id = "event:link-updated".into();
+    update.body =
+        EventBody::ThreadPullRequestLinkUpdated(Box::new(link(PullRequestState::Merged, "After")));
+    events.push(NewEvent::Thread(update));
+    t.store
+        .commit(Commit {
+            events,
+            ..Commit::default()
+        })
+        .unwrap();
+
+    let stored = t.store.thread_projection(&thread_id).unwrap().unwrap();
+    let snapshot = t.store.shell_snapshot().unwrap();
+    let shell = snapshot.threads[0].clone();
+    for links in [
+        stored.thread.pull_requests.clone().unwrap(),
+        shell.pull_requests.clone().unwrap(),
+    ] {
+        let snapshot = links[0].snapshot.as_ref().unwrap();
+        assert_eq!(snapshot.state, PullRequestState::Merged);
+        assert_eq!(snapshot.title, "After");
+    }
+    assert_eq!(
+        shell.updated_at, stored.thread.updated_at,
+        "the shell follows the stored thread"
+    );
+}

@@ -143,8 +143,10 @@ fn now() -> String {
 fn server_config(state: &ServerState) -> ServerConfig {
     let home = state.home.display();
     let mut settings = default_server_settings();
-    settings["sidebarAutoSettleAfterDays"] =
-        serde_json::json!(crate::settlement::configured_days(&state.home));
+    let settle = crate::settlement::SettleSettings::load(&state.home);
+    settings["sidebarAutoSettleAfterDays"] = serde_json::json!(settle.after_days);
+    settings["sidebarAutoSettleOnMerge"] = serde_json::json!(settle.on_merge);
+    settings["sidebarAutoSettleKeepPullRequests"] = serde_json::json!(settle.keep_pull_requests);
     ServerConfig {
         environment: state.descriptor.clone(),
         auth: state.auth.clone(),

@@ -71,6 +71,16 @@ pub(super) struct ThreadMenu {
     /// project have no project header to put them on).
     pub project: Option<ProjectMenu>,
     pub show_project_actions: bool,
+    /// The thread's linked pull requests, for the Pull requests submenu.
+    pub pull_requests: Vec<PullRequestMenuItem>,
+}
+
+/// One linked pull request in a thread's menu.
+#[derive(Clone)]
+pub(super) struct PullRequestMenuItem {
+    pub number: u64,
+    pub url: String,
+    pub state: &'static str,
 }
 
 type MenuBuilder = Box<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
@@ -293,6 +303,39 @@ pub(super) fn thread_menu(workspace: Entity<Workspace>, info: ThreadMenu) -> Men
                     .item(choice("Never", false))
             });
         }
+        // Pull requests ▸ Open #7, Unlink #7: what the sidebar badge and header chip name.
+        if !info.pull_requests.is_empty() {
+            let (workspace_for_prs, prs_info) = (workspace.clone(), info.clone());
+            menu = menu
+                .separator()
+                .submenu("Pull requests", window, cx, move |mut menu, _, _| {
+                    for pr in prs_info.pull_requests.iter().take(8) {
+                        let url = pr.url.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(format!("Open #{} · {}", pr.number, pr.state))
+                                .on_click(move |_, _, cx| cx.open_url(&url)),
+                        );
+                    }
+                    menu = menu.separator();
+                    for pr in prs_info.pull_requests.iter().take(8) {
+                        let (workspace, id, url) = (
+                            workspace_for_prs.clone(),
+                            prs_info.id.clone(),
+                            pr.url.clone(),
+                        );
+                        menu = menu.item(
+                            PopupMenuItem::new(format!("Unlink #{}", pr.number)).on_click(
+                                move |_, _, cx| {
+                                    workspace.update(cx, |this, cx| {
+                                        this.unlink_pull_request(&id, &url, cx)
+                                    });
+                                },
+                            ),
+                        );
+                    }
+                    menu
+                });
+        }
         // Copy ▸ Path, Branch, Thread ID.
         let (workspace_for_copy, copy_info) = (workspace.clone(), info.clone());
         menu = menu
@@ -399,6 +442,16 @@ impl Workspace {
             // By-project mode has the project's own header menu.
             show_project_actions: self.state.list_mode()
                 != crate::model::SidebarListMode::ByProject,
+            pull_requests: thread
+                .pull_requests
+                .links
+                .iter()
+                .map(|link| PullRequestMenuItem {
+                    number: link.number,
+                    url: link.url.clone(),
+                    state: link.display_state().label(),
+                })
+                .collect(),
         })
     }
 
@@ -478,6 +531,12 @@ impl Workspace {
 
     pub fn set_thread_auto_settle(&mut self, id: &ThreadId, enabled: bool, cx: &mut Context<Self>) {
         let command = self.state.set_thread_auto_settle(id, enabled);
+        self.execute(command);
+        cx.notify();
+    }
+
+    pub fn unlink_pull_request(&mut self, id: &ThreadId, url: &str, cx: &mut Context<Self>) {
+        let command = self.state.unlink_pull_request(id, url);
         self.execute(command);
         cx.notify();
     }

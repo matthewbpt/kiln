@@ -315,6 +315,20 @@ impl AppState {
         })
     }
 
+    /// Stops tracking one of the thread's linked pull requests.
+    pub fn unlink_pull_request(&self, id: &ThreadId, url: &str) -> Option<Command> {
+        let thread = self.threads.get(id).filter(|t| !t.archived)?;
+        thread
+            .pull_requests
+            .links
+            .iter()
+            .any(|link| link.url == url)
+            .then(|| Command::UnlinkPullRequest {
+                thread_id: id.clone(),
+                url: url.to_owned(),
+            })
+    }
+
     // ---- project settings ---------------------------------------------------------------
 
     /// Pins a project (it leads the by-project list and the project pickers), or unpins it.

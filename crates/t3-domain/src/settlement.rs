@@ -7,12 +7,16 @@
 //! going (a run, awaited background work, a message about to start one), and anything the user
 //! pinned, snoozed or opted out is left alone.
 //!
-//! T3 also settles on a merged or closed pull request. This server does not track pull
-//! requests, so only inactivity applies here.
+//! A thread whose pull request finished settles too (`resolveAutoSettlementAt`): when its linked
+//! pull request closes, or merges with `sidebarAutoSettleOnMerge`, as long as that happened after
+//! the thread began or the user last wrote to it. One that is still open, or not read yet, holds
+//! the thread (only inactivity can settle it then), and `sidebarAutoSettleKeepPullRequests` keeps
+//! any thread with a pull request off the inactivity rule. See `docs/reference/pull-requests.md`.
 
 use chrono::{DateTime, Duration, Utc};
 use t3_protocol::orchestration::{
-    PendingBackgroundTask, PendingBackgroundTaskKind, ShellThreadStatus, ThreadShell,
+    PendingBackgroundTask, PendingBackgroundTaskKind, PullRequestLink, PullRequestState,
+    ShellThreadStatus, ThreadShell, thread_links, visible_links,
 };
 use t3_protocol::time::Timestamp;
 
@@ -120,26 +124,160 @@ pub fn is_auto_settlement_candidate(thread: &ThreadShell, now: DateTime<Utc>) ->
     !has_queued_turn_start(thread, now) && !is_snoozed(thread, now)
 }
 
+/// The settings that decide when a thread settles by itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AutoSettleRules {
+    /// `sidebarAutoSettleAfterDays`: idle days before a thread settles (`None`: never).
+    pub after_days: Option<u32>,
+    /// `sidebarAutoSettleOnMerge`: a merged pull request settles its thread (a closed one always
+    /// does).
+    pub on_merge: bool,
+    /// `sidebarAutoSettleKeepPullRequests`: a thread with a pull request is not settled for
+    /// inactivity.
+    pub keep_pull_requests: bool,
+}
+
+impl Default for AutoSettleRules {
+    /// T3's defaults, except the day count, which is `None` here so each caller names it.
+    fn default() -> Self {
+        AutoSettleRules {
+            after_days: None,
+            on_merge: true,
+            keep_pull_requests: false,
+        }
+    }
+}
+
+impl From<Option<u32>> for AutoSettleRules {
+    fn from(after_days: Option<u32>) -> Self {
+        AutoSettleRules {
+            after_days,
+            ..AutoSettleRules::default()
+        }
+    }
+}
+
+fn parse_at(at: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(at)
+        .ok()
+        .map(|at| at.with_timezone(&Utc))
+}
+
+/// When a link's pull request ended, if it did and said when.
+fn terminal_at(link: &PullRequestLink) -> Option<DateTime<Utc>> {
+    link.snapshot
+        .as_ref()
+        .and_then(|snapshot| snapshot.terminal_at())
+        .and_then(parse_at)
+}
+
+/// What the pull requests a thread links say about settling.
+enum Links {
+    /// None linked.
+    None,
+    /// One has not been read yet: wait.
+    Unread,
+    /// One is still open: only inactivity can settle the thread.
+    Open,
+    /// All ended; this is the one that ended last.
+    Ended(PullRequestState, Option<DateTime<Utc>>),
+}
+
+/// `settlementPullRequestLinks` and the rules over them. Links added after their pull request
+/// ended record finished work rather than an outcome the thread awaits, so they are left out.
+fn links_of(thread: &ThreadShell) -> Links {
+    let all = thread_links(
+        thread.pull_requests.as_deref(),
+        thread.linked_pull_request.as_ref().and_then(|l| l.as_ref()),
+    );
+    let links: Vec<&PullRequestLink> = visible_links(&all)
+        .filter(|link| match link.state() {
+            None | Some(PullRequestState::Open) => true,
+            Some(_) => match (parse_at(&link.linked_at), terminal_at(link)) {
+                (Some(linked), Some(ended)) => ended >= linked,
+                // Unreadable times cannot prove the link came late.
+                (Some(_), None) => false,
+                (None, _) => true,
+            },
+        })
+        .collect();
+    if links.is_empty() {
+        return Links::None;
+    }
+    if links.iter().any(|link| link.snapshot.is_none()) {
+        return Links::Unread;
+    }
+    if links
+        .iter()
+        .any(|link| link.state() == Some(PullRequestState::Open))
+    {
+        return Links::Open;
+    }
+    // The link that ended last decides; a missing time sorts first.
+    // The first of equally late links wins, as T3's strict `>` scan does.
+    let mut latest = links[0];
+    for link in &links[1..] {
+        if terminal_at(link) > terminal_at(latest) {
+            latest = link;
+        }
+    }
+    match latest.state() {
+        Some(state) => Links::Ended(state, terminal_at(latest)),
+        None => Links::Unread,
+    }
+}
+
 /// When `thread` should be settled, dated to its last activity, or `None` when it should stay.
-/// `after_days` is `sidebarAutoSettleAfterDays` (`None`: never).
+/// `rules` are the settings (a bare `Option<u32>` is `sidebarAutoSettleAfterDays` alone).
 pub fn auto_settlement_at(
     thread: &ThreadShell,
     now: DateTime<Utc>,
-    after_days: Option<u32>,
+    rules: impl Into<AutoSettleRules>,
 ) -> Option<Timestamp> {
-    let days = after_days?;
-    if !is_auto_settlement_candidate(thread, now) {
+    let rules = rules.into();
+    let links = links_of(thread);
+    if matches!(links, Links::Unread) || !is_auto_settlement_candidate(thread, now) {
         return None;
     }
+    let activity = activity_at(thread);
+    if let Links::Ended(state, ended_at) = &links {
+        let settles = *state == PullRequestState::Closed
+            || (*state == PullRequestState::Merged && rules.on_merge);
+        // It settles only if it ended after the thread began or the user last wrote to it, so a
+        // thread the user resumed after the merge stays open.
+        let anchor = [
+            Some(thread.created_at.as_datetime()),
+            thread
+                .latest_user_authored_message_at
+                .flatten()
+                .map(|at| at.as_datetime()),
+        ]
+        .into_iter()
+        .flatten()
+        .max()?;
+        if settles && ended_at.is_some_and(|ended| ended >= anchor) {
+            return Some(Timestamp::new(activity));
+        }
+    }
+    let has_pull_request = !matches!(links, Links::None)
+        || thread
+            .linked_pull_request
+            .as_ref()
+            .is_some_and(|l| l.is_some())
+        || thread
+            .branch_pull_request
+            .as_ref()
+            .is_some_and(|b| b.is_some());
+    if rules.keep_pull_requests && has_pull_request {
+        return None;
+    }
+    let days = rules.after_days?;
     // A snooze that ran out counts as the thread coming back, so the week starts there.
     let timer_wake = thread
         .snoozed_until
         .flatten()
         .map(|at| at.as_datetime())
         .filter(|at| *at <= now);
-    let inactive_since = [Some(activity_at(thread)), timer_wake]
-        .into_iter()
-        .flatten()
-        .max()?;
+    let inactive_since = [Some(activity), timer_wake].into_iter().flatten().max()?;
     (inactive_since < now - Duration::days(i64::from(days))).then(|| Timestamp::new(inactive_since))
 }

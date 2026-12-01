@@ -15,6 +15,7 @@ mod network;
 mod palette;
 mod project_dialog;
 mod project_settings;
+mod pull_requests;
 mod question_card;
 mod settings;
 mod sidebar;

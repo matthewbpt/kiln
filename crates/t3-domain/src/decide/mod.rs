@@ -5,11 +5,12 @@
 //! (dispatch, run creation, steering), `run` (interrupt, stop, runtime requests) and `queue`.
 
 mod message;
+mod pull_request;
 mod queue;
 mod run;
 mod thread;
 
-use t3_protocol::orchestration::{Command, ThreadProjection};
+use t3_protocol::orchestration::{Command, PullRequestKey, ThreadProjection};
 use t3_protocol::time::Timestamp;
 
 use crate::ctx::{Ctx, Origin};
@@ -84,6 +85,41 @@ pub fn decide(
             visited_at, opened, ..
         } => thread::visit(&mut ctx, visited_at, opened.unwrap_or(false))?,
         Command::ThreadMetadataUpdate { .. } => thread::metadata_update(&mut ctx, command)?,
+        Command::ThreadPullRequestLink {
+            host,
+            repository,
+            number,
+            url,
+            source,
+            repository_web_url,
+            ..
+        } => pull_request::link(
+            &mut ctx,
+            PullRequestKey {
+                host: host.clone(),
+                repository: repository.clone(),
+                number: *number,
+            },
+            url,
+            *source,
+            repository_web_url.as_deref(),
+        )?,
+        Command::ThreadPullRequestUnlink {
+            host,
+            repository,
+            number,
+            ..
+        } => pull_request::unlink(
+            &mut ctx,
+            PullRequestKey {
+                host: host.clone(),
+                repository: repository.clone(),
+                number: *number,
+            },
+        )?,
+        Command::ThreadPullRequestLinkSync { .. } => pull_request::link_sync(&mut ctx, command)?,
+        Command::ThreadPullRequestSync { .. } => pull_request::sync(&mut ctx, command)?,
+        Command::ThreadPullRequestWatch { .. } => pull_request::watch(&mut ctx, command)?,
         Command::ThreadProjectAdoptFolder { project_id, .. } => {
             thread::adopt_folder(&mut ctx, project_id)?
         }
@@ -215,6 +251,31 @@ fn target(
             ..
         }
         | ThreadMetadataUpdate {
+            command_id,
+            thread_id,
+            ..
+        }
+        | ThreadPullRequestLink {
+            command_id,
+            thread_id,
+            ..
+        }
+        | ThreadPullRequestUnlink {
+            command_id,
+            thread_id,
+            ..
+        }
+        | ThreadPullRequestLinkSync {
+            command_id,
+            thread_id,
+            ..
+        }
+        | ThreadPullRequestSync {
+            command_id,
+            thread_id,
+            ..
+        }
+        | ThreadPullRequestWatch {
             command_id,
             thread_id,
             ..

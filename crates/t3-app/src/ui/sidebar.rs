@@ -896,6 +896,11 @@ impl Workspace {
                         .child("Done"),
                 )
             })
+            .children(super::pull_requests::row_badge(
+                SharedString::from(format!("pull-request-{}", thread.id.as_str())),
+                &thread.pull_requests,
+                tokens,
+            ))
             .child(
                 div()
                     .relative()
