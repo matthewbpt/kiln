@@ -55,7 +55,7 @@ Shared dependency versions go in the root `[workspace.dependencies]`.
    must add a seam, pick it yourself and note it in your final report.
 3. Then review your own diff with the `code-review` skill (against `main`) and fix what it finds.
 4. Before finishing: `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`,
-   `cargo test --workspace` all pass. Commit on your branch with clear messages. **Do not merge to
+   `cargo test --workspace --no-fail-fast` all pass (without `--no-fail-fast` cargo stops at the first failing test binary and hides the rest). Commit on your branch with clear messages. **Do not merge to
    main and do not push** — the orchestrator merges.
 5. Final report: what you built, seams tested, anything deferred, commit sha, branch.
 
