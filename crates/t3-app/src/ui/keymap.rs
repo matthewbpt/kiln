@@ -8,7 +8,8 @@
 //! chord the app binds is therefore unbound (a `NoAction` binding in the deeper `Terminal` key
 //! context) so it reaches the PTY, and the same action is rebound to `ctrl-shift-<letter>` there,
 //! the convention of GNOME Terminal, VS Code's terminal and Zed. Those overrides are computed from
-//! the same table, so they cannot drift from the global bindings.
+//! the same table, so they cannot drift from the global bindings. The shifted chords that
+//! mirroring displaces (ctrl-shift-n, ctrl-shift-j) move to ctrl-alt-shift-<letter> there.
 
 use gpui_kit::*;
 
@@ -47,10 +48,10 @@ impl Platform {
 }
 
 /// A key binding before it is handed to GPUI.
-pub struct Binding {
-    pub keystrokes: String,
-    pub action: Box<dyn Action>,
-    pub context: Option<String>,
+pub(super) struct Binding {
+    pub(super) keystrokes: String,
+    pub(super) action: Box<dyn Action>,
+    pub(super) context: Option<String>,
 }
 
 impl Binding {
@@ -138,7 +139,7 @@ fn plain_secondary_letter(keys: &str) -> Option<char> {
 }
 
 /// The app's bindings on `platform`.
-pub fn bindings(platform: Platform) -> Vec<Binding> {
+pub(super) fn bindings(platform: Platform) -> Vec<Binding> {
     let specs = table();
     let resolve = |keys: &str| match keys.strip_prefix("secondary-") {
         Some(rest) => format!("{}{rest}", platform.secondary()),
@@ -154,8 +155,11 @@ pub fn bindings(platform: Platform) -> Vec<Binding> {
         .collect();
     if platform == Platform::Linux {
         // After the global bindings, in the deeper context: these win while the terminal has
-        // focus. Where `ctrl-shift-<letter>` already means something else (ctrl-shift-n, -j) the
-        // terminal override takes it, mirroring ctrl-n and ctrl-j.
+        // focus.
+        let letters: Vec<char> = specs
+            .iter()
+            .filter_map(|s| plain_secondary_letter(s.keys))
+            .collect();
         for s in &specs {
             let Some(letter) = plain_secondary_letter(s.keys) else {
                 continue;
@@ -171,6 +175,23 @@ pub fn bindings(platform: Platform) -> Vec<Binding> {
                 context: Some(TERMINAL.into()),
             });
         }
+        // `ctrl-shift-<letter>` mirrors `ctrl-<letter>`, so it displaces a global shifted chord
+        // on the same letter (ctrl-shift-n, ctrl-shift-j). Those move to ctrl-alt-shift here.
+        for s in &specs {
+            let Some(letter) = s
+                .keys
+                .strip_prefix("secondary-shift-")
+                .and_then(|l| l.chars().next().filter(|_| l.len() == 1))
+                .filter(|l| letters.contains(l))
+            else {
+                continue;
+            };
+            out.push(Binding {
+                keystrokes: format!("ctrl-alt-shift-{letter}"),
+                action: s.action.boxed_clone(),
+                context: Some(TERMINAL.into()),
+            });
+        }
     }
     out
 }
@@ -179,9 +200,9 @@ pub fn bindings(platform: Platform) -> Vec<Binding> {
 mod tests {
     // Not `super::*`: it would bring `gpui_kit::test` in over the built-in `#[test]`.
     use super::{
-        Binding, CloseFileTab, FindInFile, NewThread, OpenSettings, Platform, Quit,
-        SelectNextThread, TERMINAL, ToggleCommandPalette, ToggleDiff, ToggleFiles, ToggleTerminal,
-        bindings,
+        Binding, CloseFileTab, FindInFile, NewTerminal, NewThread, NewThreadInCurrentProject,
+        OpenSettings, Platform, Quit, SelectNextThread, TERMINAL, ToggleCommandPalette, ToggleDiff,
+        ToggleFiles, ToggleTerminal, bindings,
     };
     use gpui_kit::{Action, NoAction};
 
@@ -260,6 +281,10 @@ mod tests {
         assert!(find(&linux, "ctrl-shift-f", t).any(|b| is(b, FindInFile)));
         assert!(find(&linux, "ctrl-shift-j", t).any(|b| is(b, ToggleTerminal)));
         assert!(find(&linux, "ctrl-shift-q", t).any(|b| is(b, Quit)));
+        // The shifted chords they displace move to ctrl-alt-shift, not away.
+        assert!(find(&linux, "ctrl-alt-shift-n", t).any(|b| is(b, NewThreadInCurrentProject)));
+        assert!(find(&linux, "ctrl-alt-shift-j", t).any(|b| is(b, NewTerminal)));
+        assert!(find(&linux, "ctrl-alt-shift-e", t).next().is_none());
     }
 
     #[test]
