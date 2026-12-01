@@ -8,6 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
 use super::provider::{ProviderSession, ProviderSessionDetached, ProviderThread, ProviderTurn};
+use super::pull_request::PullRequestLink;
 use super::records::{
     Checkpoint, CheckpointRollbackRequest, CheckpointScope, ContextHandoff, ContextTransfer,
     ConversationMessage, PlanArtifact, RuntimeRequest, Subagent,
@@ -192,8 +193,8 @@ macro_rules! event_bodies {
 
 event_bodies! {
     ThreadCreated(Box<AppThread>) = "thread.created",
-    /// `ThreadPullRequestLink`, kept as sent.
-    ThreadPullRequestLinkUpdated(Value) = "thread.pull-request-link-updated",
+    /// One link of the thread's `pullRequests`, replacing the one with its key.
+    ThreadPullRequestLinkUpdated(PullRequestLink) = "thread.pull-request-link-updated",
     ThreadVisitRecorded(ThreadVisit) = "thread.visit-recorded",
     RunCreated(Box<Run>) = "run.created",
     RunUpdated(Box<Run>) = "run.updated",

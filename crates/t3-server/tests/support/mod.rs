@@ -3,6 +3,7 @@
 
 #![allow(dead_code)]
 
+use std::sync::Arc;
 use std::time::Duration;
 
 pub mod fake_provider;
@@ -36,6 +37,8 @@ pub fn options(home: &std::path::Path) -> ServerOptions {
     options.port = 0;
     options.heartbeat_interval = Duration::from_millis(300);
     options.providers = t3_server::providers::ProviderSetup::Explicit(Vec::new());
+    // Never the real `gh`: tests do not touch the network. A silent fake knows no pull requests.
+    options.source_control = Some(Arc::new(t3_server::pull_requests::FakeSourceControl::new()));
     options
 }
 
@@ -48,6 +51,37 @@ impl Harness {
     pub async fn start_with(extend: impl FnOnce(&mut Registry)) -> Self {
         let home = tempfile::tempdir().unwrap();
         let server = serve(home.path(), extend).await;
+        let base = format!("http://{}", server.local_addr());
+        Harness {
+            home,
+            server,
+            base,
+            http: reqwest::Client::new(),
+        }
+    }
+
+    /// A server whose only provider is the scripted fake and that reads pull requests through
+    /// `source`.
+    pub async fn start_fake_with_source(
+        fake: &fake_provider::FakeProvider,
+        source: Arc<dyn t3_server::pull_requests::SourceControl>,
+    ) -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let mut options = options(home.path());
+        options.source_control = Some(source);
+        options.providers = t3_server::providers::ProviderSetup::Explicit(vec![
+            t3_server::providers::ProviderInstanceSpec {
+                instance_id: "claudeAgent".into(),
+                driver: "claudeAgent".into(),
+                display_name: "Fake".into(),
+                instance: fake.instance("claudeAgent"),
+                models: fake_provider::FakeProvider::models(),
+                version: None,
+            },
+        ]);
+        let app = App::open(options).unwrap();
+        let registry = app.default_registry();
+        let server = app.serve(registry).await.unwrap();
         let base = format!("http://{}", server.local_addr());
         Harness {
             home,

@@ -353,7 +353,25 @@ fn apply_thread_event(
                 }
             }
         }
-        EventBody::ThreadPullRequestLinkUpdated(_) | EventBody::Unknown { .. } => {}
+        // A poll's new snapshot for one link: the stored thread changes, its activity time does not.
+        EventBody::ThreadPullRequestLinkUpdated(link) => {
+            let stored: Option<String> = conn
+                .query_row(
+                    "SELECT payload_json FROM projection_threads WHERE thread_id = ?1",
+                    params![thread_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(json) = stored {
+                let mut thread: AppThread = serde_json::from_str(&json)?;
+                thread.apply_pull_request_link_update(link);
+                conn.execute(
+                    "UPDATE projection_threads SET payload_json = ?1 WHERE thread_id = ?2",
+                    params![serde_json::to_string(&thread)?, thread_id],
+                )?;
+            }
+        }
+        EventBody::Unknown { .. } => {}
         body => {
             apply_entity(conn, thread_id, body)?;
             bump(conn, thread_id, &at)?;

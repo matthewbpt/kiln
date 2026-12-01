@@ -25,3 +25,54 @@ fn an_unknown_command_type_is_rejected() {
     let command = json!({ "type": "thread.teleport", "commandId": "c1", "threadId": "thread-1" });
     assert!(serde_json::from_value::<Command>(command).is_err());
 }
+
+/// The pull request commands, shaped as `orchestrationV2.ts` defines them (`:3513-3590`).
+#[test]
+fn pull_request_commands_round_trip() {
+    let thread = json!({"commandId": "c1", "threadId": "thread-1"});
+    let with = |extra: Value| {
+        let mut command = thread.clone();
+        command
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        command
+    };
+    let commands = [
+        with(
+            json!({"type": "thread.pull-request.link", "host": "github.com", "repository": "acme/app",
+            "number": 7, "url": "https://github.com/acme/app/pull/7", "source": "agent"}),
+        ),
+        with(
+            json!({"type": "thread.pull-request.link", "host": "github.com", "repository": "acme/app",
+            "number": 7, "url": "https://github.com/acme/app/pull/7", "source": "stack-dismissed",
+            "repositoryWebUrl": "https://github.com/acme/app"}),
+        ),
+        with(
+            json!({"type": "thread.pull-request.unlink", "host": "github.com", "repository": "acme/app", "number": 7}),
+        ),
+        with(
+            json!({"type": "thread.pull-request-link.sync", "host": "github.com", "repository": "acme/app",
+            "number": 7, "stack": null,
+            "snapshot": {"state": "open", "title": "T", "headBranch": "a", "baseBranch": "main",
+                "isDraft": false, "updatedAt": "2026-01-01T00:00:00Z", "syncedAt": "2026-01-01T00:00:01.000Z",
+                "reviewDecision": null, "checksState": "pending", "mergeability": "unknown"}}),
+        ),
+        with(
+            json!({"type": "thread.pull-request.watch", "host": "github.com", "repository": "acme/app",
+            "number": 7, "watching": true, "until": "merged", "checksPending": true,
+            "link": {"url": "https://github.com/acme/app/pull/7", "source": "agent"}}),
+        ),
+        with(
+            json!({"type": "thread.pull-request.sync", "projectId": "p1", "snapshotSequence": 12,
+            "expected": {"workspaceRoot": "/w", "branch": "b", "worktreePath": null,
+                "linkedPullRequest": null, "branchPullRequest": null},
+            "branchPullRequest": {"projectId": "p1", "repository": "acme/app", "number": 7,
+                "url": "https://github.com/acme/app/pull/7"}}),
+        ),
+    ];
+    for json in &commands {
+        let command: Command = common::round_trip(json);
+        assert_eq!(command.command_type(), json["type"]);
+    }
+}

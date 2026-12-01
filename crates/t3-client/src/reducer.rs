@@ -24,7 +24,7 @@ pub fn apply_thread_event(projection: &mut ThreadProjection, event: &DomainEvent
         EventBody::ThreadChanged(
             ThreadChange::Visited | ThreadChange::TagsUpdated | ThreadChange::MarkedUnread,
             _
-        )
+        ) | EventBody::ThreadPullRequestLinkUpdated(_)
     );
     if bumps_updated_at {
         projection.updated_at = event.occurred_at;
@@ -135,11 +135,13 @@ pub fn apply_thread_event(projection: &mut ThreadProjection, event: &DomainEvent
                 |t| &t.id,
             );
         }
-        // Nothing to show: rollback requests, visit bookkeeping, PR link edits (kept raw) and
-        // event types from a newer server. The caller still advances its cursor.
+        EventBody::ThreadPullRequestLinkUpdated(link) => {
+            projection.thread.apply_pull_request_link_update(link);
+        }
+        // Nothing to show: rollback requests, visit bookkeeping and event types from a newer
+        // server. The caller still advances its cursor.
         EventBody::CheckpointRollbackRequested(_)
         | EventBody::ThreadVisitRecorded(_)
-        | EventBody::ThreadPullRequestLinkUpdated(_)
         | EventBody::Unknown { .. } => {}
     }
 }

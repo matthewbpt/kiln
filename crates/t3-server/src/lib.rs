@@ -24,6 +24,7 @@ mod orchestration_rpc;
 pub mod orchestrator;
 pub mod peer;
 pub mod providers;
+pub mod pull_requests;
 mod repository_identity;
 pub mod rpc;
 pub mod runtime_state;
@@ -87,6 +88,8 @@ pub struct ServerOptions {
     /// Linked environments (`settings.linkedEnvironmentsEnabled`): links to other environments
     /// and from them. On by default here; upstream ships it off while in beta.
     pub linked_environments: bool,
+    /// How pull requests are read from their code host. `None`: the GitHub CLI (`gh`).
+    pub source_control: Option<Arc<dyn pull_requests::SourceControl>>,
 }
 
 impl ServerOptions {
@@ -101,6 +104,7 @@ impl ServerOptions {
             providers: ProviderSetup::Detect,
             effect_workers: 4,
             linked_environments: true,
+            source_control: None,
         }
     }
 }
@@ -128,6 +132,7 @@ pub struct App {
     /// Routes of other crates (such as `/mcp`), served beside the built-in ones.
     extra_routes: Option<axum::Router>,
     peer: Arc<peer::PeerSupport>,
+    pull_requests: pull_requests::PullRequestSync,
 }
 
 impl App {
@@ -178,12 +183,18 @@ impl App {
             peer::PeerSupport::new(state.clone(), options.linked_environments)
                 .context("setting up peer links")?,
         );
+        let source: Arc<dyn pull_requests::SourceControl> = options
+            .source_control
+            .clone()
+            .unwrap_or_else(|| Arc::new(pull_requests::GhCli::default()));
+        let pull_requests = pull_requests::PullRequestSync::new(state.orchestrator.clone(), source);
         Ok(App {
             state,
             options,
             shutdown,
             extra_routes: None,
             peer,
+            pull_requests,
         })
     }
 
@@ -206,6 +217,7 @@ impl App {
         self.peer.register(&mut registry);
         workspace::register(&mut registry, &self.state.orchestrator);
         vcs_rpc::register(&mut registry, &self.state.orchestrator);
+        pull_requests::register(&mut registry, &self.state.orchestrator, &self.pull_requests);
         terminal::register(&mut registry, &self.state.terminals);
         registry
     }
@@ -284,6 +296,17 @@ impl App {
             settlement::configured_days(&self.state.home),
             self.state.shutdown.clone(),
         ));
+        // Linked pull requests stay fresh, and threads' branches are looked up for theirs.
+        workers.push(
+            self.pull_requests
+                .clone()
+                .watch_events(self.state.shutdown.clone()),
+        );
+        workers.push(
+            self.pull_requests
+                .clone()
+                .spawn(self.state.shutdown.clone()),
+        );
         orchestrator.wake_effects();
         // Tasks that were waiting on another environment when the last run stopped.
         self.peer.remote_delegation().resume().await;
@@ -297,6 +320,7 @@ impl App {
             workers,
             orchestrator,
             terminals: self.state.terminals.clone(),
+            pull_requests: self.pull_requests,
         })
     }
 }
@@ -308,6 +332,7 @@ pub struct RunningServer {
     workers: Vec<tokio::task::JoinHandle<()>>,
     orchestrator: Orchestrator,
     terminals: terminal::TerminalManager,
+    pull_requests: pull_requests::PullRequestSync,
 }
 
 impl RunningServer {
@@ -338,6 +363,11 @@ impl RunningServer {
 
     pub fn orchestrator(&self) -> &Orchestrator {
         &self.orchestrator
+    }
+
+    /// The pull request tracking service, for sweeps a test or tool wants to run itself.
+    pub fn pull_requests(&self) -> &pull_requests::PullRequestSync {
+        &self.pull_requests
     }
 
     /// Runs until the server stops.

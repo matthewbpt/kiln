@@ -180,7 +180,7 @@ pub(super) fn delete(ctx: &mut Ctx, only_if_unused: bool) -> Result<(), Rejectio
     Ok(())
 }
 
-fn require_unarchived(ctx: &Ctx) -> Result<(), Rejection> {
+pub(super) fn require_unarchived(ctx: &Ctx) -> Result<(), Rejection> {
     if ctx.projection.thread.archived_at.is_some() {
         return Err(Rejection::ThreadArchived(ctx.projection.thread.id.clone()));
     }

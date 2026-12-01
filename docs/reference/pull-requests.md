@@ -1,0 +1,222 @@
+# Pull request tracking
+
+How T3 Code links pull requests (PRs) to threads, keeps their state fresh, settles threads on
+merge or close, and shows them. Sources are under `/Users/matthew/Projects/reference/t3code`;
+paths below are relative to it. This is the spec for ticket GH1; the last section lists what this
+build does and does not cover.
+
+## 1. Data model (`packages/contracts/src/threadPullRequest.ts`)
+
+A thread carries three PR fields (`orchestrationV2.ts:512-514`, on `OrchestrationV2AppThread` and
+therefore on thread shells and `thread.*` event payloads):
+
+| Field | Type | Meaning |
+| ----- | ---- | ------- |
+| `pullRequests` | `ThreadPullRequestLink[]` | The thread's links, oldest first. The source of truth. |
+| `linkedPullRequest` | `ThreadLinkedPullRequest \| null` | Legacy single link `{projectId, repository, number, url}`. Kept while it still names a visible link; cleared when that link goes. |
+| `branchPullRequest` | `ThreadLinkedPullRequest \| null` | The PR the thread's *branch* has on the host (discovered, not linked). |
+
+`ThreadPullRequestLink` = key `{host, repository, number}` + `url`, optional `repositoryWebUrl`,
+`source` (`manual | created | agent | stack | stack-dismissed`), `linkedAt`, `snapshot`
+(`ThreadPullRequestSnapshot | null`), `stack` (native stack `{kind:"native", id, number, url, base,
+layers[{number, headBranch, state}]}` or null), optional `watch` / `endedWatch`.
+
+`snapshot` = `{state: open|closed|merged, title, headBranch, baseBranch, isDraft, updatedAt, syncedAt,
+closedAt?, mergedAt?, author?, additions?, deletions?, changedFiles?, reviewDecision?
+(approved|changes-requested|review-required), checksState? (passing|failing|pending),
+mergeability? (mergeable|conflicting|unknown), rebaseRequired?}`.
+
+`stack-dismissed` is a tombstone: an unlinked stack member stays in the array (hidden from every
+reader through `visibleThreadPullRequests`) so a later sync does not re-add it.
+
+Keys are normalised (`packages/source-control-core/src/shared/threadPullRequests.ts`):
+`host` and `repository` lower-cased, identity is `host/repository#number`. Hosts: GitHub, GitLab,
+Bitbucket, Azure DevOps, Forgejo and others, each with its own URL shape; GitHub's is
+`https://<host>/<owner>/<repo>/pull/<n>`.
+
+Derived (never stored):
+
+- **Chains** (`resolveThreadPullRequestChains`): native stacks first (links sharing `stack.id`,
+  ordered by `stack.layers`), then *derived* chains from `snapshot.baseBranch == other.headBranch`.
+- **Badge** (`resolveThreadPullRequestBadge`): over the visible links, `state` = `draft` if every
+  link is an open draft, else `open` if any is open (a link with no snapshot counts as open), else
+  `merged` if all merged, else `closed`. Kind `stack` when more than one link forms a single chain,
+  else `pull-request` with `others = visible - 1`.
+- **Current PR** (`resolveThreadCurrentPullRequest`): the one open link; with several open, the top
+  of the newest chain; none open: the only chain's top, else the most recently updated.
+- `pullRequestCount` / `openPullRequestCount` exist only on the MCP `t3_thread_read`/`t3_thread_list`
+  thread summaries (`OrchestratorMcpService.ts:969-995`): count of visible links / of those whose
+  snapshot is null or open. Not on shells.
+
+## 2. Commands and events (`orchestrationV2.ts:3513-3590`, `Orchestrator.ts:5366-5720`)
+
+| Command | Effect on the thread | Event |
+| ------- | -------------------- | ----- |
+| `thread.pull-request.link` `{threadId, host, repository, number, url, source, repositoryWebUrl?}` | Appends a link (`snapshot:null, stack:null`). Already linked: no-op (re-linking a `stack-dismissed` one by any source but `stack` revives it). The first user link (`manual`) — or a `created` link in another repository — also keeps the thread's `branchPullRequest` as a link. | `thread.pull-request-synced` (whole thread) |
+| `thread.pull-request.unlink` `{…key}` | Removes the link; a stack member (source `stack`, has a stack, or listed in a sibling's layers) becomes a `stack-dismissed` tombstone and loses its watch. Absent: no-op. | `thread.pull-request-synced` |
+| `thread.pull-request-link.sync` `{…key, snapshot, stack}` | Replaces that link's snapshot and stack. Does not move `updatedAt`. | `thread.pull-request-link-updated` (payload: the link) |
+| `thread.pull-request.sync` `{threadId, projectId, snapshotSequence, expected{workspaceRoot, branch, worktreePath, linkedPullRequest, branchPullRequest}, branchPullRequest, linkedPullRequest?}` | Sets `branchPullRequest` (discovery result). `linkedPullRequest` present replaces the legacy link and its `pullRequests` entry. Rejected when the project root, branch, worktree or either PR field no longer match `expected`, or (with a replacement) when the thread has had events since `snapshotSequence`. Archived threads reject. Does not move `updatedAt`. | `thread.pull-request-synced` |
+| `thread.pull-request.watch` `{…key, watching, until?, checksPending?, link?{url,source,repositoryWebUrl?}}` | Starts/stops a watch on a visible link (linking it first when `link` is given and none exists). Rejected on a subagent thread, and a watch start on a settled/archived thread. | `thread.pull-request-synced` |
+| `thread.pull-request-watch.sync`, `thread.pull-request-watch.checks-reopen` | Watch bookkeeping written by the watch reactor. | `thread.pull-request-link-updated` / `thread.pull-request-synced` |
+| `thread.metadata.update {linkedPullRequest}` | Legacy: object links, `null` unlinks the single legacy link. | `thread.metadata-updated` |
+
+Deleted threads reject all of them. The projection applies `thread.pull-request-link-updated` by
+replacing the matching link in the thread's `pullRequests` (`applyThreadPullRequestLinkUpdate`).
+
+## 3. Discovery and refresh (server)
+
+Three producers feed the commands above.
+
+**Agents and users link explicitly.** The web UI dispatches `thread.pull-request.link` (source
+`manual`); agents call the MCP tools (§5, source `agent`); `pull_request_create` links with
+`created`. `PullRequestSyncReactor` also links PRs an agent opened from a shell: when a
+`command_execution` turn item ends, a host create command (`gh pr create` …) whose output has
+URL-only lines for PRs it did not name links them (`created`, command id stable per item).
+
+**Branch → PR lookup** (`ThreadPullRequestService.ts`): for every unarchived, unsettled thread with
+a branch (or a stored `branchPullRequest`), grouped by `(project, cwd, branch)` — `cwd` is the
+worktree if its `.git` exists, else the project root — the server asks the git/source-control layer
+for the branch's PR (`GitManager.branchPullRequest`: `gh pr list --head <branch>`-equivalent,
+open first, else the newest). It then:
+
+- drops a result whose repository is not the project's (`repositoryIdentity.canonicalKey`);
+- drops a closed/merged PR that predates the thread (`closedAt`/`mergedAt` before `createdAt`)
+  unless the user checked it out;
+- dispatches `thread.pull-request.sync` with `expected` = the values it read; the orchestrator
+  rejects it when the thread moved meanwhile (the lookup is retried on the next trigger);
+- replaces a legacy `linkedPullRequest` that merged/closed by a newly detected open one.
+
+Triggers: `thread.created`/`unarchived`/`metadata-updated` (cached lookup), `thread.unsettled`,
+`checkpoint.captured` and a terminal `run.updated` (fresh lookup), a boot backfill for the 64 most
+recent settled threads, and a sweep every minute (skipped when no client is connected). A lookup
+that found no PR is repeated on a backoff (`noPullRequestRechecks`).
+
+**State refresh** (`PullRequestSyncReactor.ts`): every minute, and on `requestSync`, every visible
+link of every thread is grouped by `(project, link key)` and read with one summary call. A group is
+*due* when:
+
+| Situation | Read when |
+| --------- | --------- |
+| refresh requested (`pullRequests.invalidate`/`reportState`, a state-change event, a shell `gh pr merge/close`, a thread settling) | immediately |
+| a link has no snapshot | immediately |
+| every active link is final (merged with `mergedAt`; closed for ≥ 24 h) | never |
+| an open link, updated within the last 30 min | every sweep (1 min) |
+| an open link nobody touched for 30 min (`QUIET_AFTER_MS`) | every 5 min (`QUIET_SYNC_INTERVAL_MS`) |
+| closed (<24 h), or the host answered not-found / unreadable | every 15 min (`SLOW_SYNC_INTERVAL_MS`) |
+| a read failed | after 1 min, doubling per failure up to 15 min |
+| the host answered *rate limited* | the whole `(project, host)` pauses until `retryAt` |
+
+Only unsettled threads' links are read; settled ones are read once when the thread settles, so it
+settles on fresh state. Reads of one host share a batch (GitHub GraphQL; width 100, else 25).
+When the summary differs from the saved snapshot (`snapshotFieldsEqual`, ignoring `syncedAt`) the
+reactor dispatches `thread.pull-request-link.sync` with `syncedAt = now`. GitHub's transient
+`mergeability:"unknown"` keeps the previous known value. A stack read adds missing layers as new
+`source:"stack"` links.
+
+**GitHub access** (`packages/source-control-github`): T3 does not shell out for reads. It takes a
+token — a token saved in Settings, else `GH_TOKEN`/`GITHUB_TOKEN`, else `gh auth token --hostname
+<host>` (5-minute cache, 10 s timeout, concurrency 4 for all `gh` runs) — and calls the GraphQL/REST
+API itself (`https://api.github.com`, GHE: `https://<host>/api/graphql`). Discovery for settings
+uses `gh --version` and `gh auth status --json hosts`. Errors: `GitHubCliMissingError` (no `gh`),
+`GitHubNotSignedInError`, auth refused, rate limited (`retryAt` from headers; fallback cool-down
+30 s doubling to 15 min), not found. A server that cannot read a host leaves the link's snapshot
+as it was and re-reads on the slow cadence.
+
+Summary field mapping (`gitHubPullRequestJson.ts`): `reviewDecision` from GitHub's
+(`APPROVED`→`approved`, `CHANGES_REQUESTED`→`changes-requested`, `REVIEW_REQUIRED`→`review-required`;
+falls back to the latest reviews), `mergeability` from `MERGEABLE|CONFLICTING|UNKNOWN`,
+`checksState` rolled up from the status-check rollup (`rollupCheckStatuses`: any failure/cancelled
+→ failing; any pending/action-required → pending; any success → passing; none → null).
+
+## 4. Settlement (`ThreadSettlementService.ts`, `resolveAutoSettlementAt`)
+
+Settings (server + per-project override): `sidebarAutoSettleAfterDays` (default 7, null = off),
+`sidebarAutoSettleOnMerge` (default true), `sidebarAutoSettleKeepPullRequests` (default false).
+For a candidate thread (unarchived, no settled override, not pinned, not opted out, nothing
+pending, no background work, no watched-PR task, not snoozed, no queued turn start):
+
+1. Links = visible links, minus terminal ones recorded *after* they ended (`linkedAt` later than
+   `mergedAt`/`closedAt`: completed work, not an awaited outcome).
+2. Any link with no snapshot → do not settle yet.
+3. Any open link → only inactivity can settle it.
+4. Otherwise the link ended latest decides: **closed** settles; **merged** settles only with
+   `sidebarAutoSettleOnMerge`; and only when it ended at/after the thread's anchor = max(`createdAt`,
+   latest resuming user message) — so a thread the user resumes after the merge stays open. A
+   settle is dated to the thread's last activity.
+5. Else, with `sidebarAutoSettleKeepPullRequests` and any PR (link, `linkedPullRequest`,
+   `branchPullRequest`) → keep.
+6. Else inactivity: last activity (or snooze wake) older than `sidebarAutoSettleAfterDays`.
+
+A thread with no explicit link does not settle off a PR another thread links explicitly.
+
+## 5. MCP tools (`apps/server/src/mcp/toolkits/pullRequests`)
+
+`link_pull_request`, `link_pull_requests`, `unlink_pull_request`, `unlink_pull_requests`,
+`list_thread_pull_requests`, `watch_pull_request`, `unwatch_pull_request` (capability
+`pull-requests`, on by default; link/unlink/watch are `writesThreads`, list is `reads`), plus
+`pull_request_read|list|create|update|respond|review|merge`, `write_pull_request_guides`,
+`read_pull_request_guide`, `ci_logs`, `ci_rerun`. Real `tools/list` definitions are in
+`crates/t3-mcp/src/definitions.json`.
+
+- Target = `url`, or `repository` + `number` (+ `host`, default the project's host). A URL that is
+  not a PR → `PullRequestUrlInvalidError`; neither → `PullRequestTargetIncompleteError`.
+- `link_pull_request` → `{host, repository, number, url, alreadyLinked, next?}`; dispatches
+  `thread.pull-request.link` with source `agent`. `next` (a reminder to report to the parent)
+  appears only on subagent threads.
+- `link_pull_requests` → `{linked:[{host,repository,numbers}], alreadyLinked:[…], linkedCount,
+  invalidUrls?, next?}` (`linkedCount` = all valid targets, new or not).
+- `unlink_pull_request` → `{host, repository, number, wasLinked}`; `unlink_pull_requests {states}`
+  → `{unlinked:[{host,repository,state,numbers}], unlinkedCount, remaining}`; links with no snapshot
+  stay.
+- `list_thread_pull_requests {states?, cursor?}` → `{pullRequests:[{host, repository, number, url,
+  source, watching, state, title, headBranch, baseBranch, isDraft, stack:{kind,position,size}|null}],
+  chains:[{kind,numbers}], nextCursor}`; page 50, ordered by `linkedAt host repository number`,
+  cursor = that position string; empty `states` = no filter; a link without snapshot counts as open.
+- `watch_pull_request {…target, until?}` / `unwatch_pull_request` → `{host, repository, number, url,
+  watching, wasWatching, state?, checksState?, next?}`. A watch makes T3 wake the agent on failed
+  checks, passed required checks, new comments or reviews, conflicts, merge or close
+  (`PullRequestWatchReactor.ts`, `pullRequestWatch.ts`, ~1500 lines).
+
+## 6. RPC
+
+`pullRequests.*` (37 methods, `rpc-catalogue.md`) serves the detail panel and PR browser. The ones
+tied to thread tracking: `pullRequests.invalidate {reference?}` and `pullRequests.reportState
+{reference, state, isDraft?}` (the client saw a state change: drop caches and `requestSync`), and
+`pullRequests.linkedThreads {…ref}` → `{threads:[{id, projectId, title, archivedAt, settled?}]}`.
+Linking and unlinking from the UI are plain `orchestration.dispatchCommand`s.
+
+## 7. Web UI
+
+- **Sidebar row** (`ThreadStatusIndicators.tsx`, `pullRequestIcons.tsx`): a badge from the thread's
+  `pullRequests` badge: icon by state — open (git-pull-request, emerald), draft (draft icon, zinc),
+  closed (closed icon, red), merged (git-merge, violet) — and text: the PR number; `+N` (others + 1)
+  when several are linked. Tooltip `PR #123 - Open`, or `Stack of N pull requests, open` /
+  `…, and N more linked; overall open`. Clicking a single PR opens its URL (or the PR panel); a stack
+  or multi-PR badge opens the thread's PR list.
+- **Thread header / details** (`PullRequestThreadLinks.tsx`, `ThreadPullRequestsPanel.tsx`,
+  `ChatView`): a chip for the *current* PR (§1) with the same icon/colour, number and state;
+  clicking opens the PR; a list for several links, with unlink and watch actions.
+- Linking: "Link pull request" dialog (`LinkPullRequestDialog.tsx`) and the `#` composer trigger.
+
+## 8. Scope of this build (GH1)
+
+Done: types, all link/unlink/sync/watch commands and their events, projection of
+`thread.pull-request-link-updated`, the refresh sweep with T3's cadences, failure back-off and
+rate-limit pause, branch → PR discovery, settle-on-merge/close and keep-PR rules, the seven
+link/watch MCP tools, `pullRequests.invalidate|reportState|linkedThreads`, sidebar badge and thread
+header chip with open-in-browser.
+
+Differences, by design:
+
+- Reads go through the `gh` CLI (`gh pr view`, `gh pr list --head`, `gh auth status`) instead of
+  T3's own HTTP client; the behaviour (state, review decision, checks, mergeability) is the same,
+  and every call sits behind a `SourceControl` seam with a fake for tests. No `gh` or no login: the
+  host is reported unavailable, snapshots stay as they were, nothing fails.
+- GitHub-shaped URLs only (`/pull/<n>` on any host). Other forges' links parse as invalid.
+- Stacks (`stack`, native layers) are stored and shown if they arrive from another server but are
+  not discovered here (`gh` has no stack read).
+- Watches are recorded (`watch` on the link, `watching` in tool results) but the wake reactor
+  (`PullRequestWatchReactor`) is not built, so nothing wakes the agent yet.
+- Deferred RPC/MCP: `pullRequests.detail|checks|activity|…` (the detail panel), `pull_request_read|
+  list|create|update|respond|review|merge`, review guides, `ci_logs`, `ci_rerun`, linking PRs an
+  agent created from a shell, the legacy `thread.metadata.update {linkedPullRequest}`.
