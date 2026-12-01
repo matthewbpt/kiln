@@ -408,6 +408,14 @@ async fn tools_list_offers_the_upstream_tools_to_a_thread() {
             "list_thread_pull_requests",
             "watch_pull_request",
             "unwatch_pull_request",
+            "list_issues",
+            "read_issue",
+            "create_issue",
+            "comment_on_issue",
+            "set_issue_state",
+            "link_issue",
+            "unlink_issue",
+            "list_thread_issues",
         ]
     );
     let wait = tools
@@ -458,7 +466,7 @@ async fn tools_that_act_as_the_thread_are_hidden_from_outside_clients() {
         assert!(!names.contains(&hidden), "{hidden}");
     }
     assert!(names.contains(&"t3_thread_organize") && names.contains(&"t3_thread_update"));
-    assert_eq!(names.len(), 21);
+    assert_eq!(names.len(), 29);
 
     // Hidden is absent, not forbidden (as upstream answers).
     let session = h.initialize(OUTSIDE_TOKEN).await;

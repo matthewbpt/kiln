@@ -8,6 +8,7 @@
 mod command;
 mod common;
 mod event;
+mod issue;
 mod provider;
 mod pull_request;
 mod records;
@@ -20,6 +21,7 @@ mod turn_item;
 pub use command::*;
 pub use common::*;
 pub use event::*;
+pub use issue::*;
 pub use provider::*;
 pub use pull_request::*;
 pub use records::*;

@@ -465,6 +465,89 @@ pub struct PullRequestArguments {
     pub cursor: Option<String>,
 }
 
+/// The issue a tool names: its `url`, or its `key` in a project's tracker.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IssueTarget {
+    pub url: Option<String>,
+    pub key: Option<String>,
+    /// Defaults to the calling thread's project.
+    pub project_id: Option<ProjectId>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IssueListFilter {
+    All,
+    #[default]
+    Open,
+    Closed,
+}
+
+/// The issue tools (`list_issues` … `list_thread_issues`).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "tool", rename_all = "snake_case")]
+pub enum IssueCall {
+    List {
+        project_id: Option<ProjectId>,
+        state: IssueListFilter,
+        query: Option<String>,
+        limit: Option<u64>,
+        cursors: Option<std::collections::BTreeMap<String, String>>,
+    },
+    Read {
+        target: IssueTarget,
+    },
+    Create {
+        project_id: Option<ProjectId>,
+        scope: Option<String>,
+        title: String,
+        body: Option<String>,
+        labels: Vec<String>,
+        assignees: Vec<String>,
+    },
+    Comment {
+        target: IssueTarget,
+        body: String,
+        audience: Option<String>,
+    },
+    SetState {
+        target: IssueTarget,
+        state: String,
+    },
+    /// `thread_id`: the calling thread when absent.
+    Link {
+        thread_id: Option<ThreadId>,
+        target: IssueTarget,
+    },
+    Unlink {
+        thread_id: Option<ThreadId>,
+        target: IssueTarget,
+    },
+    ListThread {
+        thread_id: Option<ThreadId>,
+    },
+}
+
+/// The arguments the issue tools share, as sent.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IssueArguments {
+    #[serde(flatten)]
+    pub target: IssueTarget,
+    pub thread_id: Option<ThreadId>,
+    pub state: Option<String>,
+    pub query: Option<String>,
+    pub limit: Option<u64>,
+    pub cursors: Option<std::collections::BTreeMap<String, String>>,
+    pub scope: Option<String>,
+    pub title: Option<String>,
+    pub body: Option<String>,
+    pub labels: Option<Vec<String>>,
+    pub assignees: Option<Vec<String>>,
+    pub audience: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
