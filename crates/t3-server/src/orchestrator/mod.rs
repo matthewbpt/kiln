@@ -79,6 +79,7 @@ impl IdSource for UuidIds {
 pub(crate) type EventBatch = Arc<Vec<LoggedEvent>>;
 
 pub(crate) struct Inner {
+    pub attachments: crate::attachments::AttachmentStore,
     pub store: Store,
     pub clock: Arc<dyn Clock>,
     pub environment_id: String,
@@ -106,6 +107,7 @@ pub struct Orchestrator {
 }
 
 pub(crate) struct OrchestratorParts {
+    pub attachments: crate::attachments::AttachmentStore,
     pub store: Store,
     pub clock: Arc<dyn Clock>,
     pub environment_id: String,
@@ -120,6 +122,7 @@ impl Orchestrator {
         let (bus, _) = broadcast::channel(4096);
         Orchestrator {
             inner: Arc::new(Inner {
+                attachments: parts.attachments,
                 store: parts.store,
                 clock: parts.clock,
                 environment_id: parts.environment_id,
@@ -453,7 +456,7 @@ impl Orchestrator {
     }
 
     /// Decides and commits one public command.
-    pub async fn dispatch(&self, command: Command) -> Result<Dispatched, DispatchError> {
+    pub async fn dispatch(&self, mut command: Command) -> Result<Dispatched, DispatchError> {
         let wire = serde_json::to_value(&command).unwrap_or(Value::Null);
         let command_id = wire["commandId"].as_str().unwrap_or_default().to_owned();
         // Delegation commands act on the parent thread.
@@ -523,6 +526,10 @@ impl Orchestrator {
                 )));
             }
         }
+        let claimed = match self.claim_attachments(&mut command, &thread_id).await {
+            Ok(paths) => paths,
+            Err(message) => return self.reject(&receipt, message).await,
+        };
         let caps = self.caps(
             &thread_id,
             &instance_id,
@@ -537,7 +544,10 @@ impl Orchestrator {
         );
         let plan = match plan {
             Ok(plan) => plan,
-            Err(rejection) => return self.reject(&receipt, rejection.to_string()).await,
+            Err(rejection) => {
+                crate::attachments::release(&claimed);
+                return self.reject(&receipt, rejection.to_string()).await;
+            }
         };
         let committed = self
             .commit(Self::plan_commit(plan, &thread_id, Some(receipt)))
@@ -546,6 +556,39 @@ impl Orchestrator {
             sequence: committed.sequence,
             replayed: committed.replayed,
         })
+    }
+
+    /// Moves the pending uploads a message names into its thread (see `crate::attachments`),
+    /// rewriting the command to carry the thread's attachment ids. Returns the files made, to
+    /// release if the command is not accepted.
+    async fn claim_attachments(
+        &self,
+        command: &mut Command,
+        thread_id: &ThreadId,
+    ) -> Result<Vec<std::path::PathBuf>, String> {
+        let attachments = match command {
+            Command::MessageDispatch(message) => &mut message.attachments,
+            Command::QueuedRunEdit {
+                attachments: Some(attachments),
+                ..
+            } => attachments,
+            _ => return Ok(Vec::new()),
+        };
+        if attachments.is_empty() {
+            return Ok(Vec::new());
+        }
+        let store = self.inner.attachments.clone();
+        let (id, incoming) = (thread_id.to_string(), attachments.clone());
+        let claimed = tokio::task::spawn_blocking(move || {
+            if let Some(missing) = store.first_missing(&incoming) {
+                return Err(missing);
+            }
+            store.claim_pending(&id, &incoming)
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        *attachments = claimed.attachments;
+        Ok(claimed.paths)
     }
 
     async fn reject(

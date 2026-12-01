@@ -196,6 +196,7 @@ impl Backend for DemoBackend {
                 text,
                 runtime_mode,
                 model,
+                attachments,
             } => {
                 {
                     let mut inner = self.inner.lock().unwrap();
@@ -204,7 +205,23 @@ impl Backend for DemoBackend {
                         item: TranscriptItem {
                             id: message_id,
                             created_at: Utc::now(),
-                            kind: ItemKind::UserMessage { text: text.clone() },
+                            kind: ItemKind::UserMessage {
+                                text: text.clone(),
+                                attachments: attachments
+                                    .iter()
+                                    .map(|a| MessageAttachment {
+                                        id: format!("demo-{}", a.name),
+                                        name: a.name.clone(),
+                                        mime_type: a.mime_type.clone(),
+                                        size_bytes: a.bytes.len() as u64,
+                                        kind: match a.mime_type.starts_with("image/") {
+                                            true => AttachmentKind::Image,
+                                            false => AttachmentKind::File,
+                                        },
+                                        local: Some(a.bytes.clone()),
+                                    })
+                                    .collect(),
+                            },
                         },
                     });
                     if let Some(mut shell) = inner.shell(&thread_id) {
@@ -286,6 +303,7 @@ impl Backend for DemoBackend {
                 model,
                 runtime_mode,
                 workspace,
+                attachments,
             } => {
                 let project_id = match target {
                     LaunchTarget::Project(project) => project,
@@ -343,8 +361,11 @@ impl Backend for DemoBackend {
                     text,
                     model,
                     runtime_mode,
+                    attachments,
                 });
             }
+            // Demo attachments carry their bytes.
+            Command::LoadAttachment { .. } => {}
             Command::LoadRefs {
                 environment_id,
                 cwd,
@@ -1018,6 +1039,7 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
                 text: "Build the GPUI app shell: sidebar with environments → projects → threads, \
                        a transcript and a composer. Keep the view-model pure."
                     .into(),
+                attachments: Vec::new(),
             },
         ),
         item(
@@ -1090,6 +1112,7 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
             ItemKind::UserMessage {
                 text: "checkpoint::restore_roundtrip fails ~1 in 20 runs on Linux. Find out why."
                     .into(),
+                attachments: Vec::new(),
             },
         ),
         item(
@@ -1160,6 +1183,7 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
             "d1",
             ItemKind::UserMessage {
                 text: "Add a side-by-side diff view for checkpoints.".into(),
+                attachments: Vec::new(),
             },
         ),
         item(
@@ -1181,6 +1205,7 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
                     i + 1,
                     i + 1
                 ),
+                attachments: Vec::new(),
             },
         ));
         long_items.push(item(

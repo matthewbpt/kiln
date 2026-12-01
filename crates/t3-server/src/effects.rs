@@ -315,12 +315,12 @@ impl OrchestratorEffects {
         if run.status != RunStatus::Starting {
             return Ok(()); // stopped or replaced before it began
         }
-        let prompt = projection
+        let message = projection
             .messages
             .iter()
             .find(|m| m.id == run.user_message_id)
-            .map(|m| m.text.clone())
             .ok_or("The run's message is missing.")?;
+        let turn_message = self.turn_message(message)?;
         let thread = &projection.thread;
         let project_id = thread.project_id.clone();
         let root = orchestrator
@@ -386,10 +386,7 @@ impl OrchestratorEffects {
         let started = live
             .start_turn(TurnInput {
                 provider_turn_id: provider_turn_id.to_string(),
-                message: TurnMessage {
-                    message_id: run.user_message_id.to_string(),
-                    text: prompt,
-                },
+                message: turn_message,
             })
             .await;
         if let Err(error) = started {
@@ -398,6 +395,38 @@ impl OrchestratorEffects {
                 .await;
         }
         Ok(())
+    }
+
+    /// A message as a provider takes it: its text and the attachment files, which must exist.
+    fn turn_message(
+        &self,
+        message: &t3_protocol::orchestration::ConversationMessage,
+    ) -> Result<TurnMessage, String> {
+        let store = &self.orchestrator.inner.attachments;
+        let mut attachments = Vec::new();
+        for attachment in &message.attachments {
+            if !matches!(attachment.kind.as_str(), "image" | "file") {
+                continue;
+            }
+            let path = store
+                .resolve_path(attachment)
+                .filter(|path| path.is_file())
+                .ok_or_else(|| {
+                    format!("Attachment '{}' is no longer available.", attachment.name)
+                })?;
+            attachments.push(t3_providers::provider::TurnAttachment {
+                kind: attachment.kind.clone(),
+                id: attachment.id.to_string(),
+                name: attachment.name.clone(),
+                mime_type: attachment.mime_type.clone(),
+                path,
+            });
+        }
+        Ok(TurnMessage {
+            message_id: message.id.to_string(),
+            text: message.text.clone(),
+            attachments,
+        })
     }
 
     /// The thread's live session, opening (or reopening) it when needed.
@@ -661,10 +690,7 @@ impl OrchestratorEffects {
             .ok_or("The steering message is missing.")?;
         live.steer_turn(SteerInput {
             provider_turn_id: provider_turn_id.to_string(),
-            message: TurnMessage {
-                message_id: message_id.to_string(),
-                text: message.text.clone(),
-            },
+            message: self.turn_message(message)?,
         })
         .await
         .map_err(text)

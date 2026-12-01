@@ -3133,3 +3133,101 @@ fn settings_choose_the_notification_mode_and_the_in_app_toggle_and_keep_them(
     assert_eq!(saved.mode, NotificationMode::NotificationsAndSound);
     assert!(saved.in_app);
 }
+
+// ---- attachments ------------------------------------------------------------------------
+
+const PNG: &[u8] =
+    b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89";
+
+#[gpui_kit::test]
+fn pasting_an_image_adds_a_thumbnail_that_goes_with_the_next_message_and_can_be_removed(
+    cx: &mut TestAppContext,
+) {
+    let (window, workspace, commands) = open(cx);
+    let step = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+        cx.update_window(window.into(), |_, window, cx| f(window, cx))
+            .unwrap();
+    };
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        window.click("thread-t-relay", cx);
+        workspace
+            .read(cx)
+            .composer_focus_handle(cx)
+            .focus(window, cx);
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_image(
+            &gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, PNG.to_vec()),
+        ));
+    });
+    step(cx, &|window, cx| window.press("secondary-v", cx));
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        let attachments = workspace.read(cx).state().composer_attachments().to_vec();
+        assert_eq!(attachments.len(), 1, "the paste became an attachment");
+        assert_eq!(attachments[0].mime_type, "image/png");
+        assert_eq!(attachments[0].name, "pasted-image-1.png");
+        // The thumbnail is on screen, with its remove button.
+        window.find(format!("attachment-{}", attachments[0].id));
+    });
+
+    // Remove it with its ×, paste again, and send with some text.
+    step(cx, &|window, cx| {
+        let id = workspace.read(cx).state().composer_attachments()[0].id;
+        window.click(format!("attachment-remove-{id}"), cx);
+        assert!(workspace.read(cx).state().composer_attachments().is_empty());
+        // Clicking the × took the focus.
+        workspace
+            .read(cx)
+            .composer_focus_handle(cx)
+            .focus(window, cx);
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_image(
+            &gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, PNG.to_vec()),
+        ));
+    });
+    step(cx, &|window, cx| window.press("secondary-v", cx));
+    step(cx, &|window, cx| window.input("what is this?", cx));
+    step(cx, &|window, cx| window.press("enter", cx));
+
+    let sent = commands.borrow().clone();
+    let Command::SendMessage {
+        text, attachments, ..
+    } = &sent[0]
+    else {
+        panic!("expected SendMessage, got {sent:?}");
+    };
+    assert_eq!(text, "what is this?");
+    assert_eq!(attachments.len(), 1);
+    assert_eq!(&*attachments[0].bytes, PNG);
+    cx.update(|cx| assert!(workspace.read(cx).state().composer_attachments().is_empty()));
+}
+
+#[gpui_kit::test]
+fn a_dropped_file_becomes_a_chip_and_an_unsendable_one_is_a_notice(cx: &mut TestAppContext) {
+    let (window, workspace, _) = open(cx);
+    let dir = tempfile::tempdir().unwrap();
+    let notes = dir.path().join("notes.txt");
+    std::fs::write(&notes, "hello").unwrap();
+    let bmp = dir.path().join("old.bmp");
+    std::fs::write(&bmp, "bmp").unwrap();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("thread-t-relay", cx);
+        workspace.update(cx, |w, cx| {
+            w.attach_paths(vec![notes.clone(), bmp.clone()], cx)
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let attachments = workspace.read(cx).state().composer_attachments().to_vec();
+        assert_eq!(attachments.len(), 1, "{attachments:?}");
+        assert_eq!(attachments[0].name, "notes.txt");
+        assert_eq!(attachments[0].mime_type, "text/plain");
+        assert_eq!(
+            workspace.read(cx).notice(),
+            Some("'old.bmp' is an image type that cannot be sent.")
+        );
+    })
+    .unwrap();
+}

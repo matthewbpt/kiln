@@ -159,10 +159,70 @@ pub enum InteractionMode {
     Plan,
 }
 
+/// A file a message carries, already on disk (T3's attachments directory).
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnAttachment {
+    /// `"image"` or `"file"`.
+    pub kind: String,
+    pub id: String,
+    pub name: String,
+    pub mime_type: String,
+    pub path: PathBuf,
+}
+
+impl TurnAttachment {
+    /// An image the provider can be sent as one (`isProviderNativeImageAttachment`).
+    pub fn is_native_image(&self) -> bool {
+        self.kind == "image"
+            && matches!(
+                self.mime_type.to_ascii_lowercase().as_str(),
+                "image/gif" | "image/jpeg" | "image/png" | "image/webp"
+            )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TurnMessage {
     pub message_id: String,
     pub text: String,
+    pub attachments: Vec<TurnAttachment>,
+}
+
+impl TurnMessage {
+    /// The text with a line naming where each attachment is saved, so an agent that cannot take
+    /// an image natively can still open it (`providerMessageTextWithAttachmentPaths`).
+    pub fn text_with_attachment_paths(&self) -> String {
+        let mut text = self.text.clone();
+        for attachment in &self.attachments {
+            let note = format!(
+                "[Attached {} \"{}\" is saved at: {}]",
+                attachment.kind,
+                attachment.name,
+                attachment.path.display()
+            );
+            text = if text.is_empty() {
+                note
+            } else {
+                format!("{text}\n\n{note}")
+            };
+        }
+        text
+    }
+}
+
+/// The image type a file's leading bytes declare (`imageMimeTypeFromBytes`).
+pub fn image_mime_from_bytes(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

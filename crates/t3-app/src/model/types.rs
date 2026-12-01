@@ -4,6 +4,7 @@
 
 use chrono::{DateTime, Utc};
 
+pub use super::attachments::{AttachmentKind, MessageAttachment};
 pub use super::pull_requests::ThreadPullRequests;
 pub use super::question::{Question, QuestionOption};
 
@@ -497,6 +498,8 @@ pub struct PlanStep {
 pub enum ItemKind {
     UserMessage {
         text: String,
+        /// Images and files sent with it.
+        attachments: Vec<MessageAttachment>,
     },
     AssistantMessage {
         markdown: String,
