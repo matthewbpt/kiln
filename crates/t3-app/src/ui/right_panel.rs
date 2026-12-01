@@ -1,4 +1,4 @@
-//! The right panel: the selected thread's changes and its project's files, one view at a time,
+//! The right panel: the selected thread's changes, its project's files and its tasks, one view at a time,
 //! switched by tabs at the top. Resizable by its left edge, closable; it remembers the view it
 //! was last on (as T3 does for its right panel, which has Diff and Files tabs).
 
@@ -58,7 +58,7 @@ impl Workspace {
         self.toggle_view(PanelView::Files, cx);
     }
 
-    fn toggle_view(&mut self, view: PanelView, cx: &mut Context<Self>) {
+    pub(super) fn toggle_view(&mut self, view: PanelView, cx: &mut Context<Self>) {
         let panel = self.state.right_panel();
         if panel.open && panel.view == view {
             self.close_right_panel(cx);
@@ -89,8 +89,18 @@ impl Workspace {
         let (toolbar, body) = match panel.view {
             PanelView::Changes => self.render_changes_view(cx),
             PanelView::Files => self.render_files_view(&tokens, cx),
+            PanelView::Tasks => self.render_tasks_view(&tokens, cx),
         };
-        let tab = |view: PanelView, id: &'static str, label: &'static str| {
+        let working = self
+            .state
+            .selected()
+            .map_or(0, |thread| self.state.active_task_count(thread));
+        let tasks_label = if working > 0 {
+            format!("Tasks · {working}")
+        } else {
+            "Tasks".to_owned()
+        };
+        let tab = |view: PanelView, id: &'static str, label: String| {
             let active = panel.view == view;
             div()
                 .id(id)
@@ -166,8 +176,15 @@ impl Workspace {
                                 .border_color(tokens.border)
                                 .window_control_area(WindowControlArea::Drag)
                                 .child(tabs(
-                                    tab(PanelView::Changes, "right-panel-changes", "Changes"),
-                                    tab(PanelView::Files, "right-panel-files", "Files"),
+                                    [
+                                        tab(
+                                            PanelView::Changes,
+                                            "right-panel-changes",
+                                            "Changes".into(),
+                                        ),
+                                        tab(PanelView::Files, "right-panel-files", "Files".into()),
+                                        tab(PanelView::Tasks, "right-panel-tasks", tasks_label),
+                                    ],
                                     &tokens,
                                 ))
                                 .child(div().flex_1().min_w_0())
@@ -188,7 +205,7 @@ impl Workspace {
 }
 
 /// The segmented control holding the panel's view tabs.
-fn tabs(first: impl IntoElement, second: impl IntoElement, tokens: &Tokens) -> Div {
+fn tabs(views: impl IntoIterator<Item = impl IntoElement>, tokens: &Tokens) -> Div {
     div()
         .flex()
         .flex_none()
@@ -196,6 +213,5 @@ fn tabs(first: impl IntoElement, second: impl IntoElement, tokens: &Tokens) -> D
         .p_0p5()
         .rounded_md()
         .bg(tokens.accent)
-        .child(first)
-        .child(second)
+        .children(views)
 }

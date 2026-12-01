@@ -44,7 +44,11 @@ impl Workspace {
 
     pub(super) fn render_sidebar(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Div {
         let tokens = *cx.tokens();
-        let selected = self.state.selected().cloned();
+        // Inside a task, the row lit is the thread that started it.
+        let selected = self
+            .state
+            .selected()
+            .map(|id| self.state.listed_ancestor(id));
         let now = Utc::now();
         self.state.tick(now);
         let sidebar = self.state.sidebar_list_at(now);

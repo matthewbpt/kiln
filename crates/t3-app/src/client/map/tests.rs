@@ -1609,3 +1609,99 @@ fn a_branchs_unlinked_pull_request_shows_as_a_plain_number() {
     );
     assert!(mapped.pull_requests.links.is_empty());
 }
+
+// ---- tasks and subagents -----------------------------------------------------------------
+
+#[test]
+fn a_delegated_task_thread_is_marked_a_subagent_of_its_parent() {
+    let shell = shell();
+    let parent = thread_shell(&shell.threads[0], false);
+    assert!(parent.lineage.is_listed());
+    assert_eq!(parent.lineage.parent, None);
+
+    let child = thread_shell(&shell.threads[1], false);
+    assert!(child.id.as_str().starts_with("thread:delegated-task:"));
+    assert!(child.lineage.subagent);
+    assert!(!child.lineage.is_listed());
+    assert_eq!(child.lineage.parent, Some(ThreadId::new("thread-a")));
+}
+
+#[test]
+fn side_chats_workflow_steps_and_delegation_origin_are_read_from_the_shell() {
+    let mut value = serde_json::to_value(&shell().threads[0]).unwrap();
+    value["lineage"]["sideChat"] = json!(true);
+    value["lineage"]["workflowStep"] = json!(true);
+    value["delegatedFrom"] = json!({"environmentId": "env-a", "threadId": "t-p", "title": "Up"});
+    let shell: wire::ThreadShell = serde_json::from_value(value).unwrap();
+    let lineage = thread_shell(&shell, false).lineage;
+    assert!(lineage.side_chat && lineage.workflow_step);
+    assert_eq!(
+        lineage.delegated_from,
+        Some(DelegatedFrom {
+            environment_id: EnvironmentId::new("env-a"),
+            thread_id: ThreadId::new("t-p"),
+            title: "Up".into(),
+        })
+    );
+}
+
+#[test]
+fn the_projections_subagents_become_tasks() {
+    let projection = projections()
+        .into_iter()
+        .find(|p| !p.subagents.is_empty())
+        .expect("a projection with delegated tasks");
+    let tasks = tasks(&projection);
+    assert_eq!(tasks.len(), projection.subagents.len());
+    let statuses: Vec<_> = tasks.iter().map(|t| t.status).collect();
+    assert!(statuses.contains(&TaskStatus::Failed));
+    assert!(statuses.contains(&TaskStatus::Done));
+    let task = &tasks[0];
+    assert!(
+        task.child
+            .as_ref()
+            .unwrap()
+            .as_str()
+            .starts_with("thread:delegated-task:")
+    );
+    assert_eq!(task.provider, Some(ProviderKind::ClaudeAgent));
+    assert_eq!(task.model.as_deref(), Some("claude-opus-5-5"));
+    assert!(!task.native);
+    assert!(task.started_at.is_some());
+    assert!(!task.title.is_empty());
+}
+
+#[test]
+fn a_native_subagent_and_a_remote_task_are_told_apart() {
+    let mut projection = projections()
+        .into_iter()
+        .find(|p| !p.subagents.is_empty())
+        .unwrap();
+    let mut native = serde_json::to_value(&projection.subagents[0]).unwrap();
+    native["origin"] = json!("provider_native");
+    native["childThreadId"] = Value::Null;
+    native["status"] = json!("running");
+    native["modelSelection"] = Value::Null;
+    native.as_object_mut().unwrap().remove("modelSelection");
+    let mut remote = native.clone();
+    remote["origin"] = json!("app_owned");
+    remote["remoteChild"] = json!({"environmentId": "yoga", "threadId": "t-9", "label": "Yoga"});
+    projection.subagents = vec![
+        serde_json::from_value(native).unwrap(),
+        serde_json::from_value(remote).unwrap(),
+    ];
+    let tasks = tasks(&projection);
+    assert!(tasks[0].native);
+    assert_eq!(tasks[0].status, TaskStatus::Working);
+    assert_eq!(tasks[0].child, None);
+    assert_eq!(tasks[0].model.as_deref(), Some("claude-opus-5-5"));
+    assert!(!tasks[1].native);
+    assert_eq!(
+        tasks[1].remote,
+        Some(RemoteTask {
+            environment_id: "yoga".into(),
+            thread_id: "t-9".into(),
+            label: Some("Yoga".into()),
+        })
+    );
+}

@@ -59,6 +59,7 @@ fn thread(id: &str, project: &str) -> ThreadShell {
             ..ThreadActivity::default()
         },
         pull_requests: Default::default(),
+        lineage: Default::default(),
     }
 }
 
@@ -446,4 +447,27 @@ fn only_a_linked_pull_request_of_a_live_thread_can_be_unlinked() {
     );
     assert_eq!(s.unlink_pull_request(&tid("archived"), url), None);
     assert_eq!(s.unlink_pull_request(&tid("plain"), url), None);
+}
+
+#[test]
+fn archived_tasks_stay_under_their_parent_and_out_of_the_archived_browser() {
+    let mut s = state(vec![]);
+    s.load_archived();
+    let mut snapshot = archived_snapshot();
+    let mut task = thread("task", "p");
+    task.archived = true;
+    task.lineage.subagent = true;
+    task.lineage.parent = Some(ThreadId::new("recent"));
+    snapshot.threads.push(task);
+    s.apply(Update::ArchivedLoaded {
+        environment_id: eid("mac"),
+        result: Ok(snapshot),
+    });
+    let list = s.archived_list();
+    let ids: Vec<&str> = list.groups[0]
+        .threads
+        .iter()
+        .map(|t| t.id.as_str())
+        .collect();
+    assert_eq!(ids, ["recent", "old"]);
 }

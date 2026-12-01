@@ -538,12 +538,14 @@ struct ThreadFiles {
     active: Option<FileRef>,
 }
 
-/// What the right panel shows: the thread's changes or its project's file tree.
+/// What the right panel shows: the thread's changes, its project's file tree or its tasks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PanelView {
     #[default]
     Changes,
     Files,
+    /// The tasks and subagents the selected thread started.
+    Tasks,
 }
 
 /// The right panel: whether it is open, and the view it was last on (kept while it is closed, so
@@ -563,6 +565,11 @@ impl RightPanel {
     /// The diff is on screen.
     pub fn shows_changes(&self) -> bool {
         self.open && self.view == PanelView::Changes
+    }
+
+    /// The tasks list is on screen.
+    pub fn shows_tasks(&self) -> bool {
+        self.open && self.view == PanelView::Tasks
     }
 }
 

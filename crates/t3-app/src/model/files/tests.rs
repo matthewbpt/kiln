@@ -478,6 +478,7 @@ fn world() -> AppState {
             archived: false,
             activity: ThreadActivity::default(),
             pull_requests: Default::default(),
+            lineage: Default::default(),
         }
     };
     let mut state = AppState::default();

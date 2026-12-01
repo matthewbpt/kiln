@@ -22,6 +22,7 @@ use crate::model::{
     QuestionState, RefList, RequestId, RuntimeMode, SessionStatus, ThreadActivity, ThreadId,
     ThreadPullRequests, ThreadShell, ToolStatus, TranscriptItem, WorkspacePlan,
 };
+use crate::model::{DelegatedFrom, Lineage, RemoteTask, Task, TaskStatus};
 
 // ---- environments, projects, threads ---------------------------------------------------
 
@@ -284,6 +285,94 @@ pub fn thread_shell(shell: &wire::ThreadShell, archived: bool) -> ThreadShell {
         archived: archived || shell.archived_at.is_some(),
         activity: thread_activity(shell),
         pull_requests: pull_requests(shell),
+        lineage: lineage(shell),
+    }
+}
+
+/// Whose child the thread is: the wire `lineage` and `delegatedFrom`, which are what T3 itself
+/// keys its thread lists on.
+fn lineage(shell: &wire::ThreadShell) -> Lineage {
+    Lineage {
+        parent: shell
+            .lineage
+            .parent_thread_id
+            .as_ref()
+            .map(|id| ThreadId::new(id.as_str())),
+        subagent: shell.lineage.relationship_to_parent == Some(wire::ThreadRelationship::Subagent),
+        side_chat: shell.lineage.side_chat == Some(true),
+        workflow_step: shell.lineage.workflow_step == Some(true),
+        delegated_from: shell
+            .delegated_from
+            .as_ref()
+            .and_then(|from| from.as_ref())
+            .map(|from| DelegatedFrom {
+                environment_id: EnvironmentId::new(from.environment_id.as_str()),
+                thread_id: ThreadId::new(from.thread_id.as_str()),
+                title: from.title.clone(),
+            }),
+    }
+}
+
+/// The delegated tasks and native subagents a thread's projection lists.
+pub fn tasks(projection: &wire::ThreadProjection) -> Vec<Task> {
+    projection
+        .subagents
+        .iter()
+        .map(|subagent| {
+            let model = subagent.model_selection.as_ref().map(model_selection);
+            let remote = subagent.remote_child.as_ref().and_then(|child| {
+                let text = |key: &str| child.get(key)?.as_str().map(str::to_owned);
+                Some(RemoteTask {
+                    environment_id: text("environmentId")?,
+                    thread_id: text("threadId")?,
+                    label: text("label"),
+                })
+            });
+            let title = [subagent.title.as_deref(), Some(subagent.prompt.as_str())]
+                .into_iter()
+                .flatten()
+                .map(|text| first_line(text.trim()))
+                .find(|line| !line.is_empty())
+                .unwrap_or("Task")
+                .to_owned();
+            Task {
+                id: subagent.id.as_str().to_owned(),
+                title,
+                child: subagent
+                    .child_thread_id
+                    .as_ref()
+                    .map(|id| ThreadId::new(id.as_str())),
+                provider: Some(
+                    model
+                        .as_ref()
+                        .map(|m| m.provider)
+                        .unwrap_or_else(|| provider_kind(subagent.driver.as_str())),
+                ),
+                model: model.map(|m| m.model).or_else(|| subagent.model.clone()),
+                status: task_status(subagent.status),
+                native: subagent.origin == wire::SubagentOrigin::ProviderNative,
+                machine: None,
+                remote,
+                started_at: subagent.started_at.map(at),
+                summary: subagent
+                    .result
+                    .as_deref()
+                    .or(subagent.progress.as_deref())
+                    .map(|text| first_line(text.trim()).to_owned())
+                    .filter(|line| !line.is_empty()),
+            }
+        })
+        .collect()
+}
+
+fn task_status(status: wire::ItemStatus) -> TaskStatus {
+    use wire::ItemStatus as S;
+    match status {
+        S::Idle | S::Pending | S::Running => TaskStatus::Working,
+        S::Waiting => TaskStatus::Waiting,
+        S::Completed => TaskStatus::Done,
+        S::Failed => TaskStatus::Failed,
+        S::Cancelled | S::Interrupted => TaskStatus::Cancelled,
     }
 }
 

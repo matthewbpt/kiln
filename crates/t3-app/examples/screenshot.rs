@@ -6,7 +6,8 @@
 //!       [--terminal SCRIPT] [--palette [QUERY]] [--settings] [--diff]
 //!       [--list-mode merged|byMachine|byProject] [--open-shelves]
 //!       [--files] [--open PATH]... [--expand DIR]... [--source] [--tab N] [--size WxH]
-//! `--diff` / `--files` open the right panel on Changes / Files.
+//! `--diff` / `--files` / `--tasks` open the right panel on Changes / Files / Tasks;
+//! `--select-thread ID` opens a thread by id (tasks are not in the sidebar list).
 //! Env: T3R_HOME (use a temp dir!).
 //! Linux: GPUI cannot render offscreen there, so the example falls back to capturing the live X11
 //! window with `import`/`xwininfo`; run it as `env -u WAYLAND_DISPLAY ...` (XWayland).
@@ -61,6 +62,7 @@ fn main() {
     options.port = 0;
     let (mut select, mut dialog, mut wait, mut dark) = (None, false, 4u64, false);
     let (mut demo, mut terminal, mut diff) = (false, None::<String>, false);
+    let (mut tasks, mut select_thread) = (false, None::<String>);
     let (mut palette, mut settings) = (None::<String>, false);
     let (mut list_mode, mut open_shelves) = (None::<String>, false);
     let mut size_arg = None::<(f32, f32)>;
@@ -76,6 +78,8 @@ fn main() {
             "--dark" => dark = true,
             "--demo" => demo = true,
             "--diff" => diff = true,
+            "--tasks" => tasks = true,
+            "--select-thread" => select_thread = args.next(),
             "--settings" => settings = true,
             "--palette" => palette = Some(args.next().unwrap_or_default()),
             "--terminal" => terminal = args.next(),
@@ -161,6 +165,13 @@ fn main() {
                                     ws.select_thread(&id, window, cx);
                                 }
                             }
+                            if let Some(id) = &select_thread {
+                                ws.select_thread(
+                                    &t3_app::model::ThreadId::new(id.as_str()),
+                                    window,
+                                    cx,
+                                );
+                            }
                             if files {
                                 ws.show_right_panel(t3_app::model::PanelView::Files, cx);
                             }
@@ -178,6 +189,9 @@ fn main() {
                             }
                             if dialog {
                                 ws.open_add_environment(window, cx);
+                            }
+                            if tasks {
+                                ws.show_right_panel(t3_app::model::PanelView::Tasks, cx);
                             }
                             if diff {
                                 ws.show_right_panel(t3_app::model::PanelView::Changes, cx);

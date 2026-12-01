@@ -2576,3 +2576,127 @@ fn the_badge_follows_the_pull_request_and_clicking_it_does_not_select_the_row(
         );
     });
 }
+
+// ---- tasks and subagents -----------------------------------------------------------------
+
+#[gpui_kit::test]
+fn delegated_children_are_not_in_the_thread_list(cx: &mut TestAppContext) {
+    let (window, _workspace, _) = open(cx);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("thread-t-sidebar").is_some());
+        for child in [
+            "t-task-layout",
+            "t-task-tests",
+            "t-task-composer",
+            "t-task-nested",
+        ] {
+            assert!(
+                window
+                    .try_find(gpui_kit::SharedString::from(format!("thread-{child}")))
+                    .is_none(),
+                "{child} is in the list"
+            );
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn the_tasks_view_lists_the_threads_tasks_and_opens_one_with_a_way_back(cx: &mut TestAppContext) {
+    let (window, workspace, _, _, pushed) = open_with_hooks(cx);
+    // The thread's projection also lists a native subagent, which has no thread to open.
+    let tx = pushed.borrow().clone().unwrap();
+    tx.try_send(Update::TasksLoaded {
+        thread_id: ThreadId::new("t-sidebar"),
+        tasks: t3_app::demo::demo_tasks(),
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("right-panel").is_none());
+        // The header offers the Tasks view; the parent has no way back.
+        assert!(window.try_find("back-to-parent").is_none());
+        window.click("toggle-tasks", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("right-panel").is_some());
+        for task in [
+            "t-task-layout",
+            "t-task-tests",
+            "t-task-composer",
+            "native-explore",
+        ] {
+            assert!(
+                window
+                    .try_find(gpui_kit::SharedString::from(format!("task-{task}")))
+                    .is_some(),
+                "{task} is not listed"
+            );
+        }
+        // A child's own task is not the parent's.
+        assert!(window.try_find("task-t-task-nested").is_none());
+
+        window.click("task-t-task-layout", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            workspace.read(cx).state().selected(),
+            Some(&ThreadId::new("t-task-layout"))
+        );
+        // Opened from its parent: the view lists the child's own task, and the header leads back.
+        assert!(window.try_find("task-t-task-nested").is_some());
+        assert!(window.try_find("back-to-parent").is_some());
+        window.click("back-to-parent", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            workspace.read(cx).state().selected(),
+            Some(&ThreadId::new("t-sidebar"))
+        );
+        assert!(window.try_find("back-to-parent").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn the_right_panel_switches_between_changes_and_tasks(cx: &mut TestAppContext) {
+    let (window, workspace, _) = open(cx);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.press("secondary-d", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("right-panel-tasks").is_some());
+        window.click("right-panel-tasks", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("task-t-task-layout").is_some());
+        window.click("right-panel-changes", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("task-t-task-layout").is_none());
+        assert!(workspace.read(cx).right_panel_open());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn the_diff_shortcut_opens_changes_even_after_the_panel_was_left_on_tasks(cx: &mut TestAppContext) {
+    let (window, _workspace, commands) = open(cx);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("toggle-tasks", cx);
+        window.render_frame(cx);
+        window.click("right-panel-close", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("right-panel").is_none());
+        window.press("secondary-d", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("right-panel").is_some());
+        // Changes, not Tasks: no task rows, and the diff was asked for.
+        assert!(window.try_find("task-t-task-layout").is_none());
+    })
+    .unwrap();
+    assert!(
+        commands
+            .borrow()
+            .iter()
+            .any(|c| matches!(c, Command::LoadDiff { .. }))
+    );
+}

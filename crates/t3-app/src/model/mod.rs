@@ -21,6 +21,7 @@ pub mod pull_requests;
 pub mod question;
 pub mod sidebar;
 pub mod snooze;
+mod tasks;
 mod transcript;
 mod types;
 
@@ -51,6 +52,7 @@ pub use pull_requests::{
     BadgeKind, PullRequestBadge, PullRequestRef, PullRequestState, ThreadPullRequests,
 };
 pub use sidebar::{GroupKey, SidebarGroup, SidebarList, SidebarRow, SidebarShelf};
+pub use tasks::{RemoteTask, Task, TaskStatus};
 pub use transcript::{Transcript, TranscriptChange};
 pub use types::*;
 
@@ -86,6 +88,12 @@ pub enum Update {
     ItemUpserted {
         thread_id: ThreadId,
         item: TranscriptItem,
+    },
+    /// The subagents a thread's projection lists (delegated tasks and native subagents), as of
+    /// now: replaces what was held for the thread.
+    TasksLoaded {
+        thread_id: ThreadId,
+        tasks: Vec<Task>,
     },
     /// The environment's providers and models (its server config changed).
     ProvidersUpdated {
@@ -465,6 +473,8 @@ pub struct AppState {
     projects: Vec<Project>,
     threads: HashMap<ThreadId, ThreadShell>,
     transcripts: HashMap<ThreadId, Transcript>,
+    /// The subagent rows each thread's projection lists (see [`tasks`]).
+    tasks: HashMap<ThreadId, Vec<Task>>,
     selected: Option<ThreadId>,
     /// Groups of the thread list the user closed.
     collapsed: HashSet<GroupKey>,
@@ -542,6 +552,8 @@ impl AppState {
                     .map(|(id, items)| (id, Transcript::new(items)))
                     .collect();
                 self.catalogs = snapshot.catalogs.into_iter().collect();
+                let threads = &self.threads;
+                self.tasks.retain(|id, _| threads.contains_key(id));
                 self.pending_send.clear();
                 self.drop_orphaned_draft();
                 out.added_project = self.take_pending_project_if_present();
@@ -649,6 +661,7 @@ impl AppState {
                 self.sync_pending_approval(&thread_id);
                 out.transcript_changes.push((thread_id, change));
             }
+            Update::TasksLoaded { thread_id, tasks } => self.set_tasks(thread_id, tasks),
             Update::ProvidersUpdated {
                 environment_id,
                 catalog,
@@ -737,6 +750,7 @@ impl AppState {
         self.diffs.forget(id);
         self.files.forget_thread(id);
         self.transcripts.remove(id);
+        self.tasks.remove(id);
         self.drafts.remove(id);
         self.composer_overrides.remove(id);
         self.pending_send.remove(id);
@@ -912,10 +926,12 @@ impl AppState {
         if order.is_empty() {
             return;
         }
+        // Inside a task, the list's place is the thread that started it.
         let current = self
             .selected
             .as_ref()
-            .and_then(|id| order.iter().position(|o| o == id));
+            .map(|id| self.listed_ancestor(id))
+            .and_then(|id| order.iter().position(|o| *o == id));
         let ix = match current {
             Some(ix) => ix.saturating_add_signed(delta).min(order.len() - 1),
             None if delta > 0 => 0,
@@ -1265,7 +1281,11 @@ impl AppState {
                 .map(|e| e.label.clone())
                 .unwrap_or_default()
         };
-        let mut threads: Vec<&ThreadShell> = self.threads.values().collect();
+        let mut threads: Vec<&ThreadShell> = self
+            .threads
+            .values()
+            .filter(|thread| self.is_listed(thread))
+            .collect();
         threads.sort_by(|a, b| {
             a.archived
                 .cmp(&b.archived)
@@ -1311,10 +1331,14 @@ impl AppState {
         }
         let order = self.navigation_order();
         let at = order.iter().position(|o| o == id);
+        // An archived task leaves you on the thread that started it.
+        let ancestor = self.listed_ancestor(id);
         if let Some(thread) = self.threads.get_mut(id) {
             thread.archived = true;
         }
-        if self.selected.as_ref() == Some(id) && !self.show_archived {
+        if self.selected.as_ref() == Some(id) && !self.show_archived && at.is_none() {
+            self.selected = (&ancestor != id).then_some(ancestor);
+        } else if self.selected.as_ref() == Some(id) && !self.show_archived {
             self.selected = at.and_then(|ix| {
                 order
                     .get(ix + 1)

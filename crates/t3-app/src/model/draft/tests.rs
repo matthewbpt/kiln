@@ -61,6 +61,7 @@ fn thread(id: &str, project: &str, updated: i64) -> ThreadShell {
         archived: false,
         activity: ThreadActivity::default(),
         pull_requests: Default::default(),
+        lineage: Default::default(),
     }
 }
 
@@ -508,6 +509,23 @@ fn a_new_worktree_cannot_be_sent_before_its_base_branch_is_known() {
     s.set_draft("go");
     assert_eq!(s.composer_action(), ComposerAction::Send { enabled: false });
     assert_eq!(s.draft_branch_picker(), None);
+}
+
+#[test]
+fn a_tasks_worktree_is_not_the_previous_worktree() {
+    let mut s = world();
+    s.apply(Update::ThreadUpserted(worktree_thread(
+        "w1", "rust", 5, "t3/mine",
+    )));
+    let mut task = worktree_thread("w2", "rust", 9, "t3/a-task");
+    task.lineage.subagent = true;
+    task.lineage.parent = Some(ThreadId::new("w1"));
+    s.apply(Update::ThreadUpserted(task));
+    s.start_draft(DraftTarget::Project(ProjectId::new("rust")));
+    assert_eq!(
+        s.previous_worktree(),
+        Some(("/wt/t3/mine".to_owned(), Some("t3/mine".to_owned())))
+    );
 }
 
 #[test]

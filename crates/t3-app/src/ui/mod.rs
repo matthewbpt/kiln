@@ -20,6 +20,7 @@ mod question_card;
 mod right_panel;
 mod settings;
 mod sidebar;
+mod tasks_panel;
 mod terminal_dock;
 pub mod terminal_pane;
 mod thread_view;

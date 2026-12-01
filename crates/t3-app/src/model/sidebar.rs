@@ -364,6 +364,10 @@ impl AppState {
         let mut snoozed: Vec<SidebarRow<'_>> = Vec::new();
         let mut settled: Vec<SidebarRow<'_>> = Vec::new();
         for thread in self.threads.values() {
+            // Tasks and subagents live in their parent's Tasks view, not in the list.
+            if !self.is_listed(thread) {
+                continue;
+            }
             let Some(project) = visible_projects.iter().find(|p| p.id == thread.project_id) else {
                 continue;
             };
