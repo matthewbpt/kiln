@@ -89,3 +89,90 @@ async fn the_sweep_settles_only_threads_idle_for_longer_than_the_setting() {
     assert_eq!(settle_idle_threads(orchestrator, later, None).await, 0);
     harness.stop().await;
 }
+
+fn link_and_sync(thread: &str, number: u64, state: &str, ended: &str) -> [Value; 2] {
+    [
+        json!({"type": "thread.pull-request.link", "commandId": format!("link-{thread}"),
+               "threadId": thread, "host": "github.com", "repository": "acme/app", "number": number,
+               "url": format!("https://github.com/acme/app/pull/{number}"), "source": "agent"}),
+        json!({"type": "thread.pull-request-link.sync", "commandId": format!("sync-{thread}"),
+               "threadId": thread, "host": "github.com", "repository": "acme/app", "number": number,
+               "stack": null,
+               "snapshot": {"state": state, "title": "T", "headBranch": "f", "baseBranch": "main",
+                            "isDraft": false, "updatedAt": ended, "syncedAt": ended,
+                            "closedAt": ended, "mergedAt": if state == "merged" { json!(ended) } else { Value::Null }}}),
+    ]
+}
+
+#[tokio::test]
+async fn a_thread_settles_when_its_pull_request_merges_or_closes_not_while_it_is_open() {
+    let fake = FakeProvider::new();
+    let harness = Harness::start_fake(&fake).await;
+    let repo = init_repo();
+    let mut rpc = harness.rpc().await;
+    rpc.ok(
+        "projects.mutate",
+        json!({"type": "project.create", "commandId": "p", "projectId": "project-1",
+               "title": "Demo", "workspaceRoot": repo.path().display().to_string()}),
+    )
+    .await;
+    // Ended after the threads were created and linked (a link made after the end is history).
+    let ended =
+        (Utc::now() + Duration::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    for (thread, number, state) in [
+        ("merged", 1, "merged"),
+        ("closed", 2, "closed"),
+        ("open", 3, "open"),
+        ("unlinked", 4, "none"),
+    ] {
+        rpc.ok("orchestration.dispatchCommand", create_thread(thread))
+            .await;
+        if state != "none" {
+            for command in link_and_sync(thread, number, state, &ended) {
+                rpc.ok("orchestration.dispatchCommand", command).await;
+            }
+        }
+    }
+    let orchestrator = harness.server.orchestrator();
+
+    // Hours old, so the week-long inactivity rule settles nothing; the pull requests do.
+    let settled = settle_idle_threads(orchestrator, Utc::now() + Duration::hours(2), Some(7)).await;
+    assert_eq!(settled, 2);
+    for (thread, expected) in [("merged", "settled"), ("closed", "settled")] {
+        assert_eq!(
+            shell_of(&mut rpc, thread).await["settledOverride"],
+            expected,
+            "{thread}"
+        );
+    }
+    for thread in ["open", "unlinked"] {
+        assert_eq!(
+            shell_of(&mut rpc, thread).await["settledOverride"],
+            Value::Null,
+            "{thread}"
+        );
+    }
+
+    // A project that turns settle-on-merge off keeps its merged threads, but a close still settles.
+    rpc.ok(
+        "orchestration.dispatchCommand",
+        create_thread("merged-again"),
+    )
+    .await;
+    for command in link_and_sync("merged-again", 5, "merged", &ended) {
+        rpc.ok("orchestration.dispatchCommand", command).await;
+    }
+    std::fs::write(
+        harness.home.path().join("settings.json"),
+        r#"{"sidebarAutoSettleOnMerge": false}"#,
+    )
+    .unwrap();
+    let settings = t3_server::settlement::SettleSettings::load(harness.home.path());
+    let later = Utc::now() + Duration::hours(2);
+    assert_eq!(settle_idle_threads(orchestrator, later, settings).await, 0);
+    assert_eq!(
+        shell_of(&mut rpc, "merged-again").await["settledOverride"],
+        Value::Null
+    );
+    harness.stop().await;
+}

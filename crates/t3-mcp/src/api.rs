@@ -175,6 +175,17 @@ pub trait T3Api: Send + Sync + 'static {
         Err(unsupported("Asking the user to link an environment"))
     }
 
+    /// Links, unlinks, lists and watches a thread's pull requests. The result is the tool's
+    /// output (see `definitions.json`); the implementation checks the target thread against
+    /// `caller.limits` for the tools that write.
+    async fn thread_pull_requests(
+        &self,
+        _caller: &CallerContext,
+        _call: PullRequestCall,
+    ) -> ToolResult {
+        Err(unsupported("Pull request tracking"))
+    }
+
     /// Renames a thread or regenerates its title.
     async fn thread_update(
         &self,

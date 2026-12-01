@@ -45,6 +45,13 @@ enum ToolId {
     EnvironmentRead,
     WorktreeStatus,
     WorktreeList,
+    LinkPullRequest,
+    LinkPullRequests,
+    UnlinkPullRequest,
+    UnlinkPullRequests,
+    ListThreadPullRequests,
+    WatchPullRequest,
+    UnwatchPullRequest,
 }
 
 /// How each tool is guarded: `(name, id, access, visibility, capability)`. The order is the
@@ -210,6 +217,55 @@ const TABLE: &[(&str, ToolId, Access, Visibility, Option<Capability>)] = &[
         Access::Reads,
         Visibility::Everyone,
         Some(Capability::Worktree),
+    ),
+    (
+        "link_pull_request",
+        ToolId::LinkPullRequest,
+        Access::WritesThreads,
+        Visibility::Everyone,
+        Some(Capability::PullRequests),
+    ),
+    (
+        "link_pull_requests",
+        ToolId::LinkPullRequests,
+        Access::WritesThreads,
+        Visibility::Everyone,
+        Some(Capability::PullRequests),
+    ),
+    (
+        "unlink_pull_request",
+        ToolId::UnlinkPullRequest,
+        Access::WritesThreads,
+        Visibility::Everyone,
+        Some(Capability::PullRequests),
+    ),
+    (
+        "unlink_pull_requests",
+        ToolId::UnlinkPullRequests,
+        Access::WritesThreads,
+        Visibility::Everyone,
+        Some(Capability::PullRequests),
+    ),
+    (
+        "list_thread_pull_requests",
+        ToolId::ListThreadPullRequests,
+        Access::Reads,
+        Visibility::Everyone,
+        Some(Capability::PullRequests),
+    ),
+    (
+        "watch_pull_request",
+        ToolId::WatchPullRequest,
+        Access::WritesThreads,
+        Visibility::Everyone,
+        Some(Capability::PullRequests),
+    ),
+    (
+        "unwatch_pull_request",
+        ToolId::UnwatchPullRequest,
+        Access::WritesThreads,
+        Visibility::Everyone,
+        Some(Capability::PullRequests),
     ),
 ];
 
@@ -550,6 +606,49 @@ impl Tool {
             }
             ToolId::WorktreeStatus => api.worktree_status(caller).await,
             ToolId::WorktreeList => api.worktree_list(caller, parse(arguments)?).await,
+            ToolId::LinkPullRequest
+            | ToolId::LinkPullRequests
+            | ToolId::UnlinkPullRequest
+            | ToolId::UnlinkPullRequests
+            | ToolId::ListThreadPullRequests
+            | ToolId::WatchPullRequest
+            | ToolId::UnwatchPullRequest => {
+                let args: PullRequestArguments = parse(arguments)?;
+                let thread_id = args.thread_id;
+                let call = match self.id {
+                    ToolId::LinkPullRequest => PullRequestCall::Link {
+                        thread_id,
+                        target: args.target,
+                    },
+                    ToolId::LinkPullRequests => PullRequestCall::LinkMany {
+                        thread_id,
+                        urls: args.urls.unwrap_or_default(),
+                    },
+                    ToolId::UnlinkPullRequest => PullRequestCall::Unlink {
+                        thread_id,
+                        target: args.target,
+                    },
+                    ToolId::UnlinkPullRequests => PullRequestCall::UnlinkByState {
+                        thread_id,
+                        states: args.states.unwrap_or_default(),
+                    },
+                    ToolId::ListThreadPullRequests => PullRequestCall::List {
+                        thread_id,
+                        states: args.states.unwrap_or_default(),
+                        cursor: args.cursor,
+                    },
+                    ToolId::WatchPullRequest => PullRequestCall::Watch {
+                        thread_id,
+                        target: args.target,
+                        until: args.until,
+                    },
+                    _ => PullRequestCall::Unwatch {
+                        thread_id,
+                        target: args.target,
+                    },
+                };
+                api.thread_pull_requests(caller, call).await
+            }
         })
     }
 }
@@ -614,6 +713,13 @@ mod tests {
                 "t3_worktree_handoff",
                 "t3_worktree_status",
                 "t3_worktree_list",
+                "link_pull_request",
+                "link_pull_requests",
+                "unlink_pull_request",
+                "unlink_pull_requests",
+                "list_thread_pull_requests",
+                "watch_pull_request",
+                "unwatch_pull_request",
             ]
         );
         for tool in &registry.tools {

@@ -583,6 +583,15 @@ impl T3Api for FakeT3Api {
         }))
     }
 
+    async fn thread_pull_requests(
+        &self,
+        caller: &CallerContext,
+        call: PullRequestCall,
+    ) -> ToolResult {
+        self.record("thread_pull_requests", caller, &call, None)?;
+        Ok(json!({"recorded": true}))
+    }
+
     async fn worktree_status(&self, caller: &CallerContext) -> ToolResult {
         self.record("t3_worktree_status", caller, Value::Null, None)?;
         Ok(json!({

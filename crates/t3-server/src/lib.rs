@@ -18,6 +18,7 @@ pub mod environment;
 mod http;
 mod mcp_api;
 mod mcp_manage;
+mod mcp_pull_requests;
 mod methods;
 pub mod oauth;
 mod orchestration_rpc;
@@ -264,7 +265,8 @@ impl App {
         let mcp = t3_mcp::McpServer::new(
             std::sync::Arc::new(
                 crate::mcp_api::OrchestratorApi::new(orchestrator.clone())
-                    .with_remote(self.peer.remote_delegation()),
+                    .with_remote(self.peer.remote_delegation())
+                    .with_pull_requests(self.pull_requests.clone()),
             ),
             orchestrator.mcp_tokens().clone(),
         );
@@ -293,7 +295,7 @@ impl App {
         );
         workers.push(settlement::spawn(
             orchestrator.clone(),
-            settlement::configured_days(&self.state.home),
+            self.state.home.clone(),
             self.state.shutdown.clone(),
         ));
         // Linked pull requests stay fresh, and threads' branches are looked up for theirs.
