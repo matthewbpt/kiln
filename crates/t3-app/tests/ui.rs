@@ -373,6 +373,112 @@ fn tab_and_shift_tab_reach_the_shell_and_keep_focus_in_the_terminal(cx: &mut Tes
     }
 }
 
+/// On Linux the app's shortcut modifier is Ctrl, the shell's too. While the terminal has focus
+/// every plain ctrl-<letter> the app binds must reach the PTY (ctrl-d is EOF, ctrl-w deletes a
+/// word, …), and the app shortcuts stay reachable as ctrl-shift-<letter>. The Linux table is
+/// bound on top of the host's here, so this runs on a Mac.
+#[gpui_kit::test]
+fn linux_terminal_gets_ctrl_chords_and_app_shortcuts_move_to_ctrl_shift(cx: &mut TestAppContext) {
+    use t3_app::ui::Platform;
+    cx.executor().allow_parking();
+    let (window, workspace, _) = open(cx);
+    cx.update(|cx| t3_app::ui::bind_keys_for(Platform::Linux, cx));
+    let step = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+        cx.update_window(window.into(), |_, window, cx| f(window, cx))
+            .unwrap();
+    };
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        workspace.update(cx, |ws, _| {
+            ws.set_terminal_command(
+                "sh",
+                vec![
+                    "-c".into(),
+                    "stty raw -echo; echo ready; \
+                     while true; do echo got:$(dd bs=1 count=1 2>/dev/null | od -An -tx1); done"
+                        .into(),
+                ],
+            );
+        });
+        window.press("secondary-j", cx);
+        window.render_frame(cx);
+    });
+    assert!(
+        wait_until(cx, |cx| screen(cx, &workspace).contains("ready")),
+        "{:?}",
+        screen(cx, &workspace)
+    );
+    let focus_terminal = |cx: &mut TestAppContext| {
+        step(cx, &|window, cx| {
+            let pane = workspace.read(cx).active_terminal().unwrap();
+            let handle = pane.read(cx).focus_handle().clone();
+            handle.focus(window, cx);
+            window.render_frame(cx);
+        });
+    };
+    focus_terminal(cx);
+    let got = |cx: &mut TestAppContext| -> Vec<String> {
+        screen(cx, &workspace)
+            .lines()
+            .filter_map(|l| l.split_once("got:").map(|(_, b)| b.trim().to_string()))
+            .collect()
+    };
+
+    let mut expected: Vec<&str> = Vec::new();
+    for (key, byte) in [
+        ("ctrl-d", "04"),
+        ("ctrl-w", "17"),
+        ("ctrl-k", "0b"),
+        ("ctrl-n", "0e"),
+        ("ctrl-f", "06"),
+        ("ctrl-j", "0a"),
+        ("ctrl-q", "11"),
+    ] {
+        step(cx, &|window, cx| {
+            window.press(key, cx);
+            window.render_frame(cx);
+        });
+        expected.push(byte);
+        assert!(
+            wait_until(cx, |cx| got(cx).len() >= expected.len()),
+            "{key} should reach the shell as {byte}: {:?}",
+            screen(cx, &workspace)
+        );
+        assert_eq!(got(cx), expected, "{key} bytes");
+        // …and the app did not act on it.
+        assert!(workspace.read_with(cx, |ws, _| ws.terminal_open()), "{key}");
+        assert!(!workspace.read_with(cx, |ws, _| ws.palette_open()), "{key}");
+        assert!(
+            !workspace.read_with(cx, |ws, _| ws.right_panel_open()),
+            "{key}"
+        );
+    }
+
+    // The app shortcuts, as ctrl-shift-<letter>, run the app action and send nothing to the shell.
+    focus_terminal(cx);
+    step(cx, &|window, cx| window.press("ctrl-shift-d", cx));
+    assert!(workspace.read_with(cx, |ws, _| ws.right_panel_open()));
+    step(cx, &|window, cx| window.press("ctrl-shift-d", cx));
+    assert!(!workspace.read_with(cx, |ws, _| ws.right_panel_open()));
+    focus_terminal(cx);
+    step(cx, &|window, cx| window.press("ctrl-shift-k", cx));
+    assert!(workspace.read_with(cx, |ws, _| ws.palette_open()));
+    step(cx, &|window, cx| window.press("escape", cx));
+    assert!(!workspace.read_with(cx, |ws, _| ws.palette_open()));
+    focus_terminal(cx);
+    // A marker byte: anything the shortcuts leaked to the PTY would show up before it.
+    step(cx, &|window, cx| window.press("ctrl-r", cx));
+    expected.push("12");
+    assert!(
+        wait_until(cx, |cx| got(cx).len() >= expected.len()),
+        "{:?}",
+        screen(cx, &workspace)
+    );
+    assert_eq!(got(cx), expected, "ctrl-shift chords send nothing");
+    step(cx, &|window, cx| window.press("ctrl-shift-j", cx));
+    assert!(!workspace.read_with(cx, |ws, _| ws.terminal_open()));
+}
+
 /// The end-to-end case behind the bug report: a real interactive bash completes a command on Tab.
 #[gpui_kit::test]
 fn tab_completes_a_command_in_a_real_shell(cx: &mut TestAppContext) {

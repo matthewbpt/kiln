@@ -10,6 +10,7 @@ mod diff_panel;
 mod draft;
 mod environment_dialog;
 mod files;
+mod keymap;
 mod manage;
 mod network;
 mod palette;
@@ -40,6 +41,7 @@ use crate::model::{
 };
 use crate::theme::ActiveTokens as _;
 use environment_dialog::AddEnvironmentDialog;
+pub use keymap::Platform;
 use project_dialog::AddProjectDialog;
 use terminal_dock::ThreadTerminals;
 
@@ -76,65 +78,18 @@ const CLOCK_MIN: std::time::Duration = std::time::Duration::from_millis(200);
 const MIN_SIDEBAR_WIDTH: f32 = 200.;
 const MAX_SIDEBAR_WIDTH: f32 = 480.;
 
-/// `cmd-<key>` on macOS, `ctrl-<key>` elsewhere (`KeyBinding::new` can't
-/// resolve `secondary-` without the OS).
-#[cfg(target_os = "macos")]
-macro_rules! secondary {
-    ($key:literal) => {
-        concat!("cmd-", $key)
-    };
-}
-#[cfg(not(target_os = "macos"))]
-macro_rules! secondary {
-    ($key:literal) => {
-        concat!("ctrl-", $key)
-    };
+/// Registers the app's key bindings for this OS.
+pub fn bind_keys(cx: &mut App) {
+    bind_keys_for(Platform::current(), cx);
 }
 
-/// Registers the app's key bindings.
-pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys([
-        // New thread: choose a project first. Shift-N goes straight to the current project, and
-        // alt-N starts one without a project (T3's `chat.new`, `chat.newLocal`, …).
-        KeyBinding::new(secondary!("n"), NewThread, None),
-        KeyBinding::new(secondary!("shift-o"), NewThread, None),
-        KeyBinding::new(secondary!("shift-n"), NewThreadInCurrentProject, None),
-        KeyBinding::new(secondary!("alt-n"), NewThreadWithoutProject, None),
-        KeyBinding::new(secondary!("k"), ToggleCommandPalette, None),
-        KeyBinding::new(secondary!("j"), ToggleTerminal, None),
-        KeyBinding::new(secondary!("d"), ToggleDiff, None),
-        KeyBinding::new(secondary!("shift-e"), ToggleFiles, None),
-        KeyBinding::new(secondary!("shift-j"), NewTerminal, None),
-        // File tabs. The editor's own find takes ⌘F once it has focus.
-        KeyBinding::new(secondary!("w"), CloseFileTab, Some("Workspace")),
-        KeyBinding::new(secondary!("shift-]"), NextFileTab, Some("Workspace")),
-        KeyBinding::new(secondary!("shift-["), PreviousFileTab, Some("Workspace")),
-        KeyBinding::new(secondary!("f"), FindInFile, Some("Workspace && !Input")),
-        KeyBinding::new(secondary!("q"), Quit, None),
-        KeyBinding::new(secondary!(","), OpenSettings, None),
-        // The palette's search field would otherwise keep the arrow keys for itself.
-        KeyBinding::new("down", PaletteNext, Some("Palette > Input")),
-        KeyBinding::new("up", PalettePrevious, Some("Palette > Input")),
-        KeyBinding::new("escape", CloseOverlay, Some("Palette > Input")),
-        KeyBinding::new("escape", CloseOverlay, Some("Settings > Input")),
-        KeyBinding::new("escape", CloseOverlay, Some("RenameDialog > Input")),
-        KeyBinding::new("escape", CloseOverlay, Some("InlineRename > Input")),
-        KeyBinding::new("escape", CloseOverlay, Some("CustomSnooze > Input")),
-        KeyBinding::new("escape", CloseOverlay, Some("ProjectSettings > Input")),
-        // Arrow keys navigate threads unless a text field has focus (the
-        // field's own bindings win there); cmd/ctrl-alt works everywhere.
-        KeyBinding::new("down", SelectNextThread, Some("Workspace && !Terminal")),
-        KeyBinding::new("up", SelectPreviousThread, Some("Workspace && !Terminal")),
-        KeyBinding::new(secondary!("alt-down"), SelectNextThread, None),
-        KeyBinding::new(secondary!("alt-up"), SelectPreviousThread, None),
-        KeyBinding::new("escape", CloseOverlay, Some("Workspace && !Terminal")),
-        // Tab and ⇧Tab are shell keys (completion, back-tab). The window root binds them to
-        // focus navigation (`gpui_base`'s `Root`, `tab` → `Tab`), and a matching binding is
-        // dispatched before the pane's `on_key_down` ever sees the key, so unbind them under the
-        // terminal (the deeper context wins) and let the pane send them to the PTY.
-        KeyBinding::new("tab", NoAction, Some("Terminal")),
-        KeyBinding::new("shift-tab", NoAction, Some("Terminal")),
-    ]);
+/// Registers the key bindings of `platform` (tests bind the Linux table on a Mac host).
+pub fn bind_keys_for(platform: Platform, cx: &mut App) {
+    let bindings: Vec<KeyBinding> = keymap::bindings(platform)
+        .into_iter()
+        .map(|b| b.into_key_binding(cx))
+        .collect();
+    cx.bind_keys(bindings);
 }
 
 pub struct Workspace {
