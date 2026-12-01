@@ -56,3 +56,48 @@ Status: `todo` / `wip` / `done` (merged to main).
 | GH1   | t3-protocol, t3-domain, t3-store, t3-server, t3-mcp, t3-client, t3-app | Pull request tracking, as T3 does it (spec: `docs/reference/pull-requests.md`): typed `pullRequests` / `linkedPullRequest` / `branchPullRequest` thread fields and `thread.pull-request.{link,unlink,watch,sync}` / `thread.pull-request-link.sync` commands with T3's rules (branch PR kept on the first manual link, stack tombstones, expected-state check on discovery); `thread.pull-request-link-updated` projected in domain, store and client without moving `updatedAt`; server `PullRequestSync` on T3's cadences (active 1 min, quiet 5 min, slow 15 min, final PRs never, failure back-off, per-host rate-limit pause, link reads at once), branch → PR discovery, `gh pr create` from a shell linked as `created`, behind a `SourceControl` seam (`GhCli` reads through `gh`, degrading when it is missing or signed out; `FakeSourceControl` for tests, no network); `pullRequests.invalidate / reportState / linkedThreads / preview`; MCP `link_pull_request(s)`, `unlink_pull_request(s)`, `list_thread_pull_requests`, `watch_pull_request`, `unwatch_pull_request` (definitions captured from a real server) and PR counts on thread list/read; settlement settles on merge (`sidebarAutoSettleOnMerge`) or close and honours `sidebarAutoSettleKeepPullRequests`, with per-project overrides; app: state-coloured badge in sidebar rows (number, `+N`, stack layers), header chip opening the PR, thread menu Pull requests ▸ Open / Unlink. Deferred (see `pull-requests.md` §8): wake reactor for watches, settling threads whose PR is only branch-discovered, `pullRequests.detail`/panel and the other `pull_request_*` tools, link-by-URL dialog, native stack discovery | done |
 | UI12  | t3-app | Tasks stay out of the thread list, as in T3 (spec: `orchestration.md` §1.4a): threads with `lineage.relationshipToParent: "subagent"` (every `delegate_task` child and provider-native subagent), side chats and workflow steps are excluded from the sidebar in every list mode, the Working/Settled/pinned/snoozed groups, keyboard navigation and the palette; a task delegated from a linked environment is hidden only when this client has its parent (T3's `delegatedUnderParent`). Right panel gets a third tab, Changes | Files | Tasks (`PanelView::Tasks`, remembered like the others): Tasks lists the selected thread's delegated tasks and native subagents (title, provider/model, Working / Waiting / Done / Failed / Cancelled, machine, result line), rebuilt from the thread projection's `subagents` rows plus children found by lineage; click opens the child thread in the main view with a ← parent button in its header, nested children list the same way, the sidebar keeps the parent's row lit. Thread header gets a Tasks button with the working count, and the tab shows it too. Deferred: opening `remoteChild` tasks (read through the relay in T3), a Tasks keyboard shortcut and palette entry | done |
 | UI13  | t3-app | Tab and ⇧Tab reach the shell, not window focus navigation: `gpui_base`'s `Root` binds `tab` / `shift-tab` to focus-next / focus-previous, and a matched binding runs before the terminal pane's `on_key_down`, so Tab moved focus out of the terminal and tab completion never worked. `NoAction` bindings for both keys in the `Terminal` key context (deeper than `Root`, so they win) let the pane send `\t` / `ESC [ Z` to the PTY; the composer, dialogs and settings keep their Tab navigation. UI tests: Tab, ⇧Tab, ctrl-r, ctrl-l, alt-b and Escape reach the PTY byte for byte with focus staying in the terminal, and a real bash completes a command name on Tab. Deferred: on Linux the app's `ctrl-` shortcuts (ctrl-j / d / k / n / w …) still outrank the shell's chords while the terminal has focus | done |
+
+## Backlog
+
+Parity gaps found 2026-12-01 by comparing T3's `apps/web/src/components` with ours.
+
+**Now** (each gets a ticket row above when started):
+
+| Id   | Item |
+| ---- | ---- |
+| F1   | Composer attachments: paste and drag images and files into a message (`t3_attachment_*`, image parts) |
+| F2   | Composer: `@` file mentions, `/` slash commands, queueing and steering while a run is going, editing a queued message |
+| F3   | Git actions in the thread header: commit, push, create a pull request; the worktree base-branch picker |
+| F4   | Checkpoints: a diff for each turn, and reverting to an earlier turn |
+| F5   | Desktop notifications when a background thread finishes or needs approval or an answer |
+| F6   | Issue tracking: link GitHub issues to threads, with a chip and a hover card (`link_issue` etc.) |
+
+**Next:**
+
+| Id   | Item |
+| ---- | ---- |
+| F7   | Usage and limits display |
+| F8   | Tasks tab: open tasks running on linked machines (relay read); native subagents that have no child thread |
+| F9   | Full-text thread search with highlighted matches |
+| F10  | Scheduled tasks UI |
+| F11  | File viewer: show images (needs binary `readFile`); open file paths from transcript tool output |
+
+**Later:**
+
+- Pull requests:
+  - watches that wake the agent;
+  - CI and review MCP tools (`ci_logs`, `ci_rerun`, reviews);
+  - a dialog to link a pull request by URL;
+  - auto-settling threads whose pull request was found only from the branch;
+  - providers other than GitHub.
+- Side chats and workflow steps: views for them (they are already hidden from the list).
+- Port forwarding and a web preview pane.
+- Hover cards for thread and pull-request chips; saved sidebar views; dragging to reorder.
+- Custom keybindings from a config file.
+- Layout fixes:
+  - the header Tasks button is clipped when the right panel is open;
+  - Settings may clip on Linux;
+  - the pin icon is a star.
+- Save drafts and the new-thread machine/workspace choice across restarts.
+- Peer links: `peerLinks.answerRequest` and the `environment_link` card.
+- Auth scope checks for `projects.mutate` scripts and logout.
