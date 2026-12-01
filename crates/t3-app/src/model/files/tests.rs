@@ -163,7 +163,6 @@ fn revealing_a_file_opens_the_folders_above_it() {
         names(&tree),
         ["crates", "  app", "    src", "      main.rs", "  other"]
     );
-    assert_eq!(tree.row_index("crates/app/src/main.rs"), Some(3));
     // A second reveal of something already loaded lists nothing.
     assert!(tree.reveal("crates/app/src/main.rs").is_empty());
 }
@@ -192,6 +191,21 @@ fn a_refresh_lists_the_open_folders_and_forgets_the_ones_that_vanished() {
     // If it comes back it starts closed and unlisted.
     tree.apply("", Ok(vec![dir("a"), dir("b")]));
     assert_eq!(names(&tree)[0], "a");
+    assert_eq!(tree.toggle("a"), vec!["a".to_string()]);
+}
+
+#[test]
+fn a_late_listing_for_a_folder_that_is_gone_is_dropped() {
+    let mut tree = FileTree::default();
+    tree.open_root();
+    tree.apply("", Ok(vec![dir("a")]));
+    tree.toggle("a");
+    tree.apply("", Ok(vec![leaf("b.rs")]));
+    // The answer for `a` was still on its way when the folder vanished.
+    tree.apply("a", Ok(vec![leaf("a/x.rs")]));
+    assert_eq!(names(&tree), ["b.rs"]);
+    // If it returns it is listed afresh.
+    tree.apply("", Ok(vec![dir("a")]));
     assert_eq!(tree.toggle("a"), vec!["a".to_string()]);
 }
 
@@ -251,6 +265,20 @@ fn a_file_is_read_again_whenever_its_tab_comes_up() {
             .is_empty()
     );
     assert_eq!(files.active_tab(&t), TabId::File(a));
+}
+
+#[test]
+fn a_file_stays_loading_until_every_read_of_it_has_answered() {
+    let mut files = FilesState::default();
+    let t = tid("t1");
+    let a = file("/w", "a.rs");
+    files.open_file(&t, a.clone());
+    files.activate(&t, &TabId::Chat);
+    files.activate(&t, &TabId::File(a.clone()));
+    files.apply_read(&a, Ok(text("one")));
+    assert!(files.doc(&a).unwrap().loading, "a second read is under way");
+    files.apply_read(&a, Ok(text("one")));
+    assert!(!files.doc(&a).unwrap().loading);
 }
 
 #[test]
@@ -647,6 +675,8 @@ fn relative_links_resolve_against_the_file_they_are_in() {
     assert_eq!(link("a.md", "//cdn.example.com/x"), None);
     assert_eq!(link("a.md", ""), None);
     assert_eq!(link("a.md", "docs/"), Some("docs".into()));
+    assert_eq!(link("a.md", "my%20file.md").as_deref(), Some("my file.md"));
+    assert_eq!(link("a.md", "100%.md").as_deref(), Some("100%.md"));
 }
 
 #[test]

@@ -2196,7 +2196,7 @@ mod files {
             window.click("tree-row-README.md", cx);
             window.render_frame(cx);
             assert!(window.try_find("file-tabs").is_some());
-            assert!(window.try_find("file-tab-chat").is_some());
+            assert!(window.try_find("chat-tab").is_some());
             assert!(window.try_find("file-tab-README.md").is_some());
             assert!(window.try_find("file-loading").is_some());
         })
@@ -2328,7 +2328,7 @@ mod files {
             window.press("secondary-w", cx);
             window.render_frame(cx);
             assert_eq!(open(cx), 2);
-            window.click("file-tab-chat", cx);
+            window.click("chat-tab", cx);
             window.render_frame(cx);
             window.press("secondary-w", cx);
             assert_eq!(open(cx), 2);

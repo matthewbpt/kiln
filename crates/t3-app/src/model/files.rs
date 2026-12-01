@@ -195,6 +195,13 @@ impl FileTree {
 
     /// A folder's listing arrived (or failed). Folders that are gone from it are forgotten.
     pub fn apply(&mut self, dir: &str, result: Result<Vec<FileEntry>, String>) {
+        // A late answer for a folder its parent no longer lists would bring it back from the dead.
+        if !dir.is_empty()
+            && let Some(DirState::Loaded(siblings)) = self.dirs.get(parent_of(dir))
+            && !siblings.iter().any(|e| e.path == dir)
+        {
+            return;
+        }
         let mut entries = match result {
             Ok(entries) => entries,
             Err(message) => {
@@ -282,13 +289,6 @@ impl FileTree {
             }
         }
     }
-
-    /// Where the entry at `path` is among the visible rows.
-    pub fn row_index(&self, path: &str) -> Option<usize> {
-        self.rows()
-            .iter()
-            .position(|r| r.path == path && !matches!(r.kind, RowKind::Loading | RowKind::Empty))
-    }
 }
 
 // ---- file contents ----------------------------------------------------------------------------
@@ -314,13 +314,16 @@ pub struct FileDoc {
     pub error: Option<String>,
     /// A read is in flight. The previous body, if any, stays up meanwhile.
     pub loading: bool,
+    /// How many reads are in flight (the file is read again while an older read is under way).
+    pending: u32,
     /// Changes whenever the shown body or error does, so a view knows when to refill.
     pub revision: u64,
 }
 
 impl FileDoc {
     fn finish(&mut self, result: Result<FileBody, String>) {
-        self.loading = false;
+        self.pending = self.pending.saturating_sub(1);
+        self.loading = self.pending > 0;
         match result {
             Ok(body) => {
                 if self.body.as_ref() != Some(&body) || self.error.is_some() {
@@ -391,7 +394,6 @@ pub fn language_of(path: &str) -> Option<String> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IconKind {
     Folder,
-    FolderOpen,
     Markdown,
     Image,
     Config,
@@ -440,6 +442,27 @@ pub fn format_bytes(bytes: u64) -> String {
     format!("{value:.1} {}", UNITS[unit])
 }
 
+/// `my%20file.md` → `my file.md` (anything that is not a valid escape stays as it is).
+fn decode_percent(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2]))
+        {
+            out.push((h * 16 + l) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// What a markdown link inside `from` points at: a path relative to the workspace root, or `None`
 /// for web links, anchors and anything that leaves the workspace.
 pub fn resolve_link(from: &str, href: &str) -> Option<String> {
@@ -456,7 +479,8 @@ pub fn resolve_link(from: &str, href: &str) -> Option<String> {
     {
         return None;
     }
-    let target = href.split(['#', '?']).next().unwrap_or("");
+    let target = decode_percent(href.split(['#', '?']).next().unwrap_or(""));
+    let target = target.as_str();
     if target.is_empty() {
         return None;
     }
@@ -634,6 +658,7 @@ impl FilesState {
     /// Reads `file` again (starting its record if it has none).
     fn read(&mut self, file: &FileRef) -> Vec<Command> {
         let doc = self.docs.entry(file.clone()).or_default();
+        doc.pending += 1;
         doc.loading = true;
         vec![read_command(file)]
     }

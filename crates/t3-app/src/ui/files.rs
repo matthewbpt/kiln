@@ -110,6 +110,8 @@ impl Workspace {
     fn close_other_file_tabs(&mut self, keep: &FileRef, cx: &mut Context<Self>) {
         if let Some(thread) = self.state.selected().cloned() {
             self.state.files_mut().close_others(&thread, keep);
+            let commands = self.state.files_mut().reload_active(&thread);
+            self.run(commands);
             cx.notify();
         }
     }
@@ -443,6 +445,10 @@ impl Workspace {
 
     /// The tab bar: the chat first, then a tab per open file. `None` while no file is open.
     pub(super) fn render_file_tabs(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        // Viewers of files that are no longer open go, whatever is on screen.
+        let files = self.state.files();
+        self.file_viewers
+            .retain(|file, _| files.doc(file).is_some());
         let tabs = self.state.file_tabs();
         if tabs.is_empty() {
             return None;
@@ -468,7 +474,7 @@ impl Workspace {
     fn file_tab(&self, tab: &TabInfo, tokens: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let (key, icon, file) = match &tab.id {
             TabId::Chat => (
-                "chat".to_owned(),
+                String::new(),
                 Icon::new(IconName::SquareTerminal).xsmall(),
                 None,
             ),
@@ -481,7 +487,10 @@ impl Workspace {
         let id = tab.id.clone();
         let active = tab.active;
         let element = div()
-            .id(SharedString::from(format!("file-tab-{key}")))
+            .id(match &tab.id {
+                TabId::Chat => SharedString::from("chat-tab"),
+                TabId::File(_) => SharedString::from(format!("file-tab-{key}")),
+            })
             .test_support()
             .group("file-tab")
             .flex()
@@ -816,7 +825,7 @@ impl Workspace {
                 .child(
                     div().w_full().max_w(px(820.)).h_full().px_6().py_4().child(
                         TextView::markdown(
-                            SharedString::from(format!("preview-{}", file.path)),
+                            SharedString::from(format!("preview-{}-{}", file.root.cwd, file.path)),
                             viewer.text.clone(),
                         )
                         .selectable(true)
@@ -954,7 +963,7 @@ fn tree_row(
 fn file_icon(kind: IconKind, open: bool, tokens: &Tokens) -> (Icon, Hsla) {
     let muted = tokens.sidebar_muted_foreground;
     let (icon, color): (Icon, Hsla) = match kind {
-        IconKind::Folder | IconKind::FolderOpen => (
+        IconKind::Folder => (
             Icon::new(if open {
                 IconName::FolderOpen
             } else {
