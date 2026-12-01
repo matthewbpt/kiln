@@ -13,6 +13,7 @@ mod files;
 mod keymap;
 mod manage;
 mod network;
+mod notifications;
 mod palette;
 mod project_dialog;
 mod project_settings;
@@ -39,6 +40,7 @@ use crate::model::{
     AppState, Command, Confirmation, DraftTarget, ProjectId, RequestId, ThreadId, TranscriptChange,
     Update,
 };
+use crate::notify::{Delivery, NullDelivery};
 use crate::theme::ActiveTokens as _;
 use environment_dialog::AddEnvironmentDialog;
 pub use keymap::Platform;
@@ -147,6 +149,13 @@ pub struct Workspace {
     launched: bool,
     /// The selection the backend was last told about.
     backend_selection: Option<ThreadId>,
+    /// How desktop notifications and alert sounds reach the user.
+    delivery: Rc<dyn Delivery>,
+    /// Whether the window is the one in front (notifications for what you can see are skipped).
+    window_active: bool,
+    /// Where a clicked notification reports its thread (it may be clicked from any thread).
+    notification_clicks: async_channel::Sender<ThreadId>,
+    _notification_clicks: Task<()>,
     _updates: Task<()>,
     /// Wakes the sidebar when a snooze ends or a thread's time in Working runs out.
     _clock: Task<()>,
@@ -165,6 +174,7 @@ impl Workspace {
             cx.subscribe_in(&composer, window, Self::on_composer_event),
             // Coming back to the window reads what finished while it was in the background.
             cx.observe_window_activation(window, |this, window, cx| {
+                this.window_active = window.is_window_active();
                 this.flush_visits(window, false);
                 cx.notify();
             }),
@@ -191,6 +201,7 @@ impl Workspace {
                     if std::mem::take(&mut this.launched) {
                         this.draft_launched(window, cx);
                     }
+                    this.process_notifications(Utc::now());
                     this.flush_visits(window, false);
                     cx.notify();
                 });
@@ -206,6 +217,8 @@ impl Workspace {
                 let wait = this.update(cx, |this, cx| {
                     let now = Utc::now();
                     this.state.tick(now);
+                    // A wake completion's grace may have run out.
+                    this.process_notifications(now);
                     cx.notify();
                     this.state.next_wake(now).map_or(CLOCK_MAX, |at| {
                         (at - now)
@@ -218,6 +231,18 @@ impl Workspace {
                     break;
                 };
                 cx.background_executor().timer(wait).await;
+            }
+        });
+
+        let (notification_clicks, clicked) = async_channel::unbounded::<ThreadId>();
+        let clicks = cx.spawn_in(window, async move |this, cx| {
+            while let Ok(thread) = clicked.recv().await {
+                let handled = this.update_in(cx, |this, window, cx| {
+                    this.open_from_notification(&thread, window, cx)
+                });
+                if handled.is_err() {
+                    break;
+                }
             }
         });
 
@@ -267,6 +292,10 @@ impl Workspace {
             opened_projects: Vec::new(),
             launched: false,
             backend_selection: None,
+            delivery: Rc::new(NullDelivery),
+            window_active: window.is_window_active(),
+            notification_clicks,
+            _notification_clicks: clicks,
             _updates: updates,
             _clock: clock,
             _subscriptions: subscriptions,
@@ -404,6 +433,10 @@ impl Workspace {
     fn selection_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_backend_selection();
         self.flush_visits(window, true);
+        // Opening a thread answers its toasts.
+        if let Some(thread) = self.state.selected().cloned() {
+            self.state.close_toasts_of(&thread);
+        }
         if self.state.selected() != self.list_thread.as_ref() {
             self.sync_transcript_list();
             let draft = self.state.draft().to_string();
@@ -723,6 +756,9 @@ impl Render for Workspace {
             })
             .when(self.confirm.is_some(), |d| {
                 d.child(self.render_confirm(window, cx))
+            })
+            .when(!self.state.toasts().is_empty(), |d| {
+                d.child(self.render_toasts(cx))
             })
     }
 }

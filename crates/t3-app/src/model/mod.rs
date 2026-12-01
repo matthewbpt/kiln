@@ -14,6 +14,7 @@ pub mod files;
 pub mod links;
 pub mod manage;
 pub mod network;
+pub mod notifications;
 pub mod palette;
 pub mod prefs;
 pub mod projects;
@@ -46,6 +47,7 @@ pub use files::{
 pub use links::{LinkAccess, LinkStatus, LinkedEnvironment};
 pub use manage::{Confirmation, ConfirmedAction};
 pub use network::{CreatedPairing, NetworkAccess};
+pub use notifications::{Alert, NotificationMode, NotificationSettings};
 pub use prefs::{Confirmations, Preferences, SidebarListMode, ThemePreference};
 pub use projects::AddProject;
 pub use pull_requests::{
@@ -488,6 +490,10 @@ pub struct AppState {
     working_holds: HashMap<ThreadId, sidebar::WorkingHold>,
     /// Which thread actions ask first.
     confirmations: Confirmations,
+    /// Which alerts are watched for and how they are shown (see [`notifications`]).
+    notification_settings: notifications::NotificationSettings,
+    watcher: notifications::Watcher,
+    toasts: notifications::Toasts,
     /// The thread whose opening the server has been told about.
     visit_opened: Option<ThreadId>,
     expanded_items: HashSet<ItemId>,

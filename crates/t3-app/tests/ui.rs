@@ -2938,3 +2938,198 @@ fn the_diff_shortcut_opens_changes_even_after_the_panel_was_left_on_tasks(cx: &m
             .any(|c| matches!(c, Command::LoadDiff { .. }))
     );
 }
+
+// ---- desktop notifications ------------------------------------------------------------------
+
+/// The demo's running thread `t-flaky`, as it is after `change`.
+fn flaky_after(change: impl FnOnce(&mut t3_app::model::ThreadShell)) -> Update {
+    let mut shell = demo_snapshot(Utc::now())
+        .threads
+        .into_iter()
+        .find(|t| t.id == ThreadId::new("t-flaky"))
+        .unwrap();
+    shell.activity.latest_run_id = Some("run-1".into());
+    change(&mut shell);
+    Update::ThreadUpserted(shell)
+}
+
+fn finished(shell: &mut t3_app::model::ThreadShell) {
+    shell.session = Some(t3_app::model::SessionStatus::Ready);
+    shell.activity.latest_run_ok = true;
+    shell.activity.run_completed_at = Some(
+        chrono::DateTime::parse_from_rfc3339("2026-01-01T10:00:00Z")
+            .unwrap()
+            .to_utc(),
+    );
+}
+
+#[gpui_kit::test]
+fn a_finished_background_thread_notifies_and_clicking_the_notification_opens_it(
+    cx: &mut TestAppContext,
+) {
+    use t3_app::model::{NotificationMode, NotificationSettings};
+    use t3_app::notify::{Desktop, FakeDelivery};
+    let (window, workspace, _, _, pushed) = open_with_hooks(cx);
+    let delivery = FakeDelivery::new();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        workspace.update(cx, |ws, cx| {
+            ws.set_notification_delivery(delivery.clone());
+            ws.set_notification_settings(
+                NotificationSettings {
+                    mode: NotificationMode::NotificationsAndSound,
+                    in_app: false,
+                },
+                cx,
+            );
+        });
+    })
+    .unwrap();
+    let tx = pushed.borrow().clone().unwrap();
+
+    // Still running with a changed title: nothing to say.
+    tx.try_send(flaky_after(|s| s.title = "Fix the flaky test".into()))
+        .unwrap();
+    cx.run_until_parked();
+    assert!(delivery.shown().is_empty() && delivery.played().is_empty());
+
+    tx.try_send(flaky_after(|s| {
+        s.title = "Fix the flaky test".into();
+        finished(s);
+    }))
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        delivery.shown(),
+        [Desktop {
+            title: "Thread completed".into(),
+            body: "Fix the flaky test".into()
+        }]
+    );
+    assert_eq!(
+        delivery.played(),
+        [t3_app::model::notifications::Sound::Completion]
+    );
+
+    // The same thread again is not news.
+    tx.try_send(flaky_after(finished)).unwrap();
+    cx.run_until_parked();
+    assert_eq!(delivery.shown().len(), 1);
+
+    // Clicking the notification opens the thread.
+    cx.update(|cx| {
+        assert_eq!(
+            workspace.read(cx).state().selected(),
+            Some(&ThreadId::new("t-sidebar"))
+        );
+    });
+    delivery.click(0);
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert_eq!(
+            workspace.read(cx).state().selected(),
+            Some(&ThreadId::new("t-flaky"))
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn nothing_notifies_while_the_modes_are_off(cx: &mut TestAppContext) {
+    use t3_app::notify::FakeDelivery;
+    let (window, workspace, _, _, pushed) = open_with_hooks(cx);
+    let delivery = FakeDelivery::new();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        workspace.update(cx, |ws, _| ws.set_notification_delivery(delivery.clone()));
+    })
+    .unwrap();
+    let tx = pushed.borrow().clone().unwrap();
+    tx.try_send(flaky_after(|_| {})).unwrap();
+    tx.try_send(flaky_after(finished)).unwrap();
+    cx.run_until_parked();
+    assert!(delivery.shown().is_empty() && delivery.played().is_empty());
+}
+
+#[gpui_kit::test]
+fn a_window_in_front_shows_a_toast_for_another_thread_and_opening_it_closes_the_toast(
+    cx: &mut TestAppContext,
+) {
+    use t3_app::model::{NotificationMode, NotificationSettings, PendingRequest};
+    use t3_app::notify::FakeDelivery;
+    let (window, workspace, _, _, pushed) = open_with_hooks(cx);
+    let delivery = FakeDelivery::new();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        workspace.update(cx, |ws, cx| {
+            ws.set_notification_delivery(delivery.clone());
+            ws.set_window_active(true);
+            ws.set_notification_settings(
+                NotificationSettings {
+                    mode: NotificationMode::Notifications,
+                    in_app: true,
+                },
+                cx,
+            );
+        });
+    })
+    .unwrap();
+    let tx = pushed.borrow().clone().unwrap();
+    tx.try_send(flaky_after(|s| {
+        s.activity.pending_request = Some(PendingRequest {
+            is_question: true,
+            created_at: Utc::now(),
+        });
+        s.activity.pending_request_id = Some("req-1".into());
+    }))
+    .unwrap();
+    cx.run_until_parked();
+    // In front: a toast, not a system notification.
+    assert!(delivery.shown().is_empty());
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let toasts = workspace.read(cx).state().toasts().to_vec();
+        assert_eq!(toasts.len(), 1);
+        assert_eq!(toasts[0].alert.body, "Fix flaky checkpoint test");
+        assert!(window.try_find("toast-1").is_some());
+        window.click("toast-open-1", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            workspace.read(cx).state().selected(),
+            Some(&ThreadId::new("t-flaky"))
+        );
+        assert!(workspace.read(cx).state().toasts().is_empty());
+        assert!(window.try_find("toast-1").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn settings_choose_the_notification_mode_and_the_in_app_toggle_and_keep_them(
+    cx: &mut TestAppContext,
+) {
+    use t3_app::model::{NotificationMode, Preferences};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ui-preferences.json");
+    let (window, workspace, _, _, _) = open_sized(cx, size(px(1200.), px(2600.)));
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        workspace.update(cx, |ws, cx| {
+            ws.set_preferences_file(path.clone(), window, cx)
+        });
+        window.click("open-settings", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("settings-notifications").is_some());
+        // Off until chosen, as in T3.
+        assert!(!workspace.read(cx).state().notification_settings().enabled());
+        window.click("notify-mode-notifications-and-sound", cx);
+        window.click("notify-in-app-switch", cx);
+        window.render_frame(cx);
+        let settings = workspace.read(cx).state().notification_settings();
+        assert_eq!(settings.mode, NotificationMode::NotificationsAndSound);
+        assert!(settings.in_app);
+    })
+    .unwrap();
+    let saved = Preferences::load(&path).notifications;
+    assert_eq!(saved.mode, NotificationMode::NotificationsAndSound);
+    assert!(saved.in_app);
+}

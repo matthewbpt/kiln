@@ -342,6 +342,23 @@ pub struct ThreadActivity {
     pub plan_ready: bool,
     /// A run is going (preparing, starting, running or waiting), as the server counts it.
     pub run_active: bool,
+    /// What desktop notifications key on (T3's `ThreadNotificationCoordinator`):
+    /// the id of the thread's oldest open request, so a new request is told from the same one.
+    pub pending_request_id: Option<String>,
+    /// The thread's latest run, so a failure is told from an earlier one.
+    pub latest_run_id: Option<String>,
+    /// The latest run completed (not failed, stopped or rolled back; an idle thread is waiting).
+    pub latest_run_ok: bool,
+    /// The user asked the latest run to stop: its ending is not worth a notification.
+    pub stop_requested: bool,
+    /// The latest run answers a background-work wake (a monitor line), not the user.
+    pub background_wake: bool,
+    /// Background work (an awaited task, a subagent) keeps the thread from being done.
+    pub background_hold: bool,
+    /// A monitor still runs behind a wake run, so that run's completion is not final.
+    pub monitor_holds_wake: bool,
+    /// The failure is a provider usage limit.
+    pub usage_limited: bool,
 }
 
 /// A request the agent is waiting on.

@@ -50,6 +50,9 @@ impl Workspace {
         self.state.set_default_model(prefs.default_model);
         self.state.set_list_mode(prefs.sidebar_mode);
         self.state.set_confirmations(prefs.confirmations);
+        self.state.set_notification_settings(prefs.notifications);
+        // Watching starts from how the threads stand at launch.
+        self.process_notifications(chrono::Utc::now());
         self.state.restore_last_models(
             prefs
                 .last_models
@@ -69,6 +72,7 @@ impl Workspace {
             theme: theme::preference(cx),
             sidebar_mode: self.state.list_mode(),
             confirmations: self.state.confirmations(),
+            notifications: self.state.notification_settings(),
             default_model: self.state.default_model().cloned(),
             last_models: self
                 .state
@@ -617,6 +621,7 @@ impl Workspace {
                         .child(links)
                         .children(link_form),
                 )
+                .child(self.render_notification_settings(cx))
                 .child(self.render_confirmation_settings(cx))
                 .child(self.render_archived_threads(cx));
 
