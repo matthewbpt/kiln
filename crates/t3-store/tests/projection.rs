@@ -264,15 +264,27 @@ fn a_link_update_changes_the_stored_pull_request_without_moving_the_thread() {
         watch: None,
         ended_watch: None,
     };
-    let NewEvent::Thread(created) = &mut events[0] else {
+    // Every event that carries the whole thread would otherwise replace its links again.
+    for event in &mut events {
+        let NewEvent::Thread(event) = event else {
+            continue;
+        };
+        match &mut event.body {
+            EventBody::ThreadCreated(thread) => {
+                thread.pull_requests = Some(vec![link(PullRequestState::Open, "Before")]);
+            }
+            EventBody::ThreadChanged(_, thread) => {
+                thread.pull_requests = Some(vec![link(PullRequestState::Open, "Before")]);
+            }
+            _ => {}
+        }
+    }
+    let NewEvent::Thread(created) = &events[0] else {
         unreachable!()
     };
-    let EventBody::ThreadCreated(thread) = &mut created.body else {
-        unreachable!()
-    };
-    thread.pull_requests = Some(vec![link(PullRequestState::Open, "Before")]);
     let thread_id = created.thread_id.clone();
-    let mut update = created.clone();
+    let created = created.clone();
+    let mut update = created;
     update.id = "event:link-updated".into();
     update.body =
         EventBody::ThreadPullRequestLinkUpdated(Box::new(link(PullRequestState::Merged, "After")));
@@ -285,7 +297,8 @@ fn a_link_update_changes_the_stored_pull_request_without_moving_the_thread() {
         .unwrap();
 
     let stored = t.store.thread_projection(&thread_id).unwrap().unwrap();
-    let shell = t.store.shell_snapshot().unwrap().threads.remove(0);
+    let snapshot = t.store.shell_snapshot().unwrap();
+    let shell = snapshot.threads[0].clone();
     for links in [
         stored.thread.pull_requests.clone().unwrap(),
         shell.pull_requests.clone().unwrap(),
