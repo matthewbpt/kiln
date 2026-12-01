@@ -128,6 +128,12 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(secondary!("alt-down"), SelectNextThread, None),
         KeyBinding::new(secondary!("alt-up"), SelectPreviousThread, None),
         KeyBinding::new("escape", CloseOverlay, Some("Workspace && !Terminal")),
+        // Tab and ⇧Tab are shell keys (completion, back-tab). The window root binds them to
+        // focus navigation (`gpui_base`'s `Root`, `tab` → `Tab`), and a matching binding is
+        // dispatched before the pane's `on_key_down` ever sees the key, so unbind them under the
+        // terminal (the deeper context wins) and let the pane send them to the PTY.
+        KeyBinding::new("tab", NoAction, Some("Terminal")),
+        KeyBinding::new("shift-tab", NoAction, Some("Terminal")),
     ]);
 }
 

@@ -295,6 +295,138 @@ fn the_terminal_drawer_toggles_runs_a_shell_and_takes_typed_input(cx: &mut TestA
     assert!(screen(cx, &workspace).contains("abc"));
 }
 
+/// Tab is a shell key (completion), not window focus navigation: with the terminal focused it
+/// reaches the PTY as `\t` (⇧Tab as `ESC [ Z`) and focus stays in the terminal. The same goes for
+/// the other keys an app-level binding could swallow (Escape, ctrl/alt chords).
+#[gpui_kit::test]
+fn tab_and_shift_tab_reach_the_shell_and_keep_focus_in_the_terminal(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (window, workspace, _) = open(cx);
+    let step = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+        cx.update_window(window.into(), |_, window, cx| f(window, cx))
+            .unwrap();
+    };
+    // A raw tty; the shell prints the hex of every byte it receives, one `got:` line per byte.
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        workspace.update(cx, |ws, _| {
+            ws.set_terminal_command(
+                "sh",
+                vec![
+                    "-c".into(),
+                    "stty raw -echo; echo ready; \
+                     while true; do echo got:$(dd bs=1 count=1 2>/dev/null | od -An -tx1); done"
+                        .into(),
+                ],
+            );
+        });
+        window.press("secondary-j", cx);
+        window.render_frame(cx);
+    });
+    assert!(
+        wait_until(cx, |cx| screen(cx, &workspace).contains("ready")),
+        "{:?}",
+        screen(cx, &workspace)
+    );
+    let focused = |cx: &mut TestAppContext| {
+        cx.update_window(window.into(), |_, window, cx| {
+            let pane = workspace.read(cx).active_terminal().unwrap();
+            pane.read(cx).focus_handle().is_focused(window)
+        })
+        .unwrap()
+    };
+    step(cx, &|window, cx| {
+        let pane = workspace.read(cx).active_terminal().unwrap();
+        let handle = pane.read(cx).focus_handle().clone();
+        handle.focus(window, cx);
+        window.render_frame(cx);
+    });
+    assert!(focused(cx), "the terminal starts focused");
+
+    let mut expected: Vec<&str> = Vec::new();
+    for (key, bytes) in [
+        ("tab", &["09"][..]),
+        ("shift-tab", &["1b", "5b", "5a"]),
+        ("ctrl-r", &["12"]),
+        ("ctrl-l", &["0c"]),
+        ("alt-b", &["1b", "62"]),
+        ("escape", &["1b"]),
+    ] {
+        step(cx, &|window, cx| {
+            window.press(key, cx);
+            window.render_frame(cx);
+        });
+        expected.extend(bytes.iter().copied());
+        let got = |cx: &mut TestAppContext| -> Vec<String> {
+            screen(cx, &workspace)
+                .lines()
+                .filter_map(|l| l.split_once("got:").map(|(_, b)| b.trim().to_string()))
+                .collect()
+        };
+        assert!(
+            wait_until(cx, |cx| got(cx).len() >= expected.len()),
+            "{key} should reach the shell as {bytes:?}: {:?}",
+            screen(cx, &workspace)
+        );
+        assert_eq!(got(cx), expected, "{key} bytes");
+        assert!(focused(cx), "{key} must leave focus in the terminal");
+    }
+}
+
+/// The end-to-end case behind the bug report: a real interactive bash completes a command on Tab.
+#[gpui_kit::test]
+fn tab_completes_a_command_in_a_real_shell(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+    cx.executor().allow_parking();
+    let bin = tempfile::tempdir().unwrap();
+    let tool = bin.path().join("t3rzzqx-complete-me");
+    std::fs::write(&tool, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        bin.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let (window, workspace, _) = open(cx);
+    let step = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+        cx.update_window(window.into(), |_, window, cx| f(window, cx))
+            .unwrap();
+    };
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        workspace.update(cx, |ws, _| {
+            ws.set_terminal_command(
+                "env",
+                vec![
+                    format!("PATH={path}"),
+                    "PS1=$ ".into(),
+                    "bash".into(),
+                    "--norc".into(),
+                    "--noprofile".into(),
+                    "-i".into(),
+                ],
+            );
+        });
+        window.press("secondary-j", cx);
+        window.render_frame(cx);
+    });
+    assert!(
+        wait_until(cx, |cx| screen(cx, &workspace).contains("$")),
+        "the shell prompts: {:?}",
+        screen(cx, &workspace)
+    );
+    step(cx, &|window, cx| {
+        window.input("t3rzz", cx);
+        window.press("tab", cx);
+    });
+    assert!(
+        wait_until(cx, |cx| screen(cx, &workspace)
+            .contains("t3rzzqx-complete-me")),
+        "Tab completes the command name: {:?}",
+        screen(cx, &workspace)
+    );
+}
+
 #[gpui_kit::test]
 fn a_shell_that_exits_cleanly_closes_its_tab_and_the_drawer(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
