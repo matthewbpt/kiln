@@ -1,8 +1,10 @@
 //! Left sidebar: the thread list in one of three layouts (merged, by machine, by project), with
-//! the Working and Settled shelves under it. What goes where is [`crate::model::sidebar`].
+//! the pinned threads above it and the Working, Snoozed and Settled shelves under it. What goes
+//! where is [`crate::model::sidebar`].
 
 use chrono::{DateTime, Utc};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _};
 use gpui_kit::component::{Icon, IconName, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -12,7 +14,7 @@ use super::manage::{ProjectMenu, project_group_menu, thread_menu};
 use super::{NewThread, NewThreadInCurrentProject, Workspace};
 use crate::model::{
     ConnectionState, EnvironmentId, EnvironmentKind, GroupKey, SidebarGroup, SidebarListMode,
-    SidebarRow, SidebarShelf, ThreadId,
+    SidebarRow, SidebarShelf, ThreadId, snooze,
 };
 use crate::theme::{ActiveTokens as _, Tokens};
 
@@ -26,10 +28,13 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Opens the Working and Settled shelves (they start closed).
+    /// Opens the Working, Snoozed and Settled shelves (they start closed).
     pub fn open_shelves(&mut self, cx: &mut Context<Self>) {
         if !self.state.working_expanded() {
             self.state.toggle_working_expanded();
+        }
+        if !self.state.snoozed_expanded() {
+            self.state.toggle_snoozed_expanded();
         }
         if !self.state.settled_expanded() {
             self.state.toggle_settled_expanded();
@@ -40,7 +45,9 @@ impl Workspace {
     pub(super) fn render_sidebar(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Div {
         let tokens = *cx.tokens();
         let selected = self.state.selected().cloned();
-        let sidebar = self.state.sidebar_list();
+        let now = Utc::now();
+        self.state.tick(now);
+        let sidebar = self.state.sidebar_list_at(now);
         let mode = sidebar.mode;
         let mut list = div()
             .id("sidebar-scroll")
@@ -76,6 +83,28 @@ impl Workspace {
             }
         }
 
+        if !sidebar.pinned.is_empty() {
+            list = list.child(
+                div()
+                    .id("pinned-header")
+                    .test_support()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .px_2()
+                    .pt_3()
+                    .pb_1()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(tokens.sidebar_muted_foreground)
+                    .child(Icon::new(IconName::Star).xsmall())
+                    .child("Pinned"),
+            );
+            for row in &sidebar.pinned {
+                list = list.child(self.thread_row(row, selected.as_ref(), false, now, &tokens, cx));
+            }
+        }
+
         for group in &sidebar.groups {
             match &group.key {
                 GroupKey::All => {}
@@ -86,7 +115,8 @@ impl Workspace {
             }
             let indent = group.key != GroupKey::All;
             for row in &group.rows {
-                list = list.child(self.thread_row(row, selected.as_ref(), indent, &tokens, cx));
+                list =
+                    list.child(self.thread_row(row, selected.as_ref(), indent, now, &tokens, cx));
             }
             if indent && !group.collapsed && group.rows.is_empty() {
                 list = list.child(
@@ -172,6 +202,16 @@ impl Workspace {
                 "Working",
                 &sidebar.working,
                 selected.as_ref(),
+                now,
+                &tokens,
+                cx,
+            ))
+            .child(self.shelf(
+                "snoozed",
+                "Snoozed",
+                &sidebar.snoozed,
+                selected.as_ref(),
+                now,
                 &tokens,
                 cx,
             ))
@@ -180,6 +220,7 @@ impl Workspace {
                 "Settled",
                 &sidebar.settled,
                 selected.as_ref(),
+                now,
                 &tokens,
                 cx,
             ));
@@ -587,6 +628,13 @@ impl Workspace {
                     .font_weight(FontWeight::MEDIUM)
                     .child(group.label.clone()),
             )
+            .when(group.pinned, |d| {
+                d.child(
+                    Icon::new(IconName::Star)
+                        .xsmall()
+                        .text_color(tokens.sidebar_muted_foreground),
+                )
+            })
             .when(group.collapsed && group.thread_count > 0, |d| {
                 d.child(
                     div()
@@ -648,12 +696,14 @@ impl Workspace {
 
     /// The Working or Settled shelf: a header with the count, and the rows when open (or the
     /// open thread alone, so it stays in sight).
+    #[allow(clippy::too_many_arguments)]
     fn shelf(
         &self,
         id: &'static str,
         title: &'static str,
         shelf: &SidebarShelf<'_>,
         selected: Option<&ThreadId>,
+        now: DateTime<Utc>,
         tokens: &Tokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -679,10 +729,10 @@ impl Workspace {
                     .text_color(tokens.sidebar_muted_foreground)
                     .hover(|s| s.bg(tokens.sidebar_row_hover))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if id == "working" {
-                            this.state.toggle_working_expanded();
-                        } else {
-                            this.state.toggle_settled_expanded();
+                        match id {
+                            "working" => this.state.toggle_working_expanded(),
+                            "snoozed" => this.state.toggle_snoozed_expanded(),
+                            _ => this.state.toggle_settled_expanded(),
                         }
                         cx.notify();
                     }))
@@ -710,7 +760,7 @@ impl Workspace {
                             shelf
                                 .rows
                                 .iter()
-                                .map(|row| self.thread_row(row, selected, false, tokens, cx)),
+                                .map(|row| self.thread_row(row, selected, false, now, tokens, cx)),
                         ),
                 )
             })
@@ -723,11 +773,22 @@ impl Workspace {
         row: &SidebarRow<'_>,
         selected: Option<&ThreadId>,
         indent: bool,
+        now: DateTime<Utc>,
         tokens: &Tokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let thread = row.thread;
         let id = thread.id.clone();
+        let renaming = self
+            .inline_rename
+            .as_ref()
+            .filter(|edit| edit.thread == thread.id)
+            .map(|edit| edit.input.clone());
+        let pinned = thread.activity.pinned_at.is_some();
+        let asleep = thread
+            .activity
+            .snoozed_until
+            .filter(|_| thread.is_snoozed(now));
         let is_selected = selected == Some(&thread.id);
         let menu = self.thread_menu_info(&thread.id);
         let dot = tokens.status_color(row.status);
@@ -756,9 +817,14 @@ impl Workspace {
                     .hover(|s| s.bg(tokens.sidebar_row_hover))
             })
             .when(thread.archived, |d| d.opacity(0.6))
-            .on_click(cx.listener(move |this, _, window, cx| {
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 this.select_thread(&id, window, cx);
-                this.focus.focus(window, cx);
+                if event.click_count() >= 2 {
+                    // A double click edits the title in place.
+                    this.open_rename_thread(&id, window, cx);
+                } else {
+                    this.focus.focus(window, cx);
+                }
             }))
             .child(
                 div()
@@ -773,7 +839,27 @@ impl Workspace {
                     .flex_col()
                     .flex_1()
                     .min_w_0()
-                    .child(div().truncate().child(thread.title.clone()))
+                    .child(match renaming {
+                        Some(input) => div()
+                            .id(SharedString::from(format!(
+                                "thread-rename-{}",
+                                thread.id.as_str()
+                            )))
+                            .test_support()
+                            .key_context("InlineRename")
+                            .on_click(|_, _, cx| cx.stop_propagation())
+                            .child(Input::new(&input).small())
+                            .into_any_element(),
+                        None => div()
+                            .id(SharedString::from(format!(
+                                "thread-title-{}",
+                                thread.id.as_str()
+                            )))
+                            .test_support()
+                            .truncate()
+                            .child(thread.title.clone())
+                            .into_any_element(),
+                    })
                     .when(!row.subtitle.is_empty(), |d| {
                         d.child(
                             div()
@@ -810,10 +896,28 @@ impl Workspace {
                     .flex_none()
                     .child(
                         div()
+                            .id(SharedString::from(format!(
+                                "thread-age-{}",
+                                thread.id.as_str()
+                            )))
+                            .test_support()
+                            .flex()
+                            .items_center()
+                            .gap_1()
                             .text_xs()
                             .text_color(tokens.sidebar_muted_foreground)
                             .group_hover("thread-row", |s| s.invisible())
-                            .child(relative_time(thread.updated_at, Utc::now())),
+                            .when(pinned && asleep.is_none(), |d| {
+                                d.child(Icon::new(IconName::Star).xsmall())
+                            })
+                            // A snoozed thread says when it comes back.
+                            .when(asleep.is_some(), |d| {
+                                d.child(Icon::new(IconName::Moon).xsmall())
+                            })
+                            .child(match asleep {
+                                Some(until) => snooze::wake_label(until, now),
+                                None => relative_time(thread.updated_at, now),
+                            }),
                     )
                     .when_some(menu.clone(), |d, info| {
                         d.child(

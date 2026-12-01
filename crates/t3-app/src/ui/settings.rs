@@ -49,6 +49,7 @@ impl Workspace {
         self.preferences_path = Some(path);
         self.state.set_default_model(prefs.default_model);
         self.state.set_list_mode(prefs.sidebar_mode);
+        self.state.set_confirmations(prefs.confirmations);
         self.state.restore_last_models(
             prefs
                 .last_models
@@ -67,6 +68,7 @@ impl Workspace {
         let prefs = Preferences {
             theme: theme::preference(cx),
             sidebar_mode: self.state.list_mode(),
+            confirmations: self.state.confirmations(),
             default_model: self.state.default_model().cloned(),
             last_models: self
                 .state
@@ -127,6 +129,7 @@ impl Workspace {
         // The links may have changed since the list was last read (they expire, or answer).
         self.backend.execute(Command::RefreshLinks);
         self.backend.execute(Command::RefreshNetworkAccess);
+        self.refresh_archived();
         cx.notify();
     }
 
@@ -613,7 +616,9 @@ impl Workspace {
                         .child(section("Linked environments"))
                         .child(links)
                         .children(link_form),
-                );
+                )
+                .child(self.render_confirmation_settings(cx))
+                .child(self.render_archived_threads(cx));
 
         div()
             .id("settings-backdrop")

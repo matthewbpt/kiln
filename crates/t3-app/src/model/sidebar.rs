@@ -1,27 +1,32 @@
 //! What the sidebar lists, after T3's `Sidebar.tsx` / `Sidebar.logic.ts` / `threadSort.ts`.
 //!
-//! Every visible thread lands in exactly one place:
+//! Every visible thread lands in exactly one place (T3's `resolveSidebarThreadSection`: snoozed
+//! beats settled beats pinned beats the rest):
 //!
-//! - **Working**: a run is going (T3's `isThreadWorking`). A shelf pinned to the bottom of the
-//!   list, collapsed by default.
-//! - **Settled**: `settledOverride == "settled"`. A shelf under Working, collapsed by default.
-//!   A thread is settled when the user says so (`thread.settle`) or, on a real T3 server, on
-//!   its own after a week without activity or once its pull request merged (`thread.auto-settle`;
-//!   ours does not do that yet); any new message brings it back. This client only reads the
-//!   state and sends the user's commands.
+//! - **Snoozed**: hidden until its wake time, or until it needs the user (see [`super::snooze`]).
+//!   A shelf under Working, collapsed by default, soonest wake first.
+//! - **Settled**: `settledOverride == "settled"`. A shelf at the very bottom, collapsed by
+//!   default. A thread is settled when the user says so (`thread.settle`) or, on the server, on
+//!   its own after a week without activity (`thread.auto-settle`); any new message brings it
+//!   back. This client only reads the state and sends the user's commands.
+//! - **Pinned**: the user pinned it. A section above the list, in pin order.
+//! - **Working**: a run is going (T3's `isThreadWorking`, and for two seconds after it stops, so
+//!   a run that ends just before its continuation starts does not flicker). A shelf pinned to
+//!   the bottom of the list, collapsed by default. Plan-mode threads with a plan to act on are
+//!   not working: they wait on the user.
 //! - **The list**: everything else, newest activity first, shown in one of three layouts
-//!   ([`SidebarListMode`]). A thread whose run finished while nobody was looking carries a green
+//!   ([`SidebarListMode`]). In the by-project layout, pinned projects come first. A thread whose run finished while nobody was looking carries a green
 //!   *Done* tag until the user opens it (the read watermark, `lastVisitedAt`, moves past the
 //!   completion). Finishing also moves it to the top: the sort key is the latest run request or
 //!   completion, as in T3's inbox.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 
 use super::{
     AppState, Command, Environment, EnvironmentId, EnvironmentKind, Project, ProjectId,
-    SidebarListMode, ThreadId, ThreadShell, ThreadStatus,
+    SessionStatus, SidebarListMode, ThreadId, ThreadShell, ThreadStatus,
 };
 
 /// What identifies one collapsible group of the list.
@@ -55,6 +60,8 @@ pub struct SidebarGroup<'a> {
     /// The projects the group stands for: a machine's own, or one repository's across machines.
     pub projects: Vec<&'a Project>,
     pub collapsed: bool,
+    /// Some project of the group is pinned: the group sorts first.
+    pub pinned: bool,
     /// Threads in the group, whether or not it is collapsed.
     pub thread_count: usize,
     /// Visible threads, newest activity first (empty when collapsed).
@@ -73,8 +80,11 @@ pub struct SidebarShelf<'a> {
 
 pub struct SidebarList<'a> {
     pub mode: SidebarListMode,
+    /// Pinned threads, above the groups.
+    pub pinned: Vec<SidebarRow<'a>>,
     pub groups: Vec<SidebarGroup<'a>>,
     pub working: SidebarShelf<'a>,
+    pub snoozed: SidebarShelf<'a>,
     pub settled: SidebarShelf<'a>,
     /// Archived projects and threads the archived toggle hides.
     pub archived_hidden: usize,
@@ -113,6 +123,49 @@ fn working_key(thread: &ThreadShell) -> DateTime<Utc> {
         .last_user_message_at
         .or(thread.activity.run_requested_at);
     latest([Some(thread.created_at), sent]).unwrap_or(thread.created_at)
+}
+
+/// T3's `sortPinnedThreadsByOrderKey`: threads with an order key first, by key; the rest by
+/// when they were pinned, newest first.
+fn pinned_order(a: &ThreadShell, b: &ThreadShell) -> std::cmp::Ordering {
+    match (&a.activity.pin_order_key, &b.activity.pin_order_key) {
+        (Some(x), Some(y)) => x.cmp(y).then_with(|| a.id.cmp(&b.id)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => b
+            .activity
+            .pinned_at
+            .cmp(&a.activity.pinned_at)
+            .then_with(|| a.id.cmp(&b.id)),
+    }
+}
+
+/// How long a thread that stopped working keeps reading as working (T3's
+/// `WORKING_EXIT_GRACE_MS`): an orchestrator run can end moments before its continuation starts.
+const WORKING_EXIT_GRACE: Duration = Duration::seconds(2);
+
+/// A run that ended this long ago has no continuation about to start, so its thread gets no
+/// grace (work that ended while the app was closed). Wide, so a client clock ahead of the
+/// server's does not cancel the grace.
+const STALE_EXIT: Duration = Duration::seconds(60);
+
+/// Where the thread sits in the sidebar apart from its run: when this changes the thread was
+/// moved by hand, which ends its Working grace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Placement {
+    archived: bool,
+    pinned: bool,
+    settled: bool,
+    snoozed_until: Option<DateTime<Utc>>,
+}
+
+/// What the client remembers of a thread's run to give it its exit grace.
+#[derive(Clone, Debug)]
+pub(super) struct WorkingHold {
+    working: bool,
+    deadline: Option<DateTime<Utc>>,
+    placement: Option<Placement>,
+    ended_at: Option<DateTime<Utc>>,
 }
 
 /// T3's `sortSettledThreads`: newest settle first, a thread without one by its last activity.
@@ -179,6 +232,96 @@ impl AppState {
         self.settled_expanded = !self.settled_expanded;
     }
 
+    pub fn snoozed_expanded(&self) -> bool {
+        self.snoozed_expanded
+    }
+
+    pub fn toggle_snoozed_expanded(&mut self) {
+        self.snoozed_expanded = !self.snoozed_expanded;
+    }
+
+    // ---- the clock ----------------------------------------------------------------------
+
+    /// T3's `isThreadWorking`: a run is going and the thread is not waiting on the user (an
+    /// approval, a question, or a plan to act on). Reads the open transcript, which sees local
+    /// approval answers before the server does.
+    pub fn is_working(&self, id: &ThreadId) -> bool {
+        self.threads.get(id).is_some_and(|thread| {
+            self.thread_status(id) == Some(ThreadStatus::Running)
+                && !(thread.activity.plan_ready && !thread.activity.run_active)
+        })
+    }
+
+    /// Whether the thread is in Working: running now, or stopped within the exit grace.
+    fn is_working_now(&self, thread: &ThreadShell) -> bool {
+        self.working_holds
+            .get(&thread.id)
+            .map_or_else(|| self.is_working(&thread.id), |hold| hold.working)
+    }
+
+    /// Moves the sidebar's clock to `now`: threads that stopped working keep reading as working
+    /// for a moment (T3's inbox return tracker), unless they need the user or were moved by
+    /// hand. Call before reading the list; [`Self::next_wake`] says when to call again.
+    pub fn tick(&mut self, now: DateTime<Utc>) {
+        let mut holds: HashMap<ThreadId, WorkingHold> = HashMap::with_capacity(self.threads.len());
+        for thread in self.threads.values() {
+            let previous = self.working_holds.get(&thread.id);
+            let actual = self.is_working(&thread.id);
+            let a = &thread.activity;
+            let placement = (actual || previous.is_some_and(|p| p.working)).then(|| Placement {
+                archived: thread.archived,
+                pinned: a.pinned_at.is_some(),
+                settled: a.settled,
+                snoozed_until: a.snoozed_until,
+            });
+            let actionable = a.pending_request.is_some()
+                || a.pending_guest_messages > 0
+                || a.plan_ready
+                || thread.last_error.is_some()
+                || thread.session == Some(SessionStatus::Error);
+            let moved = previous.is_some_and(|p| p.placement != placement);
+            let excluded =
+                thread.archived || a.pinned_at.is_some() || a.settled || thread.is_snoozed(now);
+            let ended_long_ago = a.run_completed_at.is_some_and(|ended| {
+                ended <= now - STALE_EXIT && previous.and_then(|p| p.ended_at) != Some(ended)
+            });
+            let deadline = (!actual
+                && previous.is_some_and(|p| p.working)
+                && !actionable
+                && !moved
+                && !excluded
+                && !ended_long_ago)
+                .then(|| {
+                    previous
+                        .and_then(|p| p.deadline)
+                        .unwrap_or(now + WORKING_EXIT_GRACE)
+                });
+            let working = actual || deadline.is_some_and(|d| d > now);
+            holds.insert(
+                thread.id.clone(),
+                WorkingHold {
+                    working,
+                    deadline: if working { deadline } else { None },
+                    placement,
+                    ended_at: a.run_completed_at,
+                },
+            );
+        }
+        self.working_holds = holds;
+    }
+
+    /// The next moment the list changes by itself: a thread's working grace ends, or a snooze
+    /// wakes. `None` when nothing is pending.
+    pub fn next_wake(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        let graces = self.working_holds.values().filter_map(|h| h.deadline);
+        let snoozes = self
+            .threads
+            .values()
+            .filter(|t| !t.archived)
+            .filter_map(|t| t.wake_time());
+        graces.chain(snoozes).filter(|at| *at > now).min()
+    }
+
     /// Whether `environment` has any project (archived ones count).
     pub fn has_projects_on(&self, environment: &EnvironmentId) -> bool {
         self.projects
@@ -193,8 +336,14 @@ impl AppState {
         envs
     }
 
-    /// The thread list: groups for the chosen mode, then the Working and Settled shelves.
+    /// The thread list as of now.
     pub fn sidebar_list(&self) -> SidebarList<'_> {
+        self.sidebar_list_at(Utc::now())
+    }
+
+    /// The thread list at `now` (snoozes end by the clock): the pinned threads, groups for the
+    /// chosen mode, then the Working, Snoozed and Settled shelves.
+    pub fn sidebar_list_at(&self, now: DateTime<Utc>) -> SidebarList<'_> {
         let mode = self.list_mode;
         let machines = self.machines();
         let environment = |id: &EnvironmentId| machines.iter().copied().find(|e| &e.id == id);
@@ -210,7 +359,9 @@ impl AppState {
         }
 
         let mut main: Vec<SidebarRow<'_>> = Vec::new();
+        let mut pinned: Vec<SidebarRow<'_>> = Vec::new();
         let mut working: Vec<SidebarRow<'_>> = Vec::new();
+        let mut snoozed: Vec<SidebarRow<'_>> = Vec::new();
         let mut settled: Vec<SidebarRow<'_>> = Vec::new();
         for thread in self.threads.values() {
             let Some(project) = visible_projects.iter().find(|p| p.id == thread.project_id) else {
@@ -235,9 +386,13 @@ impl AppState {
             let both = format!("{} · {}", project.name, env.label);
             if thread.archived {
                 main.push(row(String::new()));
+            } else if thread.is_snoozed(now) {
+                snoozed.push(row(both));
             } else if thread.activity.settled {
                 settled.push(row(both));
-            } else if status == ThreadStatus::Running {
+            } else if thread.activity.pinned_at.is_some() {
+                pinned.push(row(both));
+            } else if self.is_working_now(thread) {
                 working.push(row(both));
             } else {
                 main.push(row(String::new()));
@@ -246,6 +401,14 @@ impl AppState {
         sort_by_key_desc(&mut main, list_key);
         sort_by_key_desc(&mut working, working_key);
         sort_by_key_desc(&mut settled, settled_key);
+        pinned.sort_by(|a, b| pinned_order(a.thread, b.thread));
+        snoozed.sort_by(|a, b| {
+            a.thread
+                .activity
+                .snoozed_until
+                .cmp(&b.thread.activity.snoozed_until)
+                .then_with(|| a.thread.id.cmp(&b.thread.id))
+        });
 
         let subtitle_for = |row: &SidebarRow<'_>| match mode {
             SidebarListMode::Merged => format!("{} · {}", row.project.name, row.environment.label),
@@ -323,10 +486,11 @@ impl AppState {
                         self.group(GroupKey::Project(key), label, None, projects, rows, 0)
                     })
                     .collect();
+                // Pinned projects lead; then by name.
                 groups.sort_by(|a, b| {
-                    a.label
-                        .to_lowercase()
-                        .cmp(&b.label.to_lowercase())
+                    b.pinned
+                        .cmp(&a.pinned)
+                        .then_with(|| a.label.to_lowercase().cmp(&b.label.to_lowercase()))
                         .then_with(|| a.label.cmp(&b.label))
                 });
                 groups
@@ -335,8 +499,10 @@ impl AppState {
 
         SidebarList {
             mode,
+            pinned,
             groups,
             working: self.shelf(working, self.working_expanded),
+            snoozed: self.shelf(snoozed, self.snoozed_expanded),
             settled: self.shelf(settled, self.settled_expanded),
             archived_hidden,
         }
@@ -355,6 +521,7 @@ impl AppState {
         let thread_count = rows.len();
         SidebarGroup {
             collapsed,
+            pinned: projects.iter().any(|p| p.pinned),
             thread_count,
             rows: if collapsed { Vec::new() } else { rows },
             key,
@@ -385,10 +552,11 @@ impl AppState {
     /// Settled, each only as far as it is open.
     pub fn navigation_order(&self) -> Vec<ThreadId> {
         let list = self.sidebar_list();
-        list.groups
+        list.pinned
             .iter()
-            .flat_map(|g| &g.rows)
+            .chain(list.groups.iter().flat_map(|g| &g.rows))
             .chain(&list.working.rows)
+            .chain(&list.snoozed.rows)
             .chain(&list.settled.rows)
             .map(|r| r.thread.id.clone())
             .collect()

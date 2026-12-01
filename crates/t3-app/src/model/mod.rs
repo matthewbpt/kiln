@@ -6,6 +6,7 @@
 //! update local state optimistically and return the [`Command`] the UI forwards
 //! to the backend. Nothing in here touches GPUI, so it is unit-tested directly.
 
+pub mod archived;
 pub mod catalog;
 pub mod diff;
 pub mod draft;
@@ -17,6 +18,7 @@ pub mod prefs;
 pub mod projects;
 pub mod question;
 pub mod sidebar;
+pub mod snooze;
 mod transcript;
 mod types;
 
@@ -27,6 +29,7 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 
+pub use archived::{ArchivedSnapshot, ArchivedView};
 pub use catalog::Catalog;
 pub use draft::{
     BranchChoice, BranchPicker, BranchSearch, DraftTarget, GitRef, LaunchTarget, MachineChoice,
@@ -36,7 +39,7 @@ pub use draft::{
 pub use links::{LinkAccess, LinkStatus, LinkedEnvironment};
 pub use manage::{Confirmation, ConfirmedAction};
 pub use network::{CreatedPairing, NetworkAccess};
-pub use prefs::{Preferences, SidebarListMode, ThemePreference};
+pub use prefs::{Confirmations, Preferences, SidebarListMode, ThemePreference};
 pub use projects::AddProject;
 pub use sidebar::{GroupKey, SidebarGroup, SidebarList, SidebarRow, SidebarShelf};
 pub use transcript::{Transcript, TranscriptChange};
@@ -133,6 +136,11 @@ pub enum Update {
         cursor: u64,
         result: Result<RefList, String>,
     },
+    /// The server's answer to a [`Command::LoadArchived`].
+    ArchivedLoaded {
+        environment_id: EnvironmentId,
+        result: Result<ArchivedSnapshot, String>,
+    },
     /// A [`Command::LaunchThread`] the server refused (or could not be asked): the thread was
     /// never created.
     LaunchFailed {
@@ -188,6 +196,33 @@ pub enum Command {
     DeleteThread {
         thread_id: ThreadId,
     },
+    /// `thread.pin` / `thread.unpin`.
+    SetThreadPinned {
+        thread_id: ThreadId,
+        pinned: bool,
+    },
+    /// `thread.snooze`: hide the thread until `until`.
+    SnoozeThread {
+        thread_id: ThreadId,
+        until: DateTime<Utc>,
+    },
+    /// `thread.unsnooze`: wake the thread now.
+    WakeThread {
+        thread_id: ThreadId,
+    },
+    /// `thread.mark-unread`: the thread's last run reads as unseen again.
+    MarkThreadUnread {
+        thread_id: ThreadId,
+    },
+    /// `thread.metadata.update` with `regenerateTitle`: the server writes a new title.
+    RegenerateThreadTitle {
+        thread_id: ThreadId,
+    },
+    /// `thread.auto-settle.set`: let the thread settle on its own, or never.
+    SetThreadAutoSettle {
+        thread_id: ThreadId,
+        enabled: bool,
+    },
     RenameThread {
         thread_id: ThreadId,
         title: String,
@@ -205,6 +240,21 @@ pub enum Command {
     /// `project.delete` with `force`: the project's threads go with it. Files on disk stay.
     DeleteProject {
         project_id: ProjectId,
+    },
+    /// `project.update` pinning (or unpinning) a project.
+    SetProjectPinned {
+        project_id: ProjectId,
+        pinned: bool,
+    },
+    /// `project.update` of one project setting.
+    UpdateProject {
+        project_id: ProjectId,
+        change: ProjectChange,
+    },
+    /// Read the archived threads of an environment (`orchestration.getArchivedShellSnapshot`);
+    /// answered by [`Update::ArchivedLoaded`].
+    LoadArchived {
+        environment_id: EnvironmentId,
     },
     /// Rename an environment locally (the server's own name is untouched).
     RenameEnvironment {
@@ -310,6 +360,16 @@ pub enum Command {
     },
 }
 
+/// One edit of a project's settings.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ProjectChange {
+    DefaultModel(Option<ModelSelection>),
+    DefaultThreadEnvMode(Option<DefaultWorkspace>),
+    AutoPull(bool),
+    /// The whole list of scripts.
+    Scripts(Vec<ProjectScript>),
+}
+
 /// What [`AppState::apply`] changed that a view may need to react to.
 #[derive(Debug, Default)]
 pub struct ApplyOutcome {
@@ -366,7 +426,12 @@ pub struct AppState {
     list_mode: SidebarListMode,
     /// The Working and Settled shelves, closed unless the user opens them.
     working_expanded: bool,
+    snoozed_expanded: bool,
     settled_expanded: bool,
+    /// Threads that just stopped working and are held in Working for a moment.
+    working_holds: HashMap<ThreadId, sidebar::WorkingHold>,
+    /// Which thread actions ask first.
+    confirmations: Confirmations,
     /// The thread whose opening the server has been told about.
     visit_opened: Option<ThreadId>,
     expanded_items: HashSet<ItemId>,
@@ -394,6 +459,8 @@ pub struct AppState {
     pending_project: Option<ProjectId>,
     /// The new-thread page, while it is up (no thread is selected then).
     new_draft: Option<NewThreadDraft>,
+    /// What each environment's archived threads look like (the archived browser).
+    archived: HashMap<EnvironmentId, ArchivedView>,
     /// Unsent drafts set aside while the user looks elsewhere, by repository (or project).
     stashed_drafts: HashMap<String, NewThreadDraft>,
     /// The workspace last picked for each repository (or project): where its next draft starts.
@@ -506,6 +573,10 @@ impl AppState {
                 result,
             } => self.apply_refs(&environment_id, &cwd, &query, cursor, result),
             Update::LaunchFailed { thread_id, message } => self.fail_launch(&thread_id, message),
+            Update::ArchivedLoaded {
+                environment_id,
+                result,
+            } => self.finish_archived_load(environment_id, result),
             Update::ThreadRemoved(id) => {
                 // A server drops an archived thread from its live shell stream; a thread archived
                 // here stays (as archived) unless it is being deleted.
@@ -859,6 +930,11 @@ impl AppState {
             Some(catalog) => catalog,
             None => fallback_catalog(),
         }
+    }
+
+    /// The models a project's machine offers (its settings' default-model picker).
+    pub fn project_catalog(&self, project: &ProjectId) -> &Catalog {
+        self.catalog_of_project(project)
     }
 
     fn catalog_of_project(&self, project: &ProjectId) -> &Catalog {

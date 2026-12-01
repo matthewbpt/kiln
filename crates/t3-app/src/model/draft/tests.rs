@@ -29,6 +29,8 @@ fn project(id: &str, name: &str, env: &str, root: &str) -> Project {
         repository_name: None,
         repository_at_root: false,
         default_workspace: None,
+        pinned: false,
+        settings: Default::default(),
     }
 }
 

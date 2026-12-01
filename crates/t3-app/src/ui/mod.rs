@@ -2,8 +2,10 @@
 //! backend; the submodules render its parts (sidebar, thread view, composer,
 //! command palette) as `impl Workspace` blocks.
 
+mod archived;
 mod branch_picker;
 mod composer;
+mod confirm_settings;
 mod diff_panel;
 mod draft;
 mod environment_dialog;
@@ -11,6 +13,7 @@ mod manage;
 mod network;
 mod palette;
 mod project_dialog;
+mod project_settings;
 mod question_card;
 mod settings;
 mod sidebar;
@@ -56,6 +59,11 @@ actions!(
     ]
 );
 
+/// The sidebar's clock ticks at least this often (ages shown on rows) and at most this soon
+/// after the last tick (a wake time a moment away is not worth a busy loop).
+const CLOCK_MAX: std::time::Duration = std::time::Duration::from_secs(30);
+const CLOCK_MIN: std::time::Duration = std::time::Duration::from_millis(200);
+
 const MIN_SIDEBAR_WIDTH: f32 = 200.;
 const MAX_SIDEBAR_WIDTH: f32 = 480.;
 
@@ -95,6 +103,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", CloseOverlay, Some("Palette > Input")),
         KeyBinding::new("escape", CloseOverlay, Some("Settings > Input")),
         KeyBinding::new("escape", CloseOverlay, Some("RenameDialog > Input")),
+        KeyBinding::new("escape", CloseOverlay, Some("InlineRename > Input")),
+        KeyBinding::new("escape", CloseOverlay, Some("CustomSnooze > Input")),
+        KeyBinding::new("escape", CloseOverlay, Some("ProjectSettings > Input")),
         // Arrow keys navigate threads unless a text field has focus (the
         // field's own bindings win there); cmd/ctrl-alt works everywhere.
         KeyBinding::new("down", SelectNextThread, Some("Workspace && !Terminal")),
@@ -135,6 +146,10 @@ pub struct Workspace {
     add_environment: Option<AddEnvironmentDialog>,
     add_project: Option<AddProjectDialog>,
     rename: Option<manage::RenameDialog>,
+    /// A thread's title being edited in its sidebar row.
+    inline_rename: Option<manage::InlineRename>,
+    custom_snooze: Option<manage::CustomSnoozeDialog>,
+    project_settings: Option<project_settings::ProjectSettingsDialog>,
     confirm: Option<Confirmation>,
     /// The native folder picker is open: don't stack a second one.
     picking_project_folder: bool,
@@ -149,6 +164,8 @@ pub struct Workspace {
     /// The selection the backend was last told about.
     backend_selection: Option<ThreadId>,
     _updates: Task<()>,
+    /// Wakes the sidebar when a snooze ends or a thread's time in Working runs out.
+    _clock: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -199,6 +216,27 @@ impl Workspace {
             }
         });
 
+        // The sidebar's clock: re-reads the list when something in it changes by itself.
+        let clock = cx.spawn(async move |this, cx| {
+            loop {
+                let wait = this.update(cx, |this, cx| {
+                    let now = Utc::now();
+                    this.state.tick(now);
+                    cx.notify();
+                    this.state.next_wake(now).map_or(CLOCK_MAX, |at| {
+                        (at - now)
+                            .to_std()
+                            .unwrap_or_default()
+                            .clamp(CLOCK_MIN, CLOCK_MAX)
+                    })
+                });
+                let Ok(wait) = wait else {
+                    break;
+                };
+                cx.background_executor().timer(wait).await;
+            }
+        });
+
         let transcript = ListState::new(0, ListAlignment::Top, px(1200.));
         transcript.set_follow_mode(FollowMode::Tail);
 
@@ -231,6 +269,9 @@ impl Workspace {
             add_environment: None,
             add_project: None,
             rename: None,
+            inline_rename: None,
+            custom_snooze: None,
+            project_settings: None,
             confirm: None,
             picking_project_folder: false,
             notice: None,
@@ -239,6 +280,7 @@ impl Workspace {
             launched: false,
             backend_selection: None,
             _updates: updates,
+            _clock: clock,
             _subscriptions: subscriptions,
         };
         for update in initial {
@@ -495,6 +537,12 @@ impl Workspace {
     fn close_overlay(&mut self, _: &CloseOverlay, window: &mut Window, cx: &mut Context<Self>) {
         if self.confirm.is_some() {
             self.close_confirm(cx);
+        } else if self.inline_rename.is_some() {
+            self.cancel_inline_rename(window, cx);
+        } else if self.custom_snooze.is_some() {
+            self.close_custom_snooze(window, cx);
+        } else if self.project_settings.is_some() {
+            self.close_project_settings(window, cx);
         } else if self.rename.is_some() {
             self.close_rename(window, cx);
         } else if self.add_environment.is_some() {
@@ -663,6 +711,12 @@ impl Render for Workspace {
             })
             .when(self.rename.is_some(), |d| {
                 d.child(self.render_rename(window, cx))
+            })
+            .when(self.project_settings.is_some(), |d| {
+                d.child(self.render_project_settings(window, cx))
+            })
+            .when(self.custom_snooze.is_some(), |d| {
+                d.child(self.render_custom_snooze(window, cx))
             })
             .when(self.confirm.is_some(), |d| {
                 d.child(self.render_confirm(window, cx))

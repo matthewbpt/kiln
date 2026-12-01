@@ -264,6 +264,70 @@ pub(super) fn settle(
     Ok(())
 }
 
+/// How long after a run ends a queued message may still start it (T3's
+/// `QUEUED_TURN_START_GRACE_MS`): settling inside this window would cancel the wake.
+const QUEUED_TURN_START_GRACE_MS: i64 = 2 * 60 * 1_000;
+
+/// `thread.auto-settle`: the settlement sweep's own settle. It is the user's call that wins, so
+/// anything that touched the thread since the sweep looked (`snapshot_at`), or any explicit
+/// settled override, refuses it.
+pub(super) fn auto_settle(
+    ctx: &mut Ctx,
+    snapshot_at: Timestamp,
+    settled_at: Option<Timestamp>,
+) -> Result<(), Rejection> {
+    let thread = &ctx.projection.thread;
+    if thread.settled_override.flatten().is_some()
+        || thread.updated_at.as_datetime() > snapshot_at.as_datetime()
+    {
+        return Err(Rejection::Invalid(format!(
+            "Thread {} changed before automatic settlement.",
+            thread.id
+        )));
+    }
+    let latest_end = ctx
+        .projection
+        .runs
+        .iter()
+        .filter_map(|run| run.completed_at)
+        .max_by_key(|at| at.as_datetime());
+    let queued = ctx
+        .projection
+        .runs
+        .iter()
+        .any(|run| run.status == RunStatus::Queued);
+    if queued
+        && latest_end.is_some_and(|end| {
+            (ctx.now.as_datetime() - end.as_datetime())
+                .num_milliseconds()
+                .abs()
+                < QUEUED_TURN_START_GRACE_MS
+        })
+    {
+        return Err(Rejection::Invalid(format!(
+            "Thread {} has a queued run that may still start.",
+            thread.id
+        )));
+    }
+    settle(ctx, None, settled_at)
+}
+
+/// `thread.auto-settle.set`: opts one thread out of (or back into) automatic settlement.
+pub(super) fn auto_settle_set(ctx: &mut Ctx, enabled: bool) {
+    let now = ctx.now;
+    ctx.mutate_thread(ThreadChange::AutoSettleSet, |thread| {
+        let unchanged = enabled == thread.auto_settle_disabled_at.flatten().is_none();
+        thread.auto_settle_disabled_at = Some(if enabled {
+            None
+        } else {
+            thread.auto_settle_disabled_at.flatten().or(Some(now))
+        });
+        if !unchanged {
+            thread.updated_at = now;
+        }
+    });
+}
+
 pub(super) fn unsettle(
     ctx: &mut Ctx,
     restore_unsettled_at: Option<&Option<String>>,

@@ -1132,3 +1132,233 @@ fn settling_dispatches_thread_settle_and_unsettling_thread_unsettle_for_the_user
         Some("Failed to settle thread")
     );
 }
+
+// ---- organizing threads and projects -------------------------------------------------------
+
+#[test]
+fn organizing_commands_dispatch_the_orchestration_commands() {
+    let facts = ThreadFacts::default();
+    let thread_id = ThreadId::new("t");
+    let value = |c: &Command| serde_json::to_value(dispatch_command(c, &facts).unwrap()).unwrap();
+
+    let pin = value(&Command::SetThreadPinned {
+        thread_id: thread_id.clone(),
+        pinned: true,
+    });
+    assert_eq!(
+        (pin["type"].as_str(), pin["threadId"].as_str()),
+        (Some("thread.pin"), Some("t"))
+    );
+    assert!(pin.get("orderKey").is_none(), "the server keeps the order");
+    assert_eq!(
+        value(&Command::SetThreadPinned {
+            thread_id: thread_id.clone(),
+            pinned: false
+        })["type"],
+        "thread.unpin"
+    );
+    let snooze = value(&Command::SnoozeThread {
+        thread_id: thread_id.clone(),
+        until: "2026-12-03T09:00:00.000Z".parse().unwrap(),
+    });
+    assert_eq!(snooze["type"], "thread.snooze");
+    assert_eq!(snooze["snoozedUntil"], "2026-12-03T09:00:00.000Z");
+    let wake = value(&Command::WakeThread {
+        thread_id: thread_id.clone(),
+    });
+    assert_eq!(wake["type"], "thread.unsnooze");
+    assert_eq!(wake["reason"], "user");
+    assert_eq!(
+        value(&Command::MarkThreadUnread {
+            thread_id: thread_id.clone()
+        })["type"],
+        "thread.mark-unread"
+    );
+    let auto = value(&Command::SetThreadAutoSettle {
+        thread_id: thread_id.clone(),
+        enabled: false,
+    });
+    assert_eq!(auto["type"], "thread.auto-settle.set");
+    assert_eq!(auto["enabled"], false);
+    let regenerate = value(&Command::RegenerateThreadTitle { thread_id });
+    assert_eq!(regenerate["type"], "thread.metadata.update");
+    assert_eq!(regenerate["regenerateTitle"], true);
+    assert!(regenerate.get("title").is_none());
+}
+
+#[test]
+fn project_pinning_and_settings_go_to_projects_mutate_as_project_update() {
+    let strip = |mut v: Value| {
+        v.as_object_mut().unwrap().remove("commandId");
+        v
+    };
+    let pin = Command::SetProjectPinned {
+        project_id: ProjectId::new("p"),
+        pinned: true,
+    };
+    assert_eq!(
+        strip(project_mutation(&pin).unwrap()),
+        json!({"type": "project.update", "projectId": "p", "pinned": true})
+    );
+    let model = Command::UpdateProject {
+        project_id: ProjectId::new("p"),
+        change: ProjectChange::DefaultModel(Some(ModelSelection::new(
+            ProviderKind::ClaudeAgent,
+            "claude-opus-5-5",
+        ))),
+    };
+    let sent = strip(project_mutation(&model).unwrap());
+    assert_eq!(sent["defaultModelSelection"]["model"], "claude-opus-5-5");
+    assert_eq!(sent["defaultModelSelection"]["instanceId"], "claudeAgent");
+    let clear = Command::UpdateProject {
+        project_id: ProjectId::new("p"),
+        change: ProjectChange::DefaultModel(None),
+    };
+    assert_eq!(
+        strip(project_mutation(&clear).unwrap()),
+        json!({"type": "project.update", "projectId": "p", "defaultModelSelection": null}),
+        "clearing sends an explicit null"
+    );
+    let mode = Command::UpdateProject {
+        project_id: ProjectId::new("p"),
+        change: ProjectChange::DefaultThreadEnvMode(Some(DefaultWorkspace::Worktree)),
+    };
+    assert_eq!(
+        strip(project_mutation(&mode).unwrap())["defaultThreadEnvMode"],
+        "worktree"
+    );
+    let pull = Command::UpdateProject {
+        project_id: ProjectId::new("p"),
+        change: ProjectChange::AutoPull(true),
+    };
+    assert_eq!(strip(project_mutation(&pull).unwrap())["autoPull"], true);
+    for command in [&pin, &model, &clear, &mode, &pull] {
+        assert!(dispatch_command(command, &ThreadFacts::default()).is_none());
+        assert!(action_failure_title(command).is_some());
+    }
+}
+
+#[test]
+fn editing_scripts_keeps_the_keys_this_app_does_not_edit() {
+    let mut shell = shell().projects[0].clone();
+    shell.scripts = vec![
+        serde_json::from_value(json!({
+            "id": "test", "name": "Test", "command": "cargo test", "icon": "test",
+            "runOnWorktreeCreate": false, "runOnSettle": true, "async": true,
+            "previewUrl": "http://localhost:3000"
+        }))
+        .unwrap(),
+    ];
+    let mapped = project(&EnvironmentId::new("env"), &shell);
+    let scripts = mapped.settings.scripts.clone();
+    assert_eq!(scripts[0].name, "Test");
+    assert_eq!(scripts[0].command, "cargo test");
+    assert!(!scripts[0].run_on_worktree_create);
+
+    // Renaming it sends the whole list back with everything else untouched.
+    let mut edited = scripts.clone();
+    edited[0].name = "Unit tests".into();
+    edited[0].run_on_worktree_create = true;
+    let command = Command::UpdateProject {
+        project_id: ProjectId::new("project-a"),
+        change: ProjectChange::Scripts(edited),
+    };
+    let sent = project_mutation(&command).unwrap();
+    let script = &sent["scripts"][0];
+    assert_eq!(script["name"], "Unit tests");
+    assert_eq!(script["runOnWorktreeCreate"], true);
+    assert_eq!(script["runOnSettle"], true);
+    assert_eq!(script["async"], true);
+    assert_eq!(script["previewUrl"], "http://localhost:3000");
+    assert_eq!(script["icon"], "test");
+
+    // A script with an icon T3 does not know is not sent at all.
+    let mut bad = scripts;
+    bad[0].icon = "rocket".into();
+    assert!(
+        project_mutation(&Command::UpdateProject {
+            project_id: ProjectId::new("p"),
+            change: ProjectChange::Scripts(bad),
+        })
+        .is_none()
+    );
+}
+
+#[test]
+fn a_project_shell_carries_its_pin_and_settings() {
+    let mut shell = shell().projects[0].clone();
+    assert!(!project(&EnvironmentId::new("env"), &shell).pinned);
+    shell.pinned_at = Some(Some("2026-01-01T00:00:00.000Z".into()));
+    shell.default_thread_env_mode = Some(Some(wire::ThreadEnvMode::Worktree));
+    shell.auto_pull = Some(true);
+    let mapped = project(&EnvironmentId::new("env"), &shell);
+    assert!(mapped.pinned);
+    assert_eq!(mapped.default_workspace, Some(DefaultWorkspace::Worktree));
+    assert!(mapped.settings.auto_pull);
+    assert_eq!(
+        mapped
+            .settings
+            .default_model
+            .as_ref()
+            .map(|m| m.model.as_str()),
+        shell
+            .default_model_selection
+            .as_ref()
+            .map(|m| m.model.as_str())
+    );
+}
+
+#[test]
+fn a_thread_shell_carries_pin_snooze_and_what_it_waits_on() {
+    let at = |s: &str| s.parse::<t3_protocol::time::Timestamp>().unwrap();
+    let mut shell = shell().threads[0].clone();
+    shell.pinned_at = Some(Some(at("2026-01-01T10:00:00.000Z")));
+    shell.pin_order_key = Some(Some("a0".into()));
+    shell.snoozed_until = Some(Some(at("2026-01-03T09:00:00.000Z")));
+    shell.snoozed_at = Some(Some(at("2026-01-01T11:00:00.000Z")));
+    shell.auto_settle_disabled_at = Some(Some(at("2026-01-01T12:00:00.000Z")));
+    shell.pending_guest_message_count = Some(2);
+    shell.interaction_mode = wire::InteractionMode::Plan;
+    shell.has_actionable_proposed_plan = true;
+    shell.archived_at = Some(at("2026-01-02T00:00:00.000Z"));
+    let a = thread_shell(&shell, false).activity;
+    assert_eq!(
+        a.pinned_at,
+        Some(at("2026-01-01T10:00:00.000Z").as_datetime())
+    );
+    assert_eq!(a.pin_order_key.as_deref(), Some("a0"));
+    assert_eq!(
+        a.snoozed_until,
+        Some(at("2026-01-03T09:00:00.000Z").as_datetime())
+    );
+    assert_eq!(
+        a.snoozed_at,
+        Some(at("2026-01-01T11:00:00.000Z").as_datetime())
+    );
+    assert!(a.auto_settle_disabled);
+    assert_eq!(a.pending_guest_messages, 2);
+    assert!(a.plan_ready);
+    assert_eq!(
+        a.archived_at,
+        Some(at("2026-01-02T00:00:00.000Z").as_datetime())
+    );
+    // A question and an approval are told apart.
+    let delegated = thread_shell(&self::shell().threads[1], false).activity;
+    let request = delegated
+        .pending_request
+        .expect("the fixture has a pending request");
+    assert!(!request.is_question, "the fixture's request is an approval");
+}
+
+#[test]
+fn the_archived_snapshot_maps_projects_and_flags_threads_archived() {
+    let shell = shell();
+    let result = json!({
+        "projects": shell.projects,
+        "threads": shell.threads,
+    });
+    let snapshot = archived_snapshot(&EnvironmentId::new("env"), &result).unwrap();
+    assert_eq!(snapshot.projects.len(), shell.projects.len());
+    assert!(snapshot.threads.iter().all(|t| t.archived));
+    assert!(archived_snapshot(&EnvironmentId::new("env"), &json!({})).is_err());
+}

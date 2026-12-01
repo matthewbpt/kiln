@@ -5,8 +5,14 @@
 //! through the shell stream); archiving or unarchiving a thread, and unarchiving a project by
 //! adding its folder again, are shown at once and put back if the server refuses. Deleting a
 //! live thread only moves the selection away: the row goes when the server says it is gone.
+//!
+//! Deleting, archiving and unpinning a thread ask first only when the device's confirmation
+//! settings say so ([`Confirmations`](super::Confirmations), T3's defaults: delete yes, the
+//! others no); removing a project or an environment always asks.
 
-use super::{AppState, Command, EnvironmentId, ProjectId, ThreadId};
+use chrono::{DateTime, Utc};
+
+use super::{AppState, Command, Confirmations, EnvironmentId, ProjectChange, ProjectId, ThreadId};
 
 /// Something destructive the user must confirm, and what to do once they have.
 #[derive(Clone, Debug, PartialEq)]
@@ -16,13 +22,30 @@ pub struct Confirmation {
     pub detail: Vec<String>,
     pub confirm_label: String,
     pub action: ConfirmedAction,
+    /// Shown as a warning (red button) rather than a plain question.
+    pub destructive: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ConfirmedAction {
     DeleteProject(ProjectId),
     DeleteThread(ThreadId),
+    /// A thread in the archived browser (it is not in the live list).
+    DeleteArchivedThread(ThreadId),
+    ArchiveThread(ThreadId),
+    UnpinThread(ThreadId),
     RemoveEnvironment(EnvironmentId),
+}
+
+/// T3's delete prompt, for a live or an archived thread.
+pub(super) fn thread_deletion_confirmation(title: &str, action: ConfirmedAction) -> Confirmation {
+    Confirmation {
+        title: format!("Delete thread \"{title}\"?"),
+        detail: vec!["This permanently clears conversation history for this thread.".into()],
+        confirm_label: "Delete thread".into(),
+        action,
+        destructive: true,
+    }
 }
 
 fn plural(count: usize, one: &str, other: &str) -> String {
@@ -95,6 +118,7 @@ impl AppState {
             detail,
             confirm_label: "Remove project".into(),
             action: ConfirmedAction::DeleteProject(id.clone()),
+            destructive: true,
         })
     }
 
@@ -110,18 +134,62 @@ impl AppState {
             ],
             confirm_label: "Remove environment".into(),
             action: ConfirmedAction::RemoveEnvironment(id.clone()),
+            destructive: true,
         })
     }
 
     /// What to ask before deleting a thread.
     pub fn thread_deletion_prompt(&self, id: &ThreadId) -> Option<Confirmation> {
         let thread = self.threads.get(id)?;
+        Some(thread_deletion_confirmation(
+            &thread.title,
+            ConfirmedAction::DeleteThread(id.clone()),
+        ))
+    }
+
+    /// What to ask before archiving a thread (T3: `Archive thread "title"?`).
+    pub fn thread_archive_prompt(&self, id: &ThreadId) -> Option<Confirmation> {
+        let thread = self.threads.get(id)?;
         Some(Confirmation {
-            title: format!("Delete thread \"{}\"?", thread.title),
-            detail: vec!["This permanently clears conversation history for this thread.".into()],
-            confirm_label: "Delete thread".into(),
-            action: ConfirmedAction::DeleteThread(id.clone()),
+            title: format!("Archive thread \"{}\"?", thread.title),
+            detail: Vec::new(),
+            confirm_label: "Archive thread".into(),
+            action: ConfirmedAction::ArchiveThread(id.clone()),
+            destructive: false,
         })
+    }
+
+    /// What to ask before unpinning a thread.
+    pub fn thread_unpin_prompt(&self, id: &ThreadId) -> Option<Confirmation> {
+        let thread = self.threads.get(id)?;
+        Some(Confirmation {
+            title: format!("Unpin thread \"{}\"?", thread.title),
+            detail: vec!["This will move the thread out of your pinned section.".into()],
+            confirm_label: "Unpin thread".into(),
+            action: ConfirmedAction::UnpinThread(id.clone()),
+            destructive: false,
+        })
+    }
+
+    /// Whether `action` waits for a yes: removing projects and environments always does; the
+    /// thread actions follow the device's confirmation settings.
+    pub fn requires_confirmation(&self, action: &ConfirmedAction) -> bool {
+        match action {
+            ConfirmedAction::DeleteThread(_) | ConfirmedAction::DeleteArchivedThread(_) => {
+                self.confirmations.thread_delete
+            }
+            ConfirmedAction::ArchiveThread(_) => self.confirmations.thread_archive,
+            ConfirmedAction::UnpinThread(_) => self.confirmations.thread_unpin,
+            ConfirmedAction::DeleteProject(_) | ConfirmedAction::RemoveEnvironment(_) => true,
+        }
+    }
+
+    pub fn confirmations(&self) -> Confirmations {
+        self.confirmations
+    }
+
+    pub fn set_confirmations(&mut self, confirmations: Confirmations) {
+        self.confirmations = confirmations;
     }
 
     /// Does what the user confirmed.
@@ -129,6 +197,9 @@ impl AppState {
         match action {
             ConfirmedAction::DeleteProject(id) => self.delete_project(id),
             ConfirmedAction::DeleteThread(id) => self.delete_thread(id),
+            ConfirmedAction::DeleteArchivedThread(id) => self.delete_archived_thread(id),
+            ConfirmedAction::ArchiveThread(id) => self.archive_thread(id),
+            ConfirmedAction::UnpinThread(id) => self.set_thread_pinned(id, false),
             ConfirmedAction::RemoveEnvironment(id) => Some(Command::RemoveEnvironment {
                 environment_id: id.clone(),
             }),
@@ -156,6 +227,118 @@ impl AppState {
         }
         Some(Command::DeleteThread {
             thread_id: id.clone(),
+        })
+    }
+
+    // ---- organizing threads -------------------------------------------------------------
+
+    /// Pins a thread to the top of the sidebar, or unpins it. Pinning also brings a settled or
+    /// snoozed thread back (the server does that).
+    pub fn set_thread_pinned(&self, id: &ThreadId, pinned: bool) -> Option<Command> {
+        let thread = self.threads.get(id).filter(|t| !t.archived)?;
+        (thread.activity.pinned_at.is_some() != pinned).then(|| Command::SetThreadPinned {
+            thread_id: id.clone(),
+            pinned,
+        })
+    }
+
+    /// Snoozes a thread until `until`. Not offered while the agent waits on an approval, and
+    /// not for a time that has passed.
+    pub fn snooze_thread(
+        &self,
+        id: &ThreadId,
+        until: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Option<Command> {
+        let thread = self.threads.get(id).filter(|t| !t.archived)?;
+        (until > now && thread.can_snooze(now)).then(|| Command::SnoozeThread {
+            thread_id: id.clone(),
+            until,
+        })
+    }
+
+    /// Wakes a snoozed thread now.
+    pub fn wake_thread(&self, id: &ThreadId, now: DateTime<Utc>) -> Option<Command> {
+        let thread = self.threads.get(id).filter(|t| !t.archived)?;
+        thread
+            .activity
+            .snoozed_until
+            .is_some_and(|until| until > now)
+            .then(|| Command::WakeThread {
+                thread_id: id.clone(),
+            })
+    }
+
+    /// Whether *Mark unread* is offered: the last run finished on its own (a stopped run never
+    /// reads as unread) and nothing is running.
+    pub fn can_mark_unread(&self, id: &ThreadId) -> bool {
+        use super::SessionStatus;
+        self.threads.get(id).is_some_and(|t| {
+            !t.archived
+                && !self.is_working(id)
+                && t.activity.run_completed_at.is_some()
+                && !matches!(
+                    t.session,
+                    Some(SessionStatus::Interrupted | SessionStatus::Stopped)
+                )
+        })
+    }
+
+    /// Marks a thread's last run unseen again, so it shows the *Done* tag (shown at once, as
+    /// the server will set the read mark just before the run finished).
+    pub fn mark_thread_unread(&mut self, id: &ThreadId) -> Option<Command> {
+        if !self.can_mark_unread(id) {
+            return None;
+        }
+        let thread = self.threads.get_mut(id)?;
+        let completed = thread.activity.run_completed_at?;
+        thread.activity.last_visited_at = Some(completed - chrono::Duration::milliseconds(1));
+        Some(Command::MarkThreadUnread {
+            thread_id: id.clone(),
+        })
+    }
+
+    /// Asks the server to write the thread a new title (not while it is already doing so).
+    pub fn regenerate_thread_title(&self, id: &ThreadId) -> Option<Command> {
+        let thread = self.threads.get(id).filter(|t| !t.archived)?;
+        (!thread.activity.regenerating_title).then(|| Command::RegenerateThreadTitle {
+            thread_id: id.clone(),
+        })
+    }
+
+    /// Lets a thread settle on its own again (`true`), or never (`false`).
+    pub fn set_thread_auto_settle(&self, id: &ThreadId, enabled: bool) -> Option<Command> {
+        let thread = self.threads.get(id).filter(|t| !t.archived)?;
+        (thread.activity.auto_settle_disabled == enabled).then(|| Command::SetThreadAutoSettle {
+            thread_id: id.clone(),
+            enabled,
+        })
+    }
+
+    // ---- project settings ---------------------------------------------------------------
+
+    /// Pins a project (it leads the by-project list and the project pickers), or unpins it.
+    pub fn set_project_pinned(&self, id: &ProjectId, pinned: bool) -> Option<Command> {
+        let project = self.project(id).filter(|p| !p.archived)?;
+        (project.pinned != pinned).then(|| Command::SetProjectPinned {
+            project_id: id.clone(),
+            pinned,
+        })
+    }
+
+    /// Saves one setting of a project. `None` when it would not change anything.
+    pub fn update_project(&self, id: &ProjectId, change: ProjectChange) -> Option<Command> {
+        let project = self.project(id)?;
+        let settings = &project.settings;
+        let unchanged = match &change {
+            ProjectChange::DefaultModel(model) => &settings.default_model == model,
+            ProjectChange::DefaultThreadEnvMode(mode) => project.default_workspace == *mode,
+            ProjectChange::AutoPull(on) => settings.auto_pull == *on,
+            ProjectChange::Scripts(scripts) => &settings.scripts == scripts,
+        };
+        (!unchanged).then(|| Command::UpdateProject {
+            project_id: id.clone(),
+            change,
         })
     }
 
@@ -218,3 +401,6 @@ impl AppState {
         });
     }
 }
+
+#[cfg(test)]
+mod tests;

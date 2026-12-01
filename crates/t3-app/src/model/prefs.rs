@@ -86,10 +86,33 @@ impl SidebarListMode {
     }
 }
 
+/// Which thread actions ask first: T3's per-device `confirmThreadArchive`, `confirmThreadDelete`
+/// and `confirmThreadUnpin` settings, with its defaults.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Confirmations {
+    /// Ask before archiving a thread (off by default).
+    pub thread_archive: bool,
+    /// Ask before deleting a thread and its history (on by default).
+    pub thread_delete: bool,
+    /// Ask before moving a thread out of the pinned section (off by default).
+    pub thread_unpin: bool,
+}
+
+impl Default for Confirmations {
+    fn default() -> Self {
+        Self {
+            thread_archive: false,
+            thread_delete: true,
+            thread_unpin: false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Preferences {
     pub theme: ThemePreference,
     pub sidebar_mode: SidebarListMode,
+    pub confirmations: Confirmations,
     pub default_model: Option<ModelSelection>,
     /// Project id → the model last picked there.
     pub last_models: BTreeMap<String, ModelSelection>,
@@ -155,6 +178,9 @@ impl Preferences {
         json!({
             "theme": self.theme.wire(),
             "sidebarListMode": self.sidebar_mode.wire(),
+            "confirmThreadArchive": self.confirmations.thread_archive,
+            "confirmThreadDelete": self.confirmations.thread_delete,
+            "confirmThreadUnpin": self.confirmations.thread_unpin,
             "defaultModel": self.default_model.as_ref().map(model_json),
             "lastModels": self.last_models.iter()
                 .map(|(project, model)| (project.clone(), model_json(model)))
@@ -174,6 +200,17 @@ impl Preferences {
                 .and_then(Value::as_str)
                 .and_then(SidebarListMode::parse)
                 .unwrap_or_default(),
+            confirmations: {
+                let default = Confirmations::default();
+                let flag = |key: &str, fallback: bool| {
+                    value.get(key).and_then(Value::as_bool).unwrap_or(fallback)
+                };
+                Confirmations {
+                    thread_archive: flag("confirmThreadArchive", default.thread_archive),
+                    thread_delete: flag("confirmThreadDelete", default.thread_delete),
+                    thread_unpin: flag("confirmThreadUnpin", default.thread_unpin),
+                }
+            },
             default_model: value.get("defaultModel").and_then(model_from_json),
             last_models: value
                 .get("lastModels")
@@ -226,6 +263,11 @@ mod tests {
         let prefs = Preferences {
             theme: ThemePreference::Dark,
             sidebar_mode: SidebarListMode::ByProject,
+            confirmations: Confirmations {
+                thread_archive: true,
+                thread_delete: false,
+                thread_unpin: true,
+            },
             default_model: Some(model(
                 "claudeAgent",
                 "claude-opus-5-5",
@@ -271,6 +313,22 @@ mod tests {
         assert_eq!(partial.default_model, None);
         assert_eq!(partial.last_models.len(), 1);
         assert_eq!(partial.last_models["p"].provider, ProviderKind::Codex);
+    }
+
+    #[test]
+    fn confirmations_default_as_in_t3_and_survive_a_partial_file() {
+        let defaults = Confirmations::default();
+        assert!(!defaults.thread_archive && defaults.thread_delete && !defaults.thread_unpin);
+        // An old file with none of them keeps T3's defaults rather than turning them all off.
+        assert_eq!(Preferences::from_json(&json!({})).confirmations, defaults);
+        let some = Preferences::from_json(&json!({"confirmThreadDelete": false}));
+        assert_eq!(
+            some.confirmations,
+            Confirmations {
+                thread_delete: false,
+                ..defaults
+            }
+        );
     }
 
     #[test]
