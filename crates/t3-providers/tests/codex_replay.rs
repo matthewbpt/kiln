@@ -478,6 +478,7 @@ async fn steering_is_sent_with_the_expected_turn_and_acknowledged() {
             message: TurnMessage {
                 message_id: "msg-2".into(),
                 text: "Actually, respond with exactly: steering fixture observed".into(),
+                ..Default::default()
             },
         })
         .await
@@ -683,4 +684,58 @@ async fn closing_a_session_mid_turn_stops_the_turn_and_reports_it() {
             .iter()
             .any(|f| f["method"] == "turn/interrupt")
     );
+}
+
+#[tokio::test]
+async fn a_message_with_an_image_reaches_codex_as_a_text_item_and_a_data_url() {
+    use base64::Engine as _;
+    use t3_providers::codex::replay::CodexReplay;
+    use t3_providers::provider::{TurnAttachment, TurnInput};
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("shot.png");
+    let png: &[u8] = b"\x89PNG\r\n\x1a\nrest";
+    std::fs::write(&image, png).unwrap();
+    let want = json!([
+        {"type": "text", "text": format!(
+            "look\n\n[Attached image \"shot.png\" is saved at: {}]", image.display())},
+        {"type": "image", "url": format!(
+            "data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png))},
+    ]);
+    let path = format!(
+        "{}/tests/fixtures/codex/simple.ndjson",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let patched: Vec<String> = std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let mut entry: Value = serde_json::from_str(line).unwrap();
+            if entry["label"] == "turn/start" && entry["type"] == "expect_outbound" {
+                entry["frame"]["params"]["input"] = want.clone();
+            }
+            entry.to_string()
+        })
+        .collect();
+    let replay = CodexReplay::parse(&patched.join("\n"), WORKSPACE).unwrap();
+    let (session, mut events) = codex::open(&replay, RuntimeMode::FullAccess).await;
+    session
+        .start_turn(TurnInput {
+            provider_turn_id: "turn-1".into(),
+            message: TurnMessage {
+                message_id: "msg-1".into(),
+                text: "look".into(),
+                attachments: vec![TurnAttachment {
+                    kind: "image".into(),
+                    id: "a".into(),
+                    name: "shot.png".into(),
+                    mime_type: "image/png".into(),
+                    path: image,
+                }],
+            },
+        })
+        .await
+        .unwrap();
+    collect_turn(&mut events).await;
+    replay.script.finished().await.unwrap();
+    session.close().await;
 }

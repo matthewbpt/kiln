@@ -11,6 +11,7 @@
 //! ```
 
 mod access;
+pub mod attachments;
 pub mod auth;
 pub mod cli;
 pub mod effects;
@@ -123,6 +124,7 @@ pub(crate) struct ServerState {
     pub orchestrator: Orchestrator,
     pub terminals: terminal::TerminalManager,
     pub connections: Arc<access::Connections>,
+    pub attachments: attachments::AttachmentStore,
 }
 
 /// A server that has loaded its home directory but is not listening yet.
@@ -155,7 +157,17 @@ impl App {
             std::sync::Arc::new(t3_store::SystemClock),
         )
         .context("opening the orchestration store")?;
+        let auth_store = AuthStore::open(&options.home).context("opening auth database")?;
+        let attachments = attachments::AttachmentStore::new(
+            options.home.join("attachments"),
+            auth::named_secret(
+                &auth_store.db,
+                attachments::AttachmentStore::signing_secret_name(),
+            )
+            .context("loading the attachment signing key")?,
+        );
         let orchestrator = Orchestrator::new(crate::orchestrator::OrchestratorParts {
+            attachments: attachments.clone(),
             store,
             clock: std::sync::Arc::new(t3_store::SystemClock),
             environment_id: environment_id.clone(),
@@ -167,7 +179,7 @@ impl App {
         let state = ServerState {
             descriptor: environment::descriptor(&environment_id, &label, &options.version),
             auth: environment::auth_descriptor(loopback_only),
-            auth_store: AuthStore::open(&options.home).context("opening auth database")?,
+            auth_store,
             home: options.home.clone(),
             cwd: std::env::current_dir()
                 .map(|cwd| cwd.display().to_string())
@@ -178,6 +190,7 @@ impl App {
             orchestrator,
             terminals: terminal::TerminalManager::new(terminal::ManagerOptions::default()),
             connections: Arc::new(access::Connections::new()),
+            attachments,
         };
         let state = Arc::new(state);
         let peer = Arc::new(
@@ -220,6 +233,7 @@ impl App {
         vcs_rpc::register(&mut registry, &self.state.orchestrator);
         pull_requests::register(&mut registry, &self.state.orchestrator, &self.pull_requests);
         terminal::register(&mut registry, &self.state.terminals);
+        attachments::register(&mut registry, &self.state.attachments);
         registry
     }
 
@@ -273,6 +287,7 @@ impl App {
         let mcp = self.peer.attach(mcp);
         let mut router = http::router(self.state.clone(), registry)
             .merge(self.peer.routes())
+            .merge(attachments::routes(self.state.attachments.clone()))
             .merge(mcp.router());
         if let Some(extra) = self.extra_routes {
             router = router.merge(extra);

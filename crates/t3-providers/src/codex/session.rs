@@ -19,8 +19,9 @@ use crate::jsonrpc::CallError;
 use crate::models::{ModelSelection, ProviderModel};
 use crate::provider::{
     NativeThread, OpenSessionInput, ProviderSession, RuntimeMode, RuntimePolicy,
-    RuntimeRequestResponse, SteerInput, TurnInput,
+    RuntimeRequestResponse, SteerInput, TurnInput, TurnMessage, image_mime_from_bytes,
 };
+use base64::Engine as _;
 
 /// Session setup and turn start answer promptly; silence this long means a wedged app-server.
 const REQUEST_DEADLINE: Duration = Duration::from_secs(120);
@@ -340,7 +341,8 @@ impl Actor {
             self.runtime_policy.runtime_mode,
             &self.additional_directories,
         );
-        let params = turn_start_params(
+        let input_items = codex_input(&input.message).await?;
+        let mut params = turn_start_params(
             &self.native_thread_id,
             &input.message.text,
             &self.cwd,
@@ -350,6 +352,7 @@ impl Actor {
             summary,
             self.instructions.as_deref(),
         );
+        params["input"] = input_items;
         let response = self.call("turn/start", params).await?;
         let native_turn_id = response["turn"]["id"]
             .as_str()
@@ -377,6 +380,7 @@ impl Actor {
     }
 
     async fn steer(&mut self, input: SteerInput) -> Result<()> {
+        let input_items = codex_input(&input.message).await?;
         let native_turn_id = self
             .active_turn(&input.provider_turn_id)?
             .native_turn_id
@@ -388,7 +392,7 @@ impl Actor {
         let params = json!({
             "threadId": self.native_thread_id,
             "expectedTurnId": native_turn_id,
-            "input": [{"type": "text", "text": input.message.text}],
+            "input": input_items,
         });
         let outcome = self.control_call("turn/steer", params).await;
         // The turn may have ended while the call was in flight; the steer still settles.
@@ -521,4 +525,34 @@ impl Actor {
             None => self.session_status(SessionStatus::Stopped, None),
         }
     }
+}
+
+/// `turn/start` input: the text (with the saved paths), then each native image as a data URL
+/// (`toCodexInput`).
+async fn codex_input(message: &TurnMessage) -> Result<Value> {
+    let mut items = Vec::new();
+    let text = message.text_with_attachment_paths();
+    if !text.is_empty() {
+        items.push(json!({"type": "text", "text": text}));
+    }
+    for attachment in message.attachments.iter().filter(|a| a.is_native_image()) {
+        let bytes = tokio::fs::read(&attachment.path).await.map_err(|error| {
+            ProviderError::Protocol(format!(
+                "Failed to read attachment '{}': {error}",
+                attachment.id
+            ))
+        })?;
+        let mime = image_mime_from_bytes(&bytes)
+            .map_or_else(|| attachment.mime_type.to_ascii_lowercase(), str::to_owned);
+        items.push(json!({
+            "type": "image",
+            "url": format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(&bytes)),
+        }));
+    }
+    if items.is_empty() {
+        return Err(ProviderError::Protocol(
+            "Turn requires non-empty text or attachments.".into(),
+        ));
+    }
+    Ok(Value::Array(items))
 }
