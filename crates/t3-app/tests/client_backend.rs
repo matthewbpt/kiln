@@ -765,3 +765,141 @@ async fn a_projects_repository_and_a_large_repositorys_refs_come_through_the_emb
 
     launched.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_workspaces_files_are_listed_folder_by_folder_and_read_through_the_server() {
+    let home = tempfile::tempdir().unwrap();
+    let launched = launch(
+        tokio::runtime::Handle::current(),
+        local_options(home.path()),
+    )
+    .await
+    .unwrap();
+    let rx = launched.backend.subscribe();
+    assert!(matches!(rx.recv().await.unwrap(), Update::Snapshot(_)));
+    let local = next(&rx, |u| connected(u, "Local")).await;
+
+    // A repository with a nested folder, an ignored folder, a binary file and a file over the
+    // server's read limit.
+    let repo = repository();
+    let dir = repo.path();
+    std::fs::create_dir_all(dir.join("src/ui")).unwrap();
+    std::fs::create_dir_all(dir.join("build")).unwrap();
+    std::fs::write(dir.join(".gitignore"), "build/\n").unwrap();
+    std::fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(dir.join("src/ui/mod.rs"), "// ui\n").unwrap();
+    std::fs::write(dir.join("build/out.txt"), "x").unwrap();
+    std::fs::write(dir.join("logo.bin"), [0u8, 1, 2, 3, 0, 9]).unwrap();
+    std::fs::write(dir.join("big.txt"), "y".repeat(1_100_000)).unwrap();
+    let cwd = dir.canonicalize().unwrap().display().to_string();
+
+    let list = |directory: &str| {
+        launched.backend.execute(Command::ListDirectory {
+            environment_id: local.id.clone(),
+            cwd: cwd.clone(),
+            directory: directory.into(),
+        });
+    };
+    let listing = |directory: &'static str| {
+        let rx = rx.clone();
+        async move {
+            next(&rx, |u| match u {
+                Update::DirectoryListed {
+                    directory: d,
+                    result,
+                    ..
+                } if d == directory => Some(result.clone()),
+                _ => None,
+            })
+            .await
+        }
+    };
+
+    // The top level holds only its own children, folders and files, with git's ignore flag.
+    list("");
+    let top = listing("").await.unwrap();
+    let find = |entries: &[FileEntry], path: &str| entries.iter().find(|e| e.path == path).cloned();
+    assert_eq!(
+        find(&top, "src").map(|e| e.kind),
+        Some(EntryKind::Directory)
+    );
+    assert!(find(&top, "README.md").is_some_and(|e| e.kind == EntryKind::File && !e.ignored));
+    assert!(find(&top, "build").is_some_and(|e| e.ignored), "{top:?}");
+    assert!(find(&top, ".git").is_none());
+    assert!(
+        find(&top, "src/main.rs").is_none(),
+        "no deeper paths: {top:?}"
+    );
+
+    // A folder is listed when asked for.
+    list("src");
+    let src = listing("src").await.unwrap();
+    assert_eq!(
+        src.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(),
+        ["src/main.rs", "src/ui"]
+    );
+
+    // A folder that is not there says why instead of hanging.
+    list("nope");
+    let missing = listing("nope").await;
+    assert!(missing.is_err(), "{missing:?}");
+
+    let read = |path: &str| {
+        launched.backend.execute(Command::ReadFile {
+            environment_id: local.id.clone(),
+            cwd: cwd.clone(),
+            path: path.into(),
+        });
+    };
+    let body = |path: &'static str| {
+        let rx = rx.clone();
+        async move {
+            next(&rx, |u| match u {
+                Update::FileRead {
+                    path: p, result, ..
+                } if p == path => Some(result.clone()),
+                _ => None,
+            })
+            .await
+        }
+    };
+
+    read("src/main.rs");
+    assert_eq!(
+        body("src/main.rs").await,
+        Ok(FileBody::Text {
+            contents: "fn main() {}\n".into(),
+            byte_length: 13,
+            truncated: false,
+        })
+    );
+
+    // Not text: the answer is a binary file with its size, not an error.
+    read("logo.bin");
+    assert_eq!(
+        body("logo.bin").await,
+        Ok(FileBody::Binary {
+            byte_length: Some(6)
+        })
+    );
+
+    // Past the read limit the server cuts the text off and says so.
+    read("big.txt");
+    let Ok(FileBody::Text {
+        contents,
+        byte_length,
+        truncated,
+    }) = body("big.txt").await
+    else {
+        panic!("expected text");
+    };
+    assert!(truncated && byte_length == 1_100_000 && contents.len() < 1_100_000);
+
+    // A missing file and a path that leaves the workspace are errors with a reason.
+    read("gone.rs");
+    assert!(body("gone.rs").await.is_err());
+    read("../outside.txt");
+    assert!(body("../outside.txt").await.is_err());
+
+    launched.shutdown().await;
+}

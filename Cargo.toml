@@ -45,7 +45,8 @@ tokio-tungstenite = "0.30"
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
 jsonschema = { version = "0.63", default-features = false }
 # GPUI via GPUI Kit (pinned weekly gpui-pre snapshot + gpui-base + gpui-component). Upgrade on purpose.
-gpui-kit = "=0.11.0"
+# `syntect`: the editor (file viewer) and markdown code blocks highlight with it.
+gpui-kit = { version = "=0.11.0", features = ["syntect"] }
 # Must match gpui-kit's gpui-pre snapshot; used on Linux to enable Wayland (gpui-kit only forwards x11).
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14" }
 

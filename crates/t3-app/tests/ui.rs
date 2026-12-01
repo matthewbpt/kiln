@@ -2094,3 +2094,329 @@ fn an_unsent_draft_is_still_there_after_visiting_another_thread(cx: &mut TestApp
         assert_eq!(workspace.read(cx).composer_value(cx), "a half-written idea");
     });
 }
+
+// ---- file viewer ------------------------------------------------------------------------------
+
+mod files {
+    use super::*;
+    use gpui_kit::MouseButton;
+    use gpui_kit::test::ClickOptions;
+    use t3_app::model::{EntryKind, FileBody, FileEntry, SidebarPanel, WorkspaceRoot};
+
+    fn entry(path: &str, kind: EntryKind) -> FileEntry {
+        FileEntry {
+            path: path.into(),
+            kind,
+            ignored: false,
+        }
+    }
+
+    fn root(workspace: &Entity<Workspace>, cx: &mut gpui_kit::App) -> WorkspaceRoot {
+        workspace.read(cx).state().selected_file_root().unwrap()
+    }
+
+    fn listed(root: &WorkspaceRoot, directory: &str, entries: Vec<FileEntry>) -> Update {
+        Update::DirectoryListed {
+            environment_id: root.environment_id.clone(),
+            cwd: root.cwd.clone(),
+            directory: directory.into(),
+            result: Ok(entries),
+        }
+    }
+
+    fn read(root: &WorkspaceRoot, path: &str, contents: &str) -> Update {
+        Update::FileRead {
+            environment_id: root.environment_id.clone(),
+            cwd: root.cwd.clone(),
+            path: path.into(),
+            result: Ok(FileBody::Text {
+                contents: contents.into(),
+                byte_length: contents.len() as u64,
+                truncated: false,
+            }),
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_files_panel_lists_lazily_and_a_click_opens_a_tab(cx: &mut TestAppContext) {
+        let (window, workspace, commands, _, pushed) = open_with_hooks(cx);
+        let tx = pushed.borrow().clone().unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("tree-row-src").is_none());
+            window.click("sidebar-panel-files", cx);
+            assert_eq!(
+                workspace.read(cx).state().sidebar_panel(),
+                SidebarPanel::Files
+            );
+        })
+        .unwrap();
+        // The thread's worktree is listed on its own machine, nothing else yet.
+        let root = cx
+            .update_window(window.into(), |_, _, cx| root(&workspace, cx))
+            .unwrap();
+        assert!(root.cwd.ends_with("t3-rust/ui1"), "{root:?}");
+        assert_eq!(
+            commands.borrow().clone(),
+            vec![Command::ListDirectory {
+                environment_id: root.environment_id.clone(),
+                cwd: root.cwd.clone(),
+                directory: String::new(),
+            }]
+        );
+        commands.borrow_mut().clear();
+
+        tx.try_send(listed(
+            &root,
+            "",
+            vec![
+                entry("README.md", EntryKind::File),
+                entry("src", EntryKind::Directory),
+            ],
+        ))
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("tree-row-src").is_some());
+            // Opening a folder asks for its entries, once.
+            window.click("tree-row-src", cx);
+        })
+        .unwrap();
+        assert!(matches!(
+            commands.borrow().as_slice(),
+            [Command::ListDirectory { directory, .. }] if directory == "src"
+        ));
+        commands.borrow_mut().clear();
+
+        // No tab bar until a file is open; then the chat tab comes first.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("file-tabs").is_none());
+            window.click("tree-row-README.md", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("file-tabs").is_some());
+            assert!(window.try_find("file-tab-chat").is_some());
+            assert!(window.try_find("file-tab-README.md").is_some());
+            assert!(window.try_find("file-loading").is_some());
+        })
+        .unwrap();
+        assert!(matches!(
+            commands.borrow().as_slice(),
+            [Command::ReadFile { path, .. }] if path == "README.md"
+        ));
+    }
+
+    #[gpui_kit::test]
+    fn markdown_renders_with_a_source_toggle_and_code_shows_in_an_editor(cx: &mut TestAppContext) {
+        let (window, workspace, _, _, pushed) = open_with_hooks(cx);
+        let tx = pushed.borrow().clone().unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            workspace.update(cx, |ws, cx| {
+                ws.open_file("README.md", cx);
+                ws.open_file("src/main.rs", cx);
+            });
+        })
+        .unwrap();
+        let root = cx
+            .update_window(window.into(), |_, _, cx| root(&workspace, cx))
+            .unwrap();
+        tx.try_send(read(&root, "README.md", "# Title\n\nSome *text*.\n"))
+            .unwrap();
+        tx.try_send(read(&root, "src/main.rs", "fn main() {}\n"))
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            // main.rs is up: a read-only editor, no markdown toggle.
+            assert!(window.try_find("file-editor").is_some());
+            assert!(window.try_find("file-mode-source").is_none());
+            window.click("file-tab-README.md", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("markdown-preview").is_some());
+            assert!(window.try_find("file-editor").is_none());
+            window.click("file-mode-source", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("markdown-preview").is_none());
+            assert!(window.try_find("file-editor").is_some());
+            window.click("file-mode-preview", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("markdown-preview").is_some());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn binary_and_missing_files_get_placeholders(cx: &mut TestAppContext) {
+        let (window, workspace, _, _, pushed) = open_with_hooks(cx);
+        let tx = pushed.borrow().clone().unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            workspace.update(cx, |ws, cx| {
+                ws.open_file("a.bin", cx);
+            });
+        })
+        .unwrap();
+        let root = cx
+            .update_window(window.into(), |_, _, cx| root(&workspace, cx))
+            .unwrap();
+        tx.try_send(Update::FileRead {
+            environment_id: root.environment_id.clone(),
+            cwd: root.cwd.clone(),
+            path: "a.bin".into(),
+            result: Ok(FileBody::Binary {
+                byte_length: Some(2048),
+            }),
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("binary-file").is_some());
+            workspace.update(cx, |ws, cx| {
+                ws.open_file("gone.rs", cx);
+            });
+        })
+        .unwrap();
+        tx.try_send(Update::FileRead {
+            environment_id: root.environment_id.clone(),
+            cwd: root.cwd.clone(),
+            path: "gone.rs".into(),
+            result: Err("no such file".into()),
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("file-error").is_some());
+            assert!(window.try_find("retry-file").is_some());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn tabs_close_by_button_middle_click_and_the_shortcut(cx: &mut TestAppContext) {
+        let (window, workspace, commands, _, _) = open_with_hooks(cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            workspace.update(cx, |ws, cx| {
+                for p in ["a.rs", "b.rs", "c.rs", "d.rs"] {
+                    ws.open_file(p, cx);
+                }
+            });
+            window.render_frame(cx);
+            let open = |cx: &mut gpui_kit::App| workspace.read(cx).state().file_tabs().len();
+            assert_eq!(open(cx), 5);
+
+            window.click("close-file-tab-d.rs", cx);
+            window.render_frame(cx);
+            assert_eq!(open(cx), 4);
+
+            window.click_with_options(
+                "file-tab-c.rs",
+                ClickOptions::new().with_button(MouseButton::Middle),
+                cx,
+            );
+            window.render_frame(cx);
+            assert_eq!(open(cx), 3);
+            // The tab to its left is up.
+            let active = workspace.read(cx).state().active_file().cloned();
+            assert_eq!(active.map(|f| f.path), Some("b.rs".into()));
+
+            // ⌘W closes the tab that is up, and does nothing on the chat.
+            window.press("secondary-w", cx);
+            window.render_frame(cx);
+            assert_eq!(open(cx), 2);
+            window.click("file-tab-chat", cx);
+            window.render_frame(cx);
+            window.press("secondary-w", cx);
+            assert_eq!(open(cx), 2);
+            // Back to the chat tab: the transcript and composer are on screen again.
+            assert!(window.try_find("file-view").is_none());
+        })
+        .unwrap();
+        assert!(
+            commands
+                .borrow()
+                .iter()
+                .all(|c| matches!(c, Command::ReadFile { .. }))
+        );
+    }
+
+    #[gpui_kit::test]
+    fn each_thread_keeps_its_own_tabs(cx: &mut TestAppContext) {
+        let (window, workspace, _, _, _) = open_with_hooks(cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            workspace.update(cx, |ws, cx| ws.open_file("a.rs", cx));
+            window.render_frame(cx);
+            assert!(window.try_find("file-tab-a.rs").is_some());
+            window.click("thread-t-relay", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("file-tabs").is_none());
+            window.click("thread-t-sidebar", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("file-tab-a.rs").is_some());
+            assert!(window.try_find("file-view").is_some(), "still the file up");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_files_header_in_the_diff_opens_it_in_a_tab(cx: &mut TestAppContext) {
+        use t3_app::model::diff::DiffScope;
+        let (window, workspace, _, _, pushed) = open_with_hooks(cx);
+        let tx = pushed.borrow().clone().unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press("secondary-d", cx);
+        })
+        .unwrap();
+        tx.try_send(Update::DiffLoaded {
+            thread_id: ThreadId::new("t-sidebar"),
+            scope: DiffScope::FullThread,
+            result: Ok(t3_app::demo::DEMO_DIFF.to_owned()),
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(gpui_kit::ElementId::named_usize("diff-open-file", 0), cx);
+            window.render_frame(cx);
+            let opened = workspace.read(cx).state().active_file().cloned();
+            assert_eq!(
+                opened.map(|f| f.path),
+                Some("crates/t3-app/src/ui/sidebar.rs".into())
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn revealing_a_file_shows_the_files_list_with_its_folders_open(cx: &mut TestAppContext) {
+        let (window, workspace, commands, _, _) = open_with_hooks(cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            workspace.update(cx, |ws, cx| ws.open_file("src/ui/a.rs", cx));
+            window.render_frame(cx);
+            commands.borrow_mut().clear();
+            window.click("reveal-file", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                workspace.read(cx).state().sidebar_panel(),
+                SidebarPanel::Files
+            );
+        })
+        .unwrap();
+        let dirs: Vec<String> = commands
+            .borrow()
+            .iter()
+            .filter_map(|c| match c {
+                Command::ListDirectory { directory, .. } => Some(directory.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(dirs, ["", "src", "src/ui"]);
+    }
+}

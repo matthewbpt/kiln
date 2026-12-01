@@ -5,6 +5,7 @@
 //!       [--dialog] [--wait SECS] [--dark] [--no-embedded-server] [--demo]
 //!       [--terminal SCRIPT] [--palette [QUERY]] [--settings] [--diff]
 //!       [--list-mode merged|byMachine|byProject] [--open-shelves]
+//!       [--files] [--open PATH]... [--expand DIR]... [--source] [--tab N]
 //! Env: T3R_HOME (use a temp dir!).
 //! Linux: GPUI cannot render offscreen there, so the example falls back to capturing the live X11
 //! window with `import`/`xwininfo`; run it as `env -u WAYLAND_DISPLAY ...` (XWayland).
@@ -61,6 +62,9 @@ fn main() {
     let (mut demo, mut terminal, mut diff) = (false, None::<String>, false);
     let (mut palette, mut settings) = (None::<String>, false);
     let (mut list_mode, mut open_shelves) = (None::<String>, false);
+    let (mut files, mut open_files, mut expand) =
+        (false, Vec::<String>::new(), Vec::<String>::new());
+    let (mut source, mut tab) = (false, None::<usize>);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--pair" => options.pair = args.next(),
@@ -75,6 +79,11 @@ fn main() {
             "--terminal" => terminal = args.next(),
             "--list-mode" => list_mode = args.next(),
             "--open-shelves" => open_shelves = true,
+            "--files" => files = true,
+            "--open" => open_files.extend(args.next()),
+            "--expand" => expand.extend(args.next()),
+            "--source" => source = true,
+            "--tab" => tab = args.next().and_then(|s| s.parse().ok()),
             "--no-embedded-server" => options.embedded = false,
             other => panic!("unknown argument {other}"),
         }
@@ -95,7 +104,7 @@ fn main() {
     };
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(t3_app::assets::AppAssets)
         .run(move |cx: &mut App| {
             t3_app::init(cx);
             theme::apply(
@@ -142,6 +151,21 @@ fn main() {
                                 if let Some(id) = id {
                                     ws.select_thread(&id, window, cx);
                                 }
+                            }
+                            if files {
+                                ws.show_sidebar_panel(t3_app::model::SidebarPanel::Files, cx);
+                            }
+                            for dir in &expand {
+                                ws.toggle_file_dir_for_screenshot(dir, cx);
+                            }
+                            for path in &open_files {
+                                ws.open_file(path, cx);
+                            }
+                            if source {
+                                ws.set_file_mode(t3_app::model::ViewMode::Source, cx);
+                            }
+                            if let Some(n) = tab {
+                                ws.activate_nth_tab_for_screenshot(n, cx);
                             }
                             if dialog {
                                 ws.open_add_environment(window, cx);

@@ -334,6 +334,8 @@ fn render_row(
             let file = &files[*index];
             let (badge, color) = status_badge(file.status, tokens);
             let path = file.path.clone();
+            let open_path = file.path.clone();
+            let deleted = file.status == FileStatus::Deleted;
             let title = match &file.old_path {
                 Some(old) => format!("{old} → {}", file.path),
                 None => file.path.clone(),
@@ -370,6 +372,28 @@ fn render_row(
                         .child(badge),
                 )
                 .child(mono(div()).flex_1().min_w_0().truncate().child(title))
+                // Open the file in a tab (a deleted file has nothing to open).
+                .when(!deleted, |d| {
+                    d.child(
+                        div()
+                            .id(ElementId::named_usize("diff-open-file", ix))
+                            .test_support()
+                            .flex_none()
+                            .p_0p5()
+                            .rounded_sm()
+                            .text_color(tokens.muted_foreground)
+                            .hover(|s| s.bg(tokens.border).text_color(tokens.foreground))
+                            .tooltip(|window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new("Open file")
+                                    .build(window, cx)
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.open_file(&open_path, cx);
+                            }))
+                            .child(Icon::new(IconName::ExternalLink).xsmall()),
+                    )
+                })
                 .when(file.additions > 0, |d| {
                     d.child(
                         mono(div())

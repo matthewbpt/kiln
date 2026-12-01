@@ -172,7 +172,18 @@ impl Workspace {
         )
         .size_full();
 
+        let tabs = self.render_file_tabs(cx);
+        if let Some(file_view) = self.render_file_view(window, cx) {
+            // A file tab is up: it takes the place of the chat (and its composer).
+            return main
+                .child(header)
+                .children(tabs)
+                .child(file_view)
+                .children(self.render_terminal_dock(cx));
+        }
+
         main.child(header)
+            .children(tabs)
             .child(
                 div()
                     .id("transcript")

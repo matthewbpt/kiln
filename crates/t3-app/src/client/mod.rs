@@ -748,6 +748,64 @@ impl ClientBackend {
         });
     }
 
+    /// Lists one folder of a workspace (the file tree).
+    fn list_directory(&self, environment_id: EnvironmentId, cwd: String, directory: String) {
+        let shared = self.shared.clone();
+        let client = self.shared.registry.get(environment_id.as_str());
+        self.shared.handle.spawn(async move {
+            let result = match client {
+                None => Err("The environment is not available.".to_owned()),
+                Some(client) => client
+                    .call(
+                        "projects.listEntries",
+                        map::list_entries_input(&cwd, &directory),
+                    )
+                    .await
+                    .map(|value| map::file_entries(&value))
+                    .map_err(|error| map::file_error(&error)),
+            };
+            shared.broadcast(Update::DirectoryListed {
+                environment_id,
+                cwd,
+                directory,
+                result,
+            });
+        });
+    }
+
+    /// Reads a workspace file (the file viewer). A file that is not text is reported with its
+    /// size instead of failing.
+    fn read_file(&self, environment_id: EnvironmentId, cwd: String, path: String) {
+        let shared = self.shared.clone();
+        let client = self.shared.registry.get(environment_id.as_str());
+        self.shared.handle.spawn(async move {
+            let result = match client {
+                None => Err("The environment is not available.".to_owned()),
+                Some(client) => match client
+                    .call("projects.readFile", map::read_file_input(&cwd, &path))
+                    .await
+                {
+                    Ok(value) => map::file_text(&value),
+                    Err(error) if map::is_binary_failure(&error) => {
+                        let byte_length = client
+                            .call("filesystem.getMetadata", map::metadata_input(&cwd, &path))
+                            .await
+                            .ok()
+                            .and_then(|value| map::metadata_size(&value));
+                        Ok(crate::model::FileBody::Binary { byte_length })
+                    }
+                    Err(error) => Err(map::file_error(&error)),
+                },
+            };
+            shared.broadcast(Update::FileRead {
+                environment_id,
+                cwd,
+                path,
+                result,
+            });
+        });
+    }
+
     /// Lists the folders on an environment's machine under a partly typed path.
     fn browse_directory(&self, environment_id: EnvironmentId, partial_path: String) {
         let shared = self.shared.clone();
@@ -920,6 +978,8 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::CreateProject { .. }
         | Command::LaunchThread { .. }
         | Command::LoadRefs { .. }
+        | Command::ListDirectory { .. }
+        | Command::ReadFile { .. }
         | Command::RenameProject { .. }
         | Command::SetProjectArchived { .. }
         | Command::SetProjectPinned { .. }
@@ -1044,6 +1104,16 @@ impl Backend for ClientBackend {
                 query,
                 cursor,
             } => self.load_refs(environment_id, cwd, query, cursor),
+            Command::ListDirectory {
+                environment_id,
+                cwd,
+                directory,
+            } => self.list_directory(environment_id, cwd, directory),
+            Command::ReadFile {
+                environment_id,
+                cwd,
+                path,
+            } => self.read_file(environment_id, cwd, path),
             launch @ Command::LaunchThread { .. } => self.launch_thread(launch),
             command @ (Command::RenameProject { .. }
             | Command::SetProjectArchived { .. }
