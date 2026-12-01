@@ -3,6 +3,7 @@
 //! command palette) as `impl Workspace` blocks.
 
 mod archived;
+mod attachments;
 mod branch_picker;
 mod composer;
 mod confirm_settings;
@@ -27,6 +28,7 @@ mod thread_view;
 
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use chrono::Utc;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
@@ -145,6 +147,10 @@ pub struct Workspace {
     transcript: ListState,
     /// Thread whose transcript `transcript` currently mirrors.
     list_thread: Option<ThreadId>,
+    /// Decoded images for the composer's thumbnails and the transcript's, by attachment key.
+    images: HashMap<String, Arc<Image>>,
+    /// Images pasted so far: names the next (`pasted-image-N.png`).
+    pasted_images: u32,
     sidebar_width: Pixels,
     resizing_sidebar: bool,
     resizing_terminal: bool,
@@ -276,6 +282,8 @@ impl Workspace {
             composer,
             transcript,
             list_thread: None,
+            images: HashMap::new(),
+            pasted_images: 0,
             sidebar_width: px(272.),
             resizing_sidebar: false,
             resizing_terminal: false,
@@ -329,6 +337,11 @@ impl Workspace {
     }
 
     /// Current text in the composer field.
+    /// The message the window is showing as a notice, if any.
+    pub fn notice(&self) -> Option<&str> {
+        self.notice.as_deref()
+    }
+
     pub fn composer_value(&self, cx: &App) -> String {
         self.composer.read(cx).value().to_string()
     }
@@ -341,6 +354,9 @@ impl Workspace {
     fn apply_update(&mut self, update: Update, cx: &App) {
         let is_snapshot = matches!(update, Update::Snapshot(_));
         let outcome = self.state.apply(update);
+        for load in self.state.take_attachment_loads() {
+            self.backend.execute(load);
+        }
         if is_snapshot && self.state.selected().is_none() && !self.state.is_drafting() {
             self.state.select_next();
         }

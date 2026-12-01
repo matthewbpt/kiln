@@ -433,6 +433,7 @@ fn composer_submit_emits_send_appends_user_message_clears_draft_and_bumps_thread
         text,
         model,
         runtime_mode,
+        ..
     } = cmd
     else {
         panic!("expected SendMessage, got {cmd:?}");
@@ -446,7 +447,7 @@ fn composer_submit_emits_send_appends_user_message_clears_draft_and_bumps_thread
     let items = s.transcript(&a1).items();
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].id, message_id);
-    assert!(matches!(&items[0].kind, ItemKind::UserMessage { text } if text == "fix the bug"));
+    assert!(matches!(&items[0].kind, ItemKind::UserMessage { text, .. } if text == "fix the bug"));
     // Sending starts a run, so the thread moves to the Working shelf.
     assert_eq!(s.sidebar_list().working.count, 1);
     assert_eq!(list_ids(&s), ids(&["a2", "b1", "r1"]));
@@ -464,6 +465,7 @@ fn composer_submit_emits_send_appends_user_message_clears_draft_and_bumps_thread
             created_at: t(10),
             kind: ItemKind::UserMessage {
                 text: "fix the bug".into(),
+                attachments: Vec::new(),
             },
         },
     });
@@ -1669,4 +1671,152 @@ fn a_thread_archived_here_stays_when_the_server_drops_it_from_the_live_stream() 
     // A live thread's removal is always a removal.
     s.apply(Update::ThreadRemoved(tid("b1")));
     assert!(s.thread(&tid("b1")).is_none());
+}
+
+// ---- composer attachments -------------------------------------------------------------
+
+fn png() -> std::sync::Arc<[u8]> {
+    std::sync::Arc::from(&b"\x89PNG\r\n\x1a\nxx"[..])
+}
+
+#[test]
+fn an_image_pasted_into_a_thread_composer_is_sent_with_the_message_and_shown_at_once() {
+    let mut s = state();
+    let a1 = ThreadId::new("a1");
+    s.select(&a1);
+    s.add_composer_attachment("shot.png", "image/png", png()).unwrap();
+    s.add_composer_attachment("notes.txt", "text/plain", std::sync::Arc::from(&b"hi"[..]))
+        .unwrap();
+    assert_eq!(s.composer_attachments().len(), 2);
+    // An image alone is a message (T3 sends them without text).
+    assert_eq!(s.composer_action(), ComposerAction::Send { enabled: true });
+
+    let first = s.composer_attachments()[0].id;
+    s.remove_composer_attachment(first);
+    assert_eq!(s.composer_attachments().len(), 1);
+    s.add_composer_attachment("shot.png", "image/png", png()).unwrap();
+
+    s.set_draft("what is this?");
+    let Some(Command::SendMessage { attachments, .. }) = s.submit_composer(t(10)) else {
+        panic!("expected a send");
+    };
+    assert_eq!(
+        attachments.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
+        ["notes.txt", "shot.png"]
+    );
+    assert_eq!(attachments[1].mime_type, "image/png");
+    assert!(s.composer_attachments().is_empty(), "the composer is emptied");
+
+    let items = s.transcript(&a1).items();
+    let ItemKind::UserMessage { attachments: shown, .. } = &items[0].kind else {
+        panic!("a user message");
+    };
+    assert_eq!(shown.len(), 2);
+    assert_eq!(shown[1].kind, AttachmentKind::Image);
+    assert!(s.attachment_preview(&shown[1]).is_some(), "the thumbnail needs no fetch");
+}
+
+#[test]
+fn a_message_with_only_attachments_is_sendable_and_one_with_nothing_is_not() {
+    let mut s = state();
+    s.select(&ThreadId::new("a1"));
+    assert_eq!(s.composer_action(), ComposerAction::Send { enabled: false });
+    s.add_composer_attachment("n.txt", "text/plain", std::sync::Arc::from(&b"hi"[..])).unwrap();
+    let Some(Command::SendMessage { text, attachments, .. }) = s.submit_composer(t(10)) else {
+        panic!("expected a send");
+    };
+    assert_eq!((text.as_str(), attachments.len()), ("", 1));
+}
+
+#[test]
+fn attachments_stay_with_the_thread_they_were_added_to() {
+    let mut s = state();
+    s.select(&ThreadId::new("a1"));
+    s.add_composer_attachment("a.png", "image/png", png()).unwrap();
+    s.select(&ThreadId::new("a2"));
+    assert!(s.composer_attachments().is_empty());
+    s.select(&ThreadId::new("a1"));
+    assert_eq!(s.composer_attachments().len(), 1);
+}
+
+#[test]
+fn a_file_that_cannot_be_attached_is_refused_with_a_message() {
+    let mut s = state();
+    s.select(&ThreadId::new("a1"));
+    let error = s
+        .add_composer_attachment("x.bmp", "image/bmp", std::sync::Arc::from(&b"bmp"[..]))
+        .unwrap_err();
+    assert!(error.contains("cannot be sent"), "{error}");
+    assert!(s.composer_attachments().is_empty());
+}
+
+#[test]
+fn images_the_server_has_are_fetched_once_and_a_sent_message_keeps_its_own_bytes() {
+    let mut s = state();
+    let a1 = ThreadId::new("a1");
+    s.select(&a1);
+    let from_server = MessageAttachment {
+        id: "a1-0001".into(),
+        name: "shot.png".into(),
+        mime_type: "image/png".into(),
+        size_bytes: 11,
+        kind: AttachmentKind::Image,
+        local: None,
+    };
+    let file = MessageAttachment {
+        id: "a1-0002-txt".into(),
+        name: "n.txt".into(),
+        kind: AttachmentKind::File,
+        ..from_server.clone()
+    };
+    let message = |attachments: Vec<MessageAttachment>| TranscriptItem {
+        id: ItemId::new("m1"),
+        created_at: t(1),
+        kind: ItemKind::UserMessage { text: "see".into(), attachments },
+    };
+    s.apply(Update::ItemUpserted {
+        thread_id: a1.clone(),
+        item: message(vec![from_server.clone(), file]),
+    });
+    // Only the image needs a thumbnail, and it is asked for once however often it is reported.
+    let loads = s.take_attachment_loads();
+    assert_eq!(
+        loads,
+        vec![Command::LoadAttachment { thread_id: a1.clone(), attachment: from_server.clone() }]
+    );
+    s.apply(Update::ItemUpserted { thread_id: a1.clone(), item: message(vec![from_server.clone()]) });
+    assert!(s.take_attachment_loads().is_empty());
+
+    assert_eq!(s.attachment_preview(&from_server), None);
+    s.apply(Update::AttachmentLoaded {
+        attachment_id: "a1-0001".into(),
+        result: Ok(png()),
+    });
+    assert_eq!(s.attachment_preview(&from_server), Some(png()));
+
+    // The server's copy of a message sent from here keeps the thumbnail shown while it was sent.
+    s.add_composer_attachment("mine.png", "image/png", png()).unwrap();
+    let Some(Command::SendMessage { message_id, .. }) = s.submit_composer(t(10)) else {
+        panic!("a send");
+    };
+    let echoed = MessageAttachment {
+        id: "a1-0003".into(),
+        name: "mine.png".into(),
+        size_bytes: png().len() as u64,
+        ..from_server
+    };
+    s.apply(Update::ItemUpserted {
+        thread_id: a1.clone(),
+        item: TranscriptItem {
+            id: message_id,
+            created_at: t(10),
+            kind: ItemKind::UserMessage { text: String::new(), attachments: vec![echoed.clone()] },
+        },
+    });
+    assert!(s.take_attachment_loads().is_empty(), "nothing to fetch: the bytes are here");
+    let items = s.transcript(&a1).items();
+    let ItemKind::UserMessage { attachments: stored, .. } = &items.last().unwrap().kind else {
+        panic!("a user message");
+    };
+    assert_eq!(s.attachment_preview(&stored[0]), Some(png()));
 }

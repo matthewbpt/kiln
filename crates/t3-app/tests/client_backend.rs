@@ -409,6 +409,7 @@ async fn renaming_archiving_and_removing_projects_and_threads_works_against_a_re
         model: ModelSelection::new(ProviderKind::ClaudeAgent, "claude-sonnet-5-5"),
         runtime_mode: RuntimeMode::FullAccess,
         workspace: WorkspacePlan::Root { branch: None },
+        attachments: Vec::new(),
     });
     let thread_state = |id: ThreadId, want: fn(&ThreadShell) -> bool| {
         move |u: &Update| match u {
@@ -554,6 +555,7 @@ async fn a_drafts_first_send_launches_a_thread_in_a_new_worktree_and_in_no_proje
             base_ref: "main".into(),
             start_from_origin: false,
         },
+        attachments: Vec::new(),
     });
     let shell = next(&rx, |u| match u {
         Update::LaunchFailed { message, .. } => panic!("launch refused: {message}"),
@@ -602,6 +604,7 @@ async fn a_drafts_first_send_launches_a_thread_in_a_new_worktree_and_in_no_proje
         workspace: WorkspacePlan::Root {
             branch: Some("main".into()),
         },
+        attachments: Vec::new(),
     });
     let shell = next(&rx, |u| match u {
         Update::LaunchFailed { message, .. } => panic!("launch refused: {message}"),
@@ -624,6 +627,7 @@ async fn a_drafts_first_send_launches_a_thread_in_a_new_worktree_and_in_no_proje
         model: claude(),
         runtime_mode: RuntimeMode::FullAccess,
         workspace: WorkspacePlan::Root { branch: None },
+        attachments: Vec::new(),
     });
     let scratch = next(&rx, |u| match u {
         Update::LaunchFailed { message, .. } => panic!("launch refused: {message}"),
@@ -646,6 +650,7 @@ async fn a_drafts_first_send_launches_a_thread_in_a_new_worktree_and_in_no_proje
             worktree_path: "/no/such/worktree".into(),
             branch: None,
         },
+        attachments: Vec::new(),
     });
     let message = next(&rx, |u| match u {
         Update::LaunchFailed { thread_id, message } if thread_id.as_str() == "t-bad" => {
@@ -901,5 +906,138 @@ async fn a_workspaces_files_are_listed_folder_by_folder_and_read_through_the_ser
     read("../outside.txt");
     assert!(body("../outside.txt").await.is_err());
 
+    launched.shutdown().await;
+}
+
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89";
+
+fn outgoing(name: &str, mime: &str, bytes: &[u8]) -> t3_client::attachments::OutgoingAttachment {
+    t3_client::attachments::OutgoingAttachment {
+        name: name.into(),
+        mime_type: mime.into(),
+        bytes: std::sync::Arc::from(bytes),
+    }
+}
+
+/// The message item of a thread with attachments, as the transcript receives it.
+fn message_with_attachments(
+    thread: &ThreadId,
+    item: &ItemId,
+) -> impl FnMut(&Update) -> Option<Vec<MessageAttachment>> {
+    let (thread, item) = (thread.clone(), item.clone());
+    move |update| match update {
+        Update::ItemUpserted {
+            thread_id,
+            item: TranscriptItem { id, kind: ItemKind::UserMessage { attachments, .. }, .. },
+        } if *thread_id == thread && *id == item && !attachments.is_empty() => {
+            Some(attachments.clone())
+        }
+        // A thread opened after its first message arrives as a whole transcript.
+        Update::TranscriptLoaded { thread_id, items } if *thread_id == thread => {
+            items.iter().find_map(|i| match &i.kind {
+                ItemKind::UserMessage { attachments, .. }
+                    if i.id == item && !attachments.is_empty() =>
+                {
+                    Some(attachments.clone())
+                }
+                _ => None,
+            })
+        }
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn a_drafts_attachments_are_uploaded_with_the_launch_and_a_followup_can_fetch_them_back() {
+    let home = tempfile::tempdir().unwrap();
+    let launched = launch(
+        tokio::runtime::Handle::current(),
+        local_options(home.path()),
+    )
+    .await
+    .unwrap();
+    let rx = launched.backend.subscribe();
+    assert!(matches!(rx.recv().await.unwrap(), Update::Snapshot(_)));
+    let local = next(&rx, |u| connected(u, "Local")).await;
+
+    let thread_id = ThreadId::new("t-attach");
+    launched.backend.select_thread(Some(thread_id.clone()));
+    launched.backend.execute(Command::LaunchThread {
+        thread_id: thread_id.clone(),
+        message_id: ItemId::new("m-attach"),
+        environment_id: local.id.clone(),
+        target: LaunchTarget::NoProject,
+        text: "what is this".into(),
+        model: claude(),
+        runtime_mode: RuntimeMode::FullAccess,
+        workspace: WorkspacePlan::Root { branch: None },
+        attachments: vec![
+            outgoing("pixel.png", "image/png", PNG),
+            outgoing("notes.txt", "text/plain", b"hello"),
+        ],
+    });
+    let sent = next(&rx, |u| match u {
+        Update::LaunchFailed { message, .. } => panic!("launch refused: {message}"),
+        other => message_with_attachments(&thread_id, &ItemId::new("m-attach"))(other),
+    })
+    .await;
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0].kind, AttachmentKind::Image);
+    assert_eq!(sent[1].kind, AttachmentKind::File);
+    assert!(
+        !sent[0].id.starts_with("pending-") && !sent[0].id.starts_with("local-"),
+        "the server claimed the upload into the thread: {}",
+        sent[0].id
+    );
+    assert!(sent[0].local.is_none() && sent[0].needs_fetch());
+
+    // The thumbnail comes back through a signed asset URL.
+    launched.backend.execute(Command::LoadAttachment {
+        thread_id: thread_id.clone(),
+        attachment: sent[0].clone(),
+    });
+    let bytes = next(&rx, |u| match u {
+        Update::AttachmentLoaded { attachment_id, result } if *attachment_id == sent[0].id => {
+            Some(result.clone().expect("the image loads"))
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(&*bytes, PNG);
+
+    launched.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_message_whose_upload_fails_is_not_sent_and_says_why() {
+    let home = tempfile::tempdir().unwrap();
+    let launched = launch(
+        tokio::runtime::Handle::current(),
+        local_options(home.path()),
+    )
+    .await
+    .unwrap();
+    let rx = launched.backend.subscribe();
+    assert!(matches!(rx.recv().await.unwrap(), Update::Snapshot(_)));
+    let local = next(&rx, |u| connected(u, "Local")).await;
+
+    launched.backend.execute(Command::LaunchThread {
+        thread_id: ThreadId::new("t-refused"),
+        message_id: ItemId::new("m-refused"),
+        environment_id: local.id.clone(),
+        target: LaunchTarget::NoProject,
+        text: "x".into(),
+        model: claude(),
+        runtime_mode: RuntimeMode::FullAccess,
+        workspace: WorkspacePlan::Root { branch: None },
+        // Over the 10 MB image limit: refused before any byte is sent.
+        attachments: vec![outgoing("big.png", "image/png", &vec![0u8; 11 * 1024 * 1024])],
+    });
+    let message = next(&rx, |u| match u {
+        Update::LaunchFailed { message, .. } => Some(message.clone()),
+        _ => None,
+    })
+    .await;
+    assert!(message.contains("big.png") && message.contains("10 MB"), "{message}");
     launched.shutdown().await;
 }

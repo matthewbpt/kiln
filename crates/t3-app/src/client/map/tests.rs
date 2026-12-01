@@ -385,6 +385,7 @@ fn sending_a_message_dispatches_message_dispatch_with_the_composers_model() {
         text: "Fix the build".into(),
         model: codex("gpt-5.4"),
         runtime_mode: RuntimeMode::FullAccess,
+        attachments: Vec::new(),
     };
     let wire = dispatch_command(
         &command,
@@ -482,6 +483,7 @@ fn launch(workspace: WorkspacePlan) -> Command {
         model: codex("gpt-5.4"),
         runtime_mode: RuntimeMode::ApprovalRequired,
         workspace,
+        attachments: Vec::new(),
     }
 }
 
@@ -492,6 +494,7 @@ fn a_drafts_first_send_becomes_launch_thread_input_like_the_web_clients() {
             branch: Some("main".into()),
         }),
         &ProjectId::new("p1"),
+        &[],
     )
     .unwrap();
     assert_eq!(input["threadId"], "t9");
@@ -516,7 +519,7 @@ fn a_drafts_first_send_becomes_launch_thread_input_like_the_web_clients() {
 #[test]
 fn the_workspace_choices_map_to_the_three_launch_strategies() {
     let strategy = |plan| {
-        launch_input(&launch(plan), &ProjectId::new("p1")).unwrap()["workspaceStrategy"].clone()
+        launch_input(&launch(plan), &ProjectId::new("p1"), &[]).unwrap()["workspaceStrategy"].clone()
     };
     assert_eq!(
         strategy(WorkspacePlan::Root { branch: None }),
@@ -552,7 +555,7 @@ fn a_launch_goes_into_the_project_the_server_named_when_there_is_no_project() {
     if let Command::LaunchThread { target, .. } = &mut command {
         *target = LaunchTarget::NoProject;
     }
-    let input = launch_input(&command, &ProjectId::new("scratch-1")).unwrap();
+    let input = launch_input(&command, &ProjectId::new("scratch-1"), &[]).unwrap();
     assert_eq!(input["projectId"], "scratch-1");
 }
 
@@ -614,6 +617,7 @@ fn a_changed_composer_mode_is_applied_before_the_message() {
         text: "go".into(),
         model: codex("gpt-5.4"),
         runtime_mode: RuntimeMode::ApprovalRequired,
+        attachments: Vec::new(),
     };
     let facts = |mode| ThreadFacts {
         runtime_mode: mode,

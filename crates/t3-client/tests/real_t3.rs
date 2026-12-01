@@ -295,3 +295,107 @@ async fn pairs_with_a_real_t3_server_reaches_ready_and_decodes_its_shell() {
         shell.cursor, thread.cursor
     );
 }
+
+/// Attachments against the real server: our client uploads, the real server claims the upload
+/// into the thread when the message is sent, and serves the bytes back.
+#[tokio::test]
+#[ignore = "needs the local t3 install (~/.t3/bin/t3)"]
+async fn uploads_and_sends_an_attachment_through_a_real_t3_server() {
+    use std::sync::Arc;
+    use t3_client::attachments::OutgoingAttachment;
+
+    let Some(cli) = t3_cli() else {
+        eprintln!("skipping: no t3 CLI at ~/.t3/bin/t3 (set T3_CLI)");
+        return;
+    };
+    let server = ReferenceServer::start(cli).await;
+    let registry = registry();
+    let target = PairingTarget::from_host_and_code(
+        &format!("127.0.0.1:{}", server.port),
+        &server.pairing_code(),
+    )
+    .unwrap();
+    let client = registry
+        .pair(&target, &ClientIdentity::default())
+        .await
+        .expect("pairing with the real server");
+    wait_for(client.connection_state(), |s| *s == ConnectionState::Ready).await;
+
+    let png: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89";
+    let image = client
+        .upload_attachment(&OutgoingAttachment {
+            name: "pixel.png".into(),
+            mime_type: "image/png".into(),
+            bytes: Arc::from(png),
+        })
+        .await
+        .expect("uploading to the real server");
+    let notes = client
+        .upload_attachment(&OutgoingAttachment {
+            name: "notes.txt".into(),
+            mime_type: "text/plain".into(),
+            bytes: Arc::from(&b"hello"[..]),
+        })
+        .await
+        .expect("uploading a file to the real server");
+    println!("uploaded: {image:?} {notes:?}");
+    assert_eq!(client.fetch_attachment(&image).await.unwrap(), png);
+
+    let created = client
+        .call("projects.createNew", json!({"name": "attachments compat"}))
+        .await
+        .expect("projects.createNew");
+    let project_id = created["projectId"].as_str().expect("projectId").to_owned();
+    let thread_id = "attachments-compat-thread";
+    client
+        .call(
+            "orchestration.dispatchCommand",
+            json!({
+                "type": "thread.create", "commandId": "cmd-att-1", "threadId": thread_id,
+                "projectId": project_id, "title": "Attachments", "createdBy": "user",
+                "creationSource": "web",
+                // A model no provider has, so the run fails at once instead of calling one.
+                "modelSelection": {"instanceId": "claudeAgent", "model": "t3-client-compat-no-such-model"},
+                "runtimeMode": "approval-required", "interactionMode": "default",
+                "branch": null, "worktreePath": null,
+            }),
+        )
+        .await
+        .expect("thread.create");
+    client
+        .call(
+            "orchestration.dispatchCommand",
+            json!({
+                "type": "message.dispatch", "createdBy": "user", "creationSource": "web",
+                "commandId": "cmd-att-2", "threadId": thread_id, "messageId": "message-att-1",
+                "text": "what is this?", "attachments": [image, notes],
+                "dispatchMode": {"type": "start_immediately"},
+            }),
+        )
+        .await
+        .expect("message.dispatch with attachments");
+
+    let subscription = client.subscribe_thread(&ThreadId::new(thread_id));
+    wait_for(subscription.state(), |s| {
+        s.projection
+            .as_ref()
+            .is_some_and(|p| p.messages.iter().any(|m| m.id.as_str() == "message-att-1"))
+    })
+    .await;
+    let projection = subscription.state().get().projection.unwrap();
+    let message = projection
+        .messages
+        .iter()
+        .find(|m| m.id.as_str() == "message-att-1")
+        .unwrap();
+    println!("claimed: {:?}", message.attachments);
+    assert_eq!(message.attachments.len(), 2);
+    for (claimed, sent) in message.attachments.iter().zip([&image, &notes]) {
+        assert!(!claimed.id.as_str().starts_with("pending-"), "{claimed:?}");
+        assert_eq!((&claimed.name, claimed.size_bytes), (&sent.name, sent.size_bytes));
+    }
+    assert_eq!(
+        client.fetch_attachment(&message.attachments[0]).await.unwrap(),
+        png
+    );
+}
