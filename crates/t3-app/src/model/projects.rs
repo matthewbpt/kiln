@@ -70,7 +70,7 @@ impl AppState {
             let latest = self
                 .threads
                 .values()
-                .filter(|t| t.project_id == project_id && !t.archived)
+                .filter(|t| t.project_id == project_id && !t.archived && self.is_listed(t))
                 .max_by(|a, b| a.updated_at.cmp(&b.updated_at).then(b.id.cmp(&a.id)))
                 .map(|t| t.id.clone());
             // Unarchived at once: the project is about to be opened.

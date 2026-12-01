@@ -53,10 +53,14 @@ impl Workspace {
         cx.notify();
     }
 
+    fn tasks_view_open(&self) -> bool {
+        self.diff_open && self.right_view == RightView::Tasks
+    }
+
     /// The thread header's Tasks button: opens the Tasks view, or closes the panel when it is
     /// already showing it.
     pub(super) fn toggle_tasks(&mut self, cx: &mut Context<Self>) {
-        if self.diff_open && self.right_view == RightView::Tasks {
+        if self.tasks_view_open() {
             self.diff_open = false;
         } else {
             self.diff_open = true;
@@ -266,10 +270,10 @@ impl Workspace {
     ) -> Option<AnyElement> {
         let tasks = self.state.tasks(thread);
         let working = tasks.iter().filter(|t| t.status.is_active()).count();
-        if tasks.is_empty() && !(self.diff_open && self.right_view == RightView::Tasks) {
+        if tasks.is_empty() && !self.tasks_view_open() {
             return None;
         }
-        let active = self.diff_open && self.right_view == RightView::Tasks;
+        let active = self.tasks_view_open();
         Some(
             div()
                 .id("toggle-tasks")

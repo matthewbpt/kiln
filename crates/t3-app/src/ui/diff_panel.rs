@@ -47,8 +47,9 @@ impl Workspace {
 
     /// Opens the panel on the selected thread (scripted setups, screenshots).
     pub fn show_diff(&mut self, cx: &mut Context<Self>) {
-        if !self.diff_open {
+        if !self.diff_open || self.right_view != super::tasks_panel::RightView::Changes {
             self.diff_open = true;
+            self.right_view = super::tasks_panel::RightView::Changes;
             self.load_diff();
             cx.notify();
         }
@@ -57,6 +58,8 @@ impl Workspace {
     pub(super) fn toggle_diff(&mut self, _: &ToggleDiff, _: &mut Window, cx: &mut Context<Self>) {
         self.diff_open = !self.diff_open;
         if self.diff_open {
+            // The shortcut and the Changes button open Changes, whatever the panel showed last.
+            self.right_view = super::tasks_panel::RightView::Changes;
             self.load_diff();
         }
         cx.notify();

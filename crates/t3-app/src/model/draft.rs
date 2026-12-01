@@ -732,7 +732,7 @@ impl AppState {
         let project = self.new_draft.as_ref()?.project_id.as_ref()?;
         self.threads
             .values()
-            .filter(|t| &t.project_id == project && !t.archived)
+            .filter(|t| &t.project_id == project && !t.archived && self.is_listed(t))
             .filter_map(|t| Some((t, t.worktree_path.clone()?)))
             .max_by(|(a, _), (b, _)| a.updated_at.cmp(&b.updated_at).then(b.id.cmp(&a.id)))
             .map(|(t, path)| (path, t.branch.clone()))

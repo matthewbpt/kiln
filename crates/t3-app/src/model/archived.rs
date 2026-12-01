@@ -91,7 +91,8 @@ impl AppState {
                 Some(ArchivedView::Failed(message)) => failed.push((environment, message.as_str())),
                 Some(ArchivedView::Loaded(snapshot)) => {
                     let mut by_project: BTreeMap<&ProjectId, Vec<&ThreadShell>> = BTreeMap::new();
-                    for thread in &snapshot.threads {
+                    // Tasks and subagents are kept under their parent, as in the thread list.
+                    for thread in snapshot.threads.iter().filter(|t| t.lineage.is_listed()) {
                         by_project
                             .entry(&thread.project_id)
                             .or_default()

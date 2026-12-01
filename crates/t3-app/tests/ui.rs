@@ -2591,3 +2591,28 @@ fn the_right_panel_switches_between_changes_and_tasks(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn the_diff_shortcut_opens_changes_even_after_the_panel_was_left_on_tasks(cx: &mut TestAppContext) {
+    let (window, _workspace, commands) = open(cx);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("toggle-tasks", cx);
+        window.render_frame(cx);
+        window.click("diff-close", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("diff-panel").is_none());
+        window.press("secondary-d", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("diff-panel").is_some());
+        // Changes, not Tasks: no task rows, and the diff was asked for.
+        assert!(window.try_find("task-t-task-layout").is_none());
+    })
+    .unwrap();
+    assert!(
+        commands
+            .borrow()
+            .iter()
+            .any(|c| matches!(c, Command::LoadDiff { .. }))
+    );
+}

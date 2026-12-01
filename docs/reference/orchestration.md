@@ -189,7 +189,7 @@ Verified against t3code (`R` = `packages/contracts/src/orchestrationV2.ts`, `TS`
 - **Explicit new threads stay in the list.** `t3_thread_launch` / `create_threads` make plain
   top-level threads (no lineage; `delegate_task` is the only tool that sets
   `relationshipToParent: "subagent"`), so they are listed.
-- Differences from the request's description: T3 hides *every* `subagent` thread, including
+- Note: T3 hides *every* `subagent` thread, including
   provider-native ones, not just `delegate_task` ones (and side chats / workflow steps too); and
   T3's own surface for them is the thread-details "Agents/lineage" section plus subagent cards in
   the transcript and a right-panel tab, not a dedicated sidebar list.

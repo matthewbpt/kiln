@@ -552,6 +552,8 @@ impl AppState {
                     .map(|(id, items)| (id, Transcript::new(items)))
                     .collect();
                 self.catalogs = snapshot.catalogs.into_iter().collect();
+                let threads = &self.threads;
+                self.tasks.retain(|id, _| threads.contains_key(id));
                 self.pending_send.clear();
                 self.drop_orphaned_draft();
                 out.added_project = self.take_pending_project_if_present();
@@ -1324,10 +1326,14 @@ impl AppState {
         }
         let order = self.navigation_order();
         let at = order.iter().position(|o| o == id);
+        // An archived task leaves you on the thread that started it.
+        let ancestor = self.listed_ancestor(id);
         if let Some(thread) = self.threads.get_mut(id) {
             thread.archived = true;
         }
-        if self.selected.as_ref() == Some(id) && !self.show_archived {
+        if self.selected.as_ref() == Some(id) && !self.show_archived && at.is_none() {
+            self.selected = (&ancestor != id).then_some(ancestor);
+        } else if self.selected.as_ref() == Some(id) && !self.show_archived {
             self.selected = at.and_then(|ix| {
                 order
                     .get(ix + 1)

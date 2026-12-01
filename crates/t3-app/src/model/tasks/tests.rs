@@ -282,3 +282,56 @@ fn a_broken_chain_resolves_to_the_thread_itself() {
     let s = world(vec![child("c", "app", "gone")]);
     assert_eq!(s.listed_ancestor(&ThreadId::new("c")), ThreadId::new("c"));
 }
+
+#[test]
+fn a_task_stopped_by_hand_is_cancelled_not_working() {
+    let mut stopped = child("c", "app", "p");
+    stopped.session = Some(SessionStatus::Interrupted);
+    let s = world(vec![thread("p", "app"), stopped]);
+    assert_eq!(
+        s.tasks(&ThreadId::new("p"))[0].status,
+        TaskStatus::Cancelled
+    );
+}
+
+#[test]
+fn a_new_snapshot_forgets_the_tasks_of_threads_that_are_gone() {
+    let mut s = world(vec![thread("p", "app"), thread("q", "app")]);
+    load(&mut s, "p", vec![task("n1", None, TaskStatus::Working)]);
+    load(&mut s, "q", vec![task("n2", None, TaskStatus::Working)]);
+    s.apply(Update::Snapshot(Snapshot {
+        environments: s.environments().to_vec(),
+        projects: vec![project("app", "mac")],
+        threads: vec![thread("p", "app")],
+        ..Default::default()
+    }));
+    assert_eq!(s.tasks(&ThreadId::new("p")).len(), 1);
+    assert!(s.tasks(&ThreadId::new("q")).is_empty());
+}
+
+#[test]
+fn archiving_a_task_you_are_in_leaves_you_on_the_thread_that_started_it() {
+    let mut s = world(vec![thread("p", "app"), child("c", "app", "p")]);
+    s.select(&ThreadId::new("c"));
+    s.archive_thread(&ThreadId::new("c"));
+    assert_eq!(s.selected(), Some(&ThreadId::new("p")));
+}
+
+#[test]
+fn the_palette_does_not_list_tasks() {
+    let s = world(vec![thread("p", "app"), child("c", "app", "p")]);
+    let items = s.palette_items(&|_| String::new());
+    let titles: Vec<_> = items.iter().map(|i| i.title.as_str()).collect();
+    assert!(titles.contains(&"p"));
+    assert!(!titles.contains(&"c"));
+}
+
+#[test]
+fn opening_a_project_again_opens_its_latest_listed_thread_not_a_task() {
+    let mut newer_task = child("c", "app", "p");
+    newer_task.updated_at = t(50);
+    let mut s = world(vec![thread("p", "app"), newer_task]);
+    s.add_project(&EnvironmentId::new("mac"), "/src/app")
+        .unwrap();
+    assert_eq!(s.selected(), Some(&ThreadId::new("p")));
+}

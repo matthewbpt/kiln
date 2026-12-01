@@ -388,7 +388,11 @@ impl AppState {
         keep: impl Fn(&ThreadId) -> bool,
     ) -> Option<ThreadId> {
         let order = self.navigation_order();
-        let at = order.iter().position(|o| o == id)?;
+        let Some(at) = order.iter().position(|o| o == id) else {
+            // A task is not in the list: its neighbour is the thread that started it.
+            let ancestor = self.listed_ancestor(id);
+            return (&ancestor != id && keep(&ancestor)).then_some(ancestor);
+        };
         order[at + 1..]
             .iter()
             .chain(order[..at].iter().rev())

@@ -14,8 +14,9 @@ use std::collections::HashSet;
 
 use chrono::{DateTime, Utc};
 
-use super::{AppState, ProviderKind, ThreadShell, ThreadStatus};
-use crate::model::{Environment, ThreadId};
+use super::{
+    AppState, Environment, ProviderKind, SessionStatus, ThreadId, ThreadShell, ThreadStatus,
+};
 
 #[cfg(test)]
 mod tests;
@@ -88,6 +89,15 @@ impl Task {
                 ThreadStatus::Running => TaskStatus::Working,
                 ThreadStatus::Waiting => TaskStatus::Waiting,
                 ThreadStatus::Error => TaskStatus::Failed,
+                // Stopped by hand (or a restart): not going, and not finished either.
+                ThreadStatus::Idle
+                    if matches!(
+                        shell.session,
+                        Some(SessionStatus::Interrupted | SessionStatus::Stopped)
+                    ) =>
+                {
+                    TaskStatus::Cancelled
+                }
                 ThreadStatus::Idle if shell.activity.run_completed_at.is_some() => TaskStatus::Done,
                 ThreadStatus::Idle => TaskStatus::Working,
             },
@@ -115,7 +125,7 @@ impl AppState {
         let mut tasks = self.tasks.get(parent).cloned().unwrap_or_default();
         let known: HashSet<ThreadId> = tasks.iter().filter_map(|t| t.child.clone()).collect();
         let parent_env = self.environment_of(parent);
-        let mut from_shells: Vec<&ThreadShell> = self
+        let from_shells: Vec<&ThreadShell> = self
             .threads
             .values()
             .filter(|thread| !known.contains(&thread.id))
@@ -128,7 +138,6 @@ impl AppState {
                     })
             })
             .collect();
-        from_shells.sort_by(|a, b| a.id.cmp(&b.id));
         tasks.extend(from_shells.into_iter().map(|shell| {
             let status = self.thread_status(&shell.id).unwrap_or(ThreadStatus::Idle);
             Task::from_shell(shell, status)
