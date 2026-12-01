@@ -168,15 +168,6 @@ pub(super) struct WorkingHold {
     ended_at: Option<DateTime<Utc>>,
 }
 
-impl ThreadShell {
-    /// T3's `isThreadWorking`: a run is going and the thread is not waiting on the user (an
-    /// approval, a question, or a plan to act on).
-    pub fn is_working(&self) -> bool {
-        self.status() == ThreadStatus::Running
-            && !(self.activity.plan_ready && !self.activity.run_active)
-    }
-}
-
 /// T3's `sortSettledThreads`: newest settle first, a thread without one by its last activity.
 fn settled_key(thread: &ThreadShell) -> DateTime<Utc> {
     let a = &thread.activity;
@@ -251,11 +242,21 @@ impl AppState {
 
     // ---- the clock ----------------------------------------------------------------------
 
+    /// T3's `isThreadWorking`: a run is going and the thread is not waiting on the user (an
+    /// approval, a question, or a plan to act on). Reads the open transcript, which sees local
+    /// approval answers before the server does.
+    pub fn is_working(&self, id: &ThreadId) -> bool {
+        self.threads.get(id).is_some_and(|thread| {
+            self.thread_status(id) == Some(ThreadStatus::Running)
+                && !(thread.activity.plan_ready && !thread.activity.run_active)
+        })
+    }
+
     /// Whether the thread is in Working: running now, or stopped within the exit grace.
     fn is_working_now(&self, thread: &ThreadShell) -> bool {
         self.working_holds
             .get(&thread.id)
-            .map_or_else(|| thread.is_working(), |hold| hold.working)
+            .map_or_else(|| self.is_working(&thread.id), |hold| hold.working)
     }
 
     /// Moves the sidebar's clock to `now`: threads that stopped working keep reading as working
@@ -265,7 +266,7 @@ impl AppState {
         let mut holds: HashMap<ThreadId, WorkingHold> = HashMap::with_capacity(self.threads.len());
         for thread in self.threads.values() {
             let previous = self.working_holds.get(&thread.id);
-            let actual = thread.is_working();
+            let actual = self.is_working(&thread.id);
             let a = &thread.activity;
             let placement = (actual || previous.is_some_and(|p| p.working)).then(|| Placement {
                 archived: thread.archived,

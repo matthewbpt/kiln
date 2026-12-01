@@ -275,7 +275,7 @@ impl AppState {
         use super::SessionStatus;
         self.threads.get(id).is_some_and(|t| {
             !t.archived
-                && !t.is_working()
+                && !self.is_working(id)
                 && t.activity.run_completed_at.is_some()
                 && !matches!(
                     t.session,

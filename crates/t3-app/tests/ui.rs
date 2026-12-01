@@ -600,6 +600,13 @@ fn settings_change_the_theme_the_default_model_and_manage_environments(cx: &mut 
         vec![
             // Opening Settings reads the links again.
             Command::RefreshLinks,
+            // ... and the archive of every connected machine.
+            Command::LoadArchived {
+                environment_id: EnvironmentId::new("env-local")
+            },
+            Command::LoadArchived {
+                environment_id: EnvironmentId::new("env-devbox")
+            },
             Command::ReconnectEnvironment {
                 environment_id: EnvironmentId::new("env-devbox")
             },
@@ -660,6 +667,12 @@ fn settings_list_the_linked_environments_and_unlink_one(cx: &mut TestAppContext)
         commands.borrow().clone(),
         vec![
             Command::RefreshLinks,
+            Command::LoadArchived {
+                environment_id: EnvironmentId::new("env-local")
+            },
+            Command::LoadArchived {
+                environment_id: EnvironmentId::new("env-devbox")
+            },
             Command::UnlinkEnvironment {
                 linked_environment_id: "env-b".into()
             },
@@ -956,23 +969,17 @@ fn step_in(
         .unwrap();
 }
 
-#[gpui_kit::test]
-fn renaming_a_thread_from_the_palette_sends_the_new_title_and_an_empty_one_is_refused(
-    cx: &mut TestAppContext,
-) {
-    let (window, workspace, commands) = open(cx);
+/// Opens the inline title editor of the selected thread through the palette.
+fn start_inline_rename(cx: &mut TestAppContext, window: WindowHandle<Root>) {
     step_in(cx, window, &|window, cx| {
         window.render_frame(cx);
         window.press("secondary-k", cx);
         window.render_frame(cx);
-        assert!(
-            workspace
-                .read(cx)
-                .palette_titles(cx)
-                .iter()
-                .any(|t| t.starts_with("Rename thread"))
-        );
         window.input("rename thread", cx);
+    });
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("thread-rename-t-sidebar").is_none());
     });
     step_in(cx, window, &|window, cx| {
         window.render_frame(cx);
@@ -980,22 +987,32 @@ fn renaming_a_thread_from_the_palette_sends_the_new_title_and_an_empty_one_is_re
     });
     step_in(cx, window, &|window, cx| {
         window.render_frame(cx);
-        assert!(window.try_find("rename-dialog").is_some());
-        // Clearing the title and saving is refused.
+        assert!(
+            window.try_find("thread-rename-t-sidebar").is_some(),
+            "the title is edited in its row"
+        );
+        assert!(window.try_find("rename-dialog").is_none(), "no dialog");
+    });
+}
+
+#[gpui_kit::test]
+fn renaming_a_thread_edits_the_title_in_its_row_and_enter_saves(cx: &mut TestAppContext) {
+    let (window, _, commands) = open(cx);
+    start_inline_rename(cx, window);
+    step_in(cx, window, &|window, cx| {
+        // Replace the whole title.
         window.press("secondary-a", cx);
-        window.press("backspace", cx);
+        window.input("Better title", cx);
     });
+    assert!(commands.borrow().is_empty(), "nothing is sent until Enter");
     step_in(cx, window, &|window, cx| window.press("enter", cx));
     step_in(cx, window, &|window, cx| {
         window.render_frame(cx);
-        assert!(window.try_find("rename-dialog").is_some(), "still open");
-    });
-    assert!(commands.borrow().is_empty());
-    step_in(cx, window, &|window, cx| window.input("Better title", cx));
-    step_in(cx, window, &|window, cx| window.press("enter", cx));
-    step_in(cx, window, &|window, cx| {
-        window.render_frame(cx);
-        assert!(window.try_find("rename-dialog").is_none(), "closed");
+        assert!(
+            window.try_find("thread-rename-t-sidebar").is_none(),
+            "closed"
+        );
+        assert!(window.try_find("thread-title-t-sidebar").is_some());
     });
     assert_eq!(
         commands.borrow().clone(),
@@ -1007,6 +1024,49 @@ fn renaming_a_thread_from_the_palette_sends_the_new_title_and_an_empty_one_is_re
 }
 
 #[gpui_kit::test]
+fn escape_cancels_an_inline_rename_and_an_empty_title_is_refused(cx: &mut TestAppContext) {
+    let (window, _, commands) = open(cx);
+    start_inline_rename(cx, window);
+    step_in(cx, window, &|window, cx| {
+        window.press("secondary-a", cx);
+        window.input("Never saved", cx);
+    });
+    step_in(cx, window, &|window, cx| window.press("escape", cx));
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("thread-rename-t-sidebar").is_none(),
+            "cancelled"
+        );
+    });
+    assert!(commands.borrow().is_empty(), "escape saves nothing");
+
+    // Clearing the title and pressing Enter is refused: the old title stays and it says why.
+    start_inline_rename(cx, window);
+    step_in(cx, window, &|window, cx| {
+        window.press("secondary-a", cx);
+        window.press("backspace", cx);
+        window.press("enter", cx);
+    });
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("sidebar-notice").is_some());
+    });
+    assert!(commands.borrow().is_empty());
+}
+
+#[gpui_kit::test]
+fn double_clicking_a_thread_edits_its_title_in_place(cx: &mut TestAppContext) {
+    let (window, _, _) = open(cx);
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.double_click("thread-t-relay", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("thread-rename-t-relay").is_some());
+    });
+}
+
+#[gpui_kit::test]
 fn deleting_a_thread_waits_for_the_confirmation_and_cancel_changes_nothing(
     cx: &mut TestAppContext,
 ) {
@@ -1014,7 +1074,7 @@ fn deleting_a_thread_waits_for_the_confirmation_and_cancel_changes_nothing(
     let thread = ThreadId::new("t-relay");
     step_in(cx, window, &|window, cx| {
         window.render_frame(cx);
-        workspace.update(cx, |ws, cx| ws.ask_delete_thread(&thread, cx));
+        workspace.update(cx, |ws, cx| ws.ask_delete_thread(&thread, window, cx));
         window.render_frame(cx);
         assert!(window.try_find("confirm-dialog").is_some());
         window.click("confirm-cancel", cx);
@@ -1022,7 +1082,7 @@ fn deleting_a_thread_waits_for_the_confirmation_and_cancel_changes_nothing(
         assert!(window.try_find("confirm-dialog").is_none());
         assert!(commands.borrow().is_empty());
 
-        workspace.update(cx, |ws, cx| ws.ask_delete_thread(&thread, cx));
+        workspace.update(cx, |ws, cx| ws.ask_delete_thread(&thread, window, cx));
         window.render_frame(cx);
         window.click("confirm-accept", cx);
         window.render_frame(cx);

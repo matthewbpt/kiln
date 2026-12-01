@@ -869,6 +869,11 @@ impl AppState {
         }
     }
 
+    /// The models a project's machine offers (its settings' default-model picker).
+    pub fn project_catalog(&self, project: &ProjectId) -> &Catalog {
+        self.catalog_of_project(project)
+    }
+
     fn catalog_of_project(&self, project: &ProjectId) -> &Catalog {
         match self.project(project) {
             Some(p) => self.catalog_of_environment(&p.environment_id),

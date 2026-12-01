@@ -128,6 +128,7 @@ impl Workspace {
         }
         // The links may have changed since the list was last read (they expire, or answer).
         self.backend.execute(Command::RefreshLinks);
+        self.refresh_archived();
         cx.notify();
     }
 
@@ -611,7 +612,9 @@ impl Workspace {
                         .child(section("Linked environments"))
                         .child(links)
                         .children(link_form),
-                );
+                )
+                .child(self.render_confirmation_settings(cx))
+                .child(self.render_archived_threads(cx));
 
         div()
             .id("settings-backdrop")

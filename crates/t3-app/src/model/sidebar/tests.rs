@@ -781,7 +781,8 @@ fn a_run_that_ended_long_ago_gets_no_grace_and_a_plan_waiting_on_the_user_is_not
     let mut plan_running = working("plan", "docs", 1);
     plan_running.activity.plan_ready = true;
     plan_running.activity.run_active = true;
-    assert!(plan_running.is_working());
+    let s = world(vec![plan_running]);
+    assert!(s.is_working(&ThreadId::new("plan")));
 }
 
 #[test]
