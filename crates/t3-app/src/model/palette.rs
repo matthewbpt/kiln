@@ -8,6 +8,7 @@ pub enum PaletteAction {
     NewThread,
     ToggleTerminal,
     ToggleDiff,
+    ToggleFiles,
     AddProject,
     AddEnvironment,
     ArchiveThread,

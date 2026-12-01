@@ -5,7 +5,8 @@
 //!       [--dialog] [--wait SECS] [--dark] [--no-embedded-server] [--demo]
 //!       [--terminal SCRIPT] [--palette [QUERY]] [--settings] [--diff]
 //!       [--list-mode merged|byMachine|byProject] [--open-shelves]
-//!       [--files] [--open PATH]... [--expand DIR]... [--source] [--tab N]
+//!       [--files] [--open PATH]... [--expand DIR]... [--source] [--tab N] [--size WxH]
+//! `--diff` / `--files` open the right panel on Changes / Files.
 //! Env: T3R_HOME (use a temp dir!).
 //! Linux: GPUI cannot render offscreen there, so the example falls back to capturing the live X11
 //! window with `import`/`xwininfo`; run it as `env -u WAYLAND_DISPLAY ...` (XWayland).
@@ -62,6 +63,7 @@ fn main() {
     let (mut demo, mut terminal, mut diff) = (false, None::<String>, false);
     let (mut palette, mut settings) = (None::<String>, false);
     let (mut list_mode, mut open_shelves) = (None::<String>, false);
+    let mut size_arg = None::<(f32, f32)>;
     let (mut files, mut open_files, mut expand) =
         (false, Vec::<String>::new(), Vec::<String>::new());
     let (mut source, mut tab) = (false, None::<usize>);
@@ -83,6 +85,12 @@ fn main() {
             "--open" => open_files.extend(args.next()),
             "--expand" => expand.extend(args.next()),
             "--source" => source = true,
+            "--size" => {
+                size_arg = args.next().and_then(|s| {
+                    let (w, h) = s.split_once('x')?;
+                    Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?))
+                })
+            }
             "--tab" => tab = args.next().and_then(|s| s.parse().ok()),
             "--no-embedded-server" => options.embedded = false,
             other => panic!("unknown argument {other}"),
@@ -115,7 +123,8 @@ fn main() {
                 },
                 cx,
             );
-            let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
+            let (width, height) = size_arg.unwrap_or((1280., 820.));
+            let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
             let (window, view) = gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -153,7 +162,7 @@ fn main() {
                                 }
                             }
                             if files {
-                                ws.show_sidebar_panel(t3_app::model::SidebarPanel::Files, cx);
+                                ws.show_right_panel(t3_app::model::PanelView::Files, cx);
                             }
                             for dir in &expand {
                                 ws.toggle_file_dir_for_screenshot(dir, cx);
@@ -171,7 +180,7 @@ fn main() {
                                 ws.open_add_environment(window, cx);
                             }
                             if diff {
-                                ws.show_diff(cx);
+                                ws.show_right_panel(t3_app::model::PanelView::Changes, cx);
                             }
                             if let Some(query) = &palette {
                                 ws.show_palette(query, window, cx);

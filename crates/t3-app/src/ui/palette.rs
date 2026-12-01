@@ -7,7 +7,9 @@ use gpui_kit::component::{Icon, IconName, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{NewThread, PaletteNext, PalettePrevious, ToggleDiff, ToggleTerminal, Workspace};
+use super::{
+    NewThread, PaletteNext, PalettePrevious, ToggleDiff, ToggleFiles, ToggleTerminal, Workspace,
+};
 use crate::model::DraftTarget;
 use crate::model::palette::{
     PaletteAction, PaletteGroup, PaletteItem, PaletteTarget, Ranked, search,
@@ -34,17 +36,30 @@ pub(super) struct PaletteState {
     _subscription: Subscription,
 }
 
-/// `⌘N` on macOS, `Ctrl+N` elsewhere; a key written `⌥N` adds Option/Alt (`⌥⌘N`, `Ctrl+Alt+N`).
+/// `⌘N` on macOS, `Ctrl+N` elsewhere; a key written `⌥N` adds Option/Alt (`⌥⌘N`, `Ctrl+Alt+N`) and `⇧N` Shift
+/// (`⇧⌘N`, `Ctrl+Shift+N`).
 pub(crate) fn shortcut_label(key: &str) -> String {
-    let (alt, key) = match key.strip_prefix('⌥') {
-        Some(rest) => (true, rest),
-        None => (false, key),
-    };
-    match (cfg!(target_os = "macos"), alt) {
-        (true, false) => format!("⌘{key}"),
-        (true, true) => format!("⌥⌘{key}"),
-        (false, false) => format!("Ctrl+{key}"),
-        (false, true) => format!("Ctrl+Alt+{key}"),
+    let (mut shift, mut alt, mut key) = (false, false, key);
+    while let Some(rest) = key.strip_prefix('⌥').or_else(|| key.strip_prefix('⇧')) {
+        if key.starts_with('⌥') {
+            alt = true;
+        } else {
+            shift = true;
+        }
+        key = rest;
+    }
+    if cfg!(target_os = "macos") {
+        format!(
+            "{}{}⌘{key}",
+            if alt { "⌥" } else { "" },
+            if shift { "⇧" } else { "" }
+        )
+    } else {
+        format!(
+            "Ctrl+{}{}{key}",
+            if alt { "Alt+" } else { "" },
+            if shift { "Shift+" } else { "" }
+        )
     }
 }
 
@@ -267,6 +282,7 @@ impl Workspace {
                 PaletteAction::NewThread => self.new_thread(&NewThread, window, cx),
                 PaletteAction::ToggleTerminal => self.toggle_terminal(&ToggleTerminal, window, cx),
                 PaletteAction::ToggleDiff => self.toggle_diff(&ToggleDiff, window, cx),
+                PaletteAction::ToggleFiles => self.toggle_files(&ToggleFiles, window, cx),
                 PaletteAction::AddProject => self.open_add_project(None, window, cx),
                 PaletteAction::AddEnvironment => self.open_add_environment(window, cx),
                 PaletteAction::ArchiveThread => {

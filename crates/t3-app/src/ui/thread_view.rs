@@ -136,7 +136,8 @@ impl Workspace {
             )
             .child(
                 div()
-                    .id("toggle-diff")
+                    .id("toggle-right-panel")
+                    .test_support()
                     .flex_none()
                     .cursor_pointer()
                     .p_1()
@@ -144,12 +145,10 @@ impl Workspace {
                     .text_color(tokens.muted_foreground)
                     .hover(|s| s.bg(tokens.accent))
                     .tooltip(|window, cx| {
-                        gpui_kit::component::tooltip::Tooltip::new("Toggle changes")
+                        gpui_kit::component::tooltip::Tooltip::new("Toggle side panel")
                             .build(window, cx)
                     })
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_diff(&super::ToggleDiff, window, cx)
-                    }))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_right_panel(cx)))
                     .child(Icon::new(IconName::PanelRight).small()),
             )
             .child(
