@@ -382,9 +382,9 @@ fn the_diff_panel_requests_the_diff_renders_it_and_collapses_files(cx: &mut Test
     let (window, workspace, commands, _, pushed) = open_with_hooks(cx);
     cx.update_window(window.into(), |_, window, cx| {
         window.render_frame(cx);
-        assert!(window.try_find("diff-panel").is_none());
+        assert!(window.try_find("right-panel").is_none());
         window.press("secondary-d", cx);
-        assert!(workspace.read(cx).diff_open());
+        assert!(workspace.read(cx).right_panel_open());
     })
     .unwrap();
     assert_eq!(
@@ -407,7 +407,7 @@ fn the_diff_panel_requests_the_diff_renders_it_and_collapses_files(cx: &mut Test
     cx.run_until_parked();
     cx.update_window(window.into(), |_, window, cx| {
         window.render_frame(cx);
-        assert!(window.try_find("diff-panel").is_some());
+        assert!(window.try_find("right-panel").is_some());
         let diffs = workspace.read(cx).state().diffs();
         let Some(DiffState::Loaded(parsed)) = diffs.state(&ThreadId::new("t-sidebar")) else {
             panic!("expected a loaded diff");
@@ -422,9 +422,9 @@ fn the_diff_panel_requests_the_diff_renders_it_and_collapses_files(cx: &mut Test
         ));
         window.render_frame(cx);
         // Closing hides the panel.
-        window.click("diff-close", cx);
+        window.click("right-panel-close", cx);
         window.render_frame(cx);
-        assert!(window.try_find("diff-panel").is_none());
+        assert!(window.try_find("right-panel").is_none());
     })
     .unwrap();
 }
@@ -493,7 +493,7 @@ fn the_command_palette_opens_filters_and_runs_a_command(cx: &mut TestAppContext)
     step(cx, &|window, cx| {
         window.render_frame(cx);
         assert!(!workspace.read(cx).palette_open());
-        assert!(workspace.read(cx).diff_open());
+        assert!(workspace.read(cx).right_panel_open());
     });
 }
 
@@ -2101,7 +2101,7 @@ mod files {
     use super::*;
     use gpui_kit::MouseButton;
     use gpui_kit::test::ClickOptions;
-    use t3_app::model::{EntryKind, FileBody, FileEntry, SidebarPanel, WorkspaceRoot};
+    use t3_app::model::{EntryKind, FileBody, FileEntry, PanelView, WorkspaceRoot};
 
     fn entry(path: &str, kind: EntryKind) -> FileEntry {
         FileEntry {
@@ -2144,11 +2144,10 @@ mod files {
         cx.update_window(window.into(), |_, window, cx| {
             window.render_frame(cx);
             assert!(window.try_find("tree-row-src").is_none());
-            window.click("sidebar-panel-files", cx);
-            assert_eq!(
-                workspace.read(cx).state().sidebar_panel(),
-                SidebarPanel::Files
-            );
+            assert!(window.try_find("right-panel").is_none());
+            window.press("secondary-shift-e", cx);
+            assert!(workspace.read(cx).right_panel_open());
+            assert_eq!(workspace.read(cx).right_panel_view(), PanelView::Files);
         })
         .unwrap();
         // The thread's worktree is listed on its own machine, nothing else yet.
@@ -2364,6 +2363,93 @@ mod files {
     }
 
     #[gpui_kit::test]
+    fn the_right_panel_has_changes_and_files_views_and_the_sidebar_has_no_tree(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, workspace, commands, _, _) = open_with_hooks(cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            // The sidebar is only the thread list: no Threads | Files switch, no tree.
+            assert!(window.try_find("sidebar-panel-files").is_none());
+            assert!(window.try_find("sidebar-panel-threads").is_none());
+            assert!(window.try_find("thread-t-sidebar").is_some());
+            assert!(!workspace.read(cx).right_panel_open());
+
+            // The header button opens the panel on the changes, its default view.
+            window.click("toggle-right-panel", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("right-panel").is_some());
+            assert_eq!(workspace.read(cx).right_panel_view(), PanelView::Changes);
+            assert!(window.try_find("right-panel-changes").is_some());
+            assert!(window.try_find("right-panel-files").is_some());
+            assert!(window.try_find("file-tree-list").is_none());
+            assert!(
+                commands
+                    .borrow()
+                    .iter()
+                    .all(|c| !matches!(c, Command::ListDirectory { .. })),
+                "the tree is not listed until it is shown"
+            );
+
+            // The Files tab switches the view in place and lists the folder.
+            window.click("right-panel-files", cx);
+            window.render_frame(cx);
+            assert_eq!(workspace.read(cx).right_panel_view(), PanelView::Files);
+            assert!(window.try_find("file-tree-list").is_some());
+            assert!(window.try_find("file-tree-root").is_some());
+            assert!(commands.borrow().iter().any(
+                |c| matches!(c, Command::ListDirectory { directory, .. } if directory.is_empty())
+            ));
+
+            // Closing and opening again returns to the files, the view last chosen.
+            window.click("right-panel-close", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("right-panel").is_none());
+            window.click("toggle-right-panel", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("file-tree-list").is_some());
+
+            // ⌘D goes to the changes from the files; again, it closes; ⇧⌘E opens the files.
+            window.press("secondary-d", cx);
+            window.render_frame(cx);
+            assert_eq!(workspace.read(cx).right_panel_view(), PanelView::Changes);
+            assert!(workspace.read(cx).right_panel_open());
+            window.press("secondary-d", cx);
+            assert!(!workspace.read(cx).right_panel_open());
+            window.press("secondary-shift-e", cx);
+            assert!(workspace.read(cx).right_panel_open());
+            assert_eq!(workspace.read(cx).right_panel_view(), PanelView::Files);
+            window.press("secondary-shift-e", cx);
+            assert!(!workspace.read(cx).right_panel_open());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_tree_follows_the_selected_thread_in_the_right_panel(cx: &mut TestAppContext) {
+        let (window, workspace, commands, _, _) = open_with_hooks(cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            workspace.update(cx, |ws, cx| ws.show_right_panel(PanelView::Files, cx));
+            window.render_frame(cx);
+            commands.borrow_mut().clear();
+            window.click("thread-t-relay", cx);
+            window.render_frame(cx);
+            let root = root(&workspace, cx);
+            assert!(
+                commands.borrow().iter().any(|c| matches!(
+                    c,
+                    Command::ListDirectory { cwd, directory, .. }
+                        if *cwd == root.cwd && directory.is_empty()
+                )),
+                "the new thread's folder is listed: {:?} for {root:?}",
+                commands.borrow()
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
     fn a_files_header_in_the_diff_opens_it_in_a_tab(cx: &mut TestAppContext) {
         use t3_app::model::diff::DiffScope;
         let (window, workspace, _, _, pushed) = open_with_hooks(cx);
@@ -2403,10 +2489,8 @@ mod files {
             commands.borrow_mut().clear();
             window.click("reveal-file", cx);
             window.render_frame(cx);
-            assert_eq!(
-                workspace.read(cx).state().sidebar_panel(),
-                SidebarPanel::Files
-            );
+            assert!(workspace.read(cx).right_panel_open());
+            assert_eq!(workspace.read(cx).right_panel_view(), PanelView::Files);
         })
         .unwrap();
         let dirs: Vec<String> = commands
@@ -2531,12 +2615,12 @@ fn the_tasks_view_lists_the_threads_tasks_and_opens_one_with_a_way_back(cx: &mut
     cx.run_until_parked();
     cx.update_window(window.into(), |_, window, cx| {
         window.render_frame(cx);
-        assert!(window.try_find("diff-panel").is_none());
+        assert!(window.try_find("right-panel").is_none());
         // The header offers the Tasks view; the parent has no way back.
         assert!(window.try_find("back-to-parent").is_none());
         window.click("toggle-tasks", cx);
         window.render_frame(cx);
-        assert!(window.try_find("diff-panel").is_some());
+        assert!(window.try_find("right-panel").is_some());
         for task in [
             "t-task-layout",
             "t-task-tests",
@@ -2580,14 +2664,14 @@ fn the_right_panel_switches_between_changes_and_tasks(cx: &mut TestAppContext) {
         window.render_frame(cx);
         window.press("secondary-d", cx);
         window.render_frame(cx);
-        assert!(window.try_find("tab-tasks").is_some());
-        window.click("tab-tasks", cx);
+        assert!(window.try_find("right-panel-tasks").is_some());
+        window.click("right-panel-tasks", cx);
         window.render_frame(cx);
         assert!(window.try_find("task-t-task-layout").is_some());
-        window.click("tab-changes", cx);
+        window.click("right-panel-changes", cx);
         window.render_frame(cx);
         assert!(window.try_find("task-t-task-layout").is_none());
-        assert!(workspace.read(cx).diff_open());
+        assert!(workspace.read(cx).right_panel_open());
     })
     .unwrap();
 }
@@ -2599,12 +2683,12 @@ fn the_diff_shortcut_opens_changes_even_after_the_panel_was_left_on_tasks(cx: &m
         window.render_frame(cx);
         window.click("toggle-tasks", cx);
         window.render_frame(cx);
-        window.click("diff-close", cx);
+        window.click("right-panel-close", cx);
         window.render_frame(cx);
-        assert!(window.try_find("diff-panel").is_none());
+        assert!(window.try_find("right-panel").is_none());
         window.press("secondary-d", cx);
         window.render_frame(cx);
-        assert!(window.try_find("diff-panel").is_some());
+        assert!(window.try_find("right-panel").is_some());
         // Changes, not Tasks: no task rows, and the diff was asked for.
         assert!(window.try_find("task-t-task-layout").is_none());
     })

@@ -8,17 +8,11 @@ use gpui_kit::component::{Icon, IconName, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{Workspace, diff_panel};
-use crate::model::{Task, TaskStatus, ThreadId};
-use crate::theme::{ActiveTokens as _, Tokens};
-
-/// Which view the right panel shows.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum RightView {
-    #[default]
-    Changes,
-    Tasks,
-}
+use super::Workspace;
+use super::diff_panel::centered;
+use super::right_panel::TOOLBAR_HEIGHT;
+use crate::model::{PanelView, Task, TaskStatus, ThreadId};
+use crate::theme::Tokens;
 
 fn status_color(status: TaskStatus, tokens: &Tokens) -> Hsla {
     match status {
@@ -46,36 +40,14 @@ fn task_detail(task: &Task) -> String {
 }
 
 impl Workspace {
-    /// Opens the right panel on the Tasks view (scripted setups, screenshots).
-    pub fn show_tasks(&mut self, cx: &mut Context<Self>) {
-        self.diff_open = true;
-        self.right_view = RightView::Tasks;
-        cx.notify();
-    }
-
     fn tasks_view_open(&self) -> bool {
-        self.diff_open && self.right_view == RightView::Tasks
+        self.state.right_panel().shows_tasks()
     }
 
     /// The thread header's Tasks button: opens the Tasks view, or closes the panel when it is
     /// already showing it.
     pub(super) fn toggle_tasks(&mut self, cx: &mut Context<Self>) {
-        if self.tasks_view_open() {
-            self.diff_open = false;
-        } else {
-            self.diff_open = true;
-            self.right_view = RightView::Tasks;
-        }
-        cx.notify();
-    }
-
-    /// Switches the open panel between its views.
-    pub(super) fn set_right_view(&mut self, view: RightView, cx: &mut Context<Self>) {
-        self.right_view = view;
-        if view == RightView::Changes {
-            self.load_diff();
-        }
-        cx.notify();
+        self.toggle_view(PanelView::Tasks, cx);
     }
 
     /// Opens a task's thread in the main view.
@@ -84,9 +56,24 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(super) fn render_tasks_panel(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let tokens = *cx.tokens();
-        let thread = self.state.selected()?.clone();
+    /// The Tasks view's toolbar (how many tasks, how many going) and body.
+    pub(super) fn render_tasks_view(
+        &mut self,
+        tokens: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> (Option<Div>, AnyElement) {
+        let Some(thread) = self.state.selected().cloned() else {
+            return (
+                None,
+                centered(
+                    div()
+                        .text_sm()
+                        .text_color(tokens.muted_foreground)
+                        .child("Select a thread to see its tasks."),
+                    tokens,
+                ),
+            );
+        };
         let tasks = self.state.tasks(&thread);
         let working = tasks.iter().filter(|t| t.status.is_active()).count();
         let summary = match (tasks.len(), working) {
@@ -96,19 +83,17 @@ impl Workspace {
         };
 
         let body: AnyElement = if tasks.is_empty() {
-            div()
-                .flex()
-                .flex_1()
-                .items_center()
-                .justify_center()
-                .px_6()
-                .text_sm()
-                .text_center()
-                .text_color(tokens.muted_foreground)
-                .child("No tasks yet. Tasks and subagents this thread starts show up here.")
-                .into_any_element()
+            centered(
+                div()
+                    .max_w(px(300.))
+                    .text_sm()
+                    .text_center()
+                    .text_color(tokens.muted_foreground)
+                    .child("No tasks yet. Tasks and subagents this thread starts show up here."),
+                tokens,
+            )
         } else {
-            let rows = tasks.iter().map(|task| self.task_row(task, &tokens, cx));
+            let rows = tasks.iter().map(|task| self.task_row(task, tokens, cx));
             div()
                 .id("tasks-list")
                 .test_support()
@@ -122,24 +107,18 @@ impl Workspace {
                 .children(rows)
                 .into_any_element()
         };
-
-        let header = diff_panel::right_panel_header(
-            self.right_tabs(working, &tokens, cx),
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_xs()
-                .text_color(tokens.muted_foreground)
-                .child(summary),
-            cx,
-        );
-        Some(diff_panel::right_panel_shell(
-            self.diff_width,
-            header,
-            body,
-            cx,
-        ))
+        let toolbar = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(px(TOOLBAR_HEIGHT))
+            .px_3()
+            .border_b_1()
+            .border_color(tokens.border)
+            .text_xs()
+            .text_color(tokens.muted_foreground)
+            .child(summary);
+        (Some(toolbar), body)
     }
 
     fn task_row(&self, task: &Task, tokens: &Tokens, cx: &mut Context<Self>) -> AnyElement {
@@ -222,43 +201,6 @@ impl Workspace {
                 )
             })
             .into_any_element()
-    }
-
-    /// The panel's view switch: Changes and Tasks.
-    pub(super) fn right_tabs(
-        &self,
-        working: usize,
-        tokens: &Tokens,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let tab = |id: &'static str, label: String, view: RightView| {
-            let active = self.right_view == view;
-            div()
-                .id(id)
-                .test_support()
-                .cursor_pointer()
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .when(active, |d| {
-                    d.font_weight(FontWeight::SEMIBOLD).bg(tokens.accent)
-                })
-                .when(!active, |d| d.text_color(tokens.muted_foreground))
-                .on_click(cx.listener(move |this, _, _, cx| this.set_right_view(view, cx)))
-                .child(label)
-        };
-        let tasks_label = if working > 0 {
-            format!("Tasks · {working}")
-        } else {
-            "Tasks".to_owned()
-        };
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap_1()
-            .child(tab("tab-changes", "Changes".to_owned(), RightView::Changes))
-            .child(tab("tab-tasks", tasks_label, RightView::Tasks))
     }
 
     /// The thread header's Tasks button, with how many tasks are still going.

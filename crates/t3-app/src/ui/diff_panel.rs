@@ -1,5 +1,5 @@
-//! The diff panel: a unified view of the selected thread's changes, one collapsible section per
-//! file, rows virtualized (every row has the same height).
+//! The changes view of the right panel: a unified diff of the selected thread's changes, one
+//! collapsible section per file, rows virtualized (every row has the same height).
 
 use std::rc::Rc;
 
@@ -9,16 +9,14 @@ use gpui_kit::component::{Icon, IconName, Sizable as _, spinner::Spinner};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::sidebar::TITLEBAR_HEIGHT;
+use super::Workspace;
+use super::right_panel::TOOLBAR_HEIGHT;
 use super::thread_view::mono_font;
-use super::{ToggleDiff, Workspace};
 use crate::model::diff::{
     DiffRow, DiffScope, DiffState, FileDiff, FileStatus, LineKind, ParsedDiff, flatten,
 };
 use crate::theme::{ActiveTokens as _, Tokens};
 
-pub(crate) const MIN_DIFF_WIDTH: f32 = 320.;
-const DEFAULT_DIFF_WIDTH: f32 = 560.;
 const ROW_HEIGHT: f32 = 22.;
 
 /// What the panel scrolls over: the parsed files and their flattened rows.
@@ -28,41 +26,13 @@ pub(crate) struct DiffRows {
     pub rows: Rc<Vec<DiffRow>>,
 }
 
-pub(crate) fn default_width() -> Pixels {
-    px(DEFAULT_DIFF_WIDTH)
-}
-
 impl Workspace {
-    pub fn diff_open(&self) -> bool {
-        self.diff_open
-    }
-
     /// (Re)loads the selected thread's diff for the current scope.
     pub(super) fn load_diff(&mut self) {
         if let Some(thread) = self.state.selected().cloned() {
             let command = self.state.diffs_mut().load(&thread);
             self.execute(command);
         }
-    }
-
-    /// Opens the panel on the selected thread (scripted setups, screenshots).
-    pub fn show_diff(&mut self, cx: &mut Context<Self>) {
-        if !self.diff_open || self.right_view != super::tasks_panel::RightView::Changes {
-            self.diff_open = true;
-            self.right_view = super::tasks_panel::RightView::Changes;
-            self.load_diff();
-            cx.notify();
-        }
-    }
-
-    pub(super) fn toggle_diff(&mut self, _: &ToggleDiff, _: &mut Window, cx: &mut Context<Self>) {
-        self.diff_open = !self.diff_open;
-        if self.diff_open {
-            // The shortcut and the Changes button open Changes, whatever the panel showed last.
-            self.right_view = super::tasks_panel::RightView::Changes;
-            self.load_diff();
-        }
-        cx.notify();
     }
 
     fn set_diff_scope(&mut self, scope: DiffScope, cx: &mut Context<Self>) {
@@ -73,15 +43,25 @@ impl Workspace {
         }
     }
 
-    pub(super) fn render_diff_panel(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.diff_open {
-            return None;
-        }
-        if self.right_view == super::tasks_panel::RightView::Tasks {
-            return self.render_tasks_panel(cx);
-        }
+    /// The changes view's toolbar (scope, summary, collapse, refresh) and body. `None` toolbar
+    /// while there is no thread to show changes of.
+    pub(super) fn render_changes_view(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> (Option<Div>, AnyElement) {
         let tokens = *cx.tokens();
-        let thread = self.state.selected()?.clone();
+        let Some(thread) = self.state.selected().cloned() else {
+            return (
+                None,
+                centered(
+                    div()
+                        .text_sm()
+                        .text_color(tokens.muted_foreground)
+                        .child("Select a thread to see its changes."),
+                    &tokens,
+                ),
+            );
+        };
         let diffs = self.state.diffs();
         let scope = diffs.scope(&thread);
         let turns = diffs.turn_count(&thread);
@@ -200,146 +180,65 @@ impl Workspace {
                 }
                 menu
             });
-        let icon_button = |id: &'static str, icon: IconName| {
-            div()
-                .id(id)
-                .test_support()
-                .cursor_pointer()
-                .p_1()
-                .rounded_md()
-                .text_color(tokens.muted_foreground)
-                .hover(|s| s.bg(tokens.accent))
-                .child(Icon::new(icon).small())
-        };
         let toggle_thread = thread.clone();
-        let working = self.state.active_task_count(&thread);
-        let header = right_panel_header(
-            self.right_tabs(working, &tokens, cx),
-            div()
-                .flex()
-                .flex_1()
-                .min_w_0()
-                .items_center()
-                .gap_2()
-                .child(scope_picker)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_xs()
-                        .text_color(tokens.muted_foreground)
-                        .child(summary),
-                )
-                .child(
-                    icon_button("diff-collapse-all", IconName::ChevronsUpDown).on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            this.state.diffs_mut().toggle_all(&toggle_thread);
-                            cx.notify();
-                        }),
-                    ),
-                )
-                .child(
-                    icon_button("diff-refresh", IconName::RefreshCw).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.load_diff();
-                            cx.notify();
-                        },
-                    )),
-                ),
-            cx,
-        );
-        Some(right_panel_shell(self.diff_width, header, body, cx))
-    }
-}
-
-/// The right panel's title bar: its view switch, what the view puts beside it, and the close
-/// button.
-pub(super) fn right_panel_header(
-    tabs: impl IntoElement,
-    middle: impl IntoElement,
-    cx: &mut Context<Workspace>,
-) -> AnyElement {
-    let tokens = *cx.tokens();
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap_2()
-        .h(px(TITLEBAR_HEIGHT))
-        .px_3()
-        .border_b_1()
-        .border_color(tokens.border)
-        .window_control_area(WindowControlArea::Drag)
-        .child(tabs)
-        .child(middle)
-        .child(
-            div()
-                .id("diff-close")
-                .test_support()
-                .cursor_pointer()
-                .p_1()
-                .rounded_md()
-                .text_color(tokens.muted_foreground)
-                .hover(|s| s.bg(tokens.accent))
-                .child(Icon::new(IconName::Close).small())
-                .on_click(
-                    cx.listener(|this, _, window, cx| this.toggle_diff(&ToggleDiff, window, cx)),
-                ),
-        )
-        .into_any_element()
-}
-
-/// The right panel's frame: the drag handle on its left border, the header and the view.
-pub(super) fn right_panel_shell(
-    width: Pixels,
-    header: impl IntoElement,
-    body: impl IntoElement,
-    cx: &mut Context<Workspace>,
-) -> AnyElement {
-    let tokens = *cx.tokens();
-    div()
-        .id("diff-panel")
-        .test_support()
-        .flex()
-        .flex_row()
-        .flex_none()
-        .w(width)
-        .h_full()
-        .border_l_1()
-        .border_color(tokens.border)
-        .bg(tokens.background)
-        .child(
-            // Drag handle straddling the left border.
-            div()
-                .id("diff-resize")
-                .flex_none()
-                .w(px(5.))
-                .ml(px(-3.))
-                .h_full()
-                .cursor_col_resize()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.resizing_diff = true;
-                        cx.stop_propagation();
+        let toolbar = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .h(px(TOOLBAR_HEIGHT))
+            .px_3()
+            .border_b_1()
+            .border_color(tokens.border)
+            .child(scope_picker)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(tokens.muted_foreground)
+                    .child(summary),
+            )
+            .child(
+                icon_button("diff-collapse-all", IconName::ChevronsUpDown, &tokens).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.state.diffs_mut().toggle_all(&toggle_thread);
                         cx.notify();
                     }),
                 ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w_0()
-                .child(header)
-                .child(body),
-        )
-        .into_any_element()
+            )
+            .child(
+                icon_button("diff-refresh", IconName::RefreshCw, &tokens).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.load_diff();
+                        cx.notify();
+                    },
+                )),
+            );
+        (Some(toolbar), body)
+    }
 }
 
-fn centered(child: impl IntoElement, _: &Tokens) -> AnyElement {
+/// A small icon button of the panel's toolbars.
+pub(super) fn icon_button(
+    id: &'static str,
+    icon: IconName,
+    tokens: &Tokens,
+) -> impl StatefulInteractiveElement + ParentElement + IntoElement {
+    div()
+        .id(id)
+        .test_support()
+        .flex_none()
+        .cursor_pointer()
+        .p_1()
+        .rounded_md()
+        .text_color(tokens.muted_foreground)
+        .hover(|s| s.bg(tokens.accent))
+        .child(Icon::new(icon).small())
+}
+
+pub(super) fn centered(child: impl IntoElement, _: &Tokens) -> AnyElement {
     div()
         .flex()
         .flex_1()

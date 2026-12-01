@@ -40,8 +40,8 @@ pub use draft::{
     WorkspacePlan,
 };
 pub use files::{
-    EntryKind, FileBody, FileDoc, FileEntry, FileRef, FileTree, FilesState, IconKind, RowKind,
-    SidebarPanel, TabId, TabInfo, TreeRow, ViewMode, WorkspaceRoot,
+    EntryKind, FileBody, FileDoc, FileEntry, FileRef, FileTree, FilesState, IconKind, PanelView,
+    RightPanel, RowKind, TabId, TabInfo, TreeRow, ViewMode, WorkspaceRoot,
 };
 pub use links::{LinkAccess, LinkStatus, LinkedEnvironment};
 pub use manage::{Confirmation, ConfirmedAction};
@@ -1207,6 +1207,11 @@ impl AppState {
                 A::ToggleDiff,
                 "Toggle diff panel",
                 &shortcut("D"),
+            ));
+            items.push(PaletteItem::action(
+                A::ToggleFiles,
+                "Toggle files panel",
+                &shortcut("⇧E"),
             ));
         }
         let connected = self.connected_environments();
