@@ -11,6 +11,7 @@ mod diff_panel;
 mod draft;
 mod environment_dialog;
 mod files;
+mod git_actions;
 mod keymap;
 mod manage;
 mod network;
@@ -143,6 +144,9 @@ pub struct Workspace {
     custom_snooze: Option<manage::CustomSnoozeDialog>,
     project_settings: Option<project_settings::ProjectSettingsDialog>,
     confirm: Option<Confirmation>,
+    /// The commit dialog of the header's Git actions, and the default-branch question.
+    git_commit: Option<git_actions::CommitDialog>,
+    git_confirm: Option<git_actions::DefaultBranchConfirm>,
     /// The native folder picker is open: don't stack a second one.
     picking_project_folder: bool,
     /// A problem to show in the sidebar until dismissed (e.g. a failed add-project).
@@ -223,10 +227,16 @@ impl Workspace {
                 let wait = this.update(cx, |this, cx| {
                     let now = Utc::now();
                     this.state.tick(now);
+                    this.state.expire_git_notices(now);
                     // A wake completion's grace may have run out.
                     this.process_notifications(now);
                     cx.notify();
-                    this.state.next_wake(now).map_or(CLOCK_MAX, |at| {
+                    let wake = [this.state.next_wake(now), this.state.git_notice_wake()]
+                        .into_iter()
+                        .flatten()
+                        .filter(|at| *at > now)
+                        .min();
+                    wake.map_or(CLOCK_MAX, |at| {
                         (at - now)
                             .to_std()
                             .unwrap_or_default()
@@ -294,6 +304,8 @@ impl Workspace {
             custom_snooze: None,
             project_settings: None,
             confirm: None,
+            git_commit: None,
+            git_confirm: None,
             picking_project_folder: false,
             notice: None,
             info: None,
@@ -375,6 +387,15 @@ impl Workspace {
             // The agent edits files: what is on view may have changed.
             self.refresh_files_after_turn(thread);
         }
+        for thread in outcome.git_refresh {
+            if self.state.selected() == Some(&thread) {
+                self.refresh_git_status_of(&thread);
+            }
+        }
+        if let Some((thread, branch)) = outcome.git_branch_created {
+            let command = self.state.follow_created_branch(&thread, &branch);
+            self.execute(command);
+        }
         let selected = self.state.selected().cloned();
         self.sync_backend_selection();
         if selected != self.list_thread {
@@ -399,6 +420,8 @@ impl Workspace {
         if selected != self.backend_selection {
             self.backend_selection = selected.clone();
             self.backend.select_thread(selected);
+            // A thread's folder may have changed since it was last shown.
+            self.refresh_git_status();
         }
     }
 
@@ -769,6 +792,12 @@ impl Render for Workspace {
             })
             .when(self.custom_snooze.is_some(), |d| {
                 d.child(self.render_custom_snooze(window, cx))
+            })
+            .when(self.git_commit.is_some(), |d| {
+                d.child(self.render_git_commit(window, cx))
+            })
+            .when(self.git_confirm.is_some(), |d| {
+                d.child(self.render_git_confirm(window, cx))
             })
             .when(self.confirm.is_some(), |d| {
                 d.child(self.render_confirm(window, cx))

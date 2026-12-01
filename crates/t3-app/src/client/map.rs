@@ -1072,6 +1072,24 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
             thread_id: wire_ids::ThreadId::new(thread_id.as_str()),
             only_if_unused: None,
         }),
+        Command::SetThreadBranch {
+            thread_id,
+            branch,
+            expected,
+        } => Some(wire::Command::ThreadMetadataUpdate {
+            command_id: command_id(),
+            thread_id: wire_ids::ThreadId::new(thread_id.as_str()),
+            title: None,
+            regenerate_title: None,
+            branch: Some(Some(branch.clone())),
+            worktree_path: None,
+            expected_worktree_path: None,
+            expected_branch: Some(expected.clone()),
+            continuation: None,
+            expected_empty: None,
+            limit_recovery: None,
+            linked_pull_request: None,
+        }),
         Command::RenameThread { thread_id, title } => Some(wire::Command::ThreadMetadataUpdate {
             command_id: command_id(),
             thread_id: wire_ids::ThreadId::new(thread_id.as_str()),
@@ -1091,6 +1109,9 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
         | Command::LaunchThread { .. }
         | Command::LoadAttachment { .. }
         | Command::LoadRefs { .. }
+        | Command::LoadGitStatus { .. }
+        | Command::RunGitAction { .. }
+        | Command::PullGitBranch { .. }
         | Command::ListDirectory { .. }
         | Command::ReadFile { .. }
         | Command::RenameProject { .. }
