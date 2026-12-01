@@ -432,11 +432,23 @@ fn auto_settle_set_opts_a_thread_out_and_back_in() {
         .dispatch(cmd("thread.auto-settle.set", json!({"enabled": false})))
         .unwrap();
     assert_eq!(event_types(&plan), ["thread.auto-settle-set"]);
-    assert!(h.projection().thread.auto_settle_disabled_at.flatten().is_some());
+    assert!(
+        h.projection()
+            .thread
+            .auto_settle_disabled_at
+            .flatten()
+            .is_some()
+    );
 
     let plan = h
         .dispatch(cmd("thread.auto-settle.set", json!({"enabled": true})))
         .unwrap();
     assert_eq!(event_types(&plan), ["thread.auto-settle-set"]);
-    assert!(h.projection().thread.auto_settle_disabled_at.flatten().is_none());
+    assert!(
+        h.projection()
+            .thread
+            .auto_settle_disabled_at
+            .flatten()
+            .is_none()
+    );
 }

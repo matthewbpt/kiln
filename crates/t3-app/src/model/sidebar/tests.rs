@@ -25,6 +25,8 @@ fn project(id: &str, env: &str, name: &str, repo: Option<&str>) -> Project {
         workspace_root: format!("/src/{id}"),
         archived: false,
         repository_key: repo.map(str::to_owned),
+        pinned: false,
+        settings: Default::default(),
     }
 }
 
@@ -530,4 +532,293 @@ fn archived_projects_and_threads_are_counted_until_shown() {
     let list = s.sidebar_list();
     assert_eq!(list.archived_hidden, 0);
     assert_eq!(row_ids(&list.groups[0].rows).len(), 2);
+}
+
+// ---- pinned, snoozed, and the working grace -----------------------------------------------
+
+fn pinned(id: &str, project: &str, at: i64, key: Option<&str>) -> ThreadShell {
+    let mut shell = finished(id, project, 1, 2);
+    shell.activity.pinned_at = Some(t(at));
+    shell.activity.pin_order_key = key.map(str::to_owned);
+    shell
+}
+
+fn snoozed(id: &str, project: &str, from: i64, until: DateTime<Utc>) -> ThreadShell {
+    let mut shell = finished(id, project, 1, 2);
+    shell.activity.snoozed_at = Some(t(from));
+    shell.activity.snoozed_until = Some(until);
+    shell
+}
+
+#[test]
+fn pinned_threads_lead_in_pin_order_whatever_the_layout() {
+    let mut s = world(vec![
+        pinned("late-key", "docs", 5, Some("b")),
+        pinned("early-key", "app-mac", 4, Some("a")),
+        pinned("keyless-new", "notes", 9, None),
+        pinned("keyless-old", "notes", 3, None),
+        finished("plain", "docs", 1, 8),
+    ]);
+    for mode in SidebarListMode::ALL {
+        s.set_list_mode(mode);
+        let list = s.sidebar_list_at(t(10));
+        assert_eq!(
+            row_ids(&list.pinned),
+            ids(&["early-key", "late-key", "keyless-new", "keyless-old"]),
+            "{mode:?}: keyed first by key, then the rest newest pin first"
+        );
+        let in_groups: Vec<String> = list.groups.iter().flat_map(|g| row_ids(&g.rows)).collect();
+        assert_eq!(
+            in_groups,
+            ids(&["plain"]),
+            "{mode:?}: pinned threads are not listed twice"
+        );
+    }
+    // They sit first in keyboard order too.
+    assert_eq!(s.navigation_order()[0], ThreadId::new("early-key"));
+}
+
+#[test]
+fn a_pinned_thread_that_is_running_or_settled_follows_the_stronger_section() {
+    let mut running = working("run", "docs", 3);
+    running.activity.pinned_at = Some(t(1));
+    let mut gone = settled("gone", "docs", 4);
+    gone.activity.pinned_at = Some(t(1));
+    let s = world(vec![running, gone]);
+    let list = s.sidebar_list_at(t(10));
+    // T3's order: snoozed, then settled, then pinned, then the rest (Working is for unpinned).
+    assert_eq!(row_ids(&list.pinned), ids(&["run"]));
+    assert_eq!(
+        row_ids(&list.settled.rows),
+        Vec::<String>::new(),
+        "collapsed shelf"
+    );
+    assert_eq!(list.settled.count, 1);
+    assert_eq!(list.working.count, 0);
+}
+
+#[test]
+fn a_snoozed_thread_waits_on_its_shelf_soonest_wake_first_and_comes_back_at_wake_time() {
+    let mut s = world(vec![
+        snoozed("later", "docs", 5, t(100)),
+        snoozed("sooner", "docs", 5, t(60)),
+        finished("awake", "docs", 1, 8),
+    ]);
+    s.toggle_snoozed_expanded();
+    let list = s.sidebar_list_at(t(10));
+    assert_eq!(list.snoozed.count, 2);
+    assert_eq!(row_ids(&list.snoozed.rows), ids(&["sooner", "later"]));
+    assert_eq!(row_ids(&list.groups[0].rows), ids(&["awake"]));
+    assert_eq!(
+        s.next_wake(t(10)),
+        Some(t(60)),
+        "the UI wakes the list for the snooze"
+    );
+
+    // After the wake time the thread is back in the list, with no server round trip.
+    let list = s.sidebar_list_at(t(61));
+    assert_eq!(row_ids(&list.snoozed.rows), ids(&["later"]));
+    assert_eq!(row_ids(&list.groups[0].rows), ids(&["awake", "sooner"]));
+}
+
+#[test]
+fn an_indefinite_snooze_never_wakes_by_the_clock() {
+    let s = world(vec![snoozed("held", "docs", 5, snooze::indefinite())]);
+    assert_eq!(s.sidebar_list_at(t(100_000)).snoozed.count, 1);
+    assert_eq!(s.next_wake(t(10)), None);
+}
+
+#[test]
+fn a_snoozed_thread_wakes_early_when_it_needs_the_user() {
+    let mut approval = snoozed("approval", "docs", 5, t(500));
+    approval.has_pending_approval = true;
+    approval.activity.pending_request = Some(PendingRequest {
+        is_question: false,
+        created_at: t(6),
+    });
+    let mut new_question = snoozed("new-question", "docs", 5, t(500));
+    new_question.activity.pending_request = Some(PendingRequest {
+        is_question: true,
+        created_at: t(6),
+    });
+    let mut old_question = snoozed("old-question", "docs", 5, t(500));
+    old_question.activity.pending_request = Some(PendingRequest {
+        is_question: true,
+        created_at: t(4),
+    });
+    let mut failed = snoozed("failed", "docs", 5, t(500));
+    failed.session = Some(SessionStatus::Error);
+    failed.activity.run_completed_at = Some(t(7));
+    let mut guest = snoozed("guest", "docs", 5, t(500));
+    guest.activity.pending_guest_messages = 1;
+    let s = world(vec![approval, new_question, old_question, failed, guest]);
+    let list = s.sidebar_list_at(t(10));
+    // A question that was already open when the snooze began means "ask me later".
+    assert_eq!(row_ids(&list.snoozed.rows), Vec::<String>::new());
+    assert_eq!(list.snoozed.count, 1);
+    let awake: Vec<String> = list.groups[0]
+        .rows
+        .iter()
+        .map(|r| r.thread.id.0.clone())
+        .collect();
+    for id in ["approval", "new-question", "failed", "guest"] {
+        assert!(awake.contains(&id.to_string()), "{id} woke: {awake:?}");
+    }
+    assert!(!awake.contains(&"old-question".to_string()));
+}
+
+#[test]
+fn snoozing_is_not_offered_while_waiting_on_an_approval_or_a_message_is_starting() {
+    let mut waiting = finished("waiting", "docs", 1, 2);
+    waiting.activity.pending_request = Some(PendingRequest {
+        is_question: false,
+        created_at: t(3),
+    });
+    let mut asking = finished("asking", "docs", 1, 2);
+    asking.activity.pending_request = Some(PendingRequest {
+        is_question: true,
+        created_at: t(3),
+    });
+    let mut just_sent = finished("just-sent", "docs", 1, 2);
+    just_sent.activity.last_user_message_at = Some(t(10));
+    let s = world(vec![
+        waiting,
+        asking,
+        just_sent,
+        finished("calm", "docs", 1, 2),
+    ]);
+    let now = t(10) + chrono::Duration::seconds(30);
+    let until = now + chrono::Duration::hours(1);
+    let offered = |id: &str| s.snooze_thread(&ThreadId::new(id), until, now).is_some();
+    assert!(!offered("waiting"), "an approval is open");
+    assert!(offered("asking"), "a question may be put off");
+    assert!(!offered("just-sent"), "its run is about to start");
+    assert!(offered("calm"));
+    assert!(
+        s.snooze_thread(
+            &ThreadId::new("calm"),
+            now - chrono::Duration::minutes(1),
+            now
+        )
+        .is_none(),
+        "not a time that has passed"
+    );
+}
+
+#[test]
+fn a_thread_that_stops_working_stays_in_working_for_two_seconds() {
+    let mut s = world(vec![working("w", "docs", 1)]);
+    s.tick(t(10));
+    assert_eq!(s.sidebar_list_at(t(10)).working.count, 1);
+
+    // The run ends: the server says idle, but the thread holds its place a moment.
+    let mut done = finished("w", "docs", 1, 10);
+    done.activity.last_user_message_at = Some(t(1));
+    s.apply(Update::ThreadUpserted(done));
+    let now = t(10);
+    s.tick(now);
+    assert_eq!(s.sidebar_list_at(now).working.count, 1, "held");
+    assert_eq!(s.next_wake(now), Some(now + chrono::Duration::seconds(2)));
+    let later = now + chrono::Duration::milliseconds(2_100);
+    s.tick(later);
+    let list = s.sidebar_list_at(later);
+    assert_eq!(list.working.count, 0);
+    assert_eq!(row_ids(&list.groups[0].rows), ids(&["w"]));
+    assert_eq!(s.next_wake(later), None);
+}
+
+#[test]
+fn the_exit_grace_does_not_hold_a_thread_that_needs_the_user_or_was_moved() {
+    for (name, edit) in [
+        (
+            "approval",
+            Box::new(|t: &mut ThreadShell| {
+                t.has_pending_approval = true;
+                t.activity.pending_request = Some(PendingRequest {
+                    is_question: false,
+                    created_at: super::tests::t(10),
+                });
+            }) as Box<dyn Fn(&mut ThreadShell)>,
+        ),
+        (
+            "settled",
+            Box::new(|t: &mut ThreadShell| t.activity.settled = true),
+        ),
+        (
+            "pinned",
+            Box::new(|t: &mut ThreadShell| t.activity.pinned_at = Some(super::tests::t(10))),
+        ),
+    ] {
+        let mut s = world(vec![working("w", "docs", 1)]);
+        s.tick(t(10));
+        let mut next = finished("w", "docs", 1, 10);
+        edit(&mut next);
+        s.apply(Update::ThreadUpserted(next));
+        s.tick(t(10));
+        assert_eq!(s.sidebar_list_at(t(10)).working.count, 0, "{name}");
+    }
+}
+
+#[test]
+fn a_run_that_ended_long_ago_gets_no_grace_and_a_plan_waiting_on_the_user_is_not_working() {
+    // Seen as running by the very first look, ended a minute and a half before: no grace.
+    let mut s = world(vec![working("w", "docs", 1)]);
+    s.tick(t(0));
+    let mut done = finished("w", "docs", 1, 5);
+    done.activity.last_user_message_at = Some(t(1));
+    s.apply(Update::ThreadUpserted(done));
+    s.tick(t(7));
+    assert_eq!(s.sidebar_list_at(t(7)).working.count, 0);
+
+    // Plan mode with a plan to act on: the user's move, so the thread is not Working.
+    let mut plan = working("plan", "docs", 1);
+    plan.activity.plan_ready = true;
+    let s = world(vec![plan, working("busy", "docs", 2)]);
+    let list = s.sidebar_list_at(t(10));
+    assert_eq!(list.working.count, 1);
+    assert_eq!(row_ids(&list.groups[0].rows), ids(&["plan"]));
+    // While its run is still active it is working, plan or not.
+    let mut plan_running = working("plan", "docs", 1);
+    plan_running.activity.plan_ready = true;
+    plan_running.activity.run_active = true;
+    assert!(plan_running.is_working());
+}
+
+#[test]
+fn pinned_projects_lead_the_by_project_list() {
+    let mut s = world(vec![
+        finished("a", "app-mac", 1, 5),
+        finished("n", "notes", 1, 6),
+        finished("d", "docs", 1, 7),
+    ]);
+    s.set_list_mode(SidebarListMode::ByProject);
+    let order = |s: &AppState| -> Vec<String> {
+        s.sidebar_list()
+            .groups
+            .iter()
+            .map(|g| g.label.clone())
+            .collect()
+    };
+    assert_eq!(order(&s), ["app", "docs", "notes"]);
+    // Pinning a project on one machine pins the group it is in.
+    s.apply(Update::ProjectUpserted(Project {
+        pinned: true,
+        ..project("notes", "yoga", "notes", None)
+    }));
+    assert_eq!(order(&s), ["notes", "app", "docs"]);
+    assert!(s.sidebar_list().groups[0].pinned);
+    s.apply(Update::ProjectUpserted(Project {
+        pinned: true,
+        ..project(
+            "app-yoga",
+            "yoga",
+            "app-checkout",
+            Some("github.com/acme/app"),
+        )
+    }));
+    assert_eq!(
+        order(&s),
+        ["app", "notes", "docs"],
+        "pinned ones by name, then the rest"
+    );
 }

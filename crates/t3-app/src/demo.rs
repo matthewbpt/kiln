@@ -380,6 +380,8 @@ impl Backend for DemoBackend {
                         workspace_root,
                         archived: false,
                         repository_key: None,
+                        pinned: false,
+                        settings: Default::default(),
                     }));
             }
             Command::BrowseDirectory {
@@ -460,6 +462,56 @@ impl Backend for DemoBackend {
                     inner.broadcast(Update::ThreadUpserted(shell));
                 }
             }
+            Command::SetThreadPinned { thread_id, pinned } => {
+                let mut inner = self.inner.lock().unwrap();
+                if let Some(mut shell) = inner.shell(&thread_id) {
+                    let a = &mut shell.activity;
+                    a.pinned_at = pinned.then(Utc::now);
+                    if pinned {
+                        // Pinning brings a settled or snoozed thread back, as the server does.
+                        a.settled = false;
+                        a.settled_at = None;
+                        a.snoozed_until = None;
+                        a.snoozed_at = None;
+                    }
+                    inner.broadcast(Update::ThreadUpserted(shell));
+                }
+            }
+            Command::SnoozeThread { thread_id, until } => {
+                let mut inner = self.inner.lock().unwrap();
+                if let Some(mut shell) = inner.shell(&thread_id) {
+                    shell.activity.snoozed_until = Some(until);
+                    shell.activity.snoozed_at = Some(Utc::now());
+                    inner.broadcast(Update::ThreadUpserted(shell));
+                }
+            }
+            Command::WakeThread { thread_id } => {
+                let mut inner = self.inner.lock().unwrap();
+                if let Some(mut shell) = inner.shell(&thread_id) {
+                    shell.activity.snoozed_until = None;
+                    shell.activity.snoozed_at = None;
+                    inner.broadcast(Update::ThreadUpserted(shell));
+                }
+            }
+            Command::MarkThreadUnread { thread_id } => {
+                let mut inner = self.inner.lock().unwrap();
+                if let Some(mut shell) = inner.shell(&thread_id)
+                    && let Some(completed) = shell.activity.run_completed_at
+                {
+                    shell.activity.last_visited_at =
+                        Some(completed - chrono::Duration::milliseconds(1));
+                    inner.broadcast(Update::ThreadUpserted(shell));
+                }
+            }
+            Command::SetThreadAutoSettle { thread_id, enabled } => {
+                let mut inner = self.inner.lock().unwrap();
+                if let Some(mut shell) = inner.shell(&thread_id) {
+                    shell.activity.auto_settle_disabled = !enabled;
+                    inner.broadcast(Update::ThreadUpserted(shell));
+                }
+            }
+            // The demo has no model to write titles.
+            Command::RegenerateThreadTitle { .. } => {}
             Command::RenameThread { thread_id, title } => {
                 let mut inner = self.inner.lock().unwrap();
                 if let Some(mut shell) = inner.shell(&thread_id) {
@@ -480,6 +532,40 @@ impl Backend for DemoBackend {
                 project_id,
                 archived,
             } => self.update_project(&project_id, |project| project.archived = archived),
+            Command::SetProjectPinned { project_id, pinned } => {
+                self.update_project(&project_id, |project| project.pinned = pinned)
+            }
+            Command::UpdateProject { project_id, change } => {
+                self.update_project(&project_id, |project| match change {
+                    ProjectChange::DefaultModel(model) => project.settings.default_model = model,
+                    ProjectChange::DefaultThreadEnvMode(mode) => {
+                        project.settings.default_thread_env_mode = mode
+                    }
+                    ProjectChange::AutoPull(on) => project.settings.auto_pull = on,
+                    ProjectChange::Scripts(scripts) => project.settings.scripts = scripts,
+                })
+            }
+            Command::LoadArchived { environment_id } => {
+                let mut inner = self.inner.lock().unwrap();
+                let projects: Vec<Project> = inner
+                    .snapshot
+                    .projects
+                    .iter()
+                    .filter(|p| p.environment_id == environment_id)
+                    .cloned()
+                    .collect();
+                let threads: Vec<ThreadShell> = inner
+                    .snapshot
+                    .threads
+                    .iter()
+                    .filter(|t| t.archived && projects.iter().any(|p| p.id == t.project_id))
+                    .cloned()
+                    .collect();
+                inner.broadcast(Update::ArchivedLoaded {
+                    environment_id,
+                    result: Ok(ArchivedSnapshot { projects, threads }),
+                });
+            }
             Command::DeleteProject { project_id } => {
                 self.inner
                     .lock()
@@ -1005,6 +1091,8 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
                 workspace_root: "~/Projects/t3-rust".into(),
                 archived: false,
                 repository_key: Some("github.com/acme/t3-rust".into()),
+                pinned: false,
+                settings: Default::default(),
             },
             Project {
                 id: ProjectId::new("p-t3code"),
@@ -1013,6 +1101,8 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
                 workspace_root: "~/Projects/reference/t3code".into(),
                 archived: false,
                 repository_key: None,
+                pinned: false,
+                settings: Default::default(),
             },
             Project {
                 id: ProjectId::new("p-api"),
@@ -1021,6 +1111,8 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
                 workspace_root: "/srv/api-server".into(),
                 archived: false,
                 repository_key: None,
+                pinned: false,
+                settings: Default::default(),
             },
         ],
         threads: vec![

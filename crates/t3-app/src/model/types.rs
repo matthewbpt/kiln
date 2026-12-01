@@ -90,6 +90,69 @@ pub struct Project {
     /// canonical key of the fork's origin, else of the repository). `None` when the server did
     /// not resolve one (no git remote, or a server that never does).
     pub repository_key: Option<String>,
+    /// Pinned projects lead the by-project list and every project picker.
+    pub pinned: bool,
+    /// What the project settings page edits.
+    pub settings: ProjectSettings,
+}
+
+/// How new threads of a project start (T3's `ThreadEnvMode`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThreadEnvMode {
+    /// In the project's own folder.
+    Local,
+    /// In a fresh git worktree.
+    Worktree,
+}
+
+impl ThreadEnvMode {
+    pub fn wire(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Worktree => "worktree",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Local => "Current checkout",
+            Self::Worktree => "New worktree",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "local" => Some(Self::Local),
+            "worktree" => Some(Self::Worktree),
+            _ => None,
+        }
+    }
+}
+
+/// A command the project can run from a thread (T3's `ProjectScript`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProjectScript {
+    pub id: String,
+    pub name: String,
+    pub command: String,
+    /// `play`, `test`, `lint`, `configure`, `build` or `debug`.
+    pub icon: String,
+    pub run_on_worktree_create: bool,
+    /// Keys this app does not edit (`runOnSettle`, `stopOnSettle`, `async`, `previewUrl`, …),
+    /// sent back as they came so editing a script never drops them.
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// The editable settings of a project (T3's project settings page).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ProjectSettings {
+    /// The model new threads start with (`None`: follow the app's last pick).
+    pub default_model: Option<ModelSelection>,
+    /// Where new threads start (`None`: follow the environment's default).
+    pub default_thread_env_mode: Option<ThreadEnvMode>,
+    /// Fast-forward the default branch from its upstream when it is clean.
+    pub auto_pull: bool,
+    pub scripts: Vec<ProjectScript>,
 }
 
 /// The folders a server found under a partly typed path (`filesystem.browse`).
@@ -267,6 +330,34 @@ pub struct ThreadActivity {
     pub settled_at: Option<DateTime<Utc>>,
     /// When the user last brought the thread back from Settled (it re-enters the list there).
     pub unsettled_at: Option<DateTime<Utc>>,
+    /// Pinned threads sit in their own section at the top, in `pin_order_key` order.
+    pub pinned_at: Option<DateTime<Utc>>,
+    pub pin_order_key: Option<String>,
+    /// Hidden until this time (see [`super::snooze`]).
+    pub snoozed_until: Option<DateTime<Utc>>,
+    pub snoozed_at: Option<DateTime<Utc>>,
+    /// When the thread was archived.
+    pub archived_at: Option<DateTime<Utc>>,
+    /// The server is writing a new title (`titleRegeneration`).
+    pub regenerating_title: bool,
+    /// The user opted this thread out of automatic settlement.
+    pub auto_settle_disabled: bool,
+    /// The thread's oldest open request, when it has one.
+    pub pending_request: Option<PendingRequest>,
+    /// Guests have written to the thread and the owner has not answered.
+    pub pending_guest_messages: u64,
+    /// Plan mode with a proposed plan to act on: the user's move, not the agent's.
+    pub plan_ready: bool,
+    /// A run is going (preparing, starting, running or waiting), as the server counts it.
+    pub run_active: bool,
+}
+
+/// A request the agent is waiting on.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingRequest {
+    /// A question for the user, as opposed to an approval.
+    pub is_question: bool,
+    pub created_at: DateTime<Utc>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

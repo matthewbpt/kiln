@@ -12,11 +12,12 @@ use t3_protocol::project as wire_project;
 use crate::model::diff::DiffRequest;
 use crate::model::question::answers_to_json;
 use crate::model::{
-    ApprovalDecision, ApprovalState, Command, ConnectionState, DirectoryEntry, DirectoryListing,
-    Environment, EnvironmentId, EnvironmentKind, GitRef, ItemId, ItemKind, ModelSelection,
-    PlanStep, PlanStepStatus, Project, ProjectId, ProviderKind, Question, QuestionOption,
-    QuestionState, RefList, RequestId, RuntimeMode, SessionStatus, ThreadActivity, ThreadId,
-    ThreadShell, ToolStatus, TranscriptItem, WorkspacePlan,
+    ApprovalDecision, ApprovalState, ArchivedSnapshot, Command, ConnectionState, DirectoryEntry,
+    DirectoryListing, Environment, EnvironmentId, EnvironmentKind, GitRef, ItemId, ItemKind,
+    ModelSelection, PendingRequest, PlanStep, PlanStepStatus, Project, ProjectChange, ProjectId,
+    ProjectScript, ProjectSettings, ProviderKind, Question, QuestionOption, QuestionState, RefList,
+    RequestId, RuntimeMode, SessionStatus, ThreadActivity, ThreadEnvMode, ThreadId, ThreadShell,
+    ToolStatus, TranscriptItem, WorkspacePlan,
 };
 
 // ---- environments, projects, threads ---------------------------------------------------
@@ -54,7 +55,88 @@ pub fn project(environment_id: &EnvironmentId, shell: &wire::ProjectShell) -> Pr
         workspace_root: shell.workspace_root.clone(),
         archived: matches!(&shell.archived_at, Some(Some(_))),
         repository_key: repository_key(shell),
+        pinned: matches!(&shell.pinned_at, Some(Some(_))),
+        settings: project_settings(shell),
     }
+}
+
+fn project_settings(shell: &wire::ProjectShell) -> ProjectSettings {
+    ProjectSettings {
+        default_model: shell.default_model_selection.as_ref().map(model_selection),
+        default_thread_env_mode: shell
+            .default_thread_env_mode
+            .flatten()
+            .map(|mode| match mode {
+                wire::ThreadEnvMode::Local => ThreadEnvMode::Local,
+                wire::ThreadEnvMode::Worktree => ThreadEnvMode::Worktree,
+            }),
+        auto_pull: shell.auto_pull.unwrap_or(false),
+        scripts: shell.scripts.iter().map(project_script).collect(),
+    }
+}
+
+fn wire_thread_env_mode(mode: ThreadEnvMode) -> wire::ThreadEnvMode {
+    match mode {
+        ThreadEnvMode::Local => wire::ThreadEnvMode::Local,
+        ThreadEnvMode::Worktree => wire::ThreadEnvMode::Worktree,
+    }
+}
+
+/// A script, keeping the keys this app does not edit in `extra`.
+fn project_script(script: &wire::ProjectScript) -> ProjectScript {
+    let mut extra = match serde_json::to_value(script) {
+        Ok(Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
+    let text = |extra: &mut serde_json::Map<String, Value>, key: &str| {
+        extra
+            .remove(key)
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_default()
+    };
+    ProjectScript {
+        id: text(&mut extra, "id"),
+        name: text(&mut extra, "name"),
+        command: text(&mut extra, "command"),
+        icon: text(&mut extra, "icon"),
+        run_on_worktree_create: extra
+            .remove("runOnWorktreeCreate")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        extra,
+    }
+}
+
+/// The wire script for an edited one; `None` when it is not a valid script (an unknown icon).
+fn wire_script(script: &ProjectScript) -> Option<wire::ProjectScript> {
+    let mut value = script.extra.clone();
+    value.insert("id".into(), script.id.clone().into());
+    value.insert("name".into(), script.name.clone().into());
+    value.insert("command".into(), script.command.clone().into());
+    value.insert("icon".into(), script.icon.clone().into());
+    value.insert(
+        "runOnWorktreeCreate".into(),
+        script.run_on_worktree_create.into(),
+    );
+    serde_json::from_value(Value::Object(value)).ok()
+}
+
+/// The archived threads of an environment from `orchestration.getArchivedShellSnapshot`.
+pub fn archived_snapshot(
+    environment_id: &EnvironmentId,
+    result: &Value,
+) -> Result<ArchivedSnapshot, String> {
+    let projects: Vec<wire::ProjectShell> = serde_json::from_value(result["projects"].clone())
+        .map_err(|e| format!("Unreadable archived projects: {e}"))?;
+    let threads: Vec<wire::ThreadShell> = serde_json::from_value(result["threads"].clone())
+        .map_err(|e| format!("Unreadable archived threads: {e}"))?;
+    Ok(ArchivedSnapshot {
+        projects: projects
+            .iter()
+            .map(|p| project(environment_id, p))
+            .collect(),
+        threads: threads.iter().map(|t| thread_shell(t, true)).collect(),
+    })
 }
 
 /// T3's `repositoryGroupingKeyOf`: what names the same repository on every machine. A fork's
@@ -184,6 +266,24 @@ fn thread_activity(shell: &wire::ThreadShell) -> ThreadActivity {
         settled: shell.settled_override == Some(wire::SettledOverride::Settled),
         settled_at: shell.settled_at.map(at),
         unsettled_at: flat(&shell.unsettled_at),
+        archived_at: shell.archived_at.map(at),
+        regenerating_title: matches!(&shell.title_regeneration, Some(Some(_))),
+        pinned_at: flat(&shell.pinned_at),
+        pin_order_key: shell.pin_order_key.clone().flatten(),
+        snoozed_until: flat(&shell.snoozed_until),
+        snoozed_at: flat(&shell.snoozed_at),
+        auto_settle_disabled: flat(&shell.auto_settle_disabled_at).is_some(),
+        pending_request: shell
+            .pending_runtime_request
+            .as_ref()
+            .map(|request| PendingRequest {
+                is_question: request.kind == wire::RuntimeRequestKind::UserInput,
+                created_at: at(request.created_at),
+            }),
+        pending_guest_messages: shell.pending_guest_message_count.unwrap_or(0),
+        plan_ready: shell.interaction_mode == wire::InteractionMode::Plan
+            && shell.has_actionable_proposed_plan,
+        run_active: shell.activity_run_status.flatten().is_some(),
     }
 }
 
@@ -680,6 +780,56 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
             reason: "user".to_owned(),
             restore_unsettled_at: None,
         }),
+        Command::SetThreadPinned {
+            thread_id,
+            pinned: true,
+        } => Some(wire::Command::ThreadPin {
+            command_id: command_id(),
+            thread_id: wire_ids::ThreadId::new(thread_id.as_str()),
+            order_key: None,
+        }),
+        Command::SetThreadPinned {
+            thread_id,
+            pinned: false,
+        } => Some(wire::Command::ThreadUnpin {
+            command_id: command_id(),
+            thread_id: wire_ids::ThreadId::new(thread_id.as_str()),
+        }),
+        Command::SnoozeThread { thread_id, until } => Some(wire::Command::ThreadSnooze {
+            command_id: command_id(),
+            thread_id: wire_ids::ThreadId::new(thread_id.as_str()),
+            snoozed_until: until.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        }),
+        Command::WakeThread { thread_id } => Some(wire::Command::ThreadUnsnooze {
+            command_id: command_id(),
+            thread_id: wire_ids::ThreadId::new(thread_id.as_str()),
+            reason: "user".to_owned(),
+        }),
+        Command::MarkThreadUnread { thread_id } => Some(wire::Command::ThreadMarkUnread {
+            command_id: command_id(),
+            thread_id: wire_ids::ThreadId::new(thread_id.as_str()),
+        }),
+        Command::SetThreadAutoSettle { thread_id, enabled } => {
+            Some(wire::Command::ThreadAutoSettleSet {
+                command_id: command_id(),
+                thread_id: wire_ids::ThreadId::new(thread_id.as_str()),
+                enabled: *enabled,
+            })
+        }
+        Command::RegenerateThreadTitle { thread_id } => Some(wire::Command::ThreadMetadataUpdate {
+            command_id: command_id(),
+            thread_id: wire_ids::ThreadId::new(thread_id.as_str()),
+            title: None,
+            regenerate_title: Some(true),
+            branch: None,
+            worktree_path: None,
+            expected_worktree_path: None,
+            expected_branch: None,
+            continuation: None,
+            expected_empty: None,
+            limit_recovery: None,
+            linked_pull_request: None,
+        }),
         Command::DeleteThread { thread_id } => Some(wire::Command::ThreadDelete {
             command_id: command_id(),
             thread_id: wire_ids::ThreadId::new(thread_id.as_str()),
@@ -705,6 +855,9 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
         | Command::LoadRefs { .. }
         | Command::RenameProject { .. }
         | Command::SetProjectArchived { .. }
+        | Command::SetProjectPinned { .. }
+        | Command::UpdateProject { .. }
+        | Command::LoadArchived { .. }
         | Command::DeleteProject { .. }
         | Command::BrowseDirectory { .. }
         | Command::RemoveEnvironment { .. }
@@ -935,21 +1088,52 @@ pub fn project_mutation(command: &Command) -> Option<serde_json::Value> {
     let value = match command {
         Command::RenameProject { project_id, title } => {
             serde_json::to_value(wire_project::ProjectUpdate {
-                command_id,
-                project_id: wire_ids::ProjectId::new(project_id.as_str()),
                 title: Some(title.clone()),
-                archived: None,
+                ..wire_project::ProjectUpdate::new(
+                    command_id,
+                    wire_ids::ProjectId::new(project_id.as_str()),
+                )
             })
         }
         Command::SetProjectArchived {
             project_id,
             archived,
         } => serde_json::to_value(wire_project::ProjectUpdate {
-            command_id,
-            project_id: wire_ids::ProjectId::new(project_id.as_str()),
-            title: None,
             archived: Some(*archived),
+            ..wire_project::ProjectUpdate::new(
+                command_id,
+                wire_ids::ProjectId::new(project_id.as_str()),
+            )
         }),
+        Command::SetProjectPinned { project_id, pinned } => {
+            serde_json::to_value(wire_project::ProjectUpdate {
+                pinned: Some(*pinned),
+                ..wire_project::ProjectUpdate::new(
+                    command_id,
+                    wire_ids::ProjectId::new(project_id.as_str()),
+                )
+            })
+        }
+        Command::UpdateProject { project_id, change } => {
+            let mut update = wire_project::ProjectUpdate::new(
+                command_id,
+                wire_ids::ProjectId::new(project_id.as_str()),
+            );
+            match change {
+                ProjectChange::DefaultModel(model) => {
+                    update.default_model_selection =
+                        Some(model.as_ref().map(|m| wire_model_selection(m, None)));
+                }
+                ProjectChange::DefaultThreadEnvMode(mode) => {
+                    update.default_thread_env_mode = Some(mode.map(wire_thread_env_mode));
+                }
+                ProjectChange::AutoPull(on) => update.auto_pull = Some(*on),
+                ProjectChange::Scripts(scripts) => {
+                    update.scripts = Some(scripts.iter().map(wire_script).collect::<Option<_>>()?);
+                }
+            }
+            serde_json::to_value(update)
+        }
         Command::DeleteProject { project_id } => {
             serde_json::to_value(wire_project::ProjectDelete {
                 command_id,
@@ -971,6 +1155,16 @@ pub fn action_failure_title(command: &Command) -> Option<&'static str> {
         Command::DeleteThread { .. } => "Failed to delete thread",
         Command::SetThreadSettled { settled: true, .. } => "Failed to settle thread",
         Command::SetThreadSettled { settled: false, .. } => "Failed to unsettle thread",
+        Command::SetThreadPinned { pinned: true, .. } => "Failed to pin thread",
+        Command::SetThreadPinned { pinned: false, .. } => "Failed to unpin thread",
+        Command::SnoozeThread { .. } => "Failed to snooze thread",
+        Command::WakeThread { .. } => "Failed to wake thread",
+        Command::MarkThreadUnread { .. } => "Failed to mark thread unread",
+        Command::RegenerateThreadTitle { .. } => "Failed to regenerate title",
+        Command::SetThreadAutoSettle { .. } => "Failed to update auto-settle",
+        Command::SetProjectPinned { pinned: true, .. } => "Failed to pin project",
+        Command::SetProjectPinned { pinned: false, .. } => "Failed to unpin project",
+        Command::UpdateProject { .. } => "Failed to save project settings",
         Command::RenameProject { .. } => "Failed to rename project",
         Command::SetProjectArchived { archived: true, .. } => "Failed to archive project",
         Command::SetProjectArchived {

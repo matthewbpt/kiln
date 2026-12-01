@@ -655,6 +655,8 @@ impl ClientBackend {
         let project_id = match &command {
             Command::RenameProject { project_id, .. }
             | Command::SetProjectArchived { project_id, .. }
+            | Command::SetProjectPinned { project_id, .. }
+            | Command::UpdateProject { project_id, .. }
             | Command::DeleteProject { project_id } => project_id.clone(),
             _ => return,
         };
@@ -677,6 +679,31 @@ impl ClientBackend {
             if let Some(message) = failure {
                 shared.report_action_failure(Failed::Project(&project_id), title, message);
             }
+        });
+    }
+
+    /// Reads the archived threads of an environment (the archived browser).
+    fn load_archived(&self, environment_id: EnvironmentId) {
+        let shared = self.shared.clone();
+        let client = self.shared.registry.get(environment_id.as_str());
+        self.shared.handle.spawn(async move {
+            let result = match client {
+                None => Err("The environment is not available.".to_owned()),
+                Some(client) => match client
+                    .call(
+                        "orchestration.getArchivedShellSnapshot",
+                        serde_json::json!({}),
+                    )
+                    .await
+                {
+                    Ok(value) => map::archived_snapshot(&environment_id, &value),
+                    Err(error) => Err(map::project_error(&error)),
+                },
+            };
+            shared.broadcast(Update::ArchivedLoaded {
+                environment_id,
+                result,
+            });
         });
     }
 
@@ -861,6 +888,12 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::UnarchiveThread { thread_id }
         | Command::VisitThread { thread_id, .. }
         | Command::SetThreadSettled { thread_id, .. }
+        | Command::SetThreadPinned { thread_id, .. }
+        | Command::SnoozeThread { thread_id, .. }
+        | Command::WakeThread { thread_id }
+        | Command::MarkThreadUnread { thread_id }
+        | Command::RegenerateThreadTitle { thread_id }
+        | Command::SetThreadAutoSettle { thread_id, .. }
         | Command::DeleteThread { thread_id }
         | Command::RenameThread { thread_id, .. } => thread_id.clone(),
         Command::AddEnvironment { .. }
@@ -869,6 +902,9 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::LoadRefs { .. }
         | Command::RenameProject { .. }
         | Command::SetProjectArchived { .. }
+        | Command::SetProjectPinned { .. }
+        | Command::UpdateProject { .. }
+        | Command::LoadArchived { .. }
         | Command::DeleteProject { .. }
         | Command::BrowseDirectory { .. }
         | Command::RemoveEnvironment { .. }
@@ -974,7 +1010,10 @@ impl Backend for ClientBackend {
             launch @ Command::LaunchThread { .. } => self.launch_thread(launch),
             command @ (Command::RenameProject { .. }
             | Command::SetProjectArchived { .. }
+            | Command::SetProjectPinned { .. }
+            | Command::UpdateProject { .. }
             | Command::DeleteProject { .. }) => self.mutate_project(command),
+            Command::LoadArchived { environment_id } => self.load_archived(environment_id),
             other => self.dispatch(other),
         }
     }

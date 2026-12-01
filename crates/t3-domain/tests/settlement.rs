@@ -64,12 +64,15 @@ fn threads_that_need_someone_or_are_still_going_stay_put() {
     };
     assert!(stays(&|s| s.archived_at = Some(s.created_at)));
     assert!(stays(&|s| s.pinned_at = Some(Some(s.created_at))));
-    assert!(stays(&|s| s.auto_settle_disabled_at = Some(Some(s.created_at))));
-    assert!(stays(&|s| s.settled_override =
-        Some(t3_protocol::orchestration::SettledOverride::Active)));
-    assert!(stays(&|s| s.activity_run_status = Some(Some(
-        t3_protocol::orchestration::RunStatus::Running
-    ))));
+    assert!(stays(
+        &|s| s.auto_settle_disabled_at = Some(Some(s.created_at))
+    ));
+    assert!(stays(
+        &|s| s.settled_override = Some(t3_protocol::orchestration::SettledOverride::Active)
+    ));
+    assert!(stays(
+        &|s| s.activity_run_status = Some(Some(t3_protocol::orchestration::RunStatus::Running))
+    ));
     assert!(stays(&|s| s.pending_guest_message_count = Some(1)));
     assert!(stays(&|s| s.pending_background_tasks = Some(vec![
         serde_json::from_value(json!({"kind": "subagent", "taskId": "t1"})).unwrap()
@@ -99,7 +102,11 @@ fn a_message_just_sent_is_about_to_start_a_run() {
     assert_eq!(auto_settlement_at(&shell, now, Some(7)), None);
     // Older than the grace: a stale message does not hold it for ever.
     shell.latest_user_message_at = Some(Timestamp::new(now - Duration::minutes(10)));
-    assert_eq!(auto_settlement_at(&shell, now, Some(7)), None, "but it is fresh activity");
+    assert_eq!(
+        auto_settlement_at(&shell, now, Some(7)),
+        None,
+        "but it is fresh activity"
+    );
     shell.latest_user_message_at = Some(Timestamp::new(now - Duration::days(20)));
     assert!(auto_settlement_at(&shell, now, Some(7)).is_some());
 }
@@ -131,7 +138,10 @@ fn a_snooze_ends_early_when_the_thread_needs_the_user() {
     assert!(!is_snoozed(&shell, now));
     shell.pending_guest_message_count = None;
     shell.status = t3_protocol::orchestration::ShellThreadStatus::Failed;
-    assert!(is_snoozed(&shell, now), "it failed before the snooze: still asleep");
+    assert!(
+        is_snoozed(&shell, now),
+        "it failed before the snooze: still asleep"
+    );
     shell.latest_run_completed_at = Some(Some(Timestamp::new(now - Duration::hours(1))));
     assert!(!is_snoozed(&shell, now), "it failed after the snooze: woke");
 }

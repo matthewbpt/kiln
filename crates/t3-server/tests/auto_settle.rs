@@ -63,7 +63,10 @@ async fn the_sweep_settles_only_threads_idle_for_longer_than_the_setting() {
     // Today: nothing is old enough.
     let settled = settle_idle_threads(orchestrator, Utc::now(), Some(7)).await;
     assert_eq!(settled, 0);
-    assert_eq!(shell_of(&mut rpc, "idle").await["settledOverride"], Value::Null);
+    assert_eq!(
+        shell_of(&mut rpc, "idle").await["settledOverride"],
+        Value::Null
+    );
 
     // Eight days on: only the plain idle thread settles, dated to when it was last touched.
     let later = Utc::now() + Duration::days(8);
@@ -75,7 +78,10 @@ async fn the_sweep_settles_only_threads_idle_for_longer_than_the_setting() {
         "dated to its last activity, not to the sweep: {idle}"
     );
     for thread in ["pinned", "opted-out"] {
-        assert_eq!(shell_of(&mut rpc, thread).await["settledOverride"], Value::Null);
+        assert_eq!(
+            shell_of(&mut rpc, thread).await["settledOverride"],
+            Value::Null
+        );
     }
 
     // The sweep is idempotent, and with the setting off it never settles.

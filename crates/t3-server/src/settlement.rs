@@ -64,7 +64,9 @@ pub async fn settle_idle_threads(
         match orchestrator.dispatch(command).await {
             Ok(_) => settled += 1,
             // The thread changed or is busy since the sweep read it: a later sweep decides again.
-            Err(error) => tracing::debug!(thread = %thread.id, %error, "automatic settlement skipped"),
+            Err(error) => {
+                tracing::debug!(thread = %thread.id, %error, "automatic settlement skipped")
+            }
         }
     }
     settled
@@ -101,7 +103,11 @@ mod tests {
         write(r#"{"sidebarAutoSettleAfterDays": null}"#);
         assert_eq!(configured_days(home.path()), None, "null turns it off");
         write(r#"{"sidebarAutoSettleAfterDays": 500}"#);
-        assert_eq!(configured_days(home.path()), Some(90), "kept within T3's bounds");
+        assert_eq!(
+            configured_days(home.path()),
+            Some(90),
+            "kept within T3's bounds"
+        );
         write("{not json");
         assert_eq!(configured_days(home.path()), Some(7));
     }
