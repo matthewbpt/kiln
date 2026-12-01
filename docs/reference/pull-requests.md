@@ -202,21 +202,39 @@ Linking and unlinking from the UI are plain `orchestration.dispatchCommand`s.
 
 Done: types, all link/unlink/sync/watch commands and their events, projection of
 `thread.pull-request-link-updated`, the refresh sweep with T3's cadences, failure back-off and
-rate-limit pause, branch → PR discovery, settle-on-merge/close and keep-PR rules, the seven
-link/watch MCP tools, `pullRequests.invalidate|reportState|linkedThreads`, sidebar badge and thread
-header chip with open-in-browser.
+rate-limit pause, branch → PR discovery, a shell `gh pr create` linked as `created`,
+settle-on-merge/close and keep-PR rules (with per-project overrides read from `settings.json`),
+the seven link/watch MCP tools plus PR counts on thread list/read, `pullRequests.invalidate |
+reportState | linkedThreads | preview`, sidebar badge and thread header chip that open the PR, and a
+thread-menu *Pull requests* submenu (open, unlink).
 
 Differences, by design:
 
 - Reads go through the `gh` CLI (`gh pr view`, `gh pr list --head`, `gh auth status`) instead of
   T3's own HTTP client; the behaviour (state, review decision, checks, mergeability) is the same,
   and every call sits behind a `SourceControl` seam with a fake for tests. No `gh` or no login: the
-  host is reported unavailable, snapshots stay as they were, nothing fails.
+  link keeps its snapshot, the group is read on the slow cadence, nothing fails.
 - GitHub-shaped URLs only (`/pull/<n>` on any host). Other forges' links parse as invalid.
+- MCP failures use the orchestrator's `OrchestratorMcpFailure` shape with T3's messages, not T3's
+  per-case tagged errors.
 - Stacks (`stack`, native layers) are stored and shown if they arrive from another server but are
   not discovered here (`gh` has no stack read).
+
+Deferred:
+
 - Watches are recorded (`watch` on the link, `watching` in tool results) but the wake reactor
-  (`PullRequestWatchReactor`) is not built, so nothing wakes the agent yet.
-- Deferred RPC/MCP: `pullRequests.detail|checks|activity|…` (the detail panel), `pull_request_read|
-  list|create|update|respond|review|merge`, review guides, `ci_logs`, `ci_rerun`, linking PRs an
-  agent created from a shell, the legacy `thread.metadata.update {linkedPullRequest}`.
+  (`PullRequestWatchReactor`) is not built, so nothing wakes the agent yet; the stop-race guard on
+  agent watches is missing for the same reason.
+- `thread.pull-request.sync`'s `snapshotSequence` check and replacing a merged legacy
+  `linkedPullRequest` by a newly detected one (discovery never sends `linkedPullRequest`); the
+  "user checked it out" exception to dropping historical branch PRs; the boot backfill and the
+  no-PR recheck back-off.
+- A thread whose PR was only discovered through its branch (never linked) does not settle on merge:
+  T3 reads that PR in the settlement sweep, ours only reads links. Linking (agent, `gh pr create`,
+  the user) is what makes a thread settle on merge.
+- `pullRequests.detail|checks|activity|…` (the detail panel), `pull_request_read|list|create|update|
+  respond|review|merge`, review guides, `ci_logs`, `ci_rerun`, the legacy
+  `thread.metadata.update {linkedPullRequest}`.
+- App: a link-by-URL dialog, the PR list a stack or multi-PR badge opens in T3 (here a tooltip
+  lists them), and a badge state for a branch-only PR (`pullRequests.preview` exists, the app does
+  not call it yet).

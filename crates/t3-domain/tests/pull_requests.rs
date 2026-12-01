@@ -83,6 +83,7 @@ fn linking_the_same_pull_request_again_changes_nothing() {
     let mut h = Harness::with_thread();
     link(&mut h, 7, "agent");
     let before = h.projection().thread.pull_requests.clone();
+    let updated_at = h.projection().thread.updated_at;
     // Host and repository are compared lower-cased.
     h.dispatch(cmd(
         "thread.pull-request.link",
@@ -90,6 +91,11 @@ fn linking_the_same_pull_request_again_changes_nothing() {
     ))
     .unwrap();
     assert_eq!(h.projection().thread.pull_requests, before);
+    assert_eq!(
+        h.projection().thread.updated_at,
+        updated_at,
+        "no change is no activity"
+    );
 }
 
 #[test]
@@ -168,11 +174,13 @@ fn unlinking_removes_a_plain_link_and_tombstones_a_stack_member() {
 #[test]
 fn unlinking_an_unknown_pull_request_is_not_an_error() {
     let mut h = Harness::with_thread();
+    let updated_at = h.projection().thread.updated_at;
     let plan = h
         .dispatch(with_key("thread.pull-request.unlink", 99, json!({})))
         .unwrap();
     assert_eq!(event_types(&plan), ["thread.pull-request-synced"]);
     assert!(h.projection().thread.links().is_empty());
+    assert_eq!(h.projection().thread.updated_at, updated_at);
 }
 
 #[test]

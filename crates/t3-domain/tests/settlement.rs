@@ -404,3 +404,24 @@ fn a_dismissed_stack_member_is_not_a_pull_request() {
     shell.pull_requests = Some(vec![dismissed]);
     assert!(auto_settlement_at(&shell, now, rules(Some(7), true, true)).is_some());
 }
+
+#[test]
+fn links_that_ended_together_are_decided_by_the_first() {
+    let (mut shell, now) = idle_thread(5);
+    let base = shell.created_at.as_datetime();
+    let mut merged = link_at(&shell, 1, Some(PullRequestState::Merged), 0, 1);
+    let mut closed = link_at(&shell, 2, Some(PullRequestState::Closed), 0, 1);
+    // Same end time.
+    let ended = (base + Duration::days(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    for link in [&mut merged, &mut closed] {
+        let s = link.snapshot.as_mut().unwrap();
+        s.closed_at = Some(Some(ended.clone()));
+        s.merged_at = Some((s.state == PullRequestState::Merged).then(|| ended.clone()));
+    }
+    shell.pull_requests = Some(vec![merged, closed]);
+    // The merged one is first: with settle-on-merge off it does not settle.
+    assert_eq!(
+        auto_settlement_at(&shell, now, rules(None, false, false)),
+        None
+    );
+}

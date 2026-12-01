@@ -406,8 +406,12 @@ fn emit_thread(ctx: &mut Ctx, pull_requests: Vec<PullRequestLink>, touch: bool) 
         next.linked_pull_request.clone().flatten(),
         &pull_requests,
     ));
+    // A command that changed nothing is not activity (T3 returns the thread as it was).
+    let changed = next.pull_requests.as_deref() != Some(pull_requests.as_slice())
+        || next.linked_pull_request.clone().flatten()
+            != ctx.projection.thread.linked_pull_request.clone().flatten();
     next.pull_requests = Some(pull_requests);
-    if touch {
+    if touch && changed {
         next.updated_at = now;
     }
     let meta = Meta::thread(&next);

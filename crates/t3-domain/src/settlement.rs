@@ -214,10 +214,13 @@ fn links_of(thread: &ThreadShell) -> Links {
         return Links::Open;
     }
     // The link that ended last decides; a missing time sorts first.
-    let latest = links
-        .iter()
-        .max_by_key(|link| terminal_at(link))
-        .expect("links is not empty");
+    // The first of equally late links wins, as T3's strict `>` scan does.
+    let mut latest = links[0];
+    for link in &links[1..] {
+        if terminal_at(link) > terminal_at(latest) {
+            latest = link;
+        }
+    }
     match latest.state() {
         Some(state) => Links::Ended(state, terminal_at(latest)),
         None => Links::Unread,

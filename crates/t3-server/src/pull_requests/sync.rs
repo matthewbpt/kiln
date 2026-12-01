@@ -345,7 +345,13 @@ impl PullRequestSync {
             state.last_synced.insert(group.clone(), now_ms);
             state.failed.remove(group);
             state.requested.remove(group);
-            state.paused.remove(&(group.0.clone(), host));
+            // A pause another read set on this host stays until it ends; a success after it
+            // ended starts the cool-down over.
+            if let Some(pause) = state.paused.get(&(group.0.clone(), host.clone()))
+                && pause.until_ms <= now_ms
+            {
+                state.paused.remove(&(group.0.clone(), host));
+            }
         }
         let mut updated = 0;
         for entry in entries {

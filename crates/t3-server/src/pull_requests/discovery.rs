@@ -96,8 +96,7 @@ impl PullRequestSync {
         }
         let changed = futures::stream::iter(groups)
             .map(|((project, _, branch), group)| async move {
-                self.discover_group(&project, &branch, group, snapshot.snapshot_sequence)
-                    .await
+                self.discover_group(&project, &branch, group).await
             })
             .buffer_unordered(LOOKUP_CONCURRENCY)
             .collect::<Vec<usize>>()
@@ -110,7 +109,6 @@ impl PullRequestSync {
         project: &ProjectId,
         branch: &str,
         group: Vec<Candidate>,
-        _snapshot_sequence: u64,
     ) -> usize {
         let first = &group[0];
         let Some(identity) = t3_git::identity::resolve_repository_identity(

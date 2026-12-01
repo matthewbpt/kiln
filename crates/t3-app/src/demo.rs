@@ -563,11 +563,10 @@ impl Backend for DemoBackend {
                     inner.broadcast(Update::ThreadUpserted(shell));
                 }
             }
-            Command::UnlinkPullRequest { thread_id, url } => {
+            Command::UnlinkPullRequest { thread_id, .. } => {
                 let mut inner = self.inner.lock().unwrap();
                 if let Some(mut shell) = inner.shell(&thread_id) {
                     shell.pull_requests = ThreadPullRequests::default();
-                    let _ = url;
                     inner.broadcast(Update::ThreadUpserted(shell));
                 }
             }
@@ -833,9 +832,6 @@ fn tool_item(id: &str, status: ToolStatus, detail: &str) -> TranscriptItem {
 
 // ---- seeded demo data ---------------------------------------------------------
 
-/// A small but representative world: a local environment with two projects
-/// (one with a long thread to exercise the virtualized transcript) and a
-/// remote environment.
 /// Linked pull requests for the demo threads: `(number, state)`, the last one current.
 fn demo_pull_requests(prs: &[(u64, PullRequestState)]) -> ThreadPullRequests {
     let links: Vec<PullRequestRef> = prs
@@ -862,6 +858,9 @@ fn demo_pull_requests(prs: &[(u64, PullRequestState)]) -> ThreadPullRequests {
     }
 }
 
+/// A small but representative world: a local environment with two projects
+/// (one with a long thread to exercise the virtualized transcript) and a
+/// remote environment.
 pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
     let mins = |m: i64| now - chrono::Duration::minutes(m);
     let codex = ModelSelection::new(ProviderKind::Codex, "gpt-5.5-codex");

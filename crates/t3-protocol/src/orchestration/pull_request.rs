@@ -631,28 +631,6 @@ impl super::thread::AppThread {
     }
 }
 
-/// The canonical URL of a pull request: no trailing path, query or fragment.
-pub fn canonical_pull_request_url(url: &str) -> String {
-    match (parse_pull_request_url(url), url::Url::parse(url.trim())) {
-        (Some(key), Ok(parsed)) => {
-            let segments: Vec<&str> = parsed
-                .path_segments()
-                .map(|s| s.collect())
-                .unwrap_or_default();
-            // Keep the URL's own casing of owner and repository.
-            format!(
-                "{}://{}/{}/{}/pull/{}",
-                parsed.scheme(),
-                parsed.host_str().unwrap_or(&key.host),
-                segments[0],
-                segments[1],
-                key.number
-            )
-        }
-        _ => url.trim().to_owned(),
-    }
-}
-
 /// `legacyThreadPullRequestKey`: the key of a legacy `linkedPullRequest`/`branchPullRequest`.
 pub fn legacy_key(linked: &LinkedPullRequest) -> PullRequestKey {
     if let Some(parsed) = parse_pull_request_url(&linked.url)
@@ -745,10 +723,6 @@ mod tests {
         let key =
             parse_pull_request_url("https://GitHub.com/Acme/App/pull/42/files?x=1#y").unwrap();
         assert_eq!(key.id(), "github.com/acme/app#42");
-        assert_eq!(
-            canonical_pull_request_url("https://github.com/Acme/App/pull/42/files?x=1"),
-            "https://github.com/Acme/App/pull/42"
-        );
         for bad in [
             "https://github.com/acme/app/issues/4",
             "https://github.com/acme/app/pull/0",
