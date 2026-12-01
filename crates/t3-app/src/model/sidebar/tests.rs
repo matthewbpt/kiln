@@ -25,6 +25,9 @@ fn project(id: &str, env: &str, name: &str, repo: Option<&str>) -> Project {
         workspace_root: format!("/src/{id}"),
         archived: false,
         repository_key: repo.map(str::to_owned),
+        repository_name: None,
+        repository_at_root: false,
+        default_workspace: None,
     }
 }
 

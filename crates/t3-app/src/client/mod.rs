@@ -699,14 +699,14 @@ impl ClientBackend {
     }
 
     /// Reads a project folder's git refs (the draft's base-branch picker).
-    fn load_refs(&self, environment_id: EnvironmentId, cwd: String) {
+    fn load_refs(&self, environment_id: EnvironmentId, cwd: String, query: String, cursor: u64) {
         let shared = self.shared.clone();
         let client = self.shared.registry.get(environment_id.as_str());
         self.shared.handle.spawn(async move {
             let result = match client {
                 None => Err("The environment is not available.".to_owned()),
                 Some(client) => client
-                    .call("vcs.listRefs", map::list_refs_input(&cwd))
+                    .call("vcs.listRefs", map::list_refs_input(&cwd, &query, cursor))
                     .await
                     .map(|value| map::ref_list(&value))
                     .map_err(|error| map::project_error(&error)),
@@ -714,6 +714,8 @@ impl ClientBackend {
             shared.broadcast(Update::RefsLoaded {
                 environment_id,
                 cwd,
+                query,
+                cursor,
                 result,
             });
         });
@@ -1003,7 +1005,9 @@ impl Backend for ClientBackend {
             Command::LoadRefs {
                 environment_id,
                 cwd,
-            } => self.load_refs(environment_id, cwd),
+                query,
+                cursor,
+            } => self.load_refs(environment_id, cwd, query, cursor),
             launch @ Command::LaunchThread { .. } => self.launch_thread(launch),
             command @ (Command::RenameProject { .. }
             | Command::SetProjectArchived { .. }

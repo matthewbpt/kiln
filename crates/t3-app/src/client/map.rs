@@ -9,14 +9,16 @@ use t3_protocol::ids as wire_ids;
 use t3_protocol::orchestration as wire;
 use t3_protocol::project as wire_project;
 
+use crate::model::REFS_PAGE_SIZE;
 use crate::model::diff::DiffRequest;
+use crate::model::projects::comparable;
 use crate::model::question::answers_to_json;
 use crate::model::{
-    ApprovalDecision, ApprovalState, Command, ConnectionState, DirectoryEntry, DirectoryListing,
-    Environment, EnvironmentId, EnvironmentKind, GitRef, ItemId, ItemKind, ModelSelection,
-    PlanStep, PlanStepStatus, Project, ProjectId, ProviderKind, Question, QuestionOption,
-    QuestionState, RefList, RequestId, RuntimeMode, SessionStatus, ThreadActivity, ThreadId,
-    ThreadShell, ToolStatus, TranscriptItem, WorkspacePlan,
+    ApprovalDecision, ApprovalState, Command, ConnectionState, DefaultWorkspace, DirectoryEntry,
+    DirectoryListing, Environment, EnvironmentId, EnvironmentKind, GitRef, ItemId, ItemKind,
+    ModelSelection, PlanStep, PlanStepStatus, Project, ProjectId, ProviderKind, Question,
+    QuestionOption, QuestionState, RefList, RequestId, RuntimeMode, SessionStatus, ThreadActivity,
+    ThreadId, ThreadShell, ToolStatus, TranscriptItem, WorkspacePlan,
 };
 
 // ---- environments, projects, threads ---------------------------------------------------
@@ -54,6 +56,13 @@ pub fn project(environment_id: &EnvironmentId, shell: &wire::ProjectShell) -> Pr
         workspace_root: shell.workspace_root.clone(),
         archived: matches!(&shell.archived_at, Some(Some(_))),
         repository_key: repository_key(shell),
+        repository_name: repository_info(shell, "displayName"),
+        repository_at_root: repository_at_root(shell),
+        default_workspace: match shell.default_thread_env_mode {
+            Some(Some(wire::ThreadEnvMode::Local)) => Some(DefaultWorkspace::Local),
+            Some(Some(wire::ThreadEnvMode::Worktree)) => Some(DefaultWorkspace::Worktree),
+            _ => None,
+        },
     }
 }
 
@@ -73,6 +82,39 @@ fn repository_key(shell: &wire::ProjectShell) -> Option<String> {
         .get("origin")
         .and_then(key)
         .or_else(|| key(identity))
+}
+
+/// A text field of the identity the repository key came from (the fork's origin when it has
+/// one, as `repositoryGroupingDisplayNameOf`).
+fn repository_info(shell: &wire::ProjectShell, field: &str) -> Option<String> {
+    let identity = shell.repository_identity.as_ref()?.as_ref()?;
+    let text = |value: &Value| {
+        value
+            .get(field)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    match identity.get("origin").filter(|o| o.is_object()) {
+        Some(origin) => text(origin).or_else(|| {
+            origin
+                .get("canonicalKey")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        }),
+        None => text(identity),
+    }
+}
+
+/// Whether the project's folder is the repository's top level.
+fn repository_at_root(shell: &wire::ProjectShell) -> bool {
+    shell
+        .repository_identity
+        .as_ref()
+        .and_then(Option::as_ref)
+        .and_then(|i| i.get("rootPath"))
+        .and_then(Value::as_str)
+        .is_some_and(|root| comparable(root) == comparable(&shell.workspace_root))
 }
 
 /// The provider a model selection belongs to.
@@ -903,12 +945,17 @@ pub fn wire_workspace_strategy(plan: &WorkspacePlan) -> wire::WorkspaceStrategy 
     }
 }
 
-/// The most refs one picker asks for.
-const REFS_LIMIT: u64 = 100;
-
-/// The `vcs.listRefs` input for a project folder.
-pub fn list_refs_input(cwd: &str) -> Value {
-    serde_json::json!({"cwd": cwd, "limit": REFS_LIMIT})
+/// The `vcs.listRefs` input for one page of a project folder's refs: those matching `query`
+/// (all of them when it is empty), starting at `cursor`.
+pub fn list_refs_input(cwd: &str, query: &str, cursor: u64) -> Value {
+    let mut input = serde_json::json!({"cwd": cwd, "limit": REFS_PAGE_SIZE});
+    if !query.is_empty() {
+        input["query"] = Value::String(query.chars().take(256).collect());
+    }
+    if cursor > 0 {
+        input["cursor"] = Value::from(cursor);
+    }
+    input
 }
 
 /// A `vcs.listRefs` result as the draft's picker needs it.
@@ -931,6 +978,11 @@ pub fn ref_list(result: &Value) -> RefList {
                 })
             })
             .collect(),
+        next_cursor: result.get("nextCursor").and_then(Value::as_u64),
+        total_count: result
+            .get("totalCount")
+            .and_then(Value::as_u64)
+            .unwrap_or_default(),
     }
 }
 

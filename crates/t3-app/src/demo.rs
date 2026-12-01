@@ -340,27 +340,39 @@ impl Backend for DemoBackend {
             Command::LoadRefs {
                 environment_id,
                 cwd,
+                query,
+                cursor,
             } => {
+                // A repository with enough branches to need a second page.
+                let all: Vec<GitRef> = [
+                    ("main".to_owned(), false, true, true),
+                    ("feature/demo".to_owned(), false, false, false),
+                    ("origin/main".to_owned(), true, false, false),
+                ]
+                .into_iter()
+                .chain((1..=247).map(|n| (format!("demo/branch-{n:03}"), false, false, false)))
+                .map(|(name, is_remote, current, is_default)| GitRef {
+                    name,
+                    is_remote,
+                    current,
+                    is_default,
+                })
+                .filter(|r| r.name.contains(&query))
+                .collect();
+                let start = (cursor as usize).min(all.len());
+                let end = (start + crate::model::draft::REFS_PAGE_SIZE as usize).min(all.len());
                 let list = RefList {
                     is_repo: true,
                     has_primary_remote: true,
-                    refs: [
-                        ("main", false, true, true),
-                        ("feature/demo", false, false, false),
-                        ("origin/main", true, false, false),
-                    ]
-                    .into_iter()
-                    .map(|(name, is_remote, current, is_default)| GitRef {
-                        name: name.to_owned(),
-                        is_remote,
-                        current,
-                        is_default,
-                    })
-                    .collect(),
+                    refs: all[start..end].to_vec(),
+                    next_cursor: (end < all.len()).then_some(end as u64),
+                    total_count: all.len() as u64,
                 };
                 self.inner.lock().unwrap().broadcast(Update::RefsLoaded {
                     environment_id,
                     cwd,
+                    query,
+                    cursor,
                     result: Ok(list),
                 });
             }
@@ -380,6 +392,9 @@ impl Backend for DemoBackend {
                         workspace_root,
                         archived: false,
                         repository_key: None,
+                        repository_name: None,
+                        repository_at_root: false,
+                        default_workspace: None,
                     }));
             }
             Command::BrowseDirectory {
@@ -1011,6 +1026,9 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
                 workspace_root: "~/Projects/t3-rust".into(),
                 archived: false,
                 repository_key: Some("github.com/acme/t3-rust".into()),
+                repository_name: None,
+                repository_at_root: true,
+                default_workspace: None,
             },
             Project {
                 id: ProjectId::new("p-t3code"),
@@ -1019,6 +1037,9 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
                 workspace_root: "~/Projects/reference/t3code".into(),
                 archived: false,
                 repository_key: None,
+                repository_name: None,
+                repository_at_root: false,
+                default_workspace: None,
             },
             Project {
                 id: ProjectId::new("p-api"),
@@ -1027,6 +1048,9 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
                 workspace_root: "/srv/api-server".into(),
                 archived: false,
                 repository_key: None,
+                repository_name: None,
+                repository_at_root: false,
+                default_workspace: None,
             },
         ],
         threads: vec![

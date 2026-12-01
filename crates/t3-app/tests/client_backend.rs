@@ -522,6 +522,8 @@ async fn a_drafts_first_send_launches_a_thread_in_a_new_worktree_and_in_no_proje
     launched.backend.execute(Command::LoadRefs {
         environment_id: local.id.clone(),
         cwd: root.clone(),
+        query: String::new(),
+        cursor: 0,
     });
     let refs = next(&rx, |u| match u {
         Update::RefsLoaded {
@@ -653,6 +655,113 @@ async fn a_drafts_first_send_launches_a_thread_in_a_new_worktree_and_in_no_proje
     })
     .await;
     assert!(message.contains("does not exist"), "{message}");
+
+    launched.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_projects_repository_and_a_large_repositorys_refs_come_through_the_embedded_server() {
+    let home = tempfile::tempdir().unwrap();
+    let launched = launch(
+        tokio::runtime::Handle::current(),
+        LaunchOptions::new(home.path().to_path_buf()),
+    )
+    .await
+    .unwrap();
+    let rx = launched.backend.subscribe();
+    assert!(matches!(rx.recv().await.unwrap(), Update::Snapshot(_)));
+    let local = next(&rx, |u| connected(u, "Local")).await;
+
+    // A checkout of acme/widgets with more branches than one page holds.
+    let repo = repository();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    };
+    git(&["remote", "add", "origin", "git@github.com:Acme/Widgets.git"]);
+    for n in 0..130 {
+        git(&["update-ref", &format!("refs/heads/topic-{n:03}"), "HEAD"]);
+    }
+    let root = repo.path().canonicalize().unwrap().display().to_string();
+    let project_id = ProjectId::new("p-widgets");
+    launched.backend.execute(Command::CreateProject {
+        environment_id: local.id.clone(),
+        project_id: project_id.clone(),
+        title: "widgets".into(),
+        workspace_root: root.clone(),
+    });
+    let project = next(&rx, |u| match u {
+        Update::ProjectUpserted(p) if p.id == project_id => Some(p.clone()),
+        _ => None,
+    })
+    .await;
+    // The first update may predate the server's lookup; the identity follows on the next one.
+    let project = if project.repository_key.is_some() {
+        project
+    } else {
+        next(&rx, |u| match u {
+            Update::ProjectUpserted(p) if p.id == project_id && p.repository_key.is_some() => {
+                Some(p.clone())
+            }
+            Update::Snapshot(s) => s
+                .projects
+                .iter()
+                .find(|p| p.id == project_id && p.repository_key.is_some())
+                .cloned(),
+            _ => None,
+        })
+        .await
+    };
+    assert_eq!(
+        project.repository_key.as_deref(),
+        Some("github.com/acme/widgets")
+    );
+    assert_eq!(project.repository_name.as_deref(), Some("Acme/Widgets"));
+    assert!(
+        project.repository_at_root,
+        "the project is the repository's top level"
+    );
+
+    // The first page holds a hundred refs and says there are more.
+    let ask = |query: &str, cursor: u64| {
+        launched.backend.execute(Command::LoadRefs {
+            environment_id: local.id.clone(),
+            cwd: root.clone(),
+            query: query.to_owned(),
+            cursor,
+        })
+    };
+    let wait = |query: &'static str, cursor: u64| {
+        next(&rx, move |u| match u {
+            Update::RefsLoaded {
+                query: q,
+                cursor: c,
+                result: Ok(list),
+                ..
+            } if q == query && *c == cursor => Some(list.clone()),
+            _ => None,
+        })
+    };
+    ask("", 0);
+    let first = wait("", 0).await;
+    assert_eq!(first.refs.len(), 100);
+    assert_eq!(first.total_count, 131, "main and 130 topics");
+    assert_eq!(first.next_cursor, Some(100));
+
+    ask("", 100);
+    let second = wait("", 100).await;
+    assert_eq!(second.refs.len(), 31);
+    assert_eq!(second.next_cursor, None);
+
+    // The machine searches: only matching refs, with their own count.
+    ask("topic-12", 0);
+    let found = wait("topic-12", 0).await;
+    assert_eq!(found.total_count, 10, "topic-120 … topic-129");
+    assert!(found.refs.iter().all(|r| r.name.contains("topic-12")));
 
     launched.shutdown().await;
 }

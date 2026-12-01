@@ -90,6 +90,22 @@ pub struct Project {
     /// canonical key of the fork's origin, else of the repository). `None` when the server did
     /// not resolve one (no git remote, or a server that never does).
     pub repository_key: Option<String>,
+    /// The repository's `owner/name`, for naming a group whose folders are named differently.
+    pub repository_name: Option<String>,
+    /// The project's folder is its repository's top level (not a sub-folder of it).
+    pub repository_at_root: bool,
+    /// The project's own `defaultThreadEnvMode`: where a new thread starts. `None` leaves it to
+    /// the default (the current checkout).
+    pub default_workspace: Option<DefaultWorkspace>,
+}
+
+/// `ThreadEnvMode`: where a new thread works by default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DefaultWorkspace {
+    /// The project's own folder.
+    Local,
+    /// A worktree of its own.
+    Worktree,
 }
 
 /// The folders a server found under a partly typed path (`filesystem.browse`).
