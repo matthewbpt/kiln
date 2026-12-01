@@ -136,6 +136,7 @@ impl Workspace {
                     )),
             )
             .children(self.tasks_button(&thread.id, &tokens, cx))
+            .children(self.git_actions_control(&thread.id, &tokens, cx))
             .child(
                 div()
                     .id("toggle-right-panel")
@@ -178,17 +179,20 @@ impl Workspace {
         )
         .size_full();
 
+        let git_strip = self.git_notice_strip(&thread.id, &tokens, cx);
         let tabs = self.render_file_tabs(cx);
         if let Some(file_view) = self.render_file_view(window, cx) {
             // A file tab is up: it takes the place of the chat (and its composer).
             return main
                 .child(header)
+                .children(git_strip)
                 .children(tabs)
                 .child(file_view)
                 .children(self.render_terminal_dock(cx));
         }
 
         main.child(header)
+            .children(git_strip)
             .children(tabs)
             .child(
                 div()

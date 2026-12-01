@@ -11,6 +11,7 @@ pub mod catalog;
 pub mod diff;
 pub mod draft;
 pub mod files;
+pub mod git_actions;
 pub mod links;
 pub mod manage;
 pub mod network;
@@ -42,6 +43,10 @@ pub use draft::{
 pub use files::{
     EntryKind, FileBody, FileDoc, FileEntry, FileRef, FileTree, FilesState, IconKind, PanelView,
     RightPanel, RowKind, TabId, TabInfo, TreeRow, ViewMode, WorkspaceRoot,
+};
+pub use git_actions::{
+    Cta, DefaultBranchCopy, GitAction, GitActionResult, GitFile, GitNotice, GitPullRequest,
+    GitStatus, MenuItem, MenuKind, Quick, RunRequest, ThreadGit,
 };
 pub use links::{LinkAccess, LinkStatus, LinkedEnvironment};
 pub use manage::{Confirmation, ConfirmedAction};
@@ -175,6 +180,25 @@ pub enum Update {
     ArchivedLoaded {
         environment_id: EnvironmentId,
         result: Result<ArchivedSnapshot, String>,
+    },
+    /// A thread folder's git status (`vcs.refreshStatus`), answering a
+    /// [`Command::LoadGitStatus`].
+    GitStatusLoaded {
+        thread_id: ThreadId,
+        result: Result<GitStatus, String>,
+    },
+    /// A running git action moved to a new phase, or a commit hook printed a line.
+    GitActionProgress {
+        thread_id: ThreadId,
+        action_id: String,
+        label: Option<String>,
+        output: Option<String>,
+    },
+    /// A git action ended: its toast, or why it failed.
+    GitActionFinished {
+        thread_id: ThreadId,
+        action_id: String,
+        result: Result<GitActionResult, String>,
     },
     /// A [`Command::LaunchThread`] the server refused (or could not be asked): the thread was
     /// never created.
@@ -330,6 +354,43 @@ pub enum Command {
         runtime_mode: RuntimeMode,
         workspace: WorkspacePlan,
     },
+    /// Read a thread folder's git status (`vcs.refreshStatus`); answered by
+    /// [`Update::GitStatusLoaded`].
+    LoadGitStatus {
+        thread_id: ThreadId,
+        environment_id: EnvironmentId,
+        cwd: String,
+    },
+    /// Commit, push and/or open a pull request (`git.runStackedAction`); progress and the end
+    /// come back as [`Update::GitActionProgress`] and [`Update::GitActionFinished`].
+    RunGitAction {
+        thread_id: ThreadId,
+        environment_id: EnvironmentId,
+        cwd: String,
+        project_id: ProjectId,
+        /// Client-chosen, to match progress to the action.
+        action_id: String,
+        action: GitAction,
+        commit_message: Option<String>,
+        /// Check out a new branch named from the commit first.
+        feature_branch: bool,
+        /// Only these files (`None`: all changes).
+        file_paths: Option<Vec<String>>,
+    },
+    /// Fast-forward the branch (`vcs.pull`); ends as an [`Update::GitActionFinished`].
+    PullGitBranch {
+        thread_id: ThreadId,
+        environment_id: EnvironmentId,
+        cwd: String,
+        action_id: String,
+    },
+    /// `thread.metadata.update` with a new branch: the thread follows the branch an action made.
+    SetThreadBranch {
+        thread_id: ThreadId,
+        branch: String,
+        /// The branch the thread has now, so a thread that moved meanwhile is left alone.
+        expected: Option<String>,
+    },
     /// List a project's git refs (`vcs.listRefs`); answered by [`Update::RefsLoaded`].
     LoadRefs {
         environment_id: EnvironmentId,
@@ -444,6 +505,10 @@ pub struct ApplyOutcome {
     pub directory_listing: Option<(EnvironmentId, String, Result<DirectoryListing, String>)>,
     /// The thread a new-thread draft launched has arrived and is now the open thread.
     pub launched: Option<ThreadId>,
+    /// Threads whose git status is out of date (an action just ran): read it again.
+    pub git_refresh: Vec<ThreadId>,
+    /// A git action checked out a new branch for this thread.
+    pub git_branch_created: Option<(ThreadId, String)>,
 }
 
 /// Where a terminal for a thread can run.
@@ -525,6 +590,8 @@ pub struct AppState {
     last_workspace: HashMap<String, WorkspaceMode>,
     /// The base branch last picked for each repository (or project).
     last_base_branch: HashMap<String, String>,
+    /// Each thread folder's git status and the action running in it.
+    git: HashMap<ThreadId, ThreadGit>,
 }
 
 fn fallback_catalog() -> &'static Catalog {
@@ -632,6 +699,35 @@ impl AppState {
                 cursor,
                 result,
             } => self.apply_refs(&environment_id, &cwd, &query, cursor, result),
+            Update::GitStatusLoaded { thread_id, result } => {
+                // A folder that cannot be read keeps what it showed: the next read may work.
+                if let Ok(status) = result {
+                    self.git.entry(thread_id).or_default().status = Some(status);
+                }
+            }
+            Update::GitActionProgress {
+                thread_id,
+                action_id,
+                label,
+                output,
+            } => {
+                if let Some(running) = self
+                    .git
+                    .get_mut(&thread_id)
+                    .and_then(|g| g.running.as_mut())
+                    .filter(|r| r.action_id == action_id)
+                {
+                    running.label = label.unwrap_or_else(|| running.label.clone());
+                    if output.is_some() {
+                        running.output = output;
+                    }
+                }
+            }
+            Update::GitActionFinished {
+                thread_id,
+                action_id,
+                result,
+            } => self.finish_git_action(thread_id, &action_id, result, &mut out),
             Update::LaunchFailed { thread_id, message } => self.fail_launch(&thread_id, message),
             Update::ArchivedLoaded {
                 environment_id,

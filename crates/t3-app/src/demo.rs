@@ -29,6 +29,49 @@ struct DemoInner {
     /// Approvals the fake agent is blocked on, with the turn's prompt.
     blocked: HashMap<RequestId, (ThreadId, String)>,
     next_id: u64,
+    /// How far each thread's pretend repository has come: 0 changes not committed, 1 committed,
+    /// 2 pushed, 3 with a pull request.
+    git_stage: HashMap<ThreadId, u8>,
+}
+
+/// The pretend repository of a demo thread, at `stage`.
+fn demo_git_status(stage: u8) -> GitStatus {
+    let file = |path: &str, insertions, deletions| GitFile {
+        path: path.to_owned(),
+        insertions,
+        deletions,
+    };
+    GitStatus {
+        is_repo: true,
+        has_primary_remote: true,
+        github: true,
+        branch: Some("feature/git-actions".into()),
+        files: if stage == 0 {
+            vec![
+                file("crates/t3-app/src/ui/git_actions.rs", 214, 0),
+                file("crates/t3-server/src/git_actions/mod.rs", 96, 12),
+                file("docs/reference/git-actions.md", 41, 0),
+            ]
+        } else {
+            vec![]
+        },
+        insertions: if stage == 0 { 351 } else { 0 },
+        deletions: if stage == 0 { 12 } else { 0 },
+        has_upstream: stage >= 2,
+        ahead: u64::from(stage == 1),
+        behind: 0,
+        ahead_of_default: u64::from(stage >= 1),
+        pr: (stage >= 3).then(|| GitPullRequest {
+            number: 42,
+            title: "Git actions in the thread header".into(),
+            url: "https://github.com/acme/app/pull/42".into(),
+            open: true,
+        }),
+        changes_base: Some("origin/main".into()),
+        changes_insertions: 351,
+        changes_deletions: 12,
+        ..GitStatus::default()
+    }
 }
 
 impl DemoInner {
@@ -635,6 +678,120 @@ impl Backend for DemoBackend {
                     .unwrap()
                     .broadcast(Update::ProjectRemoved(project_id));
             }
+            Command::LoadGitStatus { thread_id, .. } => {
+                let mut inner = self.inner.lock().unwrap();
+                let stage = inner.git_stage.get(&thread_id).copied().unwrap_or(0);
+                inner.broadcast(Update::GitStatusLoaded {
+                    thread_id,
+                    result: Ok(demo_git_status(stage)),
+                });
+            }
+            Command::RunGitAction {
+                thread_id,
+                action_id,
+                action,
+                feature_branch,
+                ..
+            } => {
+                let inner = self.inner.clone();
+                self.handle.spawn(async move {
+                    let say = |label: &str| {
+                        inner.lock().unwrap().broadcast(Update::GitActionProgress {
+                            thread_id: thread_id.clone(),
+                            action_id: action_id.clone(),
+                            label: Some(label.to_owned()),
+                            output: None,
+                        });
+                    };
+                    let mut stage = inner
+                        .lock()
+                        .unwrap()
+                        .git_stage
+                        .get(&thread_id)
+                        .copied()
+                        .unwrap_or(0);
+                    if action.commits() {
+                        if feature_branch {
+                            say("Preparing feature branch...");
+                            git_pause(300).await;
+                        }
+                        say("Committing...");
+                        git_pause(400).await;
+                        stage = stage.max(1);
+                    }
+                    if matches!(
+                        action,
+                        GitAction::Push
+                            | GitAction::CommitPush
+                            | GitAction::CommitPushPr
+                            | GitAction::CreatePr
+                    ) {
+                        say("Pushing...");
+                        git_pause(400).await;
+                        stage = stage.max(2);
+                    }
+                    let mut notice = GitNotice {
+                        title: "Committed 1a2b3c4".into(),
+                        description: Some("Add git actions to the thread header".into()),
+                        cta: Cta::Run {
+                            label: "Push".into(),
+                            action: GitAction::Push,
+                        },
+                        failed: false,
+                    };
+                    if stage == 2 {
+                        notice.title = "Pushed 1a2b3c4 to origin/feature/git-actions".into();
+                        notice.cta = Cta::Run {
+                            label: "Create PR".into(),
+                            action: GitAction::CreatePr,
+                        };
+                    }
+                    if matches!(action, GitAction::CreatePr | GitAction::CommitPushPr) {
+                        say("Creating PR...");
+                        git_pause(400).await;
+                        stage = 3;
+                        notice.title = "Created PR #42".into();
+                        notice.description = Some("Git actions in the thread header".into());
+                        notice.cta = Cta::OpenPullRequest {
+                            label: "View PR".into(),
+                            url: "https://github.com/acme/app/pull/42".into(),
+                        };
+                    }
+                    let mut inner = inner.lock().unwrap();
+                    inner.git_stage.insert(thread_id.clone(), stage);
+                    inner.broadcast(Update::GitActionFinished {
+                        thread_id,
+                        action_id,
+                        result: Ok(GitActionResult {
+                            notice,
+                            created_branch: None,
+                        }),
+                    });
+                });
+            }
+            Command::PullGitBranch {
+                thread_id,
+                action_id,
+                ..
+            } => {
+                self.inner
+                    .lock()
+                    .unwrap()
+                    .broadcast(Update::GitActionFinished {
+                        thread_id,
+                        action_id,
+                        result: Ok(GitActionResult {
+                            notice: GitNotice {
+                                title: "Already up to date".into(),
+                                description: None,
+                                cta: Cta::None,
+                                failed: false,
+                            },
+                            created_branch: None,
+                        }),
+                    });
+            }
+            Command::SetThreadBranch { .. } => {}
             // Answers are applied optimistically by the view-model; the scripted agent moves on
             // without them.
             Command::RespondToQuestion { .. } | Command::DismissQuestion { .. } => {}
@@ -690,6 +847,15 @@ fn title_from_prompt(text: &str) -> String {
         title.push('…');
     }
     title
+}
+
+/// A pretend git step's time: `T3R_DEMO_GIT_MS` stretches it, to catch a screenshot mid-action.
+async fn git_pause(ms: u64) {
+    let ms = std::env::var("T3R_DEMO_GIT_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(ms);
+    sleep_ms(ms).await;
 }
 
 async fn sleep_ms(ms: u64) {

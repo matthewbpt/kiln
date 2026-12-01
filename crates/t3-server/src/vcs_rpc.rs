@@ -36,11 +36,14 @@ struct RefreshInput {
 /// seconds, and the host should not be asked that often.
 const PR_TTL: Duration = Duration::from_secs(30);
 
+/// `(folder, branch)` → when it was asked, and what the host said.
+type PrCache = HashMap<(String, String), (Instant, Option<OpenPullRequest>)>;
+
 /// A branch's open pull request, asked of the host at most once per [`PR_TTL`].
 #[derive(Clone)]
 struct PullRequestLookup {
     source: Arc<dyn SourceControl>,
-    cache: Arc<Mutex<HashMap<(String, String), (Instant, Option<OpenPullRequest>)>>>,
+    cache: Arc<Mutex<PrCache>>,
 }
 
 impl PullRequestLookup {

@@ -324,7 +324,7 @@ pub fn sanitize_branch_fragment(raw: &str) -> String {
     }
     let fragment = fragment.trim_matches(|c: char| matches!(c, '.' | '/' | '_' | '-'));
     let mut fragment: String = fragment.chars().take(64).collect();
-    while fragment.ends_with(|c: char| matches!(c, '.' | '/' | '_' | '-')) {
+    while fragment.ends_with(['.', '/', '_', '-']) {
         fragment.pop();
     }
     if fragment.is_empty() {

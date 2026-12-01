@@ -300,6 +300,18 @@ pub async fn create_worktree(input: CreateWorktree<'_>) -> Result<CreatedWorktre
         }
         return Err(err);
     }
+    // Remember what the branch was cut from: its pull request targets that, not the default.
+    match crate::actions::resolve_base(input.repo, input.base_ref).await {
+        Ok(Some((name, full))) => {
+            if let Err(error) =
+                crate::actions::set_branch_base(input.repo, &branch, &name, Some(&full)).await
+            {
+                tracing::warn!(%error, "could not record the base branch of a new worktree");
+            }
+        }
+        Ok(None) => {}
+        Err(error) => tracing::warn!(%error, "could not resolve the base branch of a new worktree"),
+    }
     Ok(CreatedWorktree { path, branch })
 }
 

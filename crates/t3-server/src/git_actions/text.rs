@@ -79,7 +79,7 @@ fn changed_files(summary: &str) -> Vec<(char, String)> {
         .filter_map(|line| {
             let mut fields = line.split('\t');
             let status = fields.next()?.chars().next()?;
-            let path = fields.last()?.to_owned();
+            let path = fields.next_back()?.to_owned();
             Some((status, path))
         })
         .collect()
