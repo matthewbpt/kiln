@@ -7791,6 +7791,7 @@ dependencies = [
  "gpui-pre-platform",
  "if-addrs",
  "image",
+ "notify-rust",
  "qrcode",
  "reqwest",
  "serde",

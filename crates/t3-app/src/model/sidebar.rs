@@ -319,7 +319,12 @@ impl AppState {
             .values()
             .filter(|t| !t.archived)
             .filter_map(|t| t.wake_time());
-        graces.chain(snoozes).filter(|at| *at > now).min()
+        // A wake completion also waits out its grace before it alerts.
+        graces
+            .chain(snoozes)
+            .chain(self.watcher.next_wake())
+            .filter(|at| *at > now)
+            .min()
     }
 
     /// Whether `environment` has any project (archived ones count).

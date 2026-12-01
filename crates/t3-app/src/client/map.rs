@@ -441,6 +441,10 @@ fn pull_requests(shell: &wire::ThreadShell) -> ThreadPullRequests {
 }
 
 fn thread_activity(shell: &wire::ThreadShell) -> ThreadActivity {
+    let tasks = shell
+        .pending_background_tasks
+        .as_deref()
+        .unwrap_or_default();
     let flat = |value: &Option<Option<t3_protocol::time::Timestamp>>| value.flatten().map(at);
     ThreadActivity {
         run_requested_at: flat(&shell.latest_run_requested_at),
@@ -474,7 +478,39 @@ fn thread_activity(shell: &wire::ThreadShell) -> ThreadActivity {
         plan_ready: shell.interaction_mode == wire::InteractionMode::Plan
             && shell.has_actionable_proposed_plan,
         run_active: shell.activity_run_status.flatten().is_some(),
+        pending_request_id: shell
+            .pending_runtime_request
+            .as_ref()
+            .map(|request| request.id.as_str().to_owned()),
+        latest_run_id: shell
+            .latest_run_id
+            .as_ref()
+            .map(|id| id.as_str().to_owned()),
+        // T3 reads an idle thread with a run as that run having completed.
+        latest_run_ok: shell.latest_run_id.is_some()
+            && matches!(
+                shell.status,
+                wire::ShellThreadStatus::Idle | wire::ShellThreadStatus::Completed
+            ),
+        stop_requested: shell.latest_run_stop_requested == Some(true),
+        background_wake: shell.latest_run_background_wake == Some(true),
+        background_hold: background_work_holds_completion(tasks),
+        monitor_holds_wake: shell.latest_run_background_wake == Some(true)
+            && tasks.iter().any(|task| {
+                task.kind == wire::PendingBackgroundTaskKind::Monitor
+                    && !task.task_id.starts_with("pull-request-watch:")
+            }),
+        usage_limited: shell.last_error_class == Some(Some(wire::ProviderFailureClass::UsageLimit)),
     }
+}
+
+/// T3's `backgroundWorkHoldsCompletion`: an awaited task, a subagent or a background task keeps
+/// a thread from being done (commands and monitors only when the agent awaits them).
+fn background_work_holds_completion(tasks: &[wire::PendingBackgroundTask]) -> bool {
+    use wire::PendingBackgroundTaskKind as K;
+    tasks.iter().any(|task| {
+        task.awaited == Some(true) || matches!(task.kind, K::Subagent | K::BackgroundTask)
+    })
 }
 
 // ---- transcript -------------------------------------------------------------------------
