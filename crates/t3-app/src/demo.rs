@@ -12,6 +12,8 @@ use tokio::task::JoinHandle;
 use crate::backend::Backend;
 use crate::model::*;
 
+mod files;
+
 /// In-memory backend with seeded demo data and a scripted fake agent.
 /// Async work runs on the tokio runtime behind `handle`.
 pub struct DemoBackend {
@@ -412,6 +414,35 @@ impl Backend for DemoBackend {
                         partial_path,
                         result,
                     });
+            }
+            Command::ListDirectory {
+                environment_id,
+                cwd,
+                directory,
+            } => {
+                let result = files::list(&directory);
+                self.inner
+                    .lock()
+                    .unwrap()
+                    .broadcast(Update::DirectoryListed {
+                        environment_id,
+                        cwd,
+                        directory,
+                        result,
+                    });
+            }
+            Command::ReadFile {
+                environment_id,
+                cwd,
+                path,
+            } => {
+                let result = files::read(&path);
+                self.inner.lock().unwrap().broadcast(Update::FileRead {
+                    environment_id,
+                    cwd,
+                    path,
+                    result,
+                });
             }
             // The demo world has no servers to pair with.
             Command::AddEnvironment { .. }

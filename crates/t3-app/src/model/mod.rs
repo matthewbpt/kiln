@@ -10,6 +10,7 @@ pub mod archived;
 pub mod catalog;
 pub mod diff;
 pub mod draft;
+pub mod files;
 pub mod links;
 pub mod manage;
 pub mod network;
@@ -35,6 +36,10 @@ pub use draft::{
     BranchChoice, BranchPicker, BranchSearch, DraftTarget, GitRef, LaunchTarget, MachineChoice,
     NewThreadChoice, NewThreadDraft, REFS_PAGE_SIZE, RefList, WorkspaceMode, WorkspaceOption,
     WorkspacePlan,
+};
+pub use files::{
+    EntryKind, FileBody, FileDoc, FileEntry, FileRef, FileTree, FilesState, IconKind, RowKind,
+    SidebarPanel, TabId, TabInfo, TreeRow, ViewMode, WorkspaceRoot,
 };
 pub use links::{LinkAccess, LinkStatus, LinkedEnvironment};
 pub use manage::{Confirmation, ConfirmedAction};
@@ -135,6 +140,21 @@ pub enum Update {
         query: String,
         cursor: u64,
         result: Result<RefList, String>,
+    },
+    /// A folder's entries (`projects.listEntries`), answering a [`Command::ListDirectory`].
+    DirectoryListed {
+        environment_id: EnvironmentId,
+        cwd: String,
+        /// The folder listed, relative to `cwd` (empty: the top level).
+        directory: String,
+        result: Result<Vec<FileEntry>, String>,
+    },
+    /// A file's contents (`projects.readFile`), answering a [`Command::ReadFile`].
+    FileRead {
+        environment_id: EnvironmentId,
+        cwd: String,
+        path: String,
+        result: Result<FileBody, String>,
     },
     /// The server's answer to a [`Command::LoadArchived`].
     ArchivedLoaded {
@@ -299,6 +319,20 @@ pub enum Command {
         /// Where the page starts (`0` for the first).
         cursor: u64,
     },
+    /// List one folder of a workspace (`projects.listEntries`); answered by
+    /// [`Update::DirectoryListed`].
+    ListDirectory {
+        environment_id: EnvironmentId,
+        cwd: String,
+        /// Relative to `cwd`; empty for the top level.
+        directory: String,
+    },
+    /// Read a workspace file (`projects.readFile`); answered by [`Update::FileRead`].
+    ReadFile {
+        environment_id: EnvironmentId,
+        cwd: String,
+        path: String,
+    },
     /// Register a folder on an environment's machine as a project (`projects.mutate`
     /// `project.create`). The project shows up as an [`Update::ProjectUpserted`].
     CreateProject {
@@ -444,6 +478,8 @@ pub struct AppState {
     empty_transcript: Transcript,
     catalogs: HashMap<EnvironmentId, Catalog>,
     diffs: diff::DiffPanelState,
+    /// The sidebar's file tree and each thread's open file tabs.
+    files: FilesState,
     question_drafts: HashMap<RequestId, HashMap<String, question::DraftAnswer>>,
     /// The last model picked in each project: what its next new thread starts with.
     last_model: HashMap<ProjectId, ModelSelection>,
@@ -617,6 +653,34 @@ impl AppState {
                 scope,
                 result,
             } => self.diffs.finish(&thread_id, scope, result),
+            Update::DirectoryListed {
+                environment_id,
+                cwd,
+                directory,
+                result,
+            } => self.files.apply_listing(
+                &WorkspaceRoot {
+                    environment_id,
+                    cwd,
+                },
+                &directory,
+                result,
+            ),
+            Update::FileRead {
+                environment_id,
+                cwd,
+                path,
+                result,
+            } => self.files.apply_read(
+                &FileRef {
+                    root: WorkspaceRoot {
+                        environment_id,
+                        cwd,
+                    },
+                    path,
+                },
+                result,
+            ),
             Update::AddEnvironmentFinished { error } => {
                 out.add_environment = Some(error.map_or(Ok(()), Err));
             }
@@ -659,6 +723,7 @@ impl AppState {
     fn remove_thread(&mut self, id: &ThreadId) {
         self.threads.remove(id);
         self.diffs.forget(id);
+        self.files.forget_thread(id);
         self.transcripts.remove(id);
         self.drafts.remove(id);
         self.composer_overrides.remove(id);

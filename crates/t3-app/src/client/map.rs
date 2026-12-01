@@ -15,11 +15,12 @@ use crate::model::projects::comparable;
 use crate::model::question::answers_to_json;
 use crate::model::{
     ApprovalDecision, ApprovalState, ArchivedSnapshot, Command, ConnectionState, DefaultWorkspace,
-    DirectoryEntry, DirectoryListing, Environment, EnvironmentId, EnvironmentKind, GitRef, ItemId,
-    ItemKind, ModelSelection, PendingRequest, PlanStep, PlanStepStatus, Project, ProjectChange,
-    ProjectId, ProjectScript, ProjectSettings, ProviderKind, Question, QuestionOption,
-    QuestionState, RefList, RequestId, RuntimeMode, SessionStatus, ThreadActivity, ThreadId,
-    ThreadShell, ToolStatus, TranscriptItem, WorkspacePlan,
+    DirectoryEntry, DirectoryListing, EntryKind, Environment, EnvironmentId, EnvironmentKind,
+    FileBody, FileEntry, GitRef, ItemId, ItemKind, ModelSelection, PendingRequest, PlanStep,
+    PlanStepStatus, Project, ProjectChange, ProjectId, ProjectScript, ProjectSettings,
+    ProviderKind, Question, QuestionOption, QuestionState, RefList, RequestId, RuntimeMode,
+    SessionStatus, ThreadActivity, ThreadId, ThreadShell, ToolStatus, TranscriptItem,
+    WorkspacePlan,
 };
 
 // ---- environments, projects, threads ---------------------------------------------------
@@ -888,6 +889,8 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
         | Command::CreateProject { .. }
         | Command::LaunchThread { .. }
         | Command::LoadRefs { .. }
+        | Command::ListDirectory { .. }
+        | Command::ReadFile { .. }
         | Command::RenameProject { .. }
         | Command::SetProjectArchived { .. }
         | Command::SetProjectPinned { .. }
@@ -1224,6 +1227,98 @@ pub fn action_failure_title(command: &Command) -> Option<&'static str> {
         Command::DeleteProject { .. } => "Failed to remove project",
         _ => return None,
     })
+}
+
+// ---- workspace files -------------------------------------------------------------------
+
+/// The `projects.listEntries` input for one folder (empty: the top level of the workspace).
+pub fn list_entries_input(cwd: &str, directory: &str) -> Value {
+    serde_json::json!({"cwd": cwd, "directoryPath": directory})
+}
+
+/// The entries of a `projects.listEntries` answer.
+pub fn file_entries(result: &Value) -> Vec<FileEntry> {
+    result
+        .get("entries")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let kind = match entry.get("kind")?.as_str()? {
+                "directory" => EntryKind::Directory,
+                "file" => EntryKind::File,
+                _ => return None,
+            };
+            Some(FileEntry {
+                path: entry.get("path")?.as_str()?.to_owned(),
+                kind,
+                ignored: entry
+                    .get("ignored")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            })
+        })
+        .collect()
+}
+
+/// The `projects.readFile` input for one workspace file.
+pub fn read_file_input(cwd: &str, path: &str) -> Value {
+    serde_json::json!({"cwd": cwd, "relativePath": path})
+}
+
+/// The text of a `projects.readFile` answer.
+pub fn file_text(result: &Value) -> Result<FileBody, String> {
+    let contents = result
+        .get("contents")
+        .and_then(Value::as_str)
+        .ok_or("The server sent no file contents.")?;
+    Ok(FileBody::Text {
+        contents: contents.to_owned(),
+        byte_length: result
+            .get("byteLength")
+            .and_then(Value::as_u64)
+            .unwrap_or(contents.len() as u64),
+        truncated: result
+            .get("truncated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    })
+}
+
+/// The server refused to read the file because it is not text.
+pub fn is_binary_failure(error: &t3_client::environment::MutationError) -> bool {
+    matches!(
+        error,
+        t3_client::environment::MutationError::Rejected { error, .. }
+            if error.get("failure").and_then(Value::as_str) == Some("binary_file")
+    )
+}
+
+/// The `filesystem.getMetadata` input that sizes one file by its full path.
+pub fn metadata_input(cwd: &str, path: &str) -> Value {
+    serde_json::json!({"paths": [format!("{}/{path}", cwd.trim_end_matches('/'))]})
+}
+
+/// The size in a `filesystem.getMetadata` answer for one file.
+pub fn metadata_size(result: &Value) -> Option<u64> {
+    result
+        .get("entries")?
+        .as_array()?
+        .first()?
+        .get("byteLength")?
+        .as_u64()
+}
+
+/// What to tell the user when a listing or a read failed: the reason, not the wrapper around it.
+pub fn file_error(error: &t3_client::environment::MutationError) -> String {
+    use t3_client::environment::MutationError as E;
+    match error {
+        E::Rejected { error, message } => error
+            .pointer("/cause/message")
+            .and_then(Value::as_str)
+            .map_or_else(|| message.clone(), str::to_owned),
+        other => project_error(other),
+    }
 }
 
 /// The `filesystem.browse` payload for a partly typed folder path.

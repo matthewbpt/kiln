@@ -86,7 +86,7 @@ fn main() {
     };
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(t3_app::assets::AppAssets)
         .run(move |cx: &mut App| {
             t3_app::init(cx);
 

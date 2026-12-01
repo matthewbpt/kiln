@@ -9,6 +9,7 @@ mod confirm_settings;
 mod diff_panel;
 mod draft;
 mod environment_dialog;
+mod files;
 mod manage;
 mod network;
 mod palette;
@@ -52,6 +53,10 @@ actions!(
         ToggleTerminal,
         ToggleDiff,
         NewTerminal,
+        CloseFileTab,
+        NextFileTab,
+        PreviousFileTab,
+        FindInFile,
         SelectNextThread,
         SelectPreviousThread,
         CloseOverlay,
@@ -95,6 +100,11 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(secondary!("j"), ToggleTerminal, None),
         KeyBinding::new(secondary!("d"), ToggleDiff, None),
         KeyBinding::new(secondary!("shift-j"), NewTerminal, None),
+        // File tabs. The editor's own find takes ⌘F once it has focus.
+        KeyBinding::new(secondary!("w"), CloseFileTab, Some("Workspace")),
+        KeyBinding::new(secondary!("shift-]"), NextFileTab, Some("Workspace")),
+        KeyBinding::new(secondary!("shift-["), PreviousFileTab, Some("Workspace")),
+        KeyBinding::new(secondary!("f"), FindInFile, Some("Workspace && !Input")),
         KeyBinding::new(secondary!("q"), Quit, None),
         KeyBinding::new(secondary!(","), OpenSettings, None),
         // The palette's search field would otherwise keep the arrow keys for itself.
@@ -132,6 +142,15 @@ pub struct Workspace {
     diff_width: Pixels,
     diff_rows: diff_panel::DiffRows,
     diff_scroll: UniformListScrollHandle,
+    /// The text and editors of the files open as tabs, as far as they have been shown.
+    file_viewers: HashMap<crate::model::FileRef, files::FileViewer>,
+    tree_scroll: UniformListScrollHandle,
+    /// The visible rows of the sidebar's file tree, as last drawn.
+    tree_rows: Rc<Vec<crate::model::TreeRow>>,
+    /// The path of the file in view, for highlighting its row.
+    tree_active: Option<String>,
+    /// A file the tree should scroll to as soon as its row is there.
+    tree_reveal: Option<String>,
     terminals: HashMap<ThreadId, ThreadTerminals>,
     question_inputs: HashMap<(RequestId, String), (Entity<InputState>, Subscription)>,
     terminal_height: Pixels,
@@ -255,6 +274,11 @@ impl Workspace {
             diff_width: diff_panel::default_width(),
             diff_rows: Default::default(),
             diff_scroll: UniformListScrollHandle::new(),
+            file_viewers: HashMap::new(),
+            tree_scroll: UniformListScrollHandle::new(),
+            tree_rows: Rc::new(Vec::new()),
+            tree_active: None,
+            tree_reveal: None,
             terminals: HashMap::new(),
             question_inputs: HashMap::new(),
             terminal_height: terminal_dock::default_height(),
@@ -337,6 +361,10 @@ impl Workspace {
                 .is_some_and(|id| outcome.turns_changed.contains(id))
         {
             self.load_diff();
+        }
+        for thread in &outcome.turns_changed {
+            // The agent edits files: what is on view may have changed.
+            self.refresh_files_after_turn(thread);
         }
         let selected = self.state.selected().cloned();
         self.sync_backend_selection();
@@ -423,6 +451,11 @@ impl Workspace {
             && self.state.diffs().state(thread).is_none()
         {
             self.load_diff();
+        }
+        // The file tree follows the thread's folder.
+        let commands = self.state.ensure_tree();
+        for command in commands {
+            self.backend.execute(command);
         }
         cx.notify();
     }
@@ -632,6 +665,10 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::toggle_diff))
             .on_action(cx.listener(Self::new_terminal))
             .on_action(cx.listener(Self::close_overlay))
+            .on_action(cx.listener(Self::close_file_tab_action))
+            .on_action(cx.listener(Self::next_file_tab))
+            .on_action(cx.listener(Self::previous_file_tab))
+            .on_action(cx.listener(Self::find_in_file))
             .on_action(|_: &Quit, _, cx| cx.quit())
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
                 if this.resizing_sidebar {

@@ -1,6 +1,7 @@
 //! t3r desktop app: GPUI shell over a [`backend::Backend`], driven by the
 //! pure [`model`] view-model.
 
+pub mod assets;
 pub mod backend;
 pub mod client;
 pub mod demo;

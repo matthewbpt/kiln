@@ -1362,3 +1362,100 @@ fn the_archived_snapshot_maps_projects_and_flags_threads_archived() {
     assert!(snapshot.threads.iter().all(|t| t.archived));
     assert!(archived_snapshot(&EnvironmentId::new("env"), &json!({})).is_err());
 }
+
+// ---- workspace files --------------------------------------------------------------------------
+
+#[test]
+fn a_folder_listing_is_asked_for_by_path_and_read_as_entries() {
+    // The root is the empty path, as T3's web client asks for it.
+    assert_eq!(
+        list_entries_input("/w", ""),
+        json!({"cwd": "/w", "directoryPath": ""})
+    );
+    let entries = file_entries(&json!({
+        "entries": [
+            {"path": "src", "kind": "directory"},
+            {"path": "target", "kind": "directory", "ignored": true},
+            {"path": "a.rs", "kind": "file"},
+            {"path": "link", "kind": "symlink"},
+        ],
+        "truncated": false,
+    }));
+    assert_eq!(
+        entries,
+        vec![
+            FileEntry {
+                path: "src".into(),
+                kind: EntryKind::Directory,
+                ignored: false
+            },
+            FileEntry {
+                path: "target".into(),
+                kind: EntryKind::Directory,
+                ignored: true
+            },
+            FileEntry {
+                path: "a.rs".into(),
+                kind: EntryKind::File,
+                ignored: false
+            },
+        ]
+    );
+}
+
+#[test]
+fn a_file_read_is_text_with_its_size_and_whether_it_was_cut_off() {
+    assert_eq!(
+        read_file_input("/w", "src/a.rs"),
+        json!({"cwd": "/w", "relativePath": "src/a.rs"})
+    );
+    assert_eq!(
+        file_text(&json!({
+            "relativePath": "src/a.rs", "contents": "hi", "byteLength": 5000, "truncated": true,
+        })),
+        Ok(FileBody::Text {
+            contents: "hi".into(),
+            byte_length: 5000,
+            truncated: true
+        })
+    );
+    assert!(file_text(&json!({"relativePath": "x"})).is_err());
+}
+
+#[test]
+fn a_binary_refusal_is_told_apart_and_other_failures_give_their_reason() {
+    use t3_client::environment::MutationError;
+    // The shapes of a real T3 server's refusals.
+    let refusal = |failure: &str, cause: &str| MutationError::Rejected {
+        message: "Failed to read workspace file 'x' in '/w'.".into(),
+        error: json!({
+            "_tag": "ProjectReadFileError", "failure": failure,
+            "message": "Failed to read workspace file 'x' in '/w'.",
+            "cause": {"name": "Error", "message": cause},
+        }),
+    };
+    let binary = refusal("binary_file", "Binary file.");
+    assert!(is_binary_failure(&binary));
+    assert!(!is_binary_failure(&refusal("path_not_file", "Not a file.")));
+    assert_eq!(
+        file_error(&refusal("path_not_file", "Not a file.")),
+        "Not a file."
+    );
+    assert_eq!(
+        file_error(&MutationError::NotConnected),
+        "Not connected to the server."
+    );
+}
+
+#[test]
+fn a_binary_files_size_comes_from_its_metadata() {
+    assert_eq!(
+        metadata_input("/w/", "assets/logo.png"),
+        json!({"paths": ["/w/assets/logo.png"]})
+    );
+    assert_eq!(
+        metadata_size(&json!({"entries": [{"kind": "file", "byteLength": 48213}]})),
+        Some(48213)
+    );
+    assert_eq!(metadata_size(&json!({"entries": [null]})), None);
+}
