@@ -5,14 +5,15 @@
 //! turn ended); this module owns every status transition they cause.
 
 use t3_protocol::ids::{
-    ProviderTurnId, RunId, approval_turn_item, run_signal_turn_item, turn_item_from_provider_item,
+    CheckpointScopeId, CommandId, ProviderTurnId, RunId, approval_turn_item, run_signal_turn_item,
+    turn_item_from_provider_item,
 };
 use t3_protocol::orchestration::{
     Checkpoint, CheckpointItem, ConversationMessage, ErrorItem, EventBody, ExecutionNode,
-    ItemStatus, KnownTurnItem, NodeKind, NodeStatus, ProviderFailure, ProviderFailureClass,
-    ProviderRef, ProviderSession, ProviderThreadStatus, ProviderTurn, ProviderTurnStatus, Run,
-    RunAttemptStatus, RunInterruptResultItem, RunStatus, RuntimeRequest, RuntimeRequestStatus,
-    StartedModes, ThreadProjection, TurnItem, TurnItemBody,
+    ItemStatus, KnownTurnItem, NativeRefStrength, NodeKind, NodeStatus, ProviderFailure,
+    ProviderFailureClass, ProviderRef, ProviderSession, ProviderThread, ProviderThreadStatus,
+    ProviderTurn, ProviderTurnStatus, Run, RunAttemptStatus, RunInterruptResultItem, RunStatus,
+    RuntimeRequest, RuntimeRequestStatus, StartedModes, ThreadProjection, TurnItem, TurnItemBody,
 };
 use t3_protocol::time::Timestamp;
 
@@ -50,6 +51,36 @@ pub enum ProviderInput {
         run_id: RunId,
         checkpoint: Checkpoint,
     },
+    /// Where the provider's conversation stood when the run's turn ended: the point a later
+    /// rollback resumes at, and the head the next turn resumes from. Precedes `TurnCompleted`.
+    TurnCursor {
+        run_id: RunId,
+        native_turn_ref: ProviderRef,
+    },
+    /// The workspace as it was before a run, when no earlier checkpoint stands for that state:
+    /// the first run's baseline, or the one after a rollback made the old one stale.
+    BaselineCaptured(Checkpoint),
+    /// The `provider-thread.rollback` effect rewound the provider (and the files) to the
+    /// checkpoint with this turn count: every later run is rolled back.
+    RollbackApplied(RollbackApplied),
+    /// The rollback could not be done; the thread carries the message (`checkpoint.rollback.fail`).
+    RollbackFailed {
+        request_id: CommandId,
+        message: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RollbackApplied {
+    /// The rollback command this answers; a rollback that is no longer the thread's current
+    /// one (a newer request replaced it) changes nothing.
+    pub request_id: CommandId,
+    pub scope_id: CheckpointScopeId,
+    /// The checkpoint's `appRunOrdinal` (0: before the first run).
+    pub target_ordinal: u64,
+    /// The provider thread as its adapter left it after rewinding (a new native head, or a fresh
+    /// native thread when the rewind reached the thread start).
+    pub provider_thread: ProviderThread,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -100,6 +131,16 @@ pub fn ingest(
             checkpoint_captured(&mut ctx, run_id, checkpoint)?
         }
         ProviderInput::SessionUpdated(session) => session_updated(&mut ctx, session),
+        ProviderInput::TurnCursor {
+            run_id,
+            native_turn_ref,
+        } => turn_cursor(&mut ctx, run_id, native_turn_ref)?,
+        ProviderInput::BaselineCaptured(checkpoint) => baseline_captured(&mut ctx, checkpoint),
+        ProviderInput::RollbackApplied(applied) => rollback_applied(&mut ctx, applied)?,
+        ProviderInput::RollbackFailed {
+            request_id,
+            message,
+        } => rollback_failed(&mut ctx, request_id, message)?,
     }
     Ok(ctx.finish())
 }
@@ -611,4 +652,138 @@ fn checkpoint_captured(
     ctx.emit(meta, EventBody::RunUpdated(Box::new(stamped)));
     crate::decide::start_next_queued(ctx);
     Ok(())
+}
+
+/// The rewind landed: later runs are rolled back, the checkpoints they made go stale, and the
+/// provider thread points at the kept history (`CheckpointRollbackService.execute`).
+fn rollback_applied(ctx: &mut Ctx, applied: &RollbackApplied) -> Result<(), Rejection> {
+    if ctx.projection.thread.rollback_request_id.as_ref() != Some(&applied.request_id) {
+        return Err(Rejection::Invalid(format!(
+            "Rollback {} is no longer the thread's current rollback.",
+            applied.request_id
+        )));
+    }
+    let now = ctx.now;
+    let target = applied.target_ordinal;
+    let mut provider_thread = applied.provider_thread.clone();
+    provider_thread.last_run_ordinal = (target > 0).then_some(target);
+    provider_thread.updated_at = now;
+    let driver = provider_thread.driver.clone();
+    let instance_id = provider_thread.provider_instance_id.clone();
+    let meta = Meta {
+        driver: Some(driver),
+        provider_instance_id: Some(instance_id.clone()),
+        ..Meta::default()
+    };
+
+    ctx.emit(
+        meta,
+        EventBody::ProviderThreadUpdated(Box::new(provider_thread)),
+    );
+
+    let stale: Vec<Checkpoint> = ctx
+        .projection
+        .checkpoints
+        .iter()
+        .filter(|c| {
+            c.scope_id == applied.scope_id
+                && c.status == t3_protocol::orchestration::CheckpointStatus::Ready
+                && c.app_run_ordinal.is_some_and(|ordinal| ordinal > target)
+        })
+        .cloned()
+        .collect();
+    for mut checkpoint in stale {
+        let meta = Meta {
+            run_id: checkpoint.run_id.clone(),
+            node_id: Some(checkpoint.node_id.clone()),
+            provider_instance_id: Some(instance_id.clone()),
+            ..Meta::default()
+        };
+        checkpoint.status = t3_protocol::orchestration::CheckpointStatus::Stale;
+        ctx.emit(meta, EventBody::CheckpointCaptured(checkpoint));
+    }
+
+    let rolled: Vec<Run> = ctx
+        .projection
+        .runs
+        .iter()
+        .filter(|run| run.ordinal > target)
+        .filter(|run| {
+            matches!(
+                run.status,
+                RunStatus::Completed
+                    | RunStatus::Interrupted
+                    | RunStatus::Failed
+                    | RunStatus::Cancelled
+            )
+        })
+        .cloned()
+        .collect();
+    for mut run in rolled {
+        let root = run
+            .root_node_id
+            .as_ref()
+            .and_then(|id| ctx.projection.nodes.iter().find(|n| &n.id == id))
+            .cloned();
+        run.status = RunStatus::RolledBack;
+        run.completed_at = Some(now);
+        ctx.update_run(run.clone());
+        if let Some(mut node) = root {
+            node.status = NodeStatus::RolledBack;
+            node.completed_at = Some(now);
+            ctx.emit(Meta::run(&run), EventBody::NodeUpdated(node));
+        }
+    }
+    Ok(())
+}
+
+fn rollback_failed(ctx: &mut Ctx, request_id: &CommandId, message: &str) -> Result<(), Rejection> {
+    if ctx.projection.thread.rollback_request_id.as_ref() != Some(request_id) {
+        return Err(Rejection::Invalid(format!(
+            "Rollback {request_id} is no longer the thread's current rollback."
+        )));
+    }
+    let failure = serde_json::json!({"requestId": request_id, "message": message});
+    ctx.mutate_thread(
+        t3_protocol::orchestration::ThreadChange::MetadataUpdated,
+        |thread| thread.rollback_failure = Some(Some(failure)),
+    );
+    Ok(())
+}
+
+fn turn_cursor(ctx: &mut Ctx, run_id: &RunId, cursor: &ProviderRef) -> Result<(), Rejection> {
+    let run = find_run(ctx, run_id)?;
+    let now = ctx.now;
+    let meta = provider_meta(ctx, &run);
+    if let Some(mut turn) = running_turn(&ctx.projection, &run).cloned() {
+        turn.native_turn_ref = Some(cursor.clone());
+        ctx.emit(meta.clone(), EventBody::ProviderTurnUpdated(Box::new(turn)));
+    }
+    if let Some(mut provider_thread) = run
+        .provider_thread_id
+        .as_ref()
+        .and_then(|id| ctx.projection.provider_threads.iter().find(|p| &p.id == id))
+        .cloned()
+    {
+        provider_thread.native_conversation_head_ref = Some(ProviderRef {
+            strength: NativeRefStrength::Weak,
+            ..cursor.clone()
+        });
+        provider_thread.updated_at = now;
+        ctx.emit(
+            meta,
+            EventBody::ProviderThreadUpdated(Box::new(provider_thread)),
+        );
+    }
+    Ok(())
+}
+
+fn baseline_captured(ctx: &mut Ctx, checkpoint: &Checkpoint) {
+    let meta = Meta {
+        run_id: None,
+        node_id: Some(checkpoint.node_id.clone()),
+        driver: Some(ctx.caps.driver.clone()),
+        provider_instance_id: None,
+    };
+    ctx.emit(meta, EventBody::CheckpointCaptured(checkpoint.clone()));
 }

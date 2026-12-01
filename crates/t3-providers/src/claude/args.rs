@@ -78,6 +78,9 @@ pub fn cli_args(input: &OpenSessionInput) -> Vec<String> {
     push(&["--permission-prompt-tool", "stdio"]);
     if let NativeThread::Resume(id) = &input.native_thread {
         push(&["--resume", id]);
+        if let Some(message) = &input.resume_session_at {
+            push(&["--resume-session-at", message]);
+        }
     }
     if input.mcp.is_some() {
         push(&["--allowedTools", T3_MCP_TOOL_WILDCARD]);

@@ -5,6 +5,7 @@
 //!       [--dialog] [--wait SECS] [--dark] [--no-embedded-server] [--demo]
 //!       [--terminal SCRIPT] [--palette [QUERY]] [--settings] [--diff]
 //!       [--list-mode merged|byMachine|byProject] [--open-shelves]
+//!       [--revert N] [--turn-diff N]
 //!       [--files] [--open PATH]... [--expand DIR]... [--source] [--tab N] [--size WxH]
 //!       [--git commit|confirm:ACTION|run:ACTION]...
 //!       [--attach] [--send-attached]
@@ -94,6 +95,7 @@ fn main() {
         (false, Vec::<String>::new(), Vec::<String>::new());
     let (mut source, mut tab) = (false, None::<usize>);
     let mut git = Vec::<String>::new();
+    let (mut revert, mut turn_diff) = (None::<usize>, None::<u64>);
     let (mut attach, mut send_attached) = (false, false);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -127,6 +129,8 @@ fn main() {
                 })
             }
             "--git" => git.extend(args.next()),
+            "--revert" => revert = args.next().and_then(|s| s.parse().ok()),
+            "--turn-diff" => turn_diff = args.next().and_then(|s| s.parse().ok()),
             "--tab" => tab = args.next().and_then(|s| s.parse().ok()),
             "--no-embedded-server" => options.embedded = false,
             other => panic!("unknown argument {other}"),
@@ -238,6 +242,12 @@ fn main() {
                             }
                             if diff {
                                 ws.show_right_panel(t3_app::model::PanelView::Changes, cx);
+                            }
+                            if let Some(n) = turn_diff {
+                                ws.open_turn_diff_for_screenshot(n, cx);
+                            }
+                            if let Some(n) = revert {
+                                ws.begin_revert_for_screenshot(n, cx);
                             }
                             if let Some(query) = &palette {
                                 ws.show_palette(query, window, cx);

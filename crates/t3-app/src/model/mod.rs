@@ -9,6 +9,7 @@
 pub mod archived;
 pub mod attachments;
 pub mod catalog;
+pub mod checkpoints;
 pub mod diff;
 pub mod draft;
 pub mod files;
@@ -38,6 +39,7 @@ use chrono::{DateTime, Utc};
 pub use archived::{ArchivedSnapshot, ArchivedView};
 pub use attachments::{ComposerAttachment, ComposerAttachments, ComposerTarget, Preview};
 pub use catalog::Catalog;
+pub use checkpoints::{PendingRevert, RevertPoint, ThreadCheckpoints};
 pub use draft::{
     BranchChoice, BranchPicker, BranchSearch, DraftTarget, GitRef, LaunchTarget, MachineChoice,
     NewThreadChoice, NewThreadDraft, REFS_PAGE_SIZE, RefList, WorkspaceMode, WorkspaceOption,
@@ -73,6 +75,7 @@ pub struct Snapshot {
     pub threads: Vec<ThreadShell>,
     pub transcripts: Vec<(ThreadId, Vec<TranscriptItem>)>,
     pub catalogs: Vec<(EnvironmentId, Catalog)>,
+    pub checkpoints: Vec<(ThreadId, ThreadCheckpoints)>,
 }
 
 /// A change pushed by the backend.
@@ -109,10 +112,10 @@ pub enum Update {
         environment_id: EnvironmentId,
         catalog: Catalog,
     },
-    /// How many turns (checkpoints) a thread has: the range diffs can cover.
-    TurnCount {
+    /// A thread's checkpoints: the turns that have diffs and where it can be rewound to.
+    Checkpoints {
         thread_id: ThreadId,
-        count: u64,
+        checkpoints: ThreadCheckpoints,
     },
     /// The server's answer to a [`Command::LoadDiff`]: the diff text, or why it failed.
     DiffLoaded {
@@ -358,6 +361,14 @@ pub enum Command {
         request_id: RequestId,
         decision: ApprovalDecision,
     },
+    /// `checkpoint.rollback`: rewind the thread to a checkpoint, restoring its files too when
+    /// asked. The later runs leave the transcript once the server has rewound.
+    RevertToTurn {
+        thread_id: ThreadId,
+        checkpoint_id: String,
+        scope_id: String,
+        restore_files: bool,
+    },
     /// The first send of a new-thread draft (`orchestration.launchThread`): creates the thread
     /// in the chosen workspace with its first message. A new worktree is prepared by the server.
     LaunchThread {
@@ -594,6 +605,10 @@ pub struct AppState {
     empty_transcript: Transcript,
     catalogs: HashMap<EnvironmentId, Catalog>,
     diffs: diff::DiffPanelState,
+    /// Where each thread can be rewound to, and which turns have diffs.
+    checkpoints: HashMap<ThreadId, ThreadCheckpoints>,
+    /// The "Edit from here?" question being asked.
+    pending_revert: Option<PendingRevert>,
     /// The sidebar's file tree and each thread's open file tabs.
     files: FilesState,
     question_drafts: HashMap<RequestId, HashMap<String, question::DraftAnswer>>,
@@ -648,6 +663,7 @@ impl AppState {
                     .map(|(id, items)| (id, Transcript::new(items)))
                     .collect();
                 self.catalogs = snapshot.catalogs.into_iter().collect();
+                self.checkpoints = snapshot.checkpoints.into_iter().collect();
                 let threads = &self.threads;
                 self.tasks.retain(|id, _| threads.contains_key(id));
                 self.pending_send.clear();
@@ -812,10 +828,14 @@ impl AppState {
             } => {
                 self.catalogs.insert(environment_id, catalog);
             }
-            Update::TurnCount { thread_id, count } => {
-                if self.diffs.set_turn_count(&thread_id, count) {
-                    out.turns_changed.push(thread_id);
+            Update::Checkpoints {
+                thread_id,
+                checkpoints,
+            } => {
+                if self.diffs.set_turns(&thread_id, checkpoints.turns.clone()) {
+                    out.turns_changed.push(thread_id.clone());
                 }
+                self.checkpoints.insert(thread_id, checkpoints);
             }
             Update::DiffLoaded {
                 thread_id,
@@ -892,6 +912,7 @@ impl AppState {
     fn remove_thread(&mut self, id: &ThreadId) {
         self.threads.remove(id);
         self.diffs.forget(id);
+        self.checkpoints.remove(id);
         self.files.forget_thread(id);
         self.transcripts.remove(id);
         self.tasks.remove(id);
@@ -1622,6 +1643,87 @@ impl AppState {
 
     pub fn diffs_mut(&mut self) -> &mut diff::DiffPanelState {
         &mut self.diffs
+    }
+
+    // ---- checkpoints -------------------------------------------------------------------
+
+    /// Where "Edit from here" on this user message would rewind to, if it can: the provider
+    /// rewinds conversations, nothing is running, and the thread kept a checkpoint for it.
+    pub fn revert_point(&self, thread: &ThreadId, message: &ItemId) -> Option<&RevertPoint> {
+        if !self.can_rewind(thread) {
+            return None;
+        }
+        self.checkpoints.get(thread)?.reverts.get(message)
+    }
+
+    /// The thread's provider can rewind its conversation and no turn is running.
+    fn can_rewind(&self, thread: &ThreadId) -> bool {
+        let Some(shell) = self.threads.get(thread) else {
+            return false;
+        };
+        if shell.activity.run_active || shell.has_pending_approval {
+            return false;
+        }
+        self.project(&shell.project_id)
+            .map(|p| self.catalog_of_environment(&p.environment_id))
+            .and_then(|catalog| catalog.instance(&shell.model.instance_id))
+            .is_some_and(|instance| instance.supports_rollback)
+    }
+
+    /// The user chose "Edit from here" on a message: asks what to do with the files.
+    pub fn begin_revert(&mut self, thread: &ThreadId, message: &ItemId) {
+        let Some(point) = self.revert_point(thread, message).cloned() else {
+            return;
+        };
+        let text = match self.transcript(thread).get(message).map(|i| &i.kind) {
+            Some(ItemKind::UserMessage { text, .. }) => text.clone(),
+            _ => return,
+        };
+        let can_restore_files = self
+            .threads
+            .get(thread)
+            .is_some_and(|t| t.worktree_path.is_some());
+        self.pending_revert = Some(PendingRevert {
+            thread_id: thread.clone(),
+            message_id: message.clone(),
+            text,
+            point,
+            can_restore_files,
+        });
+    }
+
+    pub fn pending_revert(&self) -> Option<&PendingRevert> {
+        self.pending_revert.as_ref()
+    }
+
+    pub fn cancel_revert(&mut self) {
+        self.pending_revert = None;
+    }
+
+    /// Confirms the question: the command that rewinds the thread, and the message goes back to
+    /// the composer (after what is already typed there, as in T3).
+    pub fn confirm_revert(&mut self, restore_files: bool) -> Option<Command> {
+        let pending = self.pending_revert.take()?;
+        if restore_files && !pending.files_enabled() {
+            return None;
+        }
+        let current = self
+            .drafts
+            .get(&pending.thread_id)
+            .cloned()
+            .unwrap_or_default();
+        let restored = match (current.is_empty(), pending.text.is_empty()) {
+            (_, true) => current,
+            (true, false) => pending.text.clone(),
+            (false, false) => format!("{current}\n\n{}", pending.text),
+        };
+        self.drafts.insert(pending.thread_id.clone(), restored);
+        Some(Command::RevertToTurn {
+            thread_id: pending.thread_id,
+            checkpoint_id: pending.point.checkpoint_id,
+            scope_id: pending.point.scope_id,
+            restore_files,
+        })
     }
 
     // ---- questions ------------------------------------------------------------------

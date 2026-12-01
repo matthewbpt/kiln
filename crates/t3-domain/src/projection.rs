@@ -257,10 +257,11 @@ pub(crate) fn turn_item_id(item: &TurnItem) -> Option<&str> {
     }
 }
 
-/// Rebuilds the local timeline: every turn item that is not hidden, numbered by position.
+/// Rebuilds the local timeline (`visibleTurnItems`): every turn item that is not hidden
+/// (rolled-back runs, held queued messages, superseded interrupt results), numbered by position.
 /// Rows a fork inherited are not modelled yet, so they are dropped like the server's
 /// `withLocalVisibleTurnItems` does.
-fn refresh_visible_turn_items(projection: &mut ThreadProjection) {
+pub fn refresh_visible_turn_items(projection: &mut ThreadProjection) {
     // Ordered by ordinal, then id, as the client reducer orders them: a queued run's user row
     // gets its ordinal when the run starts, so insertion order alone can disagree.
     let mut visible: Vec<(&TurnItem, &KnownTurnItem)> = projection

@@ -64,6 +64,9 @@ pub struct ProviderInstance {
     /// Why it isn't usable (the server's message), if it said.
     pub note: Option<String>,
     pub models: Vec<ModelEntry>,
+    /// The provider can rewind a conversation (`supportsConversationRollback`), which "edit from
+    /// here" needs.
+    pub supports_rollback: bool,
 }
 
 /// One environment's providers.
@@ -166,6 +169,7 @@ fn instance(v: &Value) -> Option<ProviderInstance> {
             .and_then(Value::as_array)
             .map(|a| a.iter().filter_map(model).collect())
             .unwrap_or_default(),
+        supports_rollback: flag("supportsConversationRollback", false),
         instance_id,
         kind,
         usable,
@@ -191,6 +195,7 @@ impl Catalog {
                     kind,
                     name: kind.label().to_owned(),
                     usable: true,
+                    supports_rollback: false,
                     note: None,
                     models: kind
                         .models()

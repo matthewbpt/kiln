@@ -531,6 +531,28 @@ pub enum ItemKind {
     Error {
         message: String,
     },
+    /// What a turn changed in the workspace (T3's `checkpoint` turn item): the files, and the
+    /// way to open that turn's diff.
+    TurnChanges(TurnChanges),
+}
+
+/// The files one turn changed, from its checkpoint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TurnChanges {
+    /// The turn count the server's diffs address it by (the run's ordinal).
+    pub turn: u64,
+    /// A prefix of the changed files when `total_files` is larger.
+    pub files: Vec<ChangedFile>,
+    pub total_files: u64,
+    pub additions: u64,
+    pub deletions: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChangedFile {
+    pub path: String,
+    pub additions: u64,
+    pub deletions: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]

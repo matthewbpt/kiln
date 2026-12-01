@@ -61,6 +61,7 @@ pub fn caps(turns: TurnCaps) -> Caps {
         provider_session_id: ProviderSessionId::from("provider-session:codex:thread-1"),
         workspace_root: "/work/project-1".to_owned(),
         turns,
+        can_rollback_thread: true,
     }
 }
 
@@ -224,6 +225,7 @@ pub fn effect_types(plan: &Plan) -> Vec<&'static str> {
             Effect::ProviderTurnSteer { .. } => "provider-turn.steer",
             Effect::RuntimeRequestRespond { .. } => "runtime-request.respond",
             Effect::CheckpointCapture { .. } => "checkpoint.capture",
+            Effect::ProviderThreadRollback { .. } => "provider-thread.rollback",
             Effect::ThreadTitleGenerate { .. } => "thread-title.generate",
         })
         .collect()

@@ -4,8 +4,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use t3_protocol::ids::{
-    CheckpointScopeId, CommandId, MessageId, ProviderSessionId, ProviderThreadId, ProviderTurnId,
-    RunId, RuntimeRequestId, ThreadId,
+    CheckpointId, CheckpointScopeId, CommandId, MessageId, ProviderSessionId, ProviderThreadId,
+    ProviderTurnId, RunId, RuntimeRequestId, ThreadId,
 };
 use t3_protocol::orchestration::{ApprovalDecision, ModelSelection};
 
@@ -43,6 +43,15 @@ pub enum Effect {
     #[serde(rename = "checkpoint.capture")]
     CheckpointCapture {
         run_id: RunId,
+        scope_id: CheckpointScopeId,
+    },
+    /// Rewinds the provider's conversation (and the files) to a checkpoint (`checkpoint.rollback`).
+    #[serde(rename = "provider-thread.rollback")]
+    ProviderThreadRollback {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        restore_files: Option<bool>,
+        provider_thread_id: ProviderThreadId,
+        checkpoint_id: CheckpointId,
         scope_id: CheckpointScopeId,
     },
     /// A stub: the worker decides how (or whether) to generate a title.

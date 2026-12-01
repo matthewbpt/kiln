@@ -758,6 +758,7 @@ impl ActiveTurn {
             failure,
             thread_disposition,
             usage: self.usage.take(),
+            native_turn_id: None,
         };
         (terminal, replies)
     }

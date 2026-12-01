@@ -17,8 +17,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 use t3_protocol::ids::{ProjectId, ThreadId};
 use t3_protocol::orchestration::{
-    AppThread, DomainEvent, EventBody, ProjectShell, ProjectedTurnItem, ThreadChange,
-    ThreadProjection, TurnItemVisibility,
+    AppThread, DomainEvent, EventBody, ProjectShell, ThreadChange, ThreadProjection,
 };
 
 use crate::db::Store;
@@ -418,7 +417,24 @@ fn apply_entity(conn: &Connection, thread_id: &str, body: &EventBody) -> Result<
                 params![thread_id, d.provider_session_id.as_str()],
             )?;
         }
-        EventBody::ProviderThreadUpdated(t) => upsert(conn, &PROVIDER_THREADS, thread_id, t)?,
+        EventBody::ProviderThreadUpdated(t) => {
+            upsert(conn, &PROVIDER_THREADS, thread_id, t)?;
+            // The thread's own native conversation becomes its active one (a queued placeholder
+            // only reserves a seat), as the domain reducer does.
+            let placeholder = t.status
+                == t3_protocol::orchestration::ProviderThreadStatus::NotLoaded
+                && t.first_run_ordinal.is_none()
+                && t.native_thread_ref.is_none()
+                && t.provider_session_id.is_none();
+            if t.app_thread_id.as_ref().map(|id| id.as_str()) == Some(thread_id) && !placeholder {
+                conn.execute(
+                    "UPDATE projection_threads
+                     SET payload_json = json_set(payload_json, '$.activeProviderThreadId', ?1)
+                     WHERE thread_id = ?2",
+                    params![t.id.as_str(), thread_id],
+                )?;
+            }
+        }
         EventBody::ProviderTurnUpdated(t) => upsert(conn, &TURNS, thread_id, t)?,
         EventBody::RuntimeRequestUpdated(r) => upsert(conn, &REQUESTS, thread_id, r)?,
         EventBody::MessageUpdated(m) => upsert(conn, &MESSAGES, thread_id, m)?,
@@ -517,21 +533,7 @@ pub(crate) fn load_projection(
         return Ok(None);
     };
     let turn_items: Vec<t3_protocol::orchestration::TurnItem> = load_all(conn, &ITEMS, thread_id)?;
-    let visible_turn_items = turn_items
-        .iter()
-        .enumerate()
-        .filter_map(|(position, item)| {
-            let id = text(&serde_json::to_value(item).ok()?, Some("id"))?;
-            Some(ProjectedTurnItem {
-                position: position as u64,
-                visibility: TurnItemVisibility::Local,
-                source_thread_id: ThreadId::new(thread_id),
-                source_item_id: id.into(),
-                item: item.clone(),
-            })
-        })
-        .collect();
-    Ok(Some(ThreadProjection {
+    let mut projection = ThreadProjection {
         thread: serde_json::from_str(&thread_json)
             .map_err(|e| StoreError::Corrupt(format!("thread {thread_id} does not decode: {e}")))?,
         runs: load_all(conn, &RUNS, thread_id)?,
@@ -549,11 +551,14 @@ pub(crate) fn load_projection(
         checkpoints: load_all(conn, &CHECKPOINTS, thread_id)?,
         context_handoffs: load_all(conn, &HANDOFFS, thread_id)?,
         context_transfers: load_all(conn, &TRANSFERS, thread_id)?,
-        visible_turn_items,
+        visible_turn_items: Vec::new(),
         updated_at: updated_at
             .parse()
             .map_err(|e| StoreError::Corrupt(format!("thread {thread_id} updatedAt: {e}")))?,
-    }))
+    };
+    // Same rule as the live reducer, so a rewound thread reads back as it was published.
+    t3_domain::refresh_visible_turn_items(&mut projection);
+    Ok(Some(projection))
 }
 
 pub(crate) fn project_shells(conn: &Connection) -> Result<Vec<ProjectShell>> {

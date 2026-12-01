@@ -347,6 +347,11 @@ pub struct TurnTerminal {
     /// The provider's raw usage report for the turn, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<Value>,
+    /// Where the provider's conversation stood when the turn ended, for providers that can
+    /// resume at a point (Claude: the last assistant message's uuid). A checkpoint rollback
+    /// rewinds the conversation to the cursor of the turn it targets.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_turn_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

@@ -1047,6 +1047,68 @@ order: project override, then environment setting, then `t3.json`, then the buil
   The checkpoint a tracked repository restores to is `repositoryRewindCheckpoint`
   (`orchestrationV2.ts:1659`).
 
+### 5.3a Checkpoints and revert as implemented (F4)
+
+Checked against a real T3 server (`crates/t3-server/tests/checkpoints_oracle.rs`, ignored; frames
+in `fixtures/ws/oracle/checkpoints.json`). Screenshots: `img/checkpoints-*.png`.
+
+**What the real server does** (and we now match):
+
+- **Ids:** checkpoint id is `checkpoint:scope:<scope>:name:<ordinalWithinScope>` (`name:0`, `name:1`,
+  not `ordinal-1`).
+- **Baseline checkpoint:** before a run, if no *ready* checkpoint stands at ordinal `n-1`, a
+  `checkpoint.captured` records one: `runId: null`, `appRunOrdinal: null`, `parentCheckpointId: null`,
+  `files: []`, `nodeId` = the run's root node. The first run's is ordinal 0 (the thread start); after a
+  rollback the run's baseline replaces the stale record at ordinal `n-1` (same id). Later runs reuse
+  the previous run's own checkpoint as baseline. A folder that is not a repository records `missing`.
+- **Turn counts are run ordinals** (`appRunOrdinal == run.ordinal`), so after a rewind they have gaps
+  (turns 1, 3). `getTurnDiff(from,to)` uses the ready checkpoint at `ordinalWithinScope == to-1` as the
+  baseline when `from == to-1`, else the ready checkpoint whose `appRunOrdinal == from`; `from == 0` uses
+  ref ordinal 0. `ignoreWhitespace` defaults to **true**. Only `completed` runs with a `ready` or
+  `missing` checkpoint count; `missing` gives an empty patch.
+- **Diff errors** are `{_tag: "OrchestrationGetTurnDiffError" | "OrchestrationGetFullThreadDiffError",
+  message: "Failed to load turn diff" | "Failed to load full thread diff", cause: {name, message}}`;
+  `cause.name` is `CheckpointTurnRangeUnavailableError` (`... Turn diff range exceeds current turn
+  count: requested 9, current 2.`) or `CheckpointRefUnavailableError` (`... Checkpoint ref is
+  unavailable for turn 2.`). `from == to` is an empty diff.
+- **`checkpoint.rollback`** emits `thread.metadata-updated` (`rollbackRequestId`, `rollbackFailure:
+  null`, `rollbackUnrestored: null`) then `checkpoint.rollback-requested`. Dispatch errors are
+  `OrchestrationV2DispatchCommandError {commandId, commandType, message, detail, cause}` with
+  `Checkpoint <id> was not found.` and, for a thread without a worktree of its own and
+  `restoreFiles != false`, `File restore requires an isolated worktree. This workspace may contain
+  changes from another thread or a side chat. ...`. Once the effect lands: `provider-thread.updated`
+  (`lastRunOrdinal` = target, `null` at 0; Claude's `nativeConversationHeadRef` = the kept turn's last
+  assistant uuid, weak), later checkpoints `status: "stale"`, later runs and their root nodes
+  `rolled_back`. Rolled-back runs' items leave `visibleTurnItems`. The next run gets the next ordinal.
+- **"Edit from here" (web):** each user message of a settled run offers a rewind to the checkpoint of
+  the previous *visible* run (the thread-start baseline for the first). The confirmation has *Revert
+  files too* (needs a ready checkpoint and a worktree), *Revert and keep changes* and *Cancel*; the
+  message goes back to the composer. Hidden while a turn runs or the provider has
+  `supportsConversationRollback: false`.
+
+**What we do differently / not yet:**
+
+- Claude is the only provider that advertises `canRollbackThread`: its rollback is `--resume <id>
+  --resume-session-at <uuid>`, where the uuid is the last main-thread `assistant` frame's `uuid` of the
+  kept turn (recorded as the provider turn's `nativeTurnRef`, and on every turn end as the thread's
+  head). Verified with the real CLI (`live_claude.rs`). Turns recorded before this change have no
+  cursor and cannot be rewound to. Codex and ACP/Antigravity report `false` (T3's ACP replays the kept
+  history into a fresh session; we have no handoff yet).
+- File restore uses `t3_git::checkpoint::restore_checkpoint` (`git restore --source` + `git clean -fd`)
+  only in a worktree the thread owns (`thread.worktreePath` equals the scope's `cwd`). We do not check
+  other live threads sharing that worktree, tracked repositories (`rollbackUnrestored`), task folders
+  or the per-thread workspace lease.
+- Failures set `rollbackFailure {requestId, message}` immediately (no retries) with T3's generic
+  message for git errors.
+- Diffs are not truncated at `CHECKPOINT_DIFF_MAX_OUTPUT_BYTES` and git-imported files are not filtered.
+- The store derives `visibleTurnItems` with the domain's rule (`t3_domain::refresh_visible_turn_items`),
+  and updates `thread.activeProviderThreadId` when a provider thread appears.
+
+**Client (`t3-app`):** `client::map::checkpoints` derives the turns with diffs and each user message's
+rewind point; `ItemKind::TurnChanges` is the transcript card for a `checkpoint` turn item (files,
+`+/-`, *View diff* opens the Changes panel on that turn); the diff panel's scope menu lists the
+turns that exist. `Command::RevertToTurn` is `checkpoint.rollback`.
+
 ---
 
 ## 6. Server-owned project scripts, settings and keybindings
