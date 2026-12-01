@@ -91,6 +91,12 @@ fn applied(target: u64, h: &Harness) -> ProviderInput {
         .expect("a provider thread")
         .clone();
     ProviderInput::RollbackApplied(RollbackApplied {
+        request_id: h
+            .projection()
+            .thread
+            .rollback_request_id
+            .clone()
+            .expect("a rollback was requested"),
         scope_id: scope(),
         target_ordinal: target,
         provider_thread,
@@ -358,4 +364,17 @@ fn the_turn_cursor_becomes_the_provider_threads_head() {
         turn.native_turn_ref.as_ref().unwrap().native_id.as_deref(),
         Some("assistant-uuid-9")
     );
+}
+
+#[test]
+fn a_rewind_that_is_no_longer_the_current_request_changes_nothing() {
+    let mut h = thread_with_turns(2);
+    with_worktree(&mut h);
+    h.dispatch(rollback("rb-1", 1, Some(false))).unwrap();
+    let mut input = applied(1, &h);
+    if let ProviderInput::RollbackApplied(applied) = &mut input {
+        applied.request_id = "rb-0".into();
+    }
+    assert!(matches!(h.ingest(input), Err(Rejection::Invalid(_))));
+    assert_eq!(h.run_status(2), RunStatus::Completed);
 }

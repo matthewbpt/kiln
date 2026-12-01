@@ -636,6 +636,14 @@ impl Orchestrator {
                 )
             })
             .filter(|c| c.app_run_ordinal.is_some())
+            // A tracked repository's checkpoints follow the thread's, they are not turns.
+            .filter(|c| {
+                projection
+                    .checkpoint_scopes
+                    .iter()
+                    .find(|s| s.id == c.scope_id)
+                    .is_none_or(|s| s.repository_path.is_none())
+            })
             .filter(|c| c.run_id.as_ref().is_some_and(|id| completed.contains(id)))
             .collect();
         let max = turn_checkpoints

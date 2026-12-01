@@ -1585,10 +1585,18 @@ pub fn diff_error(error: &t3_client::environment::MutationError) -> String {
 /// The turns of a thread that have a diff: those with a ready checkpoint in the thread's own
 /// scope. Turn counts are run ordinals, so a rewound-and-continued thread skips some.
 pub fn turns(projection: &wire::ThreadProjection) -> Vec<u64> {
+    // Only a completed run's checkpoint is a turn the server will diff (`getTurnDiff`).
+    let completed = |run: &Option<wire_ids::RunId>| {
+        projection
+            .runs
+            .iter()
+            .any(|r| Some(&r.id) == run.as_ref() && r.status == wire::RunStatus::Completed)
+    };
     let mut turns: Vec<u64> = projection
         .checkpoints
         .iter()
         .filter(|c| c.status == wire::CheckpointStatus::Ready)
+        .filter(|c| completed(&c.run_id))
         .filter(|c| is_thread_scope(projection, &c.scope_id))
         .filter_map(|c| c.app_run_ordinal)
         .collect();
@@ -1710,3 +1718,13 @@ pub fn runtime_mode_update(command: &Command, facts: &ThreadFacts) -> Option<wir
 
 #[cfg(test)]
 mod tests;
+
+/// The server's message for a rewind that failed (`thread.rollbackFailure`), if the thread's
+/// current rollback request has one.
+pub fn rollback_failure(projection: &wire::ThreadProjection) -> Option<String> {
+    let failure = projection.thread.rollback_failure.as_ref()?.as_ref()?;
+    let request = projection.thread.rollback_request_id.as_ref()?;
+    (failure.get("requestId")?.as_str()? == request.as_str())
+        .then(|| failure.get("message")?.as_str().map(str::to_owned))
+        .flatten()
+}

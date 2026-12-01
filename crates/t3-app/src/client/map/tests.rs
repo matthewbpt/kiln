@@ -924,6 +924,34 @@ fn a_turns_checkpoint_item_becomes_its_changed_files() {
 }
 
 #[test]
+fn a_failed_rewind_is_reported_only_for_the_current_request() {
+    let mut value = serde_json::to_value(oracle("afterTurn2")).unwrap();
+    assert_eq!(
+        rollback_failure(&serde_json::from_value(value.clone()).unwrap()),
+        None
+    );
+    value["thread"]["rollbackRequestId"] = json!("rb-1");
+    value["thread"]["rollbackFailure"] = json!({"requestId": "rb-1", "message": "No snapshot."});
+    assert_eq!(
+        rollback_failure(&serde_json::from_value(value.clone()).unwrap()).as_deref(),
+        Some("No snapshot.")
+    );
+    // A failure of an older request is not this one's.
+    value["thread"]["rollbackRequestId"] = json!("rb-2");
+    assert_eq!(
+        rollback_failure(&serde_json::from_value(value).unwrap()),
+        None
+    );
+}
+
+#[test]
+fn only_completed_runs_have_a_turn_diff() {
+    let mut value = serde_json::to_value(oracle("afterTurn2")).unwrap();
+    value["runs"][1]["status"] = json!("interrupted");
+    assert_eq!(turns(&serde_json::from_value(value).unwrap()), [1]);
+}
+
+#[test]
 fn reverting_dispatches_checkpoint_rollback_with_the_files_choice() {
     let command = Command::RevertToTurn {
         thread_id: ThreadId::new("t1"),

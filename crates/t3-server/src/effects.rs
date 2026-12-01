@@ -273,6 +273,7 @@ impl EffectHandler for OrchestratorEffects {
             } => {
                 self.rollback(
                     thread_id,
+                    record.command_id.clone(),
                     &provider_thread_id,
                     &checkpoint_id,
                     &scope_id,
@@ -796,7 +797,11 @@ impl OrchestratorEffects {
                 && c.status == CheckpointStatus::Ready
         });
         let cwd = PathBuf::from(&scope.cwd);
-        // The ref is retaken every run (`update-ref` over the previous one), as before.
+        // Never over a checkpoint that exists: ref `n-1` is the previous run's own snapshot, and
+        // what changed between the turns belongs to the next turn's diff, as in T3.
+        if already {
+            return;
+        }
         let capture = t3_git::checkpoint::capture_checkpoint(&cwd, &reference);
         let captured = match tokio::time::timeout(Duration::from_secs(10), capture).await {
             Ok(Ok(_)) => true,
@@ -809,7 +814,7 @@ impl OrchestratorEffects {
                 false
             }
         };
-        let (Some(node_id), false) = (run.root_node_id.clone(), already) else {
+        let Some(node_id) = run.root_node_id.clone() else {
             return;
         };
         let baseline = Checkpoint {
@@ -965,6 +970,7 @@ impl OrchestratorEffects {
     async fn rollback(
         &self,
         thread_id: &ThreadId,
+        command_id: Option<t3_protocol::ids::CommandId>,
         provider_thread_id: &t3_protocol::ids::ProviderThreadId,
         checkpoint_id: &t3_protocol::ids::CheckpointId,
         scope_id: &t3_protocol::ids::CheckpointScopeId,
@@ -977,11 +983,25 @@ impl OrchestratorEffects {
         if projection.thread.deleted_at.is_some() {
             return Ok(());
         }
-        let Some(request_id) = projection.thread.rollback_request_id.clone() else {
+        // The request this effect belongs to; a newer one has superseded it otherwise.
+        let Some(request_id) = command_id else {
             return Ok(());
         };
+        if projection.thread.rollback_request_id.as_ref() != Some(&request_id) {
+            return Ok(());
+        }
+        // The provider cannot rewind under a turn started since the request.
+        if projection.runs.iter().any(|run| {
+            matches!(
+                run.status,
+                RunStatus::Starting | RunStatus::Running | RunStatus::Waiting
+            )
+        }) {
+            return Err("A turn is running; the rollback waits for it.".into());
+        }
         match self
             .try_rollback(
+                &request_id,
                 &projection,
                 provider_thread_id,
                 checkpoint_id,
@@ -1015,6 +1035,7 @@ impl OrchestratorEffects {
 
     async fn try_rollback(
         &self,
+        request_id: &t3_protocol::ids::CommandId,
         projection: &t3_protocol::orchestration::ThreadProjection,
         provider_thread_id: &t3_protocol::ids::ProviderThreadId,
         checkpoint_id: &t3_protocol::ids::CheckpointId,
@@ -1143,6 +1164,7 @@ impl OrchestratorEffects {
             live.close().await;
         }
         Ok(t3_domain::RollbackApplied {
+            request_id: request_id.clone(),
             scope_id: scope_id.clone(),
             target_ordinal: target,
             provider_thread: rewound,

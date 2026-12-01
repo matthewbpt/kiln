@@ -72,6 +72,9 @@ pub enum ProviderInput {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RollbackApplied {
+    /// The rollback command this answers; a rollback that is no longer the thread's current
+    /// one (a newer request replaced it) changes nothing.
+    pub request_id: CommandId,
     pub scope_id: CheckpointScopeId,
     /// The checkpoint's `appRunOrdinal` (0: before the first run).
     pub target_ordinal: u64,
@@ -654,6 +657,12 @@ fn checkpoint_captured(
 /// The rewind landed: later runs are rolled back, the checkpoints they made go stale, and the
 /// provider thread points at the kept history (`CheckpointRollbackService.execute`).
 fn rollback_applied(ctx: &mut Ctx, applied: &RollbackApplied) -> Result<(), Rejection> {
+    if ctx.projection.thread.rollback_request_id.as_ref() != Some(&applied.request_id) {
+        return Err(Rejection::Invalid(format!(
+            "Rollback {} is no longer the thread's current rollback.",
+            applied.request_id
+        )));
+    }
     let now = ctx.now;
     let target = applied.target_ordinal;
     let mut provider_thread = applied.provider_thread.clone();

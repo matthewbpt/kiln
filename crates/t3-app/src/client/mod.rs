@@ -486,6 +486,8 @@ async fn mirror_thread(shared: Arc<Shared>, thread_id: ThreadId, subscription: T
     let mut changes = state.subscribe();
     let mut prev: Option<Vec<TranscriptItem>> = None;
     let mut checkpoints: Option<ThreadCheckpoints> = None;
+    // A failure that was already there when the thread opened is old news.
+    let mut told_failure: Option<Option<String>> = None;
     let mut tasks: Option<Vec<Task>> = None;
     loop {
         let next_checkpoints = state.read().projection.as_ref().map(map::checkpoints);
@@ -497,6 +499,22 @@ async fn mirror_thread(shared: Arc<Shared>, thread_id: ThreadId, subscription: T
                 thread_id: thread_id.clone(),
                 checkpoints: next,
             });
+        }
+        // A rewind the server could not do: the message stays in the composer, so say why.
+        let failure = state
+            .read()
+            .projection
+            .as_ref()
+            .and_then(map::rollback_failure);
+        if let (Some(known), Some(message)) = (&told_failure, &failure)
+            && &failure != known
+        {
+            shared.broadcast(Update::ActionFailed {
+                message: format!("Failed to rewind thread: {message}"),
+            });
+        }
+        if state.read().projection.is_some() {
+            told_failure = Some(failure);
         }
         let next_tasks = state.read().projection.as_ref().map(map::tasks);
         if let Some(next_tasks) = next_tasks
