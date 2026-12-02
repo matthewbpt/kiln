@@ -36,7 +36,7 @@ pub(super) struct ThreadSearch {
 }
 
 /// A message row of the palette.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MessageRow {
     pub thread_id: ThreadId,
     pub title: String,
