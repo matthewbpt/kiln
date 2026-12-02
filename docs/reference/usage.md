@@ -32,7 +32,7 @@ Wire frames from a real server: `fixtures/ws/oracle/usage.json` (captured by
   (`provider-turn.updated`); the turn keeps it when it completes.
 - Client (`t3-app/src/client/usage.rs`, port of `deriveLatestContextWindowSnapshot`): newest
   `updatedAt` among the active provider thread's turns (ties to the later), else the provider
-  thread's `contextUsage`. **Deferred**: compaction items and the fork transfer fallback.
+  thread's `contextUsage`. Compaction items: Claude's `status: compacting` / `compact_boundary` become a `compaction` turn item and the fill drops to `compact_metadata.post_tokens` (DOG1). **Deferred**: the fork transfer fallback.
 
 ## 3. Allowance windows (`usageLimits`)
 
