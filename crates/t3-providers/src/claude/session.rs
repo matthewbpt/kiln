@@ -219,6 +219,8 @@ struct WakeBuffer {
 }
 
 const INITIALIZE_ID: &str = "t3r_initialize";
+/// How many frames that start no wake are held between turns.
+const MAX_IDLE_FRAMES: usize = 10_000;
 
 impl Actor {
     async fn run(mut self, mut commands: mpsc::Receiver<Command>, initialize: Value) {
@@ -517,6 +519,11 @@ impl Actor {
             && (matches!(kind, "stream_event" | "assistant" | "user" | "result")
                 || frame["subtype"] == "init");
         let wake = self.wake.get_or_insert_with(WakeBuffer::default);
+        // A background subagent can stream for a long time with no wake: keep only its latest
+        // frames until one begins.
+        if !wake.requested && wake.frames.len() >= MAX_IDLE_FRAMES {
+            wake.frames.drain(..MAX_IDLE_FRAMES / 2);
+        }
         wake.frames.push(frame);
         if !starts || wake.requested {
             return;

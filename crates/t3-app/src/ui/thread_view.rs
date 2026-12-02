@@ -433,9 +433,12 @@ impl Workspace {
                     .gap_1()
                     .child(
                         TextView::markdown(element_id, source)
-                            .image_source(move |uri| match images.get(uri.as_ref()) {
-                                Some(image) => ImageSource::Image(image.clone()),
-                                None => uri.clone().into(),
+                            // Only with images of its own: the default also decodes `data:` URLs.
+                            .when(!images.is_empty(), |view| {
+                                view.image_source(move |uri| match images.get(uri.as_ref()) {
+                                    Some(image) => ImageSource::Image(image.clone()),
+                                    None => uri.clone().into(),
+                                })
                             })
                             .selectable(true)
                             .on_link_click(move |href, _, window, cx| {
