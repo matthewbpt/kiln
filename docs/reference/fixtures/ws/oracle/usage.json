@@ -1,0 +1,133 @@
+{
+ "_note": "Captured from a real T3 server (usage_oracle.rs). Host, paths and token counts are replaced with synthetic values; keys, nesting and error frames are as received.",
+ "providerWithoutLimits": {
+  "driver": "claudeAgent",
+  "usageLimits": null,
+  "enabled": true,
+  "auth": {
+   "status": "unknown"
+  }
+ },
+ "providerUnsupported": {
+  "driver": "opencode",
+  "usageLimits": {
+   "checkedAt": "2026-12-02T07:39:32.029Z",
+   "windows": [],
+   "unavailable": {
+    "reason": "unsupported"
+   }
+  }
+ },
+ "summary": {
+  "Ok": {
+   "contractVersion": 6,
+   "readAt": "2026-12-02T07:39:34.338Z",
+   "timeZone": "UTC",
+   "sinceDay": "2026-11-25",
+   "untilDay": "2026-12-02",
+   "buckets": [
+    {
+     "day": "2026-12-01",
+     "provider": "claude",
+     "model": "claude-sonnet-5-5",
+     "sourcePath": "/home/user/.claude/projects",
+     "totals": {
+      "uncachedInputTokens": 4070,
+      "cachedInputTokens": 555558222,
+      "cacheCreationTokens": 9355733,
+      "outputTokens": 1751339,
+      "reasoningTokens": 0
+     },
+     "costUsd": 108.553444,
+     "cacheSavingsUsd": 1055.560621,
+     "categoryCostUsd": {
+      "input": 0.00814,
+      "cacheRead": 55.555822,
+      "cacheWrite": 35.476093,
+      "output": 17.51339
+     },
+     "costSource": "modelPriced",
+     "records": 1997,
+     "unpricedRecords": 0,
+     "unpricedTokens": 0,
+     "sessions": 16
+    }
+   ],
+   "sources": [
+    {
+     "fingerprint": {
+      "hostId": "host.local",
+      "provider": "claude",
+      "resolvedHomePath": "/home/user/.claude/projects",
+      "volumeId": "16777232:68446991"
+     },
+     "status": "ok",
+     "scannedFiles": 143,
+     "skippedFiles": 0,
+     "malformedRecords": 0,
+     "distinctSessions": 78,
+     "message": null
+    },
+    {
+     "fingerprint": {
+      "hostId": "host.local",
+      "provider": "codex",
+      "resolvedHomePath": "/home/user/.codex/sessions",
+      "volumeId": ""
+     },
+     "status": "missing",
+     "scannedFiles": 0,
+     "skippedFiles": 0,
+     "malformedRecords": 0,
+     "distinctSessions": 0,
+     "message": "No transcript directory on this environment."
+    }
+   ],
+   "pricing": {
+    "status": "fresh",
+    "source": "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json",
+    "fetchedAt": "2026-12-02T07:39:33.512Z",
+    "knownModels": 6387
+   },
+   "scanDurationMs": 830
+  }
+ },
+ "hourlyWithoutInstants": {
+  "Err": {
+   "_tag": "Failure",
+   "cause": [
+    {
+     "_tag": "Fail",
+     "error": {
+      "_tag": "UsageReadError",
+      "reason": "invalidWindow",
+      "detail": "Hourly usage requires valid sinceTime and untilTime instants"
+     }
+    }
+   ]
+  }
+ },
+ "invalidWindow": {
+  "Err": {
+   "_tag": "Failure",
+   "cause": [
+    {
+     "_tag": "Fail",
+     "error": {
+      "_tag": "UsageReadError",
+      "reason": "invalidWindow",
+      "detail": "sinceDay '2026-12-03' is after untilDay '2026-12-02'"
+     }
+    }
+   ]
+  }
+ },
+ "refreshRates": {
+  "Ok": {
+   "status": "fresh",
+   "source": "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json",
+   "fetchedAt": "2026-12-02T07:39:33.512Z",
+   "knownModels": 6387
+  }
+ }
+}

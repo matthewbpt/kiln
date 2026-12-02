@@ -194,8 +194,7 @@ impl EventMapper {
                     },
                 }]
             }
-            ProviderEvent::SteerUpdated { .. }
-            | ProviderEvent::UsageLimitsUpdated { .. } => vec![],
+            ProviderEvent::SteerUpdated { .. } | ProviderEvent::UsageLimitsUpdated { .. } => vec![],
         }
     }
 

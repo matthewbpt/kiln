@@ -75,8 +75,10 @@ async fn simple_turn_streams_the_reply_and_completes() {
     // `thread/tokenUsage/updated` reports how full the context window is, as it happens.
     assert_eq!(
         token_usages(&seen),
-        [json!({"usedTokens": 22_737, "maxTokens": 258_400, "inputTokens": 22_730,
-                "cachedInputTokens": 6912, "outputTokens": 7, "reasoningOutputTokens": 0})]
+        [
+            json!({"usedTokens": 22_737, "maxTokens": 258_400, "inputTokens": 22_730,
+                "cachedInputTokens": 6912, "outputTokens": 7, "reasoningOutputTokens": 0})
+        ]
     );
 
     // The handshake, per-thread config and first turn, as T3 sends them.

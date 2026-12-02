@@ -20,10 +20,14 @@ fn count(value: &Value) -> Option<u64> {
 
 /// The context a request ran with: input including cache reads and writes.
 fn input_tokens(sample: &Value) -> u64 {
-    ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"]
-        .iter()
-        .map(|key| count(&sample[key]).unwrap_or(0))
-        .sum()
+    [
+        "input_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+    ]
+    .iter()
+    .map(|key| count(&sample[key]).unwrap_or(0))
+    .sum()
 }
 
 /// How long the prompt cache lives: the 1-hour tier when any 1-hour write happened, else 5 minutes.
@@ -92,7 +96,12 @@ pub fn rate_limit_windows(info: &Value) -> Vec<UsageWindow> {
         return Vec::new();
     };
     let (id, kind, label, minutes) = match info["rateLimitType"].as_str() {
-        Some("five_hour") => ("five_hour", UsageWindowKind::Session, "Session", SESSION_MINS),
+        Some("five_hour") => (
+            "five_hour",
+            UsageWindowKind::Session,
+            "Session",
+            SESSION_MINS,
+        ),
         Some("seven_day") => ("seven_day", UsageWindowKind::Weekly, "Weekly", WEEK_MINS),
         _ => return Vec::new(),
     };
@@ -101,7 +110,10 @@ pub fn rate_limit_windows(info: &Value) -> Vec<UsageWindow> {
         kind,
         label: label.into(),
         used_percent: (utilization * 100.0).clamp(0.0, 100.0),
-        resets_at_epoch_secs: info["resetsAt"].as_f64().filter(|t| *t > 0.0).map(|t| t as i64),
+        resets_at_epoch_secs: info["resetsAt"]
+            .as_f64()
+            .filter(|t| *t > 0.0)
+            .map(|t| t as i64),
         window_duration_mins: Some(minutes),
     }]
 }
@@ -125,7 +137,9 @@ fn percent(used: &Value, limit: &Value) -> Option<f64> {
 fn spend_percent(rate_limits: &Value) -> Option<f64> {
     let spend = &rate_limits["spend"];
     let (used, limit) = (&spend["used"], &spend["limit"]);
-    let same_scale = used["currency"].as_str().is_some_and(|c| !c.trim().is_empty())
+    let same_scale = used["currency"]
+        .as_str()
+        .is_some_and(|c| !c.trim().is_empty())
         && used["currency"].as_str().map(str::trim) == limit["currency"].as_str().map(str::trim)
         && used["exponent"] == limit["exponent"];
     if spend["enabled"] == true
@@ -174,7 +188,12 @@ pub fn usage_response(response: &Value) -> UsageProbe {
     }
     let mut windows = Vec::new();
     for (id, kind, label, minutes) in [
-        ("five_hour", UsageWindowKind::Session, "Session", SESSION_MINS),
+        (
+            "five_hour",
+            UsageWindowKind::Session,
+            "Session",
+            SESSION_MINS,
+        ),
         ("seven_day", UsageWindowKind::Weekly, "Weekly", WEEK_MINS),
     ] {
         let window = &rate_limits[id];
@@ -243,20 +262,33 @@ mod tests {
     fn a_usage_answer_becomes_session_and_weekly_windows() {
         // The shape the CLI answers `get_usage` with (captured from a real `claude`).
         let probe = usage_response(&json!({
-            "subscription_type": "pro", "rate_limits_available": true,
-            "rate_limits": {
-                "five_hour": {"utilization": 71, "resets_at": "2026-12-02T12:00:00.802050+00:00"},
-                "seven_day": {"utilization": 10, "resets_at": "2026-12-09T07:00:00.802068+00:00"},
-                "seven_day_opus": null,
-                "extra_usage": {"is_enabled": false, "monthly_limit": null},
-                "spend": {"used": {"amount_minor": 0, "currency": "USD", "exponent": 2},
-                          "limit": null, "enabled": false}
-            }}));
-        let UsageProbe::Windows { windows, zero_spend_cap } = probe else { panic!("{probe:?}") };
+        "subscription_type": "pro", "rate_limits_available": true,
+        "rate_limits": {
+            "five_hour": {"utilization": 71, "resets_at": "2026-12-02T12:00:00.802050+00:00"},
+            "seven_day": {"utilization": 10, "resets_at": "2026-12-09T07:00:00.802068+00:00"},
+            "seven_day_opus": null,
+            "extra_usage": {"is_enabled": false, "monthly_limit": null},
+            "spend": {"used": {"amount_minor": 0, "currency": "USD", "exponent": 2},
+                      "limit": null, "enabled": false}
+        }}));
+        let UsageProbe::Windows {
+            windows,
+            zero_spend_cap,
+        } = probe
+        else {
+            panic!("{probe:?}")
+        };
         assert!(!zero_spend_cap);
         let summary: Vec<_> = windows
             .iter()
-            .map(|w| (w.id.as_str(), w.used_percent, w.resets_at_epoch_secs, w.window_duration_mins))
+            .map(|w| {
+                (
+                    w.id.as_str(),
+                    w.used_percent,
+                    w.resets_at_epoch_secs,
+                    w.window_duration_mins,
+                )
+            })
             .collect();
         assert_eq!(
             summary,
@@ -270,19 +302,28 @@ mod tests {
     #[test]
     fn model_scoped_weekly_limits_and_the_spend_budget_add_windows() {
         let probe = usage_response(&json!({
-            "rate_limits_available": true,
-            "rate_limits": {
-                "five_hour": {"utilization": 5},
-                "model_scoped": [{"display_name": "Fable 5", "utilization": 33.5,
-                                  "resets_at": "2026-12-09T00:00:00+00:00"}],
-                "spend": {"enabled": true,
-                          "used": {"amount_minor": 2500, "currency": "USD", "exponent": 2},
-                          "limit": {"amount_minor": 10000, "currency": "USD", "exponent": 2}},
-                "extra_usage": {"is_enabled": true, "monthly_limit": 0}
-            }}));
-        let UsageProbe::Windows { windows, zero_spend_cap } = probe else { panic!("{probe:?}") };
+        "rate_limits_available": true,
+        "rate_limits": {
+            "five_hour": {"utilization": 5},
+            "model_scoped": [{"display_name": "Fable 5", "utilization": 33.5,
+                              "resets_at": "2026-12-09T00:00:00+00:00"}],
+            "spend": {"enabled": true,
+                      "used": {"amount_minor": 2500, "currency": "USD", "exponent": 2},
+                      "limit": {"amount_minor": 10000, "currency": "USD", "exponent": 2}},
+            "extra_usage": {"is_enabled": true, "monthly_limit": 0}
+        }}));
+        let UsageProbe::Windows {
+            windows,
+            zero_spend_cap,
+        } = probe
+        else {
+            panic!("{probe:?}")
+        };
         assert!(zero_spend_cap);
-        let ids: Vec<_> = windows.iter().map(|w| (w.id.as_str(), w.label.as_str())).collect();
+        let ids: Vec<_> = windows
+            .iter()
+            .map(|w| (w.id.as_str(), w.label.as_str()))
+            .collect();
         assert_eq!(
             ids,
             [
@@ -298,11 +339,17 @@ mod tests {
     fn an_account_without_windows_is_unsupported() {
         assert_eq!(
             usage_response(&json!({"rate_limits_available": false})),
-            UsageProbe::Unavailable { reason: UsageUnavailableReason::Unsupported, message: None }
+            UsageProbe::Unavailable {
+                reason: UsageUnavailableReason::Unsupported,
+                message: None
+            }
         );
         assert_eq!(
             usage_response(&json!({"rate_limits_available": true})),
-            UsageProbe::Unavailable { reason: UsageUnavailableReason::ProbeFailed, message: None }
+            UsageProbe::Unavailable {
+                reason: UsageUnavailableReason::ProbeFailed,
+                message: None
+            }
         );
     }
 
@@ -365,9 +412,7 @@ mod tests {
         assert!((session[0].used_percent - 42.0).abs() < 1e-9);
         assert_eq!(session[0].resets_at_epoch_secs, Some(1_790_000_000));
         assert_eq!(session[0].window_duration_mins, Some(300));
-        let weekly = rate_limit_windows(
-            &json!({"rateLimitType": "seven_day", "utilization": 1.7}),
-        );
+        let weekly = rate_limit_windows(&json!({"rateLimitType": "seven_day", "utilization": 1.7}));
         assert_eq!(weekly[0].used_percent, 100.0);
         assert_eq!(weekly[0].window_duration_mins, Some(10_080));
     }

@@ -362,6 +362,8 @@ pub struct ThreadActivity {
     pub monitor_holds_wake: bool,
     /// The failure is a provider usage limit.
     pub usage_limited: bool,
+    /// When the provider says the limit lifts (`usageLimitResetAt`).
+    pub usage_limit_reset_at: Option<DateTime<Utc>>,
 }
 
 /// A request the agent is waiting on.

@@ -288,6 +288,15 @@ impl Backend for DemoBackend {
             thread_id: ThreadId::new("t-sidebar"),
             tasks: demo_tasks(),
         });
+        let _ = tx.try_send(Update::ContextLoaded {
+            thread_id: ThreadId::new("t-sidebar"),
+            context: Some(crate::model::usage::ContextWindow {
+                used_tokens: 118_400,
+                max_tokens: Some(200_000),
+                auto_compact_threshold: Some(167_000),
+                updated_at: Some(Utc::now()),
+            }),
+        });
         inner.subscribers.push(tx);
         rx
     }
@@ -1870,7 +1879,23 @@ fn demo_catalog() -> Catalog {
             "instanceId": "claudeAgent", "driver": "claudeAgent", "displayName": "Claude",
             "enabled": true, "installed": true, "status": "ready",
             "supportsConversationRollback": true,
+            "usageLimits": {
+                "checkedAt": (Utc::now() - chrono::Duration::minutes(2)).to_rfc3339(),
+                "windows": [
+                    {"id": "five_hour", "kind": "session", "label": "Session", "usedPercent": 71.0,
+                     "resetsAt": (Utc::now() + chrono::Duration::minutes(143)).to_rfc3339(),
+                     "windowDurationMins": 300},
+                    {"id": "seven_day", "kind": "weekly", "label": "Weekly", "usedPercent": 10.0,
+                     "resetsAt": (Utc::now() + chrono::Duration::days(6)).to_rfc3339(),
+                     "windowDurationMins": 10_080},
+                    {"id": "seven_day_fable_5", "kind": "weekly", "label": "Weekly · Fable 5",
+                     "usedPercent": 92.0,
+                     "resetsAt": (Utc::now() + chrono::Duration::days(3)).to_rfc3339(),
+                     "windowDurationMins": 10_080}
+                ]
+            },
             "slashCommands": [
+                {"name": "usage-limits", "description": "Show this provider's usage limits"},
                 {"name": "compact", "description": "Summarize the conversation and reduce context usage"},
                 {"name": "context", "description": "Show what is using the context window"},
                 {"name": "cost", "description": "Show token usage and cost for this session"},

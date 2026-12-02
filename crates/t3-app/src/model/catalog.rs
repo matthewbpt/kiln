@@ -54,7 +54,7 @@ pub struct ModelEntry {
     pub options: Vec<OptionDescriptor>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ProviderInstance {
     pub instance_id: String,
     pub kind: ProviderKind,
@@ -71,6 +71,8 @@ pub struct ProviderInstance {
     /// The provider can rewind a conversation (`supportsConversationRollback`), which "edit from
     /// here" needs.
     pub supports_rollback: bool,
+    /// The account's allowance windows (`usageLimits`), when the server reports them.
+    pub usage_limits: Option<super::usage::UsageLimits>,
 }
 
 /// `ServerProviderSlashCommand`.
@@ -91,7 +93,7 @@ pub struct SkillEntry {
 }
 
 /// One environment's providers.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Catalog {
     instances: Vec<ProviderInstance>,
 }
@@ -234,6 +236,7 @@ fn instance(v: &Value) -> Option<ProviderInstance> {
             .unwrap_or_default(),
         skills: skills(v),
         supports_rollback: flag("supportsConversationRollback", false),
+        usage_limits: super::usage::UsageLimits::from_wire(v),
         instance_id,
         kind,
         usable,
@@ -260,6 +263,7 @@ impl Catalog {
                     name: kind.label().to_owned(),
                     usable: true,
                     supports_rollback: false,
+                    usage_limits: None,
                     note: None,
                     models: kind
                         .models()

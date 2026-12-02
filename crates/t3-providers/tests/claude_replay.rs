@@ -97,7 +97,11 @@ async fn the_next_turn_starts_with_the_window_the_last_result_named() {
 
     let usages = token_usages(&second);
     assert!(!usages.is_empty());
-    assert!(usages.iter().all(|usage| usage["maxTokens"].as_u64().is_some()));
+    assert!(
+        usages
+            .iter()
+            .all(|usage| usage["maxTokens"].as_u64().is_some())
+    );
 }
 
 #[tokio::test]
@@ -116,14 +120,18 @@ async fn a_rate_limit_event_updates_the_session_window() {
     let windows: Vec<_> = seen
         .iter()
         .filter_map(|event| match event {
-            ProviderEvent::UsageLimitsUpdated { windows } => Some(serde_json::to_value(windows).unwrap()),
+            ProviderEvent::UsageLimitsUpdated { windows } => {
+                Some(serde_json::to_value(windows).unwrap())
+            }
             _ => None,
         })
         .collect();
     assert_eq!(
         windows,
-        [json!([{"id": "five_hour", "kind": "session", "label": "Session", "usedPercent": 80.0,
-                 "resetsAtEpochSecs": 1_790_000_000, "windowDurationMins": 300}])]
+        [
+            json!([{"id": "five_hour", "kind": "session", "label": "Session", "usedPercent": 80.0,
+                 "resetsAtEpochSecs": 1_790_000_000, "windowDurationMins": 300}])
+        ]
     );
 }
 
@@ -322,7 +330,11 @@ async fn streamed_usage_follows_the_message_start_and_its_deltas() {
         .map(|usage| usage["outputTokens"].as_u64().unwrap())
         .collect();
     assert!(outputs.iter().any(|output| *output > 8), "{outputs:?}");
-    assert!(usages.iter().all(|usage| usage["usedTokens"].as_u64().unwrap() >= 21_595));
+    assert!(
+        usages
+            .iter()
+            .all(|usage| usage["usedTokens"].as_u64().unwrap() >= 21_595)
+    );
 }
 
 #[tokio::test]

@@ -162,7 +162,10 @@ async fn a_turn_that_reports_its_context_window_shows_on_the_thread() {
     let mut projection = Value::Null;
     for _ in 0..100 {
         projection = rpc
-            .ok("orchestration.getThreadProjection", json!({"threadId": thread}))
+            .ok(
+                "orchestration.getThreadProjection",
+                json!({"threadId": thread}),
+            )
             .await;
         if projection["providerTurns"][0]["status"] == "completed" {
             break;

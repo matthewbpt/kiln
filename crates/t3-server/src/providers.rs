@@ -349,7 +349,8 @@ impl ProviderRegistry {
 /// `/usage-limits` (`USAGE_LIMITS_COMMAND`): offered, for clients that opt in, by each available
 /// provider that has limits to show (`withUsageLimitsCommands`).
 pub(crate) fn with_usage_limits_command(providers: &mut [Value]) {
-    let command = json!({"name": "usage-limits", "description": "Show this provider's usage limits"});
+    let command =
+        json!({"name": "usage-limits", "description": "Show this provider's usage limits"});
     let has_limits = |provider: &Value| {
         provider["enabled"] == true
             && provider["installed"] == true
@@ -529,8 +530,18 @@ mod tests {
             &UsageProbe::Windows {
                 windows: vec![
                     window("monthly_spend", UsageWindowKind::Monthly, 3.0, None),
-                    window("seven_day", UsageWindowKind::Weekly, 10.0, Some(1_796_799_600)),
-                    window("five_hour", UsageWindowKind::Session, 71.0, Some(1_796_212_800)),
+                    window(
+                        "seven_day",
+                        UsageWindowKind::Weekly,
+                        10.0,
+                        Some(1_796_799_600),
+                    ),
+                    window(
+                        "five_hour",
+                        UsageWindowKind::Session,
+                        71.0,
+                        Some(1_796_212_800),
+                    ),
                 ],
                 zero_spend_cap: false,
             },
@@ -543,7 +554,10 @@ mod tests {
             .map(|w| w["id"].as_str().unwrap().to_owned())
             .collect();
         assert_eq!(ids, ["five_hour", "seven_day", "monthly_spend"]);
-        assert_eq!(limits(&registry)["windows"][0]["resetsAt"], "2026-12-02T12:00:00.000Z");
+        assert_eq!(
+            limits(&registry)["windows"][0]["resetsAt"],
+            "2026-12-02T12:00:00.000Z"
+        );
         assert_eq!(limits(&registry)["checkedAt"], "2026-12-02T08:00:00.000Z");
     }
 
@@ -553,7 +567,12 @@ mod tests {
         registry.apply_usage_probe(
             "i",
             &UsageProbe::Windows {
-                windows: vec![window("five_hour", UsageWindowKind::Session, 71.0, Some(1_796_212_800))],
+                windows: vec![window(
+                    "five_hour",
+                    UsageWindowKind::Session,
+                    71.0,
+                    Some(1_796_212_800),
+                )],
                 zero_spend_cap: false,
             },
             "2026-12-02T08:00:00.000Z",
@@ -632,7 +651,10 @@ mod tests {
             &[window("five_hour", UsageWindowKind::Session, 80.0, None)],
             "2026-12-02T09:00:00.000Z",
         );
-        assert_eq!(limits(&registry)["unavailable"], json!({"reason": "probeFailed"}));
+        assert_eq!(
+            limits(&registry)["unavailable"],
+            json!({"reason": "probeFailed"})
+        );
         assert_eq!(limits(&registry)["windows"][0]["id"], "five_hour");
     }
 
@@ -644,7 +666,11 @@ mod tests {
                    "slashCommands": [{"name": "compact"}]})
         };
         let mut providers = vec![
-            provider("claudeAgent", "claudeAgent", json!({"checkedAt": "t", "windows": []})),
+            provider(
+                "claudeAgent",
+                "claudeAgent",
+                json!({"checkedAt": "t", "windows": []}),
+            ),
             provider("codex", "codex", Value::Null),
         ];
         with_usage_limits_command(&mut providers);

@@ -9,6 +9,7 @@
 mod git_actions;
 pub mod map;
 pub mod network;
+mod usage;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -491,6 +492,7 @@ async fn mirror_thread(shared: Arc<Shared>, thread_id: ThreadId, subscription: T
     let mut told_failure: Option<Option<String>> = None;
     let mut tasks: Option<Vec<Task>> = None;
     let mut queue: Option<crate::model::ThreadQueue> = None;
+    let mut context: Option<Option<crate::model::usage::ContextWindow>> = None;
     loop {
         let next_checkpoints = state.read().projection.as_ref().map(map::checkpoints);
         if let Some(next) = next_checkpoints
@@ -526,6 +528,16 @@ async fn mirror_thread(shared: Arc<Shared>, thread_id: ThreadId, subscription: T
             shared.broadcast(Update::TasksLoaded {
                 thread_id: thread_id.clone(),
                 tasks: next_tasks,
+            });
+        }
+        let next_context = state.read().projection.as_ref().map(usage::context_window);
+        if let Some(next_context) = next_context
+            && context.as_ref() != Some(&next_context)
+        {
+            context = Some(next_context.clone());
+            shared.broadcast(Update::ContextLoaded {
+                thread_id: thread_id.clone(),
+                context: next_context,
             });
         }
         let next_queue = state.read().projection.as_ref().map(map::queue);

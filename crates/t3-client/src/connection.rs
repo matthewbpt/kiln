@@ -204,8 +204,9 @@ pub async fn establish(
     let session = RpcSession::start(io, session_config);
     let mut stream = session.stream(
         "subscribeServerConfig",
-        // What mobile opts into that this client can ignore is left out: a minimal subscription.
-        json!({}),
+        // `usageLimitsCommand` has the server list `/usage-limits` among a provider's commands
+        // when it has limits to show. Opt-ins this client can ignore are left out.
+        json!({"usageLimitsCommand": true}),
     );
     let first = tokio::time::timeout(READY_TIMEOUT, stream.next())
         .await
@@ -236,6 +237,13 @@ pub async fn establish(
                     event: ServerConfigEvent::Snapshot { config },
                     ..
                 }) => sink.set(Some(*config)),
+                // Provider statuses (models, usage limits) arrive as the whole provider list.
+                Ok(ServerConfigStreamEvent {
+                    event: ServerConfigEvent::ProviderStatuses { payload },
+                    ..
+                }) => {
+                    sink.update(|config| (apply_provider_statuses(config.as_mut(), &payload), ()))
+                }
                 Ok(_) => {}
                 Err(error) => {
                     // The TS client drops the session on an undecodable update and reconnects.
@@ -255,6 +263,18 @@ pub async fn establish(
     })
 }
 
+/// `providerStatuses`: replaces the provider list. Whether anything changed.
+fn apply_provider_statuses(config: Option<&mut ServerConfig>, payload: &Value) -> bool {
+    let (Some(config), Some(providers)) = (config, payload["providers"].as_array()) else {
+        return false;
+    };
+    if &config.providers == providers {
+        return false;
+    }
+    config.providers = providers.clone();
+    true
+}
+
 fn decode_snapshot(item: Value) -> Result<ServerConfig, ConnectError> {
     match serde_json::from_value::<ServerConfigStreamEvent>(item) {
         Ok(ServerConfigStreamEvent {
@@ -272,6 +292,28 @@ fn decode_snapshot(item: Value) -> Result<ServerConfig, ConnectError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn provider_statuses_replace_the_list_and_report_whether_it_changed() {
+        let ServerConfigStreamEvent {
+            event: ServerConfigEvent::Snapshot { config },
+            ..
+        } = serde_json::from_value(config_snapshot("env-1")).unwrap()
+        else {
+            panic!("a snapshot")
+        };
+        let mut config = *config;
+        config.providers = vec![json!({"instanceId": "a"})];
+        let update = json!({"providers": [{"instanceId": "a", "usageLimits": {"windows": []}}]});
+        assert!(super::apply_provider_statuses(Some(&mut config), &update));
+        assert_eq!(config.providers[0]["usageLimits"], json!({"windows": []}));
+        assert!(!super::apply_provider_statuses(Some(&mut config), &update));
+        assert!(!super::apply_provider_statuses(None, &update));
+        assert!(!super::apply_provider_statuses(
+            Some(&mut config),
+            &json!({})
+        ));
+    }
+
     use super::*;
     use serde_json::json;
     use t3_protocol::server_config::default_server_settings;
@@ -344,6 +386,7 @@ mod tests {
         });
         let request = next_request(&mut peer).await;
         assert_eq!(request["tag"], "subscribeServerConfig");
+        assert_eq!(request["payload"], json!({"usageLimitsCommand": true}));
 
         tokio::time::sleep(Duration::from_secs(5)).await;
         assert!(!handshake.is_finished(), "ready before any snapshot");

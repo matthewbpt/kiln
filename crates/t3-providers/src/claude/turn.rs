@@ -5,14 +5,14 @@ use std::collections::HashMap;
 
 use serde_json::{Map, Value, json};
 
+use super::usage;
 use crate::error::{ProviderError, Result};
 use crate::events::{
     ApprovalDecision, FailureClass, InputIntent, ItemStatus, PlanStep, PlanStepStatus,
     ProviderEvent, ProviderFailure, ProviderTurn, RequestKind, RuntimeRequest,
-    RuntimeRequestStatus, SteerStatus, ThreadDisposition, TokenUsage, TurnItem, TurnItemKind, TurnStatus,
-    TurnTerminal, UserInputOption, UserInputQuestion,
+    RuntimeRequestStatus, SteerStatus, ThreadDisposition, TokenUsage, TurnItem, TurnItemKind,
+    TurnStatus, TurnTerminal, UserInputOption, UserInputQuestion,
 };
-use super::usage;
 use crate::pending::PendingRequests;
 use crate::provider::{RuntimeRequestResponse, TurnMessage};
 

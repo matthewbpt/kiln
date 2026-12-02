@@ -33,6 +33,7 @@ pub mod snooze;
 mod tasks;
 mod transcript;
 mod types;
+pub mod usage;
 
 #[cfg(test)]
 mod tests;
@@ -114,6 +115,11 @@ pub enum Update {
     TasksLoaded {
         thread_id: ThreadId,
         tasks: Vec<Task>,
+    },
+    /// How full a thread's context window is, from its projection (`None`: not measured).
+    ContextLoaded {
+        thread_id: ThreadId,
+        context: Option<usage::ContextWindow>,
     },
     /// The environment's providers and models (its server config changed).
     ProvidersUpdated {
@@ -656,6 +662,10 @@ pub struct AppState {
     transcripts: HashMap<ThreadId, Transcript>,
     /// The subagent rows each thread's projection lists (see [`tasks`]).
     tasks: HashMap<ThreadId, Vec<Task>>,
+    /// Each thread's context-window fill, from its projection (see [`usage`]).
+    contexts: HashMap<ThreadId, usage::ContextWindow>,
+    /// The thread whose limits strip is open above the composer (`/usage-limits`).
+    usage_strip: Option<ThreadId>,
     selected: Option<ThreadId>,
     /// Groups of the thread list the user closed.
     collapsed: HashSet<GroupKey>,
@@ -930,6 +940,7 @@ impl AppState {
                 out.transcript_changes.push((thread_id, change));
             }
             Update::TasksLoaded { thread_id, tasks } => self.set_tasks(thread_id, tasks),
+            Update::ContextLoaded { thread_id, context } => self.set_context(thread_id, context),
             Update::AttachmentLoaded {
                 attachment_id,
                 result,

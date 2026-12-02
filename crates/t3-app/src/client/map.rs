@@ -564,6 +564,12 @@ fn thread_activity(shell: &wire::ThreadShell) -> ThreadActivity {
                     && !task.task_id.starts_with("pull-request-watch:")
             }),
         usage_limited: shell.last_error_class == Some(Some(wire::ProviderFailureClass::UsageLimit)),
+        usage_limit_reset_at: shell
+            .usage_limit_reset_at
+            .as_ref()
+            .and_then(|at| at.as_deref())
+            .and_then(|at| at.parse::<t3_protocol::time::Timestamp>().ok())
+            .map(|at| at.as_datetime()),
     }
 }
 

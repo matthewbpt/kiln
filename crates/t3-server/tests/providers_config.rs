@@ -100,15 +100,29 @@ async fn the_account_allowance_a_probe_reads_is_served_as_usage_limits() {
     let fake = FakeProvider::new();
     fake.set_usage(UsageProbe::Windows {
         windows: vec![
-            window("seven_day", UsageWindowKind::Weekly, "Weekly", 10.0, 1_796_799_600),
-            window("five_hour", UsageWindowKind::Session, "Session", 71.0, 1_796_212_800),
+            window(
+                "seven_day",
+                UsageWindowKind::Weekly,
+                "Weekly",
+                10.0,
+                1_796_799_600,
+            ),
+            window(
+                "five_hour",
+                UsageWindowKind::Session,
+                "Session",
+                71.0,
+                1_796_212_800,
+            ),
         ],
         zero_spend_cap: false,
     });
     let harness = Harness::start_fake(&fake).await;
     let mut rpc = harness.rpc().await;
     // The startup probe runs in the background; a refresh waits for the same read.
-    let refreshed = rpc.ok("server.refreshProviders", json!({"limitsOnly": true})).await;
+    let refreshed = rpc
+        .ok("server.refreshProviders", json!({"limitsOnly": true}))
+        .await;
     let provider = &refreshed["providers"][0];
     let limits = &provider["usageLimits"];
     assert_eq!(
@@ -142,7 +156,11 @@ async fn the_account_allowance_a_probe_reads_is_served_as_usage_limits() {
     let providers = &snapshot["config"]["providers"];
     assert_eq!(names(providers).last().unwrap(), "usage-limits");
     assert_eq!(
-        providers[0]["slashCommands"].as_array().unwrap().last().unwrap(),
+        providers[0]["slashCommands"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap(),
         &json!({"name": "usage-limits", "description": "Show this provider's usage limits"})
     );
     assert!(ws_schema_validator("ServerConfigStreamEvent").is_valid(&snapshot));

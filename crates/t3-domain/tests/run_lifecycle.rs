@@ -56,13 +56,19 @@ fn a_context_measurement_lands_on_the_running_turn_and_survives_its_end() {
         })
         .unwrap();
     assert_eq!(event_types(&plan), ["provider-turn.updated"]);
-    let usage = h.projection().provider_turns[0].token_usage.clone().unwrap();
+    let usage = h.projection().provider_turns[0]
+        .token_usage
+        .clone()
+        .unwrap();
     assert_eq!(usage.used_tokens, 11_797);
     assert_eq!(usage.max_tokens, Some(Some(200_000)));
 
     h.ingest(turn_ended(1, TurnOutcome::Completed)).unwrap();
     let turn = &h.projection().provider_turns[0];
-    assert_eq!(turn.status, t3_protocol::orchestration::ProviderTurnStatus::Completed);
+    assert_eq!(
+        turn.status,
+        t3_protocol::orchestration::ProviderTurnStatus::Completed
+    );
     assert_eq!(turn.token_usage.as_ref().unwrap().used_tokens, 11_797);
 }
 
