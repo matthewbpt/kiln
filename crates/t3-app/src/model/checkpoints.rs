@@ -85,6 +85,7 @@ mod tests {
             archived: false,
             activity: Default::default(),
             pull_requests: Default::default(),
+            issues: Default::default(),
             lineage: Default::default(),
         }
     }

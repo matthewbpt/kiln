@@ -2143,4 +2143,109 @@ fn steering_is_refused_by_a_provider_that_cannot_take_it() {
     let projection: wire::ThreadProjection = serde_json::from_value(value).unwrap();
     assert!(!queue(&projection).can_steer);
     assert!(!queue(&projection).can_promote);
+// ---- F6: linked issues ------------------------------------------------------------------------
+
+fn shell_with_issues(links: Vec<Value>) -> wire::ThreadShell {
+    let mut value = serde_json::to_value(&shell().threads[0]).unwrap();
+    value["issues"] = Value::Array(links);
+    serde_json::from_value(value).unwrap()
+}
+
+fn issue_link(number: u64) -> Value {
+    json!({
+        "tracker": "github", "host": "github.com", "scope": "Acme/App", "key": number.to_string(),
+        "projectId": "project-a", "url": format!("https://github.com/Acme/App/issues/{number}"),
+        "source": "agent", "linkedAt": "2026-01-01T00:00:00.000Z",
+        "displayKey": format!("#{number}"), "title": format!("Issue {number}"),
+    })
+}
+
+#[test]
+fn a_thread_without_issues_has_no_issue_badge() {
+    assert!(
+        thread_shell(&shell_with_issues(vec![]), false)
+            .issues
+            .is_empty()
+    );
+}
+
+#[test]
+fn linked_issues_map_in_link_order_with_a_case_blind_identity() {
+    let mapped = thread_shell(
+        &shell_with_issues(vec![issue_link(7), issue_link(9)]),
+        false,
+    );
+    let keys: Vec<&str> = mapped.issues.links.iter().map(|l| l.key.as_str()).collect();
+    assert_eq!(keys, ["7", "9"]);
+    assert_eq!(mapped.issues.badge_text().as_deref(), Some("2"));
+    let first = &mapped.issues.links[0];
+    assert_eq!(first.display_key, "#7");
+    assert_eq!(first.url, "https://github.com/Acme/App/issues/7");
+    assert_eq!(
+        first.id,
+        crate::model::issues::issue_id("github", "github.com", "acme/app", "7")
+    );
+}
+
+#[test]
+fn unlinking_an_issue_sends_the_key_it_was_linked_by() {
+    let mapped = thread_shell(&shell_with_issues(vec![issue_link(7)]), false);
+    let facts = ThreadFacts::default();
+    let unlink = serde_json::to_value(
+        dispatch_command(
+            &Command::UnlinkIssue {
+                thread_id: ThreadId::new("t"),
+                link: mapped.issues.links[0].clone(),
+            },
+            &facts,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(unlink["type"], "thread.issue.unlink");
+    assert_eq!(
+        (
+            unlink["tracker"].as_str(),
+            unlink["host"].as_str(),
+            unlink["scope"].as_str(),
+            unlink["key"].as_str()
+        ),
+        (
+            Some("github"),
+            Some("github.com"),
+            Some("Acme/App"),
+            Some("7")
+        )
+    );
+    assert!(unlink.get("url").is_none());
+}
+
+#[test]
+fn an_issue_detail_maps_to_a_state_and_a_tone() {
+    let detail = |state: Value| {
+        let mut detail: Value = serde_json::from_str(include_str!(
+            "../../../../t3-protocol/tests/fixtures/issues.json"
+        ))
+        .map(|f: Value| f["detail"].clone())
+        .unwrap();
+        detail["state"] = state;
+        issue_status(&detail).unwrap()
+    };
+    let open = detail(json!({"category": "open", "name": "In review"}));
+    assert_eq!(
+        (open.state.as_str(), open.tone),
+        ("In review", IssueTone::Open)
+    );
+    assert_eq!(open.author.as_deref(), Some("juliusmarminge"));
+    let done = detail(json!({"category": "closed", "name": "Done", "closeReason": "completed"}));
+    assert_eq!(done.tone, IssueTone::Completed);
+    let dropped =
+        detail(json!({"category": "closed", "name": "Not planned", "closeReason": "not-planned"}));
+    assert_eq!(dropped.tone, IssueTone::Stopped);
+    // A tracker that says nothing of why it closed reads as finished work.
+    assert_eq!(
+        detail(json!({"category": "closed", "name": "Closed"})).tone,
+        IssueTone::Completed
+    );
+    assert!(issue_status(&json!({"nope": 1})).is_err());
 }

@@ -592,6 +592,11 @@ impl T3Api for FakeT3Api {
         Ok(json!({"recorded": true}))
     }
 
+    async fn issues(&self, caller: &CallerContext, call: IssueCall) -> ToolResult {
+        self.record("issues", caller, &call, None)?;
+        Ok(json!({"recorded": true}))
+    }
+
     async fn worktree_status(&self, caller: &CallerContext) -> ToolResult {
         self.record("t3_worktree_status", caller, Value::Null, None)?;
         Ok(json!({

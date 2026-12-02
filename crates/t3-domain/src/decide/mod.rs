@@ -5,13 +5,14 @@
 //! (dispatch, run creation, steering), `run` (interrupt, stop, runtime requests) and `queue`.
 
 mod checkpoint;
+mod issue;
 mod message;
 mod pull_request;
 mod queue;
 mod run;
 mod thread;
 
-use t3_protocol::orchestration::{Command, PullRequestKey, ThreadProjection};
+use t3_protocol::orchestration::{Command, PullRequestKey, ThreadIssueKey, ThreadProjection};
 use t3_protocol::time::Timestamp;
 
 use crate::ctx::{Ctx, Origin};
@@ -117,6 +118,48 @@ pub fn decide(
                 host: host.clone(),
                 repository: repository.clone(),
                 number: *number,
+            },
+        )?,
+        Command::ThreadIssueLink {
+            tracker,
+            host,
+            scope,
+            key,
+            project_id,
+            url,
+            display_key,
+            title,
+            source,
+            ..
+        } => issue::link(
+            &mut ctx,
+            ThreadIssueKey {
+                tracker: tracker.clone(),
+                host: host.clone(),
+                scope: scope.clone(),
+                key: key.clone(),
+            },
+            issue::LinkInput {
+                project_id,
+                url,
+                display_key,
+                title,
+                source: *source,
+            },
+        )?,
+        Command::ThreadIssueUnlink {
+            tracker,
+            host,
+            scope,
+            key,
+            ..
+        } => issue::unlink(
+            &mut ctx,
+            ThreadIssueKey {
+                tracker: tracker.clone(),
+                host: host.clone(),
+                scope: scope.clone(),
+                key: key.clone(),
             },
         )?,
         Command::ThreadPullRequestLinkSync { .. } => pull_request::link_sync(&mut ctx, command)?,
@@ -269,6 +312,16 @@ fn target(
             ..
         }
         | ThreadPullRequestUnlink {
+            command_id,
+            thread_id,
+            ..
+        }
+        | ThreadIssueLink {
+            command_id,
+            thread_id,
+            ..
+        }
+        | ThreadIssueUnlink {
             command_id,
             thread_id,
             ..

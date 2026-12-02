@@ -122,6 +122,11 @@ impl Workspace {
                         &thread.pull_requests,
                         &tokens,
                     ))
+                    .children(super::issues::header_chip(
+                        "thread-issue",
+                        self.issue_rows(&thread),
+                        &tokens,
+                    ))
                     .child(chip(IconName::Folder, project, &tokens))
                     .when_some(thread.branch.clone(), |d, b| {
                         d.child(chip(IconName::Network, b, &tokens))

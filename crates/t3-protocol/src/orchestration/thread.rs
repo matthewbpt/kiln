@@ -7,6 +7,7 @@ use super::common::{
     Actor, CreationSource, InteractionMode, LinkOrigin, LinkedThread, ModelSelection, RuntimeMode,
     ThreadHistoryOrigin, WorkflowOrigin,
 };
+use super::issue::ThreadIssueLink;
 use super::pull_request::{LinkedPullRequest, PullRequestLink};
 use crate::ids::{
     CommandId, NodeId, ProjectId, ProviderInstanceId, ProviderThreadId, ProviderTurnId, RunId,
@@ -49,7 +50,7 @@ pub struct AppThread {
     )]
     pub branch_pull_request: Option<Option<LinkedPullRequest>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub issues: Option<Vec<Value>>,
+    pub issues: Option<Vec<ThreadIssueLink>>,
     pub active_provider_thread_id: Option<ProviderThreadId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_origin: Option<ThreadHistoryOrigin>,

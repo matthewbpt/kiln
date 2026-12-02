@@ -27,6 +27,10 @@ pub enum Access {
     /// Starts threads. The requested modes are resolved against the caller's limits here, so
     /// a call can never start broader work than its caller may.
     StartsThreads,
+    /// Writes outside any thread (an issue tracker): the handler checks what it needs, but
+    /// fenced linked work may not start work here that is not its link's
+    /// (`writesWithCapability`).
+    WritesWithCapability,
     /// Uses this environment's links (`t3_environment_links`): reads, but fenced work may not.
     UsesLinks,
     /// Changes the environment (projects, settings, links): needs a full-access caller, and a
@@ -42,6 +46,7 @@ impl Access {
             Access::ActsAsCaller
                 | Access::WritesThreads
                 | Access::StartsThreads
+                | Access::WritesWithCapability
                 | Access::WritesEnvironment
         )
     }
@@ -78,6 +83,7 @@ pub fn check(
     {
         return Err(McpFailure::capability_denied(match capability {
             Capability::Worktree => "This credential cannot inspect worktrees.",
+            Capability::Issues => "MCP credential does not grant the issues capability.",
             _ => "This credential cannot control threads.",
         }));
     }
@@ -92,6 +98,9 @@ pub fn check(
     }
     match access {
         Access::UsesLinks => fence::assert_not_linked(caller, "use this environment's links")?,
+        Access::WritesWithCapability => {
+            fence::assert_not_linked(caller, "start work here that is not its link's")?
+        }
         Access::WritesEnvironment => {
             fence::assert_not_linked(caller, CHANGES_ENVIRONMENT)?;
             let full = caller.limits.runtime_mode == RuntimeMode::FullAccess

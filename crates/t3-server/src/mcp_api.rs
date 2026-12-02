@@ -28,6 +28,8 @@ pub(crate) struct OrchestratorApi {
     remote: Option<Arc<RemoteDelegation>>,
     /// Reads a pull request as a watch starts; without it a watch is recorded unread.
     pub(crate) pull_requests: Option<crate::pull_requests::PullRequestSync>,
+    /// Reads and writes issues; without it the issue tools are unsupported.
+    pub(crate) issues: Option<crate::issues::IssueService>,
 }
 
 impl OrchestratorApi {
@@ -36,7 +38,13 @@ impl OrchestratorApi {
             orchestrator,
             remote: None,
             pull_requests: None,
+            issues: None,
         }
+    }
+
+    pub fn with_issues(mut self, issues: crate::issues::IssueService) -> Self {
+        self.issues = Some(issues);
+        self
     }
 
     pub fn with_pull_requests(mut self, sync: crate::pull_requests::PullRequestSync) -> Self {
@@ -1271,6 +1279,10 @@ impl T3Api for OrchestratorApi {
         call: PullRequestCall,
     ) -> ToolResult {
         self.thread_pull_requests_impl(caller, call).await
+    }
+
+    async fn issues(&self, caller: &CallerContext, call: IssueCall) -> ToolResult {
+        self.issue_tools_impl(caller, call).await
     }
 
     async fn task_cancel(&self, caller: &CallerContext, input: TaskCancelInput) -> ToolResult {

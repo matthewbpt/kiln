@@ -6,12 +6,21 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
+use t3_protocol::issue::{IssueComment, IssueState, IssueSummary};
 use t3_protocol::orchestration::{PullRequestKey, PullRequestState};
 
 use super::source::{
-    Availability, BranchPullRequest, NewPullRequest, OpenPullRequest, PullRequestSummary,
-    SourceControl, SourceError,
+    Availability, BranchPullRequest, CreatedIssue, IssueQuery, IssueRead, IssueTarget, NewIssue,
+    NewPullRequest, OpenPullRequest, PullRequestSummary, SourceControl, SourceError,
 };
+
+/// What a test did to the issues through the fake, in order. Nothing leaves the process.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IssueWrite {
+    Created { scope: String, issue: NewIssue },
+    Commented { id: String, body: String },
+    StateSet { id: String, state: IssueState },
+}
 
 #[derive(Debug, Default)]
 struct State {
@@ -24,6 +33,11 @@ struct State {
     /// What creating a pull request answers: a URL, or why it failed.
     create_answer: Option<Result<String, SourceError>>,
     created: Vec<(String, NewPullRequest)>,
+    issues: HashMap<String, Result<IssueRead, SourceError>>,
+    issue_reads: Vec<String>,
+    issue_list_calls: Vec<String>,
+    issue_writes: Vec<IssueWrite>,
+    next_issue_number: u64,
 }
 
 #[derive(Debug, Default)]
@@ -74,6 +88,26 @@ impl FakeSourceControl {
 
     pub fn branch_calls(&self) -> Vec<String> {
         self.state().branch_calls.clone()
+    }
+
+    /// What reading `host/scope#key` answers from now on.
+    pub fn set_issue(&self, id: &str, answer: Result<IssueRead, SourceError>) {
+        self.state().issues.insert(id.to_owned(), answer);
+    }
+
+    /// The `host/scope#key` of every issue read, in order.
+    pub fn issue_reads(&self) -> Vec<String> {
+        self.state().issue_reads.clone()
+    }
+
+    /// The `host/scope` of every listing asked for.
+    pub fn issue_list_calls(&self) -> Vec<String> {
+        self.state().issue_list_calls.clone()
+    }
+
+    /// Every create, comment and state change asked of the fake.
+    pub fn issue_writes(&self) -> Vec<IssueWrite> {
+        self.state().issue_writes.clone()
     }
 }
 
@@ -143,6 +177,125 @@ impl SourceControl for FakeSourceControl {
         answer
     }
 
+    async fn issue(&self, _cwd: &Path, target: &IssueTarget) -> Result<IssueRead, SourceError> {
+        let id = target.id();
+        let mut state = self.state();
+        state.issue_reads.push(id.clone());
+        state
+            .issues
+            .get(&id)
+            .cloned()
+            .unwrap_or(Err(SourceError::NotFound))
+    }
+
+    async fn issues(
+        &self,
+        _cwd: &Path,
+        host: &str,
+        scope: &str,
+        query: &IssueQuery,
+    ) -> Result<Vec<IssueSummary>, SourceError> {
+        let mut state = self.state();
+        state.issue_list_calls.push(format!("{host}/{scope}"));
+        let prefix = format!("{host}/{scope}#");
+        let mut found: Vec<IssueSummary> = state
+            .issues
+            .iter()
+            .filter(|(id, _)| id.starts_with(&prefix))
+            .filter_map(|(_, read)| read.as_ref().ok().map(|r| r.summary.clone()))
+            .filter(|summary| match query.state {
+                t3_protocol::issue::IssueListState::All => true,
+                t3_protocol::issue::IssueListState::Open => summary.state.is_open(),
+                t3_protocol::issue::IssueListState::Closed => !summary.state.is_open(),
+            })
+            .filter(|summary| {
+                query
+                    .query
+                    .as_deref()
+                    .is_none_or(|text| summary.title.to_lowercase().contains(&text.to_lowercase()))
+            })
+            .collect();
+        found.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.key.cmp(&b.key)));
+        found.truncate(query.limit);
+        Ok(found)
+    }
+
+    async fn create_issue(
+        &self,
+        _cwd: &Path,
+        host: &str,
+        scope: &str,
+        issue: &NewIssue,
+    ) -> Result<CreatedIssue, SourceError> {
+        let mut state = self.state();
+        state.next_issue_number += 1;
+        let key = (1000 + state.next_issue_number).to_string();
+        let url = format!("https://{host}/{scope}/issues/{key}");
+        state.issue_writes.push(IssueWrite::Created {
+            scope: scope.to_owned(),
+            issue: issue.clone(),
+        });
+        let read = issue_read(host, scope, &key, &issue.title, IssueState::open());
+        state
+            .issues
+            .insert(format!("{host}/{scope}#{key}"), Ok(read));
+        Ok(CreatedIssue {
+            display_key: format!("#{key}"),
+            key,
+            url,
+        })
+    }
+
+    async fn comment_on_issue(
+        &self,
+        _cwd: &Path,
+        target: &IssueTarget,
+        body: &str,
+    ) -> Result<(), SourceError> {
+        let id = target.id();
+        let mut state = self.state();
+        if !matches!(state.issues.get(&id), Some(Ok(_))) {
+            return Err(SourceError::NotFound);
+        }
+        state.issue_writes.push(IssueWrite::Commented {
+            id: id.clone(),
+            body: body.to_owned(),
+        });
+        if let Some(Ok(read)) = state.issues.get_mut(&id) {
+            read.comments.push(IssueComment {
+                id: format!("comment-{}", read.comments.len() + 1),
+                author: None,
+                body: body.to_owned(),
+                created_at: "2026-12-01T12:00:00Z".into(),
+                url: None,
+                reactions: None,
+            });
+            read.summary.comment_count += 1;
+        }
+        Ok(())
+    }
+
+    async fn set_issue_state(
+        &self,
+        _cwd: &Path,
+        target: &IssueTarget,
+        new_state: &IssueState,
+    ) -> Result<(), SourceError> {
+        let id = target.id();
+        let mut state = self.state();
+        if !matches!(state.issues.get(&id), Some(Ok(_))) {
+            return Err(SourceError::NotFound);
+        }
+        state.issue_writes.push(IssueWrite::StateSet {
+            id: id.clone(),
+            state: new_state.clone(),
+        });
+        if let Some(Ok(read)) = state.issues.get_mut(&id) {
+            read.summary.state = new_state.clone();
+        }
+        Ok(())
+    }
+
     async fn availability(&self, _host: &str) -> Availability {
         self.state()
             .availability
@@ -178,5 +331,30 @@ pub fn summary(number: u64, state: PullRequestState) -> PullRequestSummary {
         review_decision: None,
         checks_state: None,
         mergeability: t3_protocol::orchestration::Mergeability::Mergeable,
+    }
+}
+
+/// An issue read with sensible defaults, for tests.
+pub fn issue_read(host: &str, scope: &str, key: &str, title: &str, state: IssueState) -> IssueRead {
+    IssueRead {
+        summary: IssueSummary {
+            tracker: "github".into(),
+            host: host.into(),
+            scope: scope.into(),
+            key: key.into(),
+            display_key: format!("#{key}"),
+            title: title.into(),
+            url: format!("https://{host}/{scope}/issues/{key}"),
+            author: None,
+            closed_at: (!state.is_open()).then(|| "2026-11-27T22:00:00Z".into()),
+            state,
+            created_at: "2026-11-27T20:00:00Z".into(),
+            updated_at: "2026-11-27T22:00:00Z".into(),
+            assignees: vec![],
+            labels: vec![],
+            comment_count: 0,
+        },
+        body: format!("Body of {title}"),
+        comments: vec![],
     }
 }

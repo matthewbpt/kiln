@@ -1,0 +1,236 @@
+{
+  "_source": "Captured from t3 serve 0.1.13 (isolated base dir) by crates/t3-client/tests/real_t3_issues.rs: a project on a git checkout whose origin is github.com/pingdotgg/t3code, one existing public issue read through gh-backed GraphQL. Bodies trimmed.",
+  "detail": {
+    "tracker": "github",
+    "host": "github.com",
+    "scope": "pingdotgg/t3code",
+    "key": "46825",
+    "displayKey": "#46825",
+    "title": "CI: the apt install of the browser secret helper's build libraries times out when Ubuntu's mirrors are slow, and turns main red",
+    "url": "https://github.com/pingdotgg/t3code/issues/46825",
+    "author": {
+      "login": "juliusmarminge",
+      "name": "Julius Marminge",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/51714798?u=8fcd957c9117bc5841de71b0de4fa87c151fb55a&v=4"
+    },
+    "state": {
+      "category": "open",
+      "name": "Backlog"
+    },
+    "createdAt": "2026-12-01T14:43:12Z",
+    "updatedAt": "2026-12-01T14:43:12Z",
+    "closedAt": null,
+    "assignees": [],
+    "labels": [],
+    "commentCount": 0,
+    "projectId": "issues-project",
+    "projectTitle": "issues oracle",
+    "writable": true,
+    "capabilities": {
+      "create": true,
+      "edit": true,
+      "comment": true,
+      "labels": true,
+      "assignees": true,
+      "reactions": true,
+      "templates": true,
+      "linkedPullRequests": true,
+      "events": true,
+      "search": true
+    },
+    "viewerPermissions": {
+      "setState": false,
+      "comment": true,
+      "edit": false,
+      "labels": false,
+      "assignees": false
+    },
+    "states": [
+      {
+        "category": "open",
+        "name": "Backlog"
+      },
+      {
+        "category": "open",
+        "name": "Todo"
+      },
+      {
+        "category": "open",
+        "name": "In progress"
+      },
+      {
+        "category": "open",
+        "name": "In review"
+      },
+      {
+        "category": "closed",
+        "name": "Done",
+        "closeReason": "completed"
+      },
+      {
+        "category": "closed",
+        "name": "Not planned",
+        "closeReason": "not-planned"
+      },
+      {
+        "category": "closed",
+        "name": "Duplicate",
+        "closeReason": "duplicate"
+      }
+    ],
+    "viewer": "matthewbpt",
+    "body": "The CI jobs **Build and Typecheck** and **Test** install build libraries with apt in the background and wait for it in the step `Finish installing browser secret helper build libraries` (`.github/work",
+    "reactions": [],
+    "comments": [],
+    "commentsCursor": null,
+    "events": [],
+    "linkedPullRequests": []
+  },
+  "threadIssues": [
+    {
+      "tracker": "github",
+      "host": "github.com",
+      "scope": "pingdotgg/t3code",
+      "key": "46825",
+      "projectId": "issues-project",
+      "url": "https://github.com/pingdotgg/t3code/issues/46825",
+      "source": "manual",
+      "linkedAt": "2026-12-01T15:08:17.487Z",
+      "displayKey": "#46825",
+      "title": "CI: the apt install of the browser secret helper's build libraries times out when Ubuntu's mirrors are slow, and turns main red"
+    }
+  ],
+  "linkedThreads": {
+    "threads": [
+      {
+        "id": "issues-thread",
+        "projectId": "issues-project",
+        "title": "Issues thread",
+        "archivedAt": null,
+        "settled": false
+      }
+    ]
+  },
+  "list": {
+    "viewers": {},
+    "trackers": [
+      {
+        "tracker": "github",
+        "host": "github.com",
+        "projectCount": 1,
+        "capabilities": {
+          "create": true,
+          "edit": true,
+          "comment": true,
+          "labels": true,
+          "assignees": true,
+          "reactions": true,
+          "templates": true,
+          "linkedPullRequests": true,
+          "events": true,
+          "search": true
+        },
+        "configured": true,
+        "detail": null
+      }
+    ],
+    "entries": [
+      {
+        "tracker": "github",
+        "host": "github.com",
+        "scope": "pingdotgg/t3code",
+        "key": "46825",
+        "displayKey": "#46825",
+        "title": "CI: the apt install of the browser secret helper's build libraries times out when Ubuntu's mirrors are slow, and turns main red",
+        "url": "https://github.com/pingdotgg/t3code/issues/46825",
+        "author": {
+          "login": "juliusmarminge",
+          "name": "Julius Marminge",
+          "avatarUrl": "https://avatars.githubusercontent.com/u/51714798?u=8fcd957c9117bc5841de71b0de4fa87c151fb55a&v=4"
+        },
+        "state": {
+          "category": "open",
+          "name": "Backlog"
+        },
+        "createdAt": "2026-12-01T14:43:12Z",
+        "updatedAt": "2026-12-01T14:43:12Z",
+        "closedAt": null,
+        "assignees": [],
+        "labels": [],
+        "commentCount": 0,
+        "projectId": "issues-project",
+        "projectTitle": "issues oracle"
+      },
+      {
+        "tracker": "github",
+        "host": "github.com",
+        "scope": "pingdotgg/t3code",
+        "key": "15135",
+        "displayKey": "#15135",
+        "title": "Agent archiving its own thread with t3_thread_organize fails the running turn with \"provider event stream closed unexpectedly\"",
+        "url": "https://github.com/pingdotgg/t3code/issues/15135",
+        "author": {
+          "login": "0pilatos0",
+          "name": "Paul van der lei",
+          "avatarUrl": "https://avatars.githubusercontent.com/u/54599584?u=c00209e0a3a1fbd0ab4c505da49ce0013e0748b8&v=4"
+        },
+        "state": {
+          "category": "open",
+          "name": "Open"
+        },
+        "createdAt": "2026-10-03T10:10:22Z",
+        "updatedAt": "2026-12-01T14:41:03Z",
+        "closedAt": null,
+        "assignees": [],
+        "labels": [
+          {
+            "name": "bug",
+            "color": "d73a4a"
+          },
+          {
+            "name": "via-triage",
+            "color": "7dd3fc"
+          }
+        ],
+        "commentCount": 6,
+        "projectId": "issues-project",
+        "projectTitle": "issues oracle"
+      }
+    ],
+    "errors": [],
+    "nextCursors": {
+      "github.com pingdotgg/t3code": "Y3Vyc29yOjI="
+    },
+    "scopes": [
+      {
+        "projectId": "issues-project",
+        "tracker": "github",
+        "host": "github.com",
+        "scope": "pingdotgg/t3code"
+      }
+    ]
+  },
+  "linkCommand": {
+    "type": "thread.issue.link",
+    "commandId": "cmd-issues-2",
+    "threadId": "issues-thread",
+    "tracker": "github",
+    "host": "github.com",
+    "scope": "pingdotgg/t3code",
+    "key": "46825",
+    "projectId": "issues-project",
+    "url": "https://github.com/pingdotgg/t3code/issues/46825",
+    "displayKey": "#46825",
+    "title": "CI: the apt install of the browser secret helper's build libraries times out when Ubuntu's mirrors are slow, and turns main red",
+    "source": "manual"
+  },
+  "unlinkCommand": {
+    "type": "thread.issue.unlink",
+    "commandId": "cmd-issues-3",
+    "threadId": "issues-thread",
+    "tracker": "github",
+    "host": "github.com",
+    "scope": "pingdotgg/t3code",
+    "key": "46825"
+  }
+}
