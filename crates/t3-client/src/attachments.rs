@@ -105,6 +105,9 @@ pub enum AttachmentError {
     Request(#[from] MutationError),
     #[error("{0}")]
     Http(String),
+    /// A file past the size the caller will take (its size, from the server's `Content-Length`).
+    #[error("{0} bytes is too large to preview")]
+    TooLarge(u64),
 }
 
 fn megabytes(bytes: u64) -> String {
@@ -218,13 +221,39 @@ impl EnvironmentClient {
         &self,
         attachment: &ChatAttachment,
     ) -> Result<Vec<u8>, AttachmentError> {
+        self.fetch_asset(
+            json!({"_tag": "attachment",
+                "attachmentId": attachment.id.as_str(), "disposition": "inline"}),
+            None,
+        )
+        .await
+    }
+
+    /// The bytes of an image in a thread's workspace (`path` relative to it), through a signed
+    /// asset URL as T3's file viewer fetches them. A file larger than `max_bytes` is not read:
+    /// the error is [`AttachmentError::TooLarge`].
+    pub async fn fetch_workspace_image(
+        &self,
+        thread_id: &str,
+        path: &str,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, AttachmentError> {
+        self.fetch_asset(
+            json!({"_tag": "workspace-file", "threadId": thread_id, "path": path}),
+            Some(max_bytes),
+        )
+        .await
+    }
+
+    async fn fetch_asset(
+        &self,
+        resource: Value,
+        max_bytes: Option<u64>,
+    ) -> Result<Vec<u8>, AttachmentError> {
         let asset: Value = self
-            .call(
-                "assets.createUrl",
-                json!({"resource": {"_tag": "attachment",
-                    "attachmentId": attachment.id.as_str(), "disposition": "inline"}}),
-            )
-            .await?;
+            .call("assets.createUrl", json!({"resource": resource}))
+            .await
+            .map_err(asset_error)?;
         let relative = asset["relativeUrl"].as_str().unwrap_or_default();
         let response = self
             .http
@@ -238,12 +267,42 @@ impl EnvironmentClient {
                 response.status()
             )));
         }
+        if let (Some(max), Some(size)) = (max_bytes, response.content_length())
+            && size > max
+        {
+            return Err(AttachmentError::TooLarge(size));
+        }
         response
             .bytes()
             .await
             .map(|b| b.to_vec())
             .map_err(|e| AttachmentError::Http(e.to_string()))
     }
+}
+
+/// An `assets.createUrl` refusal, in the words T3 gives each error (the `message` of the
+/// `Asset…Error` classes in `packages/contracts/src/assets.ts`).
+fn asset_error(error: MutationError) -> AttachmentError {
+    let MutationError::Rejected { error: body, .. } = &error else {
+        return AttachmentError::Request(error);
+    };
+    let message = match body["_tag"].as_str() {
+        Some("AssetWorkspaceContextNotFoundError") => "Workspace context was not found.",
+        Some("AssetWorkspaceContextResolutionError") => "Failed to resolve workspace context.",
+        Some("AssetWorkspaceRootNormalizationError") => "Failed to normalize the workspace root.",
+        Some("AssetWorkspacePathValidationError") => {
+            "Workspace file path must be relative to the project root."
+        }
+        Some("AssetPreviewTypeValidationError") => {
+            "Only browser documents and images can be previewed."
+        }
+        Some("AssetWorkspaceAssetInspectionError") => "Failed to inspect the workspace asset.",
+        Some("AssetWorkspaceAssetNotFoundError") => "Workspace asset was not found.",
+        Some("AssetWorkspaceResolutionError") => "Failed to resolve workspace.",
+        Some("AssetAttachmentNotFoundError") => "Attachment was not found.",
+        _ => return AttachmentError::Request(error),
+    };
+    AttachmentError::Refused(message.to_owned())
 }
 
 fn join(base: &str, relative: &str) -> String {

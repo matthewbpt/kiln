@@ -1441,6 +1441,7 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
         | Command::PullGitBranch { .. }
         | Command::ListDirectory { .. }
         | Command::ReadFile { .. }
+        | Command::ReadImage { .. }
         | Command::SearchEntries { .. }
         | Command::SearchThreads { .. }
         | Command::RenameProject { .. }

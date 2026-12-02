@@ -304,6 +304,34 @@ pub enum FileBody {
     },
     /// Not text. The size is known when the server could say.
     Binary { byte_length: Option<u64> },
+    /// An image the viewer draws (see [`image_mime`]), as the server sent it.
+    Image {
+        bytes: std::sync::Arc<[u8]>,
+        mime: &'static str,
+    },
+    /// An image larger than the viewer will take ([`IMAGE_MAX_BYTES`]).
+    TooLarge { byte_length: u64 },
+}
+
+/// The largest image the viewer fetches. T3 has no limit of its own (the browser decodes
+/// whatever it is sent); a native client holds the decoded pixels too, so this one caps the
+/// memory a single tab can take.
+pub const IMAGE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The type of an image file the viewer draws, by its extension (any case), or `None` for any
+/// other file. T3 serves more types (AVIF, HEIC, TIFF) than this native viewer can decode.
+pub fn image_mime(path: &str) -> Option<&'static str> {
+    let (_, extension) = name_of(path).rsplit_once('.')?;
+    Some(match extension.to_ascii_lowercase().as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        _ => return None,
+    })
 }
 
 /// A file's last known state.
@@ -589,7 +617,15 @@ fn list_command(root: &WorkspaceRoot, directory: String) -> Command {
     }
 }
 
-fn read_command(file: &FileRef) -> Command {
+fn read_command(thread: &ThreadId, file: &FileRef) -> Command {
+    if image_mime(&file.path).is_some() {
+        return Command::ReadImage {
+            environment_id: file.root.environment_id.clone(),
+            cwd: file.root.cwd.clone(),
+            thread_id: thread.clone(),
+            path: file.path.clone(),
+        };
+    }
     Command::ReadFile {
         environment_id: file.root.environment_id.clone(),
         cwd: file.root.cwd.clone(),
@@ -695,15 +731,15 @@ impl FilesState {
             });
         }
         files.active = Some(file.clone());
-        self.read(&file)
+        self.read(thread, &file)
     }
 
     /// Reads `file` again (starting its record if it has none).
-    fn read(&mut self, file: &FileRef) -> Vec<Command> {
+    fn read(&mut self, thread: &ThreadId, file: &FileRef) -> Vec<Command> {
         let doc = self.docs.entry(file.clone()).or_default();
         doc.pending += 1;
         doc.loading = true;
-        vec![read_command(file)]
+        vec![read_command(thread, file)]
     }
 
     /// Brings a tab up; a file is read again, as it may have changed.
@@ -719,7 +755,7 @@ impl FilesState {
             TabId::File(file) if files.open.iter().any(|o| &o.file == file) => {
                 files.active = Some(file.clone());
                 let file = file.clone();
-                self.read(&file)
+                self.read(thread, &file)
             }
             TabId::File(_) => Vec::new(),
         }
@@ -879,7 +915,7 @@ impl FilesState {
     /// Reads the file that is up again (the agent may have changed it).
     pub fn reload_active(&mut self, thread: &ThreadId) -> Vec<Command> {
         match self.active_file(thread).cloned() {
-            Some(file) => self.read(&file),
+            Some(file) => self.read(thread, &file),
             None => Vec::new(),
         }
     }

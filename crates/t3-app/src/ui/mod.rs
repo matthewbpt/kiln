@@ -138,6 +138,12 @@ pub struct Workspace {
     diff_scroll: UniformListScrollHandle,
     /// The text and editors of the files open as tabs, as far as they have been shown.
     file_viewers: HashMap<crate::model::FileRef, files::FileViewer>,
+    /// A line to scroll a file to once its text is in the editor (a path clicked in the
+    /// transcript, `file:42`).
+    reveal_line: Option<(crate::model::FileRef, u32)>,
+    /// Assistant messages with their file paths made links: item id → (hash of the text and
+    /// folder it was made from, the result), so a frame does not scan the text again.
+    linkified: HashMap<String, (u64, SharedString)>,
     tree_scroll: UniformListScrollHandle,
     /// The visible rows of the right panel's file tree, as last drawn.
     tree_rows: Rc<Vec<crate::model::TreeRow>>,
@@ -313,6 +319,8 @@ impl Workspace {
             diff_rows: Default::default(),
             diff_scroll: UniformListScrollHandle::new(),
             file_viewers: HashMap::new(),
+            reveal_line: None,
+            linkified: HashMap::new(),
             tree_scroll: UniformListScrollHandle::new(),
             tree_rows: Rc::new(Vec::new()),
             tree_active: None,

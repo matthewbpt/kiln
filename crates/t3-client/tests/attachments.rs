@@ -115,3 +115,19 @@ async fn limits_are_checked_before_anything_is_sent() {
     };
     assert!(client.upload_attachment(&empty).await.is_err());
 }
+
+#[tokio::test]
+async fn a_workspace_image_of_an_unknown_thread_is_refused_in_t3s_words() {
+    let server = TestServer::start().await;
+    let client = connected(&server).await;
+    let error = client
+        .fetch_workspace_image("no-such-thread", "pixel.png", 1024)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error,
+        t3_client::attachments::AttachmentError::Refused(
+            "Failed to resolve workspace context.".into()
+        )
+    );
+}

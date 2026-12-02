@@ -8,6 +8,8 @@ use gpui_kit::*;
 
 use super::Workspace;
 use super::sidebar::TITLEBAR_HEIGHT;
+use crate::model::ItemId;
+use crate::model::path_links;
 use crate::model::{
     ApprovalDecision, ApprovalState, ItemKind, PlanStepStatus, QuestionState, ThreadStatus,
     ToolStatus, TranscriptItem,
@@ -397,21 +399,47 @@ impl Workspace {
             ItemKind::AssistantMessage {
                 markdown,
                 streaming,
-            } => div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(TextView::markdown(element_id, markdown.clone()).selectable(true))
-                .when(*streaming, |d| {
-                    d.child(Spinner::new().xsmall().color(tokens.muted_foreground))
-                })
-                .into_any_element(),
+            } => {
+                let root = self
+                    .list_thread
+                    .as_ref()
+                    .and_then(|t| self.state.file_root_of(t))
+                    .map(|r| r.cwd);
+                let source = match &root {
+                    Some(root) => self.linkified_markdown(item.id.as_str(), markdown, root),
+                    None => SharedString::from(markdown.clone()),
+                };
+                let entity = cx.entity().downgrade();
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        TextView::markdown(element_id, source)
+                            .selectable(true)
+                            .on_link_click(move |href, _, _, cx| {
+                                let href = href.to_string();
+                                entity
+                                    .update(cx, |this, cx| this.open_transcript_link(&href, cx))
+                                    .ok();
+                            }),
+                    )
+                    .when(*streaming, |d| {
+                        d.child(Spinner::new().xsmall().color(tokens.muted_foreground))
+                    })
+                    .into_any_element()
+            }
             ItemKind::ToolCall {
                 name,
                 summary,
                 status,
                 detail,
             } => {
+                let root = self
+                    .list_thread
+                    .as_ref()
+                    .and_then(|t| self.state.file_root_of(t))
+                    .map(|r| r.cwd);
                 let expanded = self.state.is_expanded(&item.id);
                 let id = item.id.clone();
                 let (icon, color): (AnyElement, Hsla) = match status {
@@ -491,7 +519,13 @@ impl Workspace {
                             }),
                     )
                     .when(expanded && !detail.is_empty(), |d| {
-                        d.child(code_block(detail, tokens))
+                        d.child(linked_code_block(
+                            &item.id,
+                            detail,
+                            root.as_deref(),
+                            tokens,
+                            cx.entity().downgrade(),
+                        ))
                     })
                     .into_any_element()
             }
@@ -729,6 +763,58 @@ pub(crate) fn code_block(text: &str, tokens: &Tokens) -> Div {
         .text_xs()
         .text_color(tokens.foreground)
         .child(text.trim_end().to_string())
+}
+
+/// A tool call's output: like [`code_block`], with the file paths in it (`src/a.rs:42`) as links
+/// that open the file at that line. Only paths inside the workspace `root` count.
+fn linked_code_block(
+    id: &ItemId,
+    text: &str,
+    root: Option<&str>,
+    tokens: &Tokens,
+    workspace: WeakEntity<Workspace>,
+) -> Div {
+    let text = text.trim_end().to_string();
+    let spans = root
+        .map(|root| path_links::path_spans(&text, root))
+        .unwrap_or_default();
+    let block = div()
+        .px_3()
+        .py_2()
+        .rounded_md()
+        .border_1()
+        .border_color(tokens.border)
+        .bg(tokens.code_background)
+        .font_family(mono_font())
+        .text_xs()
+        .text_color(tokens.foreground);
+    if spans.is_empty() {
+        return block.child(text);
+    }
+    let style = HighlightStyle {
+        color: Some(tokens.info),
+        underline: Some(UnderlineStyle {
+            thickness: px(1.),
+            color: None,
+            wavy: false,
+        }),
+        ..Default::default()
+    };
+    let (ranges, links): (Vec<_>, Vec<_>) = spans.into_iter().unzip();
+    let highlights: Vec<_> = ranges.iter().cloned().map(|r| (r, style)).collect();
+    block.child(
+        InteractiveText::new(
+            SharedString::from(format!("tool-output-{}", id.as_str())),
+            StyledText::new(text).with_highlights(highlights),
+        )
+        .on_click(ranges, move |ix, _, cx| {
+            if let Some(link) = links.get(ix).cloned() {
+                workspace
+                    .update(cx, |this, cx| this.open_file_link(&link, cx))
+                    .ok();
+            }
+        }),
+    )
 }
 
 pub(super) fn chip(icon: IconName, label: impl Into<SharedString>, tokens: &Tokens) -> Div {

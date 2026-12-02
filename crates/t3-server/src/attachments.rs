@@ -100,6 +100,9 @@ pub struct ResolvedAsset {
     pub download: bool,
     pub file_name: Option<String>,
     pub mime_type: Option<String>,
+    /// The response type, when the claims fix it (a workspace file's, from its extension).
+    pub content_type: Option<&'static str>,
+    pub content_security_policy: Option<&'static str>,
 }
 
 /// The files a claim copied, to remove again if the message is not accepted.
@@ -109,7 +112,7 @@ pub struct Claimed {
     pub paths: Vec<PathBuf>,
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
@@ -136,7 +139,7 @@ impl AttachmentStore {
         URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
     }
 
-    fn token(&self, claims: &impl serde::Serialize) -> String {
+    pub(crate) fn token(&self, claims: &impl serde::Serialize) -> String {
         let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims).unwrap_or_default());
         format!("{payload}.{}", self.sign(&payload))
     }
@@ -351,9 +354,15 @@ impl AttachmentStore {
         Ok(result)
     }
 
-    fn resolve_asset(&self, token: &str) -> Option<ResolvedAsset> {
+    fn resolve_asset(&self, token: &str, name: &str) -> Option<ResolvedAsset> {
         let claims: Value = self.verified(token)?;
-        if claims["kind"] != "attachment" || claims["expiresAt"].as_u64()? <= now_ms() {
+        if claims["expiresAt"].as_u64()? <= now_ms() {
+            return None;
+        }
+        if claims["kind"] == "workspace-file-exact" {
+            return crate::workspace_assets::resolve(&claims, name);
+        }
+        if claims["kind"] != "attachment" {
             return None;
         }
         let path = self.path_by_id(claims["attachmentId"].as_str()?)?;
@@ -362,6 +371,8 @@ impl AttachmentStore {
             download: claims["download"] == true,
             file_name: claims["fileName"].as_str().map(str::to_owned),
             mime_type: claims["mimeType"].as_str().map(str::to_owned),
+            content_type: None,
+            content_security_policy: None,
         })
     }
 
@@ -669,7 +680,7 @@ fn thread_segment(thread_id: &str) -> Option<String> {
     }
 }
 
-fn urlencode(name: &str) -> String {
+pub(crate) fn urlencode(name: &str) -> String {
     let mut out = String::new();
     for byte in name.bytes() {
         if byte.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&byte) {
@@ -682,7 +693,7 @@ fn urlencode(name: &str) -> String {
 }
 
 /// Width and height from an image's header (PNG, GIF, JPEG, WebP).
-fn image_dimensions(path: &Path) -> Option<(u32, u32)> {
+pub(crate) fn image_dimensions(path: &Path) -> Option<(u32, u32)> {
     use std::io::Read;
     let mut head = Vec::new();
     std::fs::File::open(path)
@@ -753,7 +764,11 @@ enum AssetError {
     NotFound,
 }
 
-pub(crate) fn register(registry: &mut Registry, store: &AttachmentStore) {
+pub(crate) fn register(
+    registry: &mut Registry,
+    store: &AttachmentStore,
+    orchestrator: &crate::orchestrator::Orchestrator,
+) {
     let s = store.clone();
     registry.register_unary(
         "attachments.createUploadUrl",
@@ -783,15 +798,19 @@ pub(crate) fn register(registry: &mut Registry, store: &AttachmentStore) {
         },
     );
     let s = store.clone();
+    let o = orchestrator.clone();
     registry.register_unary(
         "assets.createUrl",
         AuthScope::OrchestrationRead,
         move |_, input: AssetInput| {
-            let s = s.clone();
+            let (s, o) = (s.clone(), o.clone());
             async move {
+                if input.resource["_tag"] == "workspace-file" {
+                    return crate::workspace_assets::create_url(&o, &s, &input.resource).await;
+                }
                 if input.resource["_tag"] != "attachment" {
                     return Err(RpcError::defect(
-                        "This server serves only attachment assets.",
+                        "This server serves only attachment and workspace-file assets.",
                     ));
                 }
                 s.create_asset_url(&input.resource)
@@ -923,9 +942,14 @@ async fn write_upload(
 
 async fn asset(
     State(store): State<AttachmentStore>,
-    UrlPath((token, _name)): UrlPath<(String, String)>,
+    UrlPath((token, name)): UrlPath<(String, String)>,
 ) -> Response {
-    let Some(asset) = store.resolve_asset(&token) else {
+    let resolving = store.clone();
+    let Some(asset) = tokio::task::spawn_blocking(move || resolving.resolve_asset(&token, &name))
+        .await
+        .ok()
+        .flatten()
+    else {
         return text(StatusCode::NOT_FOUND, "Not Found");
     };
     let Ok(bytes) = tokio::fs::read(&asset.path).await else {
@@ -936,7 +960,9 @@ async fn asset(
         .extension()
         .map(|e| e.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let content_type = if asset.download {
+    let content_type = if let Some(fixed) = asset.content_type {
+        fixed.to_owned()
+    } else if asset.download {
         asset
             .mime_type
             .clone()
@@ -962,6 +988,12 @@ async fn asset(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+    if let Some(policy) = asset.content_security_policy {
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(policy),
+        );
+    }
     if asset.download {
         let name = asset
             .file_name

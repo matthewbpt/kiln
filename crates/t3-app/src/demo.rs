@@ -940,6 +940,20 @@ impl Backend for DemoBackend {
                         result,
                     });
             }
+            Command::ReadImage {
+                environment_id,
+                cwd,
+                path,
+                ..
+            } => {
+                let result = files::read_image(&path);
+                self.inner.lock().unwrap().broadcast(Update::FileRead {
+                    environment_id,
+                    cwd,
+                    path,
+                    result,
+                });
+            }
             Command::ReadFile {
                 environment_id,
                 cwd,
@@ -1800,7 +1814,9 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
                            Next I'll render the **sidebar**. A few notes:\n\n\
                            1. Threads sort by `updated_at`, newest first.\n\
                            2. Archived threads hide behind a toggle.\n\
-                           3. Status dots follow T3's precedence: *approval → running → error*."
+                           3. Status dots follow T3's precedence: *approval → running → error*.\n\n\
+                           The width clamp is in `crates/t3-app/src/ui/mod.rs:8`; the rest is in \
+                           [the plan](docs/PLAN.md#L3) and `/etc/hosts` stays plain."
                     .into(),
                 streaming: false,
             },
@@ -1811,7 +1827,7 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
                 name: "Bash".into(),
                 summary: "cargo clippy -p t3-app -- -D warnings".into(),
                 status: ToolStatus::Failed,
-                detail: "error: unused import: `HashSet`\n --> crates/t3-app/src/ui/sidebar.rs:3:24".into(),
+                detail: "error: unused import: `HashSet`\n --> crates/t3-app/src/ui/mod.rs:8:24".into(),
             },
         ),
         item(

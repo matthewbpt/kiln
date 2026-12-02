@@ -1234,6 +1234,49 @@ impl ClientBackend {
         });
     }
 
+    /// Fetches an image of a thread's workspace for the file viewer, through a signed asset URL.
+    fn read_image(
+        &self,
+        environment_id: EnvironmentId,
+        cwd: String,
+        thread_id: ThreadId,
+        path: String,
+    ) {
+        let shared = self.shared.clone();
+        let client = self.shared.registry.get(environment_id.as_str());
+        self.shared.handle.spawn(async move {
+            let result = match (client, crate::model::image_mime(&path)) {
+                (None, _) => Err("The environment is not available.".to_owned()),
+                (_, None) => Err("This file is not an image.".to_owned()),
+                (Some(client), Some(mime)) => {
+                    match client
+                        .fetch_workspace_image(
+                            thread_id.as_str(),
+                            &path,
+                            crate::model::IMAGE_MAX_BYTES,
+                        )
+                        .await
+                    {
+                        Ok(bytes) => Ok(crate::model::FileBody::Image {
+                            bytes: Arc::from(bytes),
+                            mime,
+                        }),
+                        Err(t3_client::attachments::AttachmentError::TooLarge(byte_length)) => {
+                            Ok(crate::model::FileBody::TooLarge { byte_length })
+                        }
+                        Err(error) => Err(error.to_string()),
+                    }
+                }
+            };
+            shared.broadcast(Update::FileRead {
+                environment_id,
+                cwd,
+                path,
+                result,
+            });
+        });
+    }
+
     /// Lists the folders on an environment's machine under a partly typed path.
     fn browse_directory(&self, environment_id: EnvironmentId, partial_path: String) {
         let shared = self.shared.clone();
@@ -1463,6 +1506,7 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::PullGitBranch { .. }
         | Command::ListDirectory { .. }
         | Command::ReadFile { .. }
+        | Command::ReadImage { .. }
         | Command::SearchEntries { .. }
         | Command::SearchThreads { .. }
         | Command::RenameProject { .. }
@@ -1691,6 +1735,12 @@ impl Backend for ClientBackend {
                 cwd,
                 path,
             } => self.read_file(environment_id, cwd, path),
+            Command::ReadImage {
+                environment_id,
+                cwd,
+                thread_id,
+                path,
+            } => self.read_image(environment_id, cwd, thread_id, path),
             Command::SearchEntries {
                 target,
                 environment_id,
