@@ -19,7 +19,7 @@ use tokio::sync::{Mutex, mpsc};
 use crate::capabilities::*;
 use crate::error::{ProviderError, Result};
 use crate::events::{ProviderEvent, ProviderSessionState, SessionStatus};
-use crate::models::{ProviderModel, ProviderProbe, ProviderSkill};
+use crate::models::{ProviderModel, ProviderProbe, ProviderSkill, UsageProbe};
 use crate::provider::{
     EventStream, InstanceConfig, NativeThread, OpenSessionInput, ProviderAdapter, ProviderDriver,
     ProviderInstance, ProviderSession, driver_kind,
@@ -127,6 +127,29 @@ impl CodexAdapter {
             "repo",
         ));
         found
+    }
+
+    /// The account's allowance (`account/rateLimits/read`). A failure is no answer, not a
+    /// verdict: signed-out or older Codex builds simply show no limits.
+    pub async fn probe_usage(&self, cwd: &std::path::Path) -> Option<UsageProbe> {
+        let server = self.server(cwd).await.ok()?;
+        let reply = server
+            .peer
+            .request_with_timeout(
+                "account/rateLimits/read",
+                json!({}),
+                std::time::Duration::from_secs(15),
+            )
+            .await
+            .ok()?;
+        let snapshot = reply["rateLimitsByLimitId"]["codex"]
+            .as_object()
+            .map(|_| &reply["rateLimitsByLimitId"]["codex"])
+            .unwrap_or(&reply["rateLimits"]);
+        Some(UsageProbe::Windows {
+            windows: usage::usage_windows(snapshot),
+            zero_spend_cap: false,
+        })
     }
 
     /// Lists the models Codex offers (`model/list`, all pages).
@@ -250,10 +273,12 @@ impl ProviderInstance for CodexInstance {
 
     async fn probe(&self, cwd: PathBuf) -> Result<ProviderProbe> {
         let skills = self.adapter.skills(&cwd);
+        let usage = self.adapter.probe_usage(&cwd).await;
         Ok(ProviderProbe {
             models: self.adapter.probe_models(cwd).await?,
             slash_commands: Vec::new(),
             skills,
+            usage,
         })
     }
 }

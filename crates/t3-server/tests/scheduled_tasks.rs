@@ -513,3 +513,121 @@ async fn webhook_tasks_get_a_token_that_rotates_and_never_run_by_the_clock() {
     assert_eq!(not_webhook["cause"][0]["error"]["message"], "Only webhook tasks have a URL token.");
     harness.stop().await;
 }
+
+// --- against what a real T3 server answered -------------------------------------------------
+
+/// A frame with its values reduced to their kinds, so the keys, their order and the kinds of
+/// value are compared and the instants, tokens and ids are not.
+fn shape(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(map.iter().map(|(k, v)| (k.clone(), shape(v))).collect()),
+        Value::Array(items) => Value::Array(items.iter().map(shape).collect()),
+        Value::String(_) => json!("string"),
+        Value::Number(_) => json!("number"),
+        other => other.clone(),
+    }
+}
+
+fn oracle() -> Value {
+    serde_json::from_str(include_str!(
+        "../../../docs/reference/fixtures/ws/oracle/scheduled-tasks.json"
+    ))
+    .unwrap()
+}
+
+fn keys(value: &Value) -> Vec<String> {
+    value.as_object().unwrap().keys().cloned().collect()
+}
+
+#[tokio::test]
+async fn our_frames_have_the_shape_a_real_t3_server_sent() {
+    let oracle = oracle();
+    let fake = FakeProvider::new();
+    let (_clock, harness) = start(&fake);
+    let harness = harness.await;
+    let repo = init_repo();
+    let mut rpc = harness.rpc().await;
+    project(&mut rpc, repo.path()).await;
+
+    let stream = rpc.subscribe("scheduledTasks.subscribe", json!({})).await;
+    let empty = rpc.next(stream).await;
+    assert_eq!(keys(&empty), keys(&oracle["subscribe-empty"]));
+
+    let cases = [
+        ("upsert-interval", "t-interval", json!({"type": "interval", "everyMs": 900000})),
+        ("upsert-fixed", "t-fixed", json!({"type": "fixed_time", "timeOfDay": "9:05", "weekdays": [1, 3]})),
+        ("upsert-once", "t-once", json!({"type": "once", "runAt": "2099-01-01T12:00:00+01:00"})),
+        ("upsert-webhook", "t-hook", json!({"type": "webhook"})),
+    ];
+    for (label, id, schedule) in cases {
+        let ours = rpc.ok("scheduledTasks.upsert", upsert(id, schedule)).await;
+        assert_eq!(shape(&ours), shape(&oracle[label]), "{label}");
+    }
+    let mut fresh = upsert("t-continue", json!({"type": "interval", "everyMs": 3600000}));
+    fresh["threadMode"] = json!("fresh_session");
+    let ours = rpc.ok("scheduledTasks.upsert", fresh).await;
+    assert_eq!(shape(&ours), shape(&oracle["upsert-fresh-session"]));
+    assert_eq!(ours["task"]["threadMode"], "fresh_session");
+
+    // The time zone is named, and the same list follows a change.
+    let listed = rpc
+        .next_matching(stream, |list| list["tasks"].as_array().is_some_and(|t| t.len() == 5))
+        .await;
+    assert_eq!(keys(&listed), keys(&oracle["subscribe-after-interval"]));
+
+    // A create keyed by command id lands on the id T3 derives from it.
+    let mut by_command = upsert("ignored", json!({"type": "interval", "everyMs": 3600000}));
+    by_command.as_object_mut().unwrap().remove("id");
+    by_command["commandId"] = json!("cmd-1");
+    let ours = rpc.ok("scheduledTasks.upsert", by_command).await;
+    assert_eq!(ours["task"]["id"], oracle["upsert-by-command-id"]["task"]["id"]);
+
+    // A project that does not exist is not refused on save; its runs fail, and a failed run is
+    // an answer, not an error.
+    let mut orphan = upsert("t-noproject", json!({"type": "interval", "everyMs": 3600000}));
+    orphan["projectId"] = json!("nope");
+    rpc.ok("scheduledTasks.upsert", orphan).await;
+    let ran = rpc.ok("scheduledTasks.runNow", json!({"id": "t-noproject"})).await;
+    assert_eq!(shape(&ran), shape(&oracle["run-now-unknown-project"]));
+    assert_eq!(ran["task"]["lastRunStatus"], "failed");
+    let error = ran["task"]["lastRunError"].as_str().unwrap();
+    assert!(
+        error.starts_with("Thread launch scheduled-task:t-noproject:")
+            && error.ends_with(":manual failed during resolve-project."),
+        "{error}"
+    );
+
+    // A worktree cannot be made in a folder that is not a repository: the task keeps the root.
+    let plain = tempfile::tempdir().unwrap();
+    rpc.ok(
+        "projects.mutate",
+        json!({"type": "project.create", "commandId": "p2", "projectId": "project-2",
+               "title": "Plain", "workspaceRoot": plain.path().display().to_string()}),
+    )
+    .await;
+    let mut worktree = upsert("t-worktree", json!({"type": "interval", "everyMs": 3600000}));
+    worktree["projectId"] = json!("project-2");
+    worktree["workspaceStrategy"] = json!({"type": "worktree", "baseRef": "main"});
+    let ours = rpc.ok("scheduledTasks.upsert", worktree).await;
+    assert_eq!(ours["task"]["workspaceStrategy"], oracle["upsert-worktree-on-non-git"]["task"]["workspaceStrategy"]);
+
+    // Errors: the same exits, word for word.
+    for (label, call, payload) in [
+        ("upsert-once-past", "scheduledTasks.upsert", upsert("t-past", json!({"type": "once", "runAt": "2001-01-01T12:00:00Z"}))),
+        ("upsert-interval-too-short", "scheduledTasks.upsert", upsert("t-short", json!({"type": "interval", "everyMs": 1000}))),
+        ("set-enabled-unknown", "scheduledTasks.setEnabled", json!({"id": "nope", "enabled": true})),
+        ("rotate-not-webhook", "scheduledTasks.rotateWebhookToken", json!({"id": "t-interval"})),
+        ("run-now-webhook", "scheduledTasks.runNow", json!({"id": "t-hook"})),
+        ("run-now-unknown", "scheduledTasks.runNow", json!({"id": "nope"})),
+        ("delivery-unknown", "scheduledTasks.getWebhookDelivery", json!({"id": "t-hook", "deliveryId": "x"})),
+    ] {
+        let ours = rpc.call(call, payload).await.unwrap_err();
+        assert_eq!(ours, oracle[label]["exit"], "{label}");
+    }
+    assert_eq!(
+        rpc.ok("scheduledTasks.listWebhookDeliveries", json!({"id": "t-hook", "acceptAnyOutcome": true})).await,
+        oracle["deliveries"]
+    );
+    assert_eq!(rpc.ok("scheduledTasks.delete", json!({"id": "nope"})).await, oracle["delete-unknown"]);
+    harness.stop().await;
+}

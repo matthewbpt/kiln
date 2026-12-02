@@ -10,7 +10,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use serde_json::{Value, json};
-use t3_providers::models::{ProviderModel, ProviderSkill, ProviderSlashCommand};
+use t3_providers::models::{
+    ProviderModel, ProviderProbe, ProviderSkill, ProviderSlashCommand, UsageProbe,
+    UsageUnavailableReason,
+};
 use t3_providers::provider::{InstanceConfig, ProviderDriver, ProviderInstance, driver_kind};
 
 /// One configured provider instance.
@@ -45,13 +48,51 @@ pub enum ProviderSetup {
 /// What an instance's composer completes: its slash commands and skills.
 type ComposerCatalog = (Vec<ProviderSlashCommand>, Vec<ProviderSkill>);
 
+/// `ServerProviderUsageLimits`: windows kept as wire values, in `makeUsageLimits` order.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct UsageLimits {
+    checked_at: String,
+    windows: Vec<Value>,
+    zero_spend_cap: bool,
+    /// `{reason, message?}` when the account has no windows to show.
+    unavailable: Option<Value>,
+}
+
+impl UsageLimits {
+    fn to_value(&self) -> Value {
+        let mut wire = json!({"checkedAt": self.checked_at, "windows": self.windows});
+        if self.zero_spend_cap {
+            wire["zeroSpendCap"] = json!(true);
+        }
+        if let Some(unavailable) = &self.unavailable {
+            wire["unavailable"] = unavailable.clone();
+        }
+        wire
+    }
+
+    /// `makeUsageLimits`: session, weekly, monthly, other; then by id.
+    fn sort(&mut self) {
+        let order = |window: &Value| match window["kind"].as_str() {
+            Some("session") => 0,
+            Some("weekly") => 1,
+            Some("monthly") => 2,
+            _ => 3,
+        };
+        self.windows.sort_by(|a, b| {
+            order(a)
+                .cmp(&order(b))
+                .then_with(|| a["id"].as_str().cmp(&b["id"].as_str()))
+        });
+    }
+}
+
 pub(crate) struct ProviderRegistry {
     specs: Vec<ProviderInstanceSpec>,
     models: RwLock<HashMap<String, Vec<ProviderModel>>>,
     /// What each instance's composer completes, from its last probe: slash commands and skills.
     composer: RwLock<HashMap<String, ComposerCatalog>>,
-    /// Latest usage windows per instance: `(checkedAt, windows by id)`.
-    usage: RwLock<HashMap<String, (String, Vec<Value>)>>,
+    /// What each instance's account allowance looks like (`ServerProvider.usageLimits`).
+    usage: RwLock<HashMap<String, UsageLimits>>,
     /// Bumped whenever what `server_providers` reports changes.
     changes: tokio::sync::watch::Sender<u64>,
 }
@@ -80,27 +121,103 @@ impl ProviderRegistry {
         self.changes.subscribe()
     }
 
-    /// Merges a provider's usage windows (by id) into what clients see for the instance.
+    /// Merges a provider's streamed usage windows (by id) into what clients see for the
+    /// instance (`applyUsageLimitsUpdate`). Repeats of what is already shown change nothing, and
+    /// an account known to have no windows stays that way.
     pub fn record_usage(
         &self,
         instance_id: &str,
         windows: &[t3_providers::events::UsageWindow],
         checked_at: &str,
     ) {
+        if windows.is_empty() {
+            return;
+        }
         {
             let mut usage = self.usage.write().unwrap();
-            let entry = usage
-                .entry(instance_id.to_owned())
-                .or_insert_with(|| (checked_at.to_owned(), Vec::new()));
-            entry.0 = checked_at.to_owned();
+            let previous = usage.get(instance_id);
+            if previous.is_some_and(|p| {
+                p.unavailable.as_ref().map(|u| &u["reason"]) == Some(&json!("unsupported"))
+            }) {
+                return;
+            }
+            let mut next = previous.cloned().unwrap_or_else(|| UsageLimits {
+                // A stream that beats the first probe has no baseline to merge into.
+                unavailable: Some(json!({"reason": "probeFailed"})),
+                ..UsageLimits::default()
+            });
+            let mut changed = false;
             for window in windows {
-                let wire = usage_window_json(window);
-                match entry.1.iter_mut().find(|w| w["id"] == wire["id"]) {
-                    Some(existing) => *existing = wire,
-                    None => entry.1.push(wire),
+                let mut wire = usage_window_json(window);
+                let existing = next.windows.iter().position(|w| w["id"] == wire["id"]);
+                if let Some(index) = existing {
+                    for key in ["resetsAt", "windowDurationMins"] {
+                        if wire.get(key).is_none()
+                            && let Some(kept) = next.windows[index].get(key)
+                        {
+                            wire[key] = kept.clone();
+                        }
+                    }
+                    if next.windows[index] == wire {
+                        continue;
+                    }
+                    next.windows[index] = wire;
+                } else {
+                    next.windows.push(wire);
+                }
+                changed = true;
+            }
+            if !changed && previous.is_some() {
+                return;
+            }
+            next.checked_at = checked_at.to_owned();
+            next.sort();
+            usage.insert(instance_id.to_owned(), next);
+        }
+        self.changes.send_modify(|revision| *revision += 1);
+    }
+
+    /// Takes what a probe read of the account's allowance (`resolveUsageLimitsAfterProbe`): a
+    /// reading replaces the windows, an account without windows clears them, and a probe that
+    /// failed keeps the last good reading.
+    fn apply_usage_probe(&self, instance_id: &str, probe: &UsageProbe, checked_at: &str) {
+        let probed = match probe {
+            UsageProbe::Windows {
+                windows,
+                zero_spend_cap,
+            } => UsageLimits {
+                checked_at: checked_at.to_owned(),
+                windows: windows.iter().map(usage_window_json).collect(),
+                zero_spend_cap: *zero_spend_cap,
+                unavailable: None,
+            },
+            UsageProbe::Unavailable { reason, message } => {
+                let mut unavailable = json!({"reason": match reason {
+                    UsageUnavailableReason::Unsupported => "unsupported",
+                    UsageUnavailableReason::ProbeFailed => "probeFailed",
+                }});
+                if let Some(message) = message {
+                    unavailable["message"] = json!(message);
+                }
+                UsageLimits {
+                    checked_at: checked_at.to_owned(),
+                    unavailable: Some(unavailable),
+                    ..UsageLimits::default()
                 }
             }
+        };
+        let mut probed = probed;
+        probed.sort();
+        let mut usage = self.usage.write().unwrap();
+        let keep = usage.get(instance_id).is_some_and(|published| {
+            published.unavailable.is_none()
+                && probed.unavailable.as_ref().map(|u| &u["reason"]) == Some(&json!("probeFailed"))
+        });
+        if keep || usage.get(instance_id) == Some(&probed) {
+            return;
         }
+        usage.insert(instance_id.to_owned(), probed);
+        drop(usage);
         self.changes.send_modify(|revision| *revision += 1);
     }
 
@@ -144,6 +261,13 @@ impl ProviderRegistry {
                             changed = true;
                         }
                     }
+                    if let Some(usage) = &probe.usage {
+                        self.apply_usage_probe(
+                            &spec.instance_id,
+                            usage,
+                            &t3_protocol::time::Timestamp::from(chrono::Utc::now()).to_string(),
+                        );
+                    }
                     let found = (probe.slash_commands, probe.skills);
                     let mut composer = self.composer.write().unwrap();
                     if composer.get(&spec.instance_id) != Some(&found) {
@@ -158,6 +282,25 @@ impl ProviderRegistry {
         }
         if changed {
             self.changes.send_modify(|revision| *revision += 1);
+        }
+    }
+
+    /// Re-reads each account's allowance and nothing else (`refreshProviders` with `limitsOnly`).
+    pub async fn probe_usage(&self, cwd: PathBuf) {
+        for spec in &self.specs {
+            match spec.instance.probe(cwd.clone()).await {
+                Ok(ProviderProbe {
+                    usage: Some(usage), ..
+                }) => self.apply_usage_probe(
+                    &spec.instance_id,
+                    &usage,
+                    &t3_protocol::time::Timestamp::from(chrono::Utc::now()).to_string(),
+                ),
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(instance = %spec.instance_id, %error, "usage probe failed")
+                }
+            }
         }
     }
 
@@ -194,12 +337,44 @@ impl ProviderRegistry {
                     "slashCommands": slash_commands,
                     "skills": skills,
                 });
-                if let Some((checked, windows)) = self.usage.read().unwrap().get(&spec.instance_id) {
-                    provider["usageLimits"] = json!({"checkedAt": checked, "windows": windows});
+                if let Some(usage) = self.usage.read().unwrap().get(&spec.instance_id) {
+                    provider["usageLimits"] = usage.to_value();
                 }
                 provider
             })
             .collect()
+    }
+}
+
+/// `/usage-limits` (`USAGE_LIMITS_COMMAND`): offered, for clients that opt in, by each available
+/// provider that has limits to show (`withUsageLimitsCommands`).
+pub(crate) fn with_usage_limits_command(providers: &mut [Value]) {
+    let command =
+        json!({"name": "usage-limits", "description": "Show this provider's usage limits"});
+    let has_limits = |provider: &Value| {
+        provider["enabled"] == true
+            && provider["installed"] == true
+            && provider["status"] == "ready"
+            && !provider["usageLimits"].is_null()
+    };
+    let drivers: Vec<Value> = providers
+        .iter()
+        .filter(|provider| has_limits(provider))
+        .map(|provider| provider["driver"].clone())
+        .collect();
+    for provider in providers {
+        if !drivers.contains(&provider["driver"]) {
+            continue;
+        }
+        let mut commands: Vec<Value> = provider["slashCommands"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|existing| existing["name"] != "usage-limits")
+            .collect();
+        commands.push(command.clone());
+        provider["slashCommands"] = Value::Array(commands);
     }
 }
 
@@ -321,4 +496,189 @@ fn detect(home: &Path) -> Vec<ProviderInstanceSpec> {
         });
     }
     specs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use t3_providers::events::{UsageWindow, UsageWindowKind};
+
+    fn window(id: &str, kind: UsageWindowKind, used: f64, reset: Option<i64>) -> UsageWindow {
+        UsageWindow {
+            id: id.into(),
+            kind,
+            label: id.into(),
+            used_percent: used,
+            resets_at_epoch_secs: reset,
+            window_duration_mins: reset.map(|_| 300),
+        }
+    }
+
+    fn registry() -> ProviderRegistry {
+        ProviderRegistry::new(&ProviderSetup::Explicit(Vec::new()), Path::new("/home"))
+    }
+
+    fn limits(registry: &ProviderRegistry) -> Value {
+        registry.usage.read().unwrap()["i"].to_value()
+    }
+
+    #[test]
+    fn a_probe_replaces_the_windows_and_sorts_them_by_kind_then_id() {
+        let registry = registry();
+        registry.apply_usage_probe(
+            "i",
+            &UsageProbe::Windows {
+                windows: vec![
+                    window("monthly_spend", UsageWindowKind::Monthly, 3.0, None),
+                    window(
+                        "seven_day",
+                        UsageWindowKind::Weekly,
+                        10.0,
+                        Some(1_796_799_600),
+                    ),
+                    window(
+                        "five_hour",
+                        UsageWindowKind::Session,
+                        71.0,
+                        Some(1_796_212_800),
+                    ),
+                ],
+                zero_spend_cap: false,
+            },
+            "2026-12-02T08:00:00.000Z",
+        );
+        let ids: Vec<_> = limits(&registry)["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| w["id"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(ids, ["five_hour", "seven_day", "monthly_spend"]);
+        assert_eq!(
+            limits(&registry)["windows"][0]["resetsAt"],
+            "2026-12-02T12:00:00.000Z"
+        );
+        assert_eq!(limits(&registry)["checkedAt"], "2026-12-02T08:00:00.000Z");
+    }
+
+    #[test]
+    fn a_stream_update_merges_by_id_and_keeps_the_reset_it_does_not_repeat() {
+        let registry = registry();
+        registry.apply_usage_probe(
+            "i",
+            &UsageProbe::Windows {
+                windows: vec![window(
+                    "five_hour",
+                    UsageWindowKind::Session,
+                    71.0,
+                    Some(1_796_212_800),
+                )],
+                zero_spend_cap: false,
+            },
+            "2026-12-02T08:00:00.000Z",
+        );
+        registry.record_usage(
+            "i",
+            &[window("five_hour", UsageWindowKind::Session, 80.0, None)],
+            "2026-12-02T09:00:00.000Z",
+        );
+        let shown = limits(&registry);
+        assert_eq!(shown["windows"][0]["usedPercent"], 80.0);
+        assert_eq!(shown["windows"][0]["resetsAt"], "2026-12-02T12:00:00.000Z");
+        assert_eq!(shown["checkedAt"], "2026-12-02T09:00:00.000Z");
+        // The same reading again is not news: the revision and the time stay.
+        let before = *registry.changes().borrow();
+        registry.record_usage(
+            "i",
+            &[window("five_hour", UsageWindowKind::Session, 80.0, None)],
+            "2026-12-02T10:00:00.000Z",
+        );
+        assert_eq!(*registry.changes().borrow(), before);
+        assert_eq!(limits(&registry)["checkedAt"], "2026-12-02T09:00:00.000Z");
+    }
+
+    #[test]
+    fn an_account_without_windows_ignores_streamed_ones() {
+        let registry = registry();
+        registry.apply_usage_probe(
+            "i",
+            &UsageProbe::Unavailable {
+                reason: UsageUnavailableReason::Unsupported,
+                message: None,
+            },
+            "2026-12-02T08:00:00.000Z",
+        );
+        registry.record_usage(
+            "i",
+            &[window("five_hour", UsageWindowKind::Session, 80.0, None)],
+            "2026-12-02T09:00:00.000Z",
+        );
+        assert_eq!(
+            limits(&registry),
+            json!({"checkedAt": "2026-12-02T08:00:00.000Z", "windows": [],
+                   "unavailable": {"reason": "unsupported"}})
+        );
+    }
+
+    #[test]
+    fn a_failed_probe_keeps_the_last_good_reading() {
+        let registry = registry();
+        registry.apply_usage_probe(
+            "i",
+            &UsageProbe::Windows {
+                windows: vec![window("five_hour", UsageWindowKind::Session, 71.0, None)],
+                zero_spend_cap: false,
+            },
+            "2026-12-02T08:00:00.000Z",
+        );
+        registry.apply_usage_probe(
+            "i",
+            &UsageProbe::Unavailable {
+                reason: UsageUnavailableReason::ProbeFailed,
+                message: Some("timed out".into()),
+            },
+            "2026-12-02T09:00:00.000Z",
+        );
+        assert_eq!(limits(&registry)["windows"][0]["usedPercent"], 71.0);
+        assert_eq!(limits(&registry)["checkedAt"], "2026-12-02T08:00:00.000Z");
+    }
+
+    #[test]
+    fn a_stream_before_any_probe_is_flagged_as_unprobed() {
+        let registry = registry();
+        registry.record_usage(
+            "i",
+            &[window("five_hour", UsageWindowKind::Session, 80.0, None)],
+            "2026-12-02T09:00:00.000Z",
+        );
+        assert_eq!(
+            limits(&registry)["unavailable"],
+            json!({"reason": "probeFailed"})
+        );
+        assert_eq!(limits(&registry)["windows"][0]["id"], "five_hour");
+    }
+
+    #[test]
+    fn the_usage_limits_command_goes_to_providers_of_a_driver_that_shows_limits() {
+        let provider = |id: &str, driver: &str, limits: Value| {
+            json!({"instanceId": id, "driver": driver, "enabled": true, "installed": true,
+                   "status": "ready", "usageLimits": limits,
+                   "slashCommands": [{"name": "compact"}]})
+        };
+        let mut providers = vec![
+            provider(
+                "claudeAgent",
+                "claudeAgent",
+                json!({"checkedAt": "t", "windows": []}),
+            ),
+            provider("codex", "codex", Value::Null),
+        ];
+        with_usage_limits_command(&mut providers);
+        assert_eq!(
+            providers[0]["slashCommands"],
+            json!([{"name": "compact"},
+                   {"name": "usage-limits", "description": "Show this provider's usage limits"}])
+        );
+        assert_eq!(providers[1]["slashCommands"], json!([{"name": "compact"}]));
+    }
 }

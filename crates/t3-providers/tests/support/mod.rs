@@ -113,6 +113,19 @@ pub async fn collect_turn(events: &mut EventStream) -> Vec<ProviderEvent> {
 }
 
 /// One line per event, ignoring intermediate streaming snapshots.
+/// The context measurements the turn reported, in order (`tokenUsage` of each turn update).
+pub fn token_usages(events: &[ProviderEvent]) -> Vec<Value> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            ProviderEvent::TurnUpdated { turn } if turn.token_usage.is_some() => {
+                Some(serde_json::to_value(turn.token_usage.as_ref()).unwrap())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 pub fn describe_all(events: &[ProviderEvent]) -> Vec<String> {
     events.iter().filter_map(describe).collect()
 }
@@ -122,6 +135,8 @@ pub fn describe(event: &ProviderEvent) -> Option<String> {
     let s = |v: &Value| v.as_str().unwrap_or("-").to_string();
     Some(match v["type"].as_str().unwrap() {
         "provider_session.updated" => format!("session {}", s(&v["session"]["status"])),
+        // Context measurements are checked on their own (`token_usages`).
+        "provider_turn.updated" if !v["turn"]["tokenUsage"].is_null() => return None,
         "provider_turn.updated" => {
             format!("turn {} {}", s(&v["turn"]["id"]), s(&v["turn"]["status"]))
         }

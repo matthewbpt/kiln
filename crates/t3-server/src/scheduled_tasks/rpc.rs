@@ -6,7 +6,8 @@ use serde_json::{Value, json};
 use t3_protocol::auth::AuthScope;
 use t3_protocol::ids::ScheduledTaskId;
 use t3_protocol::scheduled_task::{
-    IdInput, ListResult, MutationResult, ScheduledTaskError, SetEnabledInput, UpsertInput,
+    IdInput, ListResult, MIN_INTERVAL_MS, MutationResult, ScheduledTaskError, SetEnabledInput,
+    UpsertInput, UpsertSchedule,
 };
 
 use super::service::ScheduledTaskService;
@@ -61,7 +62,18 @@ pub(crate) fn register(registry: &mut Registry, service: &ScheduledTaskService) 
         AuthScope::OrchestrationOperate,
         move |_, input: UpsertInput| {
             let s = s.clone();
-            async move { s.upsert(input).await.map_err(failure) }
+            async move {
+                // T3 decodes this bound with the payload, so a short interval is a defect, not a
+                // `ScheduledTaskError`.
+                if let UpsertSchedule::Interval { every_ms } = &input.schedule
+                    && *every_ms < MIN_INTERVAL_MS
+                {
+                    return Err(RpcError::Die(json!(format!(
+                        "Expected a value greater than or equal to {MIN_INTERVAL_MS}\n  at [\"schedule\"][\"everyMs\"]"
+                    ))));
+                }
+                s.upsert(input).await.map_err(failure)
+            }
         },
     );
 

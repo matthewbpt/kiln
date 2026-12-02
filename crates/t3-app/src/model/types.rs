@@ -309,6 +309,8 @@ pub enum ThreadStatus {
 /// and `threadSort.ts` read the same fields).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ThreadActivity {
+    /// How often and from which searches the user opened the thread (ranks search results).
+    pub opens: Option<t3_search::ThreadOpens>,
     pub run_requested_at: Option<DateTime<Utc>>,
     pub run_started_at: Option<DateTime<Utc>>,
     /// When the latest run reached a terminal status.
@@ -360,6 +362,8 @@ pub struct ThreadActivity {
     pub monitor_holds_wake: bool,
     /// The failure is a provider usage limit.
     pub usage_limited: bool,
+    /// When the provider says the limit lifts (`usageLimitResetAt`).
+    pub usage_limit_reset_at: Option<DateTime<Utc>>,
 }
 
 /// A request the agent is waiting on.

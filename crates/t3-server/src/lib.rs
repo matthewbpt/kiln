@@ -38,6 +38,8 @@ mod session;
 mod sessions;
 pub mod settlement;
 pub mod terminal;
+mod thread_search;
+pub mod usage;
 mod vcs_rpc;
 mod workspace;
 
@@ -248,6 +250,8 @@ impl App {
         methods::register(&mut registry, self.state.clone());
         access::register(&mut registry, self.state.clone());
         orchestration_rpc::register(&mut registry, &self.state.orchestrator);
+        thread_search::register(&mut registry, &self.state.orchestrator);
+        usage::register(&mut registry, user_home());
         self.peer.register(&mut registry);
         workspace::register(&mut registry, &self.state.orchestrator);
         vcs_rpc::register(
@@ -445,4 +449,9 @@ impl RunningServer {
     pub async fn wait(self) {
         let _ = self.task.await;
     }
+}
+
+/// The home directory whose agent transcripts the usage summary reads.
+fn user_home() -> PathBuf {
+    std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"))
 }

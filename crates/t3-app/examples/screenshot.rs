@@ -8,7 +8,7 @@
 //!       [--revert N] [--turn-diff N]
 //!       [--files] [--open PATH]... [--expand DIR]... [--source] [--tab N] [--size WxH]
 //!       [--git commit|confirm:ACTION|run:ACTION]...
-//!       [--attach] [--send-attached] [--compose TEXT] [--queue]
+//!       [--attach] [--send-attached] [--compose TEXT] [--queue] [--usage strip]
 //! `--attach` puts a generated image and a text file in the composer; `--send-attached` also
 //! sends them (with `--demo`, so the transcript shows them as sent).
 //! `--compose TEXT` types TEXT in the composer (`@ma` and `/` open the suggestion popup); `--queue`
@@ -91,6 +91,7 @@ fn main() {
     let (mut demo, mut terminal, mut diff) = (false, None::<String>, false);
     let (mut tasks, mut select_thread) = (false, None::<String>);
     let (mut palette, mut settings) = (None::<String>, false);
+    let mut search_open = false;
     let (mut list_mode, mut open_shelves) = (None::<String>, false);
     let mut size_arg = None::<(f32, f32)>;
     let (mut files, mut open_files, mut expand) =
@@ -100,6 +101,7 @@ fn main() {
     let (mut revert, mut turn_diff) = (None::<usize>, None::<u64>);
     let (mut attach, mut send_attached) = (false, false);
     let (mut compose, mut queue) = (None::<String>, false);
+    let mut usage: Vec<String> = Vec::new();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--pair" => options.pair = args.next(),
@@ -113,6 +115,10 @@ fn main() {
             "--select-thread" => select_thread = args.next(),
             "--settings" => settings = true,
             "--palette" => palette = Some(args.next().unwrap_or_default()),
+            "--search-open" => {
+                palette = args.next();
+                search_open = true;
+            }
             "--terminal" => terminal = args.next(),
             "--list-mode" => list_mode = args.next(),
             "--open-shelves" => open_shelves = true,
@@ -123,6 +129,7 @@ fn main() {
             "--attach" => attach = true,
             "--compose" => compose = args.next(),
             "--queue" => queue = true,
+            "--usage" => usage.extend(args.next()),
             "--send-attached" => {
                 attach = true;
                 send_attached = true;
@@ -236,6 +243,9 @@ fn main() {
                             if queue {
                                 ws.queue_for_screenshot(cx);
                             }
+                            for what in &usage {
+                                ws.usage_for_screenshot(what, cx);
+                            }
                             if let Some(text) = &compose {
                                 ws.compose_for_screenshot(text, window, cx);
                             }
@@ -274,6 +284,15 @@ fn main() {
                     });
                 }
                 cx.background_executor().timer(Duration::from_secs(3)).await;
+                if search_open {
+                    // Open the first message hit, as a click would, and let the list settle on it.
+                    let _ = window.update(cx, |_, window, cx| {
+                        view.update(cx, |ws, cx| {
+                            ws.run_palette_selection_for_screenshot(window, cx)
+                        })
+                    });
+                    cx.background_executor().timer(Duration::from_secs(2)).await;
+                }
                 // Images decode off the main thread after the first draw that asks for them: draw
                 // once to start them, give them a moment, then draw the frame to save.
                 let _ = window.update(cx, |_, window, cx| window.draw(cx).clear(cx));

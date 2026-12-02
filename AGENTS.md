@@ -37,6 +37,7 @@ Capturing real frames from it beats guessing.
 | `t3-protocol`  | Wire types (serde) matching `packages/contracts`, RPC framing, ids. No I/O.            |
 | `t3-domain`    | Orchestrator: commands → events → projections. Pure, no I/O.                           |
 | `t3-store`     | SQLite persistence (events, projections, receipts, outbox).                            |
+| `t3-search`    | Thread search: query folding, message grading, snippets, highlights, ranking. Pure.   |
 | `t3-git`       | Git worktrees, checkpoints (hidden refs), diffs.                                       |
 | `t3-providers` | Provider trait + adapters: Claude (CLI stream-json), Codex (app-server), ACP/Antigravity |
 | `t3-mcp`       | T3 MCP server exposed to agents (orchestration tools).                                 |

@@ -9,6 +9,7 @@
 mod git_actions;
 pub mod map;
 pub mod network;
+mod usage;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -491,6 +492,7 @@ async fn mirror_thread(shared: Arc<Shared>, thread_id: ThreadId, subscription: T
     let mut told_failure: Option<Option<String>> = None;
     let mut tasks: Option<Vec<Task>> = None;
     let mut queue: Option<crate::model::ThreadQueue> = None;
+    let mut context: Option<Option<crate::model::usage::ContextWindow>> = None;
     loop {
         let next_checkpoints = state.read().projection.as_ref().map(map::checkpoints);
         if let Some(next) = next_checkpoints
@@ -526,6 +528,16 @@ async fn mirror_thread(shared: Arc<Shared>, thread_id: ThreadId, subscription: T
             shared.broadcast(Update::TasksLoaded {
                 thread_id: thread_id.clone(),
                 tasks: next_tasks,
+            });
+        }
+        let next_context = state.read().projection.as_ref().map(usage::context_window);
+        if let Some(next_context) = next_context
+            && context.as_ref() != Some(&next_context)
+        {
+            context = Some(next_context.clone());
+            shared.broadcast(Update::ContextLoaded {
+                thread_id: thread_id.clone(),
+                context: next_context,
             });
         }
         let next_queue = state.read().projection.as_ref().map(map::queue);
@@ -1024,6 +1036,35 @@ impl ClientBackend {
         });
     }
 
+    /// Searches every message of each environment (`orchestration.searchThreads`); each answers on
+    /// its own, so a slow machine does not hold up the rest.
+    fn search_threads(&self, query: String, environment_ids: Vec<EnvironmentId>) {
+        for environment_id in environment_ids {
+            let shared = self.shared.clone();
+            let client = self.shared.registry.get(environment_id.as_str());
+            let query = query.clone();
+            let environment = environment_id.clone();
+            self.shared.handle.spawn(async move {
+                let result = match client {
+                    None => Err("The environment is not available.".to_owned()),
+                    Some(client) => client
+                        .call(
+                            "orchestration.searchThreads",
+                            map::search_threads_input(&query),
+                        )
+                        .await
+                        .map(|value| map::search_hits(&environment, &value))
+                        .map_err(|error| error.to_string()),
+                };
+                shared.broadcast(Update::ThreadsSearched {
+                    query,
+                    environment_id,
+                    result,
+                });
+            });
+        }
+    }
+
     /// Reads a workspace file (the file viewer). A file that is not text is reported with its
     /// size instead of failing.
     fn read_file(&self, environment_id: EnvironmentId, cwd: String, path: String) {
@@ -1283,6 +1324,7 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::ListDirectory { .. }
         | Command::ReadFile { .. }
         | Command::SearchEntries { .. }
+        | Command::SearchThreads { .. }
         | Command::RenameProject { .. }
         | Command::SetProjectArchived { .. }
         | Command::SetProjectPinned { .. }
@@ -1454,6 +1496,10 @@ impl Backend for ClientBackend {
                 cwd,
                 query,
             } => self.search_entries(target, environment_id, cwd, query),
+            Command::SearchThreads {
+                query,
+                environment_ids,
+            } => self.search_threads(query, environment_ids),
             launch @ Command::LaunchThread { .. } => self.launch_thread(launch),
             Command::LoadAttachment {
                 thread_id,

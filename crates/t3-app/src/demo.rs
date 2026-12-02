@@ -288,6 +288,15 @@ impl Backend for DemoBackend {
             thread_id: ThreadId::new("t-sidebar"),
             tasks: demo_tasks(),
         });
+        let _ = tx.try_send(Update::ContextLoaded {
+            thread_id: ThreadId::new("t-sidebar"),
+            context: Some(crate::model::usage::ContextWindow {
+                used_tokens: 118_400,
+                max_tokens: Some(200_000),
+                auto_compact_threshold: Some(167_000),
+                updated_at: Some(Utc::now()),
+            }),
+        });
         inner.subscribers.push(tx);
         rx
     }
@@ -396,6 +405,64 @@ impl Backend for DemoBackend {
                 };
                 if let Some(text) = started {
                     self.start_turn(thread_id, text, RuntimeMode::FullAccess);
+                }
+            }
+            Command::SearchThreads {
+                query,
+                environment_ids,
+            } => {
+                let mut inner = self.inner.lock().unwrap();
+                let matcher = t3_search::MessageMatcher::new(&query);
+                let mut hits: Vec<crate::model::search::SearchHit> = Vec::new();
+                for (thread_id, items) in &inner.snapshot.transcripts {
+                    let Some(project) = inner
+                        .snapshot
+                        .threads
+                        .iter()
+                        .find(|t| &t.id == thread_id)
+                        .and_then(|t| {
+                            inner
+                                .snapshot
+                                .projects
+                                .iter()
+                                .find(|p| p.id == t.project_id)
+                        })
+                    else {
+                        continue;
+                    };
+                    // The newest matching message of each thread, as the server picks one.
+                    let best = items.iter().rev().find_map(|item| {
+                        let (text, from_user) = match &item.kind {
+                            ItemKind::UserMessage { text, .. } => (text, true),
+                            ItemKind::AssistantMessage { markdown, .. } => (markdown, false),
+                            _ => return None,
+                        };
+                        matcher.grade(text).map(|m| (item, text, from_user, m))
+                    });
+                    if let Some((item, text, from_user, matched)) = best {
+                        hits.push(crate::model::search::SearchHit {
+                            environment_id: project.environment_id.clone(),
+                            thread_id: thread_id.clone(),
+                            message_id: Some(item.id.as_str().to_owned()),
+                            from_user,
+                            snippet: t3_search::build_search_snippet(text, matched.offset),
+                            created_at: Some(item.created_at.to_rfc3339()),
+                            quality: Some(matched.quality),
+                            hits: Some(1),
+                        });
+                    }
+                }
+                for environment_id in environment_ids {
+                    let result = Ok(hits
+                        .iter()
+                        .filter(|h| h.environment_id == environment_id)
+                        .cloned()
+                        .collect());
+                    inner.broadcast(Update::ThreadsSearched {
+                        query: query.clone(),
+                        environment_id,
+                        result,
+                    });
                 }
             }
             Command::SearchEntries { target, query, .. } => {
@@ -1812,7 +1879,23 @@ fn demo_catalog() -> Catalog {
             "instanceId": "claudeAgent", "driver": "claudeAgent", "displayName": "Claude",
             "enabled": true, "installed": true, "status": "ready",
             "supportsConversationRollback": true,
+            "usageLimits": {
+                "checkedAt": (Utc::now() - chrono::Duration::minutes(2)).to_rfc3339(),
+                "windows": [
+                    {"id": "five_hour", "kind": "session", "label": "Session", "usedPercent": 71.0,
+                     "resetsAt": (Utc::now() + chrono::Duration::minutes(143)).to_rfc3339(),
+                     "windowDurationMins": 300},
+                    {"id": "seven_day", "kind": "weekly", "label": "Weekly", "usedPercent": 10.0,
+                     "resetsAt": (Utc::now() + chrono::Duration::days(6)).to_rfc3339(),
+                     "windowDurationMins": 10_080},
+                    {"id": "seven_day_fable_5", "kind": "weekly", "label": "Weekly · Fable 5",
+                     "usedPercent": 92.0,
+                     "resetsAt": (Utc::now() + chrono::Duration::days(3)).to_rfc3339(),
+                     "windowDurationMins": 10_080}
+                ]
+            },
             "slashCommands": [
+                {"name": "usage-limits", "description": "Show this provider's usage limits"},
                 {"name": "compact", "description": "Summarize the conversation and reduce context usage"},
                 {"name": "context", "description": "Show what is using the context window"},
                 {"name": "cost", "description": "Show token usage and cost for this session"},

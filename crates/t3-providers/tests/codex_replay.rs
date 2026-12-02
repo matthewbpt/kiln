@@ -6,7 +6,7 @@ mod support;
 
 use serde_json::{Value, json};
 use support::codex;
-use support::{WORKSPACE, collect_turn, collect_until, describe_all, turn};
+use support::{WORKSPACE, collect_turn, collect_until, describe_all, token_usages, turn};
 use t3_providers::events::{ApprovalDecision, ProviderEvent, TurnStatus};
 use t3_providers::provider::{
     InteractionMode, NativeThread, ProviderAdapter, RuntimeMode, RuntimeRequestResponse,
@@ -72,6 +72,14 @@ async fn simple_turn_streams_the_reply_and_completes() {
     let terminal = json_of(seen.last().unwrap());
     assert_eq!(terminal["usage"]["total"]["totalTokens"], 22737);
     assert_eq!(terminal["threadDisposition"], "reusable");
+    // `thread/tokenUsage/updated` reports how full the context window is, as it happens.
+    assert_eq!(
+        token_usages(&seen),
+        [
+            json!({"usedTokens": 22_737, "maxTokens": 258_400, "inputTokens": 22_730,
+                "cachedInputTokens": 6912, "outputTokens": 7, "reasoningOutputTokens": 0})
+        ]
+    );
 
     // The handshake, per-thread config and first turn, as T3 sends them.
     let written = replay.script.outbound_frames();
@@ -175,7 +183,7 @@ async fn a_reroute_updates_the_turns_model() {
     let models: Vec<_> = first
         .iter()
         .map(json_of)
-        .filter(|e| e["type"] == "provider_turn.updated")
+        .filter(|e| e["type"] == "provider_turn.updated" && e["turn"]["tokenUsage"].is_null())
         .map(|e| e["turn"]["model"].as_str().unwrap().to_string())
         .collect();
     assert_eq!(models, ["gpt-6-luna", "gpt-6-astra"]);

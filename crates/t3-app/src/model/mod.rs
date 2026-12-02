@@ -27,11 +27,13 @@ pub mod projects;
 pub mod pull_requests;
 pub mod question;
 pub mod queue;
+pub mod search;
 pub mod sidebar;
 pub mod snooze;
 mod tasks;
 mod transcript;
 mod types;
+pub mod usage;
 
 #[cfg(test)]
 mod tests;
@@ -113,6 +115,11 @@ pub enum Update {
     TasksLoaded {
         thread_id: ThreadId,
         tasks: Vec<Task>,
+    },
+    /// How full a thread's context window is, from its projection (`None`: not measured).
+    ContextLoaded {
+        thread_id: ThreadId,
+        context: Option<usage::ContextWindow>,
     },
     /// The environment's providers and models (its server config changed).
     ProvidersUpdated {
@@ -233,6 +240,12 @@ pub enum Update {
         query: String,
         result: Result<Vec<FileEntry>, String>,
     },
+    /// One environment's answer to a [`Command::SearchThreads`].
+    ThreadsSearched {
+        query: String,
+        environment_id: EnvironmentId,
+        result: Result<Vec<search::SearchHit>, String>,
+    },
     /// The messages waiting behind a thread's running agent (from its projection).
     QueueLoaded {
         thread_id: ThreadId,
@@ -322,6 +335,14 @@ pub enum Command {
         visited_at: DateTime<Utc>,
         /// The user opened the thread, as opposed to new activity on an open one.
         opened: bool,
+        /// The palette query the thread was picked from (`thread.visit`'s `searchQuery`).
+        search_query: Option<String>,
+    },
+    /// Search every message of the listed environments (`orchestration.searchThreads`); answered
+    /// by one [`Update::ThreadsSearched`] each.
+    SearchThreads {
+        query: String,
+        environment_ids: Vec<EnvironmentId>,
     },
     /// `thread.settle` / `thread.unsettle`.
     SetThreadSettled {
@@ -630,12 +651,21 @@ pub enum ComposerAction {
 
 #[derive(Default)]
 pub struct AppState {
+    thread_search: search::ThreadSearch,
+    /// The message a search hit opened, until the user dismisses it.
+    find_target: Option<search::FindTarget>,
+    /// The search a thread was just opened from: sent with its `thread.visit`.
+    pending_pick: Option<(ThreadId, String)>,
     environments: Vec<Environment>,
     projects: Vec<Project>,
     threads: HashMap<ThreadId, ThreadShell>,
     transcripts: HashMap<ThreadId, Transcript>,
     /// The subagent rows each thread's projection lists (see [`tasks`]).
     tasks: HashMap<ThreadId, Vec<Task>>,
+    /// Each thread's context-window fill, from its projection (see [`usage`]).
+    contexts: HashMap<ThreadId, usage::ContextWindow>,
+    /// The thread whose limits strip is open above the composer (`/usage-limits`).
+    usage_strip: Option<ThreadId>,
     selected: Option<ThreadId>,
     /// Groups of the thread list the user closed.
     collapsed: HashSet<GroupKey>,
@@ -806,6 +836,11 @@ impl AppState {
                 }
             }
             Update::EntriesSearched { .. } => self.apply_entries(update),
+            Update::ThreadsSearched {
+                query,
+                environment_id,
+                result,
+            } => self.apply_thread_search(query, environment_id, result),
             Update::QueueLoaded { thread_id, queue } => self.set_queue(thread_id, queue),
             Update::ActionFailed { message } => {
                 // A refused delete leaves its thread where it was.
@@ -905,6 +940,7 @@ impl AppState {
                 out.transcript_changes.push((thread_id, change));
             }
             Update::TasksLoaded { thread_id, tasks } => self.set_tasks(thread_id, tasks),
+            Update::ContextLoaded { thread_id, context } => self.set_context(thread_id, context),
             Update::AttachmentLoaded {
                 attachment_id,
                 result,

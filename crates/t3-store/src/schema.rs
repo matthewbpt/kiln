@@ -138,6 +138,11 @@ CREATE TABLE scheduled_tasks (
 CREATE INDEX scheduled_tasks_due_idx ON scheduled_tasks(enabled, next_run_at);
 CREATE INDEX scheduled_tasks_thread_idx ON scheduled_tasks(thread_id);
 ";
+/// The first migration, for a test that needs a database one version behind.
+#[cfg(test)]
+pub(crate) fn foundation_for_tests() -> String {
+    format!("{FOUNDATION}\n{}", entity_table_ddl())
+}
 
 fn entity_table_ddl() -> String {
     ENTITY_TABLES
@@ -166,6 +171,7 @@ CREATE INDEX {table}_order_idx ON {table}(thread_id, ord);
 pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
     let migrations: Vec<String> = vec![
         format!("{FOUNDATION}\n{}", entity_table_ddl()),
+        crate::search::migration(),
         SCHEDULED_TASKS.to_owned(),
     ];
     let applied = conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))? as usize;

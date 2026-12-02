@@ -19,7 +19,7 @@ use crate::rpc::{Registry, RpcResult};
 
 /// Payload for methods that take "any non-null" (clients send `{}`).
 #[derive(Deserialize)]
-struct AnyPayload(#[allow(dead_code)] Value);
+struct AnyPayload(Value);
 
 pub(crate) fn register(registry: &mut Registry, state: Arc<ServerState>) {
     registry.register_unary(
@@ -47,18 +47,25 @@ pub(crate) fn register(registry: &mut Registry, state: Arc<ServerState>) {
     registry.register_unary(
         "server.refreshProviders",
         AuthScope::OrchestrationRead,
-        move |_, _: AnyPayload| {
+        move |_, input: AnyPayload| {
             let state = refresh_state.clone();
             async move {
-                state
-                    .orchestrator
-                    .inner
-                    .providers
-                    .probe_models(std::path::PathBuf::from(&state.cwd))
-                    .await;
-                Ok(serde_json::json!({
-                    "providers": state.orchestrator.inner.providers.server_providers(&state.home, &now()),
-                }))
+                let providers = &state.orchestrator.inner.providers;
+                // `limitsOnly`: the usage-limits view refreshed; read the allowances and nothing else.
+                if input.0["limitsOnly"] == true {
+                    providers
+                        .probe_usage(std::path::PathBuf::from(&state.cwd))
+                        .await;
+                } else {
+                    providers
+                        .probe_models(std::path::PathBuf::from(&state.cwd))
+                        .await;
+                }
+                let mut shown = providers.server_providers(&state.home, &now());
+                if input.0["usageLimitsCommand"] == true {
+                    crate::providers::with_usage_limits_command(&mut shown);
+                }
+                Ok(serde_json::json!({ "providers": shown }))
             }
         },
     );
@@ -74,20 +81,29 @@ pub(crate) fn register(registry: &mut Registry, state: Arc<ServerState>) {
     registry.register_stream(
         "subscribeServerConfig",
         AuthScope::OrchestrationRead,
-        move |_, _: SubscribeServerConfigInput| {
+        move |_, input: SubscribeServerConfigInput| {
             // Opt-ins only enable extra event kinds; provider statuses are sent to everyone.
-            let snapshot = ServerConfigStreamEvent::snapshot(server_config(&config_state));
+            // `usageLimitsCommand` adds `/usage-limits` to providers that have limits to show.
+            let usage_command = input.usage_limits_command == Some(true);
+            let mut config = server_config(&config_state);
+            if usage_command {
+                crate::providers::with_usage_limits_command(&mut config.providers);
+            }
+            let snapshot = ServerConfigStreamEvent::snapshot(config);
             let state = config_state.clone();
             let changes = state.orchestrator.inner.providers.changes();
             let updates = stream::unfold(changes, |mut changes| async move {
                 changes.changed().await.ok().map(|()| ((), changes))
             })
             .map(move |()| {
-                let providers = state
+                let mut providers = state
                     .orchestrator
                     .inner
                     .providers
                     .server_providers(&state.home, &now());
+                if usage_command {
+                    crate::providers::with_usage_limits_command(&mut providers);
+                }
                 RpcResult::Ok(ServerConfigStreamEvent {
                     version: 1,
                     event: ServerConfigEvent::ProviderStatuses {

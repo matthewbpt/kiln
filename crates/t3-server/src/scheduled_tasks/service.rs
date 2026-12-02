@@ -238,6 +238,23 @@ impl ScheduledTaskService {
         task
     }
 
+    /// Scratch projects and folders that are not Git repositories cannot hold a worktree.
+    async fn holds_no_worktree(&self, project: &ProjectId) -> bool {
+        if self.inner.orchestrator.is_scratch_project(project).await {
+            return true;
+        }
+        let key = project.clone();
+        let Ok(Some(shell)) = self
+            .store(None, "load the project", move |s| s.project(&key))
+            .await
+        else {
+            return false;
+        };
+        t3_git::repo::repository_root(std::path::Path::new(&shell.workspace_root))
+            .await
+            .is_none()
+    }
+
     async fn find(&self, id: &ScheduledTaskId) -> Result<Option<StoredScheduledTask>, Failure> {
         let key = id.clone();
         self.store(Some(id), "load the schedule task", move |s| s.scheduled_task(&key))
@@ -333,17 +350,10 @@ impl ScheduledTaskService {
         let schedule = self.stored_schedule(&input, existing_task, &id)?;
         let webhook = self.webhook_write(&input, existing.as_ref(), &id)?;
 
-        let project = input.project_id.clone();
-        if self
-            .store(Some(&id), "load the project", move |s| s.project(&project))
-            .await?
-            .is_none()
-        {
-            return Err(fail("Project not found.", Some(&id)));
-        }
         // A folder that is not a Git repository, Scratch included, cannot hold a worktree.
+        // The project is not checked: a task may outlive it, and its runs then fail.
         let workspace_strategy = if matches!(input.workspace_strategy, WorkspaceStrategy::Worktree { .. })
-            && self.inner.orchestrator.is_scratch_project(&input.project_id).await
+            && self.holds_no_worktree(&input.project_id).await
         {
             WorkspaceStrategy::Root { branch: None }
         } else {
@@ -842,7 +852,14 @@ impl ScheduledTaskService {
                         task.created_by,
                     )
                     .await
-                    .map_err(|error| error.message)?;
+                    .map_err(|error| {
+                        // T3 names the step that failed, not the reason.
+                        if error.message.ends_with("was not found.") && error.message.starts_with("Project ") {
+                            format!("Thread launch {command_id} failed during resolve-project.")
+                        } else {
+                            error.message
+                        }
+                    })?;
                 if task.mode() != ThreadMode::NewThread {
                     self.bind_thread(task, &launched.thread_id).await;
                 }

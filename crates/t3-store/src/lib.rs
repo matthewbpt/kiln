@@ -15,6 +15,7 @@ mod projection;
 mod resume;
 mod scheduled_tasks;
 mod schema;
+mod search;
 mod shell;
 
 pub use clock::{Clock, ManualClock, SystemClock};
@@ -32,5 +33,9 @@ pub use resume::{
 };
 pub use scheduled_tasks::{
     RunCompletion, SaveScheduledTask, StoredScheduledTask, WebhookWrite,
+};
+pub use search::{
+    MESSAGE_CANDIDATE_LIMIT, MESSAGE_HIT_LIMIT, MESSAGE_SCAN_LIMIT, MessageHit, MessageSearch,
+    ThreadUse,
 };
 pub use shell::SHELL_SCHEMA_VERSION;
