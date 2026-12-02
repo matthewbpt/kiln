@@ -17,6 +17,8 @@
 //!   T3R_DEMO=1                 in-memory demo data instead of real servers
 //!   T3R_APPEARANCE=light|dark  force an appearance instead of following the system
 //!   T3R_EXIT_AFTER=N           quit after N seconds (scripted screenshots)
+//!   T3R_WINDOW_DECORATIONS=server  (Linux) ask the window manager for its title bar instead
+//!                              of drawing ours (the compositor may not offer one)
 
 use std::rc::Rc;
 use std::time::Duration;
@@ -92,16 +94,7 @@ fn main() {
 
             let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
             gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some("t3r".into()),
-                        appears_transparent: true,
-                        traffic_light_position: Some(point(px(16.), px(18.))),
-                    }),
-                    window_min_size: Some(size(px(720.), px(480.))),
-                    ..Default::default()
-                },
+                t3_app::ui::main_window_options(bounds),
                 cx,
                 move |window, cx| {
                     theme::follow_system_appearance(window, cx);

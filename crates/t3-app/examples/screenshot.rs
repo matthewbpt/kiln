@@ -188,14 +188,18 @@ fn main() {
             );
             let (width, height) = size_arg.unwrap_or((1280., 820.));
             let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
-            let (window, view) = gpui_kit::open_window(
+            // Linux captures the live window, so it opens the app's own (with its title bar).
+            let options = if cfg!(target_os = "linux") {
+                t3_app::ui::main_window_options(bounds)
+            } else {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     ..Default::default()
-                },
-                cx,
-                move |window, cx| cx.new(|cx| Workspace::new(backend, window, cx)),
-            )
+                }
+            };
+            let (window, view) = gpui_kit::open_window(options, cx, move |window, cx| {
+                cx.new(|cx| Workspace::new(backend, window, cx))
+            })
             .expect("window");
             cx.activate(true);
             cx.spawn(async move |cx| {

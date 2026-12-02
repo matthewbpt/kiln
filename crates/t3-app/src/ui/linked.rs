@@ -13,6 +13,7 @@ use gpui_kit::*;
 use super::Workspace;
 use super::sidebar::TITLEBAR_HEIGHT;
 use super::thread_view::{CONTENT_MAX_WIDTH, chip, status_pill};
+use super::window_frame::claim_press;
 use crate::model::{LinkedHistory, ThreadId, ThreadShell, ThreadStatus};
 use crate::theme::{ActiveTokens as _, Tokens};
 
@@ -42,8 +43,10 @@ impl Workspace {
             .px_4()
             .border_b_1()
             .border_color(tokens.border)
-            .window_control_area(WindowControlArea::Drag)
-            .children(self.back_to_parent(&id, &tokens, cx))
+            .children(
+                self.back_to_parent(&id, &tokens, cx)
+                    .map(|back| claim_press(div().flex().flex_none().child(back))),
+            )
             .child(
                 div()
                     .flex()
@@ -65,6 +68,7 @@ impl Workspace {
                 format!("Thread on {}", linked.label),
                 &tokens,
             ));
+        let header = self.main_title_strip(header, cx);
 
         let failure = self.state.linked_failure(&id);
         let unread = self.state.linked_unread(&id);

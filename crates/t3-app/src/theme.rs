@@ -215,6 +215,9 @@ pub fn apply(appearance: Appearance, cx: &mut App) {
         theme.link = t.primary;
         theme.radius = gpui_kit::px(8.);
         theme.radius_lg = gpui_kit::px(12.);
+        // The frame of a window we decorate ourselves (Linux); macOS's corners are its own.
+        theme.window_radius = gpui_kit::px(10.);
+        theme.window_border = t.border;
         theme.font_size = gpui_kit::px(14.);
     });
 }

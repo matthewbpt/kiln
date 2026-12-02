@@ -11,6 +11,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::manage::{ProjectMenu, project_group_menu, thread_menu};
+use super::window_frame::claim_press;
 use super::{NewThread, NewThreadInCurrentProject, Workspace};
 use crate::model::{
     ConnectionState, EnvironmentId, EnvironmentKind, GroupKey, SidebarGroup, SidebarListMode,
@@ -247,7 +248,7 @@ impl Workspace {
                     .h(px(TITLEBAR_HEIGHT))
                     .pl(px(if cfg!(target_os = "macos") { 84. } else { 14. }))
                     .pr_2()
-                    .window_control_area(WindowControlArea::Drag)
+                    .map(|strip| self.title_strip(strip, cx))
                     .child(
                         div()
                             .flex_1()
@@ -255,7 +256,7 @@ impl Workspace {
                             .text_sm()
                             .child("t3r"),
                     )
-                    .child(
+                    .child(claim_press(
                         div()
                             .id("new-thread")
                             .test_support()
@@ -283,7 +284,7 @@ impl Workspace {
                             }))
                             .child(Icon::new(IconName::Plus).xsmall())
                             .child("New thread"),
-                    ),
+                    )),
             )
             .child(list)
             .child(shelves)

@@ -35,6 +35,7 @@ mod terminal_dock;
 pub mod terminal_pane;
 mod thread_view;
 mod usage;
+mod window_frame;
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -56,6 +57,7 @@ use environment_dialog::AddEnvironmentDialog;
 pub use keymap::Platform;
 use project_dialog::AddProjectDialog;
 use terminal_dock::ThreadTerminals;
+pub use window_frame::{main_window_options, set_window_platform};
 
 actions!(
     t3r,
@@ -133,6 +135,12 @@ pub struct Workspace {
     resizing_sidebar: bool,
     resizing_terminal: bool,
     resizing_right_panel: bool,
+    /// Who draws the title bar, as of the last frame.
+    chrome: window_frame::Chrome,
+    /// A press in a title strip that moves the window once the pointer moves.
+    window_move_pending: bool,
+    /// The window's corner radii as of the last frame (non-zero only with our decorations).
+    corner_radii: gpui_kit::Corners<Pixels>,
     right_panel_width: Pixels,
     diff_rows: diff_panel::DiffRows,
     diff_scroll: UniformListScrollHandle,
@@ -315,6 +323,9 @@ impl Workspace {
             resizing_sidebar: false,
             resizing_terminal: false,
             resizing_right_panel: false,
+            chrome: window_frame::Chrome::default(),
+            window_move_pending: false,
+            corner_radii: Default::default(),
             right_panel_width: right_panel::default_width(),
             diff_rows: Default::default(),
             diff_scroll: UniformListScrollHandle::new(),
@@ -807,8 +818,21 @@ impl Focusable for Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = *cx.tokens();
-        let sidebar = self.render_sidebar(window, cx);
+        self.chrome = window_frame::Chrome::of(window, cx);
+        let radii = gpui_kit::component::window_corner_radii(window, cx);
+        self.corner_radii = radii;
+        let sidebar = self
+            .render_sidebar(window, cx)
+            .rounded_tl(radii.top_left)
+            .rounded_bl(radii.bottom_left);
+        let window_controls = self.render_window_controls(&tokens, window, cx);
         let main = self.render_main(window, cx);
+        let main = if self.right_panel_shown() {
+            main
+        } else {
+            main.rounded_tr(radii.top_right)
+                .rounded_br(radii.bottom_right)
+        };
 
         div()
             .id("workspace")
@@ -857,6 +881,7 @@ impl Render for Workspace {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    this.window_move_pending = false;
                     if this.resizing_sidebar || this.resizing_terminal || this.resizing_right_panel
                     {
                         this.resizing_sidebar = false;
@@ -871,6 +896,10 @@ impl Render for Workspace {
             .flex_row()
             .size_full()
             .bg(tokens.background)
+            .rounded_tl(radii.top_left)
+            .rounded_tr(radii.top_right)
+            .rounded_bl(radii.bottom_left)
+            .rounded_br(radii.bottom_right)
             .text_color(tokens.foreground)
             .text_size(px(14.))
             .when(self.resizing_sidebar, |d| d.cursor_col_resize())
@@ -895,6 +924,7 @@ impl Render for Workspace {
             )
             .child(main)
             .children(self.render_right_panel(cx))
+            .children(window_controls)
             .when(self.settings_open, |d| {
                 d.child(self.render_settings(window, cx))
             })

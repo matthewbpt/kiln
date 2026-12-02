@@ -169,13 +169,13 @@ impl Workspace {
             .border_b_1()
             .border_color(tokens.border)
             .text_sm()
-            .window_control_area(WindowControlArea::Drag)
             .when_some(project_name.clone(), |d, name| {
                 d.child(Icon::new(IconName::Folder).xsmall())
                     .child(name)
                     .child(div().text_color(tokens.muted_foreground).child("/"))
             })
             .child(div().font_weight(FontWeight::SEMIBOLD).child("New thread"));
+        let header = self.main_title_strip(header, cx);
 
         div()
             .flex()
