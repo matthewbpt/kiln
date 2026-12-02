@@ -100,6 +100,26 @@ pub struct ProviderTurn {
     pub status: TurnStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// The context window as the provider last measured it (`tokenUsage` of
+    /// `OrchestrationV2ProviderTurn`, minus the orchestrator's `updatedAt`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_usage: Option<TokenUsage>,
+}
+
+/// `OrchestrationV2ProviderTurnTokenUsage` without `updatedAt`: how full the context window is.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenUsage {
+    /// Tokens the next request would start with: input (cache included) plus output.
+    pub used_tokens: u64,
+    /// The model's context window, when known.
+    pub max_tokens: Option<u64>,
+    pub input_tokens: u64,
+    pub cached_input_tokens: u64,
+    pub output_tokens: u64,
+    pub reasoning_output_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_ttl_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

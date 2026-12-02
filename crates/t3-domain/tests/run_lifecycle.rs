@@ -35,6 +35,38 @@ fn ts_payload(event_type: &str) -> Value {
 }
 
 #[test]
+fn a_context_measurement_lands_on_the_running_turn_and_survives_its_end() {
+    let mut h = Harness::with_thread();
+    h.dispatch(dispatch_message(
+        "m1",
+        "build it",
+        json!({"type": "start_immediately"}),
+    ))
+    .unwrap();
+    h.ingest(turn_started(1)).unwrap();
+    let plan = h
+        .ingest(ProviderInput::TokenUsage {
+            run_id: run_id(1),
+            usage: serde_json::from_value(json!({
+                "usedTokens": 11_797, "maxTokens": 200_000, "inputTokens": 11_796,
+                "cachedInputTokens": 9455, "outputTokens": 1, "reasoningOutputTokens": 0,
+                "updatedAt": "2026-12-02T10:00:00.000Z"
+            }))
+            .unwrap(),
+        })
+        .unwrap();
+    assert_eq!(event_types(&plan), ["provider-turn.updated"]);
+    let usage = h.projection().provider_turns[0].token_usage.clone().unwrap();
+    assert_eq!(usage.used_tokens, 11_797);
+    assert_eq!(usage.max_tokens, Some(Some(200_000)));
+
+    h.ingest(turn_ended(1, TurnOutcome::Completed)).unwrap();
+    let turn = &h.projection().provider_turns[0];
+    assert_eq!(turn.status, t3_protocol::orchestration::ProviderTurnStatus::Completed);
+    assert_eq!(turn.token_usage.as_ref().unwrap().used_tokens, 11_797);
+}
+
+#[test]
 fn first_message_starts_a_run_with_the_ids_and_shapes_the_ts_server_writes() {
     let mut h = Harness::with_thread();
     let plan = h

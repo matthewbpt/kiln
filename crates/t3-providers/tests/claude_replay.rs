@@ -50,6 +50,84 @@ async fn simple_turn_streams_the_reply_and_completes() {
 }
 
 #[tokio::test]
+async fn a_turn_reports_how_full_the_context_window_is() {
+    let replay = replay("simple");
+    let (session, mut events) = open(&replay, RuntimeMode::FullAccess).await;
+    let prompt = &replay.prompts()[0];
+
+    session
+        .start_turn(turn("turn-1", "msg-1", prompt))
+        .await
+        .unwrap();
+    let seen = collect_turn(&mut events).await;
+    session.close().await;
+
+    // The assistant snapshot is the first measurement; the window is unknown until the result
+    // names it (`modelUsage.<model>.contextWindow`), which also carries the final output count.
+    let usages = token_usages(&seen);
+    assert_eq!(
+        usages,
+        [
+            json!({"usedTokens": 11_797, "maxTokens": null, "inputTokens": 11_796,
+                   "cachedInputTokens": 9455, "outputTokens": 1, "reasoningOutputTokens": 0,
+                   "promptCacheTtlMs": 3_600_000}),
+            json!({"usedTokens": 11_797, "maxTokens": 200_000, "inputTokens": 11_796,
+                   "cachedInputTokens": 9455, "outputTokens": 1, "reasoningOutputTokens": 0,
+                   "promptCacheTtlMs": 3_600_000}),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn the_next_turn_starts_with_the_window_the_last_result_named() {
+    let replay = replay("multi_turn");
+    let (session, mut events) = open(&replay, RuntimeMode::FullAccess).await;
+    let prompts = replay.prompts();
+    session
+        .start_turn(turn("turn-1", "msg-1", &prompts[0]))
+        .await
+        .unwrap();
+    collect_turn(&mut events).await;
+    session
+        .start_turn(turn("turn-2", "msg-2", &prompts[1]))
+        .await
+        .unwrap();
+    let second = collect_turn(&mut events).await;
+    session.close().await;
+
+    let usages = token_usages(&second);
+    assert!(!usages.is_empty());
+    assert!(usages.iter().all(|usage| usage["maxTokens"].as_u64().is_some()));
+}
+
+#[tokio::test]
+async fn a_rate_limit_event_updates_the_session_window() {
+    // `simple` with the warning frame the CLI sends near a limit (`rate_limit_info` carries the
+    // bucket, its 0-1 utilization and the reset in epoch seconds).
+    let replay = replay("rate_limit_windows");
+    let (session, mut events) = open(&replay, RuntimeMode::FullAccess).await;
+    session
+        .start_turn(turn("turn-1", "msg-1", &replay.prompts()[0]))
+        .await
+        .unwrap();
+    let seen = collect_turn(&mut events).await;
+    session.close().await;
+
+    let windows: Vec<_> = seen
+        .iter()
+        .filter_map(|event| match event {
+            ProviderEvent::UsageLimitsUpdated { windows } => Some(serde_json::to_value(windows).unwrap()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        windows,
+        [json!([{"id": "five_hour", "kind": "session", "label": "Session", "usedPercent": 80.0,
+                 "resetsAtEpochSecs": 1_790_000_000, "windowDurationMins": 300}])]
+    );
+}
+
+#[tokio::test]
 async fn second_turn_reuses_the_same_process() {
     let replay = replay("multi_turn");
     let (session, mut events) = open(&replay, RuntimeMode::FullAccess).await;
@@ -212,6 +290,39 @@ async fn declined_write_is_denied_and_the_reply_streams() {
     );
     assert_eq!(partials.last().unwrap(), "write permission denied");
     session.close().await;
+}
+
+#[tokio::test]
+async fn streamed_usage_follows_the_message_start_and_its_deltas() {
+    let replay = replay("tool_call_denied_write");
+    let (session, mut events) = open(&replay, RuntimeMode::ApprovalRequired).await;
+    session
+        .start_turn(turn("turn-1", "msg-1", &replay.prompts()[0]))
+        .await
+        .unwrap();
+    let mut seen = collect_until(&mut events, is_pending_request).await;
+    session
+        .respond_to_runtime_request(RuntimeRequestResponse {
+            request_id: "toolu_016StH6rgvnkDxU2MWt46gYE".into(),
+            decision: Some(ApprovalDecision::Decline),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    seen.extend(collect_turn(&mut events).await);
+    session.close().await;
+
+    // The first request starts at 3 + 7,276 + 14,316 input and 8 output tokens
+    // (`message_start`); deltas then raise the output, never the input.
+    let usages = token_usages(&seen);
+    assert_eq!(usages[0]["inputTokens"], 21_595);
+    assert_eq!(usages[0]["outputTokens"], 8);
+    let outputs: Vec<u64> = usages
+        .iter()
+        .map(|usage| usage["outputTokens"].as_u64().unwrap())
+        .collect();
+    assert!(outputs.iter().any(|output| *output > 8), "{outputs:?}");
+    assert!(usages.iter().all(|usage| usage["usedTokens"].as_u64().unwrap() >= 21_595));
 }
 
 #[tokio::test]

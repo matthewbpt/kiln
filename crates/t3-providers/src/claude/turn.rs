@@ -9,9 +9,10 @@ use crate::error::{ProviderError, Result};
 use crate::events::{
     ApprovalDecision, FailureClass, InputIntent, ItemStatus, PlanStep, PlanStepStatus,
     ProviderEvent, ProviderFailure, ProviderTurn, RequestKind, RuntimeRequest,
-    RuntimeRequestStatus, SteerStatus, ThreadDisposition, TurnItem, TurnItemKind, TurnStatus,
+    RuntimeRequestStatus, SteerStatus, ThreadDisposition, TokenUsage, TurnItem, TurnItemKind, TurnStatus,
     TurnTerminal, UserInputOption, UserInputQuestion,
 };
+use super::usage;
 use crate::pending::PendingRequests;
 use crate::provider::{RuntimeRequestResponse, TurnMessage};
 
@@ -70,6 +71,12 @@ pub(crate) struct ActiveTurn {
     /// The uuid of the last assistant message of the conversation itself (not a subagent's):
     /// where `--resume-session-at` can rewind to.
     cursor: Option<String>,
+    /// The model's context window: the last one a result reported for this session.
+    context_window: Option<u64>,
+    /// The merged `usage` of the assistant message being generated, and its id.
+    message_usage: Option<(String, Value)>,
+    /// The fill last reported, so an unchanged measurement is not sent again.
+    token_usage: Option<TokenUsage>,
 }
 
 impl ActiveTurn {
@@ -77,6 +84,7 @@ impl ActiveTurn {
         turn_id: &str,
         native_thread_id: &str,
         model: Option<String>,
+        context_window: Option<u64>,
         message: &TurnMessage,
         out: &mut Events,
     ) -> Self {
@@ -92,6 +100,9 @@ impl ActiveTurn {
             steers: Vec::new(),
             interrupted: false,
             cursor: None,
+            context_window,
+            message_usage: None,
+            token_usage: None,
         };
         out.push(ProviderEvent::TurnUpdated {
             turn: turn.provider_turn(TurnStatus::Running),
@@ -107,7 +118,27 @@ impl ActiveTurn {
             native_turn_id: None,
             status,
             model: self.model.clone(),
+            token_usage: self.token_usage.clone(),
         }
+    }
+
+    /// The context window a result reported, to carry into the session's next turn.
+    pub fn context_window(&self) -> Option<u64> {
+        self.context_window
+    }
+
+    /// Reports the context fill when `usage` measures one and it changed.
+    fn report_usage(&mut self, usage: &Value, out: &mut Events) {
+        let Some(measured) = usage::token_usage(usage, self.context_window) else {
+            return;
+        };
+        if self.token_usage.as_ref() == Some(&measured) {
+            return;
+        }
+        self.token_usage = Some(measured);
+        out.push(ProviderEvent::TurnUpdated {
+            turn: self.provider_turn(TurnStatus::Running),
+        });
     }
 
     fn user_message(&mut self, message: &TurnMessage, intent: InputIntent, out: &mut Events) {
@@ -208,6 +239,18 @@ impl ActiveTurn {
             "message_start" => {
                 self.stream_message_id = event["message"]["id"].as_str().map(String::from);
                 self.stream_blocks.clear();
+                if let Some(id) = &self.stream_message_id {
+                    let usage = event["message"]["usage"].clone();
+                    self.message_usage = Some((id.clone(), usage.clone()));
+                    self.report_usage(&usage, out);
+                }
+            }
+            "message_delta" => {
+                if let Some((id, current)) = self.message_usage.take() {
+                    let merged = usage::merge_stream_usage(&current, &event["usage"]);
+                    self.message_usage = Some((id, merged.clone()));
+                    self.report_usage(&merged, out);
+                }
             }
             "content_block_start" => {
                 let Some(message_id) = self.stream_message_id.clone() else {
@@ -307,6 +350,14 @@ impl ActiveTurn {
 
     fn on_assistant(&mut self, message: &Value, parent: Option<&str>, out: &mut Events) {
         let message_id = message["id"].as_str().unwrap_or_default().to_string();
+        // A subagent's messages fill its own context, not this conversation's. A message that
+        // streamed already reported richer usage; the snapshot covers one that did not.
+        if parent.is_none()
+            && self.message_usage.as_ref().map(|(id, _)| id.as_str()) != Some(message_id.as_str())
+        {
+            self.message_usage = Some((message_id.clone(), message["usage"].clone()));
+            self.report_usage(&message["usage"], out);
+        }
         for block in message["content"].as_array().into_iter().flatten() {
             match block["type"].as_str() {
                 Some("text") => self.backfill_block(
@@ -472,6 +523,29 @@ impl ActiveTurn {
             })
         });
         let usage = result.get("usage").cloned();
+        // The result is where Claude names the context window it ran with.
+        let window = result["modelUsage"]
+            .as_object()
+            .and_then(|models| {
+                self.model
+                    .as_ref()
+                    .and_then(|model| models.get(model))
+                    .or_else(|| models.values().next())
+            })
+            .and_then(|entry| entry["contextWindow"].as_u64())
+            .filter(|w| *w > 0);
+        if let Some(window) = window {
+            self.context_window = Some(window);
+            // The last request's usage is the context; the result's own sums every request.
+            let last = self
+                .message_usage
+                .as_ref()
+                .map(|(_, last)| last.clone())
+                .or_else(|| usage.clone());
+            if let Some(last) = last {
+                self.report_usage(&last, out);
+            }
+        }
         Some(self.finish(status, failure, ThreadDisposition::Reusable, usage, out))
     }
 

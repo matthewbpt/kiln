@@ -132,6 +132,7 @@ impl ActiveTurn {
             status,
             model: self.model.clone(),
             native_turn_id: None,
+            token_usage: None,
         }
     }
 

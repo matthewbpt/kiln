@@ -46,6 +46,8 @@ struct State {
     responses: Vec<RuntimeRequestResponse>,
     released: HashMap<String, bool>,
     fail_open: VecDeque<String>,
+    /// What the next probes report about the account's allowance.
+    usage: Option<t3_providers::models::UsageProbe>,
 }
 
 #[derive(Default)]
@@ -91,6 +93,11 @@ impl FakeProvider {
             .unwrap()
             .fail_open
             .push_back(message.to_owned());
+    }
+
+    /// The allowance probes will find from now on.
+    pub fn set_usage(&self, usage: t3_providers::models::UsageProbe) {
+        self.inner.state.lock().unwrap().usage = Some(usage);
     }
 
     pub fn opened(&self) -> Vec<OpenSessionInput> {
@@ -177,6 +184,7 @@ impl ProviderInstance for FakeInstance {
                 user_invocation_only: Some(true),
                 user_invocable: None,
             }],
+            usage: self.provider.inner.state.lock().unwrap().usage.clone(),
         })
     }
 }
@@ -374,6 +382,7 @@ pub fn turn_running(ctx: &TurnCtx) -> Step {
             native_turn_id: None,
             status: TurnStatus::Running,
             model: Some("fake-model".into()),
+            token_usage: None,
         },
     })
 }

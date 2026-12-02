@@ -6,6 +6,7 @@ pub mod models;
 pub mod replay;
 mod session;
 mod turn;
+mod usage;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -18,7 +19,7 @@ use tokio::sync::mpsc;
 use crate::capabilities::*;
 use crate::error::{ProviderError, Result};
 use crate::events::{ProviderEvent, ProviderSessionState, SessionStatus};
-use crate::models::{ProviderModel, ProviderProbe, ProviderSkill};
+use crate::models::{ProviderModel, ProviderProbe, ProviderSkill, UsageProbe};
 use crate::provider::{
     EventStream, InstanceConfig, NativeThread, OpenSessionInput, ProviderAdapter, ProviderDriver,
     ProviderInstance, ProviderSession, driver_kind,
@@ -85,6 +86,33 @@ impl ClaudeAdapter {
         found
     }
 
+    /// Asks the handshake-only process for the account's allowance (`get_usage`). Older CLIs
+    /// refuse the request and a slow answer is not waited for: either way there is no reading,
+    /// and the last good one stays.
+    async fn usage_of(transport: &mut crate::transport::Transport) -> Option<UsageProbe> {
+        const USAGE_ID: &str = "t3r_probe_usage";
+        transport
+            .outbound
+            .send(json!({"type": "control_request", "request_id": USAGE_ID,
+                         "request": {"subtype": "get_usage"}}))
+            .await
+            .ok()?;
+        let wait = async {
+            while let Some(frame) = transport.inbound.recv().await {
+                let response = &frame["response"];
+                if frame["type"] == "control_response" && response["request_id"] == USAGE_ID {
+                    return (response["subtype"] == "success")
+                        .then(|| usage::usage_response(&response["response"]));
+                }
+            }
+            None
+        };
+        tokio::time::timeout(Duration::from_secs(10), wait)
+            .await
+            .ok()
+            .flatten()
+    }
+
     /// Spawns a handshake-only `claude` and returns the models its `initialize` reply lists.
     pub async fn probe_models(&self, cwd: PathBuf) -> Result<Vec<ProviderModel>> {
         Ok(self.probe(cwd).await?.models)
@@ -111,6 +139,7 @@ impl ClaudeAdapter {
                             models: models::reported_models(&response["response"]),
                             slash_commands: skills::reported_slash_commands(&response["response"]),
                             skills: self.skills(&cwd),
+                            usage: Self::usage_of(&mut transport).await,
                         }),
                         _ => Err(ProviderError::Protocol(
                             response["error"]
