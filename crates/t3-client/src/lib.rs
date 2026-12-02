@@ -48,6 +48,7 @@ mod http;
 pub mod observable;
 pub mod pairing;
 pub mod reducer;
+pub mod scheduled;
 pub mod registry;
 pub mod session;
 pub mod shell;

@@ -11,6 +11,7 @@ use tokio::task::JoinHandle;
 
 use crate::access::AccessState;
 use crate::observable::Observable;
+use crate::scheduled::ScheduledTasksState;
 use crate::session::{RpcError, RpcSession};
 use crate::shell::{Applied, ShellState};
 use crate::thread::ThreadState;
@@ -88,6 +89,26 @@ impl Projection for AccessState {
     fn forget_cursor(&mut self) {}
     fn apply(&mut self, item: AuthAccessStreamEvent) -> Applied {
         AccessState::apply(self, item)
+    }
+}
+
+impl Projection for ScheduledTasksState {
+    type Item = t3_protocol::scheduled_task::ListResult;
+    const TAG: &'static str = "scheduledTasks.subscribe";
+
+    fn request(&self) -> Value {
+        serde_json::json!({})
+    }
+    fn stream_opened(&mut self) {
+        ScheduledTasksState::stream_opened(self);
+    }
+    fn stream_closed(&mut self, error: Option<String>) {
+        ScheduledTasksState::stream_closed(self, error);
+    }
+    // Every item is the whole list: there is no cursor.
+    fn forget_cursor(&mut self) {}
+    fn apply(&mut self, item: Self::Item) -> Applied {
+        ScheduledTasksState::apply(self, item)
     }
 }
 

@@ -17,6 +17,7 @@ pub enum PaletteAction {
     ToggleArchived,
     SwitchTheme,
     OpenSettings,
+    OpenScheduledTasks,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

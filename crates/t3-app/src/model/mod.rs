@@ -27,6 +27,7 @@ pub mod projects;
 pub mod pull_requests;
 pub mod question;
 pub mod queue;
+pub mod scheduled;
 pub mod search;
 pub mod sidebar;
 pub mod snooze;
@@ -69,6 +70,10 @@ pub use prefs::{Confirmations, Preferences, SidebarListMode, ThemePreference};
 pub use projects::AddProject;
 pub use pull_requests::{
     BadgeKind, PullRequestBadge, PullRequestRef, PullRequestState, ThreadPullRequests,
+};
+pub use scheduled::{
+    EnvironmentTasks, LastRun, ScheduleKind, ScheduledTask, ScheduledTasks, TaskAction, TaskDraft,
+    TaskSchedule, TaskWorkspace, ThreadMode, WorkspaceKind,
 };
 pub use queue::{EditingQueued, FollowUp, QueuedMessage, SendMode, ThreadQueue};
 pub use sidebar::{GroupKey, SidebarGroup, SidebarList, SidebarRow, SidebarShelf};
@@ -202,6 +207,17 @@ pub enum Update {
         cwd: String,
         path: String,
         result: Result<FileBody, String>,
+    },
+    /// An environment's scheduled tasks, whole (`scheduledTasks.subscribe` sends the list each
+    /// time it changes).
+    ScheduledTasksChanged {
+        environment_id: EnvironmentId,
+        tasks: EnvironmentTasks,
+    },
+    /// What a [`Command::SaveScheduledTask`] or its siblings came to.
+    ScheduledTaskActionDone {
+        action: TaskAction,
+        result: Result<(), String>,
     },
     /// The server's answer to a [`Command::LoadArchived`].
     ArchivedLoaded {
@@ -379,6 +395,28 @@ pub enum Command {
     SetThreadAutoSettle {
         thread_id: ThreadId,
         enabled: bool,
+    },
+    /// `scheduledTasks.upsert`: create or edit a task; `input` is the whole input. Answered by
+    /// [`Update::ScheduledTaskActionDone`].
+    SaveScheduledTask {
+        environment_id: EnvironmentId,
+        input: serde_json::Value,
+    },
+    /// `scheduledTasks.setEnabled`: pause or resume.
+    SetScheduledTaskEnabled {
+        environment_id: EnvironmentId,
+        id: String,
+        enabled: bool,
+    },
+    /// `scheduledTasks.runNow`.
+    RunScheduledTask {
+        environment_id: EnvironmentId,
+        id: String,
+    },
+    /// `scheduledTasks.delete`.
+    DeleteScheduledTask {
+        environment_id: EnvironmentId,
+        id: String,
     },
     /// Read a linked issue's state (`issues.detail`); answered by [`Update::IssueLoaded`].
     LoadIssue {
@@ -626,6 +664,8 @@ pub struct ApplyOutcome {
     pub git_refresh: Vec<ThreadId>,
     /// A git action checked out a new branch for this thread.
     pub git_branch_created: Option<(ThreadId, String)>,
+    /// A scheduled-task request finished: the page closes its form or shows the failure.
+    pub scheduled_action: Option<(TaskAction, Result<(), String>)>,
 }
 
 /// Where a terminal for a thread can run.
@@ -727,6 +767,7 @@ pub struct AppState {
     /// The machines this computer's server is linked to, in the order it lists them.
     linked_environments: Vec<LinkedEnvironment>,
     network: Option<NetworkAccess>,
+    scheduled: ScheduledTasks,
     created_pairing: Option<Result<CreatedPairing, String>>,
     /// Threads the user confirmed deleting, until the server reports them gone.
     deleting: HashSet<ThreadId>,
@@ -807,6 +848,7 @@ impl AppState {
             Update::EnvironmentRemoved(id) => {
                 self.environments.retain(|e| e.id != id);
                 self.catalogs.remove(&id);
+                self.scheduled.forget(&id);
                 let gone: Vec<ProjectId> = self
                     .projects
                     .iter()
@@ -862,6 +904,13 @@ impl AppState {
                 let id = shell.id.clone();
                 self.threads.insert(id.clone(), shell);
                 self.want_issues(&id);
+            }
+            Update::ScheduledTasksChanged {
+                environment_id,
+                tasks,
+            } => self.scheduled.set(environment_id, tasks),
+            Update::ScheduledTaskActionDone { action, result } => {
+                out.scheduled_action = Some((action, result));
             }
             Update::IssueLoaded { id, result } => {
                 self.issue_states
@@ -1080,6 +1129,27 @@ impl AppState {
 
     /// This computer's server as Settings shows it; `None` until known, or when the app has no
     /// server of its own (demo, remote-only).
+    /// Every environment's scheduled tasks.
+    pub fn scheduled_tasks(&self) -> &ScheduledTasks {
+        &self.scheduled
+    }
+
+    /// The projects a scheduled task can run in on `environment`: not archived, pinned first.
+    pub fn task_projects(&self, environment: &EnvironmentId) -> Vec<&Project> {
+        let mut projects: Vec<&Project> = self
+            .projects
+            .iter()
+            .filter(|p| &p.environment_id == environment && !p.archived)
+            .collect();
+        projects.sort_by(|a, b| b.pinned.cmp(&a.pinned).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+        projects
+    }
+
+    /// The catalog a task on `environment` picks its model from.
+    pub fn catalog_for(&self, environment: &EnvironmentId) -> &Catalog {
+        self.catalog_of_environment(environment)
+    }
+
     pub fn network_access(&self) -> Option<&NetworkAccess> {
         self.network.as_ref()
     }
@@ -1780,6 +1850,11 @@ impl AppState {
             A::OpenSettings,
             "Open settings",
             &shortcut(","),
+        ));
+        items.push(PaletteItem::action(
+            A::OpenScheduledTasks,
+            "Scheduled tasks",
+            "Prompts that run on a schedule",
         ));
 
         let env_label = |project: &Project| {

@@ -234,4 +234,28 @@ mod tests {
             at("2030-01-02T09:00:00Z")
         ));
     }
+
+    #[test]
+    fn a_time_the_clocks_skip_runs_just_after_the_jump_and_a_repeated_time_runs_first() {
+        use chrono_tz::Europe::Berlin;
+        // Berlin springs forward on 2030-03-31: 02:30 does not exist that day.
+        let from = at("2030-03-30T12:00:00Z").with_timezone(&Berlin);
+        assert_eq!(
+            next_run_at(&fixed("02:30", None), from),
+            Some(at("2030-03-31T01:30:00Z")),
+            "the day before: 02:30 CET"
+        );
+        let from = at("2030-03-31T00:30:00Z").with_timezone(&Berlin);
+        assert_eq!(
+            next_run_at(&fixed("02:30", None), from),
+            Some(at("2030-03-31T01:30:00Z")),
+            "03:30 CEST, an hour after the skipped time"
+        );
+        // It falls back on 2030-10-27: 02:30 happens twice, and the first one counts.
+        let from = at("2030-10-26T12:00:00Z").with_timezone(&Berlin);
+        assert_eq!(
+            next_run_at(&fixed("02:30", None), from),
+            Some(at("2030-10-27T00:30:00Z"))
+        );
+    }
 }
