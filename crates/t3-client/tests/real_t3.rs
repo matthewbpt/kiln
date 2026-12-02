@@ -407,6 +407,93 @@ async fn uploads_and_sends_an_attachment_through_a_real_t3_server() {
     );
 }
 
+/// The file viewer's images: `assets.createUrl` for a `workspace-file`, then the signed GET.
+#[tokio::test]
+#[ignore = "needs the local t3 install (~/.t3/bin/t3)"]
+async fn fetches_a_workspace_image_through_a_real_t3_server() {
+    use t3_client::attachments::AttachmentError;
+
+    let Some(cli) = t3_cli() else {
+        eprintln!("skipping: no t3 CLI at ~/.t3/bin/t3 (set T3_CLI)");
+        return;
+    };
+    let server = ReferenceServer::start(cli).await;
+    let registry = registry();
+    let target = PairingTarget::from_host_and_code(
+        &format!("127.0.0.1:{}", server.port),
+        &server.pairing_code(),
+    )
+    .unwrap();
+    let client = registry
+        .pair(&target, &ClientIdentity::default())
+        .await
+        .expect("pairing with the real server");
+    wait_for(client.connection_state(), |s| *s == ConnectionState::Ready).await;
+
+    let png: &[u8] =
+        b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89";
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("pixel.png"), png).unwrap();
+    std::fs::write(workspace.path().join("notes.txt"), "hello").unwrap();
+    let root = workspace.path().canonicalize().unwrap();
+    client
+        .call(
+            "projects.mutate",
+            json!({"type": "project.create", "commandId": "cmd-ws-1", "projectId": "ws-project",
+                   "title": "Workspace images", "workspaceRoot": root.display().to_string()}),
+        )
+        .await
+        .expect("project.create");
+    client
+        .call(
+            "orchestration.dispatchCommand",
+            json!({
+                "type": "thread.create", "commandId": "cmd-ws-2", "threadId": "ws-thread",
+                "projectId": "ws-project", "title": "Images", "createdBy": "user",
+                "creationSource": "web",
+                "modelSelection": {"instanceId": "claudeAgent", "model": "t3-client-compat-no-such-model"},
+                "runtimeMode": "approval-required", "interactionMode": "default",
+                "branch": null, "worktreePath": null,
+            }),
+        )
+        .await
+        .expect("thread.create");
+
+    assert_eq!(
+        client
+            .fetch_workspace_image("ws-thread", "pixel.png", 1024)
+            .await
+            .unwrap(),
+        png
+    );
+    assert_eq!(
+        client
+            .fetch_workspace_image("ws-thread", "pixel.png", 4)
+            .await
+            .unwrap_err(),
+        AttachmentError::TooLarge(png.len() as u64)
+    );
+    // A text file is refused in T3's words, as are a missing file and an unknown thread.
+    for (thread, path, message) in [
+        (
+            "ws-thread",
+            "notes.txt",
+            "Only browser documents and images can be previewed.",
+        ),
+        ("ws-thread", "gone.png", "Workspace asset was not found."),
+        ("nope", "pixel.png", "Failed to resolve workspace context."),
+    ] {
+        assert_eq!(
+            client
+                .fetch_workspace_image(thread, path, 1024)
+                .await
+                .unwrap_err(),
+            AttachmentError::Refused(message.into()),
+            "{thread} {path}"
+        );
+    }
+}
+
 /// The composer's wire against the real server: the `@` search, the provider's slash commands and
 /// skills in the config, and the queue commands (`queue_after_active`, `queued-run.edit`,
 /// `.cancel`, `.start`, a steer sent to an idle thread).

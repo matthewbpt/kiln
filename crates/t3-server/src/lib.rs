@@ -42,6 +42,7 @@ mod thread_search;
 pub mod usage;
 mod vcs_rpc;
 mod workspace;
+mod workspace_assets;
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -276,7 +277,11 @@ impl App {
         issues::register(&mut registry, &self.state.orchestrator, &self.issues);
         scheduled_tasks::register(&mut registry, &self.scheduled_tasks);
         terminal::register(&mut registry, &self.state.terminals);
-        attachments::register(&mut registry, &self.state.attachments);
+        attachments::register(
+            &mut registry,
+            &self.state.attachments,
+            &self.state.orchestrator,
+        );
         registry
     }
 
