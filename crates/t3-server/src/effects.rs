@@ -226,7 +226,7 @@ pub(crate) struct OrchestratorEffects {
 }
 
 /// A run that still owns its thread's provider turn (the domain's `isActiveRun`).
-fn is_open(run: &t3_protocol::orchestration::Run) -> bool {
+pub(crate) fn run_is_open(run: &t3_protocol::orchestration::Run) -> bool {
     matches!(
         run.status,
         RunStatus::Preparing | RunStatus::Starting | RunStatus::Running | RunStatus::Waiting
@@ -690,7 +690,7 @@ impl OrchestratorEffects {
             .runs
             .iter()
             .find(|run| &run.id == run_id)
-            .filter(|run| is_open(run))
+            .filter(|run| run_is_open(run))
             .cloned()
     }
 
@@ -796,7 +796,7 @@ impl OrchestratorEffects {
                 .and_then(|request| p.nodes.iter().find(|node| node.id == request.node_id))
                 .and_then(|node| node.run_id.as_ref())
                 .and_then(|run_id| p.runs.iter().find(|run| &run.id == run_id))
-                .is_some_and(is_open)
+                .is_some_and(run_is_open)
         });
         if !run_is_open {
             return Ok(());

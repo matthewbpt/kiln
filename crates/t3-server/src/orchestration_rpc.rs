@@ -21,6 +21,10 @@ pub(crate) fn register(registry: &mut Registry, orchestrator: &Orchestrator) {
         move |_, command: Command| {
             let o = o.clone();
             async move {
+                // Server-only: a client cannot mark a secret card saved (T3 does not decode it).
+                if let Command::SecretRequestRecord { .. } = command {
+                    return Err(RpcError::defect("unknown variant `secret_request.record`"));
+                }
                 let wire = serde_json::to_value(&command).unwrap_or(Value::Null);
                 let command_type = command.command_type();
                 match o.dispatch(command).await {

@@ -311,6 +311,27 @@ commands! {
         thread_id: ThreadId,
         run_id: RunId,
     },
+    /// Server-only (`OrchestrationV2InternalCommand`): the card `request_secret` shows, opened
+    /// or closed. Clients cannot send it: a card is marked saved only once its value is stored.
+    SecretRequestRecord = "secret_request.record" {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        run_id: RunId,
+        node_id: NodeId,
+        turn_item_id: crate::ids::TurnItemId,
+        label: String,
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        placeholder: Option<String>,
+        /// `"file"`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delivery: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fields: Option<Vec<super::turn_item::SecretRequestField>>,
+        secret_status: super::turn_item::SecretRequestStatus,
+    },
     NotificationDeliveryAccept = "notification.delivery.accept" {
         command_id: CommandId,
         thread_id: ThreadId,

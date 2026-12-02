@@ -10,6 +10,7 @@ mod message;
 mod pull_request;
 mod queue;
 mod run;
+mod secret;
 mod thread;
 
 use t3_protocol::orchestration::{Command, PullRequestKey, ThreadIssueKey, ThreadProjection};
@@ -222,6 +223,7 @@ pub fn decide(
         Command::DelegatedTaskCompletionDeliveryDispose { .. } => {
             crate::delegation::dispose(&mut ctx, command)?
         }
+        Command::SecretRequestRecord { .. } => secret::record(&mut ctx, command)?,
         other => return Err(Rejection::Unsupported(other.command_type().to_owned())),
     }
     Ok(ctx.finish())
@@ -402,6 +404,11 @@ fn target(
         | QueueResume {
             command_id,
             thread_id,
+        }
+        | SecretRequestRecord {
+            command_id,
+            thread_id,
+            ..
         } => Some((command_id, thread_id)),
         MessageDispatch(message) => Some((&message.command_id, &message.thread_id)),
         DelegatedTaskWakePolicy {

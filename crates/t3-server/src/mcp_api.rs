@@ -1341,6 +1341,14 @@ impl T3Api for OrchestratorApi {
         Ok(json!({"matched": matched, "unmatched": unmatched}))
     }
 
+    async fn request_secret(
+        &self,
+        caller: &CallerContext,
+        input: RequestSecretInput,
+    ) -> ToolResult {
+        crate::mcp_secrets::request_secret(&self.orchestrator, caller, input).await
+    }
+
     async fn task_cancel(&self, caller: &CallerContext, input: TaskCancelInput) -> ToolResult {
         let thread = caller
             .thread
