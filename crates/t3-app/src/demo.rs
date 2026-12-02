@@ -398,6 +398,64 @@ impl Backend for DemoBackend {
                     self.start_turn(thread_id, text, RuntimeMode::FullAccess);
                 }
             }
+            Command::SearchThreads {
+                query,
+                environment_ids,
+            } => {
+                let mut inner = self.inner.lock().unwrap();
+                let matcher = t3_search::MessageMatcher::new(&query);
+                let mut hits: Vec<crate::model::search::SearchHit> = Vec::new();
+                for (thread_id, items) in &inner.snapshot.transcripts {
+                    let Some(project) = inner
+                        .snapshot
+                        .threads
+                        .iter()
+                        .find(|t| &t.id == thread_id)
+                        .and_then(|t| {
+                            inner
+                                .snapshot
+                                .projects
+                                .iter()
+                                .find(|p| p.id == t.project_id)
+                        })
+                    else {
+                        continue;
+                    };
+                    // The newest matching message of each thread, as the server picks one.
+                    let best = items.iter().rev().find_map(|item| {
+                        let (text, from_user) = match &item.kind {
+                            ItemKind::UserMessage { text, .. } => (text, true),
+                            ItemKind::AssistantMessage { markdown, .. } => (markdown, false),
+                            _ => return None,
+                        };
+                        matcher.grade(text).map(|m| (item, text, from_user, m))
+                    });
+                    if let Some((item, text, from_user, matched)) = best {
+                        hits.push(crate::model::search::SearchHit {
+                            environment_id: project.environment_id.clone(),
+                            thread_id: thread_id.clone(),
+                            message_id: Some(item.id.as_str().to_owned()),
+                            from_user,
+                            snippet: t3_search::build_search_snippet(text, matched.offset),
+                            created_at: Some(item.created_at.to_rfc3339()),
+                            quality: Some(matched.quality),
+                            hits: Some(1),
+                        });
+                    }
+                }
+                for environment_id in environment_ids {
+                    let result = Ok(hits
+                        .iter()
+                        .filter(|h| h.environment_id == environment_id)
+                        .cloned()
+                        .collect());
+                    inner.broadcast(Update::ThreadsSearched {
+                        query: query.clone(),
+                        environment_id,
+                        result,
+                    });
+                }
+            }
             Command::SearchEntries { target, query, .. } => {
                 let result = Ok(files::search(&query, PATH_SEARCH_LIMIT));
                 self.inner

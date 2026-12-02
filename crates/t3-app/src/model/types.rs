@@ -309,6 +309,8 @@ pub enum ThreadStatus {
 /// and `threadSort.ts` read the same fields).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ThreadActivity {
+    /// How often and from which searches the user opened the thread (ranks search results).
+    pub opens: Option<t3_search::ThreadOpens>,
     pub run_requested_at: Option<DateTime<Utc>>,
     pub run_started_at: Option<DateTime<Utc>>,
     /// When the latest run reached a terminal status.

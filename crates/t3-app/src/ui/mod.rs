@@ -120,6 +120,8 @@ pub struct Workspace {
     transcript: ListState,
     /// Thread whose transcript `transcript` currently mirrors.
     list_thread: Option<ThreadId>,
+    /// The search hit the list has already scrolled to, so a later update does not scroll again.
+    jumped_to: Option<(ThreadId, String)>,
     /// Decoded images for the composer's thumbnails and the transcript's, by attachment key.
     images: HashMap<String, Arc<Image>>,
     /// Images pasted so far: names the next (`pasted-image-N.png`).
@@ -295,6 +297,7 @@ impl Workspace {
             queue_expanded: false,
             transcript,
             list_thread: None,
+            jumped_to: None,
             images: HashMap::new(),
             pasted_images: 0,
             sidebar_width: px(272.),
@@ -381,6 +384,43 @@ impl Workspace {
     }
 
     fn apply_update(&mut self, update: Update, cx: &App) {
+        self.apply_update_inner(update, cx);
+        // A thread opened from a search lands on its message once the transcript has loaded.
+        self.jump_to_find_target();
+    }
+
+    /// Scrolls the transcript to the message a search hit opened, once it is in the list.
+    fn jump_to_find_target(&mut self) {
+        self.state.drop_stale_find_target();
+        let Some(target) = self.state.find_target().cloned() else {
+            self.jumped_to = None;
+            return;
+        };
+        let Some(message) = target.message_id else {
+            return;
+        };
+        let key = (target.thread_id.clone(), message.clone());
+        if self.jumped_to.as_ref() == Some(&key)
+            || self.list_thread.as_ref() != Some(&target.thread_id)
+        {
+            return;
+        }
+        let Some(ix) = self
+            .state
+            .transcript(&target.thread_id)
+            .items()
+            .iter()
+            .position(|item| item.id.as_str() == message)
+        else {
+            return;
+        };
+        // Not the tail: the list should stay where the match is.
+        self.transcript.set_follow_mode(FollowMode::Normal);
+        self.transcript.scroll_to_reveal_item(ix);
+        self.jumped_to = Some(key);
+    }
+
+    fn apply_update_inner(&mut self, update: Update, cx: &App) {
         let is_snapshot = matches!(update, Update::Snapshot(_));
         let outcome = self.state.apply(update);
         for load in self.state.take_attachment_loads() {
@@ -461,6 +501,7 @@ impl Workspace {
     /// Resets the virtualized list to the selected thread's transcript.
     fn sync_transcript_list(&mut self) {
         self.list_thread = self.state.selected().cloned();
+        self.jumped_to = None;
         let count = self
             .list_thread
             .as_ref()
@@ -519,6 +560,7 @@ impl Workspace {
             let draft = self.state.draft().to_string();
             self.set_composer_text(&draft, window, cx);
         }
+        self.jump_to_find_target();
         if self.state.right_panel().shows_changes()
             && let Some(thread) = self.state.selected()
             && self.state.diffs().state(thread).is_none()

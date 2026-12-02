@@ -1,6 +1,8 @@
 //! In-process `t3-server` on an ephemeral port with a temp home.
 #![allow(dead_code)]
 
+pub mod search;
+
 use std::net::SocketAddr;
 use std::time::Duration;
 

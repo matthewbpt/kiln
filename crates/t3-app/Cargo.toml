@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 t3-protocol = { path = "../t3-protocol" }
+t3-search = { path = "../t3-search" }
 t3-client = { path = "../t3-client" }
 t3-server = { path = "../t3-server" }
 t3-terminal = { path = "../t3-terminal" }

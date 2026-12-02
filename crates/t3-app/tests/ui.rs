@@ -32,6 +32,8 @@ thread_local! {
     static GIT_READS: RefCell<Vec<Command>> = const { RefCell::new(Vec::new()) };
     /// The linked-issue reads the demo's threads cause when they load.
     static ISSUE_READS: RefCell<Vec<Command>> = const { RefCell::new(Vec::new()) };
+    /// The message searches the palette asks for as the user types.
+    static SEARCHES: RefCell<Vec<Command>> = const { RefCell::new(Vec::new()) };
 }
 
 impl Backend for RecordingBackend {
@@ -54,6 +56,8 @@ impl Backend for RecordingBackend {
             GIT_READS.with(|v| v.borrow_mut().push(command));
         } else if matches!(command, Command::LoadIssue { .. }) {
             ISSUE_READS.with(|v| v.borrow_mut().push(command));
+        } else if matches!(command, Command::SearchThreads { .. }) {
+            SEARCHES.with(|v| v.borrow_mut().push(command));
         } else {
             self.commands.borrow_mut().push(command);
         }
@@ -778,6 +782,64 @@ fn the_palette_selects_threads_with_the_arrow_keys_and_escape_closes_it(cx: &mut
         window.press("escape", cx);
         window.render_frame(cx);
         assert!(!workspace.read(cx).palette_open());
+    });
+}
+
+#[gpui_kit::test]
+fn the_palette_lists_messages_that_match_and_opens_the_thread_on_one(cx: &mut TestAppContext) {
+    use t3_app::model::search::SearchHit;
+    let (window, workspace, _commands, _, pushed) = open_with_hooks(cx);
+    SEARCHES.with(|s| s.borrow_mut().clear());
+    VISITS.with(|v| v.borrow_mut().clear());
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.press("secondary-k", cx);
+        window.render_frame(cx);
+        window.input("pairing zebra", cx);
+    })
+    .unwrap();
+    // Typing asked every connected environment.
+    let asked = SEARCHES.with(|s| s.borrow().clone());
+    let Some(Command::SearchThreads {
+        query,
+        environment_ids,
+    }) = asked.last()
+    else {
+        panic!("expected a search, got {asked:?}");
+    };
+    assert_eq!(query, "pairing zebra");
+    let environment = environment_ids[0].clone();
+    // One environment answers; the thread's title does not match, its message does.
+    let tx = pushed.borrow().clone().unwrap();
+    tx.try_send(Update::ThreadsSearched {
+        query: query.clone(),
+        environment_id: environment.clone(),
+        result: Ok(vec![SearchHit {
+            environment_id: environment,
+            thread_id: ThreadId::new("t-relay"),
+            message_id: Some("m-zebra".into()),
+            from_user: true,
+            snippet: "the pairing zebra is back".into(),
+            created_at: Some("2026-12-01T10:00:00.000Z".into()),
+            quality: Some(1.25),
+            hits: Some(1),
+        }]),
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let titles = workspace.read(cx).palette_titles(cx);
+        assert_eq!(titles, vec!["Explain the relay pairing flow"]);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.update(|cx| {
+        let state = workspace.read(cx).state();
+        assert_eq!(state.selected(), Some(&ThreadId::new("t-relay")));
+        let target = state.find_target().expect("the message is targeted");
+        assert_eq!(target.message_id.as_deref(), Some("m-zebra"));
+        assert_eq!(target.query, "pairing zebra");
     });
 }
 
