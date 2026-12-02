@@ -328,7 +328,7 @@ mod tests {
             ids,
             [
                 ("five_hour", "Session"),
-                ("seven_day_fable_5_", "Weekly · Fable 5"),
+                ("seven_day_fable_5", "Weekly · Fable 5"),
                 ("monthly_spend", "Monthly spend"),
             ]
         );
