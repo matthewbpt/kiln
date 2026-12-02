@@ -71,6 +71,10 @@ impl Workspace {
             );
         };
 
+        if self.state.is_linked(&thread.id) {
+            return self.render_linked_main(&thread, cx);
+        }
+
         let status = self
             .state
             .thread_status(&thread.id)
@@ -270,7 +274,12 @@ impl Workspace {
             .window_control_area(WindowControlArea::Drag)
     }
 
-    fn render_item(&mut self, ix: usize, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_item(
+        &mut self,
+        ix: usize,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let tokens = *cx.tokens();
         let Some(thread) = self.list_thread.clone() else {
             return div().into_any_element();
@@ -722,7 +731,7 @@ pub(crate) fn code_block(text: &str, tokens: &Tokens) -> Div {
         .child(text.trim_end().to_string())
 }
 
-fn chip(icon: IconName, label: impl Into<SharedString>, tokens: &Tokens) -> Div {
+pub(super) fn chip(icon: IconName, label: impl Into<SharedString>, tokens: &Tokens) -> Div {
     div()
         .flex()
         .items_center()
@@ -737,7 +746,7 @@ fn chip(icon: IconName, label: impl Into<SharedString>, tokens: &Tokens) -> Div 
         .child(div().truncate().child(label.into()))
 }
 
-fn status_pill(status: ThreadStatus, tokens: &Tokens) -> impl IntoElement {
+pub(super) fn status_pill(status: ThreadStatus, tokens: &Tokens) -> impl IntoElement {
     let (label, color) = match status {
         ThreadStatus::Running => ("Working", tokens.info),
         ThreadStatus::Waiting => ("Needs approval", tokens.warning_foreground),

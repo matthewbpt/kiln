@@ -318,6 +318,42 @@ fn lineage(shell: &wire::ThreadShell) -> Lineage {
     }
 }
 
+/// How reading a linked environment's thread is going, for [`Update::LinkedRead`].
+pub fn linked_read(state: &t3_client::linked::LinkedThreadState) -> crate::model::LinkedRead {
+    use crate::model::{LinkedHistory, LinkedRead};
+    use t3_client::linked::HistoryLoad;
+    // `isLinkedThreadWorking`: a run that has not reached an end.
+    let working = state.projection.as_ref().is_some_and(|projection| {
+        projection.runs.iter().any(|run| {
+            matches!(
+                run.status,
+                wire::RunStatus::Queued
+                    | wire::RunStatus::Preparing
+                    | wire::RunStatus::Starting
+                    | wire::RunStatus::Running
+                    | wire::RunStatus::Waiting
+            )
+        })
+    });
+    LinkedRead {
+        live: state.status == t3_client::shell::SyncStatus::Live,
+        error: state.error.clone(),
+        working,
+        title: state
+            .projection
+            .as_ref()
+            .map(|projection| projection.thread.title.clone())
+            .filter(|title| !title.trim().is_empty()),
+        more_history: state.history_cursor.is_some(),
+        history: match state.history {
+            HistoryLoad::Idle => LinkedHistory::Idle,
+            HistoryLoad::Loading => LinkedHistory::Loading,
+            HistoryLoad::Failed => LinkedHistory::Failed,
+        },
+        loaded: state.projection.is_some(),
+    }
+}
+
 /// The delegated tasks and native subagents a thread's projection lists.
 pub fn tasks(projection: &wire::ThreadProjection) -> Vec<Task> {
     projection
@@ -338,8 +374,8 @@ pub fn tasks(projection: &wire::ThreadProjection) -> Vec<Task> {
                 .flatten()
                 .map(|text| first_line(text.trim()))
                 .find(|line| !line.is_empty())
-                .unwrap_or("Task")
-                .to_owned();
+                .unwrap_or("Task");
+            let title = crate::model::display_title(title);
             Task {
                 id: subagent.id.as_str().to_owned(),
                 title,
@@ -365,6 +401,12 @@ pub fn tasks(projection: &wire::ThreadProjection) -> Vec<Task> {
                     .or(subagent.progress.as_deref())
                     .map(|text| first_line(text.trim()).to_owned())
                     .filter(|line| !line.is_empty()),
+                detail: Some(crate::model::TaskDetail {
+                    prompt: subagent.prompt.clone(),
+                    progress: subagent.progress.clone(),
+                    result: subagent.result.clone(),
+                    completed_at: subagent.completed_at.map(at),
+                }),
             }
         })
         .collect()
@@ -1420,6 +1462,9 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
         | Command::RefreshLinks
         | Command::LinkEnvironment { .. }
         | Command::UnlinkEnvironment { .. }
+        | Command::OpenLinkedThread { .. }
+        | Command::RetryLinkedThread { .. }
+        | Command::LoadEarlierLinked { .. }
         | Command::LoadDiff { .. } => None,
     }
 }

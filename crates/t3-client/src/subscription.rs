@@ -6,10 +6,12 @@ use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use tokio::sync::watch;
+use std::sync::Arc;
+use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 
 use crate::access::AccessState;
+use crate::linked::{LinkedThreadState, ReadError};
 use crate::observable::Observable;
 use crate::scheduled::ScheduledTasksState;
 use crate::session::{RpcError, RpcSession};
@@ -28,6 +30,13 @@ pub(crate) trait Projection: Send + Sync + 'static {
     fn stream_closed(&mut self, error: Option<String>);
     fn forget_cursor(&mut self);
     fn apply(&mut self, item: Self::Item) -> Applied;
+    /// The server failed the stream with `error` (not: the connection dropped).
+    fn stream_failed(&mut self, _error: &RpcError) {}
+    /// How long to wait before asking again after the stream ended on a healthy session, given
+    /// the usual backoff; `None` waits until someone asks.
+    fn retry_after(&self, backoff: Duration) -> Option<Duration> {
+        Some(backoff)
+    }
 }
 
 impl Projection for ShellState {
@@ -69,6 +78,37 @@ impl Projection for ThreadState {
     }
     fn apply(&mut self, item: ThreadStreamItem) -> Applied {
         ThreadState::apply(self, item)
+    }
+}
+
+impl Projection for LinkedThreadState {
+    type Item = ThreadStreamItem;
+    const TAG: &'static str = "peerLinks.subscribeThread";
+
+    fn request(&self) -> Value {
+        self.subscribe_input()
+    }
+    fn stream_opened(&mut self) {
+        LinkedThreadState::stream_opened(self);
+    }
+    fn stream_closed(&mut self, _error: Option<String>) {
+        LinkedThreadState::stream_closed(self);
+    }
+    // The relay always starts with a snapshot: there is no cursor.
+    fn forget_cursor(&mut self) {}
+    fn apply(&mut self, item: ThreadStreamItem) -> Applied {
+        LinkedThreadState::apply(self, item)
+    }
+    fn stream_failed(&mut self, error: &RpcError) {
+        LinkedThreadState::stream_failed(self, ReadError::from_rpc(error));
+    }
+    /// An environment that was only out of reach is asked again after a wait; any other failure
+    /// ends the stream until the user asks.
+    fn retry_after(&self, _backoff: Duration) -> Option<Duration> {
+        match &self.error {
+            Some(error) if !error.retries_by_itself() => None,
+            _ => Some(crate::linked::RETRY_AFTER),
+        }
     }
 }
 
@@ -118,7 +158,16 @@ const RETRY_MAX: Duration = Duration::from_secs(30);
 /// Spawns the feeding task. Aborting the handle drops the stream, which interrupts it.
 pub(crate) fn spawn<P: Projection>(
     state: Observable<P>,
+    sessions: watch::Receiver<Option<RpcSession>>,
+) -> JoinHandle<()> {
+    spawn_with(state, sessions, None)
+}
+
+/// [`spawn`], where `retry` cuts a wait short and restarts a stream that gave up.
+pub(crate) fn spawn_with<P: Projection>(
+    state: Observable<P>,
     mut sessions: watch::Receiver<Option<RpcSession>>,
+    retry_now: Option<Arc<Notify>>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut retry = RETRY_START;
@@ -152,6 +201,12 @@ pub(crate) fn spawn<P: Projection>(
                     }),
                     Err(error) => {
                         invalidate_cursor = !matches!(error, RpcError::Disconnected(_));
+                        if !matches!(error, RpcError::Disconnected(_)) {
+                            state.update(|s| {
+                                s.stream_failed(&error);
+                                (true, ())
+                            });
+                        }
                         Err(error.to_string())
                     }
                 };
@@ -188,7 +243,15 @@ pub(crate) fn spawn<P: Projection>(
             }
             // The server ended or refused the stream (or cannot resume it) on a healthy session:
             // retry slowly, so a server that always answers `snapshot-required` cannot spin us.
-            tokio::time::sleep(retry).await;
+            let wait = state.read().retry_after(retry);
+            match (wait, &retry_now) {
+                (Some(wait), Some(now)) => {
+                    let _ = tokio::time::timeout(wait, now.notified()).await;
+                }
+                (Some(wait), None) => tokio::time::sleep(wait).await,
+                (None, Some(now)) => now.notified().await,
+                (None, None) => return,
+            }
             retry = (retry * 2).min(RETRY_MAX);
         }
     })

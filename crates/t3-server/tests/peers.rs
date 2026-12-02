@@ -454,6 +454,13 @@ async fn a_link_reads_our_threads_read_only_through_the_link_routes() {
     .unwrap();
     assert_eq!(first["kind"], "snapshot", "{first}");
     assert_eq!(first["projection"]["thread"]["title"], "B thread");
+    // What the relay passes on is a thread stream item a client reduces as any thread's.
+    let decoded: t3_protocol::orchestration::ThreadStreamItem =
+        serde_json::from_value(first.clone()).expect("a relayed snapshot decodes");
+    assert!(matches!(
+        decoded,
+        t3_protocol::orchestration::ThreadStreamItem::Snapshot(_)
+    ));
     drop(stream);
 
     // History: threads here are sent whole, so a stray cursor reads an empty last page.

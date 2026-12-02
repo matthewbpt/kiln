@@ -92,6 +92,7 @@ fn task(id: &str, child: Option<&str>, status: TaskStatus) -> Task {
         remote: None,
         started_at: Some(t(1)),
         summary: None,
+        detail: None,
     }
 }
 
@@ -335,4 +336,355 @@ fn opening_a_project_again_opens_its_latest_listed_thread_not_a_task() {
     s.add_project(&EnvironmentId::new("mac"), "/src/app")
         .unwrap();
     assert_eq!(s.selected(), Some(&ThreadId::new("p")));
+}
+
+// ---- a task on another machine, opened through the link ---------------------------------------
+
+fn remote_task(id: &str, environment: &str, thread: &str) -> Task {
+    let mut row = task(id, None, TaskStatus::Working);
+    row.title = "Run the benchmarks".into();
+    row.remote = Some(RemoteTask {
+        environment_id: environment.into(),
+        thread_id: thread.into(),
+        label: Some("Devbox".into()),
+    });
+    row
+}
+
+fn open_remote(s: &mut AppState, parent: &str, row: &Task) -> Option<RemoteOpening> {
+    s.open_remote_task(
+        &ThreadId::new(parent),
+        row.remote.as_ref().unwrap(),
+        &row.title,
+    )
+}
+
+#[test]
+fn a_task_on_a_machine_this_client_is_not_connected_to_opens_as_a_read_through_the_parents_machine()
+{
+    let mut s = world(vec![thread("p", "app")]);
+    let row = remote_task("r1", "devbox", "far-thread");
+    load(&mut s, "p", vec![row.clone()]);
+
+    let Some(RemoteOpening::Linked(id)) = open_remote(&mut s, "p", &row) else {
+        panic!("expected a linked read");
+    };
+    assert_eq!(
+        id,
+        linked_thread_id(&EnvironmentId::new("mac"), "devbox", "far-thread")
+    );
+    // The backend is told where to read it from: the parent's machine holds the link.
+    assert_eq!(
+        s.take_attachment_loads(),
+        vec![Command::OpenLinkedThread {
+            id: id.clone(),
+            via: EnvironmentId::new("mac"),
+            environment_id: "devbox".into(),
+            thread_id: ThreadId::new("far-thread"),
+        }]
+    );
+
+    // It can be selected like a thread: a child of the one that delegated it, never listed, and
+    // the task's row is still the only one for it.
+    s.select(&id);
+    assert_eq!(s.selected(), Some(&id));
+    let shell = s.thread(&id).unwrap();
+    assert_eq!(shell.title, "Run the benchmarks");
+    assert!(!s.is_listed(shell));
+    assert_eq!(s.task_parent(&id).map(|p| p.id.as_str()), Some("p"));
+    assert_eq!(s.listed_ancestor(&id), ThreadId::new("p"));
+    assert_eq!(
+        s.tasks(&ThreadId::new("p")).len(),
+        1,
+        "no second row for the read"
+    );
+    // The server has no record of it: nobody tells it the thread was opened.
+    assert_eq!(s.pending_visit(t(1)), None);
+}
+
+#[test]
+fn a_task_on_a_machine_this_client_is_connected_to_opens_in_place() {
+    // The client holds the far machine's thread itself: its own connection always wins.
+    let mut s = world(vec![thread("p", "app"), thread("far-thread", "far")]);
+    let row = remote_task("r1", "yoga", "far-thread");
+    load(&mut s, "p", vec![row.clone()]);
+    assert_eq!(
+        open_remote(&mut s, "p", &row),
+        Some(RemoteOpening::Direct(ThreadId::new("far-thread")))
+    );
+    assert!(
+        s.take_attachment_loads().is_empty(),
+        "nothing to read over a link"
+    );
+}
+
+#[test]
+fn opening_the_same_task_again_finds_the_same_read_and_asks_the_backend_again() {
+    let mut s = world(vec![thread("p", "app")]);
+    let row = remote_task("r1", "devbox", "far-thread");
+    let first = open_remote(&mut s, "p", &row);
+    s.take_attachment_loads();
+    assert_eq!(open_remote(&mut s, "p", &row), first);
+    assert_eq!(
+        s.take_attachment_loads().len(),
+        1,
+        "harmless, and needed after another thread was shown"
+    );
+    assert_eq!(s.threads.values().filter(|t| s.is_linked(&t.id)).count(), 1);
+}
+
+#[test]
+fn a_task_whose_delegating_thread_is_unknown_cannot_be_opened() {
+    let mut s = world(vec![]);
+    let row = remote_task("r1", "devbox", "far-thread");
+    assert_eq!(open_remote(&mut s, "gone", &row), None);
+    assert!(s.take_attachment_loads().is_empty());
+}
+
+fn read(error: Option<t3_client::linked::ReadError>, loaded: bool, working: bool) -> LinkedRead {
+    LinkedRead {
+        live: error.is_none() && loaded,
+        error,
+        working,
+        title: loaded.then(|| "Benchmarks on the devbox".to_owned()),
+        more_history: loaded,
+        history: LinkedHistory::Idle,
+        loaded,
+    }
+}
+
+fn unreachable_error() -> t3_client::linked::ReadError {
+    t3_client::linked::ReadError {
+        reason: t3_client::linked::ReadFailure::Unreachable,
+        label: Some("Devbox".into()),
+        message: "Devbox did not answer.".into(),
+    }
+}
+
+fn opened_read(s: &mut AppState) -> ThreadId {
+    let row = remote_task("r1", "devbox", "far-thread");
+    let Some(RemoteOpening::Linked(id)) = open_remote(s, "p", &row) else {
+        panic!("expected a linked read");
+    };
+    id
+}
+
+#[test]
+fn the_read_names_both_machines_and_says_when_the_thread_is_working() {
+    let mut s = world(vec![thread("p", "app")]);
+    let id = opened_read(&mut s);
+    assert_eq!(
+        s.linked_status_line(&id).as_deref(),
+        Some("On Devbox via Mac")
+    );
+    assert!(s.linked_unread(&id));
+
+    s.apply(Update::LinkedRead {
+        thread_id: id.clone(),
+        read: read(None, true, true),
+    });
+    assert_eq!(
+        s.linked_status_line(&id).as_deref(),
+        Some("On Devbox via Mac · Working")
+    );
+    assert!(!s.linked_unread(&id));
+    // The thread's own title replaces the task's once read, as T3 retitles the tab.
+    assert_eq!(s.thread(&id).unwrap().title, "Benchmarks on the devbox");
+    assert_eq!(s.thread_status(&id), Some(ThreadStatus::Running));
+
+    s.apply(Update::LinkedRead {
+        thread_id: id.clone(),
+        read: read(None, true, false),
+    });
+    assert_eq!(s.thread_status(&id), Some(ThreadStatus::Idle));
+}
+
+#[test]
+fn a_failed_read_says_why_offers_to_try_again_and_keeps_what_was_read() {
+    let mut s = world(vec![thread("p", "app")]);
+    let id = opened_read(&mut s);
+    s.apply(Update::LinkedRead {
+        thread_id: id.clone(),
+        read: read(Some(unreachable_error()), false, false),
+    });
+    let failure = s.linked_failure(&id).unwrap();
+    assert_eq!(failure.title, "Devbox is not answering Mac");
+    assert!(failure.retryable);
+    assert_eq!(
+        s.retry_linked(&id),
+        Some(Command::RetryLinkedThread { id: id.clone() })
+    );
+    assert!(s.linked_unread(&id), "nothing to show but the failure");
+
+    // Later the thread was read, then the machine stopped answering: the read stays.
+    s.apply(Update::LinkedRead {
+        thread_id: id.clone(),
+        read: read(Some(unreachable_error()), true, true),
+    });
+    assert!(!s.linked_unread(&id));
+    assert!(s.linked_failure(&id).is_some());
+
+    // A thread deleted over there cannot be asked for again.
+    s.apply(Update::LinkedRead {
+        thread_id: id.clone(),
+        read: read(
+            Some(t3_client::linked::ReadError {
+                reason: t3_client::linked::ReadFailure::ThreadNotFound,
+                label: Some("Devbox".into()),
+                message: "That thread is no longer on Devbox.".into(),
+            }),
+            false,
+            false,
+        ),
+    });
+    assert_eq!(s.retry_linked(&id), None);
+    assert_eq!(
+        s.linked_failure(&id).unwrap().title,
+        "This thread is no longer on Devbox"
+    );
+}
+
+#[test]
+fn earlier_turns_load_one_page_at_a_time() {
+    let mut s = world(vec![thread("p", "app")]);
+    let id = opened_read(&mut s);
+    assert_eq!(s.load_earlier_linked(&id), None, "nothing read yet");
+    s.apply(Update::LinkedRead {
+        thread_id: id.clone(),
+        read: read(None, true, false),
+    });
+    assert_eq!(
+        s.load_earlier_linked(&id),
+        Some(Command::LoadEarlierLinked { id: id.clone() })
+    );
+    let mut loading = read(None, true, false);
+    loading.history = LinkedHistory::Loading;
+    s.apply(Update::LinkedRead {
+        thread_id: id.clone(),
+        read: loading,
+    });
+    assert_eq!(s.load_earlier_linked(&id), None, "one page at a time");
+    let mut whole = read(None, true, false);
+    whole.more_history = false;
+    s.apply(Update::LinkedRead {
+        thread_id: id.clone(),
+        read: whole,
+    });
+    assert_eq!(s.load_earlier_linked(&id), None, "the whole thread is held");
+}
+
+#[test]
+fn a_new_snapshot_keeps_the_reads_and_losing_the_machine_drops_them() {
+    let mut s = world(vec![thread("p", "app")]);
+    let id = opened_read(&mut s);
+    s.select(&id);
+    s.apply(Update::Snapshot(Snapshot {
+        environments: s.environments().to_vec(),
+        projects: vec![project("app", "mac")],
+        threads: vec![thread("p", "app")],
+        ..Default::default()
+    }));
+    assert!(s.thread(&id).is_some(), "the read is this client's own");
+    assert_eq!(s.selected(), Some(&id));
+
+    s.apply(Update::EnvironmentRemoved(EnvironmentId::new("mac")));
+    assert!(s.thread(&id).is_none());
+    assert!(!s.is_linked(&id));
+    assert_eq!(s.selected(), None);
+}
+
+// ---- a native subagent's detail -----------------------------------------------------------------
+
+fn native_with_detail() -> Task {
+    let mut row = task("n1", None, TaskStatus::Working);
+    row.native = true;
+    row.title = "Explore the sidebar".into();
+    row.detail = Some(TaskDetail {
+        prompt: "Find every caller of the sidebar builder.".into(),
+        progress: Some("Searching the workspace".into()),
+        result: None,
+        completed_at: None,
+    });
+    row
+}
+
+#[test]
+fn a_native_subagent_opens_to_its_detail_and_goes_back_to_the_list() {
+    let mut s = world(vec![thread("p", "app")]);
+    load(&mut s, "p", vec![native_with_detail()]);
+    let p = ThreadId::new("p");
+    assert!(s.task_detail(&p).is_none());
+
+    s.open_task_detail(&p, "n1");
+    let open = s.task_detail(&p).expect("its detail is open");
+    assert_eq!(open.title, "Explore the sidebar");
+    assert_eq!(
+        open.detail.as_ref().unwrap().prompt,
+        "Find every caller of the sidebar builder."
+    );
+
+    s.close_task_detail(&p);
+    assert!(s.task_detail(&p).is_none());
+}
+
+#[test]
+fn a_detail_pane_whose_task_is_gone_shows_nothing() {
+    let mut s = world(vec![thread("p", "app")]);
+    load(&mut s, "p", vec![native_with_detail()]);
+    let p = ThreadId::new("p");
+    s.open_task_detail(&p, "n1");
+    load(&mut s, "p", vec![]);
+    assert!(s.task_detail(&p).is_none());
+}
+
+#[test]
+fn titles_read_as_t3_titles_them() {
+    assert_eq!(display_title("Subagent: Fix the tests"), "Fix the tests");
+    assert_eq!(display_title("subagent:review"), "review");
+    assert_eq!(display_title("/root/agents/code_reviewer"), "Code Reviewer");
+    assert_eq!(display_title("/root/explore/"), "Explore");
+    assert_eq!(display_title("Plain title"), "Plain title");
+    assert_eq!(display_title("/root/"), "/root/");
+}
+
+#[test]
+fn the_preview_is_one_line_of_progress_while_going_and_of_the_result_when_done() {
+    let both = (Some("The answer\n\nis   here"), Some("working on it"));
+    assert_eq!(
+        detail_preview(TaskStatus::Working, both.0, both.1).as_deref(),
+        Some("working on it")
+    );
+    assert_eq!(
+        detail_preview(TaskStatus::Done, both.0, both.1).as_deref(),
+        Some("The answer is here")
+    );
+    // Either stands in for the other.
+    assert_eq!(
+        detail_preview(TaskStatus::Working, Some("done"), None).as_deref(),
+        Some("done")
+    );
+    assert_eq!(detail_preview(TaskStatus::Done, Some("  \n"), None), None);
+    let long = "word ".repeat(100);
+    let preview = detail_preview(TaskStatus::Done, Some(&long), None).unwrap();
+    assert!(preview.ends_with('…'));
+    assert_eq!(preview.chars().count(), 280);
+}
+
+#[test]
+fn elapsed_time_runs_until_the_task_ended() {
+    let mut row = native_with_detail();
+    row.started_at = Some(t(0));
+    assert_eq!(
+        elapsed_label(&row, t(0) + chrono::Duration::seconds(45)).as_deref(),
+        Some("45s")
+    );
+    assert_eq!(elapsed_label(&row, t(3)).as_deref(), Some("3m 0s"));
+    assert_eq!(elapsed_label(&row, t(65)).as_deref(), Some("1h 5m"));
+    row.status = TaskStatus::Done;
+    row.detail.as_mut().unwrap().completed_at = Some(t(2));
+    assert_eq!(
+        elapsed_label(&row, t(30)).as_deref(),
+        Some("2m 0s"),
+        "stops at its end"
+    );
 }

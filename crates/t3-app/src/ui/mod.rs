@@ -15,6 +15,7 @@ mod files;
 mod git_actions;
 mod issues;
 mod keymap;
+mod linked;
 mod manage;
 mod network;
 mod notifications;

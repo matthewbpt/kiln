@@ -3050,6 +3050,111 @@ fn the_tasks_view_lists_the_threads_tasks_and_opens_one_with_a_way_back(cx: &mut
 }
 
 #[gpui_kit::test]
+fn a_task_on_another_machine_opens_read_only_through_the_link_and_a_failed_read_says_why(
+    cx: &mut TestAppContext,
+) {
+    let (window, workspace, commands, _, pushed) = open_with_hooks(cx);
+    let tx = pushed.borrow().clone().unwrap();
+    tx.try_send(Update::TasksLoaded {
+        thread_id: ThreadId::new("t-sidebar"),
+        tasks: t3_app::demo::demo_tasks(),
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("toggle-tasks", cx);
+        window.render_frame(cx);
+        window.click("task-remote-bench", cx);
+        window.render_frame(cx);
+        // The task's thread is read over the link: no composer, a bar saying so, and the way
+        // back to the thread that delegated it. The right panel has nothing for it.
+        let selected = workspace.read(cx).state().selected().cloned().unwrap();
+        assert!(workspace.read(cx).state().is_linked(&selected));
+        // The backend is asked to read it through the machine that holds the link.
+        assert!(commands.borrow().iter().any(|c| matches!(
+            c,
+            Command::OpenLinkedThread { environment_id, thread_id, .. }
+                if environment_id == "env-devbox" && thread_id.as_str() == "far-bench"
+        )));
+        assert!(window.try_find("linked-read-only").is_some());
+        assert!(window.try_find("send").is_none());
+        assert!(window.try_find("right-panel").is_none());
+        assert!(window.try_find("back-to-parent").is_some());
+        // The sidebar keeps the delegating thread's row, and the task is not a row of its own.
+        assert!(window.try_find("thread-t-sidebar").is_some());
+        window.click("back-to-parent", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            workspace.read(cx).state().selected(),
+            Some(&ThreadId::new("t-sidebar"))
+        );
+        assert!(window.try_find("linked-read-only").is_none());
+
+        // A machine that does not answer: the reason, and a way to ask again.
+        window.click("task-remote-offline", cx);
+    })
+    .unwrap();
+    // The backend's answer arrives as an update: the machine does not answer.
+    let offline = cx
+        .update_window(window.into(), |_, _, cx| {
+            workspace.read(cx).state().selected().cloned().unwrap()
+        })
+        .unwrap();
+    tx.try_send(Update::LinkedRead {
+        thread_id: offline,
+        read: t3_app::model::LinkedRead {
+            error: Some(t3_client::linked::ReadError {
+                reason: t3_client::linked::ReadFailure::Unreachable,
+                label: Some("Build box".into()),
+                message: "Build box did not answer.".into(),
+            }),
+            ..Default::default()
+        },
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("linked-failure").is_some());
+        assert!(window.try_find("linked-retry").is_some());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn a_native_subagent_opens_to_a_detail_pane_with_a_way_back(cx: &mut TestAppContext) {
+    let (window, workspace, _, _, pushed) = open_with_hooks(cx);
+    let tx = pushed.borrow().clone().unwrap();
+    tx.try_send(Update::TasksLoaded {
+        thread_id: ThreadId::new("t-sidebar"),
+        tasks: t3_app::demo::demo_tasks(),
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("toggle-tasks", cx);
+        window.render_frame(cx);
+        window.click("task-native-explore", cx);
+        window.render_frame(cx);
+        // It has no thread to open: the pane shows what it was asked and what it reported.
+        assert!(window.try_find("task-detail").is_some());
+        assert!(window.try_find("task-detail-Prompt").is_some());
+        assert!(window.try_find("task-detail-Result").is_some());
+        assert_eq!(
+            workspace.read(cx).state().selected(),
+            Some(&ThreadId::new("t-sidebar"))
+        );
+        window.click("task-detail-back", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("task-detail").is_none());
+        assert!(window.try_find("task-native-explore").is_some());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn the_right_panel_switches_between_changes_and_tasks(cx: &mut TestAppContext) {
     let (window, workspace, _) = open(cx);
     cx.update_window(window.into(), |_, window, cx| {
