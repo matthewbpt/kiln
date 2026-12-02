@@ -131,3 +131,27 @@ pub async fn answers(client: &EnvironmentClient) -> Vec<Value> {
     }
     out
 }
+
+/// Opens `search-thread-a` from a search and returns the `opens` the thread then carries.
+pub async fn open_from_search(client: &EnvironmentClient, query: &str) -> Value {
+    let now = "2026-12-02T08:00:00.000Z";
+    client
+        .call(
+            "orchestration.dispatchCommand",
+            json!({
+                "type": "thread.visit", "commandId": format!("search-visit-{query}"),
+                "threadId": "search-thread-a", "visitedAt": now, "opened": true,
+                "searchQuery": query,
+            }),
+        )
+        .await
+        .expect("thread.visit");
+    let projection = client
+        .call(
+            "orchestration.getThreadProjection",
+            json!({"threadId": "search-thread-a"}),
+        )
+        .await
+        .expect("projection");
+    projection["thread"]["opens"].clone()
+}

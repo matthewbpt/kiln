@@ -61,3 +61,33 @@ async fn searches_messages_as_the_real_server_does() {
         );
     }
 }
+
+#[tokio::test]
+async fn opening_a_thread_from_search_remembers_the_query_as_the_real_server_does() {
+    let server = TestServer::start().await;
+    let registry = registry();
+    let target = PairingTarget::from_host_and_code(&server.addr.to_string(), &server.pairing_code())
+        .unwrap();
+    let client = registry
+        .pair(&target, &ClientIdentity::default())
+        .await
+        .unwrap();
+    wait_for(client.connection_state(), |s| *s == ConnectionState::Ready).await;
+    support::search::seed(&client).await;
+    // What the real server stored for these two opens (captured with real_t3): the query is
+    // folded, the second open within ten minutes adds a pick but not an open.
+    let first = support::search::open_from_search(&client, "  Fix  SIDEBAR ").await;
+    assert_eq!(first["score"], 1);
+    assert_eq!(first["picks"], json!([{"query": "fix sidebar", "at": first["openedAt"]}]));
+    let second = support::search::open_from_search(&client, "cafe").await;
+    assert_eq!(second["openedAt"], first["openedAt"]);
+    assert_eq!(second["score"], 1);
+    let queries: Vec<_> = second["picks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|pick| pick["query"].as_str().unwrap())
+        .collect();
+    assert_eq!(queries, ["cafe", "fix sidebar"]);
+    assert!(second["picks"][0]["at"].as_i64().unwrap() >= first["openedAt"].as_i64().unwrap());
+}
