@@ -27,7 +27,8 @@ async fn capture_workspace_asset_frames() {
     let mut rpc = oracle.rpc().await;
 
     let repo = tempfile::tempdir().unwrap();
-    let root = repo.path().canonicalize().unwrap();
+    // The workspace is a folder of its own, so the file outside it stays inside the temp dir.
+    let root = repo.path().canonicalize().unwrap().join("project");
     std::fs::create_dir_all(root.join("img dir")).unwrap();
     std::fs::write(root.join("pixel.png"), PNG).unwrap();
     std::fs::write(root.join("img dir/Mixed Case.PNG"), PNG).unwrap();
@@ -87,7 +88,7 @@ async fn capture_workspace_asset_frames() {
         if let Ok(url) = result {
             let relative = url["relativeUrl"].as_str().unwrap();
             let fetched = http.get(format!("{base}{relative}")).send().await.unwrap();
-            show(&format!("  GET status"), &json!(fetched.status().as_u16()));
+            show("  GET status", &json!(fetched.status().as_u16()));
             show("  GET headers", &json!(format!("{:?}", fetched.headers())));
             show("  GET len", &json!(fetched.bytes().await.unwrap().len()));
             if label == "png" {

@@ -23,6 +23,7 @@ pub mod manage;
 pub mod network;
 pub mod notifications;
 pub mod palette;
+pub mod path_links;
 pub mod prefs;
 pub mod projects;
 pub mod pull_requests;

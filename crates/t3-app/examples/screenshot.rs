@@ -15,6 +15,8 @@
 //! shows the thread working with two messages queued behind it.
 //! `--diff` / `--files` / `--tasks` open the right panel on Changes / Files / Tasks;
 //! `--open-task ID` clicks a task of the selected thread (a detail pane, or a read through a link).
+//! `--open-link HREF` clicks a transcript link (`crates/x.rs:42`); `--expand-tools` opens the
+//! tool calls' output.
 //! `--select-thread ID` opens a thread by id (tasks are not in the sidebar list).
 //! Env: T3R_HOME (use a temp dir!).
 //! Linux: GPUI cannot render offscreen there, so the example falls back to capturing the live X11
@@ -105,6 +107,7 @@ fn main() {
     let (mut attach, mut send_attached) = (false, false);
     let (mut compose, mut queue) = (None::<String>, false);
     let mut usage: Vec<String> = Vec::new();
+    let (mut open_links, mut expand_tools) = (Vec::<String>::new(), false);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--pair" => options.pair = args.next(),
@@ -130,6 +133,8 @@ fn main() {
             "--open-shelves" => open_shelves = true,
             "--files" => files = true,
             "--open" => open_files.extend(args.next()),
+            "--open-link" => open_links.extend(args.next()),
+            "--expand-tools" => expand_tools = true,
             "--expand" => expand.extend(args.next()),
             "--source" => source = true,
             "--attach" => attach = true,
@@ -237,6 +242,12 @@ fn main() {
                             }
                             for path in &open_files {
                                 ws.open_file(path, cx);
+                            }
+                            if expand_tools {
+                                ws.expand_tools_for_screenshot(cx);
+                            }
+                            for href in &open_links {
+                                ws.open_link_for_screenshot(href, cx);
                             }
                             if source {
                                 ws.set_file_mode(t3_app::model::ViewMode::Source, cx);

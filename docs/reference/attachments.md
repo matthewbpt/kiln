@@ -62,6 +62,25 @@ A missing id fails with the typed error `AssetAttachmentNotFoundError {resource}
 bearer) → the bytes, `content-type` from the stored extension, `cache-control: private, max-age=3600`,
 `x-content-type-options: nosniff`; files without an inline-safe type are served as downloads.
 
+### Showing: workspace images (the file viewer, F11)
+
+`assets.createUrl {resource:{_tag:"workspace-file", threadId, path}}` signs a URL for an image in
+the thread's workspace (its worktree, else its project folder), as T3's file viewer asks for them
+(frames in `fixtures/ws/oracle/workspace-assets.json`, captured from a real server by
+`t3-server/tests/workspace_assets_oracle.rs`). Result as above (`relativeUrl`, `expiresAt` ~60 min,
+`imageDimensions` for PNG/JPEG/GIF/WebP, never for SVG; `fileRevision` only for HTML, which we do not
+serve). The token's claims are `{version:1, kind:"workspace-file-exact", workspaceRoot, relativePath,
+expiresAt}`; the URL's last segment must be the file's name and the file is resolved again on every
+GET (a file turned into a link out of the workspace answers 404). The type comes from the
+extension (any case): `.png .jpg .jpeg .gif .webp .svg .bmp .avif .heic .heif .tif .tiff .ico`; SVG is
+sent with `content-security-policy: default-src 'none'; style-src 'unsafe-inline'; sandbox`. Refusals are
+typed errors carrying `resource`: `AssetWorkspaceContextResolutionError` (unknown thread, with a
+`cause {name, message, cause}`), `AssetWorkspacePathValidationError` (`../x`, or an absolute path
+outside the root; cause `WorkspacePathOutsideRootError`; an absolute path inside the root is accepted),
+`AssetPreviewTypeValidationError` (not an image, a folder), `AssetWorkspaceAssetNotFoundError`
+(missing, or a link out of the root). T3 has no size limit on the asset; the app's own is 64 MiB
+(`Content-Length` is checked before reading) and shows *This file is too large to preview*.
+
 `assets.persistChatAttachments` is the older path (base64 data URLs, images only); T3's clients use
 the upload flow above.
 
@@ -112,7 +131,7 @@ Screenshots: `img/attachments-composer.png`, `img/attachments-sent.png`
 
 ## 4. Not done
 
-- `assets.persistChatAttachments` (base64) and other `assets.createUrl` resources (only `attachment`).
+- `assets.persistChatAttachments` (base64) and other `assets.createUrl` resources (only `attachment` and `workspace-file`; `media-file`, `draft-workspace-file`, HTML/PDF/font/office previews, `fileRevision`, project favicons are not served).
 - Range requests and conditional GETs on asset URLs.
 - PDF `document` blocks for Claude; `.txt` text-extraction sidecars; stale-upload cleanup runs only
   when an upload URL is minted (as T3 does) and not at startup.

@@ -1,0 +1,135 @@
+{
+ "txt": {
+  "payload": {
+   "resource": {
+    "_tag": "workspace-file",
+    "threadId": "thread-1",
+    "path": "notes.txt"
+   }
+  },
+  "exit": {
+   "_tag": "Failure",
+   "cause": [
+    {
+     "_tag": "Fail",
+     "error": {
+      "_tag": "AssetPreviewTypeValidationError",
+      "resource": {
+       "_tag": "workspace-file",
+       "threadId": "thread-1",
+       "path": "notes.txt"
+      }
+     }
+    }
+   ]
+  }
+ },
+ "missing": {
+  "payload": {
+   "resource": {
+    "_tag": "workspace-file",
+    "threadId": "thread-1",
+    "path": "nope.png"
+   }
+  },
+  "exit": {
+   "_tag": "Failure",
+   "cause": [
+    {
+     "_tag": "Fail",
+     "error": {
+      "_tag": "AssetWorkspaceAssetNotFoundError",
+      "resource": {
+       "_tag": "workspace-file",
+       "threadId": "thread-1",
+       "path": "nope.png"
+      }
+     }
+    }
+   ]
+  }
+ },
+ "dotdot": {
+  "payload": {
+   "resource": {
+    "_tag": "workspace-file",
+    "threadId": "thread-1",
+    "path": "../outside.png"
+   }
+  },
+  "exit": {
+   "_tag": "Failure",
+   "cause": [
+    {
+     "_tag": "Fail",
+     "error": {
+      "_tag": "AssetWorkspacePathValidationError",
+      "resource": {
+       "_tag": "workspace-file",
+       "threadId": "thread-1",
+       "path": "../outside.png"
+      },
+      "cause": {
+       "name": "WorkspacePathOutsideRootError",
+       "message": "Workspace file path must be relative to the project root: ../outside.png"
+      }
+     }
+    }
+   ]
+  }
+ },
+ "unknownThread": {
+  "payload": {
+   "resource": {
+    "_tag": "workspace-file",
+    "threadId": "thread-nope",
+    "path": "pixel.png"
+   }
+  },
+  "exit": {
+   "_tag": "Failure",
+   "cause": [
+    {
+     "_tag": "Fail",
+     "error": {
+      "_tag": "AssetWorkspaceContextResolutionError",
+      "resource": {
+       "_tag": "workspace-file",
+       "threadId": "thread-nope",
+       "path": "pixel.png"
+      },
+      "cause": {
+       "name": "OrchestratorProjectionError",
+       "message": "Failed to load orchestration projection for thread thread-nope.",
+       "cause": {
+        "name": "ProjectionStoreThreadNotFoundError",
+        "message": "No orchestration projection exists for thread thread-nope."
+       }
+      }
+     }
+    }
+   ]
+  }
+ },
+ "pngResult": {
+  "result": {
+   "relativeUrl": "/api/assets/<payload>.<sig>/pixel.png",
+   "expiresAt": "<ms>",
+   "imageDimensions": {
+    "width": 1,
+    "height": 1
+   }
+  },
+  "getHeaders": {
+   "content-type": "image/png",
+   "cache-control": "private, max-age=3600",
+   "x-content-type-options": "nosniff"
+  }
+ },
+ "svgGetHeaders": {
+  "content-type": "image/svg+xml",
+  "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+  "cache-control": "private, max-age=3600",
+  "x-content-type-options": "nosniff"
+ }
+}

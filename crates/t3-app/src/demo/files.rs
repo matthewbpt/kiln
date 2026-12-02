@@ -125,6 +125,20 @@ const DIAGRAM_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="360
   <path d="M124 52 L180 52 L180 130 M236 52 L180 52" stroke="#444" stroke-width="3" fill="none"/>
 </svg>"##;
 
+/// A file long enough to scroll: 160 small functions.
+fn events_rs() -> &'static str {
+    static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TEXT.get_or_init(|| {
+        let mut text = String::from("//! Domain events, one handler each.\n\n");
+        for n in 1..=160 {
+            text.push_str(&format!(
+                "pub fn handle_event_{n}(state: &mut State) -> bool {{\n    state.count += {n};\n    state.count % 2 == 0\n}}\n\n"
+            ));
+        }
+        text
+    })
+}
+
 fn files() -> Vec<(&'static str, Content)> {
     use Content::{Binary, Text};
     vec![
@@ -136,6 +150,7 @@ fn files() -> Vec<(&'static str, Content)> {
         ("crates/t3-app/src/main.rs", Text(MAIN_RS)),
         ("crates/t3-app/src/ui/mod.rs", Text(UI_MOD_RS)),
         ("crates/t3-domain/src/lib.rs", Text(LIB_RS)),
+        ("crates/t3-domain/src/events.rs", Text(events_rs())),
         ("assets/logo.png", Binary(48_213)),
         ("assets/diagram.svg", Text(DIAGRAM_SVG)),
         ("assets/panorama.png", Binary(120_586_240)),

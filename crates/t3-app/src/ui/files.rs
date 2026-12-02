@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use gpui_kit::assets::IconName as FileIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Editor, EditorState};
+use gpui_kit::component::input::{Editor, EditorState, Position};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{Icon, IconName, Sizable as _, spinner::Spinner};
@@ -20,6 +20,7 @@ use super::{CloseFileTab, FindInFile, NextFileTab, PreviousFileTab, Workspace};
 use crate::model::files::{
     self as model, FileRef, IconKind, RowKind, TabId, TabInfo, TreeRow, ViewMode,
 };
+use crate::model::path_links::{self, FileLink};
 use crate::model::{Command, FileBody};
 use crate::theme::{ActiveTokens as _, Tokens, mono_font};
 
@@ -213,6 +214,102 @@ impl Workspace {
         }
     }
 
+    /// Opens the file a path of the transcript names in a tab, scrolled to its line.
+    pub(super) fn open_file_link(&mut self, link: &FileLink, cx: &mut Context<Self>) {
+        self.open_file(&link.path, cx);
+        let Some(line) = link.line else { return };
+        let (Some(thread), Some(root)) = (
+            self.state.selected().cloned(),
+            self.state.selected_file_root(),
+        ) else {
+            return;
+        };
+        let file = FileRef::new(&root, link.path.clone());
+        if model::image_mime(&file.path).is_some() {
+            return;
+        }
+        // A line of a markdown file is in its text, not its rendering.
+        if model::is_markdown(&file.path) {
+            self.state
+                .files_mut()
+                .set_mode(&thread, &file, ViewMode::Source);
+        }
+        self.reveal_line = Some((file, line));
+        cx.notify();
+    }
+
+    /// A link clicked in the transcript: a file of the thread's workspace opens in a tab (at its
+    /// line), a web link in the browser. Paths outside the workspace do nothing.
+    pub(super) fn open_transcript_link(&mut self, href: &str, cx: &mut Context<Self>) {
+        let link = self
+            .state
+            .selected_file_root()
+            .and_then(|root| path_links::resolve_href(href, &root.cwd));
+        match link {
+            Some(link) => self.open_file_link(&link, cx),
+            None if ["http://", "https://", "mailto:"]
+                .iter()
+                .any(|scheme| href.starts_with(scheme)) =>
+            {
+                cx.open_url(href)
+            }
+            None => {}
+        }
+    }
+
+    /// Clicks a transcript link (scripted setups, screenshots).
+    pub fn open_link_for_screenshot(&mut self, href: &str, cx: &mut Context<Self>) {
+        self.open_transcript_link(href, cx);
+    }
+
+    /// Opens every tool call of the selected thread's transcript (screenshots).
+    pub fn expand_tools_for_screenshot(&mut self, cx: &mut Context<Self>) {
+        if let Some(thread) = self.state.selected().cloned() {
+            let ids: Vec<_> = self
+                .state
+                .transcript(&thread)
+                .items()
+                .iter()
+                .filter(|i| matches!(i.kind, crate::model::ItemKind::ToolCall { .. }))
+                .map(|i| i.id.clone())
+                .collect();
+            let count = self.state.transcript(&thread).items().len();
+            for id in ids {
+                if !self.state.is_expanded(&id) {
+                    self.state.toggle_item_expanded(&id);
+                }
+            }
+            self.transcript.remeasure_items(0..count);
+            cx.notify();
+        }
+    }
+
+    /// `markdown` with the file paths in its inline code made links, kept for the next frame.
+    pub(super) fn linkified_markdown(
+        &mut self,
+        item_id: &str,
+        markdown: &str,
+        root: &str,
+    ) -> SharedString {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (markdown, root).hash(&mut hasher);
+        let key = hasher.finish();
+        if let Some((hash, linked)) = self.linkified.get(item_id)
+            && *hash == key
+        {
+            return linked.clone();
+        }
+        let linked = SharedString::from(path_links::linkify(markdown, root));
+        // Messages of threads long closed would pile up: start over when it gets big.
+        if self.linkified.len() >= 2_000 {
+            self.linkified.clear();
+        }
+        self.linkified
+            .insert(item_id.to_owned(), (key, linked.clone()));
+        linked
+    }
+
     // ---- viewers -----------------------------------------------------------------------------
 
     /// Brings the viewer of the file in view up to date with what was read (and makes it).
@@ -306,6 +403,14 @@ impl Workspace {
         if refill && let Some(editor) = &viewer.editor {
             let text = viewer.text.clone();
             editor.update(cx, |editor, cx| editor.set_value(text, window, cx));
+        }
+        // A line asked for (a path clicked in the transcript), now the text is in.
+        if let Some((_, line)) = self.reveal_line.take_if(|(target, _)| *target == file)
+            && let Some(editor) = viewer.editor.clone()
+        {
+            editor.update(cx, |editor, cx| {
+                editor.set_cursor_position(Position::new(line.saturating_sub(1), 0), window, cx)
+            });
         }
     }
 

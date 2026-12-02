@@ -6,7 +6,7 @@ mod support;
 
 use serde_json::{Value, json};
 use support::fake_provider::FakeProvider;
-use support::{Harness, Rpc, init_repo};
+use support::{Harness, Rpc};
 
 const PNG: &[u8] = &[
     0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, b'I', b'H', b'D', b'R', 0, 0, 0,
@@ -16,12 +16,13 @@ const PNG: &[u8] = &[
 ];
 const SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"4\" height=\"4\"/>";
 
-/// A server with a project (a git repo holding some files) and an empty thread in it.
-async fn setup() -> (Harness, Rpc, std::path::PathBuf) {
+/// A server with a project (a folder holding some files, beside an `outside.png` it must not
+/// serve) and an empty thread in it. The last value keeps the folders alive.
+async fn setup() -> (Harness, Rpc, std::path::PathBuf, tempfile::TempDir) {
     let harness = Harness::start_fake(&FakeProvider::new()).await;
     let mut rpc = harness.rpc().await;
-    let repo = init_repo();
-    let root = repo.path().canonicalize().unwrap();
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path().canonicalize().unwrap().join("project");
     std::fs::create_dir_all(root.join("img dir")).unwrap();
     std::fs::write(root.join("pixel.png"), PNG).unwrap();
     std::fs::write(root.join("img dir/Mixed Case.PNG"), PNG).unwrap();
@@ -48,9 +49,7 @@ async fn setup() -> (Harness, Rpc, std::path::PathBuf) {
                "branch": null, "worktreePath": null}),
     )
     .await;
-    // Keep the repo alive for the test's length.
-    std::mem::forget(repo);
-    (harness, rpc, root)
+    (harness, rpc, root, base)
 }
 
 async fn create_url(rpc: &mut Rpc, thread: &str, path: &str) -> Result<Value, Value> {
@@ -67,7 +66,7 @@ fn error_of(exit: &Value) -> &Value {
 
 #[tokio::test]
 async fn a_workspace_image_is_served_through_a_signed_url() {
-    let (harness, mut rpc, _) = setup().await;
+    let (harness, mut rpc, _, _base) = setup().await;
     let asset = create_url(&mut rpc, "thread-1", "pixel.png").await.unwrap();
     assert_eq!(asset["imageDimensions"], json!({"width": 1, "height": 1}));
     assert!(asset.get("fileRevision").is_none() && asset.get("sourcePath").is_none());
@@ -101,7 +100,7 @@ async fn a_workspace_image_is_served_through_a_signed_url() {
 
 #[tokio::test]
 async fn extensions_match_in_any_case_and_names_are_percent_encoded() {
-    let (harness, mut rpc, _) = setup().await;
+    let (harness, mut rpc, _, _base) = setup().await;
     let asset = create_url(&mut rpc, "thread-1", "img dir/Mixed Case.PNG")
         .await
         .unwrap();
@@ -119,7 +118,7 @@ async fn extensions_match_in_any_case_and_names_are_percent_encoded() {
 
 #[tokio::test]
 async fn an_svg_is_served_sandboxed_and_has_no_dimensions() {
-    let (harness, mut rpc, _) = setup().await;
+    let (harness, mut rpc, _, _base) = setup().await;
     let asset = create_url(&mut rpc, "thread-1", "logo.svg").await.unwrap();
     assert!(asset.get("imageDimensions").is_none());
     let fetched = harness
@@ -138,7 +137,7 @@ async fn an_svg_is_served_sandboxed_and_has_no_dimensions() {
 
 #[tokio::test]
 async fn an_absolute_path_inside_the_workspace_is_the_same_file() {
-    let (_harness, mut rpc, root) = setup().await;
+    let (_harness, mut rpc, root, _base) = setup().await;
     let absolute = format!("{}/pixel.png", root.display());
     let asset = create_url(&mut rpc, "thread-1", &absolute).await.unwrap();
     assert!(
@@ -151,7 +150,7 @@ async fn an_absolute_path_inside_the_workspace_is_the_same_file() {
 
 #[tokio::test]
 async fn refusals_carry_the_error_tags_of_a_real_t3_server() {
-    let (_harness, mut rpc, _) = setup().await;
+    let (_harness, mut rpc, _, _base) = setup().await;
     for (path, tag) in [
         ("notes.txt", "AssetPreviewTypeValidationError"),
         ("img dir", "AssetPreviewTypeValidationError"),
@@ -180,7 +179,7 @@ async fn refusals_carry_the_error_tags_of_a_real_t3_server() {
 
 #[tokio::test]
 async fn an_unknown_thread_cannot_resolve_a_workspace() {
-    let (_harness, mut rpc, _) = setup().await;
+    let (_harness, mut rpc, _, _base) = setup().await;
     let exit = create_url(&mut rpc, "thread-nope", "pixel.png")
         .await
         .unwrap_err();
@@ -197,7 +196,7 @@ async fn an_unknown_thread_cannot_resolve_a_workspace() {
 
 #[tokio::test]
 async fn a_file_swapped_for_a_link_out_of_the_workspace_is_no_longer_served() {
-    let (harness, mut rpc, root) = setup().await;
+    let (harness, mut rpc, root, _base) = setup().await;
     std::fs::write(root.join("swap.png"), PNG).unwrap();
     let asset = create_url(&mut rpc, "thread-1", "swap.png").await.unwrap();
     let relative = asset["relativeUrl"].as_str().unwrap();
@@ -214,4 +213,22 @@ async fn a_file_swapped_for_a_link_out_of_the_workspace_is_no_longer_served() {
         .await
         .unwrap();
     assert_eq!(fetched.status(), 404);
+}
+
+#[tokio::test]
+async fn refusals_equal_the_frames_captured_from_a_real_t3_server() {
+    let (_harness, mut rpc, _, _base) = setup().await;
+    let fixture = support::fixture("ws/oracle/workspace-assets.json");
+    for name in ["txt", "missing", "dotdot", "unknownThread"] {
+        let case = &fixture[name];
+        let resource = &case["payload"]["resource"];
+        let exit = create_url(
+            &mut rpc,
+            resource["threadId"].as_str().unwrap(),
+            resource["path"].as_str().unwrap(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(exit, case["exit"], "{name}");
+    }
 }
