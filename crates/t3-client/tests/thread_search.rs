@@ -21,6 +21,13 @@ fn fixture() -> Vec<Value> {
 fn comparable(answer: &Value) -> Value {
     let mut answer = answer.clone();
     if let Some(matches) = answer["matches"].as_array_mut() {
+        // Our provider reports the unknown model in an assistant message; the real server's
+        // failed run leaves none. That is run behaviour, not search.
+        matches.retain(|item| {
+            !item["messageId"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("message:provider:"))
+        });
         for item in matches {
             let created = item["messageCreatedAt"].as_str().unwrap_or_default();
             assert!(created.ends_with('Z') && created.len() == 24, "{created}");
