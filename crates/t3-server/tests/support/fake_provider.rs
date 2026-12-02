@@ -387,6 +387,28 @@ pub fn turn_running(ctx: &TurnCtx) -> Step {
     })
 }
 
+/// The turn reports how full its context window is.
+pub fn context_usage(ctx: &TurnCtx, used: u64, max: u64) -> Step {
+    Step::Emit(ProviderEvent::TurnUpdated {
+        turn: ProviderTurn {
+            id: ctx.provider_turn_id.clone(),
+            native_thread_id: ctx.native_thread_id.clone(),
+            native_turn_id: None,
+            status: TurnStatus::Running,
+            model: Some("fake-model".into()),
+            token_usage: Some(t3_providers::events::TokenUsage {
+                used_tokens: used,
+                max_tokens: Some(max),
+                input_tokens: used - 10,
+                cached_input_tokens: used / 2,
+                output_tokens: 10,
+                reasoning_output_tokens: 0,
+                prompt_cache_ttl_ms: None,
+            }),
+        },
+    })
+}
+
 pub fn assistant(ctx: &TurnCtx, id: &str, text: &str, streaming: bool) -> Step {
     Step::Emit(ProviderEvent::TurnItemUpdated {
         turn_item: TurnItem {

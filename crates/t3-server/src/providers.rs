@@ -11,7 +11,8 @@ use std::sync::{Arc, RwLock};
 
 use serde_json::{Value, json};
 use t3_providers::models::{
-    ProviderModel, ProviderSkill, ProviderSlashCommand, UsageProbe, UsageUnavailableReason,
+    ProviderModel, ProviderProbe, ProviderSkill, ProviderSlashCommand, UsageProbe,
+    UsageUnavailableReason,
 };
 use t3_providers::provider::{InstanceConfig, ProviderDriver, ProviderInstance, driver_kind};
 
@@ -281,6 +282,25 @@ impl ProviderRegistry {
         }
         if changed {
             self.changes.send_modify(|revision| *revision += 1);
+        }
+    }
+
+    /// Re-reads each account's allowance and nothing else (`refreshProviders` with `limitsOnly`).
+    pub async fn probe_usage(&self, cwd: PathBuf) {
+        for spec in &self.specs {
+            match spec.instance.probe(cwd.clone()).await {
+                Ok(ProviderProbe {
+                    usage: Some(usage), ..
+                }) => self.apply_usage_probe(
+                    &spec.instance_id,
+                    &usage,
+                    &t3_protocol::time::Timestamp::from(chrono::Utc::now()).to_string(),
+                ),
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(instance = %spec.instance_id, %error, "usage probe failed")
+                }
+            }
         }
     }
 

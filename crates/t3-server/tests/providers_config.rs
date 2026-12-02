@@ -84,3 +84,66 @@ async fn the_config_snapshot_lists_the_slash_commands_and_skills_the_provider_fo
     let config = rpc.ok("server.getConfig", json!({})).await;
     assert_eq!(config["providers"][0]["skills"][0]["name"], "review");
 }
+
+#[tokio::test]
+async fn the_account_allowance_a_probe_reads_is_served_as_usage_limits() {
+    use t3_providers::events::{UsageWindow, UsageWindowKind};
+    use t3_providers::models::UsageProbe;
+    let window = |id: &str, kind, label: &str, used, reset| UsageWindow {
+        id: id.into(),
+        kind,
+        label: label.into(),
+        used_percent: used,
+        resets_at_epoch_secs: Some(reset),
+        window_duration_mins: Some(if id == "five_hour" { 300 } else { 10_080 }),
+    };
+    let fake = FakeProvider::new();
+    fake.set_usage(UsageProbe::Windows {
+        windows: vec![
+            window("seven_day", UsageWindowKind::Weekly, "Weekly", 10.0, 1_796_799_600),
+            window("five_hour", UsageWindowKind::Session, "Session", 71.0, 1_796_212_800),
+        ],
+        zero_spend_cap: false,
+    });
+    let harness = Harness::start_fake(&fake).await;
+    let mut rpc = harness.rpc().await;
+    // The startup probe runs in the background; a refresh waits for the same read.
+    let refreshed = rpc.ok("server.refreshProviders", json!({"limitsOnly": true})).await;
+    let provider = &refreshed["providers"][0];
+    let limits = &provider["usageLimits"];
+    assert_eq!(
+        limits["windows"],
+        json!([
+            {"id": "five_hour", "kind": "session", "label": "Session", "usedPercent": 71.0,
+             "resetsAt": "2026-12-02T12:00:00.000Z", "windowDurationMins": 300},
+            {"id": "seven_day", "kind": "weekly", "label": "Weekly", "usedPercent": 10.0,
+             "resetsAt": "2026-12-09T07:00:00.000Z", "windowDurationMins": 10080}
+        ])
+    );
+    assert!(limits["checkedAt"].is_string());
+    assert!(
+        ws_schema_validator("ServerProvider").is_valid(provider),
+        "{provider}"
+    );
+    // Without the opt-in no `/usage-limits` appears; with it the provider offers the command.
+    let names = |providers: &serde_json::Value| -> Vec<String> {
+        providers[0]["slashCommands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert!(!names(&refreshed["providers"]).contains(&"usage-limits".to_owned()));
+    let stream = rpc
+        .subscribe("subscribeServerConfig", json!({"usageLimitsCommand": true}))
+        .await;
+    let snapshot = rpc.next(stream).await;
+    let providers = &snapshot["config"]["providers"];
+    assert_eq!(names(providers).last().unwrap(), "usage-limits");
+    assert_eq!(
+        providers[0]["slashCommands"].as_array().unwrap().last().unwrap(),
+        &json!({"name": "usage-limits", "description": "Show this provider's usage limits"})
+    );
+    assert!(ws_schema_validator("ServerConfigStreamEvent").is_valid(&snapshot));
+}

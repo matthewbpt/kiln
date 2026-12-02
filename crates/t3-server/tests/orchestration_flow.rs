@@ -135,6 +135,48 @@ async fn a_launched_thread_runs_a_turn_and_streams_it() {
 }
 
 #[tokio::test]
+async fn a_turn_that_reports_its_context_window_shows_on_the_thread() {
+    let fake = FakeProvider::new();
+    let harness = Harness::start_fake(&fake).await;
+    let repo = init_repo();
+    let mut rpc = harness.rpc().await;
+    let project = create_project(&mut rpc, repo.path()).await;
+    fake.script(|ctx| {
+        vec![
+            turn_running(ctx),
+            context_usage(ctx, 12_000, 200_000),
+            assistant(ctx, "a1", "Hi", false),
+            context_usage(ctx, 12_400, 200_000),
+            terminal(ctx, TurnStatus::Completed),
+        ]
+    });
+    let launched = rpc
+        .ok(
+            "orchestration.launchThread",
+            launch(&project, "cmd-launch", Some("hi")),
+        )
+        .await;
+    let thread = launched["threadId"].as_str().unwrap().to_owned();
+    // The turn's record carries the newest measurement, stamped by the server, and keeps it
+    // when the turn completes.
+    let mut projection = Value::Null;
+    for _ in 0..100 {
+        projection = rpc
+            .ok("orchestration.getThreadProjection", json!({"threadId": thread}))
+            .await;
+        if projection["providerTurns"][0]["status"] == "completed" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let usage = &projection["providerTurns"][0]["tokenUsage"];
+    assert_eq!(usage["usedTokens"], 12_400);
+    assert_eq!(usage["maxTokens"], 200_000);
+    assert_eq!(usage["inputTokens"], 12_390);
+    assert!(usage["updatedAt"].as_str().unwrap().ends_with('Z'));
+}
+
+#[tokio::test]
 async fn a_second_message_queues_behind_the_first_and_runs_after_it() {
     let fake = FakeProvider::new();
     let harness = Harness::start_fake(&fake).await;
