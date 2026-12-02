@@ -542,6 +542,12 @@ impl OrchestratorEffects {
                 authorization_header: issued.authorization_header,
             }
         });
+        // A new native session for a thread that already has turns knows none of them: it is given
+        // the transcript (T3 hands it a `full_thread_summary` context handoff).
+        let append_system_prompt = match native {
+            NativeThread::Start(_) => crate::import::transcript::preamble(projection, run),
+            NativeThread::Resume(_) => None,
+        };
         let input = OpenSessionInput {
             thread_id: thread.id.to_string(),
             cwd: cwd.to_path_buf(),
@@ -553,7 +559,7 @@ impl OrchestratorEffects {
             native_thread: native,
             mcp,
             additional_directories: Vec::new(),
-            append_system_prompt: None,
+            append_system_prompt,
             title: Some(thread.title.clone()),
             resume_session_at,
         };

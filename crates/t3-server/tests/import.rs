@@ -109,3 +109,78 @@ async fn a_thread_needs_its_project_here() {
         .unwrap_err();
     assert!(error.to_string().contains("was not found"), "{error}");
 }
+
+#[tokio::test]
+async fn an_attachment_is_stored_under_the_id_its_message_names() {
+    use base64::Engine as _;
+    let target = Harness::start().await;
+    let mut rpc = target.rpc().await;
+    // 1×1 PNG.
+    let png = base64::engine::general_purpose::STANDARD.encode([
+        0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, b'I', b'H', b'D', b'R', 0,
+        0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0x1f, 0x15, 0xc4, 0x89,
+    ]);
+    let id = "some-thread-3f2a6d0e-1111-4222-8333-444455556666";
+    let attachment = json!({"type": "image", "id": id, "name": "pixel.png",
+                            "mimeType": "image/png", "sizeBytes": 33});
+    let input = json!({"attachment": attachment, "dataBase64": png});
+    assert_eq!(rpc.ok("import.putAttachment", input.clone()).await, true);
+    // Putting it again changes nothing.
+    assert_eq!(rpc.ok("import.putAttachment", input).await, false);
+    let url = rpc
+        .ok(
+            "assets.createUrl",
+            json!({"resource": {"_tag": "attachment", "attachmentId": id}}),
+        )
+        .await;
+    assert!(
+        url["relativeUrl"]
+            .as_str()
+            .unwrap()
+            .starts_with("/api/assets/")
+    );
+}
+
+#[tokio::test]
+async fn an_imported_thread_continues_in_a_fresh_session_that_is_given_the_transcript() {
+    use support::fake_provider::{FakeProvider, reply};
+    let source = finished_thread().await;
+    let thread_id = source["thread"]["id"].as_str().unwrap().to_owned();
+    let fake = FakeProvider::new();
+    let target = Harness::start_fake(&fake).await;
+    let repo = init_repo();
+    let mut rpc = target.rpc().await;
+    create_project(&mut rpc, "project-1", repo.path()).await;
+    let mut input = apply(&source, "skip");
+    input["sameMachine"] = json!(false);
+    rpc.ok("import.applyThread", input).await;
+
+    fake.script(|ctx| reply(ctx, "Sure."));
+    rpc.ok(
+        "orchestration.dispatchCommand",
+        json!({
+            "type": "message.dispatch", "createdBy": "user", "creationSource": "mobile",
+            "commandId": "cmd-follow-up", "threadId": thread_id, "messageId": "message-follow-up",
+            "text": "and again?", "attachments": [], "dispatchMode": {"type": "start_immediately"},
+        }),
+    )
+    .await;
+    for _ in 0..100 {
+        if !fake.opened().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let opened = fake.opened();
+    let prompt = opened[0].append_system_prompt.as_deref().unwrap();
+    assert!(prompt.contains("User: say hello"), "{prompt}");
+    assert!(prompt.contains("Assistant: Hello there"), "{prompt}");
+    assert!(
+        !prompt.contains("and again?"),
+        "the new message is not history"
+    );
+    assert!(matches!(
+        opened[0].native_thread,
+        t3_providers::provider::NativeThread::Start(_)
+    ));
+}

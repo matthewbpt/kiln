@@ -134,7 +134,7 @@ pub enum NoteKind {
     RunsInterrupted,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportNote {
     pub kind: NoteKind,
@@ -157,4 +157,39 @@ pub struct ApplyThreadResult {
 pub struct PutAttachmentInput {
     pub attachment: ChatAttachment,
     pub data_base64: String,
+}
+
+/// One line of the settings report.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingLine {
+    /// The source's key (or a group of keys).
+    pub key: String,
+    /// What happened to it, or why it did not map.
+    pub note: String,
+}
+
+/// What importing settings did, or would do (a dry run is the same report).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsReport {
+    pub applied: Vec<SettingLine>,
+    /// Settings with no equivalent here, or that are never imported (secrets).
+    pub skipped: Vec<SettingLine>,
+}
+
+impl SettingsReport {
+    pub fn applied(&mut self, key: impl Into<String>, note: impl Into<String>) {
+        self.applied.push(SettingLine {
+            key: key.into(),
+            note: note.into(),
+        });
+    }
+
+    pub fn skipped(&mut self, key: impl Into<String>, note: impl Into<String>) {
+        self.skipped.push(SettingLine {
+            key: key.into(),
+            note: note.into(),
+        });
+    }
 }

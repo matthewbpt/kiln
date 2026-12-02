@@ -98,7 +98,15 @@ async fn a_real_t3_server_is_imported_from_its_files_and_over_rpc() {
             json!({"threadId": thread, "itemId": omitted[0]["id"]}),
         )
         .await;
-    println!("getTurnItem: {full}");
+    // `IMPORT_FIXTURE_OUT=<file>` keeps what was read, for the offline import tests.
+    if let Some(out) = std::env::var_os("IMPORT_FIXTURE_OUT") {
+        let fixture = json!({
+            "_about": "A thread of a real T3 0.1.13 server (one Haiku turn), read two ways: `fromFiles` is its data folder's projection tables (whole tool outputs); `overRpc` is orchestration.getThreadProjection (tool output left out, `outputOmitted`); `turnItem` is getTurnItem for an omitted one. Captured by crates/t3-server/tests/oracle_import.rs.",
+            "project": {"id": "project-1", "title": "Real", "workspaceRoot": root},
+            "fromFiles": from_files, "overRpc": over_rpc, "turnItem": full,
+        });
+        std::fs::write(out, serde_json::to_string_pretty(&fixture).unwrap()).unwrap();
+    }
 
     // And both feed our server.
     let ours = Harness::start().await;
