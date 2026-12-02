@@ -42,8 +42,9 @@ fn comparable(answer: &Value) -> Value {
 async fn searches_messages_as_the_real_server_does() {
     let server = TestServer::start().await;
     let registry = registry();
-    let target = PairingTarget::from_host_and_code(&server.addr.to_string(), &server.pairing_code())
-        .unwrap();
+    let target =
+        PairingTarget::from_host_and_code(&server.addr.to_string(), &server.pairing_code())
+            .unwrap();
     let client = registry
         .pair(&target, &ClientIdentity::default())
         .await
@@ -73,8 +74,9 @@ async fn searches_messages_as_the_real_server_does() {
 async fn opening_a_thread_from_search_remembers_the_query_as_the_real_server_does() {
     let server = TestServer::start().await;
     let registry = registry();
-    let target = PairingTarget::from_host_and_code(&server.addr.to_string(), &server.pairing_code())
-        .unwrap();
+    let target =
+        PairingTarget::from_host_and_code(&server.addr.to_string(), &server.pairing_code())
+            .unwrap();
     let client = registry
         .pair(&target, &ClientIdentity::default())
         .await
@@ -85,7 +87,10 @@ async fn opening_a_thread_from_search_remembers_the_query_as_the_real_server_doe
     // folded, the second open within ten minutes adds a pick but not an open.
     let first = support::search::open_from_search(&client, "  Fix  SIDEBAR ").await;
     assert_eq!(first["score"], 1);
-    assert_eq!(first["picks"], json!([{"query": "fix sidebar", "at": first["openedAt"]}]));
+    assert_eq!(
+        first["picks"],
+        json!([{"query": "fix sidebar", "at": first["openedAt"]}])
+    );
     let second = support::search::open_from_search(&client, "cafe").await;
     assert_eq!(second["openedAt"], first["openedAt"]);
     assert_eq!(second["score"], 1);

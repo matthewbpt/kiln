@@ -788,7 +788,11 @@ fn message_text(text: &str, tokens: &Tokens, find: Option<&str>) -> AnyElement {
     // Highlights must not overlap: a found word wins over a mention mark it touches.
     let mut all: Vec<(std::ops::Range<usize>, HighlightStyle)> = marks
         .into_iter()
-        .filter(|mark| !found.iter().any(|f| f.start < mark.end && mark.start < f.end))
+        .filter(|mark| {
+            !found
+                .iter()
+                .any(|f| f.start < mark.end && mark.start < f.end)
+        })
         .map(|mark| (mark, mention))
         .collect();
     all.extend(found.into_iter().map(|range| (range, hit)));

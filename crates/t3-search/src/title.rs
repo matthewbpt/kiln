@@ -19,7 +19,9 @@ const REFERENCE_PREFIX_MIN: usize = 8;
 /// Branch prefix of the app's own worktrees (`WORKTREE_BRANCH_PREFIX`).
 const WORKTREE_BRANCH_PREFIX: &str = "t3";
 
-const FILLER_WORDS: [&str; 10] = ["a", "an", "and", "for", "in", "of", "on", "the", "to", "with"];
+const FILLER_WORDS: [&str; 10] = [
+    "a", "an", "and", "for", "in", "of", "on", "the", "to", "with",
+];
 
 fn is_filler(token: &str) -> bool {
     FILLER_WORDS.contains(&token)
@@ -298,7 +300,11 @@ fn find_whole_phrase(field: &SearchField, words: &[Vec<char>]) -> Option<Range> 
 
 /// An exact query: one field must hold its words together as typed, as whole words.
 fn match_exact_phrase(phrase: &str, fields: &[WeightedField]) -> Option<FieldsMatch> {
-    let words: Vec<Vec<char>> = phrase.split(' ').filter(|w| !w.is_empty()).map(chars).collect();
+    let words: Vec<Vec<char>> = phrase
+        .split(' ')
+        .filter(|w| !w.is_empty())
+        .map(chars)
+        .collect();
     if words.is_empty() {
         return None;
     }
@@ -491,15 +497,11 @@ fn worktree_prefix_pattern() -> Regex {
 }
 
 fn strip_worktree_prefix(text: &str) -> String {
-    worktree_prefix_pattern()
-        .replace(text, "$1$2")
-        .into_owned()
+    worktree_prefix_pattern().replace(text, "$1$2").into_owned()
 }
 
 fn searchable_branch(branch: Option<&str>) -> Option<String> {
-    branch
-        .filter(|b| !b.is_empty())
-        .map(strip_worktree_prefix)
+    branch.filter(|b| !b.is_empty()).map(strip_worktree_prefix)
 }
 
 fn thread_fields(thread: &ThreadSearchSubject) -> Vec<WeightedField> {
@@ -508,7 +510,10 @@ fn thread_fields(thread: &ThreadSearchSubject) -> Vec<WeightedField> {
         ..WeightedField::new(&thread.title, 1.0)
     }];
     for pull_request in &thread.pull_requests {
-        fields.push(WeightedField::new(&format!("#{}", pull_request.number), 1.0));
+        fields.push(WeightedField::new(
+            &format!("#{}", pull_request.number),
+            1.0,
+        ));
         if let Some(title) = pull_request.title.as_deref().filter(|t| !t.is_empty()) {
             fields.push(WeightedField::new(title, 0.5));
         }
@@ -615,7 +620,9 @@ pub fn score_thread_search(
             }
         }
     };
-    let pick = picks.then(|| active_pick(thread.opens.as_ref(), normalized, now)).flatten();
+    let pick = picks
+        .then(|| active_pick(thread.opens.as_ref(), normalized, now))
+        .flatten();
     let picked_exactly = pick
         .as_ref()
         .is_some_and(|pick| pick.query == picked_query(normalized));

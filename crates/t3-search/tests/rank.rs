@@ -54,7 +54,11 @@ fn whole_words_rank_over_prefixes_over_newer_mid_word_matches() {
                 thread("Share auth across worktrees"),
             ]
         ),
-        ["Share auth across worktrees", "Authentication cleanup", "Fix oauth redirect"]
+        [
+            "Share auth across worktrees",
+            "Authentication cleanup",
+            "Fix oauth redirect"
+        ]
     );
     assert_eq!(
         rank_titles(
@@ -64,7 +68,10 @@ fn whole_words_rank_over_prefixes_over_newer_mid_word_matches() {
                 at(thread("Auth across worktrees to share"), NOW - 90.0 * DAY),
             ]
         ),
-        ["Auth across worktrees to share", "Share authentication cleanup"]
+        [
+            "Auth across worktrees to share",
+            "Share authentication cleanup"
+        ]
     );
     assert_eq!(
         rank_titles(
@@ -75,7 +82,11 @@ fn whole_words_rank_over_prefixes_over_newer_mid_word_matches() {
                 opened(at(thread("Fix sidebar input focus"), NOW), 6.0),
             ]
         ),
-        ["Fix crash in sidebar", "Fix sidebar input focus", "Fix sidebar"]
+        [
+            "Fix crash in sidebar",
+            "Fix sidebar input focus",
+            "Fix sidebar"
+        ]
     );
     assert_eq!(
         rank_titles(
@@ -98,15 +109,24 @@ fn camel_case_kebab_path_and_digit_boundaries_start_words() {
     assert_eq!(ranges("Fix HTTPServer crash", "ser"), [(8, 11)]);
     assert_eq!(ranges("Rename index.ts", ".ts"), [(12, 15)]);
     assert_eq!(
-        rank_titles(".ts", &[thread("Fix parser.tsx"), thread("Rename index.ts")]),
+        rank_titles(
+            ".ts",
+            &[thread("Fix parser.tsx"), thread("Rename index.ts")]
+        ),
         ["Rename index.ts", "Fix parser.tsx"]
     );
     // Short tokens never match mid-word.
     assert!(score_thread_search("ci", &thread("Decision log"), NOW, false, true).is_none());
     // A vowel sign belongs to its letter.
     assert!(
-        score_thread_search(&fold_search_query("ताब"), &thread("किताब सूची"), NOW, false, true)
-            .is_none()
+        score_thread_search(
+            &fold_search_query("ताब"),
+            &thread("किताब सूची"),
+            NOW,
+            false,
+            true
+        )
+        .is_none()
     );
 }
 
@@ -123,9 +143,16 @@ fn recent_activity_and_frequent_opens_decide_between_equal_matches() {
         ["Goldbug processes", "Goldbug epilogue"]
     );
     let mut notes = at(thread("Goldbug notes"), NOW - 40.0 * DAY);
-    notes.opens = Some(ThreadOpens { opened_at: NOW - DAY, score: 12.0, picks: vec![] });
+    notes.opens = Some(ThreadOpens {
+        opened_at: NOW - DAY,
+        score: 12.0,
+        picks: vec![],
+    });
     assert_eq!(
-        rank_titles("goldbug", &[at(thread("Goldbug processes"), NOW - DAY), notes]),
+        rank_titles(
+            "goldbug",
+            &[at(thread("Goldbug processes"), NOW - DAY), notes]
+        ),
         ["Goldbug notes", "Goldbug processes"]
     );
 }
@@ -135,7 +162,10 @@ fn picked(title: &str, query: &str, days_ago: f64) -> ThreadSearchSubject {
     subject.opens = Some(ThreadOpens {
         opened_at: NOW - days_ago * DAY,
         score: 1.0,
-        picks: vec![Pick { query: query.into(), at: NOW - days_ago * DAY }],
+        picks: vec![Pick {
+            query: query.into(),
+            at: NOW - days_ago * DAY,
+        }],
     });
     subject
 }
@@ -143,19 +173,34 @@ fn picked(title: &str, query: &str, days_ago: f64) -> ThreadSearchSubject {
 #[test]
 fn the_thread_picked_for_a_query_comes_first_when_it_is_typed_again() {
     assert_eq!(
-        rank_titles("rel", &[picked("Release checklist", "rel", 5.0), at(thread("Relay pairing"), NOW)]),
+        rank_titles(
+            "rel",
+            &[
+                picked("Release checklist", "rel", 5.0),
+                at(thread("Relay pairing"), NOW)
+            ]
+        ),
         ["Release checklist", "Relay pairing"]
     );
     // A pick never lifts a match inside a word above a word match.
     assert_eq!(
-        rank_titles("auth", &[picked("Fix oauth redirect", "auth", 1.0), thread("Share auth across worktrees")]),
+        rank_titles(
+            "auth",
+            &[
+                picked("Fix oauth redirect", "auth", 1.0),
+                thread("Share auth across worktrees")
+            ]
+        ),
         ["Share auth across worktrees", "Fix oauth redirect"]
     );
 }
 
 #[test]
 fn picks_are_stored_folded_cut_and_without_splitting_an_emoji() {
-    assert_eq!(picked_query(&format!("{}🚀", "a".repeat(31))), "a".repeat(31));
+    assert_eq!(
+        picked_query(&format!("{}🚀", "a".repeat(31))),
+        "a".repeat(31)
+    );
     assert_eq!(picked_query("  Upl "), "upl");
     assert_eq!(picked_query("\"Fix  Sidebar\""), "fix sidebar");
 }
@@ -168,7 +213,14 @@ fn recording_an_open_decays_the_count_dedupes_close_opens_and_keeps_three_picks(
     // Within ten minutes: no new count, but the pick is kept.
     let again = record_thread_open(Some(&first), NOW + 60_000.0, Some("beta"));
     assert_eq!((again.opened_at, again.score), (NOW, 1.0));
-    assert_eq!(again.picks.iter().map(|p| p.query.as_str()).collect::<Vec<_>>(), ["beta", "alpha"]);
+    assert_eq!(
+        again
+            .picks
+            .iter()
+            .map(|p| p.query.as_str())
+            .collect::<Vec<_>>(),
+        ["beta", "alpha"]
+    );
     // A fortnight later the old count has halved.
     let later = record_thread_open(Some(&again), NOW + 14.0 * DAY, None);
     assert!((later.score - 1.5).abs() < 1e-9, "{}", later.score);
@@ -178,7 +230,11 @@ fn recording_an_open_decays_the_count_dedupes_close_opens_and_keeps_three_picks(
         opens = record_thread_open(Some(&opens), opens.opened_at + 20.0 * 60_000.0, Some(query));
     }
     assert_eq!(
-        opens.picks.iter().map(|p| p.query.as_str()).collect::<Vec<_>>(),
+        opens
+            .picks
+            .iter()
+            .map(|p| p.query.as_str())
+            .collect::<Vec<_>>(),
         ["four", "three", "two"]
     );
     let expired = record_thread_open(Some(&opens), opens.opened_at + 22.0 * DAY, None);
@@ -197,7 +253,10 @@ fn opens_serialize_whole_numbers_as_integers() {
 #[test]
 fn emoji_and_cjk_titles_match() {
     assert_eq!(
-        rank_titles("🚀", &[thread("🚀 Launch checklist"), thread("Launch notes")]),
+        rank_titles(
+            "🚀",
+            &[thread("🚀 Launch checklist"), thread("Launch notes")]
+        ),
         ["🚀 Launch checklist"]
     );
     assert!(score_thread_search("搜索", &thread("实现全文搜索"), NOW, false, true).is_some());
@@ -272,11 +331,25 @@ struct Hit {
     hits: Option<u32>,
 }
 
-fn rank_hits(hits: Vec<Hit>, subjects: &[(&str, ThreadSearchSubject)], query: &str, titled: bool) -> Vec<&'static str> {
+fn rank_hits(
+    hits: Vec<Hit>,
+    subjects: &[(&str, ThreadSearchSubject)],
+    query: &str,
+    titled: bool,
+) -> Vec<&'static str> {
     rank_message_matches(
         hits,
-        |h| MessageRankInput { quality: Some(h.quality), hits: h.hits, message_created_at: None },
-        |h| subjects.iter().find(|(k, _)| *k == h.key).map(|(_, s)| s.clone()),
+        |h| MessageRankInput {
+            quality: Some(h.quality),
+            hits: h.hits,
+            message_created_at: None,
+        },
+        |h| {
+            subjects
+                .iter()
+                .find(|(k, _)| *k == h.key)
+                .map(|(_, s)| s.clone())
+        },
         &fold_search_query(query),
         NOW,
         true,
@@ -299,14 +372,41 @@ fn message_hits_merge_by_word_match_then_picks_then_quality_and_use() {
     ];
     let hits = |extra: bool| {
         let mut hits = vec![
-            Hit { key: "a-word", quality: 1.0, hits: None },
-            Hit { key: "a-word-2", quality: 1.0, hits: None },
-            Hit { key: "b-prefix", quality: 0.8, hits: None },
-            Hit { key: "b-recent", quality: 1.0, hits: None },
-            Hit { key: "b-picked", quality: 0.8, hits: None },
+            Hit {
+                key: "a-word",
+                quality: 1.0,
+                hits: None,
+            },
+            Hit {
+                key: "a-word-2",
+                quality: 1.0,
+                hits: None,
+            },
+            Hit {
+                key: "b-prefix",
+                quality: 0.8,
+                hits: None,
+            },
+            Hit {
+                key: "b-recent",
+                quality: 1.0,
+                hits: None,
+            },
+            Hit {
+                key: "b-picked",
+                quality: 0.8,
+                hits: None,
+            },
         ];
         if extra {
-            hits.insert(0, Hit { key: "c-titled", quality: 1.0, hits: None });
+            hits.insert(
+                0,
+                Hit {
+                    key: "c-titled",
+                    quality: 1.0,
+                    hits: None,
+                },
+            );
         }
         hits
     };
@@ -324,10 +424,21 @@ fn a_thread_that_keeps_using_the_word_outranks_a_passing_mention() {
     let about = at(thread("About it"), NOW - 48.0 * DAY);
     let subjects = vec![("mention", mention), ("about", about)];
     let hits = vec![
-        Hit { key: "mention", quality: 1.0, hits: Some(1) },
-        Hit { key: "about", quality: 1.0, hits: Some(21) },
+        Hit {
+            key: "mention",
+            quality: 1.0,
+            hits: Some(1),
+        },
+        Hit {
+            key: "about",
+            quality: 1.0,
+            hits: Some(21),
+        },
     ];
-    assert_eq!(rank_hits(hits, &subjects, "tailscale", false), ["about", "mention"]);
+    assert_eq!(
+        rank_hits(hits, &subjects, "tailscale", false),
+        ["about", "mention"]
+    );
 }
 
 #[test]
@@ -335,8 +446,16 @@ fn matches_inside_words_stay_below_word_matches_however_used() {
     let busy = opened(at(thread("Busy"), NOW), 20.0);
     let subjects = vec![("busy", busy), ("quiet", thread("Quiet"))];
     let hits = vec![
-        Hit { key: "busy", quality: 0.3, hits: None },
-        Hit { key: "quiet", quality: 1.0, hits: None },
+        Hit {
+            key: "busy",
+            quality: 0.3,
+            hits: None,
+        },
+        Hit {
+            key: "quiet",
+            quality: 1.0,
+            hits: None,
+        },
     ];
     assert_eq!(rank_hits(hits, &subjects, "rust", false), ["quiet", "busy"]);
 }

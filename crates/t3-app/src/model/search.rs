@@ -64,7 +64,8 @@ impl AppState {
     /// not asked twice.
     pub fn start_thread_search(&mut self, query: &str) -> Option<Command> {
         let query = query.trim();
-        let searchable = query.chars().count() >= 2 && !message_search_tokens(query).long.is_empty();
+        let searchable =
+            query.chars().count() >= 2 && !message_search_tokens(query).long.is_empty();
         if !searchable {
             self.thread_search = ThreadSearch::default();
             return None;
@@ -123,7 +124,10 @@ impl AppState {
                     .map(|e| e.label.clone())
             })
             .flatten();
-        let activity = thread.activity.last_user_message_at.unwrap_or(thread.created_at);
+        let activity = thread
+            .activity
+            .last_user_message_at
+            .unwrap_or(thread.created_at);
         Some(ThreadSearchSubject {
             id: Some(thread.id.as_str().to_owned()),
             title: thread.title.clone(),
@@ -196,13 +200,15 @@ impl AppState {
     /// Opening a message hit: the thread opens on the message, and (as T3 does for a pick) the
     /// server learns the query that led there.
     pub fn open_message_hit(&mut self, row: &MessageRow) {
+        // The thread already on screen is no pick (T3 skips it too), so nothing is left waiting.
+        let already_open = self.selected.as_ref() == Some(&row.thread_id);
         self.select(&row.thread_id);
         self.find_target = Some(FindTarget {
             thread_id: row.thread_id.clone(),
             message_id: row.find.message_id.clone(),
             query: row.find.query.clone(),
         });
-        self.pending_pick = Some((row.thread_id.clone(), row.query.clone()));
+        self.pending_pick = (!already_open).then(|| (row.thread_id.clone(), row.query.clone()));
     }
 
     /// The match to scroll to and light up in the open thread, if any.
@@ -210,6 +216,13 @@ impl AppState {
         self.find_target
             .as_ref()
             .filter(|target| self.selected.as_ref() == Some(&target.thread_id))
+    }
+
+    /// Forgets a target whose thread is no longer the open one.
+    pub fn drop_stale_find_target(&mut self) {
+        if self.find_target().is_none() {
+            self.find_target = None;
+        }
     }
 
     pub fn clear_find_target(&mut self) {

@@ -411,7 +411,13 @@ impl Backend for DemoBackend {
                         .threads
                         .iter()
                         .find(|t| &t.id == thread_id)
-                        .and_then(|t| inner.snapshot.projects.iter().find(|p| p.id == t.project_id))
+                        .and_then(|t| {
+                            inner
+                                .snapshot
+                                .projects
+                                .iter()
+                                .find(|p| p.id == t.project_id)
+                        })
                     else {
                         continue;
                     };

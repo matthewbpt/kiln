@@ -391,6 +391,7 @@ impl Workspace {
 
     /// Scrolls the transcript to the message a search hit opened, once it is in the list.
     fn jump_to_find_target(&mut self) {
+        self.state.drop_stale_find_target();
         let Some(target) = self.state.find_target().cloned() else {
             self.jumped_to = None;
             return;
@@ -399,7 +400,9 @@ impl Workspace {
             return;
         };
         let key = (target.thread_id.clone(), message.clone());
-        if self.jumped_to.as_ref() == Some(&key) || self.list_thread.as_ref() != Some(&target.thread_id) {
+        if self.jumped_to.as_ref() == Some(&key)
+            || self.list_thread.as_ref() != Some(&target.thread_id)
+        {
             return;
         }
         let Some(ix) = self

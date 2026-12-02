@@ -567,7 +567,10 @@ async fn thread_search_answers_as_a_real_t3_server_does() {
     println!("OPENS-AFTER-PICK {opens}");
     let opens = support::search::open_from_search(&client, "cafe").await;
     println!("OPENS-AFTER-SECOND {opens}");
-    println!("SEARCH-ANSWERS {}", serde_json::to_string_pretty(&answers).unwrap());
+    println!(
+        "SEARCH-ANSWERS {}",
+        serde_json::to_string_pretty(&answers).unwrap()
+    );
     if let Ok(path) = std::env::var("T3_CAPTURE_SEARCH") {
         std::fs::write(path, serde_json::to_string_pretty(&answers).unwrap()).unwrap();
     }

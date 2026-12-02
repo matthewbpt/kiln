@@ -207,7 +207,10 @@ fn a_visit_from_search_records_the_query_as_a_pick() {
     // An open without a query keeps the picks and, a day on, decays the count.
     let day = h.tick(24 * 3600 * 1000).to_string();
     let plan = h
-        .dispatch(cmd("thread.visit", json!({"visitedAt": day, "opened": true})))
+        .dispatch(cmd(
+            "thread.visit",
+            json!({"visitedAt": day, "opened": true}),
+        ))
         .unwrap();
     let opens = serde_json::to_value(&plan.events[0]).unwrap()["payload"]["opens"].clone();
     assert!(opens["score"].as_f64().unwrap() > 1.9 && opens["score"].as_f64().unwrap() < 2.0);

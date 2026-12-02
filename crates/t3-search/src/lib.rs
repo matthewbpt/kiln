@@ -12,9 +12,10 @@ mod title;
 mod unicode;
 
 pub use message::{
-    EXACT_PHRASE_GAP, MESSAGE_PREFIX, MID_WORD, MessageMatch, MessageMatcher, MessageTokens, PendingFind, Range,
-    SNIPPET_LENGTH, SearchTextPart, build_search_snippet, find_search_token_ranges,
-    find_for_message_match, find_message_phrase, fold_search_query, is_exact_query, message_search_tokens, split_search_text,
+    EXACT_PHRASE_GAP, MESSAGE_PREFIX, MID_WORD, MessageMatch, MessageMatcher, MessageTokens,
+    PendingFind, Range, SNIPPET_LENGTH, SearchTextPart, build_search_snippet,
+    find_for_message_match, find_message_phrase, find_search_token_ranges, fold_search_query,
+    is_exact_query, message_search_tokens, split_search_text,
 };
 pub use opens::{
     MessageRankInput, Pick, SEARCH_RECENCY_HALF_LIFE_MS, THREAD_OPEN_DEDUPE_MS, ThreadOpens,

@@ -243,7 +243,9 @@ fn words_together(
                 .iter()
                 .take_while(|c| c.is_whitespace())
                 .count();
-            if gap == 0 || (exact && gap > EXACT_PHRASE_GAP) || !starts_with_at(searched, end + gap, word)
+            if gap == 0
+                || (exact && gap > EXACT_PHRASE_GAP)
+                || !starts_with_at(searched, end + gap, word)
             {
                 continue 'starts;
             }
@@ -451,20 +453,17 @@ impl MessageMatcher {
         let mut quality: f64 = 1.0;
         let mut positions: Vec<Vec<usize>> = Vec::new();
         for graded in &self.tokens {
-            let mut found = find_message_token(&text, &plain, &graded.token, self.tokens.len() == 1);
+            let mut found =
+                find_message_token(&text, &plain, &graded.token, self.tokens.len() == 1);
             // Accents typed or left out: "cafe" finds "Café", also after "cafeteria".
             if found.as_ref().map(|f| f.quality) != Some(WHOLE_WORD)
                 && !graded.folded.is_empty()
                 && (graded.non_ascii || text_non_ascii)
             {
                 let folded_text = folded.get_or_insert_with(|| fold_in_place(&text));
-                found = find_message_token(
-                    &text,
-                    folded_text,
-                    &graded.folded,
-                    self.tokens.len() == 1,
-                )
-                .or(found);
+                found =
+                    find_message_token(&text, folded_text, &graded.folded, self.tokens.len() == 1)
+                        .or(found);
             }
             let found = found?;
             if found.quality == MID_WORD && graded.must_start_word {
@@ -549,7 +548,9 @@ fn separate_exact_ranges(mut ranges: Vec<Range>) -> Vec<Range> {
 /// case and accents. Shorter tokens would light up half the snippet, and a short long token only
 /// counts where it starts a word.
 pub fn find_search_token_ranges(text: &str, query: &str) -> Vec<Range> {
-    let MessageTokens { long, words, exact, .. } = message_search_tokens(query);
+    let MessageTokens {
+        long, words, exact, ..
+    } = message_search_tokens(query);
     let text = chars(text);
     // An exact query lights up only where its words are written together.
     if exact && words.len() > 1 {
@@ -770,10 +771,16 @@ pub fn find_for_message_match(snippet: &str, message_id: Option<&str>, query: &s
     if tokens.exact
         && let Some(range) = find_search_token_ranges(snippet, query).first()
     {
-        return PendingFind { query: slice(*range), message_id };
+        return PendingFind {
+            query: slice(*range),
+            message_id,
+        };
     }
     if let Some(range) = find_message_phrase(snippet, query) {
-        return PendingFind { query: slice(range), message_id };
+        return PendingFind {
+            query: slice(range),
+            message_id,
+        };
     }
     let word = tokens
         .long
@@ -786,7 +793,11 @@ pub fn find_for_message_match(snippet: &str, message_id: Option<&str>, query: &s
             }
         })
         .to_owned();
-    let word = if word.is_empty() { query.to_owned() } else { word };
+    let word = if word.is_empty() {
+        query.to_owned()
+    } else {
+        word
+    };
     let ranges = find_search_token_ranges(snippet, &word);
     // A whole word first, as search ranked it: "Café", not "Cafe" in "Cafeteria".
     let shown = ranges

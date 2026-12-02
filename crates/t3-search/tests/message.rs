@@ -34,7 +34,10 @@ fn tokens_split_searchable_words_from_ones_that_only_narrow() {
     // Two CJK characters are long enough.
     assert_eq!(message_search_tokens("日本").long, ["日本"]);
     assert!(message_search_tokens("\"fix sidebar\"").exact);
-    assert_eq!(message_search_tokens("\"fix sidebar\"").words, ["fix", "sidebar"]);
+    assert_eq!(
+        message_search_tokens("\"fix sidebar\"").words,
+        ["fix", "sidebar"]
+    );
 }
 
 #[test]
@@ -47,14 +50,23 @@ fn ranges_map_folded_matches_back_to_the_source_and_skip_short_tokens() {
 
 #[test]
 fn a_three_letter_token_lights_up_only_where_it_starts_a_word() {
-    assert_eq!(find_search_token_ranges("drafts, enableFTS", "fts"), [r(14, 17)]);
-    assert_eq!(find_search_token_ranges("Open handlers.ts", ".ts"), [r(13, 16)]);
+    assert_eq!(
+        find_search_token_ranges("drafts, enableFTS", "fts"),
+        [r(14, 17)]
+    );
+    assert_eq!(
+        find_search_token_ranges("Open handlers.ts", ".ts"),
+        [r(13, 16)]
+    );
 }
 
 #[test]
 fn a_query_in_double_quotes_lights_up_only_where_its_words_are_together() {
     assert_eq!(
-        find_search_token_ranges("files, then the Missing osprey  files", "\"missing osprey files\""),
+        find_search_token_ranges(
+            "files, then the Missing osprey  files",
+            "\"missing osprey files\""
+        ),
         [r(16, 37)]
     );
     assert_eq!(
@@ -75,7 +87,10 @@ fn a_dotted_capital_i_lights_up_as_the_message_matches_it() {
         find_search_token_ranges(text, "İSTANBUL guide"),
         [r(8, 16), r(17, 22)]
     );
-    assert_eq!(find_search_token_ranges(text, "\"İstanbul guide\""), [r(8, 22)]);
+    assert_eq!(
+        find_search_token_ranges(text, "\"İstanbul guide\""),
+        [r(8, 22)]
+    );
     // Other marks stay: a short word keeps its vowel sign rather than lighting up a consonant.
     assert_eq!(
         find_search_token_ranges("दिल्ली में मौसम मेरा", "में"),
@@ -142,7 +157,13 @@ fn words_written_together_beat_words_near_each_other() {
 fn an_exact_query_matches_only_its_words_together() {
     assert_eq!(grade("fix the sidebar", "\"fix sidebar\""), None);
     assert!(grade("please fix  sidebar now", "\"fix sidebar\"").is_some());
-    assert_eq!(grade("fix\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\nsidebar", "\"fix sidebar\""), None);
+    assert_eq!(
+        grade(
+            "fix\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\nsidebar",
+            "\"fix sidebar\""
+        ),
+        None
+    );
     // A single quoted word must be whole.
     assert_eq!(grade("models", "\"model\""), None);
     assert!(grade("the model", "\"model\"").is_some());
@@ -172,9 +193,15 @@ fn snippets_start_a_few_words_before_the_match_and_mark_the_cuts() {
     assert!(snippet.ends_with('…'));
     assert!(snippet.contains("needle"));
     assert!(snippet.chars().map(char::len_utf16).sum::<usize>() <= 240);
-    assert!(snippet.find("needle").unwrap() < 40, "the match sits near the start: {snippet}");
+    assert!(
+        snippet.find("needle").unwrap() < 40,
+        "the match sits near the start: {snippet}"
+    );
     // Short text needs neither ellipsis; whitespace collapses and emphasis marks go.
-    assert_eq!(build_search_snippet("a **bold**\n\n  `code` x", 0), "a bold code x");
+    assert_eq!(
+        build_search_snippet("a **bold**\n\n  `code` x", 0),
+        "a bold code x"
+    );
 }
 
 #[test]
@@ -188,10 +215,19 @@ fn a_snippet_never_cuts_an_emoji_or_exceeds_the_wire_limit() {
 #[test]
 fn splitting_text_marks_the_highlighted_parts() {
     let parts = split_search_text("abcdef", &[r(1, 3), r(4, 5)]);
-    let shown: Vec<_> = parts.iter().map(|p| (p.text.as_str(), p.highlighted)).collect();
+    let shown: Vec<_> = parts
+        .iter()
+        .map(|p| (p.text.as_str(), p.highlighted))
+        .collect();
     assert_eq!(
         shown,
-        [("a", false), ("bc", true), ("d", false), ("e", true), ("f", false)]
+        [
+            ("a", false),
+            ("bc", true),
+            ("d", false),
+            ("e", true),
+            ("f", false)
+        ]
     );
     assert_eq!(split_search_text("abc", &[]).len(), 1);
 }
@@ -209,6 +245,9 @@ fn opening_a_hit_finds_the_words_together_else_the_longest_word_as_the_snippet_w
     // A whole word first.
     assert_eq!(find("Cafeteria and Café", "cafe").query, "Café");
     // An exact query finds the phrase as written.
-    assert_eq!(find("see the Missing  Osprey today", "\"missing osprey\"").query, "Missing  Osprey");
+    assert_eq!(
+        find("see the Missing  Osprey today", "\"missing osprey\"").query,
+        "Missing  Osprey"
+    );
     assert_eq!(find_for_message_match("x", None, "yy").message_id, None);
 }

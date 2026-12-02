@@ -599,7 +599,11 @@ impl AppState {
             shell.activity.last_visited_at = Some(visited_at);
         }
         self.visit_opened = Some(id.clone());
-        let search_query = if opened { self.take_pick_for(&id) } else { None };
+        let search_query = if opened {
+            self.take_pick_for(&id)
+        } else {
+            None
+        };
         Some(Command::VisitThread {
             thread_id: id,
             visited_at,

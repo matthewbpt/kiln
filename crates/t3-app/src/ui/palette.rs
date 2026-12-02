@@ -64,7 +64,10 @@ pub(crate) fn shortcut_label(key: &str) -> String {
 }
 
 /// `You: …snippet` with the searched words in bold, as T3's message rows show a match.
-fn snippet_line(row: &crate::model::search::MessageRow, tokens: &crate::theme::Tokens) -> StyledText {
+fn snippet_line(
+    row: &crate::model::search::MessageRow,
+    tokens: &crate::theme::Tokens,
+) -> StyledText {
     let who = if row.from_user { "You: " } else { "Agent: " };
     let text = format!("{who}{}", row.snippet);
     let offset = who.len();
@@ -74,7 +77,11 @@ fn snippet_line(row: &crate::model::search::MessageRow, tokens: &crate::theme::T
         ..Default::default()
     };
     let who_style = HighlightStyle {
-        color: Some(if row.from_user { tokens.info } else { tokens.success }),
+        color: Some(if row.from_user {
+            tokens.info
+        } else {
+            tokens.success
+        }),
         ..Default::default()
     };
     let mut highlights = vec![(0..offset - 1, who_style)];
@@ -165,7 +172,11 @@ impl Workspace {
     }
 
     /// Runs the palette's highlighted row once its answers are in (scripted screenshots).
-    pub fn run_palette_selection_for_screenshot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn run_palette_selection_for_screenshot(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let (items, ranked) = self.palette_results(cx);
         // The first message row, if any, else the first row.
         let message = ranked

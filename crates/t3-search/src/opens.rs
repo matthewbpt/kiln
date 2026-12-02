@@ -85,19 +85,32 @@ pub fn picked_query(query: &str) -> String {
 
 /// Next open stats after an open at `at` (epoch ms). `query` is the search that picked the
 /// thread, when it was opened from search.
-pub fn record_thread_open(previous: Option<&ThreadOpens>, at: f64, query: Option<&str>) -> ThreadOpens {
+pub fn record_thread_open(
+    previous: Option<&ThreadOpens>,
+    at: f64,
+    query: Option<&str>,
+) -> ThreadOpens {
     let pick = picked_query(query.unwrap_or(""));
     // Picks that no longer count are not kept or synced.
     let earlier: Vec<Pick> = previous
-        .map(|p| p.picks.iter().filter(|e| at - e.at <= PICK_WINDOW_MS).cloned().collect())
+        .map(|p| {
+            p.picks
+                .iter()
+                .filter(|e| at - e.at <= PICK_WINDOW_MS)
+                .cloned()
+                .collect()
+        })
         .unwrap_or_default();
     let picks: Vec<Pick> = if pick.is_empty() {
         earlier
     } else {
-        std::iter::once(Pick { query: pick.clone(), at })
-            .chain(earlier.into_iter().filter(|e| e.query != pick))
-            .take(THREAD_SEARCH_PICK_LIMIT)
-            .collect()
+        std::iter::once(Pick {
+            query: pick.clone(),
+            at,
+        })
+        .chain(earlier.into_iter().filter(|e| e.query != pick))
+        .take(THREAD_SEARCH_PICK_LIMIT)
+        .collect()
     };
     if let Some(previous) = previous
         && at - previous.opened_at < THREAD_OPEN_DEDUPE_MS
@@ -125,7 +138,11 @@ pub(crate) fn usage_boost(activity_at: Option<f64>, opens: Option<&ThreadOpens>,
 }
 
 /// The latest pick of the thread for this query, while it lasts.
-pub(crate) fn active_pick(opens: Option<&ThreadOpens>, normalized_query: &str, now: f64) -> Option<Pick> {
+pub(crate) fn active_pick(
+    opens: Option<&ThreadOpens>,
+    normalized_query: &str,
+    now: f64,
+) -> Option<Pick> {
     // Stored picks are cut to a length, so compare the query cut the same way.
     let query = picked_query(normalized_query);
     let prefix = query.chars().count() >= PICK_PREFIX_MIN_LENGTH;

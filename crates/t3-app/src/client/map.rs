@@ -2024,7 +2024,10 @@ pub fn search_threads_input(query: &str) -> Value {
 }
 
 /// The message hits of one environment's answer.
-pub fn search_hits(environment_id: &EnvironmentId, answer: &Value) -> Vec<crate::model::search::SearchHit> {
+pub fn search_hits(
+    environment_id: &EnvironmentId,
+    answer: &Value,
+) -> Vec<crate::model::search::SearchHit> {
     let Ok(result) = serde_json::from_value::<wire::SearchThreadsResult>(answer.clone()) else {
         return Vec::new();
     };

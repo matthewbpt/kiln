@@ -87,7 +87,7 @@ pub fn has_cjk_word(token: &str) -> bool {
 }
 
 pub fn has_non_ascii(text: &str) -> bool {
-    text.chars().any(|c| !c.is_ascii())
+    !text.is_ascii()
 }
 
 /// A typed straight apostrophe finds a curly one: iOS keyboards type "’".

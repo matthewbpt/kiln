@@ -282,7 +282,9 @@ fn main() {
                 if search_open {
                     // Open the first message hit, as a click would, and let the list settle on it.
                     let _ = window.update(cx, |_, window, cx| {
-                        view.update(cx, |ws, cx| ws.run_palette_selection_for_screenshot(window, cx))
+                        view.update(cx, |ws, cx| {
+                            ws.run_palette_selection_for_screenshot(window, cx)
+                        })
                     });
                     cx.background_executor().timer(Duration::from_secs(2)).await;
                 }

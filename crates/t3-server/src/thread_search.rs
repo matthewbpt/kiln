@@ -170,7 +170,10 @@ pub fn search_messages(
             }
             _ => {}
         }
-        if best.get(&thread).is_none_or(|current| better(&hit, current)) {
+        if best
+            .get(&thread)
+            .is_none_or(|current| better(&hit, current))
+        {
             best.insert(thread, hit);
         }
     }

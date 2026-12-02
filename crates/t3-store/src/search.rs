@@ -51,9 +51,7 @@ fn indexed_condition(r: &str) -> String {
 /// What the index stores for a message: its text with curly apostrophes straightened, as a
 /// query is.
 fn indexed_text(r: &str) -> String {
-    format!(
-        "replace(replace(json_extract({r}.payload_json, '$.text'), '’', ''''), '‘', '''')"
-    )
+    format!("replace(replace(json_extract({r}.payload_json, '$.text'), '’', ''''), '‘', '''')")
 }
 
 /// The migration that creates the index, its triggers, and fills it from the messages already
@@ -156,7 +154,9 @@ fn read_hits(
             args.len()
         ));
     }
-    args.push(Value::Text(serde_json::to_string(&search.excluded_thread_ids)?));
+    args.push(Value::Text(serde_json::to_string(
+        &search.excluded_thread_ids,
+    )?));
     filters.push_str(&format!(
         " AND t.thread_id NOT IN (SELECT value FROM json_each(?{}))",
         args.len()
@@ -307,8 +307,16 @@ mod tests {
             .unwrap();
     }
 
-    fn message(store: &Store, thread: &str, id: &str, role: &str, text: &str, extra: serde_json::Value) {
-        let mut payload = json!({"role": role, "text": text, "streaming": false, "createdBy": role});
+    fn message(
+        store: &Store,
+        thread: &str,
+        id: &str,
+        role: &str,
+        text: &str,
+        extra: serde_json::Value,
+    ) {
+        let mut payload =
+            json!({"role": role, "text": text, "streaming": false, "createdBy": role});
         for (key, value) in extra.as_object().unwrap() {
             payload[key] = value.clone();
         }
@@ -348,7 +356,14 @@ mod tests {
         let (store, _dir) = store();
         thread(&store, "t1", json!({}), false);
         message(&store, "t1", "m1", "user", "fix the sidebar", json!({}));
-        message(&store, "t1", "m2", "assistant", "the sidebar is fixed", json!({}));
+        message(
+            &store,
+            "t1",
+            "m2",
+            "assistant",
+            "the sidebar is fixed",
+            json!({}),
+        );
         message(&store, "t1", "m3", "user", "unrelated", json!({}));
         assert_eq!(found(&store, Some("\"sidebar\"")), ["m2", "m1"]);
         // Case and accents are folded by the index.
@@ -363,11 +378,32 @@ mod tests {
     fn a_message_is_indexed_when_it_settles_and_reindexed_when_it_changes() {
         let (store, _dir) = store();
         thread(&store, "t1", json!({}), false);
-        message(&store, "t1", "m1", "assistant", "typing sidebar", json!({"streaming": true}));
+        message(
+            &store,
+            "t1",
+            "m1",
+            "assistant",
+            "typing sidebar",
+            json!({"streaming": true}),
+        );
         assert!(found(&store, Some("\"sidebar\"")).is_empty());
-        message(&store, "t1", "m1", "assistant", "typing sidebar done", json!({}));
+        message(
+            &store,
+            "t1",
+            "m1",
+            "assistant",
+            "typing sidebar done",
+            json!({}),
+        );
         assert_eq!(found(&store, Some("\"sidebar\"")), ["m1"]);
-        message(&store, "t1", "m1", "assistant", "now about navigation", json!({}));
+        message(
+            &store,
+            "t1",
+            "m1",
+            "assistant",
+            "now about navigation",
+            json!({}),
+        );
         assert!(found(&store, Some("\"sidebar\"")).is_empty());
         assert_eq!(found(&store, Some("\"navigation\"")), ["m1"]);
     }
@@ -376,16 +412,31 @@ mod tests {
     fn notices_placeholders_subagents_archived_and_side_chats_are_left_out() {
         let (store, _dir) = store();
         thread(&store, "live", json!({}), false);
-        thread(&store, "sub", json!({"relationshipToParent": "subagent"}), false);
+        thread(
+            &store,
+            "sub",
+            json!({"relationshipToParent": "subagent"}),
+            false,
+        );
         thread(&store, "side", json!({"sideChat": true}), false);
         thread(&store, "old", json!({}), true);
         message(&store, "live", "ok", "user", "needle one", json!({}));
-        message(&store, "live", "notice", "user", "needle notice", json!({"createdBy": "system"}));
+        message(
+            &store,
+            "live",
+            "notice",
+            "user",
+            "needle notice",
+            json!({"createdBy": "system"}),
+        );
         message(&store, "live", "bare", "user", PLACEHOLDER, json!({}));
         message(&store, "live", "answer", "user", "needle answer", json!({}));
         store
             .write(|c| {
-                c.execute("UPDATE projection_messages SET id = 'async-answer:1' WHERE id = 'answer'", [])?;
+                c.execute(
+                    "UPDATE projection_messages SET id = 'async-answer:1' WHERE id = 'answer'",
+                    [],
+                )?;
                 Ok(())
             })
             .unwrap();
@@ -412,9 +463,30 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        message(&store, "t1", "back", "user", "needle back", json!({"runId": "r-back"}));
-        message(&store, "t1", "cancelled", "user", "needle cancelled", json!({"runId": "r-cancel"}));
-        message(&store, "t1", "done", "user", "needle done", json!({"runId": "r-done"}));
+        message(
+            &store,
+            "t1",
+            "back",
+            "user",
+            "needle back",
+            json!({"runId": "r-back"}),
+        );
+        message(
+            &store,
+            "t1",
+            "cancelled",
+            "user",
+            "needle cancelled",
+            json!({"runId": "r-cancel"}),
+        );
+        message(
+            &store,
+            "t1",
+            "done",
+            "user",
+            "needle done",
+            json!({"runId": "r-done"}),
+        );
         assert_eq!(found(&store, Some("\"needle\"")), ["done"]);
     }
 
@@ -441,11 +513,44 @@ mod tests {
             candidate_limit: 1000,
             ..Default::default()
         };
-        assert_eq!(read(MessageSearch { excluded_thread_ids: vec!["t2".into()], ..base.clone() }).len(), 5);
-        assert_eq!(read(MessageSearch { project_ids: Some(vec!["nope".into()]), ..base.clone() }).len(), 0);
-        assert_eq!(read(MessageSearch { project_ids: Some(vec!["p1".into()]), ..base.clone() }).len(), 6);
-        assert_eq!(read(MessageSearch { hit_limit: 2, ..base.clone() }), ["b0", "a4"]);
-        assert_eq!(read(MessageSearch { candidate_limit: 1, ..base }), ["b0"]);
+        assert_eq!(
+            read(MessageSearch {
+                excluded_thread_ids: vec!["t2".into()],
+                ..base.clone()
+            })
+            .len(),
+            5
+        );
+        assert_eq!(
+            read(MessageSearch {
+                project_ids: Some(vec!["nope".into()]),
+                ..base.clone()
+            })
+            .len(),
+            0
+        );
+        assert_eq!(
+            read(MessageSearch {
+                project_ids: Some(vec!["p1".into()]),
+                ..base.clone()
+            })
+            .len(),
+            6
+        );
+        assert_eq!(
+            read(MessageSearch {
+                hit_limit: 2,
+                ..base.clone()
+            }),
+            ["b0", "a4"]
+        );
+        assert_eq!(
+            read(MessageSearch {
+                candidate_limit: 1,
+                ..base
+            }),
+            ["b0"]
+        );
     }
 
     #[test]
@@ -455,10 +560,14 @@ mod tests {
         {
             // A database one migration behind: only the foundation.
             let mut conn = Connection::open(&path).unwrap();
-            let sql = format!("{}", crate::schema::foundation_for_tests());
+            let sql = crate::schema::foundation_for_tests();
             conn.execute_batch(&sql).unwrap();
             conn.pragma_update(None, "user_version", 1).unwrap();
-            conn.execute("INSERT INTO projection_projects VALUES ('p1', '2026', NULL, '{}')", []).unwrap();
+            conn.execute(
+                "INSERT INTO projection_projects VALUES ('p1', '2026', NULL, '{}')",
+                [],
+            )
+            .unwrap();
             conn.execute("INSERT INTO projection_threads (thread_id, project_id, title, created_at, projection_updated_at, payload_json) VALUES ('t1', 'p1', 't', '2026', '2026', '{}')", []).unwrap();
             conn.execute(
                 "INSERT INTO projection_messages (thread_id, id, kind, payload_json) VALUES ('t1', 'm1', 'user', ?1)",

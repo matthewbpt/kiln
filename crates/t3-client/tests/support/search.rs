@@ -18,7 +18,10 @@ pub async fn seed(client: &EnvironmentClient) -> Value {
             "search-thread-a",
             "Sidebar polish",
             &[
-                ("search-msg-a1", "Please fix the sidebar layout, it overflows on small windows."),
+                (
+                    "search-msg-a1",
+                    "Please fix the sidebar layout, it overflows on small windows.",
+                ),
                 ("search-msg-a2", "The Café menu is broken too."),
             ][..],
         ),
@@ -118,7 +121,10 @@ pub async fn answers(client: &EnvironmentClient) -> Vec<Value> {
         json!({"query": "sidebar", "environmentLabel": "Local"}),
     ];
     for input in probes {
-        let answer = match client.call("orchestration.searchThreads", input.clone()).await {
+        let answer = match client
+            .call("orchestration.searchThreads", input.clone())
+            .await
+        {
             Ok(value) => value,
             Err(error) => json!({"error": format!("{error:?}")}),
         };

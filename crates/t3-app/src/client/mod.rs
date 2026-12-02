@@ -1036,7 +1036,10 @@ impl ClientBackend {
                 let result = match client {
                     None => Err("The environment is not available.".to_owned()),
                     Some(client) => client
-                        .call("orchestration.searchThreads", map::search_threads_input(&query))
+                        .call(
+                            "orchestration.searchThreads",
+                            map::search_threads_input(&query),
+                        )
                         .await
                         .map(|value| map::search_hits(&environment, &value))
                         .map_err(|error| error.to_string()),
