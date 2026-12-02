@@ -25,6 +25,11 @@ pub struct Oracle {
 }
 
 impl Oracle {
+    /// The `--base-dir`; the install's files are under `userdata/`.
+    pub fn base_dir(&self) -> &std::path::Path {
+        self.base_dir.path()
+    }
+
     pub async fn start(cli: PathBuf) -> Self {
         let base_dir = tempfile::tempdir().unwrap();
         let port = std::net::TcpListener::bind("127.0.0.1:0")

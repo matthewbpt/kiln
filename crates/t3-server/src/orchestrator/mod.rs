@@ -68,7 +68,7 @@ pub struct Dispatched {
     pub replayed: bool,
 }
 
-struct UuidIds;
+pub(crate) struct UuidIds;
 
 impl IdSource for UuidIds {
     fn uuid(&mut self) -> String {
@@ -232,6 +232,16 @@ impl Orchestrator {
 
     /// Commits and publishes on the lane (blocking work off the async threads).
     pub(crate) async fn commit(&self, commit: Commit) -> Result<Committed, DispatchError> {
+        self.commit_with(commit, true).await
+    }
+
+    /// [`Self::commit`] without the settlement look: an imported thread's finished runs must not
+    /// settle delegations a second time.
+    pub(crate) async fn commit_quiet(&self, commit: Commit) -> Result<Committed, DispatchError> {
+        self.commit_with(commit, false).await
+    }
+
+    async fn commit_with(&self, commit: Commit, settle: bool) -> Result<Committed, DispatchError> {
         let this = self.clone();
         let committed = tokio::task::spawn_blocking(move || {
             // A panic elsewhere under the lane must not wedge every later commit.
@@ -246,7 +256,9 @@ impl Orchestrator {
         .await
         .map_err(|e| DispatchError::Internal(e.to_string()))??;
         self.wake_effects();
-        self.after_commit(&committed);
+        if settle {
+            self.after_commit(&committed);
+        }
         Ok(committed)
     }
 

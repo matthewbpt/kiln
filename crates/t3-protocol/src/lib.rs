@@ -3,6 +3,7 @@
 pub mod auth;
 pub mod http;
 pub mod ids;
+pub mod import;
 pub mod issue;
 pub mod orchestration;
 pub mod peer;
