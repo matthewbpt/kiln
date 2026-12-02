@@ -12,7 +12,7 @@ use crate::model::ItemId;
 use crate::model::path_links;
 use crate::model::{
     ApprovalDecision, ApprovalState, ItemKind, NoticeTone, PlanStepStatus, QuestionState,
-    ThreadStatus, ToolStatus, TranscriptItem,
+    SecretCardStatus, ThreadStatus, ToolStatus, TranscriptItem,
 };
 use crate::theme::{ActiveTokens as _, Tokens};
 
@@ -747,6 +747,29 @@ impl Workspace {
                 .child(Icon::new(IconName::CircleAlert).small())
                 .child(div().flex_1().child(message.clone()))
                 .into_any_element(),
+            ItemKind::SecretRequest(card) => {
+                let (status, color) = match card.status {
+                    SecretCardStatus::Pending => ("waiting for you", tokens.primary),
+                    SecretCardStatus::Saved => ("saved", tokens.success),
+                    SecretCardStatus::Declined => ("declined", tokens.muted_foreground),
+                    SecretCardStatus::Cancelled => ("closed", tokens.muted_foreground),
+                };
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(tokens.border)
+                    .bg(tokens.card)
+                    .text_sm()
+                    .child(Icon::new(IconName::EyeOff).small().text_color(color))
+                    .child(div().flex_1().child(format!("Secret: {}", card.label)))
+                    .child(div().text_xs().text_color(color).child(status))
+                    .into_any_element()
+            }
             ItemKind::Notice { text, tone } => {
                 let color = match tone {
                     NoticeTone::Info => tokens.muted_foreground,

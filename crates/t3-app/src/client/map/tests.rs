@@ -200,6 +200,7 @@ fn kinds(items: &[TranscriptItem]) -> Vec<&'static str> {
             ItemKind::Error { .. } => "error",
             ItemKind::TurnChanges(_) => "changes",
             ItemKind::Notice { .. } => "notice",
+            ItemKind::SecretRequest(_) => "secret",
         })
         .collect()
 }
@@ -393,6 +394,99 @@ fn a_send_to_user_call_reads_as_the_agents_own_message() {
         "input": {"message": "hi"},
     })));
     assert!(matches!(other[0].kind, ItemKind::ToolCall { .. }));
+}
+
+#[test]
+fn a_secret_request_is_a_card_that_holds_no_value() {
+    let items = transcript(&projection_with_row(json!({
+        "type": "secret_request", "status": "waiting",
+        "label": "Login", "reason": "To sign in", "url": "https://example.com/token",
+        "delivery": "file", "secretStatus": "pending",
+        "fields": [{"name": "email", "label": "Email", "secret": false},
+                   {"name": "password", "label": "Password", "placeholder": "••••"}],
+    })));
+    let [
+        TranscriptItem {
+            kind: ItemKind::SecretRequest(card),
+            ..
+        },
+    ] = &items[..]
+    else {
+        panic!("{items:?}")
+    };
+    assert_eq!(
+        *card,
+        SecretCard {
+            turn_item_id: "turn-item:row-1".into(),
+            label: "Login".into(),
+            reason: "To sign in".into(),
+            url: Some("https://example.com/token".into()),
+            to_file: true,
+            fields: vec![
+                SecretCardField {
+                    name: Some("email".into()),
+                    label: "Email".into(),
+                    placeholder: None,
+                    secret: false,
+                },
+                SecretCardField {
+                    name: Some("password".into()),
+                    label: "Password".into(),
+                    placeholder: Some("••••".into()),
+                    secret: true,
+                },
+            ],
+            status: SecretCardStatus::Pending,
+        }
+    );
+    // A card without fields asks for one secret value, labelled by the card.
+    let single = transcript(&projection_with_row(json!({
+        "type": "secret_request", "status": "completed",
+        "label": "API key", "reason": "r", "placeholder": "sk-…", "secretStatus": "saved",
+    })));
+    let ItemKind::SecretRequest(card) = &single[0].kind else {
+        panic!()
+    };
+    assert_eq!(card.status, SecretCardStatus::Saved);
+    assert_eq!(
+        card.fields,
+        [SecretCardField {
+            name: None,
+            label: "API key".into(),
+            placeholder: Some("sk-…".into()),
+            secret: true
+        }]
+    );
+}
+
+#[test]
+fn answering_a_secret_card_calls_secrets_answer_request() {
+    let save = secret_answer_payload(
+        "thread-1",
+        "card-1",
+        &SecretAnswer::Save(vec![(None, "tok".into())]),
+    );
+    assert_eq!(
+        save,
+        json!({"threadId": "thread-1", "turnItemId": "card-1",
+               "answer": {"type": "save", "secret": "tok"}})
+    );
+    let fields = secret_answer_payload(
+        "thread-1",
+        "card-1",
+        &SecretAnswer::Save(vec![
+            (Some("email".into()), "a@b.c".into()),
+            (Some("password".into()), "pw".into()),
+        ]),
+    );
+    assert_eq!(
+        fields["answer"],
+        json!({"type": "save", "values": {"email": "a@b.c", "password": "pw"}})
+    );
+    assert_eq!(
+        secret_answer_payload("t", "c", &SecretAnswer::Decline)["answer"],
+        json!({"type": "decline"})
+    );
 }
 
 /// A projection with one approval row, built from the real fixture plus a hand-written

@@ -29,6 +29,7 @@ mod queue;
 mod revert;
 mod right_panel;
 mod scheduled_tasks;
+mod secret_card;
 mod settings;
 mod sidebar;
 mod tasks_panel;
@@ -155,6 +156,8 @@ pub struct Workspace {
     tree_reveal: Option<String>,
     terminals: HashMap<ThreadId, ThreadTerminals>,
     question_inputs: HashMap<(RequestId, String), (Entity<InputState>, Subscription)>,
+    /// The inputs of the open secret card, by card and field.
+    secret_inputs: HashMap<(String, usize), (Entity<InputState>, Subscription)>,
     terminal_height: Pixels,
     terminal_command: Option<(String, Vec<String>)>,
     palette: Option<palette::PaletteState>,
@@ -330,6 +333,7 @@ impl Workspace {
             tree_reveal: None,
             terminals: HashMap::new(),
             question_inputs: HashMap::new(),
+            secret_inputs: HashMap::new(),
             terminal_height: terminal_dock::default_height(),
             terminal_command: None,
             palette: None,

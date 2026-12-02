@@ -1509,6 +1509,7 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::RespondToApproval { thread_id, .. }
         | Command::RespondToQuestion { thread_id, .. }
         | Command::DismissQuestion { thread_id, .. }
+        | Command::AnswerSecret { thread_id, .. }
         | Command::LoadDiff { thread_id, .. }
         | Command::RevertToTurn { thread_id, .. }
         | Command::ArchiveThread { thread_id }
@@ -1571,6 +1572,18 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         shared.report_failure(&thread_id, "Could not send", "environment unavailable");
         return;
     };
+    if let Command::AnswerSecret {
+        turn_item_id,
+        answer,
+        ..
+    } = &command
+    {
+        let payload = map::secret_answer_payload(thread_id.as_str(), turn_item_id, answer);
+        if let Err(error) = client.call("secrets.answerRequest", payload).await {
+            shared.report_failure(&thread_id, "Could not answer the secret request", error);
+        }
+        return;
+    }
     if let Command::LoadDiff { scope, request, .. } = &command {
         let (tag, payload) = map::diff_rpc(&thread_id, *request);
         let result = match client.call(tag, payload).await {

@@ -20,8 +20,9 @@ use crate::model::{
     NoticeTone, PendingRequest, PlanStep, PlanStepStatus, Project, ProjectChange, ProjectId,
     ProjectScript, ProjectSettings, ProviderKind, PullRequestBadge, PullRequestRef,
     PullRequestState, Question, QuestionOption, QuestionState, RefList, RequestId, RevertPoint,
-    RuntimeMode, SessionStatus, ThreadActivity, ThreadCheckpoints, ThreadId, ThreadPullRequests,
-    ThreadShell, ToolStatus, TranscriptItem, TurnChanges, WorkspacePlan,
+    RuntimeMode, SecretAnswer, SecretCard, SecretCardField, SecretCardStatus, SessionStatus,
+    ThreadActivity, ThreadCheckpoints, ThreadId, ThreadPullRequests, ThreadShell, ToolStatus,
+    TranscriptItem, TurnChanges, WorkspacePlan,
 };
 use crate::model::{
     DelegatedFrom, Lineage, QueuedMessage, RemoteTask, SendMode, Task, TaskStatus, ThreadQueue,
@@ -1025,6 +1026,10 @@ fn transcript_item(
                 },
             )
         }
+        B::SecretRequest(card) => (
+            item.id.as_str(),
+            ItemKind::SecretRequest(secret_card(item.id.as_str(), card)),
+        ),
         B::Compaction(c) => (
             item.id.as_str(),
             ItemKind::Notice {
@@ -1069,6 +1074,55 @@ fn transcript_item(
         created_at,
         kind,
     })
+}
+
+fn secret_card(turn_item_id: &str, card: &wire::SecretRequestItem) -> SecretCard {
+    let fields = match &card.fields {
+        Some(fields) => fields
+            .iter()
+            .map(|field| SecretCardField {
+                name: Some(field.name.clone()),
+                label: field.label.clone(),
+                placeholder: field.placeholder.clone(),
+                secret: field.secret != Some(false),
+            })
+            .collect(),
+        None => vec![SecretCardField {
+            name: None,
+            label: card.label.clone(),
+            placeholder: card.placeholder.clone(),
+            secret: true,
+        }],
+    };
+    SecretCard {
+        turn_item_id: turn_item_id.to_owned(),
+        label: card.label.clone(),
+        reason: card.reason.clone(),
+        url: card.url.clone(),
+        to_file: card.delivery.as_deref() == Some("file"),
+        fields,
+        status: match card.secret_status {
+            wire::SecretRequestStatus::Pending => SecretCardStatus::Pending,
+            wire::SecretRequestStatus::Saved => SecretCardStatus::Saved,
+            wire::SecretRequestStatus::Declined => SecretCardStatus::Declined,
+            wire::SecretRequestStatus::Cancelled => SecretCardStatus::Cancelled,
+        },
+    }
+}
+
+/// `secrets.answerRequest`'s payload (`SecretRequestAnswerInput`).
+pub fn secret_answer_payload(thread_id: &str, turn_item_id: &str, answer: &SecretAnswer) -> Value {
+    let answer = match answer {
+        SecretAnswer::Decline => serde_json::json!({"type": "decline"}),
+        SecretAnswer::Save(values) => match values.as_slice() {
+            [(None, value)] => serde_json::json!({"type": "save", "secret": value}),
+            values => serde_json::json!({"type": "save", "values": values
+                .iter()
+                .map(|(name, value)| (name.clone().unwrap_or_default(), Value::String(value.clone())))
+                .collect::<serde_json::Map<_, _>>()}),
+        },
+    };
+    serde_json::json!({"threadId": thread_id, "turnItemId": turn_item_id, "answer": answer})
 }
 
 /// T3's own `send_to_user` tool, however the provider names it (`resolveT3McpToolId`):
@@ -1564,7 +1618,8 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
         | Command::OpenLinkedThread { .. }
         | Command::RetryLinkedThread { .. }
         | Command::LoadEarlierLinked { .. }
-        | Command::LoadDiff { .. } => None,
+        | Command::LoadDiff { .. }
+        | Command::AnswerSecret { .. } => None,
     }
 }
 

@@ -546,6 +546,61 @@ pub enum ItemKind {
         text: String,
         tone: NoticeTone,
     },
+    /// An agent asks for a secret in a private card.
+    SecretRequest(SecretCard),
+}
+
+/// The private card `request_secret` shows (`secret_request`). It never holds the value: what
+/// the user types goes straight to the server (`secrets.answerRequest`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SecretCard {
+    /// The turn item the answer names.
+    pub turn_item_id: String,
+    pub label: String,
+    pub reason: String,
+    /// A sign-in or setup page, shown as a button.
+    pub url: Option<String>,
+    /// The agent's commands will read the value from a file.
+    pub to_file: bool,
+    /// One input per value; a card without fields has one unnamed input.
+    pub fields: Vec<SecretCardField>,
+    pub status: SecretCardStatus,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SecretCardField {
+    /// `None` for the single value of a card without fields.
+    pub name: Option<String>,
+    pub label: String,
+    pub placeholder: Option<String>,
+    /// Typed text is masked unless `false` (an email).
+    pub secret: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SecretCardStatus {
+    Pending,
+    Saved,
+    Declined,
+    Cancelled,
+}
+
+/// The user's answer to a [`SecretCard`].
+#[derive(Clone, PartialEq, Eq)]
+pub enum SecretAnswer {
+    /// One value per field (`None` names a card's single value).
+    Save(Vec<(Option<String>, String)>),
+    Decline,
+}
+
+impl std::fmt::Debug for SecretAnswer {
+    /// Never prints the values.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Save(values) => write!(f, "Save({} values)", values.len()),
+            Self::Decline => write!(f, "Decline"),
+        }
+    }
 }
 
 /// How a [`ItemKind::Notice`] reads.

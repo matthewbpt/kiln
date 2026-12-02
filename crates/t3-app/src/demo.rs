@@ -1323,7 +1323,9 @@ impl Backend for DemoBackend {
             Command::SetThreadBranch { .. } => {}
             // Answers are applied optimistically by the view-model; the scripted agent moves on
             // without them.
-            Command::RespondToQuestion { .. } | Command::DismissQuestion { .. } => {}
+            Command::RespondToQuestion { .. }
+            | Command::DismissQuestion { .. }
+            | Command::AnswerSecret { .. } => {}
             // The scripted threads have no checkpoints to rewind.
             Command::RevertToTurn { .. } => {}
             Command::LoadDiff {

@@ -355,6 +355,13 @@ pub enum Command {
         thread_id: ThreadId,
         request_id: RequestId,
     },
+    /// Answers a `request_secret` card (`secrets.answerRequest`). The values go to the server
+    /// only; nothing keeps them.
+    AnswerSecret {
+        thread_id: ThreadId,
+        turn_item_id: String,
+        answer: SecretAnswer,
+    },
     ArchiveThread {
         thread_id: ThreadId,
     },
@@ -2100,6 +2107,51 @@ impl AppState {
     // ---- questions ------------------------------------------------------------------
 
     /// The first unanswered question in the selected thread.
+    /// The selected thread's first secret card still waiting for the user.
+    pub fn pending_secret(&self) -> Option<&SecretCard> {
+        let id = self.selected.as_ref()?;
+        self.transcripts
+            .get(id)?
+            .items()
+            .iter()
+            .find_map(|i| match &i.kind {
+                ItemKind::SecretRequest(card) if card.status == SecretCardStatus::Pending => {
+                    Some(card)
+                }
+                _ => None,
+            })
+    }
+
+    /// Answers a pending secret card of the selected thread, closing it here at once (the
+    /// server's update follows). `None` when it is not pending.
+    pub fn answer_secret(&mut self, turn_item_id: &str, answer: SecretAnswer) -> Option<Command> {
+        let thread_id = self.selected.clone()?;
+        let transcript = self.transcripts.get_mut(&thread_id)?;
+        let item = transcript
+            .items()
+            .iter()
+            .find(|i| {
+                matches!(&i.kind, ItemKind::SecretRequest(card)
+                    if card.turn_item_id == turn_item_id && card.status == SecretCardStatus::Pending)
+            })
+            .map(|i| i.id.clone())?;
+        let status = match answer {
+            SecretAnswer::Save(_) => SecretCardStatus::Saved,
+            SecretAnswer::Decline => SecretCardStatus::Declined,
+        };
+        transcript.update_kind(&item, |kind| {
+            if let ItemKind::SecretRequest(card) = kind {
+                card.status = status;
+            }
+            true
+        });
+        Some(Command::AnswerSecret {
+            thread_id,
+            turn_item_id: turn_item_id.to_owned(),
+            answer,
+        })
+    }
+
     pub fn pending_question(&self) -> Option<&TranscriptItem> {
         let id = self.selected.as_ref()?;
         self.transcripts.get(id)?.items().iter().find(|i| {

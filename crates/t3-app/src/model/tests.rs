@@ -2074,3 +2074,52 @@ fn a_thread_link_to_an_unknown_thread_or_the_wrong_environment_opens_nothing() {
         );
     }
 }
+
+// ---- secret cards ------------------------------------------------------------
+
+fn secret_card(id: &str, status: SecretCardStatus) -> TranscriptItem {
+    item(
+        id,
+        ItemKind::SecretRequest(SecretCard {
+            turn_item_id: id.into(),
+            label: "GitHub token".into(),
+            reason: "To push".into(),
+            url: None,
+            to_file: true,
+            fields: vec![SecretCardField {
+                name: None,
+                label: "GitHub token".into(),
+                placeholder: None,
+                secret: true,
+            }],
+            status,
+        }),
+    )
+}
+
+#[test]
+fn a_pending_secret_card_is_answered_once_and_closes_at_once() {
+    let mut s = state();
+    let a1 = ThreadId::new("a1");
+    s.select(&a1);
+    s.apply(Update::ItemUpserted {
+        thread_id: a1.clone(),
+        item: secret_card("card-1", SecretCardStatus::Pending),
+    });
+    assert_eq!(s.pending_secret().unwrap().turn_item_id, "card-1");
+
+    let command = s.answer_secret("card-1", SecretAnswer::Save(vec![(None, "tok".into())]));
+    assert_eq!(
+        command,
+        Some(Command::AnswerSecret {
+            thread_id: a1.clone(),
+            turn_item_id: "card-1".into(),
+            answer: SecretAnswer::Save(vec![(None, "tok".into())]),
+        })
+    );
+    assert!(s.pending_secret().is_none());
+    assert_eq!(s.answer_secret("card-1", SecretAnswer::Decline), None);
+    // The answer is not kept anywhere in the transcript.
+    let shown = format!("{:?}", s.transcript(&a1).items());
+    assert!(!shown.contains("tok\""), "{shown}");
+}
