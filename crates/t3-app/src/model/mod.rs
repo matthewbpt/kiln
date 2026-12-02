@@ -17,6 +17,7 @@ pub mod draft;
 pub mod files;
 pub mod git_actions;
 pub mod issues;
+pub mod linked;
 pub mod links;
 pub mod manage;
 pub mod network;
@@ -59,6 +60,7 @@ pub use git_actions::{
     GitStatus, MenuItem, MenuKind, Quick, RunRequest, ThreadGit,
 };
 pub use issues::{IssueRef, IssueStatus, IssueTone, ThreadIssues};
+pub use linked::{LinkedHistory, LinkedRead, LinkedThread, RemoteOpening, linked_thread_id};
 pub use links::{LinkAccess, LinkStatus, LinkedEnvironment};
 pub use manage::{Confirmation, ConfirmedAction};
 pub use network::{CreatedPairing, NetworkAccess};
@@ -70,7 +72,9 @@ pub use pull_requests::{
 };
 pub use queue::{EditingQueued, FollowUp, QueuedMessage, SendMode, ThreadQueue};
 pub use sidebar::{GroupKey, SidebarGroup, SidebarList, SidebarRow, SidebarShelf};
-pub use tasks::{RemoteTask, Task, TaskStatus};
+pub use tasks::{
+    RemoteTask, Task, TaskDetail, TaskStatus, detail_preview, display_title, elapsed_label,
+};
 pub use transcript::{Transcript, TranscriptChange};
 pub use types::*;
 
@@ -232,6 +236,12 @@ pub enum Update {
         target: ComposerTarget,
         query: String,
         result: Result<Vec<FileEntry>, String>,
+    },
+    /// How reading a thread of a linked environment is going (the backend's answer to a
+    /// [`Command::OpenLinkedThread`], again at every change).
+    LinkedRead {
+        thread_id: ThreadId,
+        read: LinkedRead,
     },
     /// The messages waiting behind a thread's running agent (from its projection).
     QueueLoaded {
@@ -401,6 +411,24 @@ pub enum Command {
     UpdateProject {
         project_id: ProjectId,
         change: ProjectChange,
+    },
+    /// Read a thread of a linked environment through `via`, the environment that holds the
+    /// link (`peerLinks.subscribeThread`). `id` is the stand-in thread the read is held under;
+    /// answered by [`Update::LinkedRead`] and the stand-in's transcript. Asking again for a
+    /// read the backend has is harmless.
+    OpenLinkedThread {
+        id: ThreadId,
+        via: EnvironmentId,
+        environment_id: String,
+        thread_id: ThreadId,
+    },
+    /// Ask a linked thread's environment again now (the read failed, or waits to try again).
+    RetryLinkedThread {
+        id: ThreadId,
+    },
+    /// Load the turns before the ones a linked thread shows (`peerLinks.threadHistoryPage`).
+    LoadEarlierLinked {
+        id: ThreadId,
     },
     /// Read the archived threads of an environment (`orchestration.getArchivedShellSnapshot`);
     /// answered by [`Update::ArchivedLoaded`].
@@ -636,6 +664,10 @@ pub struct AppState {
     transcripts: HashMap<ThreadId, Transcript>,
     /// The subagent rows each thread's projection lists (see [`tasks`]).
     tasks: HashMap<ThreadId, Vec<Task>>,
+    /// Threads of linked environments read through another (see [`linked`]).
+    linked: linked::LinkedThreads,
+    /// The task each thread's Tasks view has open in its detail pane.
+    task_details: HashMap<ThreadId, String>,
     selected: Option<ThreadId>,
     /// Groups of the thread list the user closed.
     collapsed: HashSet<GroupKey>,
@@ -730,9 +762,16 @@ impl AppState {
             Update::Snapshot(snapshot) => {
                 self.environments = snapshot.environments;
                 self.projects = snapshot.projects;
+                // The reads of linked threads are this client's own, not the backend's.
+                let stand_ins: Vec<ThreadShell> = self
+                    .linked
+                    .ids()
+                    .filter_map(|id| self.threads.get(id).cloned())
+                    .collect();
                 self.threads = snapshot
                     .threads
                     .into_iter()
+                    .chain(stand_ins)
                     .map(|t| (t.id.clone(), t))
                     .collect();
                 self.transcripts = snapshot
@@ -775,6 +814,7 @@ impl AppState {
                 }
             }
             Update::EnvironmentRemoved(id) => {
+                self.forget_linked_via(&id);
                 self.environments.retain(|e| e.id != id);
                 self.catalogs.remove(&id);
                 let gone: Vec<ProjectId> = self
@@ -807,6 +847,7 @@ impl AppState {
             }
             Update::EntriesSearched { .. } => self.apply_entries(update),
             Update::QueueLoaded { thread_id, queue } => self.set_queue(thread_id, queue),
+            Update::LinkedRead { thread_id, read } => self.set_linked_read(&thread_id, read),
             Update::ActionFailed { message } => {
                 // A refused delete leaves its thread where it was.
                 self.deleting.clear();
@@ -1005,6 +1046,8 @@ impl AppState {
     }
 
     fn remove_thread(&mut self, id: &ThreadId) {
+        self.linked.remove(id);
+        self.task_details.remove(id);
         self.threads.remove(id);
         self.diffs.forget(id);
         self.checkpoints.remove(id);

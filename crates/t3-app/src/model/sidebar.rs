@@ -585,6 +585,10 @@ impl AppState {
             self.visit_opened = None;
             return None;
         };
+        // Nobody opens a thread of another machine on the server: it has no record of it here.
+        if self.is_linked(&id) {
+            return None;
+        }
         let opened = self.visit_opened.as_ref() != Some(&id);
         let shell = self.threads.get_mut(&id)?;
         if !opened && !shell.has_unseen_completion() {

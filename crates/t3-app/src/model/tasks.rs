@@ -56,6 +56,16 @@ pub struct RemoteTask {
     pub label: Option<String>,
 }
 
+/// What a task's detail view shows beyond its row: the full prompt and what it reported
+/// (`OrchestrationV2Subagent.prompt` / `progress` / `result`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TaskDetail {
+    pub prompt: String,
+    pub progress: Option<String>,
+    pub result: Option<String>,
+    pub completed_at: Option<DateTime<Utc>>,
+}
+
 /// One entry of a thread's Tasks list.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Task {
@@ -75,6 +85,8 @@ pub struct Task {
     pub started_at: Option<DateTime<Utc>>,
     /// The result, or how far it got.
     pub summary: Option<String>,
+    /// What the projection's subagent row says, when the task came from one.
+    pub detail: Option<TaskDetail>,
 }
 
 impl Task {
@@ -106,6 +118,7 @@ impl Task {
             remote: None,
             started_at: Some(shell.created_at),
             summary: None,
+            detail: None,
         }
     }
 }
@@ -129,6 +142,8 @@ impl AppState {
             .threads
             .values()
             .filter(|thread| !known.contains(&thread.id))
+            // A read of a task on another machine is that task's row already.
+            .filter(|thread| !self.is_linked(&thread.id))
             .filter(|thread| {
                 let lineage = &thread.lineage;
                 (lineage.subagent && lineage.parent.as_ref() == Some(parent))
@@ -163,7 +178,7 @@ impl AppState {
             .count()
     }
 
-    fn environment_of(&self, thread: &ThreadId) -> Option<&Environment> {
+    pub(super) fn environment_of(&self, thread: &ThreadId) -> Option<&Environment> {
         let project = self.project(&self.threads.get(thread)?.project_id)?;
         self.environments
             .iter()
@@ -235,5 +250,110 @@ impl AppState {
                 _ => return id.clone(),
             }
         }
+    }
+}
+
+// ---- a task's detail ---------------------------------------------------------------------------
+//
+// A native subagent (Claude's Task tool) has no thread to open: T3 shows it as a card in the
+// transcript and, on hover, a small card of its title, model, status, how long it has run and a
+// preview of what it last said (`SubagentTimelineTooltip`, `SubagentTooltipContent`). The Tasks
+// view's detail pane is that card, with the prompt and what it reported in full.
+
+/// T3's `formatSubagentDisplayTitle`: drops a `Subagent:` prefix and reads a `/root/…/name_here`
+/// path as "Name Here".
+pub fn display_title(title: &str) -> String {
+    let stripped = {
+        let lower = title.to_ascii_lowercase();
+        match lower.strip_prefix("subagent:") {
+            Some(_) => title["subagent:".len()..].trim_start(),
+            None => title,
+        }
+    };
+    let Some(rest) = stripped.strip_prefix("/root/") else {
+        return stripped.to_owned();
+    };
+    let name = rest.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    let words: Vec<String> = name
+        .split(|c: char| c == '_' || c.is_whitespace())
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut chars = w.chars();
+            chars
+                .next()
+                .map(|first| first.to_uppercase().chain(chars).collect())
+                .unwrap_or_default()
+        })
+        .collect();
+    if words.is_empty() {
+        stripped.to_owned()
+    } else {
+        words.join(" ")
+    }
+}
+
+/// T3's `subagentDetailPreview`: one line of what the task said, at most 280 characters. A task
+/// still going shows its progress, a finished one its result; either stands in for the other.
+pub fn detail_preview(
+    status: TaskStatus,
+    result: Option<&str>,
+    progress: Option<&str>,
+) -> Option<String> {
+    let finished = !status.is_active();
+    let (preferred, fallback) = if finished {
+        (result, progress)
+    } else {
+        (progress, result)
+    };
+    let detail = [preferred, fallback]
+        .into_iter()
+        .flatten()
+        .map(str::trim_start)
+        .find(|text| !text.is_empty())?;
+    let compact = detail.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.is_empty() {
+        return None;
+    }
+    if compact.chars().count() <= 280 {
+        return Some(compact);
+    }
+    let cut: String = compact.chars().take(280).collect();
+    Some(format!("{}…", cut.trim_end()))
+}
+
+/// How long a task ran, or has been running: "45s", "3m 12s", "1h 5m".
+pub fn elapsed_label(task: &Task, now: DateTime<Utc>) -> Option<String> {
+    let started = task.started_at?;
+    let end = match task.status.is_active() {
+        true => now,
+        false => task
+            .detail
+            .as_ref()
+            .and_then(|d| d.completed_at)
+            .unwrap_or(now),
+    };
+    let seconds = (end - started).num_seconds().max(0);
+    Some(match seconds {
+        0..=59 => format!("{seconds}s"),
+        60..=3599 => format!("{}m {}s", seconds / 60, seconds % 60),
+        _ => format!("{}h {}m", seconds / 3600, seconds % 3600 / 60),
+    })
+}
+
+impl AppState {
+    /// Opens a task's detail pane in the Tasks view (a task with no thread to open).
+    pub fn open_task_detail(&mut self, parent: &ThreadId, task: &str) {
+        self.task_details.insert(parent.clone(), task.to_owned());
+    }
+
+    /// Back to the list.
+    pub fn close_task_detail(&mut self, parent: &ThreadId) {
+        self.task_details.remove(parent);
+    }
+
+    /// The task whose detail the Tasks view shows for `parent`, as it stands now.
+    pub fn task_detail(&self, parent: &ThreadId) -> Option<Task> {
+        let id = self.task_details.get(parent)?;
+        self.tasks(parent).into_iter().find(|task| &task.id == id)
     }
 }

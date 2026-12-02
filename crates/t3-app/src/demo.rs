@@ -792,6 +792,60 @@ impl Backend for DemoBackend {
                     inner.broadcast(Update::ThreadUpserted(shell));
                 }
             }
+            // A thread on another machine, read through this one: the demo pretends the machine
+            // named "env-offline" does not answer, and any other has a working agent.
+            Command::OpenLinkedThread {
+                id, environment_id, ..
+            } => {
+                let mut inner = self.inner.lock().unwrap();
+                if environment_id == "env-offline" {
+                    inner.broadcast(Update::LinkedRead {
+                        thread_id: id,
+                        read: LinkedRead {
+                            error: Some(t3_client::linked::ReadError {
+                                reason: t3_client::linked::ReadFailure::Unreachable,
+                                label: None,
+                                message: "Devbox did not answer.".into(),
+                            }),
+                            ..LinkedRead::default()
+                        },
+                    });
+                } else {
+                    inner.broadcast(Update::TranscriptLoaded {
+                        thread_id: id.clone(),
+                        items: demo_linked_transcript(false),
+                    });
+                    inner.broadcast(Update::LinkedRead {
+                        thread_id: id,
+                        read: LinkedRead {
+                            live: true,
+                            working: true,
+                            title: Some("Run the benchmarks on the devbox".into()),
+                            more_history: true,
+                            loaded: true,
+                            ..LinkedRead::default()
+                        },
+                    });
+                }
+            }
+            Command::LoadEarlierLinked { id } => {
+                let mut inner = self.inner.lock().unwrap();
+                inner.broadcast(Update::TranscriptLoaded {
+                    thread_id: id.clone(),
+                    items: demo_linked_transcript(true),
+                });
+                inner.broadcast(Update::LinkedRead {
+                    thread_id: id,
+                    read: LinkedRead {
+                        live: true,
+                        working: true,
+                        title: Some("Run the benchmarks on the devbox".into()),
+                        loaded: true,
+                        ..LinkedRead::default()
+                    },
+                });
+            }
+            Command::RetryLinkedThread { .. } => {}
             Command::DeleteThread { thread_id } => {
                 self.inner
                     .lock()
@@ -1758,6 +1812,56 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
 
 /// The subagent rows the sidebar thread's projection would list besides its delegated tasks: a
 /// native subagent (no thread of its own) and a task a linked machine runs.
+pub fn demo_linked_transcript(with_earlier: bool) -> Vec<TranscriptItem> {
+    let at = |minutes: i64| Utc::now() - chrono::Duration::minutes(minutes);
+    let mut items = Vec::new();
+    if with_earlier {
+        items.push(TranscriptItem {
+            id: ItemId::new("linked-0"),
+            created_at: at(9),
+            kind: ItemKind::UserMessage {
+                text: "Set up the benchmark harness on this machine first.".into(),
+                attachments: Vec::new(),
+            },
+        });
+        items.push(TranscriptItem {
+            id: ItemId::new("linked-0b"),
+            created_at: at(8),
+            kind: ItemKind::AssistantMessage {
+                markdown: "The harness builds. I'll run the suite next.".into(),
+                streaming: false,
+            },
+        });
+    }
+    items.push(TranscriptItem {
+        id: ItemId::new("linked-1"),
+        created_at: at(6),
+        kind: ItemKind::UserMessage {
+            text: "Run the benchmarks on the devbox and report anything slower than main.".into(),
+            attachments: Vec::new(),
+        },
+    });
+    items.push(TranscriptItem {
+        id: ItemId::new("linked-2"),
+        created_at: at(5),
+        kind: ItemKind::ToolCall {
+            name: "Bash".into(),
+            summary: "cargo bench --workspace".into(),
+            status: ToolStatus::Running,
+            detail: "   Compiling t3-domain v0.1.0\n    Finished bench [optimized] target(s) in 41.2s\n     Running benches/orchestrate.rs".into(),
+        },
+    });
+    items.push(TranscriptItem {
+        id: ItemId::new("linked-3"),
+        created_at: at(2),
+        kind: ItemKind::AssistantMessage {
+            markdown: "Two of eleven benchmarks are slower than `main`:\n\n- `orchestrate/decide` +4.1%\n- `projection/apply` +2.8%\n\nStill running the store benchmarks.".into(),
+            streaming: false,
+        },
+    });
+    items
+}
+
 pub fn demo_tasks() -> Vec<Task> {
     vec![
         Task {
@@ -1772,6 +1876,19 @@ pub fn demo_tasks() -> Vec<Task> {
             remote: None,
             started_at: Some(Utc::now() - chrono::Duration::minutes(9)),
             summary: Some("Three call sites, all in ui/sidebar.rs".into()),
+            detail: Some(TaskDetail {
+                prompt: "Find every caller of the sidebar builder and report which crate and \
+                    function each one sits in. Read only; change nothing."
+                    .into(),
+                progress: Some("Searched the workspace for `build_sidebar`".into()),
+                result: Some(
+                    "Three call sites, all in ui/sidebar.rs:\n\n- `render_sidebar` builds it once \
+                     per frame\n- `select_offset` reads the navigation order\n- the palette asks \
+                     for the list of listed threads"
+                        .into(),
+                ),
+                completed_at: Some(Utc::now() - chrono::Duration::minutes(7)),
+            }),
         },
         Task {
             id: "remote-bench".into(),
@@ -1789,6 +1906,7 @@ pub fn demo_tasks() -> Vec<Task> {
             }),
             started_at: Some(Utc::now() - chrono::Duration::minutes(2)),
             summary: None,
+            detail: None,
         },
     ]
 }

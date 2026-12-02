@@ -2,7 +2,9 @@
 //!
 //! Tasks are not in the thread list (T3 keeps them inside their parent). This is where they are
 //! found and opened: each row names the task, the model it runs on, the machine and how far it
-//! got, and clicking one opens its thread in the main view.
+//! got, and clicking one opens it: its thread in the main view; a task on another machine as a
+//! read-only thread through the link (`ui/linked.rs`); a native subagent with no thread of its
+//! own as a detail pane here, what T3 shows on hovering its card in the transcript and more.
 
 use gpui_kit::component::{Icon, IconName, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -11,7 +13,9 @@ use gpui_kit::*;
 use super::Workspace;
 use super::diff_panel::centered;
 use super::right_panel::TOOLBAR_HEIGHT;
-use crate::model::{PanelView, Task, TaskStatus, ThreadId};
+use crate::model::{
+    PanelView, RemoteOpening, Task, TaskStatus, ThreadId, detail_preview, elapsed_label,
+};
 use crate::theme::Tokens;
 
 fn status_color(status: TaskStatus, tokens: &Tokens) -> Hsla {
@@ -50,9 +54,30 @@ impl Workspace {
         self.toggle_view(PanelView::Tasks, cx);
     }
 
-    /// Opens a task's thread in the main view.
-    fn open_task(&mut self, child: &ThreadId, window: &mut Window, cx: &mut Context<Self>) {
-        self.select_thread(child, window, cx);
+    /// Whether clicking the task does anything.
+    fn task_opens(task: &Task) -> bool {
+        task.child.is_some() || task.remote.is_some() || task.detail.is_some()
+    }
+
+    /// Opens a task: its thread in the main view, a task on another machine through the link
+    /// (or in place when this client is connected there), else its detail pane.
+    fn open_task(
+        &mut self,
+        parent: &ThreadId,
+        task: &Task,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(child) = &task.child {
+            self.select_thread(child, window, cx);
+        } else if let Some(remote) = &task.remote
+            && let Some(opening) = self.state.open_remote_task(parent, remote, &task.title)
+        {
+            let (RemoteOpening::Direct(thread) | RemoteOpening::Linked(thread)) = opening;
+            self.select_thread(&thread, window, cx);
+        } else if task.detail.is_some() {
+            self.state.open_task_detail(parent, &task.id);
+        }
         cx.notify();
     }
 
@@ -74,6 +99,9 @@ impl Workspace {
                 ),
             );
         };
+        if let Some(task) = self.state.task_detail(&thread) {
+            return self.render_task_detail(&thread, &task, tokens, cx);
+        }
         let tasks = self.state.tasks(&thread);
         let working = tasks.iter().filter(|t| t.status.is_active()).count();
         let summary = match (tasks.len(), working) {
@@ -93,7 +121,9 @@ impl Workspace {
                 tokens,
             )
         } else {
-            let rows = tasks.iter().map(|task| self.task_row(task, tokens, cx));
+            let rows = tasks
+                .iter()
+                .map(|task| self.task_row(&thread, task, tokens, cx));
             div()
                 .id("tasks-list")
                 .test_support()
@@ -121,9 +151,15 @@ impl Workspace {
         (Some(toolbar), body)
     }
 
-    fn task_row(&self, task: &Task, tokens: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+    fn task_row(
+        &self,
+        parent: &ThreadId,
+        task: &Task,
+        tokens: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let color = status_color(task.status, tokens);
-        let openable = task.child.clone();
+        let openable = Self::task_opens(task).then(|| (parent.clone(), task.clone()));
         let detail = task_detail(task);
         let kind = match (task.native, &task.remote) {
             (true, _) => Some("Subagent"),
@@ -146,13 +182,13 @@ impl Workspace {
             .rounded_md()
             .border_1()
             .border_color(tokens.border)
-            .when_some(openable.clone(), |d, _| {
+            .when(openable.is_some(), |d| {
                 d.cursor_pointer().hover(|s| s.bg(tokens.accent))
             })
-            .when_some(openable, |d, child| {
-                d.on_click(
-                    cx.listener(move |this, _, window, cx| this.open_task(&child, window, cx)),
-                )
+            .when_some(openable, |d, (parent, task)| {
+                d.on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_task(&parent, &task, window, cx)
+                }))
             })
             .child(
                 div()
@@ -295,5 +331,163 @@ impl Workspace {
                 .child(div().truncate().child(title))
                 .into_any_element(),
         )
+    }
+}
+
+impl Workspace {
+    /// A task's detail pane, for a task with no thread to open (T3's subagent card and its hover
+    /// card): what it is, how it is going, and what it said, in full.
+    fn render_task_detail(
+        &mut self,
+        parent: &ThreadId,
+        task: &Task,
+        tokens: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> (Option<Div>, AnyElement) {
+        let color = status_color(task.status, tokens);
+        let detail = task.detail.clone().unwrap_or_default();
+        let back_to = parent.clone();
+        let toolbar = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .h(px(TOOLBAR_HEIGHT))
+            .px_2()
+            .border_b_1()
+            .border_color(tokens.border)
+            .text_xs()
+            .text_color(tokens.muted_foreground)
+            .child(
+                div()
+                    .id("task-detail-back")
+                    .test_support()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .cursor_pointer()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .hover(|s| s.bg(tokens.accent))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.close_task_detail(&back_to);
+                        cx.notify();
+                    }))
+                    .child(Icon::new(IconName::ArrowLeft).small())
+                    .child("Tasks"),
+            );
+        let origin = if task.native {
+            "Started by the provider's own subagent tool"
+        } else if task.remote.is_some() {
+            "Delegated to another machine"
+        } else {
+            "Delegated task"
+        };
+        let preview = detail_preview(
+            task.status,
+            detail.result.as_deref(),
+            detail.progress.as_deref(),
+        );
+        let facts = [
+            Some(("Status", task.status.label().to_owned())),
+            elapsed_label(task, chrono::Utc::now()).map(|elapsed| ("Time", elapsed)),
+            Some(("Model", task_detail(task))).filter(|(_, text)| !text.is_empty()),
+            Some(("Origin", origin.to_owned())),
+        ];
+        let section = |label: &'static str, text: String| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(tokens.muted_foreground)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("task-detail-{label}")))
+                        .test_support()
+                        .p_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(tokens.border)
+                        .bg(tokens.muted.opacity(0.4))
+                        .text_xs()
+                        .line_height(px(18.))
+                        .child(text),
+                )
+        };
+        let body = div()
+            .id("task-detail")
+            .test_support()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_none().size(px(8.)).rounded_full().bg(color))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(task.title.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .children(facts.into_iter().flatten().map(|(label, value)| {
+                        div()
+                            .flex()
+                            .gap_2()
+                            .text_xs()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .w(px(52.))
+                                    .text_color(tokens.muted_foreground)
+                                    .child(label),
+                            )
+                            .child(div().flex_1().min_w_0().child(value))
+                    })),
+            )
+            .children(preview.map(|preview| {
+                div()
+                    .id("task-detail-preview")
+                    .test_support()
+                    .text_xs()
+                    .text_color(tokens.muted_foreground)
+                    .child(preview)
+            }))
+            .when(!detail.prompt.trim().is_empty(), |d| {
+                d.child(section("Prompt", detail.prompt.trim().to_owned()))
+            })
+            .children(
+                detail
+                    .progress
+                    .filter(|text| !text.trim().is_empty())
+                    .map(|text| section("Progress", text.trim().to_owned())),
+            )
+            .children(
+                detail
+                    .result
+                    .filter(|text| !text.trim().is_empty())
+                    .map(|text| section("Result", text.trim().to_owned())),
+            );
+        (Some(toolbar), body.into_any_element())
     }
 }

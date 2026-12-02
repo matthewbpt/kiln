@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
-use t3_client::environment::{EnvironmentClient, ThreadSubscription};
+use t3_client::environment::{EnvironmentClient, LinkedThreadSubscription, ThreadSubscription};
 use t3_client::pairing::{ClientIdentity, PairingTarget};
 use t3_client::registry::EnvironmentRegistry;
 use t3_client::shell::ShellState;
@@ -244,7 +244,21 @@ struct ActiveThread {
     thread_id: ThreadId,
     task: JoinHandle<()>,
     /// Dropping the last handle interrupts the server stream.
-    _subscription: ThreadSubscription,
+    subscription: ActiveSubscription,
+}
+
+enum ActiveSubscription {
+    Thread(#[allow(dead_code)] ThreadSubscription),
+    /// A thread read through the environment that holds the link to its own.
+    Linked(LinkedThreadSubscription),
+}
+
+/// A thread of a linked environment the UI asked to read: where, and through which environment.
+#[derive(Clone)]
+struct LinkedTarget {
+    via: EnvironmentId,
+    environment_id: String,
+    thread_id: ThreadId,
 }
 
 impl Drop for Shared {
@@ -268,6 +282,8 @@ struct Shared {
     identity: ClientIdentity,
     hub: Mutex<Hub>,
     selection: Mutex<Selection>,
+    /// The stand-in threads the UI shows reads of linked threads under.
+    linked_targets: Mutex<HashMap<ThreadId, LinkedTarget>>,
     watchers: Mutex<HashMap<String, JoinHandle<()>>>,
     /// The app's own server, when there is one.
     host: std::sync::OnceLock<Arc<crate::host::ServerControl>>,
@@ -302,6 +318,27 @@ impl Shared {
             return;
         }
         selection.active = None;
+        let linked = self.linked_targets.lock().unwrap().get(&wanted).cloned();
+        if let Some(target) = linked {
+            let Some(client) = self.registry.get(target.via.as_str()) else {
+                return;
+            };
+            let subscription = client.subscribe_linked_thread(
+                &target.environment_id,
+                &wire_ids::ThreadId::new(target.thread_id.as_str()),
+            );
+            let task = self.handle.spawn(mirror_linked(
+                self.clone(),
+                wanted.clone(),
+                subscription.clone(),
+            ));
+            selection.active = Some(ActiveThread {
+                thread_id: wanted,
+                task,
+                subscription: ActiveSubscription::Linked(subscription),
+            });
+            return;
+        }
         let Some(client) = self.environment_of(&wanted) else {
             return;
         };
@@ -323,8 +360,18 @@ impl Shared {
         selection.active = Some(ActiveThread {
             thread_id: wanted,
             task,
-            _subscription: subscription,
+            subscription: ActiveSubscription::Thread(subscription),
         });
+    }
+
+    /// The read of a linked thread the UI has on screen.
+    fn active_linked(&self, id: &ThreadId) -> Option<LinkedThreadSubscription> {
+        let selection = self.selection.lock().unwrap();
+        let active = selection.active.as_ref().filter(|a| &a.thread_id == id)?;
+        match &active.subscription {
+            ActiveSubscription::Linked(subscription) => Some(subscription.clone()),
+            ActiveSubscription::Thread(_) => None,
+        }
     }
 
     /// Starts (or stops) a watcher per registered environment.
@@ -551,6 +598,39 @@ async fn mirror_thread(shared: Arc<Shared>, thread_id: ThreadId, subscription: T
     }
 }
 
+/// Keeps the UI's stand-in for a linked environment's thread current: its transcript, and how
+/// the read is going.
+async fn mirror_linked(
+    shared: Arc<Shared>,
+    thread_id: ThreadId,
+    subscription: LinkedThreadSubscription,
+) {
+    let state = subscription.state().clone();
+    let mut changes = state.subscribe();
+    let mut prev: Option<Vec<TranscriptItem>> = None;
+    let mut told: Option<crate::model::LinkedRead> = None;
+    loop {
+        let read = map::linked_read(&state.read());
+        if told.as_ref() != Some(&read) {
+            told = Some(read.clone());
+            shared.broadcast(Update::LinkedRead {
+                thread_id: thread_id.clone(),
+                read,
+            });
+        }
+        let next = state.read().projection.as_ref().map(map::transcript);
+        if let Some(next) = next {
+            for update in transcript_updates(&thread_id, prev.as_deref(), &next) {
+                shared.broadcast(update);
+            }
+            prev = Some(next);
+        }
+        if !changes.changed().await {
+            break;
+        }
+    }
+}
+
 pub struct ClientBackend {
     shared: Arc<Shared>,
     /// Commands run one after another, so a new thread's `thread.create` always reaches the
@@ -573,6 +653,7 @@ impl ClientBackend {
             identity: ClientIdentity::default(),
             hub: Mutex::default(),
             selection: Mutex::default(),
+            linked_targets: Mutex::default(),
             watchers: Mutex::default(),
             host: std::sync::OnceLock::new(),
             network_task: Mutex::new(None),
@@ -1301,7 +1382,10 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::RevokePairingLink { .. }
         | Command::RevokeOtherDevices
         | Command::LinkEnvironment { .. }
-        | Command::UnlinkEnvironment { .. } => return,
+        | Command::UnlinkEnvironment { .. }
+        | Command::OpenLinkedThread { .. }
+        | Command::RetryLinkedThread { .. }
+        | Command::LoadEarlierLinked { .. } => return,
     };
     let Some(client) = shared.environment_of(&thread_id) else {
         shared.report_failure(&thread_id, "Could not send", "environment unavailable");
@@ -1387,6 +1471,33 @@ impl Backend for ClientBackend {
                 label,
             } => self.rename_environment(&environment_id, label),
             Command::RefreshLinks => self.refresh_links(),
+            Command::OpenLinkedThread {
+                id,
+                via,
+                environment_id,
+                thread_id,
+            } => {
+                self.shared.linked_targets.lock().unwrap().insert(
+                    id,
+                    LinkedTarget {
+                        via,
+                        environment_id,
+                        thread_id,
+                    },
+                );
+                self.shared.ensure_subscription();
+            }
+            Command::RetryLinkedThread { id } => {
+                if let Some(subscription) = self.shared.active_linked(&id) {
+                    subscription.retry();
+                }
+            }
+            Command::LoadEarlierLinked { id } => {
+                if let Some(subscription) = self.shared.active_linked(&id) {
+                    let _runtime = self.shared.handle.enter();
+                    subscription.load_earlier();
+                }
+            }
             command @ (Command::RefreshNetworkAccess
             | Command::SetRemoteAccess { .. }
             | Command::CreatePairingLink { .. }
