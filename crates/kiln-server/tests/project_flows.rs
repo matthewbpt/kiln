@@ -78,7 +78,7 @@ async fn create_new_scaffolds_a_repository_like_a_real_server() {
     let readme = std::fs::read_to_string(format!("{root}/README.md")).unwrap();
     assert_eq!(
         readme,
-        "<img src=\"assets/icon.svg\" width=\"64\" height=\"64\" alt=\"\">\n\n# My Cool Project\n\nCreated in [T3 Code](https://t3.codes).\n"
+        "<img src=\"assets/icon.svg\" width=\"64\" height=\"64\" alt=\"\">\n\n# My Cool Project\n\nCreated in Kiln.\n"
     );
     let icon = std::fs::read_to_string(format!("{root}/assets/icon.svg")).unwrap();
     assert!(icon.contains("fill=\"#ea580c\"") && icon.contains(">MC</text>"));
