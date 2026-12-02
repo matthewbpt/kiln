@@ -13,6 +13,7 @@ mod log;
 mod outbox;
 mod projection;
 mod resume;
+mod scheduled_tasks;
 mod schema;
 mod shell;
 
@@ -28,5 +29,8 @@ pub use outbox::{
 pub use resume::{
     PruneReport, SHELL_REPLAY_MAX_BYTES, SHELL_REPLAY_MAX_EVENTS, ShellResume,
     THREAD_REPLAY_MAX_BYTES, THREAD_REPLAY_MAX_EVENTS, ThreadResume,
+};
+pub use scheduled_tasks::{
+    RunCompletion, SaveScheduledTask, StoredScheduledTask, WebhookWrite,
 };
 pub use shell::SHELL_SCHEMA_VERSION;

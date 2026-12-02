@@ -112,6 +112,7 @@ impl OrchestratorApi {
                     text,
                     context: None,
                     attachments: Vec::new(),
+                    scheduled_task_id: None,
                 }),
                 link_origin: caller.link_origin(),
                 delegated_from: None,

@@ -8,6 +8,7 @@ pub mod orchestration;
 pub mod peer;
 pub mod project;
 pub mod rpc;
+pub mod scheduled_task;
 pub mod serde_util;
 pub mod server_config;
 pub mod terminal;
