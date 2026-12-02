@@ -165,3 +165,80 @@ async fn the_account_allowance_a_probe_reads_is_served_as_usage_limits() {
     );
     assert!(ws_schema_validator("ServerConfigStreamEvent").is_valid(&snapshot));
 }
+
+#[tokio::test]
+async fn probed_models_push_provider_statuses_to_subscribers() {
+    use async_trait::async_trait;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use t3_providers::models::ProviderModel;
+    use t3_providers::provider::{ProviderAdapter, ProviderInstance};
+    use t3_server::{App, ServerOptions};
+    use tokio::sync::Notify;
+
+    struct DelayedProbeInstance {
+        fake: Arc<dyn ProviderInstance>,
+        gate: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl ProviderInstance for DelayedProbeInstance {
+        fn id(&self) -> &str {
+            self.fake.id()
+        }
+        fn adapter(&self) -> Arc<dyn ProviderAdapter> {
+            self.fake.adapter()
+        }
+        async fn list_models(&self, _cwd: PathBuf) -> t3_providers::Result<Vec<ProviderModel>> {
+            self.gate.notified().await;
+            Ok(FakeProvider::models())
+        }
+    }
+
+    let fake = FakeProvider::new();
+    let gate = Arc::new(Notify::new());
+    let home = tempfile::tempdir().unwrap();
+    let mut opts: ServerOptions = support::options(home.path());
+    opts.providers = t3_server::providers::ProviderSetup::Explicit(vec![
+        t3_server::providers::ProviderInstanceSpec {
+            instance_id: "antigravity".into(),
+            driver: "antigravity".into(),
+            display_name: "Antigravity".into(),
+            instance: Arc::new(DelayedProbeInstance {
+                fake: fake.instance("antigravity"),
+                gate: gate.clone(),
+            }),
+            models: Vec::new(),
+            version: None,
+        },
+    ]);
+    let app = App::open(opts).unwrap();
+    let registry = app.default_registry();
+    let server = app.serve(registry).await.unwrap();
+    let base = format!("http://{}", server.local_addr());
+    let harness = Harness {
+        home,
+        server,
+        base,
+        http: reqwest::Client::new(),
+    };
+
+    let mut rpc = harness.rpc().await;
+    let stream = rpc.subscribe("subscribeServerConfig", json!({})).await;
+    let snapshot = rpc.next(stream).await;
+    assert_eq!(
+        snapshot["config"]["providers"][0]["models"],
+        json!([]),
+        "initial snapshot starts empty before probe completes"
+    );
+
+    gate.notify_one();
+
+    let update = rpc.next(stream).await;
+    assert_eq!(update["type"], "providerStatuses");
+    assert_eq!(
+        update["payload"]["providers"][0]["models"][0]["slug"],
+        "fake-model"
+    );
+    assert!(ws_schema_validator("ServerConfigStreamEvent").is_valid(&update));
+}
