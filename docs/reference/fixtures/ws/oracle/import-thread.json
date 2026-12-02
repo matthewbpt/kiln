@@ -1,5 +1,5 @@
 {
-  "_about": "A thread of a real T3 0.1.13 server (one Haiku turn), read two ways: `fromFiles` is its data folder's projection tables (whole tool outputs); `overRpc` is orchestration.getThreadProjection (tool output left out, `outputOmitted`); `turnItem` is getTurnItem for an omitted one. Captured by crates/t3-server/tests/oracle_import.rs.",
+  "_about": "A thread of a real T3 0.1.13 server (one Haiku turn), read two ways: `fromFiles` is its data folder's projection tables (whole tool outputs); `overRpc` is orchestration.getThreadProjection (tool output left out, `outputOmitted`); `turnItem` is getTurnItem for an omitted one. Captured by crates/kiln-server/tests/oracle_import.rs.",
   "project": {
     "id": "project-1",
     "title": "Real",

@@ -156,7 +156,7 @@ A thread with no explicit link does not settle off a PR another thread links exp
 `pull-requests`, on by default; link/unlink/watch are `writesThreads`, list is `reads`), plus
 `pull_request_read|list|create|update|respond|review|merge`, `write_pull_request_guides`,
 `read_pull_request_guide`, `ci_logs`, `ci_rerun`. Real `tools/list` definitions are in
-`crates/t3-mcp/src/definitions.json`.
+`crates/kiln-mcp/src/definitions.json`.
 
 - Target = `url`, or `repository` + `number` (+ `host`, default the project's host). A URL that is
   not a PR → `PullRequestUrlInvalidError`; neither → `PullRequestTargetIncompleteError`.

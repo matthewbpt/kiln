@@ -1,6 +1,6 @@
 # T3 Code reference: the `/mcp` server, the orchestration tools, and peer links
 
-Research notes for `t3-rust`. They describe how upstream T3 Code (TypeScript, Effect 4) serves
+Research notes for Kiln. They describe how upstream T3 Code (TypeScript, Effect 4) serves
 its MCP endpoint, which tools it advertises, how delegation wakes a parent thread, and how two
 environments link to each other. The goal is wire compatibility with T3 environments and the T3
 apps.
@@ -45,7 +45,7 @@ apps.
     a workaround that answers `202` to notifications this revision does not define, such as the
     Go SDK's `notifications/roots/list_changed` (`McpHttpServer.ts:202-229`).
   - Peers talk to each other with `2025-06-18` only (`PeerMcpClient.ts:24-25`).
-  - **For t3-rust: implement `2025-06-18` stateful Streamable HTTP. That is enough for peers, and
+  - **For Kiln: implement `2025-06-18` stateful Streamable HTTP. That is enough for peers, and
     Claude and Codex accept it.**
 - **Browser `Origin`:** any request that carries an `Origin` header is refused with `403` before
   credentials are checked (`McpHttpServer.ts:421-422`).
@@ -182,7 +182,7 @@ Approvals and questions for *delegated children* do **not** use elicitation. The
 child thread: `hasPendingQuestion` and `pendingApproval` on the task result, answered with
 `t3_pending_request`.
 
-**t3-rust: elicitation can wait.** Return `"unavailable"` and do the push without asking, or
+**Kiln: elicitation can wait.** Return `"unavailable"` and do the push without asking, or
 refuse it.
 
 ### 1.5 Discovery filtering (`EnabledWhen`)
@@ -457,7 +457,7 @@ Description: "Ask the user to link another machine, in a card… Returns `pendin
 ### 2.2a `t3_background_wait`, `send_to_user`, `request_secret` (DOG1)
 
 Definitions captured from a patched oracle (`tools/list` hides them from outside clients), in
-`crates/t3-mcp/src/definitions.json` in upstream's order (`t3_background_wait`, `request_secret`
+`crates/kiln-mcp/src/definitions.json` in upstream's order (`t3_background_wait`, `request_secret`
 after `task_cancel`; `send_to_user` last).
 
 - `t3_background_wait {taskIds (1-20), waiting?}` → `{matched, unmatched}`; shown only to a thread
@@ -924,7 +924,7 @@ lets an adapter know that a wake is coming, so it does not end the session early
 
 ### 5.1 MCP server crate
 
-**Decision (MCP1): hand-rolled, not `rmcp`.** `crates/t3-mcp` implements the JSON-RPC subset
+**Decision (MCP1): hand-rolled, not `rmcp`.** `crates/kiln-mcp` implements the JSON-RPC subset
 itself (about 450 lines in `server.rs`). Every request needs its own headers, caller context and
 upstream's exact status codes and error bodies, which an SDK service would hide; the Effect
 `McpServer` behaviour is the contract. The rest of this section is the original (superseded)
@@ -971,7 +971,7 @@ id, retries once on `404`, and parses JSON or SSE `data:` lines.
 
 **MCP2 notes (delegation as built).**
 
-- Domain (`t3-domain::delegation`): `delegated_task.request` is decided against the *parent*
+- Domain (`kiln-domain::delegation`): `delegated_task.request` is decided against the *parent*
   (pass the target provider's `Caps`); it emits the child thread, the parent's node, subagent row
   and turn item, and the child's first run in one plan. The server then calls `child_settled`
   after each commit on a delegated child (queues the wake, 16 KB inline), `wake_settled` after a
@@ -979,13 +979,13 @@ id, retries once on `404`, and parses JSON or SSE `data:` lines.
   `completion-delivery.acknowledge|dispose` / `wake-policy` on the parent. `task_cancel` = dispose
   + `thread.stop` on the child (+ cancel its queued runs). Not modelled: follow-ups to a finished
   child, context transfers, worktree isolation (`defer_start`), remote tasks.
-- `T3Api` (`t3-mcp`): the wait loop lives in the tool layer (`delegate.rs`), so an implementation
+- `T3Api` (`kiln-mcp`): the wait loop lives in the tool layer (`delegate.rs`), so an implementation
   only provides `delegate_task`, `task_status` (read + acknowledge), `task_wait`,
   `task_wake_always`, `task_cancel`.
 - Thread-only tools (`delegate_task`, `task_*`, `create_threads`, `t3_worktree_*`) are hidden from
   OAuth clients, so `tools/list` against a stock `t3 serve` omits them. `definitions.json` was
   captured from a copy of the app bundle patched to show every tool (recipe in
-  `crates/t3-mcp/tests/oracle.rs`); `t3_worktree_status`'s input schema is
+  `crates/kiln-mcp/tests/oracle.rs`); `t3_worktree_status`'s input schema is
   `{type:"object",additionalProperties:false}`.
 - Argument violations use Effect Schema's wording (`Missing key`, `Expected "a" | "b"`,
   `at ["x"][0]`), verified by the oracle test; optional fields add ` | null` to type errors.
@@ -1019,7 +1019,7 @@ id, retries once on `404`, and parses JSON or SSE `data:` lines.
      resolve, unlink with revoke, `recordExpiry`.
    - Descriptor capabilities `peerLinks`, `mcpModeLimitHeader`, `linkFence` and
      `linkThreadStream`. Upstream refuses to link to a peer that lacks `mcpModeLimitHeader` and
-     `linkFence`, so t3-rust must advertise them.
+     `linkFence`, so Kiln must advertise them.
    - `environmentId` routing in the dispatcher, with `fwd:` request-id scoping, and
      `t3_environment_links`, `t3_environment_unlink`.
    - Server side: peer-link sessions (`software_id == "t3code-peer-link"`), renew-on-use with
@@ -1050,7 +1050,7 @@ id, retries once on `404`, and parses JSON or SSE `data:` lines.
 
 **PEER1 notes (peer links as built).**
 
-- **Receiving.** `t3-server/src/oauth/` serves `/.well-known/oauth-*`, `/oauth/mcp/{register,authorize,
+- **Receiving.** `kiln-server/src/oauth/` serves `/.well-known/oauth-*`, `/oauth/mcp/{register,authorize,
   approval,decision,token,revoke}` and a minimal `/connect-agent` page. Literal replies were captured
   from `t3 serve` 0.1.13 and are asserted in `tests/oauth.rs`: token and revoke take **form** bodies
   (JSON gets `415 Unsupported content-type: application/json`), register/decision take JSON, redirects
@@ -1061,19 +1061,19 @@ id, retries once on `404`, and parses JSON or SSE `data:` lines.
   its own: the row does, and every use moves it back to 30 days when a day short (`T3-Link-Expires-At`).
   Such sessions are refused by the HTTP API and the WebSocket.
 - **Link codes.** A plain pairing code (standard scopes) links at any level its scopes cover. `POST
-  /api/auth/pairing-token {access, purpose:"peer-link"}` or `t3r-server environment link-code` mints a
+  /api/auth/pairing-token {access, purpose:"peer-link"}` or `kiln-server environment link-code` mints a
   code bound to one level (subject `mcp-approval:peer-link:<access>`); `{access}` alone mints an app
   approval code `AUTO-…`, which may never link. Real `t3 environment link` accepts our codes.
-- **Fencing.** `CallerContext.link_origin()` is the stamp for threads a link starts; `t3_mcp::fence`
+- **Fencing.** `CallerContext.link_origin()` is the stamp for threads a link starts; `kiln_mcp::fence`
   has `assert_same_link` / `assert_not_linked`. `OrchestratorApi` stamps `thread.create`, checks
   `thread_send`, and gives provider tokens the thread's `linkOrigin`. Any new tool that changes a
   thread or the environment must call these (or use `Access::WritesEnvironment`).
-- **Linking.** `t3-server/src/peer/`: `PeerLinks` (probe, register→decision→token, list, unlink with
+- **Linking.** `kiln-server/src/peer/`: `PeerLinks` (probe, register→decision→token, list, unlink with
   revoke, resolve), `LinkStore` (`peer-links.sqlite` + `secrets/peer-link-<hex>`, mode 0600),
-  `PeerMcpClient` (a `t3_mcp::PeerForwarder`), `PeerThreadRelay` (`peerLinks.subscribeThread`,
+  `PeerMcpClient` (a `kiln_mcp::PeerForwarder`), `PeerThreadRelay` (`peerLinks.subscribeThread`,
   `.threadHistoryPage`, `.threadItem`) and the `peerLinks.{list,names,link,unlink}` RPCs. Forwarding
-  rules live in `t3-mcp/src/forward.rs`. https peers work through
-  `reqwest`'s `rustls` feature (enabled on t3-server only); plain http is for loopback and tailnet hosts.
+  rules live in `kiln-mcp/src/forward.rs`. https peers work through
+  `reqwest`'s `rustls` feature (enabled on kiln-server only); plain http is for loopback and tailnet hosts.
 - **Review follow-ups not done:** `T3-Sender-Thread` is parsed into `ClientCaller.sender_thread` but the
   orchestrator does not yet credit the sending thread; `linkedEnvironmentsEnabled` is a
   `ServerOptions` flag (default on), not a persisted setting.
@@ -1085,20 +1085,20 @@ id, retries once on `404`, and parses JSON or SSE `data:` lines.
 
 **PEER2 notes (remote delegation, pairing, app).**
 
-- **Remote `delegate_task`.** `t3_mcp::delegate::check_remote_target` applies the forwarding
+- **Remote `delegate_task`.** `kiln_mcp::delegate::check_remote_target` applies the forwarding
   rules (links on, `assert_not_linked`, no `isolation:"worktree"`); the server does the rest in
-  `t3-server/src/peer/remote_delegation.rs` (`RemoteDelegation`). It picks instance/model (inherit,
+  `kiln-server/src/peer/remote_delegation.rs` (`RemoteDelegation`). It picks instance/model (inherit,
   or `target.driverKind` via the peer's `orchestrator_capabilities`), the project (named, the
   parent's own id there, or the peer's only project; **no repository-identity matching**), then
   forwards `t3_thread_launch` with `delegatedFrom` and `clientRequestId: delegate:<thread>:<key>`.
   Inherited provider options travel only between full-access ends. It records the task with
-  `t3_domain::remote_request` (`delegated_task.remote.request`, driver `remote`, `childThreadId`
+  `kiln_domain::remote_request` (`delegated_task.remote.request`, driver `remote`, `childThreadId`
   null, `remoteChild {environmentId, threadId, label, title, runId}`), and starts a follower.
 - **Follower.** One tokio task per open task: loops forwarded `t3_thread_wait {timeoutMs: 45000,
   untilDelegatedWorkSettled: true}`, backing off 2 s → 5 min while the peer is unreachable. A
   terminal run's answer is the last `assistant_message` of that run (`t3_thread_read`, newest page
   first, then earlier ones; a failed run prefers its `error` item from the activity view). It ends
-  the task with `t3_domain::remote_complete`, which shares `record_result` with `child_settled`, so
+  the task with `kiln_domain::remote_complete`, which shares `record_result` with `child_settled`, so
   the wake is exactly a local child's. Final refusals (`capability_denied`, `thread_not_found`,
   `run_not_found`, unknown link) fail the task. All state is the stored `Subagent`: `Store::
   open_remote_tasks` + `RemoteDelegation::resume` follow open tasks again after a restart; followers
@@ -1122,20 +1122,20 @@ id, retries once on `404`, and parses JSON or SSE `data:` lines.
   link and answer `credential` or `unsupported {link_access|version|refused|unreachable}`. The
   descriptor advertises `linkClientPairing` and `linkPairingForLink`. Missing: the managed-policy
   `maxRuntimeMode` check (we have no managed policy) and the client's own name (fixed "T3 Code client").
-- **App.** Settings → "Linked environments" (`crates/t3-app/src/ui/settings.rs`): rows with status
+- **App.** Settings → "Linked environments" (`crates/kiln-app/src/ui/settings.rs`): rows with status
   dot, access, last error and Unlink; a form (link URL or host, code, access level) → `peerLinks.link`.
   View-model in `model/links.rs`; backend maps to `peerLinks.list/link/unlink` on the embedded server.
   **Not built:** opening relayed linked threads (read-only) from the sidebar: there is no list of a
   peer's threads to show, and the natural entry (a remote task card) needs the transcript to render
-  `remoteChild` tasks and a `peerLinks.subscribeThread` consumer in `t3-client`.
-- **Tests.** `t3-domain/tests/remote_delegation.rs`; `t3-server/tests/remote_delegation.rs` (two
+  `remoteChild` tasks and a `peerLinks.subscribeThread` consumer in `kiln-client`.
+- **Tests.** `kiln-domain/tests/remote_delegation.rs`; `kiln-server/tests/remote_delegation.rs` (two
   in-process servers: wake with result, wait mode, cancel, restart, refusals, link-origin
   inheritance, output schemas); `peers.rs` (history route, pairing); `oracle_peers.rs` (ignored):
   our agent delegates to a real `t3 serve` (`T3_ORACLE_RUN_AGENT=1` also runs a real one-word task
   on `claude-haiku-5-5` and checks our task completes with its reply).
-- **Cross-machine smoke** (macOS ↔ `matthew-yoga`, tailnet): `t3r-server` built on Linux from the
-  branch; `t3r-server --home H serve --host <tailnet-ip> --port 3795` there, `environment link-code
-  --access auto --base-url http://<tailnet-ip>:3795` printed a code, `t3r-server environment link
+- **Cross-machine smoke** (macOS ↔ `matthew-yoga`, tailnet): `kiln-server` built on Linux from the
+  branch; `kiln-server --home H serve --host <tailnet-ip> --port 3795` there, `environment link-code
+  --access auto --base-url http://<tailnet-ip>:3795` printed a code, `kiln-server environment link
   http://<tailnet-ip>:3795 --pairing-code <code> --access auto` on the Mac linked, `environment list`
   showed `Reachable`, and the link token got `403 not_a_full_access_link` from the pairing route and
   `404 thread_not_found` from the history route across the network. No agent CLI was installed, so

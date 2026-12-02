@@ -1,0 +1,4554 @@
+//! GPUI interaction tests: real views in a headless window, driven through
+//! gpui-kit's test support (hit-tested clicks, keystrokes, text input).
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use chrono::Utc;
+use gpui_kit::test::TestWindowExt;
+use gpui_kit::{
+    AppContext as _, Bounds, Entity, Point, TestAppContext, WindowBounds, WindowHandle,
+    WindowOptions, base::Root, px, size,
+};
+use kiln_app::backend::Backend;
+use kiln_app::demo::demo_snapshot;
+use kiln_app::model::{Command, ThreadId, Update};
+use kiln_app::ui::Workspace;
+
+/// Hands out the demo snapshot and records every command and selection.
+#[derive(Default)]
+struct RecordingBackend {
+    commands: Rc<RefCell<Vec<Command>>>,
+    selections: Rc<RefCell<Vec<Option<ThreadId>>>>,
+    /// Kept so tests can push updates after the snapshot.
+    updates: Rc<RefCell<Option<async_channel::Sender<Update>>>>,
+}
+
+thread_local! {
+    /// The `thread.visit`s a test's backend was asked for. They are bookkeeping that every
+    /// click on a thread causes, so they stay out of the command list tests compare.
+    static VISITS: RefCell<Vec<Command>> = const { RefCell::new(Vec::new()) };
+    /// The git status reads: every thread that is opened or finishes an action causes one.
+    static GIT_READS: RefCell<Vec<Command>> = const { RefCell::new(Vec::new()) };
+    /// The linked-issue reads the demo's threads cause when they load.
+    static ISSUE_READS: RefCell<Vec<Command>> = const { RefCell::new(Vec::new()) };
+    /// The message searches the palette asks for as the user types.
+    static SEARCHES: RefCell<Vec<Command>> = const { RefCell::new(Vec::new()) };
+}
+
+impl Backend for RecordingBackend {
+    fn subscribe(&self) -> async_channel::Receiver<Update> {
+        let (tx, rx) = async_channel::unbounded();
+        tx.try_send(Update::Snapshot(demo_snapshot(Utc::now())))
+            .unwrap();
+        *self.updates.borrow_mut() = Some(tx);
+        rx
+    }
+
+    fn select_thread(&self, thread: Option<ThreadId>) {
+        self.selections.borrow_mut().push(thread);
+    }
+
+    fn execute(&self, command: Command) {
+        if matches!(command, Command::VisitThread { .. }) {
+            VISITS.with(|v| v.borrow_mut().push(command));
+        } else if matches!(command, Command::LoadGitStatus { .. }) {
+            GIT_READS.with(|v| v.borrow_mut().push(command));
+        } else if matches!(command, Command::LoadIssue { .. }) {
+            ISSUE_READS.with(|v| v.borrow_mut().push(command));
+        } else if matches!(command, Command::SearchThreads { .. }) {
+            SEARCHES.with(|v| v.borrow_mut().push(command));
+        } else {
+            self.commands.borrow_mut().push(command);
+        }
+    }
+}
+
+type Selections = Rc<RefCell<Vec<Option<ThreadId>>>>;
+type Pushed = Rc<RefCell<Option<async_channel::Sender<Update>>>>;
+
+fn open(
+    cx: &mut TestAppContext,
+) -> (
+    WindowHandle<Root>,
+    Entity<Workspace>,
+    Rc<RefCell<Vec<Command>>>,
+) {
+    let (window, workspace, commands, _, _) = open_with_hooks(cx);
+    (window, workspace, commands)
+}
+
+type Hooked = (
+    WindowHandle<Root>,
+    Entity<Workspace>,
+    Rc<RefCell<Vec<Command>>>,
+    Selections,
+    Pushed,
+);
+
+fn open_with_hooks(cx: &mut TestAppContext) -> Hooked {
+    open_sized(cx, size(px(1200.), px(800.)))
+}
+
+/// A window of `window_size`: tall ones show a whole scrolling card without scrolling it.
+fn open_sized(cx: &mut TestAppContext, window_size: gpui_kit::Size<gpui_kit::Pixels>) -> Hooked {
+    cx.update(kiln_app::init);
+    let backend = RecordingBackend::default();
+    let commands = backend.commands.clone();
+    let selections = backend.selections.clone();
+    let pushed = backend.updates.clone();
+    let backend: Rc<dyn Backend> = Rc::new(backend);
+    let (window, workspace) = cx.update(|cx| {
+        let (window, workspace) = gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Point::default(),
+                    size: window_size,
+                })),
+                ..Default::default()
+            },
+            cx,
+            |window, cx| cx.new(|cx| Workspace::new(backend, window, cx)),
+        )
+        .unwrap();
+        (window.downcast::<Root>().unwrap(), workspace)
+    });
+    (window, workspace, commands, selections, pushed)
+}
+
+#[gpui_kit::test]
+fn clicking_a_thread_selects_it(cx: &mut TestAppContext) {
+    let (window, workspace, _) = open(cx);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        // The first thread is selected on load.
+        assert_eq!(
+            workspace.read(cx).state().selected(),
+            Some(&ThreadId::new("t-sidebar"))
+        );
+        window.click("thread-t-relay", cx);
+        assert_eq!(
+            workspace.read(cx).state().selected(),
+            Some(&ThreadId::new("t-relay"))
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn typing_and_enter_in_the_composer_sends(cx: &mut TestAppContext) {
+    let (window, workspace, commands) = open(cx);
+    // Input events reach subscribers when an update's effects flush, so each
+    // step is its own window update.
+    let step = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+        cx.update_window(window.into(), |_, window, cx| f(window, cx))
+            .unwrap();
+    };
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        window.click("thread-t-relay", cx);
+        workspace
+            .read(cx)
+            .composer_focus_handle(cx)
+            .focus(window, cx);
+        window.input("hello", cx);
+    });
+    // Shift+Enter is a newline, not a send.
+    step(cx, &|window, cx| window.press("shift-enter", cx));
+    assert!(commands.borrow().is_empty(), "{:?}", commands.borrow());
+    step(cx, &|window, cx| window.input("world", cx));
+    step(cx, &|window, cx| window.press("enter", cx));
+
+    let sent = commands.borrow().clone();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    let Command::SendMessage {
+        thread_id, text, ..
+    } = &sent[0]
+    else {
+        panic!("expected SendMessage, got {sent:?}");
+    };
+    assert_eq!(thread_id, &ThreadId::new("t-relay"));
+    assert_eq!(text, "hello\nworld");
+    cx.update(|cx| {
+        assert_eq!(workspace.read(cx).state().draft(), "");
+        assert!(workspace.read(cx).composer_value(cx).is_empty());
+    });
+}
+
+#[gpui_kit::test]
+fn the_backend_is_told_which_thread_is_selected(cx: &mut TestAppContext) {
+    let (window, _workspace, _, selections, _) = open_with_hooks(cx);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("thread-t-relay", cx);
+    })
+    .unwrap();
+    // The first thread is selected on load, then the clicked one replaces it; each change is
+    // reported exactly once so the backend can drop the old subscription.
+    assert_eq!(
+        selections.borrow().clone(),
+        vec![
+            Some(ThreadId::new("t-sidebar")),
+            Some(ThreadId::new("t-relay"))
+        ]
+    );
+}
+
+#[gpui_kit::test]
+fn the_add_environment_dialog_sends_a_command_and_closes_on_success(cx: &mut TestAppContext) {
+    let (window, workspace, commands, _, pushed) = open_with_hooks(cx);
+    let step = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+        cx.update_window(window.into(), |_, window, cx| f(window, cx))
+            .unwrap();
+    };
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        window.click("add-environment-button", cx);
+        window.render_frame(cx);
+        window.input("192.168.1.5:3773", cx);
+    });
+    step(cx, &|window, cx| window.press("enter", cx));
+    assert_eq!(
+        commands.borrow().clone(),
+        vec![Command::AddEnvironment {
+            target: "192.168.1.5:3773".into(),
+            code: None
+        }]
+    );
+
+    // A failure keeps the dialog open; success closes it.
+    let tx = pushed.borrow().clone().unwrap();
+    tx.try_send(Update::AddEnvironmentFinished {
+        error: Some("could not reach the server".into()),
+    })
+    .unwrap();
+    cx.run_until_parked();
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("add-environment").is_some(),
+            "dialog stays open"
+        );
+    });
+    tx.try_send(Update::AddEnvironmentFinished { error: None })
+        .unwrap();
+    cx.run_until_parked();
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("add-environment").is_none(),
+            "dialog closed"
+        );
+    });
+    let _ = workspace;
+}
+
+/// Real PTY output arrives from another thread: poll the executor until `done` or give up.
+fn wait_until(cx: &mut TestAppContext, mut done: impl FnMut(&mut TestAppContext) -> bool) -> bool {
+    for _ in 0..200 {
+        cx.run_until_parked();
+        if done(cx) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    false
+}
+
+fn screen(cx: &mut TestAppContext, workspace: &Entity<Workspace>) -> String {
+    cx.update(|cx| {
+        let pane = workspace.read(cx).active_terminal();
+        pane.map(|p| p.update(cx, |p, _| p.screen_text()))
+            .unwrap_or_default()
+    })
+}
+
+#[gpui_kit::test]
+fn the_terminal_drawer_toggles_runs_a_shell_and_takes_typed_input(cx: &mut TestAppContext) {
+    // The PTY reader is a real thread.
+    cx.executor().allow_parking();
+    let (window, workspace, _) = open(cx);
+    let step = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+        cx.update_window(window.into(), |_, window, cx| f(window, cx))
+            .unwrap();
+    };
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        workspace.update(cx, |ws, _| {
+            ws.set_terminal_command("sh", vec!["-c".into(), "echo ready; exec cat".into()]);
+        });
+        assert!(!workspace.read(cx).terminal_open());
+        window.press("secondary-j", cx);
+        assert!(workspace.read(cx).terminal_open());
+        assert_eq!(workspace.read(cx).terminal_count(), 1);
+        window.render_frame(cx);
+    });
+    assert!(
+        wait_until(cx, |cx| screen(cx, &workspace).contains("ready")),
+        "shell output reaches the grid: {:?}",
+        screen(cx, &workspace)
+    );
+
+    // Typed text goes to the shell (the pty echoes it back).
+    step(cx, &|window, cx| window.input("abc", cx));
+    assert!(
+        wait_until(cx, |cx| screen(cx, &workspace).contains("abc")),
+        "{:?}",
+        screen(cx, &workspace)
+    );
+
+    // Toggling again hides the drawer but keeps the terminal alive.
+    step(cx, &|window, cx| window.press("secondary-j", cx));
+    assert!(!workspace.read_with(cx, |ws, _| ws.terminal_open()));
+    assert_eq!(workspace.read_with(cx, |ws, _| ws.terminal_count()), 1);
+    step(cx, &|window, cx| window.press("secondary-j", cx));
+    assert!(workspace.read_with(cx, |ws, _| ws.terminal_open()));
+    assert_eq!(workspace.read_with(cx, |ws, _| ws.terminal_count()), 1);
+    assert!(screen(cx, &workspace).contains("abc"));
+}
+
+/// Tab is a shell key (completion), not window focus navigation: with the terminal focused it
+/// reaches the PTY as `\t` (⇧Tab as `ESC [ Z`) and focus stays in the terminal. The same goes for
+/// the other keys an app-level binding could swallow (Escape, ctrl/alt chords).
+#[gpui_kit::test]
+fn tab_and_shift_tab_reach_the_shell_and_keep_focus_in_the_terminal(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (window, workspace, _) = open(cx);
+    let step = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+        cx.update_window(window.into(), |_, window, cx| f(window, cx))
+            .unwrap();
+    };
+    // A raw tty; the shell prints the hex of every byte it receives, one `got:` line per byte.
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        workspace.update(cx, |ws, _| {
+            ws.set_terminal_command(
+                "sh",
+                vec![
+                    "-c".into(),
+                    "stty raw -echo; echo ready; \
+                     while true; do echo got:$(dd bs=1 count=1 2>/dev/null | od -An -tx1); done"
+                        .into(),
+                ],
+            );
+        });
+        window.press("secondary-j", cx);
+        window.render_frame(cx);
+    });
+    assert!(
+        wait_until(cx, |cx| screen(cx, &workspace).contains("ready")),
+        "{:?}",
+        screen(cx, &workspace)
+    );
+    let focused = |cx: &mut TestAppContext| {
+        cx.update_window(window.into(), |_, window, cx| {
+            let pane = workspace.read(cx).active_terminal().unwrap();
+            pane.read(cx).focus_handle().is_focused(window)
+        })
+        .unwrap()
+    };
+    step(cx, &|window, cx| {
+        let pane = workspace.read(cx).active_terminal().unwrap();
+        let handle = pane.read(cx).focus_handle().clone();
+        handle.focus(window, cx);
+        window.render_frame(cx);
+    });
+    assert!(focused(cx), "the terminal starts focused");
+
+    let mut expected: Vec<&str> = Vec::new();
+    for (key, bytes) in [
+        ("tab", &["09"][..]),
+        ("shift-tab", &["1b", "5b", "5a"]),
+        ("ctrl-r", &["12"]),
+        ("ctrl-l", &["0c"]),
+        ("alt-b", &["1b", "62"]),
+        ("escape", &["1b"]),
+    ] {
+        step(cx, &|window, cx| {
+            window.press(key, cx);
+            window.render_frame(cx);
+        });
+        expected.extend(bytes.iter().copied());
+        let got = |cx: &mut TestAppContext| -> Vec<String> {
+            screen(cx, &workspace)
+                .lines()
+                .filter_map(|l| l.split_once("got:").map(|(_, b)| b.trim().to_string()))
+                .collect()
+        };
+        assert!(
+            wait_until(cx, |cx| got(cx).len() >= expected.len()),
+            "{key} should reach the shell as {bytes:?}: {:?}",
+            screen(cx, &workspace)
+        );
+        assert_eq!(got(cx), expected, "{key} bytes");
+        assert!(focused(cx), "{key} must leave focus in the terminal");
+    }
+}
+
+/// On Linux the app's shortcut modifier is Ctrl, the shell's too. While the terminal has focus
+/// every plain ctrl-<letter> the app binds must reach the PTY (ctrl-d is EOF, ctrl-w deletes a
+/// word, …), and the app shortcuts stay reachable as ctrl-shift-<letter>. The Linux table is
+/// bound on top of the host's here, so this runs on a Mac.
+#[gpui_kit::test]
+fn linux_terminal_gets_ctrl_chords_and_app_shortcuts_move_to_ctrl_shift(cx: &mut TestAppContext) {
+    use kiln_app::ui::Platform;
+    cx.executor().allow_parking();
+    let (window, workspace, _) = open(cx);
+    cx.update(|cx| kiln_app::ui::bind_keys_for(Platform::Linux, cx));
+    let step = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+        cx.update_window(window.into(), |_, window, cx| f(window, cx))
+            .unwrap();
+    };
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        workspace.update(cx, |ws, _| {
+            ws.set_terminal_command(
+                "sh",
+                vec![
+                    "-c".into(),
+                    "stty raw -echo; echo ready; \
+                     while true; do echo got:$(dd bs=1 count=1 2>/dev/null | od -An -tx1); done"
+                        .into(),
+                ],
+            );
+        });
+        window.press("secondary-j", cx);
+        window.render_frame(cx);
+    });
+    assert!(
+        wait_until(cx, |cx| screen(cx, &workspace).contains("ready")),
+        "{:?}",
+        screen(cx, &workspace)
+    );
+    let focus_terminal = |cx: &mut TestAppContext| {
+        step(cx, &|window, cx| {
+            let pane = workspace.read(cx).active_terminal().unwrap();
+            let handle = pane.read(cx).focus_handle().clone();
+            handle.focus(window, cx);
+            window.render_frame(cx);
+        });
+    };
+    focus_terminal(cx);
+    let got = |cx: &mut TestAppContext| -> Vec<String> {
+        screen(cx, &workspace)
+            .lines()
+            .filter_map(|l| l.split_once("got:").map(|(_, b)| b.trim().to_string()))
+            .collect()
+    };
+
+    let mut expected: Vec<&str> = Vec::new();
+    for (key, byte) in [
+        ("ctrl-d", "04"),
+        ("ctrl-w", "17"),
+        ("ctrl-k", "0b"),
+        ("ctrl-n", "0e"),
+        ("ctrl-f", "06"),
+        ("ctrl-j", "0a"),
+        ("ctrl-q", "11"),
+    ] {
+        step(cx, &|window, cx| {
+            window.press(key, cx);
+            window.render_frame(cx);
+        });
+        expected.push(byte);
+        assert!(
+            wait_until(cx, |cx| got(cx).len() >= expected.len()),
+            "{key} should reach the shell as {byte}: {:?}",
+            screen(cx, &workspace)
+        );
+        assert_eq!(got(cx), expected, "{key} bytes");
+        // …and the app did not act on it.
+        assert!(workspace.read_with(cx, |ws, _| ws.terminal_open()), "{key}");
+        assert!(!workspace.read_with(cx, |ws, _| ws.palette_open()), "{key}");
+        assert!(
+            !workspace.read_with(cx, |ws, _| ws.right_panel_open()),
+            "{key}"
+        );
+    }
+
+    // The app shortcuts, as ctrl-shift-<letter>, run the app action and send nothing to the shell.
+    focus_terminal(cx);
+    step(cx, &|window, cx| window.press("ctrl-shift-d", cx));
+    assert!(workspace.read_with(cx, |ws, _| ws.right_panel_open()));
+    step(cx, &|window, cx| window.press("ctrl-shift-d", cx));
+    assert!(!workspace.read_with(cx, |ws, _| ws.right_panel_open()));
+    focus_terminal(cx);
+    step(cx, &|window, cx| window.press("ctrl-shift-k", cx));
+    assert!(workspace.read_with(cx, |ws, _| ws.palette_open()));
+    step(cx, &|window, cx| window.press("escape", cx));
+    assert!(!workspace.read_with(cx, |ws, _| ws.palette_open()));
+    focus_terminal(cx);
+    // A marker byte: anything the shortcuts leaked to the PTY would show up before it.
+    step(cx, &|window, cx| window.press("ctrl-r", cx));
+    expected.push("12");
+    assert!(
+        wait_until(cx, |cx| got(cx).len() >= expected.len()),
+        "{:?}",
+        screen(cx, &workspace)
+    );
+    assert_eq!(got(cx), expected, "ctrl-shift chords send nothing");
+    step(cx, &|window, cx| window.press("ctrl-shift-j", cx));
+    assert!(!workspace.read_with(cx, |ws, _| ws.terminal_open()));
+}
+
+/// The end-to-end case behind the bug report: a real interactive bash completes a command on Tab.
+#[gpui_kit::test]
+fn tab_completes_a_command_in_a_real_shell(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+    cx.executor().allow_parking();
+    let bin = tempfile::tempdir().unwrap();
+    let tool = bin.path().join("kilnzzqx-complete-me");
+    std::fs::write(&tool, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        bin.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let (window, workspace, _) = open(cx);
+    let step = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+        cx.update_window(window.into(), |_, window, cx| f(window, cx))
+            .unwrap();
+    };
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        workspace.update(cx, |ws, _| {
+            ws.set_terminal_command(
+                "env",
+                vec![
+                    format!("PATH={path}"),
+                    "PS1=$ ".into(),
+                    "bash".into(),
+                    "--norc".into(),
+                    "--noprofile".into(),
+                    "-i".into(),
+                ],
+            );
+        });
+        window.press("secondary-j", cx);
+        window.render_frame(cx);
+    });
+    assert!(
+        wait_until(cx, |cx| screen(cx, &workspace).contains("$")),
+        "the shell prompts: {:?}",
+        screen(cx, &workspace)
+    );
+    step(cx, &|window, cx| {
+        window.input("kilnzz", cx);
+        window.press("tab", cx);
+    });
+    assert!(
+        wait_until(cx, |cx| screen(cx, &workspace)
+            .contains("kilnzzqx-complete-me")),
+        "Tab completes the command name: {:?}",
+        screen(cx, &workspace)
+    );
+}
+
+#[gpui_kit::test]
+fn a_shell_that_exits_cleanly_closes_its_tab_and_the_drawer(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (window, workspace, _) = open(cx);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        workspace.update(cx, |ws, _| {
+            ws.set_terminal_command("sh", vec!["-c".into(), "exit 0".into()]);
+        });
+        window.press("secondary-j", cx);
+    })
+    .unwrap();
+    assert!(wait_until(cx, |cx| {
+        workspace.read_with(cx, |ws, _| ws.terminal_count() == 0)
+    }));
+    assert!(!workspace.read_with(cx, |ws, _| ws.terminal_open()));
+}
+
+#[gpui_kit::test]
+fn the_composer_shows_the_servers_model_options_and_toggling_one_changes_the_selection(
+    cx: &mut TestAppContext,
+) {
+    let (window, workspace, _) = open(cx);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        // t-sidebar runs claude-opus-5-5, which the demo server says has effort + fast mode.
+        assert!(window.try_find("option-effort").is_some());
+        assert!(window.try_find("option-fastMode").is_some());
+        window.click("option-fastMode", cx);
+        let model = workspace.read(cx).state().composer_model().unwrap();
+        assert_eq!(
+            model.options,
+            vec![(
+                "fastMode".to_owned(),
+                kiln_app::model::OptionValue::Flag(true)
+            )]
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn answering_a_question_card_sends_the_answers_and_removes_the_card(cx: &mut TestAppContext) {
+    let (window, _workspace, commands) = open(cx);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("thread-t-flaky", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("question-card").is_some());
+        window.click("q-strategy-opt-1", cx);
+        window.render_frame(cx);
+        window.click("q-extras-opt-0", cx);
+        window.click("q-extras-opt-1", cx);
+        window.render_frame(cx);
+        window.click("question-submit", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("question-card").is_none(), "answered");
+    })
+    .unwrap();
+    let sent = commands.borrow().clone();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    let Command::RespondToQuestion {
+        thread_id, answers, ..
+    } = &sent[0]
+    else {
+        panic!("{sent:?}")
+    };
+    assert_eq!(thread_id, &ThreadId::new("t-flaky"));
+    use kiln_app::model::question::Answer;
+    assert_eq!(
+        answers,
+        &vec![
+            ("strategy".to_owned(), Answer::Single("atomic".into())),
+            (
+                "extras".to_owned(),
+                Answer::Multi(vec!["Regression test".into(), "Changelog entry".into()])
+            ),
+        ]
+    );
+}
+
+#[gpui_kit::test]
+fn the_diff_panel_requests_the_diff_renders_it_and_collapses_files(cx: &mut TestAppContext) {
+    use kiln_app::model::diff::{DiffRequest, DiffScope, DiffState};
+    let (window, workspace, commands, _, pushed) = open_with_hooks(cx);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("right-panel").is_none());
+        window.press("secondary-d", cx);
+        assert!(workspace.read(cx).right_panel_open());
+    })
+    .unwrap();
+    assert_eq!(
+        commands.borrow().clone(),
+        vec![Command::LoadDiff {
+            thread_id: ThreadId::new("t-sidebar"),
+            scope: DiffScope::FullThread,
+            request: DiffRequest::Full { to: 0 },
+        }]
+    );
+
+    // The server answers: the panel shows the files; the turn count lets a turn be picked.
+    let tx = pushed.borrow().clone().unwrap();
+    tx.try_send(Update::DiffLoaded {
+        thread_id: ThreadId::new("t-sidebar"),
+        scope: DiffScope::FullThread,
+        result: Ok(kiln_app::demo::DEMO_DIFF.to_owned()),
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("right-panel").is_some());
+        let diffs = workspace.read(cx).state().diffs();
+        let Some(DiffState::Loaded(parsed)) = diffs.state(&ThreadId::new("t-sidebar")) else {
+            panic!("expected a loaded diff");
+        };
+        assert_eq!(parsed.files.len(), 3);
+        // Collapse everything from the header button.
+        window.click("diff-collapse-all", cx);
+        let diffs = workspace.read(cx).state().diffs();
+        assert!(diffs.is_collapsed(
+            &ThreadId::new("t-sidebar"),
+            "crates/kiln-app/src/ui/sidebar.rs"
+        ));
+        window.render_frame(cx);
+        // Closing hides the panel.
+        window.click("right-panel-close", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("right-panel").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn a_diff_failure_is_shown_and_retry_asks_again(cx: &mut TestAppContext) {
+    use kiln_app::model::diff::DiffScope;
+    let (window, _workspace, commands, _, pushed) = open_with_hooks(cx);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.press("secondary-d", cx);
+    })
+    .unwrap();
+    let tx = pushed.borrow().clone().unwrap();
+    tx.try_send(Update::DiffLoaded {
+        thread_id: ThreadId::new("t-sidebar"),
+        scope: DiffScope::FullThread,
+        result: Err("This server doesn't support diffs yet.".into()),
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("diff-retry", cx);
+    })
+    .unwrap();
+    let loads = commands
+        .borrow()
+        .iter()
+        .filter(|c| matches!(c, Command::LoadDiff { .. }))
+        .count();
+    assert_eq!(loads, 2);
+}
+
+#[gpui_kit::test]
+fn the_command_palette_opens_filters_and_runs_a_command(cx: &mut TestAppContext) {
+    let (window, workspace, _) = open(cx);
+    let step = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+        cx.update_window(window.into(), |_, window, cx| f(window, cx))
+            .unwrap();
+    };
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        assert!(!workspace.read(cx).palette_open());
+        window.press("secondary-k", cx);
+        window.render_frame(cx);
+        assert!(workspace.read(cx).palette_open());
+        assert!(window.try_find("command-palette").is_some());
+        // Unfiltered: every action and every thread.
+        let all = workspace.read(cx).palette_titles(cx);
+        assert!(all.contains(&"New thread".to_owned()));
+        assert!(all.contains(&"Port the sidebar to GPUI".to_owned()));
+        window.input("tgl dif", cx);
+    });
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        let titles = workspace.read(cx).palette_titles(cx);
+        assert_eq!(titles[0], "Toggle diff panel", "{titles:?}");
+        assert!(
+            !titles.contains(&"New thread".to_owned()),
+            "filtered: {titles:?}"
+        );
+    });
+    // Enter runs the top hit and closes the palette.
+    step(cx, &|window, cx| window.press("enter", cx));
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        assert!(!workspace.read(cx).palette_open());
+        assert!(workspace.read(cx).right_panel_open());
+    });
+}
+
+#[gpui_kit::test]
+fn the_palette_selects_threads_with_the_arrow_keys_and_escape_closes_it(cx: &mut TestAppContext) {
+    let (window, workspace, _) = open(cx);
+    let step = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+        cx.update_window(window.into(), |_, window, cx| f(window, cx))
+            .unwrap();
+    };
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        window.press("secondary-k", cx);
+        window.render_frame(cx);
+        window.input("relay", cx);
+    });
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        let titles = workspace.read(cx).palette_titles(cx);
+        assert_eq!(titles[0], "Explain the relay pairing flow");
+        window.press("down", cx);
+        window.press("up", cx);
+        window.press("enter", cx);
+    });
+    cx.update(|cx| {
+        assert_eq!(
+            workspace.read(cx).state().selected(),
+            Some(&ThreadId::new("t-relay"))
+        );
+    });
+    // Escape closes it without running anything.
+    step(cx, &|window, cx| {
+        window.press("secondary-k", cx);
+        window.render_frame(cx);
+        assert!(workspace.read(cx).palette_open());
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(!workspace.read(cx).palette_open());
+    });
+}
+
+#[gpui_kit::test]
+fn the_palette_lists_messages_that_match_and_opens_the_thread_on_one(cx: &mut TestAppContext) {
+    use kiln_app::model::search::SearchHit;
+    let (window, workspace, _commands, _, pushed) = open_with_hooks(cx);
+    SEARCHES.with(|s| s.borrow_mut().clear());
+    VISITS.with(|v| v.borrow_mut().clear());
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.press("secondary-k", cx);
+        window.render_frame(cx);
+        window.input("pairing zebra", cx);
+    })
+    .unwrap();
+    // Typing asked every connected environment.
+    let asked = SEARCHES.with(|s| s.borrow().clone());
+    let Some(Command::SearchThreads {
+        query,
+        environment_ids,
+    }) = asked.last()
+    else {
+        panic!("expected a search, got {asked:?}");
+    };
+    assert_eq!(query, "pairing zebra");
+    let environment = environment_ids[0].clone();
+    // One environment answers; the thread's title does not match, its message does.
+    let tx = pushed.borrow().clone().unwrap();
+    tx.try_send(Update::ThreadsSearched {
+        query: query.clone(),
+        environment_id: environment.clone(),
+        result: Ok(vec![SearchHit {
+            environment_id: environment,
+            thread_id: ThreadId::new("t-relay"),
+            message_id: Some("m-zebra".into()),
+            from_user: true,
+            snippet: "the pairing zebra is back".into(),
+            created_at: Some("2026-12-01T10:00:00.000Z".into()),
+            quality: Some(1.25),
+            hits: Some(1),
+        }]),
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let titles = workspace.read(cx).palette_titles(cx);
+        assert_eq!(titles, vec!["Explain the relay pairing flow"]);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.update(|cx| {
+        let state = workspace.read(cx).state();
+        assert_eq!(state.selected(), Some(&ThreadId::new("t-relay")));
+        let target = state.find_target().expect("the message is targeted");
+        assert_eq!(target.message_id.as_deref(), Some("m-zebra"));
+        assert_eq!(target.query, "pairing zebra");
+    });
+}
+
+#[gpui_kit::test]
+fn the_palette_archives_the_selected_thread(cx: &mut TestAppContext) {
+    let (window, workspace, commands) = open(cx);
+    let step = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+        cx.update_window(window.into(), |_, window, cx| f(window, cx))
+            .unwrap();
+    };
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        window.press("secondary-k", cx);
+        window.render_frame(cx);
+        window.input("archive thread:", cx);
+    });
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        window.press("enter", cx);
+    });
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        assert!(!workspace.read(cx).palette_open());
+    });
+    assert_eq!(
+        commands.borrow().clone(),
+        vec![Command::ArchiveThread {
+            thread_id: ThreadId::new("t-sidebar")
+        }]
+    );
+}
+
+#[gpui_kit::test]
+fn settings_change_the_theme_the_default_model_and_manage_environments(cx: &mut TestAppContext) {
+    use kiln_app::model::{EnvironmentId, Preferences, ThemePreference};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ui-preferences.json");
+    let (window, workspace, commands) = open(cx);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        workspace.update(cx, |ws, cx| {
+            ws.set_preferences_file(path.clone(), window, cx)
+        });
+        window.click("open-settings", cx);
+        window.render_frame(cx);
+        assert!(workspace.read(cx).settings_open());
+        assert!(window.try_find("settings").is_some());
+
+        // Theme: persisted and applied.
+        window.click("theme-dark", cx);
+        window.render_frame(cx);
+        assert_eq!(kiln_app::theme::preference(cx), ThemePreference::Dark);
+        assert_eq!(
+            gpui_kit::component::Theme::global(cx).mode,
+            gpui_kit::component::ThemeMode::Dark
+        );
+
+        // Remote environments get rename / reconnect / remove; the local one doesn't.
+        assert!(window.try_find("reconnect-env-devbox").is_some());
+        assert!(window.try_find("reconnect-env-local").is_none());
+        window.click("reconnect-env-devbox", cx);
+        // Removing asks first.
+        window.click("remove-env-devbox", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("confirm-dialog").is_some());
+        window.click("confirm-accept", cx);
+    })
+    .unwrap();
+    assert_eq!(
+        commands.borrow().clone(),
+        vec![
+            // Opening Settings reads the links again.
+            Command::RefreshLinks,
+            Command::RefreshNetworkAccess,
+            // ... and the archive of every connected machine.
+            Command::LoadArchived {
+                environment_id: EnvironmentId::new("env-local")
+            },
+            Command::LoadArchived {
+                environment_id: EnvironmentId::new("env-devbox")
+            },
+            Command::ReconnectEnvironment {
+                environment_id: EnvironmentId::new("env-devbox")
+            },
+            Command::RemoveEnvironment {
+                environment_id: EnvironmentId::new("env-devbox")
+            },
+        ]
+    );
+    assert_eq!(Preferences::load(&path).theme, ThemePreference::Dark);
+}
+
+#[gpui_kit::test]
+fn settings_list_the_linked_environments_and_unlink_one(cx: &mut TestAppContext) {
+    use kiln_app::model::{LinkAccess, LinkStatus, LinkedEnvironment};
+    let link = |id: &str, label: &str, status| LinkedEnvironment {
+        environment_id: id.to_owned(),
+        label: label.to_owned(),
+        urls: vec![format!("http://{id}:3774")],
+        access: LinkAccess::Auto,
+        status,
+        expires_at: None,
+        last_error: None,
+    };
+    let (window, _workspace, commands, _, pushed) = open_with_hooks(cx);
+    let step = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+        cx.update_window(window.into(), |_, window, cx| f(window, cx))
+            .unwrap();
+    };
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        window.click("open-settings", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("settings-linked-environments").is_some());
+        assert!(window.try_find("settings-link-env-b").is_none(), "none yet");
+    });
+
+    // What the server reports is listed; an unreachable one still is.
+    let tx = pushed.borrow().clone().unwrap();
+    tx.try_send(Update::LinksLoaded(vec![
+        link("env-b", "Yoga", LinkStatus::Reachable),
+        link("env-c", "Box", LinkStatus::Unreachable),
+    ]))
+    .unwrap();
+    cx.run_until_parked();
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("settings-link-env-b").is_some());
+        assert!(window.try_find("settings-link-env-c").is_some());
+        window.click("unlink-env-b", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("settings-link-env-b").is_none(),
+            "gone at once"
+        );
+        assert!(window.try_find("settings-link-env-c").is_some());
+    });
+    assert_eq!(
+        commands.borrow().clone(),
+        vec![
+            Command::RefreshLinks,
+            Command::RefreshNetworkAccess,
+            Command::LoadArchived {
+                environment_id: kiln_app::model::EnvironmentId::new("env-local")
+            },
+            Command::LoadArchived {
+                environment_id: kiln_app::model::EnvironmentId::new("env-devbox")
+            },
+            Command::UnlinkEnvironment {
+                linked_environment_id: "env-b".into()
+            },
+        ]
+    );
+}
+
+#[gpui_kit::test]
+fn settings_show_network_access_make_a_pairing_link_and_revoke_a_device(cx: &mut TestAppContext) {
+    use kiln_app::model::CreatedPairing;
+    use kiln_app::model::network::{
+        Address, AddressKind, Hosting, NetworkAccess, PairedDevice, PendingPairing,
+    };
+    let (window, _workspace, commands, _, pushed) = open_sized(cx, size(px(1200.), px(2600.)));
+    let step = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+        cx.update_window(window.into(), |_, window, cx| f(window, cx))
+            .unwrap();
+    };
+    let network = |remote_access: bool| NetworkAccess {
+        hosting: Hosting::Embedded,
+        port: 3774,
+        remote_access,
+        restarting: false,
+        notice: None,
+        addresses: vec![
+            Address {
+                kind: AddressKind::ThisMachine,
+                label: "This machine".into(),
+                description: String::new(),
+                url: "http://127.0.0.1:3774".into(),
+            },
+            Address {
+                kind: AddressKind::LocalNetwork,
+                label: "Local network".into(),
+                description: String::new(),
+                url: "http://192.168.1.20:3774".into(),
+            },
+        ],
+        devices: vec![
+            PairedDevice {
+                session_id: "me".into(),
+                label: "Kiln".into(),
+                device_type: "desktop".into(),
+                os: Some("macOS".into()),
+                connected: true,
+                current: true,
+                issued_at: Utc::now(),
+                last_connected_at: Some(Utc::now()),
+            },
+            PairedDevice {
+                session_id: "phone".into(),
+                label: "Matt's iPhone".into(),
+                device_type: "mobile".into(),
+                os: Some("iOS".into()),
+                connected: false,
+                current: false,
+                issued_at: Utc::now(),
+                last_connected_at: None,
+            },
+        ],
+        pending: vec![PendingPairing {
+            id: "link-1".into(),
+            label: None,
+            expires_at: Utc::now() + chrono::Duration::minutes(4),
+        }],
+        devices_error: None,
+    };
+    step(cx, &|window, cx| {
+        window.click("open-settings", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("settings-network-access").is_none(),
+            "nothing until the server reports"
+        );
+    });
+
+    let tx = pushed.borrow().clone().unwrap();
+    tx.try_send(Update::NetworkAccessChanged(Box::new(network(false))))
+        .unwrap();
+    cx.run_until_parked();
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("settings-network-access").is_some());
+        assert!(window.try_find("device-phone").is_some());
+        assert!(window.try_find("device-me").is_some());
+        assert!(
+            window.try_find("revoke-me").is_none(),
+            "this app is not revocable"
+        );
+        assert!(window.try_find("pending-link-1").is_some());
+
+        // Inside the card, not pushed out of it by the text beside it.
+        let card = window.find("settings").bounds();
+        assert!(card.contains(&window.find("network-access-switch").bounds().center()));
+        // The switch asks to let other devices in.
+        window.click("network-access-switch", cx);
+        // A pairing link is made for the first address beyond this computer.
+        window.click("create-pairing-link", cx);
+    });
+    let link = CreatedPairing {
+        url: "http://192.168.1.20:3774/pair#token=ABCDEFGH2345".into(),
+        app_link: "t3code://pair?pairingUrl=x".into(),
+        base_url: "http://192.168.1.20:3774".into(),
+        expires_at: Utc::now() + chrono::Duration::minutes(5),
+    };
+    tx.try_send(Update::PairingLinkCreated(Ok(link))).unwrap();
+    cx.run_until_parked();
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("pairing-link").is_some(),
+            "link and QR code shown"
+        );
+        window.click("revoke-phone", cx);
+        window.click("cancel-pending-link-1", cx);
+        window.click("dismiss-pairing-link", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("pairing-link").is_none());
+    });
+    assert_eq!(
+        commands.borrow().clone(),
+        vec![
+            Command::RefreshLinks,
+            Command::RefreshNetworkAccess,
+            Command::LoadArchived {
+                environment_id: kiln_app::model::EnvironmentId::new("env-local")
+            },
+            Command::LoadArchived {
+                environment_id: kiln_app::model::EnvironmentId::new("env-devbox")
+            },
+            Command::SetRemoteAccess { enabled: true },
+            Command::CreatePairingLink {
+                base_url: "http://192.168.1.20:3774".into()
+            },
+            Command::RevokeDevice {
+                session_id: "phone".into()
+            },
+            Command::RevokePairingLink {
+                id: "link-1".into()
+            },
+        ]
+    );
+}
+
+#[gpui_kit::test]
+fn the_last_model_pick_is_remembered_per_project_in_the_preferences_file(cx: &mut TestAppContext) {
+    use kiln_app::model::{OptionValue, Preferences};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ui-preferences.json");
+    let (window, workspace, _) = open(cx);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        workspace.update(cx, |ws, cx| {
+            ws.set_preferences_file(path.clone(), window, cx)
+        });
+        // An option pick counts as the project's last choice.
+        window.click("option-fastMode", cx);
+    })
+    .unwrap();
+    let prefs = Preferences::load(&path);
+    let last = &prefs.last_models["p-kiln"];
+    assert_eq!(last.model, "claude-opus-5-5");
+    assert_eq!(
+        last.options,
+        vec![("fastMode".to_owned(), OptionValue::Flag(true))]
+    );
+}
+
+// ---- add project ------------------------------------------------------------------------------
+
+fn environment(id: &str, kind: kiln_app::model::EnvironmentKind) -> kiln_app::model::Environment {
+    kiln_app::model::Environment {
+        id: kiln_app::model::EnvironmentId::new(id),
+        label: id.to_owned(),
+        kind,
+        connection: kiln_app::model::ConnectionState::Connected,
+        scratch_root: None,
+    }
+}
+
+/// A world with machines but no projects: what a fresh install looks like.
+fn empty_world(
+    cx: &mut TestAppContext,
+    machines: &[(&str, kiln_app::model::EnvironmentKind)],
+) -> (Hooked, async_channel::Sender<Update>) {
+    let hooked = open_with_hooks(cx);
+    let tx = hooked.4.borrow().clone().unwrap();
+    tx.try_send(Update::Snapshot(kiln_app::model::Snapshot {
+        environments: machines
+            .iter()
+            .map(|(id, kind)| environment(id, *kind))
+            .collect(),
+        ..Default::default()
+    }))
+    .unwrap();
+    cx.run_until_parked();
+    (hooked, tx)
+}
+
+#[gpui_kit::test]
+fn a_new_thread_with_no_projects_opens_the_folder_picker_and_the_picked_folder_becomes_a_project(
+    cx: &mut TestAppContext,
+) {
+    use kiln_app::model::EnvironmentKind::Local;
+    let ((window, workspace, commands, selections, _), tx) = empty_world(cx, &[("local", Local)]);
+    let step = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+        cx.update_window(window.into(), |_, window, cx| f(window, cx))
+            .unwrap();
+    };
+
+    // The sidebar says there is nothing yet and offers the way forward.
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("no-projects-local").is_some());
+        assert!(window.try_find("add-project-local").is_some());
+        // "New thread" used to do nothing here.
+        window.press("secondary-n", cx);
+    });
+    assert!(cx.did_prompt_for_paths(), "the native folder picker opens");
+    cx.simulate_path_prompt_response(|options| {
+        assert!(options.directories && !options.files && !options.multiple);
+        Some(vec!["/Users/me/code/app/".into()])
+    });
+    cx.run_until_parked();
+    let created = match commands.borrow().as_slice() {
+        [
+            Command::CreateProject {
+                environment_id,
+                project_id,
+                title,
+                workspace_root,
+            },
+        ] => {
+            assert_eq!(environment_id.as_str(), "local");
+            assert_eq!(title, "app", "named after the folder");
+            assert_eq!(workspace_root, "/Users/me/code/app");
+            project_id.clone()
+        }
+        other => panic!("{other:?}"),
+    };
+
+    // The server reports the project: it is opened with a new thread in it.
+    tx.try_send(Update::ProjectUpserted(kiln_app::model::Project {
+        id: created.clone(),
+        environment_id: kiln_app::model::EnvironmentId::new("local"),
+        name: "app".into(),
+        workspace_root: "/Users/me/code/app".into(),
+        archived: false,
+        repository_key: None,
+        repository_name: None,
+        repository_at_root: false,
+        default_workspace: None,
+        pinned: false,
+        settings: Default::default(),
+    }))
+    .unwrap();
+    cx.run_until_parked();
+    // Nothing is created yet: the project opens on the new-thread page, asking for its refs.
+    assert_eq!(
+        commands.borrow().last(),
+        Some(&Command::LoadRefs {
+            environment_id: kiln_app::model::EnvironmentId::new("local"),
+            cwd: "/Users/me/code/app".into(),
+            query: String::new(),
+            cursor: 0,
+        })
+    );
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        let draft = workspace.read(cx).state().new_thread_draft().cloned();
+        assert_eq!(draft.unwrap().project_id, Some(created.clone()));
+        assert!(window.try_find("new-thread-page").is_some());
+        assert!(window.try_find("no-projects-local").is_none());
+    });
+    assert_eq!(selections.borrow().last(), Some(&None));
+}
+
+#[gpui_kit::test]
+fn cancelling_the_folder_picker_changes_nothing(cx: &mut TestAppContext) {
+    use kiln_app::model::EnvironmentKind::Local;
+    let ((window, _workspace, commands, ..), _tx) = empty_world(cx, &[("local", Local)]);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("add-project-local", cx);
+    })
+    .unwrap();
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| None);
+    cx.run_until_parked();
+    assert!(commands.borrow().is_empty());
+}
+
+#[gpui_kit::test]
+fn a_remote_environment_gets_a_path_dialog_that_completes_folders_from_its_server(
+    cx: &mut TestAppContext,
+) {
+    use kiln_app::model::{DirectoryEntry, DirectoryListing, EnvironmentId, EnvironmentKind::*};
+    let ((window, workspace, commands, _, _), tx) =
+        empty_world(cx, &[("local", Local), ("build-box", Remote)]);
+    let step = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+        cx.update_window(window.into(), |_, window, cx| f(window, cx))
+            .unwrap();
+    };
+    let remote = EnvironmentId::new("build-box");
+
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        window.click("add-project-build-box", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("add-project").is_some(), "dialog opens");
+    });
+    assert!(
+        !cx.did_prompt_for_paths(),
+        "no native picker for a remote machine"
+    );
+    assert_eq!(
+        commands.borrow().last(),
+        Some(&Command::BrowseDirectory {
+            environment_id: remote.clone(),
+            partial_path: "~/".into()
+        })
+    );
+
+    // The server's folders show up as suggestions; picking one fills the field.
+    tx.try_send(Update::DirectoryBrowsed {
+        environment_id: remote.clone(),
+        partial_path: "~/".into(),
+        result: Ok(DirectoryListing {
+            parent_path: "/home/me".into(),
+            entries: vec![DirectoryEntry {
+                name: "code".into(),
+                full_path: "/home/me/code".into(),
+            }],
+        }),
+    })
+    .unwrap();
+    cx.run_until_parked();
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            workspace.read(cx).add_project_suggestions(),
+            ["/home/me/code"]
+        );
+        window.click("add-project-suggestion-0", cx);
+    });
+    assert_eq!(
+        commands.borrow().last(),
+        Some(&Command::BrowseDirectory {
+            environment_id: remote.clone(),
+            partial_path: "/home/me/code/".into()
+        })
+    );
+
+    // Enter adds the folder; a refusal is shown in the dialog, which stays open.
+    step(cx, &|window, cx| window.press("enter", cx));
+    let project_id = match commands.borrow().last().unwrap() {
+        Command::CreateProject {
+            environment_id,
+            project_id,
+            title,
+            workspace_root,
+        } => {
+            assert_eq!(*environment_id, remote);
+            assert_eq!(title, "code");
+            assert_eq!(workspace_root, "/home/me/code");
+            project_id.clone()
+        }
+        other => panic!("{other:?}"),
+    };
+    tx.try_send(Update::ProjectCreateFailed {
+        project_id,
+        message: "Workspace root /home/me/code is not a directory.".into(),
+    })
+    .unwrap();
+    cx.run_until_parked();
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("add-project").is_some(), "stays open");
+    });
+}
+
+#[gpui_kit::test]
+fn the_palette_adds_a_project_and_a_failed_add_is_reported_in_the_sidebar(cx: &mut TestAppContext) {
+    use kiln_app::model::EnvironmentKind::Local;
+    let ((window, workspace, commands, ..), tx) = empty_world(cx, &[("local", Local)]);
+    let step = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+        cx.update_window(window.into(), |_, window, cx| f(window, cx))
+            .unwrap();
+    };
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        window.press("secondary-k", cx);
+        window.render_frame(cx);
+        assert!(
+            workspace
+                .read(cx)
+                .palette_titles(cx)
+                .contains(&"Add project…".to_owned())
+        );
+        window.input("add proj", cx);
+    });
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        window.press("enter", cx);
+    });
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec!["/srv/app".into()]));
+    cx.run_until_parked();
+    let project_id = match commands.borrow().last().unwrap() {
+        Command::CreateProject { project_id, .. } => project_id.clone(),
+        other => panic!("{other:?}"),
+    };
+
+    // No dialog is open for the native picker, so the failure lands in the sidebar.
+    tx.try_send(Update::ProjectCreateFailed {
+        project_id,
+        message: "boom".into(),
+    })
+    .unwrap();
+    cx.run_until_parked();
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("sidebar-notice").is_some());
+        window.click("sidebar-notice", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("sidebar-notice").is_none(), "dismissed");
+    });
+}
+
+fn step_in(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App),
+) {
+    cx.update_window(window.into(), |_, window, cx| f(window, cx))
+        .unwrap();
+}
+
+/// Opens the inline title editor of the selected thread through the palette.
+fn start_inline_rename(cx: &mut TestAppContext, window: WindowHandle<Root>) {
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.press("secondary-k", cx);
+        window.render_frame(cx);
+        window.input("rename thread", cx);
+    });
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("thread-rename-t-sidebar").is_none());
+    });
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.press("enter", cx);
+    });
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("thread-rename-t-sidebar").is_some(),
+            "the title is edited in its row"
+        );
+        assert!(window.try_find("rename-dialog").is_none(), "no dialog");
+    });
+}
+
+#[gpui_kit::test]
+fn renaming_a_thread_edits_the_title_in_its_row_and_enter_saves(cx: &mut TestAppContext) {
+    let (window, _, commands) = open(cx);
+    start_inline_rename(cx, window);
+    step_in(cx, window, &|window, cx| {
+        // Replace the whole title.
+        window.press("secondary-a", cx);
+        window.input("Better title", cx);
+    });
+    assert!(commands.borrow().is_empty(), "nothing is sent until Enter");
+    step_in(cx, window, &|window, cx| window.press("enter", cx));
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("thread-rename-t-sidebar").is_none(),
+            "closed"
+        );
+        assert!(window.try_find("thread-title-t-sidebar").is_some());
+    });
+    assert_eq!(
+        commands.borrow().clone(),
+        vec![Command::RenameThread {
+            thread_id: ThreadId::new("t-sidebar"),
+            title: "Better title".into()
+        }]
+    );
+}
+
+#[gpui_kit::test]
+fn escape_cancels_an_inline_rename_and_an_empty_title_is_refused(cx: &mut TestAppContext) {
+    let (window, _, commands) = open(cx);
+    start_inline_rename(cx, window);
+    step_in(cx, window, &|window, cx| {
+        window.press("secondary-a", cx);
+        window.input("Never saved", cx);
+    });
+    step_in(cx, window, &|window, cx| window.press("escape", cx));
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("thread-rename-t-sidebar").is_none(),
+            "cancelled"
+        );
+    });
+    assert!(commands.borrow().is_empty(), "escape saves nothing");
+
+    // Clearing the title and pressing Enter is refused: the old title stays and it says why.
+    start_inline_rename(cx, window);
+    step_in(cx, window, &|window, cx| {
+        window.press("secondary-a", cx);
+        window.press("backspace", cx);
+        window.press("enter", cx);
+    });
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("sidebar-notice").is_some());
+    });
+    assert!(commands.borrow().is_empty());
+}
+
+#[gpui_kit::test]
+fn double_clicking_a_thread_edits_its_title_in_place(cx: &mut TestAppContext) {
+    let (window, _, _) = open(cx);
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.double_click("thread-t-relay", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("thread-rename-t-relay").is_some());
+    });
+}
+
+#[gpui_kit::test]
+fn deleting_a_thread_waits_for_the_confirmation_and_cancel_changes_nothing(
+    cx: &mut TestAppContext,
+) {
+    let (window, workspace, commands) = open(cx);
+    let thread = ThreadId::new("t-relay");
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        workspace.update(cx, |ws, cx| ws.ask_delete_thread(&thread, window, cx));
+        window.render_frame(cx);
+        assert!(window.try_find("confirm-dialog").is_some());
+        window.click("confirm-cancel", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("confirm-dialog").is_none());
+        assert!(commands.borrow().is_empty());
+
+        workspace.update(cx, |ws, cx| ws.ask_delete_thread(&thread, window, cx));
+        window.render_frame(cx);
+        window.click("confirm-accept", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("confirm-dialog").is_none());
+    });
+    assert_eq!(
+        commands.borrow().clone(),
+        vec![Command::DeleteThread {
+            thread_id: ThreadId::new("t-relay")
+        }]
+    );
+}
+
+#[gpui_kit::test]
+fn removing_a_project_names_what_goes_and_escape_cancels(cx: &mut TestAppContext) {
+    let (window, workspace, commands) = open(cx);
+    let project = kiln_app::model::ProjectId::new("p-kiln");
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        workspace.update(cx, |ws, cx| ws.ask_remove_project(&project, cx));
+        window.render_frame(cx);
+        assert!(window.try_find("confirm-dialog").is_some());
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("confirm-dialog").is_none(),
+            "escape closes it"
+        );
+        assert!(commands.borrow().is_empty());
+
+        workspace.update(cx, |ws, cx| ws.ask_remove_project(&project, cx));
+        window.render_frame(cx);
+        window.click("confirm-accept", cx);
+    });
+    assert_eq!(
+        commands.borrow().clone(),
+        vec![Command::DeleteProject {
+            project_id: project.clone()
+        }]
+    );
+}
+
+#[gpui_kit::test]
+fn project_and_thread_rows_offer_an_actions_button_and_archiving_a_project_hides_it(
+    cx: &mut TestAppContext,
+) {
+    let (window, workspace, commands, _, pushed) = open_with_hooks(cx);
+    let project = kiln_app::model::ProjectId::new("p-t3code");
+    // Project headers (and their menus) are what the by-project layout is made of.
+    step_in(cx, window, &|window, cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.set_list_mode(kiln_app::model::SidebarListMode::ByProject, cx)
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("project-menu-p-t3code").is_some());
+        assert!(window.try_find("thread-menu-t-relay").is_some());
+        assert!(window.try_find("project-p-t3code").is_some());
+    });
+    step_in(cx, window, &|window, cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.set_project_archived(&project, true, window, cx)
+        });
+    });
+    assert_eq!(
+        commands.borrow().clone(),
+        vec![Command::SetProjectArchived {
+            project_id: project.clone(),
+            archived: true
+        }]
+    );
+    // The server's answer takes it out of the list.
+    let tx = pushed.borrow().clone().unwrap();
+    let mut shell = workspace.read_with(cx, |ws, _| ws.state().project(&project).unwrap().clone());
+    shell.archived = true;
+    tx.try_send(Update::ProjectUpserted(shell)).unwrap();
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("project-p-t3code").is_none());
+        assert!(window.try_find("project-p-kiln").is_some());
+    });
+}
+
+#[gpui_kit::test]
+fn a_refused_command_shows_in_the_sidebar(cx: &mut TestAppContext) {
+    let (window, _workspace, _, _, pushed) = open_with_hooks(cx);
+    let tx = pushed.borrow().clone().unwrap();
+    tx.try_send(Update::ActionFailed {
+        message: "Failed to rename thread: boom".into(),
+    })
+    .unwrap();
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("sidebar-notice").is_some());
+    });
+}
+
+#[gpui_kit::test]
+fn a_seeded_ui_font_replaces_the_system_font_without_losing_the_registered_theme(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::component::{ActiveTheme as _, Theme, ThemeRegistry};
+    cx.update(|cx| {
+        kiln_app::init_with_ui_font(Some("Test Sans".into()), cx);
+        let theme = Theme::global(cx);
+        assert_eq!(theme.font_family.as_ref(), "Test Sans");
+        let registry = ThemeRegistry::global(cx);
+        assert_eq!(theme.light_theme.name, registry.default_light_theme().name);
+        assert_eq!(theme.dark_theme.name, registry.default_dark_theme().name);
+        // The app's colors still apply on top.
+        assert_eq!(
+            cx.theme().background,
+            kiln_app::theme::Tokens::for_appearance(kiln_app::theme::Appearance::Light).background
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn the_empty_main_pane_has_a_button_that_starts_adding_a_project(cx: &mut TestAppContext) {
+    use kiln_app::model::EnvironmentKind::Local;
+    let ((window, ..), _tx) = empty_world(cx, &[("local", Local)]);
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.click("empty-state-action", cx);
+    });
+    assert!(cx.did_prompt_for_paths(), "the folder picker opens");
+}
+
+#[gpui_kit::test]
+fn a_thread_says_what_to_do_until_its_first_message_arrives(cx: &mut TestAppContext) {
+    let (window, _workspace, _, _, pushed) = open_with_hooks(cx);
+    let tx = pushed.borrow().clone().unwrap();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        // A thread with a transcript has no hint.
+        assert!(window.try_find("empty-transcript").is_none());
+    });
+    // A thread the server has just made has no transcript yet.
+    let mut shell = demo_snapshot(Utc::now()).threads[0].clone();
+    shell.id = ThreadId::new("t-empty");
+    shell.title = "Just started".into();
+    tx.try_send(Update::ThreadUpserted(shell)).unwrap();
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.click("thread-t-empty", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("empty-transcript").is_some());
+    });
+}
+
+// ---- new thread: project chooser and draft page -----------------------------------------------
+
+fn machine(id: &str, label: &str, scratch: Option<&str>) -> kiln_app::model::Environment {
+    kiln_app::model::Environment {
+        label: label.to_owned(),
+        scratch_root: scratch.map(str::to_owned),
+        ..environment(id, kiln_app::model::EnvironmentKind::Local)
+    }
+}
+
+#[gpui_kit::test]
+fn new_thread_opens_the_project_chooser_and_a_number_key_starts_a_draft_in_that_project(
+    cx: &mut TestAppContext,
+) {
+    let (window, workspace, commands) = open(cx);
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.press("secondary-n", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("command-palette").is_some());
+        let state = workspace.read(cx).state();
+        assert!(state.new_thread_draft().is_none(), "choosing comes first");
+        // The chooser lists projects across machines (the demo has two), current one first.
+        let titles = workspace.read(cx).palette_titles(cx);
+        assert_eq!(titles, ["kiln", "t3code", "api-server"]);
+    });
+    // ⌘2 picks the second project.
+    step_in(cx, window, &|window, cx| window.press("secondary-2", cx));
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("command-palette").is_none(),
+            "the chooser closes"
+        );
+        assert!(window.try_find("new-thread-page").is_some());
+        let draft = workspace
+            .read(cx)
+            .state()
+            .new_thread_draft()
+            .cloned()
+            .unwrap();
+        assert_eq!(draft.project_id.map(|p| p.0), Some("p-t3code".to_owned()));
+        assert_eq!(workspace.read(cx).state().selected(), None);
+    });
+    assert!(
+        commands
+            .borrow()
+            .iter()
+            .all(|c| !matches!(c, Command::LaunchThread { .. })),
+        "no thread is created by opening a draft"
+    );
+    assert!(matches!(
+        commands.borrow().last(),
+        Some(Command::LoadRefs { cwd, .. }) if cwd == "~/Projects/reference/t3code"
+    ));
+}
+
+#[gpui_kit::test]
+fn shift_clicking_new_thread_skips_the_chooser(cx: &mut TestAppContext) {
+    let (window, workspace, _) = open(cx);
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.click_with_modifiers(
+            "new-thread",
+            gpui_kit::Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+            cx,
+        );
+        window.render_frame(cx);
+        assert!(window.try_find("command-palette").is_none());
+        let draft = workspace
+            .read(cx)
+            .state()
+            .new_thread_draft()
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            draft.project_id.map(|p| p.0),
+            Some("p-kiln".to_owned()),
+            "the open thread's project"
+        );
+    });
+    // A plain click asks which project.
+    step_in(cx, window, &|window, cx| {
+        window.click("new-thread", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("command-palette").is_some());
+    });
+}
+
+#[gpui_kit::test]
+fn the_first_send_from_a_draft_launches_the_thread_and_the_server_report_opens_it(
+    cx: &mut TestAppContext,
+) {
+    use kiln_app::model::{EnvironmentId, GitRef, LaunchTarget, RefList, WorkspacePlan};
+    let (window, workspace, commands, selections, pushed) = open_with_hooks(cx);
+    let tx = pushed.borrow().clone().unwrap();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.press("secondary-shift-n", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("new-thread-page").is_some());
+        assert!(window.try_find("draft-pickers").is_some());
+        assert!(window.try_find("draft-heading").is_some());
+        workspace
+            .read(cx)
+            .composer_focus_handle(cx)
+            .focus(window, cx);
+    });
+    // The project's machine answers with its refs.
+    tx.try_send(Update::RefsLoaded {
+        environment_id: EnvironmentId::new("env-local"),
+        cwd: "~/Projects/kiln".into(),
+        query: String::new(),
+        cursor: 0,
+        result: Ok(RefList {
+            is_repo: true,
+            has_primary_remote: true,
+            refs: vec![GitRef {
+                name: "main".into(),
+                is_remote: false,
+                current: true,
+                is_default: true,
+            }],
+            next_cursor: None,
+            total_count: 1,
+        }),
+    })
+    .unwrap();
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.input("add a changelog", cx);
+    });
+    step_in(cx, window, &|window, cx| window.press("enter", cx));
+
+    let launched = commands
+        .borrow()
+        .iter()
+        .find(|c| matches!(c, Command::LaunchThread { .. }))
+        .cloned()
+        .expect("Enter launches the thread");
+    let Command::LaunchThread {
+        thread_id,
+        environment_id,
+        target,
+        text,
+        workspace: plan,
+        ..
+    } = launched
+    else {
+        unreachable!()
+    };
+    assert_eq!(environment_id.as_str(), "env-local");
+    assert_eq!(
+        target,
+        LaunchTarget::Project(kiln_app::model::ProjectId::new("p-kiln"))
+    );
+    assert_eq!(text, "add a changelog");
+    assert_eq!(
+        plan,
+        WorkspacePlan::Root {
+            branch: Some("main".into())
+        }
+    );
+    // Until the server reports the thread, the draft stays (and keeps its text).
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("new-thread-page").is_some());
+        assert_eq!(workspace.read(cx).composer_value(cx), "add a changelog");
+    });
+
+    let mut shell = demo_snapshot(Utc::now()).threads[0].clone();
+    shell.id = thread_id.clone();
+    shell.title = "add a changelog".into();
+    tx.try_send(Update::ThreadUpserted(shell)).unwrap();
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("new-thread-page").is_none());
+        assert_eq!(workspace.read(cx).state().selected(), Some(&thread_id));
+        assert_eq!(
+            workspace.read(cx).composer_value(cx),
+            "",
+            "the thread's own composer"
+        );
+    });
+    assert_eq!(selections.borrow().last(), Some(&Some(thread_id)));
+}
+
+#[gpui_kit::test]
+fn a_refused_launch_leaves_the_draft_with_its_message_and_the_reason(cx: &mut TestAppContext) {
+    let (window, workspace, commands, _, pushed) = open_with_hooks(cx);
+    let tx = pushed.borrow().clone().unwrap();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.press("secondary-shift-n", cx);
+        window.render_frame(cx);
+        workspace
+            .read(cx)
+            .composer_focus_handle(cx)
+            .focus(window, cx);
+        window.input("hello", cx);
+    });
+    step_in(cx, window, &|window, cx| window.press("enter", cx));
+    let thread_id = commands
+        .borrow()
+        .iter()
+        .find_map(|c| match c {
+            Command::LaunchThread { thread_id, .. } => Some(thread_id.clone()),
+            _ => None,
+        })
+        .expect("launched");
+    tx.try_send(Update::LaunchFailed {
+        thread_id,
+        message: "Could not create a worktree: boom".into(),
+    })
+    .unwrap();
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("draft-error").is_some());
+        assert_eq!(workspace.read(cx).composer_value(cx), "hello");
+    });
+}
+
+#[gpui_kit::test]
+fn the_chooser_offers_no_project_and_it_starts_a_draft_without_one(cx: &mut TestAppContext) {
+    let (window, workspace, commands, _, pushed) = open_with_hooks(cx);
+    let tx = pushed.borrow().clone().unwrap();
+    tx.try_send(Update::EnvironmentUpserted(machine(
+        "env-local",
+        "This Mac",
+        Some("/Users/me/.kiln/scratch"),
+    )))
+    .unwrap();
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.press("secondary-shift-o", cx);
+        window.render_frame(cx);
+        let titles = workspace.read(cx).palette_titles(cx);
+        // The current project first, then "No project".
+        assert_eq!(&titles[..2], ["kiln", "No project"], "{titles:?}");
+    });
+    // ⌥⌘N is the chooser's own shortcut for it, and works anywhere.
+    step_in(cx, window, &|window, cx| {
+        window.press("secondary-alt-n", cx)
+    });
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("command-palette").is_none());
+        let draft = workspace
+            .read(cx)
+            .state()
+            .new_thread_draft()
+            .cloned()
+            .unwrap();
+        assert_eq!(draft.project_id, None);
+        assert_eq!(draft.environment_id.as_str(), "env-local");
+        // No project to build in, and nowhere else to go from here.
+        assert!(window.try_find("draft-no-project").is_none());
+        assert!(window.try_find("draft-heading").is_some());
+    });
+    assert!(
+        commands
+            .borrow()
+            .iter()
+            .all(|c| !matches!(c, Command::LoadRefs { .. })),
+        "the scratch folder has no refs to list"
+    );
+}
+
+#[gpui_kit::test]
+fn or_start_without_a_project_switches_the_draft_to_no_project(cx: &mut TestAppContext) {
+    let (window, workspace, _, _, pushed) = open_with_hooks(cx);
+    let tx = pushed.borrow().clone().unwrap();
+    tx.try_send(Update::EnvironmentUpserted(machine(
+        "env-local",
+        "This Mac",
+        Some("/Users/me/.kiln/scratch"),
+    )))
+    .unwrap();
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.press("secondary-shift-n", cx);
+        window.render_frame(cx);
+        window.click("draft-no-project", cx);
+        window.render_frame(cx);
+        let draft = workspace
+            .read(cx)
+            .state()
+            .new_thread_draft()
+            .cloned()
+            .unwrap();
+        assert_eq!(draft.project_id, None);
+    });
+}
+
+// ---- the thread list --------------------------------------------------------------------------
+
+#[gpui_kit::test]
+fn the_list_layout_is_a_setting_that_is_saved_with_the_preferences(cx: &mut TestAppContext) {
+    use kiln_app::model::{Preferences, SidebarListMode};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ui-preferences.json");
+    let (window, workspace, _) = open(cx);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        workspace.update(cx, |ws, cx| {
+            ws.set_preferences_file(path.clone(), window, cx)
+        });
+        window.render_frame(cx);
+        // Merged: one list, each row saying its project and machine; no group headers.
+        assert!(window.try_find("thread-subtitle-t-sidebar").is_some());
+        assert!(window.try_find("env-env-local").is_none());
+        assert!(window.try_find("project-p-kiln").is_none());
+
+        window.click("open-settings", cx);
+        window.render_frame(cx);
+        window.click("list-mode-byMachine", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("env-env-local").is_some());
+        assert!(window.try_find("env-env-devbox").is_some());
+        assert!(
+            window.try_find("project-p-kiln").is_none(),
+            "projects are merged inside a machine"
+        );
+
+        window.click("list-mode-byProject", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("project-p-kiln").is_some());
+        assert!(window.try_find("env-env-local").is_none());
+    })
+    .unwrap();
+    assert_eq!(
+        Preferences::load(&path).sidebar_mode,
+        SidebarListMode::ByProject
+    );
+}
+
+#[gpui_kit::test]
+fn working_and_settled_are_collapsed_shelves_under_the_list_that_open_on_a_click(
+    cx: &mut TestAppContext,
+) {
+    let (window, workspace, _, _, pushed) = open_with_hooks(cx);
+    let tx = pushed.borrow().clone().unwrap();
+    let edit =
+        |cx: &mut TestAppContext, id: &str, f: &dyn Fn(&mut kiln_app::model::ThreadShell)| {
+            let mut shell = workspace.read_with(cx, |ws, _| {
+                ws.state().thread(&ThreadId::new(id)).unwrap().clone()
+            });
+            f(&mut shell);
+            tx.try_send(Update::ThreadUpserted(shell)).unwrap();
+            cx.run_until_parked();
+        };
+    // `t-relay` starts a run and `t-long` is put away.
+    edit(cx, "t-relay", &|t| {
+        t.session = Some(kiln_app::model::SessionStatus::Running)
+    });
+    edit(cx, "t-long", &|t| {
+        t.activity.settled = true;
+        t.activity.settled_at = Some(Utc::now());
+    });
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        // Both shelves are closed: only their headers show, not the threads.
+        assert!(window.try_find("working-header").is_some());
+        assert!(window.try_find("settled-header").is_some());
+        assert!(window.try_find("thread-t-relay").is_none());
+        assert!(window.try_find("thread-t-long").is_none());
+        {
+            let state = workspace.read(cx).state();
+            let list = state.sidebar_list();
+            // The demo has one of each already (`t-bench`, `t-rename`).
+            assert_eq!((list.working.count, list.settled.count), (2, 2));
+        }
+
+        window.click("working-header", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("thread-t-relay").is_some());
+        assert!(window.try_find("thread-t-long").is_none());
+        window.click("settled-header", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("thread-t-long").is_some());
+        window.click("working-header", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("thread-t-relay").is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn a_run_that_finishes_unseen_moves_its_thread_to_the_top_with_done_until_it_is_opened(
+    cx: &mut TestAppContext,
+) {
+    let (window, workspace, _, _, pushed) = open_with_hooks(cx);
+    let tx = pushed.borrow().clone().unwrap();
+    // `t-long` finishes a run while `t-sidebar` is the open thread.
+    let mut shell = workspace.read_with(cx, |ws, _| {
+        ws.state().thread(&ThreadId::new("t-long")).unwrap().clone()
+    });
+    let now = Utc::now();
+    shell.session = Some(kiln_app::model::SessionStatus::Ready);
+    shell.activity.run_requested_at = Some(now - chrono::Duration::minutes(5));
+    shell.activity.run_completed_at = Some(now);
+    shell.activity.last_visited_at = Some(now - chrono::Duration::minutes(6));
+    tx.try_send(Update::ThreadUpserted(shell)).unwrap();
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("done-t-long").is_some());
+        let first = workspace.read(cx).state().sidebar_list().groups[0].rows[0]
+            .thread
+            .id
+            .clone();
+        assert_eq!(first, ThreadId::new("t-long"), "on top of the list");
+
+        // Opening it reads it: the tag goes and the server is told.
+        window.click("thread-t-long", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("done-t-long").is_none());
+    });
+    let visits: Vec<_> = VISITS.with(|v| {
+        v.borrow()
+            .iter()
+            .filter_map(|c| match c {
+                Command::VisitThread {
+                    thread_id, opened, ..
+                } => Some((thread_id.clone(), *opened)),
+                _ => None,
+            })
+            .collect()
+    });
+    assert!(
+        visits.contains(&(ThreadId::new("t-long"), true)),
+        "{visits:?}"
+    );
+}
+
+// ---- UI7: composer width, repositories across machines, branch search, kept drafts -----------
+
+/// The demo's `p-kiln` (this computer) and `p-api` (devbox) as two checkouts of one repository.
+fn one_repository_on_two_machines(tx: &async_channel::Sender<Update>) {
+    let mut world = demo_snapshot(Utc::now());
+    for project in &mut world.projects {
+        if project.id.as_str() == "p-kiln" || project.id.as_str() == "p-api" {
+            project.repository_key = Some("github.com/acme/kiln".into());
+            project.repository_at_root = true;
+        }
+    }
+    tx.try_send(Update::Snapshot(world)).unwrap();
+}
+
+fn width_of(window: &gpui_kit::Window, id: &'static str) -> f32 {
+    f32::from(window.find(id).bounds().size.width)
+}
+
+#[gpui_kit::test]
+fn the_composer_fills_the_page_up_to_its_maximum_on_the_new_thread_page_and_in_a_thread(
+    cx: &mut TestAppContext,
+) {
+    let (window, _, _) = open(cx);
+    let in_thread = std::cell::Cell::new(0.);
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        in_thread.set(width_of(window, "composer-card"));
+    });
+    // The window is 1200 wide with a sidebar: the card is at its 736 maximum, not a sliver.
+    assert!(
+        in_thread.get() >= 700.,
+        "thread composer: {}",
+        in_thread.get()
+    );
+
+    step_in(cx, window, &|window, cx| {
+        window.press("secondary-shift-n", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("new-thread-page").is_some());
+        let on_draft = width_of(window, "composer-card");
+        assert!(on_draft >= 700., "draft composer: {on_draft}");
+        assert_eq!(on_draft, in_thread.get(), "the same composer on both pages");
+    });
+}
+
+#[gpui_kit::test]
+fn the_composer_shrinks_with_a_narrow_window_instead_of_overflowing(cx: &mut TestAppContext) {
+    let (window, _, _, _, _) = open_sized(cx, size(px(700.), px(800.)));
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.press("secondary-shift-n", cx);
+        window.render_frame(cx);
+        let card = window.find("composer-card").bounds();
+        assert!(card.size.width > px(300.), "{:?}", card.size);
+        assert!(card.size.width < px(736.), "{:?}", card.size);
+        assert!(card.right() <= px(700.), "inside the window: {card:?}");
+    });
+}
+
+#[gpui_kit::test]
+fn a_repository_on_two_machines_is_one_chooser_row_and_the_machine_picker_lists_both(
+    cx: &mut TestAppContext,
+) {
+    let (window, workspace, _, _, pushed) = open_with_hooks(cx);
+    let tx = pushed.borrow().clone().unwrap();
+    one_repository_on_two_machines(&tx);
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.press("secondary-n", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            workspace.read(cx).palette_titles(cx),
+            ["kiln", "t3code"],
+            "api-server is the same repository as kiln"
+        );
+    });
+    step_in(cx, window, &|window, cx| window.press("secondary-1", cx));
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        let machines = workspace.read(cx).state().draft_machines();
+        let rows: Vec<_> = machines
+            .iter()
+            .map(|m| (m.label.as_str(), m.path.as_deref().unwrap_or("")))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("This Mac", "~/Projects/kiln"),
+                ("devbox", "/srv/api-server")
+            ]
+        );
+    });
+}
+
+fn refs_page(from: usize, count: usize, next: Option<u64>, total: u64) -> kiln_app::model::RefList {
+    kiln_app::model::RefList {
+        is_repo: true,
+        has_primary_remote: true,
+        refs: (from..from + count)
+            .map(|n| kiln_app::model::GitRef {
+                name: if n == 0 {
+                    "main".into()
+                } else {
+                    format!("branch-{n:03}")
+                },
+                is_remote: false,
+                current: n == 0,
+                is_default: n == 0,
+            })
+            .collect(),
+        next_cursor: next,
+        total_count: total,
+    }
+}
+
+#[gpui_kit::test]
+fn the_base_branch_picker_searches_and_pages_through_a_large_repository(cx: &mut TestAppContext) {
+    use kiln_app::model::{EnvironmentId, Project};
+    let (window, workspace, commands, _, pushed) = open_with_hooks(cx);
+    let tx = pushed.borrow().clone().unwrap();
+    // A project that starts new threads in a worktree, so the base-branch picker is up.
+    let mut world = demo_snapshot(Utc::now());
+    for project in &mut world.projects {
+        if project.id.as_str() == "p-kiln" {
+            *project = Project {
+                default_workspace: Some(kiln_app::model::DefaultWorkspace::Worktree),
+                ..project.clone()
+            };
+        }
+    }
+    tx.try_send(Update::Snapshot(world)).unwrap();
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.press("secondary-shift-n", cx);
+        window.render_frame(cx);
+    });
+    let refs_for = |query: &str, cursor: u64, list: kiln_app::model::RefList| Update::RefsLoaded {
+        environment_id: EnvironmentId::new("env-local"),
+        cwd: "~/Projects/kiln".into(),
+        query: query.to_owned(),
+        cursor,
+        result: Ok(list),
+    };
+    tx.try_send(refs_for("", 0, refs_page(0, 100, Some(100), 250)))
+        .unwrap();
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("branch-picker").is_none());
+        window.click("draft-branch", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("branch-picker").is_some(),
+            "the branch button opens the picker"
+        );
+        assert!(!window.find_all("branch-row-99").is_empty());
+        assert!(
+            window.find_all("branch-row-100").is_empty(),
+            "the first page only"
+        );
+    });
+
+    // Scrolling to the end of the list asks for the next page (and there is a row for it too).
+    step_in(cx, window, &|window, cx| {
+        assert!(!window.find_all("branch-load-more").is_empty());
+        window.scroll(
+            "branch-list",
+            gpui_kit::ScrollDelta::Pixels(Point {
+                x: px(0.),
+                y: px(-5000.),
+            }),
+            cx,
+        );
+        window.render_frame(cx);
+        window.render_frame(cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        commands.borrow().iter().any(|c| matches!(
+            c,
+            Command::LoadRefs { query, cursor: 100, .. } if query.is_empty()
+        )),
+        "{:?}",
+        commands.borrow().last()
+    );
+    tx.try_send(refs_for("", 100, refs_page(100, 100, Some(200), 250)))
+        .unwrap();
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(
+            !window.find_all("branch-row-199").is_empty(),
+            "both pages are listed"
+        );
+    });
+
+    // Typing searches on the machine rather than in what is loaded.
+    step_in(cx, window, &|window, cx| window.input("branch-24", cx));
+    assert!(
+        commands.borrow().iter().any(|c| matches!(
+            c,
+            Command::LoadRefs { query, cursor: 0, .. } if query == "branch-24"
+        )),
+        "{:?}",
+        commands.borrow().last()
+    );
+    let mut found = refs_page(240, 10, None, 10);
+    found.refs.reverse();
+    tx.try_send(refs_for("branch-24", 0, found)).unwrap();
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(!window.find_all("branch-row-9").is_empty());
+        assert!(
+            window.find_all("branch-row-10").is_empty(),
+            "only the matches"
+        );
+        window.click("branch-row-0", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("branch-picker").is_none(),
+            "picking closes it"
+        );
+        let draft = workspace
+            .read(cx)
+            .state()
+            .new_thread_draft()
+            .cloned()
+            .unwrap();
+        assert_eq!(draft.base_branch.as_deref(), Some("branch-249"));
+        // Closing the picker went back to the project's own list.
+        assert_eq!(draft.branch_search, None, "the search is cleared");
+    });
+}
+
+#[gpui_kit::test]
+fn an_unsent_draft_is_still_there_after_visiting_another_thread(cx: &mut TestAppContext) {
+    let (window, workspace, _) = open(cx);
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.press("secondary-shift-n", cx);
+        window.render_frame(cx);
+        workspace
+            .read(cx)
+            .composer_focus_handle(cx)
+            .focus(window, cx);
+        window.input("a half-written idea", cx);
+    });
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        // Any thread will do: the draft was started from t-sidebar's project, which is where
+        // ⇧⌘N goes again from t-sidebar.
+        window.click("thread-t-sidebar", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("new-thread-page").is_none());
+        assert_eq!(
+            workspace.read(cx).composer_value(cx),
+            "",
+            "the thread's own composer"
+        );
+        // Back to the same project: the message is where it was left.
+        window.press("secondary-shift-n", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("new-thread-page").is_some());
+        assert_eq!(workspace.read(cx).composer_value(cx), "a half-written idea");
+    });
+}
+
+// ---- file viewer ------------------------------------------------------------------------------
+
+mod files {
+    use super::*;
+    use gpui_kit::MouseButton;
+    use gpui_kit::test::ClickOptions;
+    use kiln_app::model::{EntryKind, FileBody, FileEntry, PanelView, WorkspaceRoot};
+
+    fn entry(path: &str, kind: EntryKind) -> FileEntry {
+        FileEntry {
+            path: path.into(),
+            kind,
+            ignored: false,
+        }
+    }
+
+    fn root(workspace: &Entity<Workspace>, cx: &mut gpui_kit::App) -> WorkspaceRoot {
+        workspace.read(cx).state().selected_file_root().unwrap()
+    }
+
+    fn listed(root: &WorkspaceRoot, directory: &str, entries: Vec<FileEntry>) -> Update {
+        Update::DirectoryListed {
+            environment_id: root.environment_id.clone(),
+            cwd: root.cwd.clone(),
+            directory: directory.into(),
+            result: Ok(entries),
+        }
+    }
+
+    fn read(root: &WorkspaceRoot, path: &str, contents: &str) -> Update {
+        Update::FileRead {
+            environment_id: root.environment_id.clone(),
+            cwd: root.cwd.clone(),
+            path: path.into(),
+            result: Ok(FileBody::Text {
+                contents: contents.into(),
+                byte_length: contents.len() as u64,
+                truncated: false,
+            }),
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_files_panel_lists_lazily_and_a_click_opens_a_tab(cx: &mut TestAppContext) {
+        let (window, workspace, commands, _, pushed) = open_with_hooks(cx);
+        let tx = pushed.borrow().clone().unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("tree-row-src").is_none());
+            assert!(window.try_find("right-panel").is_none());
+            window.press("secondary-shift-e", cx);
+            assert!(workspace.read(cx).right_panel_open());
+            assert_eq!(workspace.read(cx).right_panel_view(), PanelView::Files);
+        })
+        .unwrap();
+        // The thread's worktree is listed on its own machine, nothing else yet.
+        let root = cx
+            .update_window(window.into(), |_, _, cx| root(&workspace, cx))
+            .unwrap();
+        assert!(root.cwd.ends_with("kiln/ui1"), "{root:?}");
+        assert_eq!(
+            commands.borrow().clone(),
+            vec![Command::ListDirectory {
+                environment_id: root.environment_id.clone(),
+                cwd: root.cwd.clone(),
+                directory: String::new(),
+            }]
+        );
+        commands.borrow_mut().clear();
+
+        tx.try_send(listed(
+            &root,
+            "",
+            vec![
+                entry("README.md", EntryKind::File),
+                entry("src", EntryKind::Directory),
+            ],
+        ))
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("tree-row-src").is_some());
+            // Opening a folder asks for its entries, once.
+            window.click("tree-row-src", cx);
+        })
+        .unwrap();
+        assert!(matches!(
+            commands.borrow().as_slice(),
+            [Command::ListDirectory { directory, .. }] if directory == "src"
+        ));
+        commands.borrow_mut().clear();
+
+        // No tab bar until a file is open; then the chat tab comes first.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("file-tabs").is_none());
+            window.click("tree-row-README.md", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("file-tabs").is_some());
+            assert!(window.try_find("chat-tab").is_some());
+            assert!(window.try_find("file-tab-README.md").is_some());
+            assert!(window.try_find("file-loading").is_some());
+        })
+        .unwrap();
+        assert!(matches!(
+            commands.borrow().as_slice(),
+            [Command::ReadFile { path, .. }] if path == "README.md"
+        ));
+    }
+
+    #[gpui_kit::test]
+    fn markdown_renders_with_a_source_toggle_and_code_shows_in_an_editor(cx: &mut TestAppContext) {
+        let (window, workspace, _, _, pushed) = open_with_hooks(cx);
+        let tx = pushed.borrow().clone().unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            workspace.update(cx, |ws, cx| {
+                ws.open_file("README.md", cx);
+                ws.open_file("src/main.rs", cx);
+            });
+        })
+        .unwrap();
+        let root = cx
+            .update_window(window.into(), |_, _, cx| root(&workspace, cx))
+            .unwrap();
+        tx.try_send(read(&root, "README.md", "# Title\n\nSome *text*.\n"))
+            .unwrap();
+        tx.try_send(read(&root, "src/main.rs", "fn main() {}\n"))
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            // main.rs is up: a read-only editor, no markdown toggle.
+            assert!(window.try_find("file-editor").is_some());
+            assert!(window.try_find("file-mode-source").is_none());
+            window.click("file-tab-README.md", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("markdown-preview").is_some());
+            assert!(window.try_find("file-editor").is_none());
+            window.click("file-mode-source", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("markdown-preview").is_none());
+            assert!(window.try_find("file-editor").is_some());
+            window.click("file-mode-preview", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("markdown-preview").is_some());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn binary_and_missing_files_get_placeholders(cx: &mut TestAppContext) {
+        let (window, workspace, _, _, pushed) = open_with_hooks(cx);
+        let tx = pushed.borrow().clone().unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            workspace.update(cx, |ws, cx| {
+                ws.open_file("a.bin", cx);
+            });
+        })
+        .unwrap();
+        let root = cx
+            .update_window(window.into(), |_, _, cx| root(&workspace, cx))
+            .unwrap();
+        tx.try_send(Update::FileRead {
+            environment_id: root.environment_id.clone(),
+            cwd: root.cwd.clone(),
+            path: "a.bin".into(),
+            result: Ok(FileBody::Binary {
+                byte_length: Some(2048),
+            }),
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("binary-file").is_some());
+            workspace.update(cx, |ws, cx| {
+                ws.open_file("gone.rs", cx);
+            });
+        })
+        .unwrap();
+        tx.try_send(Update::FileRead {
+            environment_id: root.environment_id.clone(),
+            cwd: root.cwd.clone(),
+            path: "gone.rs".into(),
+            result: Err("no such file".into()),
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("file-error").is_some());
+            assert!(window.try_find("retry-file").is_some());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn tabs_close_by_button_middle_click_and_the_shortcut(cx: &mut TestAppContext) {
+        let (window, workspace, commands, _, _) = open_with_hooks(cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            workspace.update(cx, |ws, cx| {
+                for p in ["a.rs", "b.rs", "c.rs", "d.rs"] {
+                    ws.open_file(p, cx);
+                }
+            });
+            window.render_frame(cx);
+            let open = |cx: &mut gpui_kit::App| workspace.read(cx).state().file_tabs().len();
+            assert_eq!(open(cx), 5);
+
+            window.click("close-file-tab-d.rs", cx);
+            window.render_frame(cx);
+            assert_eq!(open(cx), 4);
+
+            window.click_with_options(
+                "file-tab-c.rs",
+                ClickOptions::new().with_button(MouseButton::Middle),
+                cx,
+            );
+            window.render_frame(cx);
+            assert_eq!(open(cx), 3);
+            // The tab to its left is up.
+            let active = workspace.read(cx).state().active_file().cloned();
+            assert_eq!(active.map(|f| f.path), Some("b.rs".into()));
+
+            // ⌘W closes the tab that is up, and does nothing on the chat.
+            window.press("secondary-w", cx);
+            window.render_frame(cx);
+            assert_eq!(open(cx), 2);
+            window.click("chat-tab", cx);
+            window.render_frame(cx);
+            window.press("secondary-w", cx);
+            assert_eq!(open(cx), 2);
+            // Back to the chat tab: the transcript and composer are on screen again.
+            assert!(window.try_find("file-view").is_none());
+        })
+        .unwrap();
+        assert!(
+            commands
+                .borrow()
+                .iter()
+                .all(|c| matches!(c, Command::ReadFile { .. }))
+        );
+    }
+
+    #[gpui_kit::test]
+    fn each_thread_keeps_its_own_tabs(cx: &mut TestAppContext) {
+        let (window, workspace, _, _, _) = open_with_hooks(cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            workspace.update(cx, |ws, cx| ws.open_file("a.rs", cx));
+            window.render_frame(cx);
+            assert!(window.try_find("file-tab-a.rs").is_some());
+            window.click("thread-t-relay", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("file-tabs").is_none());
+            window.click("thread-t-sidebar", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("file-tab-a.rs").is_some());
+            assert!(window.try_find("file-view").is_some(), "still the file up");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_right_panel_has_changes_and_files_views_and_the_sidebar_has_no_tree(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, workspace, commands, _, _) = open_with_hooks(cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            // The sidebar is only the thread list: no Threads | Files switch, no tree.
+            assert!(window.try_find("sidebar-panel-files").is_none());
+            assert!(window.try_find("sidebar-panel-threads").is_none());
+            assert!(window.try_find("thread-t-sidebar").is_some());
+            assert!(!workspace.read(cx).right_panel_open());
+
+            // The header button opens the panel on the changes, its default view.
+            window.click("toggle-right-panel", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("right-panel").is_some());
+            assert_eq!(workspace.read(cx).right_panel_view(), PanelView::Changes);
+            assert!(window.try_find("right-panel-changes").is_some());
+            assert!(window.try_find("right-panel-files").is_some());
+            assert!(window.try_find("file-tree-list").is_none());
+            assert!(
+                commands
+                    .borrow()
+                    .iter()
+                    .all(|c| !matches!(c, Command::ListDirectory { .. })),
+                "the tree is not listed until it is shown"
+            );
+
+            // The Files tab switches the view in place and lists the folder.
+            window.click("right-panel-files", cx);
+            window.render_frame(cx);
+            assert_eq!(workspace.read(cx).right_panel_view(), PanelView::Files);
+            assert!(window.try_find("file-tree-list").is_some());
+            assert!(window.try_find("file-tree-root").is_some());
+            assert!(commands.borrow().iter().any(
+                |c| matches!(c, Command::ListDirectory { directory, .. } if directory.is_empty())
+            ));
+
+            // Closing and opening again returns to the files, the view last chosen.
+            window.click("right-panel-close", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("right-panel").is_none());
+            window.click("toggle-right-panel", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("file-tree-list").is_some());
+
+            // ⌘D goes to the changes from the files; again, it closes; ⇧⌘E opens the files.
+            window.press("secondary-d", cx);
+            window.render_frame(cx);
+            assert_eq!(workspace.read(cx).right_panel_view(), PanelView::Changes);
+            assert!(workspace.read(cx).right_panel_open());
+            window.press("secondary-d", cx);
+            assert!(!workspace.read(cx).right_panel_open());
+            window.press("secondary-shift-e", cx);
+            assert!(workspace.read(cx).right_panel_open());
+            assert_eq!(workspace.read(cx).right_panel_view(), PanelView::Files);
+            window.press("secondary-shift-e", cx);
+            assert!(!workspace.read(cx).right_panel_open());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_tree_follows_the_selected_thread_in_the_right_panel(cx: &mut TestAppContext) {
+        let (window, workspace, commands, _, _) = open_with_hooks(cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            workspace.update(cx, |ws, cx| ws.show_right_panel(PanelView::Files, cx));
+            window.render_frame(cx);
+            commands.borrow_mut().clear();
+            window.click("thread-t-relay", cx);
+            window.render_frame(cx);
+            let root = root(&workspace, cx);
+            assert!(
+                commands.borrow().iter().any(|c| matches!(
+                    c,
+                    Command::ListDirectory { cwd, directory, .. }
+                        if *cwd == root.cwd && directory.is_empty()
+                )),
+                "the new thread's folder is listed: {:?} for {root:?}",
+                commands.borrow()
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_files_header_in_the_diff_opens_it_in_a_tab(cx: &mut TestAppContext) {
+        use kiln_app::model::diff::DiffScope;
+        let (window, workspace, _, _, pushed) = open_with_hooks(cx);
+        let tx = pushed.borrow().clone().unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press("secondary-d", cx);
+        })
+        .unwrap();
+        tx.try_send(Update::DiffLoaded {
+            thread_id: ThreadId::new("t-sidebar"),
+            scope: DiffScope::FullThread,
+            result: Ok(kiln_app::demo::DEMO_DIFF.to_owned()),
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(gpui_kit::ElementId::named_usize("diff-open-file", 0), cx);
+            window.render_frame(cx);
+            let opened = workspace.read(cx).state().active_file().cloned();
+            assert_eq!(
+                opened.map(|f| f.path),
+                Some("crates/kiln-app/src/ui/sidebar.rs".into())
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn revealing_a_file_shows_the_files_list_with_its_folders_open(cx: &mut TestAppContext) {
+        let (window, workspace, commands, _, _) = open_with_hooks(cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            workspace.update(cx, |ws, cx| ws.open_file("src/ui/a.rs", cx));
+            window.render_frame(cx);
+            commands.borrow_mut().clear();
+            window.click("reveal-file", cx);
+            window.render_frame(cx);
+            assert!(workspace.read(cx).right_panel_open());
+            assert_eq!(workspace.read(cx).right_panel_view(), PanelView::Files);
+        })
+        .unwrap();
+        let dirs: Vec<String> = commands
+            .borrow()
+            .iter()
+            .filter_map(|c| match c {
+                Command::ListDirectory { directory, .. } => Some(directory.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(dirs, ["", "src", "src/ui"]);
+    }
+}
+
+// ---- GH1: pull requests ------------------------------------------------------------------------
+
+#[gpui_kit::test]
+fn a_thread_with_a_pull_request_shows_its_badge_and_a_header_chip(cx: &mut TestAppContext) {
+    let (window, workspace, _) = open(cx);
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        // The demo's open thread has an open pull request; one without has no badge.
+        assert!(window.try_find("pull-request-t-sidebar").is_some());
+        assert!(window.try_find("pull-request-t-relay").is_none());
+        assert!(
+            window.try_find("thread-pull-request").is_some(),
+            "the header names it"
+        );
+        assert_eq!(
+            workspace.read(cx).state().selected(),
+            Some(&ThreadId::new("t-sidebar"))
+        );
+        // Another thread has no chip.
+        window.click("thread-t-relay", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("thread-pull-request").is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn the_badge_follows_the_pull_request_and_clicking_it_does_not_select_the_row(
+    cx: &mut TestAppContext,
+) {
+    use kiln_app::model::{
+        BadgeKind, PullRequestBadge, PullRequestRef, PullRequestState, ThreadPullRequests,
+    };
+    let (window, workspace, _, _, pushed) = open_with_hooks(cx);
+    let tx = pushed.borrow().clone().unwrap();
+    let mut shell = workspace.read_with(cx, |ws, _| {
+        ws.state()
+            .thread(&ThreadId::new("t-relay"))
+            .unwrap()
+            .clone()
+    });
+    shell.pull_requests = ThreadPullRequests {
+        links: vec![PullRequestRef {
+            number: 12,
+            repository: "acme/app".into(),
+            url: "https://github.com/acme/app/pull/12".into(),
+            title: Some("Add things".into()),
+            state: Some(PullRequestState::Merged),
+            watching: false,
+        }],
+        current: Some(0),
+        badge: Some(PullRequestBadge {
+            state: PullRequestState::Merged,
+            kind: BadgeKind::PullRequest { others: 0 },
+        }),
+        branch: None,
+    };
+    tx.try_send(Update::ThreadUpserted(shell)).unwrap();
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("pull-request-t-relay").is_some());
+        let before = workspace.read(cx).state().selected().cloned();
+        window.click("pull-request-t-relay", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            workspace.read(cx).state().selected().cloned(),
+            before,
+            "the badge click is about the pull request, not the thread"
+        );
+    });
+}
+
+// ---- F6: linked issues ------------------------------------------------------------------------
+
+#[gpui_kit::test]
+fn a_thread_with_a_linked_issue_shows_its_badge_and_a_header_chip(cx: &mut TestAppContext) {
+    use kiln_app::model::{IssueStatus, IssueTone};
+    let (window, workspace, _, _, pushed) = open_with_hooks(cx);
+    cx.run_until_parked();
+    // The state of the open thread's issue was asked for, through the backend.
+    let asked: Vec<String> = ISSUE_READS.with(|reads| {
+        reads
+            .borrow()
+            .iter()
+            .filter_map(|c| match c {
+                Command::LoadIssue { link, .. } => Some(link.key.clone()),
+                _ => None,
+            })
+            .collect()
+    });
+    assert!(asked.contains(&"481".to_owned()), "{asked:?}");
+    let id = workspace.read_with(cx, |ws, _| {
+        ws.state()
+            .thread(&ThreadId::new("t-sidebar"))
+            .unwrap()
+            .issues
+            .links[0]
+            .id
+            .clone()
+    });
+    pushed
+        .borrow()
+        .clone()
+        .unwrap()
+        .try_send(Update::IssueLoaded {
+            id,
+            result: Ok(IssueStatus {
+                state: "Open".into(),
+                tone: IssueTone::Open,
+                title: "Sidebar rows lose their unread dot".into(),
+                author: Some("sam".into()),
+                comment_count: 2,
+                created_at: "2026-11-30T14:43:12Z".into(),
+                scope: "pingdotgg/t3code".into(),
+            }),
+        })
+        .unwrap();
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        // The demo's open thread links an issue; one without has neither.
+        assert!(window.try_find("issue-t-sidebar").is_some());
+        assert!(window.try_find("issue-t-relay").is_none());
+        assert!(
+            window.try_find("thread-issue").is_some(),
+            "the header names it"
+        );
+        let state = workspace.read(cx).state();
+        let thread = state.thread(&ThreadId::new("t-sidebar")).unwrap();
+        assert_eq!(
+            state.thread_issue_status(thread).map(|s| s.state.clone()),
+            Some("Open".to_owned())
+        );
+        window.click("thread-t-relay", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("thread-issue").is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn clicking_the_issue_badge_does_not_select_the_row(cx: &mut TestAppContext) {
+    let (window, workspace, _) = open(cx);
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.click("thread-t-relay", cx);
+        window.render_frame(cx);
+        let before = workspace.read(cx).state().selected().cloned();
+        // The diff thread links two issues: one badge, counting them, on a row not selected.
+        assert!(window.try_find("issue-t-diff").is_some());
+        window.click("issue-t-diff", cx);
+        window.render_frame(cx);
+        assert_eq!(workspace.read(cx).state().selected().cloned(), before);
+    });
+}
+
+// ---- tasks and subagents -----------------------------------------------------------------
+
+#[gpui_kit::test]
+fn delegated_children_are_not_in_the_thread_list(cx: &mut TestAppContext) {
+    let (window, _workspace, _) = open(cx);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("thread-t-sidebar").is_some());
+        for child in [
+            "t-task-layout",
+            "t-task-tests",
+            "t-task-composer",
+            "t-task-nested",
+        ] {
+            assert!(
+                window
+                    .try_find(gpui_kit::SharedString::from(format!("thread-{child}")))
+                    .is_none(),
+                "{child} is in the list"
+            );
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn the_tasks_view_lists_the_threads_tasks_and_opens_one_with_a_way_back(cx: &mut TestAppContext) {
+    let (window, workspace, _, _, pushed) = open_with_hooks(cx);
+    // The thread's projection also lists a native subagent, which has no thread to open.
+    let tx = pushed.borrow().clone().unwrap();
+    tx.try_send(Update::TasksLoaded {
+        thread_id: ThreadId::new("t-sidebar"),
+        tasks: kiln_app::demo::demo_tasks(),
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("right-panel").is_none());
+        // The header offers the Tasks view; the parent has no way back.
+        assert!(window.try_find("back-to-parent").is_none());
+        window.click("toggle-tasks", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("right-panel").is_some());
+        for task in [
+            "t-task-layout",
+            "t-task-tests",
+            "t-task-composer",
+            "native-explore",
+        ] {
+            assert!(
+                window
+                    .try_find(gpui_kit::SharedString::from(format!("task-{task}")))
+                    .is_some(),
+                "{task} is not listed"
+            );
+        }
+        // A child's own task is not the parent's.
+        assert!(window.try_find("task-t-task-nested").is_none());
+
+        window.click("task-t-task-layout", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            workspace.read(cx).state().selected(),
+            Some(&ThreadId::new("t-task-layout"))
+        );
+        // Opened from its parent: the view lists the child's own task, and the header leads back.
+        assert!(window.try_find("task-t-task-nested").is_some());
+        assert!(window.try_find("back-to-parent").is_some());
+        window.click("back-to-parent", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            workspace.read(cx).state().selected(),
+            Some(&ThreadId::new("t-sidebar"))
+        );
+        assert!(window.try_find("back-to-parent").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn a_task_on_another_machine_opens_read_only_through_the_link_and_a_failed_read_says_why(
+    cx: &mut TestAppContext,
+) {
+    let (window, workspace, commands, _, pushed) = open_with_hooks(cx);
+    let tx = pushed.borrow().clone().unwrap();
+    tx.try_send(Update::TasksLoaded {
+        thread_id: ThreadId::new("t-sidebar"),
+        tasks: kiln_app::demo::demo_tasks(),
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("toggle-tasks", cx);
+        window.render_frame(cx);
+        window.click("task-remote-bench", cx);
+        window.render_frame(cx);
+        // The task's thread is read over the link: no composer, a bar saying so, and the way
+        // back to the thread that delegated it. The right panel has nothing for it.
+        let selected = workspace.read(cx).state().selected().cloned().unwrap();
+        assert!(workspace.read(cx).state().is_linked(&selected));
+        // The backend is asked to read it through the machine that holds the link.
+        assert!(commands.borrow().iter().any(|c| matches!(
+            c,
+            Command::OpenLinkedThread { environment_id, thread_id, .. }
+                if environment_id == "env-devbox" && thread_id.as_str() == "far-bench"
+        )));
+        assert!(window.try_find("linked-read-only").is_some());
+        assert!(window.try_find("send").is_none());
+        assert!(window.try_find("right-panel").is_none());
+        assert!(window.try_find("back-to-parent").is_some());
+        // The sidebar keeps the delegating thread's row, and the task is not a row of its own.
+        assert!(window.try_find("thread-t-sidebar").is_some());
+        window.click("back-to-parent", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            workspace.read(cx).state().selected(),
+            Some(&ThreadId::new("t-sidebar"))
+        );
+        assert!(window.try_find("linked-read-only").is_none());
+
+        // A machine that does not answer: the reason, and a way to ask again.
+        window.click("task-remote-offline", cx);
+    })
+    .unwrap();
+    // The backend's answer arrives as an update: the machine does not answer.
+    let offline = cx
+        .update_window(window.into(), |_, _, cx| {
+            workspace.read(cx).state().selected().cloned().unwrap()
+        })
+        .unwrap();
+    tx.try_send(Update::LinkedRead {
+        thread_id: offline,
+        read: kiln_app::model::LinkedRead {
+            error: Some(kiln_client::linked::ReadError {
+                reason: kiln_client::linked::ReadFailure::Unreachable,
+                label: Some("Build box".into()),
+                message: "Build box did not answer.".into(),
+            }),
+            ..Default::default()
+        },
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("linked-failure").is_some());
+        assert!(window.try_find("linked-retry").is_some());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn a_native_subagent_opens_to_a_detail_pane_with_a_way_back(cx: &mut TestAppContext) {
+    let (window, workspace, _, _, pushed) = open_with_hooks(cx);
+    let tx = pushed.borrow().clone().unwrap();
+    tx.try_send(Update::TasksLoaded {
+        thread_id: ThreadId::new("t-sidebar"),
+        tasks: kiln_app::demo::demo_tasks(),
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("toggle-tasks", cx);
+        window.render_frame(cx);
+        window.click("task-native-explore", cx);
+        window.render_frame(cx);
+        // It has no thread to open: the pane shows what it was asked and what it reported.
+        assert!(window.try_find("task-detail").is_some());
+        assert!(window.try_find("task-detail-Prompt").is_some());
+        assert!(window.try_find("task-detail-Result").is_some());
+        assert_eq!(
+            workspace.read(cx).state().selected(),
+            Some(&ThreadId::new("t-sidebar"))
+        );
+        window.click("task-detail-back", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("task-detail").is_none());
+        assert!(window.try_find("task-native-explore").is_some());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn the_right_panel_switches_between_changes_and_tasks(cx: &mut TestAppContext) {
+    let (window, workspace, _) = open(cx);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.press("secondary-d", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("right-panel-tasks").is_some());
+        window.click("right-panel-tasks", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("task-t-task-layout").is_some());
+        window.click("right-panel-changes", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("task-t-task-layout").is_none());
+        assert!(workspace.read(cx).right_panel_open());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn the_diff_shortcut_opens_changes_even_after_the_panel_was_left_on_tasks(cx: &mut TestAppContext) {
+    let (window, _workspace, commands) = open(cx);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("toggle-tasks", cx);
+        window.render_frame(cx);
+        window.click("right-panel-close", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("right-panel").is_none());
+        window.press("secondary-d", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("right-panel").is_some());
+        // Changes, not Tasks: no task rows, and the diff was asked for.
+        assert!(window.try_find("task-t-task-layout").is_none());
+    })
+    .unwrap();
+    assert!(
+        commands
+            .borrow()
+            .iter()
+            .any(|c| matches!(c, Command::LoadDiff { .. }))
+    );
+}
+
+// ---- git actions in the thread header -----------------------------------------------------
+
+mod git_header {
+    use super::*;
+    use kiln_app::model::{
+        Cta, GitAction, GitActionResult, GitFile, GitNotice, GitPullRequest, GitStatus,
+    };
+
+    fn dirty_feature() -> GitStatus {
+        GitStatus {
+            is_repo: true,
+            has_primary_remote: true,
+            github: true,
+            branch: Some("feature/x".into()),
+            files: vec![
+                GitFile {
+                    path: "a.rs".into(),
+                    insertions: 3,
+                    deletions: 1,
+                },
+                GitFile {
+                    path: "b.rs".into(),
+                    insertions: 5,
+                    deletions: 0,
+                },
+            ],
+            has_upstream: true,
+            ..GitStatus::default()
+        }
+    }
+
+    fn load(cx: &mut TestAppContext, tx: &async_channel::Sender<Update>, status: GitStatus) {
+        tx.try_send(Update::GitStatusLoaded {
+            thread_id: ThreadId::new("t-sidebar"),
+            result: Ok(status),
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    fn run_actions(commands: &Rc<RefCell<Vec<Command>>>) -> Vec<Command> {
+        commands
+            .borrow()
+            .iter()
+            .filter(|c| matches!(c, Command::RunGitAction { .. }))
+            .cloned()
+            .collect()
+    }
+
+    #[gpui_kit::test]
+    fn opening_a_thread_reads_its_git_status(cx: &mut TestAppContext) {
+        let (window, _workspace, _commands) = open(cx);
+        cx.update_window(window.into(), |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        cx.run_until_parked();
+        GIT_READS.with(|reads| {
+            assert!(
+                reads.borrow().iter().any(|c| matches!(
+                    c,
+                    Command::LoadGitStatus { thread_id, .. } if thread_id.as_str() == "t-sidebar"
+                )),
+                "{:?}",
+                reads.borrow()
+            )
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_header_has_no_git_control_until_the_folder_is_a_repository(cx: &mut TestAppContext) {
+        let (window, _workspace, _commands, _, pushed) = open_with_hooks(cx);
+        let tx = pushed.borrow().clone().unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("git-actions").is_none());
+        })
+        .unwrap();
+        load(cx, &tx, GitStatus::default());
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("git-actions").is_none());
+        })
+        .unwrap();
+        load(cx, &tx, dirty_feature());
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("git-actions").is_some());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_main_button_runs_the_whole_stack_for_changes_on_a_feature_branch(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, _workspace, commands, _, pushed) = open_with_hooks(cx);
+        let tx = pushed.borrow().clone().unwrap();
+        load(cx, &tx, dirty_feature());
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("git-quick-action", cx);
+        })
+        .unwrap();
+        let runs = run_actions(&commands);
+        assert_eq!(runs.len(), 1, "{:?}", commands.borrow());
+        let Command::RunGitAction {
+            action,
+            feature_branch,
+            file_paths,
+            commit_message,
+            cwd,
+            ..
+        } = &runs[0]
+        else {
+            unreachable!()
+        };
+        assert_eq!(*action, GitAction::CommitPushPr);
+        assert!(!feature_branch);
+        assert_eq!(file_paths, &None);
+        assert_eq!(commit_message, &None);
+        assert!(!cwd.is_empty());
+        // While it runs, a second one is not started.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("git-notice").is_some(), "a running strip");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn pushing_from_the_default_branch_asks_first_and_can_use_a_feature_branch(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, _workspace, commands, _, pushed) = open_with_hooks(cx);
+        let tx = pushed.borrow().clone().unwrap();
+        let on_main = GitStatus {
+            branch: Some("main".into()),
+            is_default_ref: true,
+            ..dirty_feature()
+        };
+        load(cx, &tx, on_main);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("git-quick-action", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("git-default-branch-dialog").is_some());
+        })
+        .unwrap();
+        assert!(run_actions(&commands).is_empty(), "nothing ran yet");
+
+        // Cancel runs nothing.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.click("git-confirm-cancel", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("git-default-branch-dialog").is_none());
+        })
+        .unwrap();
+        assert!(run_actions(&commands).is_empty());
+
+        // On a feature branch instead: the same action, with the flag.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.click("git-quick-action", cx);
+            window.render_frame(cx);
+            window.click("git-confirm-branch", cx);
+        })
+        .unwrap();
+        let runs = run_actions(&commands);
+        assert_eq!(runs.len(), 1);
+        assert!(matches!(
+            &runs[0],
+            Command::RunGitAction {
+                action: GitAction::CommitPush,
+                feature_branch: true,
+                ..
+            }
+        ));
+    }
+
+    #[gpui_kit::test]
+    fn continuing_on_the_default_branch_runs_the_action_there(cx: &mut TestAppContext) {
+        let (window, _workspace, commands, _, pushed) = open_with_hooks(cx);
+        let tx = pushed.borrow().clone().unwrap();
+        load(
+            cx,
+            &tx,
+            GitStatus {
+                branch: Some("main".into()),
+                is_default_ref: true,
+                ..dirty_feature()
+            },
+        );
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("git-quick-action", cx);
+            window.render_frame(cx);
+            window.click("git-confirm-continue", cx);
+        })
+        .unwrap();
+        assert!(matches!(
+            run_actions(&commands).as_slice(),
+            [Command::RunGitAction {
+                action: GitAction::CommitPush,
+                feature_branch: false,
+                ..
+            }]
+        ));
+    }
+
+    #[gpui_kit::test]
+    fn the_commit_dialog_commits_the_files_left_checked(cx: &mut TestAppContext) {
+        let (window, _workspace, commands, _, pushed) = open_with_hooks(cx);
+        let tx = pushed.borrow().clone().unwrap();
+        // A lone commit: behind its upstream, so the button is Commit.
+        load(
+            cx,
+            &tx,
+            GitStatus {
+                behind: 1,
+                ..dirty_feature()
+            },
+        );
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("git-quick-action", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("git-commit-dialog").is_some());
+            // The second file is left out.
+            window.click(("git-commit-file", 1usize), cx);
+            window.render_frame(cx);
+            window.click("git-commit-submit", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("git-commit-dialog").is_none());
+        })
+        .unwrap();
+        let runs = run_actions(&commands);
+        assert_eq!(runs.len(), 1, "{:?}", commands.borrow());
+        let Command::RunGitAction {
+            action,
+            file_paths,
+            feature_branch,
+            ..
+        } = &runs[0]
+        else {
+            unreachable!()
+        };
+        assert_eq!(*action, GitAction::Commit);
+        assert_eq!(file_paths, &Some(vec!["a.rs".to_owned()]));
+        assert!(!feature_branch);
+    }
+
+    #[gpui_kit::test]
+    fn committing_every_file_names_none_and_a_new_branch_sets_the_flag(cx: &mut TestAppContext) {
+        let (window, _workspace, commands, _, pushed) = open_with_hooks(cx);
+        let tx = pushed.borrow().clone().unwrap();
+        load(
+            cx,
+            &tx,
+            GitStatus {
+                behind: 1,
+                is_default_ref: true,
+                branch: Some("main".into()),
+                ..dirty_feature()
+            },
+        );
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("git-quick-action", cx);
+            window.render_frame(cx);
+            window.click("git-commit-branch", cx);
+        })
+        .unwrap();
+        // "Commit on new branch" needs no default-branch question.
+        let runs = run_actions(&commands);
+        assert!(
+            matches!(
+                runs.as_slice(),
+                [Command::RunGitAction {
+                    action: GitAction::Commit,
+                    feature_branch: true,
+                    file_paths: None,
+                    ..
+                }]
+            ),
+            "{runs:?}"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn an_outcome_shows_with_its_button_and_a_failure_says_why(cx: &mut TestAppContext) {
+        let (window, workspace, commands, _, pushed) = open_with_hooks(cx);
+        let tx = pushed.borrow().clone().unwrap();
+        load(
+            cx,
+            &tx,
+            GitStatus {
+                ahead: 1,
+                ahead_of_default: 1,
+                ..dirty_feature()
+            }
+            .tap(|s| s.files.clear()),
+        );
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("git-quick-action", cx);
+        })
+        .unwrap();
+        let action_id = match &run_actions(&commands)[0] {
+            Command::RunGitAction { action_id, .. } => action_id.clone(),
+            _ => unreachable!(),
+        };
+        tx.try_send(Update::GitActionFinished {
+            thread_id: ThreadId::new("t-sidebar"),
+            action_id: action_id.clone(),
+            result: Ok(GitActionResult {
+                notice: GitNotice {
+                    title: "Created PR #7".into(),
+                    description: Some("Add things".into()),
+                    cta: Cta::OpenPullRequest {
+                        label: "View PR".into(),
+                        url: "https://github.com/a/b/pull/7".into(),
+                    },
+                    failed: false,
+                },
+                created_branch: None,
+            }),
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("git-notice").is_some());
+            assert!(window.try_find("git-notice-cta").is_some());
+            let git = workspace
+                .read(cx)
+                .state()
+                .git(&ThreadId::new("t-sidebar"))
+                .unwrap();
+            assert!(!git.busy());
+            assert_eq!(git.notice.as_ref().unwrap().title, "Created PR #7");
+            // Dismissing it clears the strip.
+            window.click("git-notice-dismiss", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("git-notice").is_none());
+        })
+        .unwrap();
+        // The status is read again after an action.
+        GIT_READS.with(|reads| assert!(reads.borrow().len() >= 2, "{:?}", reads.borrow()));
+
+        // A failure stays and names what went wrong.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("git-quick-action", cx);
+        })
+        .unwrap();
+        let second = match run_actions(&commands).last().unwrap() {
+            Command::RunGitAction { action_id, .. } => action_id.clone(),
+            _ => unreachable!(),
+        };
+        tx.try_send(Update::GitActionFinished {
+            thread_id: ThreadId::new("t-sidebar"),
+            action_id: second,
+            result: Err("Git command failed: push rejected".into()),
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, _, cx| {
+            let git = workspace
+                .read(cx)
+                .state()
+                .git(&ThreadId::new("t-sidebar"))
+                .unwrap();
+            let notice = git.notice.as_ref().unwrap();
+            assert!(notice.failed);
+            assert_eq!(notice.title, "Action failed");
+            assert_eq!(
+                notice.description.as_deref(),
+                Some("Git command failed: push rejected")
+            );
+        })
+        .unwrap();
+        let _ = (GitPullRequest {
+            number: 1,
+            title: String::new(),
+            url: String::new(),
+            open: true,
+        },);
+    }
+
+    #[gpui_kit::test]
+    fn a_feature_branch_the_action_made_becomes_the_threads_branch(cx: &mut TestAppContext) {
+        let (window, _workspace, commands, _, pushed) = open_with_hooks(cx);
+        let tx = pushed.borrow().clone().unwrap();
+        load(cx, &tx, dirty_feature());
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("git-quick-action", cx);
+        })
+        .unwrap();
+        let action_id = match &run_actions(&commands)[0] {
+            Command::RunGitAction { action_id, .. } => action_id.clone(),
+            _ => unreachable!(),
+        };
+        tx.try_send(Update::GitActionFinished {
+            thread_id: ThreadId::new("t-sidebar"),
+            action_id,
+            result: Ok(GitActionResult {
+                notice: GitNotice {
+                    title: "Committed abc1234".into(),
+                    description: None,
+                    cta: Cta::None,
+                    failed: false,
+                },
+                created_branch: Some("feature/new-one".into()),
+            }),
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(
+            commands.borrow().iter().any(|c| matches!(
+                c,
+                Command::SetThreadBranch { branch, .. } if branch == "feature/new-one"
+            )),
+            "{:?}",
+            commands.borrow()
+        );
+    }
+
+    trait Tap: Sized {
+        fn tap(mut self, f: impl FnOnce(&mut Self)) -> Self {
+            f(&mut self);
+            self
+        }
+    }
+    impl Tap for GitStatus {}
+}
+
+// ---- desktop notifications ------------------------------------------------------------------
+
+/// The demo's running thread `t-flaky`, as it is after `change`.
+fn flaky_after(change: impl FnOnce(&mut kiln_app::model::ThreadShell)) -> Update {
+    let mut shell = demo_snapshot(Utc::now())
+        .threads
+        .into_iter()
+        .find(|t| t.id == ThreadId::new("t-flaky"))
+        .unwrap();
+    shell.activity.latest_run_id = Some("run-1".into());
+    change(&mut shell);
+    Update::ThreadUpserted(shell)
+}
+
+fn finished(shell: &mut kiln_app::model::ThreadShell) {
+    shell.session = Some(kiln_app::model::SessionStatus::Ready);
+    shell.activity.latest_run_ok = true;
+    shell.activity.run_completed_at = Some(
+        chrono::DateTime::parse_from_rfc3339("2026-01-01T10:00:00Z")
+            .unwrap()
+            .to_utc(),
+    );
+}
+
+#[gpui_kit::test]
+fn a_finished_background_thread_notifies_and_clicking_the_notification_opens_it(
+    cx: &mut TestAppContext,
+) {
+    use kiln_app::model::{NotificationMode, NotificationSettings};
+    use kiln_app::notify::{Desktop, FakeDelivery};
+    let (window, workspace, _, _, pushed) = open_with_hooks(cx);
+    let delivery = FakeDelivery::new();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        workspace.update(cx, |ws, cx| {
+            ws.set_notification_delivery(delivery.clone());
+            ws.set_notification_settings(
+                NotificationSettings {
+                    mode: NotificationMode::NotificationsAndSound,
+                    in_app: false,
+                },
+                cx,
+            );
+        });
+    })
+    .unwrap();
+    let tx = pushed.borrow().clone().unwrap();
+
+    // Still running with a changed title: nothing to say.
+    tx.try_send(flaky_after(|s| s.title = "Fix the flaky test".into()))
+        .unwrap();
+    cx.run_until_parked();
+    assert!(delivery.shown().is_empty() && delivery.played().is_empty());
+
+    tx.try_send(flaky_after(|s| {
+        s.title = "Fix the flaky test".into();
+        finished(s);
+    }))
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        delivery.shown(),
+        [Desktop {
+            title: "Thread completed".into(),
+            body: "Fix the flaky test".into()
+        }]
+    );
+    assert_eq!(
+        delivery.played(),
+        [kiln_app::model::notifications::Sound::Completion]
+    );
+
+    // The same thread again is not news.
+    tx.try_send(flaky_after(finished)).unwrap();
+    cx.run_until_parked();
+    assert_eq!(delivery.shown().len(), 1);
+
+    // Clicking the notification opens the thread.
+    cx.update(|cx| {
+        assert_eq!(
+            workspace.read(cx).state().selected(),
+            Some(&ThreadId::new("t-sidebar"))
+        );
+    });
+    delivery.click(0);
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert_eq!(
+            workspace.read(cx).state().selected(),
+            Some(&ThreadId::new("t-flaky"))
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn nothing_notifies_while_the_modes_are_off(cx: &mut TestAppContext) {
+    use kiln_app::notify::FakeDelivery;
+    let (window, workspace, _, _, pushed) = open_with_hooks(cx);
+    let delivery = FakeDelivery::new();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        workspace.update(cx, |ws, _| ws.set_notification_delivery(delivery.clone()));
+    })
+    .unwrap();
+    let tx = pushed.borrow().clone().unwrap();
+    tx.try_send(flaky_after(|_| {})).unwrap();
+    tx.try_send(flaky_after(finished)).unwrap();
+    cx.run_until_parked();
+    assert!(delivery.shown().is_empty() && delivery.played().is_empty());
+}
+
+#[gpui_kit::test]
+fn a_window_in_front_shows_a_toast_for_another_thread_and_opening_it_closes_the_toast(
+    cx: &mut TestAppContext,
+) {
+    use kiln_app::model::{NotificationMode, NotificationSettings, PendingRequest};
+    use kiln_app::notify::FakeDelivery;
+    let (window, workspace, _, _, pushed) = open_with_hooks(cx);
+    let delivery = FakeDelivery::new();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        workspace.update(cx, |ws, cx| {
+            ws.set_notification_delivery(delivery.clone());
+            ws.set_window_active(true);
+            ws.set_notification_settings(
+                NotificationSettings {
+                    mode: NotificationMode::Notifications,
+                    in_app: true,
+                },
+                cx,
+            );
+        });
+    })
+    .unwrap();
+    let tx = pushed.borrow().clone().unwrap();
+    tx.try_send(flaky_after(|s| {
+        s.activity.pending_request = Some(PendingRequest {
+            is_question: true,
+            created_at: Utc::now(),
+        });
+        s.activity.pending_request_id = Some("req-1".into());
+    }))
+    .unwrap();
+    cx.run_until_parked();
+    // In front: a toast, not a system notification.
+    assert!(delivery.shown().is_empty());
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let toasts = workspace.read(cx).state().toasts().to_vec();
+        assert_eq!(toasts.len(), 1);
+        assert_eq!(toasts[0].alert.body, "Fix flaky checkpoint test");
+        assert!(window.try_find("toast-1").is_some());
+        window.click("toast-open-1", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            workspace.read(cx).state().selected(),
+            Some(&ThreadId::new("t-flaky"))
+        );
+        assert!(workspace.read(cx).state().toasts().is_empty());
+        assert!(window.try_find("toast-1").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn settings_choose_the_notification_mode_and_the_in_app_toggle_and_keep_them(
+    cx: &mut TestAppContext,
+) {
+    use kiln_app::model::{NotificationMode, Preferences};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ui-preferences.json");
+    let (window, workspace, _, _, _) = open_sized(cx, size(px(1200.), px(2600.)));
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        workspace.update(cx, |ws, cx| {
+            ws.set_preferences_file(path.clone(), window, cx)
+        });
+        window.click("open-settings", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("settings-notifications").is_some());
+        // Off until chosen, as in T3.
+        assert!(!workspace.read(cx).state().notification_settings().enabled());
+        window.click("notify-mode-notifications-and-sound", cx);
+        window.click("notify-in-app-switch", cx);
+        window.render_frame(cx);
+        let settings = workspace.read(cx).state().notification_settings();
+        assert_eq!(settings.mode, NotificationMode::NotificationsAndSound);
+        assert!(settings.in_app);
+    })
+    .unwrap();
+    let saved = Preferences::load(&path).notifications;
+    assert_eq!(saved.mode, NotificationMode::NotificationsAndSound);
+    assert!(saved.in_app);
+}
+
+// ---- attachments ------------------------------------------------------------------------
+
+const PNG: &[u8] =
+    b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89";
+
+#[gpui_kit::test]
+fn pasting_an_image_adds_a_thumbnail_that_goes_with_the_next_message_and_can_be_removed(
+    cx: &mut TestAppContext,
+) {
+    let (window, workspace, commands) = open(cx);
+    let step = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+        cx.update_window(window.into(), |_, window, cx| f(window, cx))
+            .unwrap();
+    };
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        window.click("thread-t-relay", cx);
+        workspace
+            .read(cx)
+            .composer_focus_handle(cx)
+            .focus(window, cx);
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_image(
+            &gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, PNG.to_vec()),
+        ));
+    });
+    step(cx, &|window, cx| window.press("secondary-v", cx));
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        let attachments = workspace.read(cx).state().composer_attachments().to_vec();
+        assert_eq!(attachments.len(), 1, "the paste became an attachment");
+        assert_eq!(attachments[0].mime_type, "image/png");
+        assert_eq!(attachments[0].name, "pasted-image-1.png");
+        // The thumbnail is on screen, with its remove button.
+        window.find(format!("attachment-{}", attachments[0].id));
+    });
+
+    // Remove it with its ×, paste again, and send with some text.
+    step(cx, &|window, cx| {
+        let id = workspace.read(cx).state().composer_attachments()[0].id;
+        window.click(format!("attachment-remove-{id}"), cx);
+        assert!(workspace.read(cx).state().composer_attachments().is_empty());
+        // Clicking the × took the focus.
+        workspace
+            .read(cx)
+            .composer_focus_handle(cx)
+            .focus(window, cx);
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_image(
+            &gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, PNG.to_vec()),
+        ));
+    });
+    step(cx, &|window, cx| window.press("secondary-v", cx));
+    step(cx, &|window, cx| window.input("what is this?", cx));
+    step(cx, &|window, cx| window.press("enter", cx));
+
+    let sent = commands.borrow().clone();
+    let Command::SendMessage {
+        text, attachments, ..
+    } = &sent[0]
+    else {
+        panic!("expected SendMessage, got {sent:?}");
+    };
+    assert_eq!(text, "what is this?");
+    assert_eq!(attachments.len(), 1);
+    assert_eq!(&*attachments[0].bytes, PNG);
+    cx.update(|cx| assert!(workspace.read(cx).state().composer_attachments().is_empty()));
+}
+
+#[gpui_kit::test]
+fn a_dropped_file_becomes_a_chip_and_an_unsendable_one_is_a_notice(cx: &mut TestAppContext) {
+    let (window, workspace, _) = open(cx);
+    let dir = tempfile::tempdir().unwrap();
+    let notes = dir.path().join("notes.txt");
+    std::fs::write(&notes, "hello").unwrap();
+    let bmp = dir.path().join("old.bmp");
+    std::fs::write(&bmp, "bmp").unwrap();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("thread-t-relay", cx);
+        workspace.update(cx, |w, cx| {
+            w.attach_paths(vec![notes.clone(), bmp.clone()], cx)
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let attachments = workspace.read(cx).state().composer_attachments().to_vec();
+        assert_eq!(attachments.len(), 1, "{attachments:?}");
+        assert_eq!(attachments[0].name, "notes.txt");
+        assert_eq!(attachments[0].mime_type, "text/plain");
+        assert_eq!(
+            workspace.read(cx).notice(),
+            Some("'old.bmp' is an image type that cannot be sent.")
+        );
+    })
+    .unwrap();
+}
+
+// ---- the composer's popup, queue and follow-ups (F2) -----------------------------------------
+
+mod composer_f2 {
+    use super::*;
+    use kiln_app::model::{
+        Catalog, ComposerTarget, EntryKind, EnvironmentId, FileEntry, ItemId, QueuedMessage,
+        SendMode, SessionStatus, ThreadQueue,
+    };
+    use std::time::Duration;
+
+    fn catalog() -> Catalog {
+        let provider = |id: &str| {
+            serde_json::json!({
+                "instanceId": id, "driver": id, "displayName": id,
+                "enabled": true, "installed": true, "status": "ready",
+                "models": [{"slug": "m1", "name": "M1", "isCustom": false},
+                           {"slug": "m2", "name": "M2", "isCustom": false}],
+                "slashCommands": [
+                    {"name": "compact", "description": "Summarize the conversation"},
+                    {"name": "cost", "description": "Show cost"}
+                ],
+                "skills": [{"name": "review", "description": "Review the changes",
+                            "path": "/s/SKILL.md", "enabled": true}]
+            })
+        };
+        Catalog::from_wire(&[provider("codex"), provider("claudeAgent")])
+    }
+
+    type Opened = (
+        WindowHandle<Root>,
+        Entity<Workspace>,
+        Rc<RefCell<Vec<Command>>>,
+        async_channel::Sender<Update>,
+    );
+
+    /// A window on the demo thread `t-relay` with the commands above available and its composer
+    /// focused.
+    fn open_composer(cx: &mut TestAppContext) -> Opened {
+        let (window, workspace, commands, _, pushed) = open_with_hooks(cx);
+        let tx = pushed.borrow().clone().unwrap();
+        tx.try_send(Update::ProvidersUpdated {
+            environment_id: EnvironmentId::new("env-local"),
+            catalog: catalog(),
+        })
+        .unwrap();
+        cx.run_until_parked();
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            window.click("thread-t-relay", cx);
+            workspace
+                .read(cx)
+                .composer_focus_handle(cx)
+                .focus(window, cx);
+        });
+        (window, workspace, commands, tx)
+    }
+
+    fn rows(window: &mut gpui_kit::Window) -> usize {
+        window.find_all("composer-menu-row-0").len()
+            + (1..30)
+                .take_while(|ix| window.try_find(format!("composer-menu-row-{ix}")).is_some())
+                .count()
+    }
+
+    #[gpui_kit::test]
+    fn a_slash_opens_the_command_list_and_enter_picks_the_highlighted_row(cx: &mut TestAppContext) {
+        let (window, workspace, commands, _tx) = open_composer(cx);
+        step_in(cx, window, &|window, cx| window.input("/", cx));
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("composer-menu").is_some());
+            // /model, /compact, /cost, /skill:review
+            assert_eq!(rows(window), 4);
+        });
+        step_in(cx, window, &|window, cx| window.press("down", cx));
+        step_in(cx, window, &|window, cx| window.press("enter", cx));
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert_eq!(workspace.read(cx).composer_value(cx), "/compact ");
+            assert_eq!(workspace.read(cx).state().draft(), "/compact ");
+            assert!(window.try_find("composer-menu").is_none());
+        });
+        // Picking is not sending.
+        assert!(commands.borrow().is_empty(), "{:?}", commands.borrow());
+    }
+
+    #[gpui_kit::test]
+    fn typing_narrows_the_list_and_escape_closes_it(cx: &mut TestAppContext) {
+        let (window, _workspace, _commands, _tx) = open_composer(cx);
+        step_in(cx, window, &|window, cx| window.input("/co", cx));
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert_eq!(rows(window), 2);
+        });
+        step_in(cx, window, &|window, cx| window.press("escape", cx));
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("composer-menu").is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn tab_picks_and_a_click_picks_the_row_clicked(cx: &mut TestAppContext) {
+        let (window, workspace, _commands, _tx) = open_composer(cx);
+        step_in(cx, window, &|window, cx| window.input("/", cx));
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            window.click("composer-menu-row-2", cx);
+        });
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert_eq!(workspace.read(cx).composer_value(cx), "/cost ");
+        });
+        step_in(cx, window, &|window, cx| window.input("$re", cx));
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert_eq!(rows(window), 1);
+        });
+        step_in(cx, window, &|window, cx| window.press("tab", cx));
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert_eq!(workspace.read(cx).composer_value(cx), "/cost $review ");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn enter_with_no_matching_command_sends_the_text(cx: &mut TestAppContext) {
+        let (window, _workspace, commands, _tx) = open_composer(cx);
+        step_in(cx, window, &|window, cx| window.input("/nothing", cx));
+        step_in(cx, window, &|window, cx| window.render_frame(cx));
+        step_in(cx, window, &|window, cx| window.press("enter", cx));
+        let sent = commands.borrow().clone();
+        assert!(
+            matches!(&sent[..], [Command::SendMessage { text, .. }] if text == "/nothing"),
+            "{sent:?}"
+        );
+    }
+
+    fn entry(path: &str) -> FileEntry {
+        FileEntry {
+            path: path.into(),
+            kind: EntryKind::File,
+            ignored: false,
+        }
+    }
+
+    #[gpui_kit::test]
+    fn at_searches_the_workspace_and_a_pick_becomes_a_chip(cx: &mut TestAppContext) {
+        let (window, workspace, commands, tx) = open_composer(cx);
+        step_in(cx, window, &|window, cx| window.input("look at @ma", cx));
+        step_in(cx, window, &|window, cx| window.render_frame(cx));
+        // The search waits out a short rest, so a word typed fast is searched once.
+        let searched = |commands: &Rc<RefCell<Vec<Command>>>| -> Vec<(String, String)> {
+            commands
+                .borrow()
+                .iter()
+                .filter_map(|c| match c {
+                    Command::SearchEntries { query, cwd, .. } => Some((query.clone(), cwd.clone())),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert!(
+            searched(&commands)
+                .iter()
+                .all(|(query, _)| query.is_empty())
+        );
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        let searches = searched(&commands);
+        let (query, cwd) = searches.last().unwrap();
+        assert_eq!(query, "ma");
+        assert!(!cwd.is_empty());
+        assert_eq!(searches.iter().filter(|(q, _)| q == "ma").count(), 1);
+
+        tx.try_send(Update::EntriesSearched {
+            target: ComposerTarget::Thread(ThreadId::new("t-relay")),
+            query: "ma".into(),
+            result: Ok(vec![entry("src/main.rs"), entry("README.md")]),
+        })
+        .unwrap();
+        cx.run_until_parked();
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert_eq!(rows(window), 2);
+        });
+        step_in(cx, window, &|window, cx| window.press("enter", cx));
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            let ws = workspace.read(cx);
+            assert_eq!(ws.composer_value(cx), "look at [main.rs](src/main.rs) ");
+            assert_eq!(ws.state().draft(), "look at [main.rs](src/main.rs) ");
+            // One atomic chip, shown by the file's name.
+            assert_eq!(ws.composer_chips(cx), ["main.rs"]);
+        });
+        // Typing on keeps the chip and sends the link as the message's text.
+        step_in(cx, window, &|window, cx| window.input("please", cx));
+        step_in(cx, window, &|window, cx| window.press("enter", cx));
+        let sent = commands.borrow().clone();
+        let Some(Command::SendMessage { text, .. }) = sent.last() else {
+            panic!("{sent:?}");
+        };
+        assert_eq!(text, "look at [main.rs](src/main.rs) please");
+    }
+
+    #[gpui_kit::test]
+    fn a_chip_is_removed_whole_by_backspace(cx: &mut TestAppContext) {
+        let (window, workspace, _commands, tx) = open_composer(cx);
+        step_in(cx, window, &|window, cx| window.input("@ma", cx));
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        tx.try_send(Update::EntriesSearched {
+            target: ComposerTarget::Thread(ThreadId::new("t-relay")),
+            query: "ma".into(),
+            result: Ok(vec![entry("src/main.rs")]),
+        })
+        .unwrap();
+        cx.run_until_parked();
+        step_in(cx, window, &|window, cx| window.render_frame(cx));
+        step_in(cx, window, &|window, cx| window.press("tab", cx));
+        step_in(cx, window, &|window, cx| window.press("backspace", cx));
+        step_in(cx, window, &|window, cx| window.press("backspace", cx));
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert_eq!(workspace.read(cx).composer_value(cx), "");
+            assert!(workspace.read(cx).composer_chips(cx).is_empty());
+        });
+    }
+
+    fn make_running(
+        cx: &mut TestAppContext,
+        window: WindowHandle<Root>,
+        workspace: &Entity<Workspace>,
+        tx: &async_channel::Sender<Update>,
+    ) {
+        let mut shell = cx.update(|cx| {
+            workspace
+                .read(cx)
+                .state()
+                .thread(&ThreadId::new("t-relay"))
+                .unwrap()
+                .clone()
+        });
+        shell.session = Some(SessionStatus::Running);
+        tx.try_send(Update::ThreadUpserted(shell)).unwrap();
+        cx.run_until_parked();
+        step_in(cx, window, &|window, cx| window.render_frame(cx));
+    }
+
+    #[gpui_kit::test]
+    fn while_the_agent_works_enter_steers_and_the_modifier_queues(cx: &mut TestAppContext) {
+        let (window, workspace, commands, tx) = open_composer(cx);
+        make_running(cx, window, &workspace, &tx);
+        step_in(cx, window, &|window, cx| {
+            // Stop, and a send beside it once there is text.
+            assert!(window.try_find("stop").is_some());
+            window.input("one more thing", cx);
+        });
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("send").is_some());
+            assert!(window.try_find("stop").is_some());
+        });
+        step_in(cx, window, &|window, cx| window.press("enter", cx));
+        step_in(cx, window, &|window, cx| window.input("and this", cx));
+        step_in(cx, window, &|window, cx| {
+            window.press("secondary-enter", cx)
+        });
+        let modes: Vec<SendMode> = commands
+            .borrow()
+            .iter()
+            .filter_map(|c| match c {
+                Command::SendMessage { mode, .. } => Some(*mode),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(modes, [SendMode::Steer, SendMode::Queue]);
+    }
+
+    #[gpui_kit::test]
+    fn the_context_chip_shows_and_usage_limits_opens_the_strip_instead_of_sending(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, workspace, commands, tx) = open_composer(cx);
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            // Nothing measured and no limits for this (Codex) thread: no chip.
+            assert!(window.try_find("usage-chip").is_none());
+        });
+        tx.try_send(Update::ContextLoaded {
+            thread_id: ThreadId::new("t-relay"),
+            context: Some(kiln_app::model::usage::ContextWindow {
+                used_tokens: 12_400,
+                max_tokens: Some(200_000),
+                auto_compact_threshold: None,
+                updated_at: None,
+            }),
+        })
+        .unwrap();
+        cx.run_until_parked();
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("usage-chip").is_some());
+            // This thread's provider has no limits, so there is no strip to open and the
+            // command is an ordinary prompt.
+            window.click("usage-chip", cx);
+        });
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("usage-strip").is_none());
+        });
+        cx.read(|cx| {
+            assert!(
+                workspace
+                    .read(cx)
+                    .state()
+                    .context_window(&ThreadId::new("t-relay"))
+                    .is_some()
+            )
+        });
+        let _ = commands;
+    }
+
+    #[gpui_kit::test]
+    fn usage_limits_on_a_provider_with_limits_opens_the_strip_instead_of_sending(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, workspace, commands, tx) = open_composer(cx);
+        // The demo's Claude threads run on the provider that reports limits.
+        tx.try_send(Update::ProvidersUpdated {
+            environment_id: EnvironmentId::new("env-local"),
+            catalog: kiln_app::model::catalog::Catalog::from_wire(&[serde_json::json!({
+                "instanceId": "claudeAgent", "driver": "claudeAgent", "displayName": "Claude",
+                "enabled": true, "installed": true, "status": "ready",
+                "slashCommands": [{"name": "usage-limits",
+                                   "description": "Show this provider's usage limits"}],
+                "usageLimits": {"checkedAt": "2026-12-02T08:00:00.000Z", "windows": [
+                    {"id": "five_hour", "kind": "session", "label": "Session", "usedPercent": 71.0}]},
+                "models": [{"slug": "claude-opus-5-5", "name": "Claude Opus 5.5", "isCustom": false}]
+            })]),
+        })
+        .unwrap();
+        cx.run_until_parked();
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            window.click("thread-t-sidebar", cx);
+            workspace
+                .read(cx)
+                .composer_focus_handle(cx)
+                .focus(window, cx);
+        });
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("usage-chip").is_some());
+            assert!(window.try_find("usage-strip").is_none());
+            window.click("usage-chip", cx);
+        });
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("usage-strip").is_some());
+            window.click("usage-strip-dismiss", cx);
+        });
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("usage-strip").is_none());
+            workspace
+                .read(cx)
+                .composer_focus_handle(cx)
+                .focus(window, cx);
+            window.input("/usage-limits", cx);
+        });
+        step_in(cx, window, &|window, cx| window.press("enter", cx));
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("usage-strip").is_some());
+            assert_eq!(workspace.read(cx).composer_value(cx), "");
+        });
+        assert!(
+            !commands
+                .borrow()
+                .iter()
+                .any(|c| matches!(c, Command::SendMessage { .. })),
+            "the command is the client's, not a prompt"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_run_that_stopped_on_a_usage_limit_says_so_above_the_composer(cx: &mut TestAppContext) {
+        let (window, workspace, _commands, tx) = open_composer(cx);
+        let mut shell = cx.read(|cx| {
+            workspace
+                .read(cx)
+                .state()
+                .thread(&ThreadId::new("t-relay"))
+                .cloned()
+                .unwrap()
+        });
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("usage-limit-banner").is_none());
+        });
+        shell.activity.usage_limited = true;
+        shell.activity.run_active = false;
+        shell.activity.usage_limit_reset_at = Some(Utc::now() + chrono::Duration::hours(2));
+        tx.try_send(Update::ThreadUpserted(shell)).unwrap();
+        cx.run_until_parked();
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("usage-limit-banner").is_some());
+        });
+    }
+
+    fn queued(run: &str, text: &str) -> QueuedMessage {
+        QueuedMessage {
+            run_id: run.into(),
+            message_id: ItemId::new(format!("m-{run}")),
+            text: text.into(),
+            attachments: Vec::new(),
+        }
+    }
+
+    #[gpui_kit::test]
+    fn queued_messages_show_above_the_composer_and_can_be_removed_steered_or_edited(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, workspace, commands, tx) = open_composer(cx);
+        make_running(cx, window, &workspace, &tx);
+        tx.try_send(Update::QueueLoaded {
+            thread_id: ThreadId::new("t-relay"),
+            queue: ThreadQueue {
+                messages: vec![queued("r1", "first thing"), queued("r2", "second thing")],
+                can_promote: true,
+                ..ThreadQueue::default()
+            },
+        })
+        .unwrap();
+        cx.run_until_parked();
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("queued-messages").is_some());
+            assert!(window.try_find("queued-row-r1").is_some());
+            assert!(window.try_find("queued-row-r2").is_some());
+            // Not sendable now: the agent is still working.
+            assert!(window.try_find("queued-send-now-r1").is_none());
+            window.click("queued-remove-r1", cx);
+        });
+        step_in(cx, window, &|window, cx| {
+            window.click("queued-steer-r2", cx);
+        });
+        let sent = commands.borrow().clone();
+        assert!(
+            matches!(
+                &sent[..],
+                [
+                    Command::CancelQueuedRun { run_id: a, .. },
+                    Command::SteerQueuedRun { run_id: b, .. }
+                ] if a == "r1" && b == "r2"
+            ),
+            "{sent:?}"
+        );
+        commands.borrow_mut().clear();
+
+        step_in(cx, window, &|window, cx| window.click("queued-edit-r2", cx));
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert_eq!(workspace.read(cx).composer_value(cx), "second thing");
+            assert!(window.try_find("queued-editing").is_some());
+            window.input("!", cx);
+        });
+        step_in(cx, window, &|window, cx| window.press("enter", cx));
+        let sent = commands.borrow().clone();
+        assert!(
+            matches!(
+                &sent[..],
+                [Command::EditQueuedRun { run_id, text, .. }]
+                    if run_id == "r2" && text == "second thing!"
+            ),
+            "{sent:?}"
+        );
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("queued-editing").is_none());
+            assert_eq!(workspace.read(cx).composer_value(cx), "");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_stopped_threads_queue_offers_send_now_and_cancelling_an_edit_restores_the_draft(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, workspace, commands, tx) = open_composer(cx);
+        tx.try_send(Update::QueueLoaded {
+            thread_id: ThreadId::new("t-relay"),
+            queue: ThreadQueue {
+                messages: vec![queued("r1", "first thing")],
+                can_send_now: true,
+                held: true,
+                ..ThreadQueue::default()
+            },
+        })
+        .unwrap();
+        cx.run_until_parked();
+        step_in(cx, window, &|window, cx| window.input("my draft", cx));
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("queued-steer-r1").is_none());
+            window.click("queued-edit-r1", cx);
+        });
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert_eq!(workspace.read(cx).composer_value(cx), "first thing");
+            window.click("queued-edit-cancel", cx);
+        });
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert_eq!(workspace.read(cx).composer_value(cx), "my draft");
+            window.click("queued-send-now-r1", cx);
+        });
+        let sent = commands.borrow().clone();
+        assert!(
+            matches!(&sent[..], [Command::StartQueuedRun { run_id, .. }] if run_id == "r1"),
+            "{sent:?}"
+        );
+    }
+}
+
+/// Opens the workspace as if on `platform` with the window decorated by `decorations`, and
+/// reports which of the window controls (minimise, maximise, close) were drawn.
+fn window_controls_drawn(
+    cx: &mut TestAppContext,
+    platform: kiln_app::ui::Platform,
+    decorations: gpui_kit::Decorations,
+) -> Vec<&'static str> {
+    let (window, _, _) = open(cx);
+    cx.update(|cx| kiln_app::ui::set_window_platform(platform, cx));
+    cx.simulate_window_decorations_change(window.into(), decorations);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        ["window-minimize", "window-maximize", "window-close"]
+            .into_iter()
+            .filter(|id| window.try_find(*id).is_some())
+            .collect()
+    })
+    .unwrap()
+}
+
+#[gpui_kit::test]
+fn linux_with_client_decorations_draws_its_own_window_controls(cx: &mut TestAppContext) {
+    let drawn = window_controls_drawn(
+        cx,
+        kiln_app::ui::Platform::Linux,
+        gpui_kit::Decorations::Client {
+            tiling: Default::default(),
+        },
+    );
+    assert_eq!(
+        drawn,
+        ["window-minimize", "window-maximize", "window-close"]
+    );
+}
+
+#[gpui_kit::test]
+fn linux_with_server_decorations_leaves_the_controls_to_the_window_manager(
+    cx: &mut TestAppContext,
+) {
+    let drawn = window_controls_drawn(
+        cx,
+        kiln_app::ui::Platform::Linux,
+        gpui_kit::Decorations::Server,
+    );
+    assert!(drawn.is_empty(), "{drawn:?}");
+}
+
+#[gpui_kit::test]
+fn macos_keeps_its_traffic_lights(cx: &mut TestAppContext) {
+    let drawn = window_controls_drawn(
+        cx,
+        kiln_app::ui::Platform::Mac,
+        gpui_kit::Decorations::Client {
+            tiling: Default::default(),
+        },
+    );
+    assert!(drawn.is_empty(), "{drawn:?}");
+}
+
+#[gpui_kit::test]
+fn the_close_control_closes_the_window(cx: &mut TestAppContext) {
+    let (window, _, _) = open(cx);
+    cx.update(|cx| kiln_app::ui::set_window_platform(kiln_app::ui::Platform::Linux, cx));
+    cx.simulate_window_decorations_change(
+        window.into(),
+        gpui_kit::Decorations::Client {
+            tiling: Default::default(),
+        },
+    );
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("window-close", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(cx.update_window(window.into(), |_, _, _| ()).is_err());
+}
+
+#[gpui_kit::test]
+fn buttons_in_our_title_bar_take_their_clicks_without_zooming_the_window(cx: &mut TestAppContext) {
+    // A double-click on the bar itself maximises the window (the test window can't, and
+    // panics if asked), so this passes only if the button keeps its presses to itself.
+    let (window, workspace, _) = open(cx);
+    cx.update(|cx| kiln_app::ui::set_window_platform(kiln_app::ui::Platform::Linux, cx));
+    cx.simulate_window_decorations_change(
+        window.into(),
+        gpui_kit::Decorations::Client {
+            tiling: Default::default(),
+        },
+    );
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let was_open = workspace.read(cx).right_panel_open();
+        window.click("toggle-right-panel", cx);
+        assert_ne!(workspace.read(cx).right_panel_open(), was_open);
+        window.double_click("toggle-right-panel", cx);
+    })
+    .unwrap();
+}

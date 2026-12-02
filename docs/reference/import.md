@@ -1,13 +1,13 @@
 # Importing a T3 Code installation (IMP1)
 
-How t3-rust brings another T3 Code installation's projects, threads and settings into the app's
+How Kiln brings another T3 Code installation's projects, threads and settings into the app's
 own server: what T3 already offers, where T3 keeps its data, which RPCs read a whole thread, and the
 design we chose. The source can be a data folder on this computer or another environment reached by
 pairing.
 
-Code: `t3-protocol/src/import.rs` (types), `t3-server/src/import/` (the target side and the local
-reader), `t3-client/src/import/` (the remote source, plan and engine), `t3-app/src/model/import.rs`
-and `ui/import_wizard.rs` (the wizard), and `t3-app/src/client/import.rs` (the backend glue).
+Code: `kiln-protocol/src/import.rs` (types), `kiln-server/src/import/` (the target side and the local
+reader), `kiln-client/src/import/` (the remote source, plan and engine), `kiln-app/src/model/import.rs`
+and `ui/import_wizard.rs` (the wizard), and `kiln-app/src/client/import.rs` (the backend glue).
 
 ## 1. What T3 has
 
@@ -58,7 +58,7 @@ Each row holds the wire entity in `payload_json`. Every table has a `thread_id` 
 rather than a payload: `title`, `workspace_root`, `scripts_json` and others.
 
 **Verified against a real server**, with T3 still running, i.e. the live-install case
-(`crates/t3-server/tests/oracle_import.rs`, ignored, one Haiku turn). What the files give equals
+(`crates/kiln-server/tests/oracle_import.rs`, ignored, one Haiku turn). What the files give equals
 what `getThreadProjection` gives, except for tool output (see §3). The capture is
 `fixtures/ws/oracle/import-thread.json`.
 
@@ -138,7 +138,7 @@ that cannot truncate its history.
 
 ## 6. Settings
 
-**Server settings** (`import/settings.rs`). The mapped keys are written to `<T3R_HOME>/settings.json`.
+**Server settings** (`import/settings.rs`). The mapped keys are written to `<KILN_HOME>/settings.json`.
 The file that was there before is kept once as `settings.json.before-import`.
 
 - **Mapped:** `sidebarAutoSettleAfterDays`, `sidebarAutoSettleOnMerge` and
@@ -198,7 +198,7 @@ The wizard is reachable from three places:
 
 - the Settings button "Import from T3 Code…", under Environments;
 - the command palette ("Import from T3 Code…");
-- **once on first run**, when `~/.t3/userdata` exists. The marker file is `<T3R_HOME>/import-offered`.
+- **once on first run**, when `~/.t3/userdata` exists. The marker file is `<KILN_HOME>/import-offered`.
 
 ## 8. Deferred
 

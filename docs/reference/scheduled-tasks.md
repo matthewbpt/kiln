@@ -4,7 +4,7 @@ How T3 runs prompts on a schedule, and what this server and app do about it. Sou
 `packages/contracts/src/scheduledTask.ts`, `apps/server/src/scheduledTasks/*`,
 `apps/web/src/components/settings/ScheduledTasksSettings.tsx`. Wire frames:
 `docs/reference/fixtures/ws/oracle/scheduled-tasks.json`, captured with the ignored test
-`crates/t3-server/tests/scheduled_tasks_oracle.rs` against a real `t3 serve` in a temp base dir (no
+`crates/kiln-server/tests/scheduled_tasks_oracle.rs` against a real `t3 serve` in a temp base dir (no
 model is ever asked: the one `runNow` uses a project that does not exist).
 
 ## 1. The task
@@ -85,14 +85,14 @@ Things the oracle showed that the TypeScript alone does not:
 
 ## 4. Where it lives here
 
-- `t3-protocol/src/scheduled_task.rs`: wire types.
-- `t3-domain/src/schedule.rs`: `next_run_at`, `is_same_schedule`, `is_missed_fixed_time_run` (pure,
+- `kiln-protocol/src/scheduled_task.rs`: wire types.
+- `kiln-domain/src/schedule.rs`: `next_run_at`, `is_same_schedule`, `is_missed_fixed_time_run` (pure,
   zone passed in; DST cases tested with `chrono-tz`).
-- `t3-store/src/scheduled_tasks.rs` + migration 3: the table and its guarded writes.
-- `t3-server/src/scheduled_tasks/`: `ScheduledTaskService` (options: clock, `ScheduleZone`, tick),
+- `kiln-store/src/scheduled_tasks.rs` + migration 3: the table and its guarded writes.
+- `kiln-server/src/scheduled_tasks/`: `ScheduledTaskService` (options: clock, `ScheduleZone`, tick),
   RPCs. Tests (`tests/scheduled_tasks.rs`) run with the scripted fake provider and a manual clock and
   call `RunningServer::scheduled_tasks().run_due()` themselves.
-- `t3-client/src/scheduled.rs`: the subscription state. `t3-app`: `model/scheduled.rs` (rows, labels,
+- `kiln-client/src/scheduled.rs`: the subscription state. `kiln-app`: `model/scheduled.rs` (rows, labels,
   the form draft and its validation), `ui/scheduled_tasks.rs`, demo data in `demo.rs`.
 
 ## 5. The page (T3: Settings → Scheduled tasks)

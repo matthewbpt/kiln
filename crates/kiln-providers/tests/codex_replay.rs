@@ -1,0 +1,749 @@
+//! The Codex adapter driven through T3's recorded `codex app-server` transcripts
+//! (`tests/fixtures/codex`, copied from the t3code testkit; `usage_limit` and
+//! `process_exit_mid_turn` are derived from `simple`).
+
+mod support;
+
+use kiln_providers::events::{ApprovalDecision, ProviderEvent, TurnStatus};
+use kiln_providers::provider::{
+    InteractionMode, NativeThread, ProviderAdapter, RuntimeMode, RuntimeRequestResponse,
+    SteerInput, TurnMessage,
+};
+use serde_json::{Value, json};
+use support::codex;
+use support::{WORKSPACE, collect_turn, collect_until, describe_all, token_usages, turn};
+
+fn json_of(event: &ProviderEvent) -> Value {
+    serde_json::to_value(event).unwrap()
+}
+
+/// The last `turn_item.updated` snapshot for an item id.
+fn last_item(events: &[ProviderEvent], id: &str) -> Value {
+    events
+        .iter()
+        .map(json_of)
+        .rfind(|e| e["type"] == "turn_item.updated" && e["turnItem"]["id"] == id)
+        .unwrap_or_else(|| panic!("no item {id}"))["turnItem"]
+        .clone()
+}
+
+fn methods(frames: &[Value]) -> Vec<&str> {
+    frames
+        .iter()
+        .map(|f| f["method"].as_str().unwrap_or("<response>"))
+        .collect()
+}
+
+#[tokio::test]
+async fn simple_turn_streams_the_reply_and_completes() {
+    let replay = codex::replay("simple");
+    let (session, mut events) = codex::open(&replay, RuntimeMode::FullAccess).await;
+    let prompt = &replay.prompts()[0];
+    assert_eq!(
+        Some(session.native_thread_id().to_string()),
+        replay.native_thread_id()
+    );
+
+    session
+        .start_turn(turn("turn-1", "msg-1", prompt))
+        .await
+        .unwrap();
+    let seen = collect_turn(&mut events).await;
+    replay.script.finished().await.unwrap();
+
+    assert_eq!(
+        describe_all(&seen),
+        [
+            "session starting",
+            "session ready",
+            "turn turn-1 running",
+            &format!("item user_message user:msg-1 completed: {prompt}"),
+            "item assistant_message msg_08fda0295ef7a774016ab5bd70c40887d080d27158f71dce50 completed: fixture simple ok",
+            "terminal turn-1 completed",
+        ]
+    );
+    // The turn carries Codex's own turn id, and the terminal the final token usage.
+    let running = json_of(&seen[2]);
+    assert_eq!(
+        running["turn"]["nativeTurnId"],
+        "01a0d5eb-f176-71d0-8e1c-a459700443de"
+    );
+    assert_eq!(running["turn"]["model"], "gpt-6-luna");
+    let terminal = json_of(seen.last().unwrap());
+    assert_eq!(terminal["usage"]["total"]["totalTokens"], 22737);
+    assert_eq!(terminal["threadDisposition"], "reusable");
+    // `thread/tokenUsage/updated` reports how full the context window is, as it happens.
+    assert_eq!(
+        token_usages(&seen),
+        [
+            json!({"usedTokens": 22_737, "maxTokens": 258_400, "inputTokens": 22_730,
+                "cachedInputTokens": 6912, "outputTokens": 7, "reasoningOutputTokens": 0})
+        ]
+    );
+
+    // The handshake, per-thread config and first turn, as T3 sends them.
+    let written = replay.script.outbound_frames();
+    assert_eq!(
+        methods(&written),
+        [
+            "initialize",
+            "initialized",
+            "config/read",
+            "thread/start",
+            "thread/name/set",
+            "config/read",
+            "turn/start"
+        ]
+    );
+    assert_eq!(
+        written[3]["params"],
+        json!({
+            "cwd": WORKSPACE,
+            "model": "gpt-6-luna",
+            "config": {
+                "tools.update_plan.enabled": true,
+                "mcp_optional_startup_grace_ms": 10000,
+                "features.concurrent_reasoning_summaries": true,
+                "shell_environment_policy.set.T3CODE_THREAD_ID": "thread-1",
+            }
+        })
+    );
+    assert_eq!(
+        written[6]["params"]["sandboxPolicy"],
+        json!({"type": "dangerFullAccess"})
+    );
+    assert_eq!(written[6]["params"]["approvalsReviewer"], "user");
+    assert_eq!(
+        written[6]["params"]["collaborationMode"],
+        json!({"mode": "default", "settings": {"model": "gpt-6-luna"}})
+    );
+    session.close().await;
+}
+
+#[tokio::test]
+async fn second_turn_reuses_the_thread_and_the_process() {
+    let replay = codex::replay("multi_turn");
+    let (session, mut events) = codex::open(&replay, RuntimeMode::FullAccess).await;
+    let prompts = replay.prompts();
+
+    session
+        .start_turn(turn("turn-1", "msg-1", &prompts[0]))
+        .await
+        .unwrap();
+    let first = collect_turn(&mut events).await;
+    session
+        .start_turn(turn("turn-2", "msg-2", &prompts[1]))
+        .await
+        .unwrap();
+    let second = collect_turn(&mut events).await;
+    replay.script.finished().await.unwrap();
+
+    assert_eq!(
+        describe_all(&first)[2..],
+        [
+            "turn turn-1 running".to_string(),
+            format!("item user_message user:msg-1 completed: {}", prompts[0]),
+            "item assistant_message msg_06900ecb02a780a6016ab5bdbcd76887d0ba52ca8fee9da2e1 completed: first fixture turn complete".into(),
+            "terminal turn-1 completed".into(),
+        ]
+    );
+    assert_eq!(
+        describe_all(&second),
+        [
+            "turn turn-2 running".to_string(),
+            format!("item user_message user:msg-2 completed: {}", prompts[1]),
+            "item assistant_message msg_06900ecb02a780a6016ab5bdbf08a087d08c1dafcd3f15697a completed: second fixture turn complete".into(),
+            "terminal turn-2 completed".into(),
+        ]
+    );
+    // The thread is named once; the config is re-read before each turn.
+    assert_eq!(
+        methods(&replay.script.outbound_frames())[4..],
+        [
+            "thread/name/set",
+            "config/read",
+            "turn/start",
+            "config/read",
+            "turn/start"
+        ]
+    );
+    session.close().await;
+}
+
+#[tokio::test]
+async fn a_reroute_updates_the_turns_model() {
+    let replay = codex::replay("codex_model_reroute");
+    let (session, mut events) = codex::open(&replay, RuntimeMode::FullAccess).await;
+    let prompts = replay.prompts();
+    session
+        .start_turn(turn("turn-1", "msg-1", &prompts[0]))
+        .await
+        .unwrap();
+    let first = collect_turn(&mut events).await;
+    let models: Vec<_> = first
+        .iter()
+        .map(json_of)
+        .filter(|e| e["type"] == "provider_turn.updated" && e["turn"]["tokenUsage"].is_null())
+        .map(|e| e["turn"]["model"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(models, ["gpt-6-luna", "gpt-6-astra"]);
+    session
+        .start_turn(turn("turn-2", "msg-2", &prompts[1]))
+        .await
+        .unwrap();
+    collect_turn(&mut events).await;
+    replay.script.finished().await.unwrap();
+    session.close().await;
+}
+
+#[tokio::test]
+async fn command_approval_waits_for_the_user_then_answers_codex() {
+    let replay = codex::replay("tool_call_read_only_on_request");
+    let (session, mut events) = codex::open(&replay, RuntimeMode::ApprovalRequired).await;
+    session
+        .start_turn(turn("turn-1", "msg-1", &replay.prompts()[0]))
+        .await
+        .unwrap();
+    let before = collect_until(&mut events, |e| {
+        matches!(e, ProviderEvent::TurnItemUpdated { turn_item } if turn_item.id.ends_with(":request"))
+    })
+    .await;
+
+    let request = before
+        .iter()
+        .map(json_of)
+        .find(|e| e["type"] == "runtime_request.updated")
+        .unwrap();
+    assert_eq!(
+        request["runtimeRequest"]["id"],
+        "exec-02c3fc6e-7a54-4c15-afda-bc59a03b138a"
+    );
+    assert_eq!(request["runtimeRequest"]["kind"], "command");
+    assert_eq!(request["runtimeRequest"]["status"], "pending");
+    let item = json_of(before.last().unwrap())["turnItem"].clone();
+    assert_eq!(item["type"], "approval_request");
+    assert_eq!(item["status"], "waiting");
+    assert_eq!(item["requestKind"], "command");
+    assert_eq!(
+        item["prompt"],
+        "/bin/bash -lc \"printf '%s' 'codex app-server approval fixture' > .codex-probe-write-action.txt\"\ncwd /home/replay-user/t3code/packages/effect-codex-app-server"
+    );
+    assert_eq!(
+        item["reason"],
+        "May I create or overwrite .codex-probe-write-action.txt with the exact text you requested?"
+    );
+
+    session
+        .respond_to_runtime_request(RuntimeRequestResponse {
+            request_id: "exec-02c3fc6e-7a54-4c15-afda-bc59a03b138a".into(),
+            decision: Some(ApprovalDecision::Accept),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let after = collect_turn(&mut events).await;
+    replay.script.finished().await.unwrap();
+
+    let lines = describe_all(&after);
+    assert_eq!(
+        lines[0],
+        "request exec-02c3fc6e-7a54-4c15-afda-bc59a03b138a command resolved"
+    );
+    assert!(lines.iter().any(|l| l.starts_with(
+        "item approval_request exec-02c3fc6e-7a54-4c15-afda-bc59a03b138a:request completed"
+    )));
+    assert_eq!(lines.last().unwrap(), "terminal turn-1 completed");
+    // approval-required: untrusted approvals in a read-only sandbox.
+    let turn_start = replay
+        .script
+        .outbound_frames()
+        .into_iter()
+        .find(|f| f["method"] == "turn/start")
+        .unwrap();
+    assert_eq!(turn_start["params"]["approvalPolicy"], "untrusted");
+    assert_eq!(
+        turn_start["params"]["sandboxPolicy"],
+        json!({"type": "readOnly"})
+    );
+    session.close().await;
+}
+
+#[tokio::test]
+async fn full_access_approves_commands_without_asking() {
+    let replay = codex::replay("tool_call_read_only_on_request");
+    let (session, mut events) = codex::open(&replay, RuntimeMode::FullAccess).await;
+    session
+        .start_turn(turn("turn-1", "msg-1", &replay.prompts()[0]))
+        .await
+        .unwrap();
+    let seen = collect_turn(&mut events).await;
+    // Codex still got `{decision: "accept"}` (the replay checks the frame); the user saw
+    // no request.
+    replay.script.finished().await.unwrap();
+    assert!(
+        !describe_all(&seen)
+            .iter()
+            .any(|l| l.starts_with("request "))
+    );
+    session.close().await;
+}
+
+#[tokio::test]
+async fn file_changes_carry_the_diff_and_operations() {
+    let replay = codex::replay("tool_call_restricted_granular");
+    let (session, mut events) = codex::open(&replay, RuntimeMode::FullAccess).await;
+    session
+        .start_turn(turn("turn-1", "msg-1", &replay.prompts()[0]))
+        .await
+        .unwrap();
+    let seen = collect_turn(&mut events).await;
+    replay.script.finished().await.unwrap();
+
+    let item = last_item(&seen, "exec-114e8eef-018a-444d-8542-aa0232ff1f38");
+    assert_eq!(item["type"], "file_change");
+    assert_eq!(item["status"], "completed");
+    let path =
+        "/home/replay-user/t3code/packages/effect-codex-app-server/.codex-probe-write-action.txt";
+    assert_eq!(item["fileName"], path);
+    assert_eq!(item["diffStr"], "codex app-server approval fixture.\n");
+    assert_eq!(item["changes"], json!([{"operation": "add", "path": path}]));
+    session.close().await;
+}
+
+#[tokio::test]
+async fn a_question_is_answered_with_codexs_question_ids() {
+    let replay = codex::replay("plan_questions");
+    let mut input = codex::session_input(&replay, RuntimeMode::FullAccess);
+    input.runtime_policy.interaction_mode = InteractionMode::Plan;
+    let (session, mut events) = codex::adapter(&replay).open_session(input).await.unwrap();
+    session
+        .start_turn(turn("turn-1", "msg-1", &replay.prompts()[0]))
+        .await
+        .unwrap();
+    let before = collect_until(&mut events, |e| {
+        matches!(e, ProviderEvent::TurnItemUpdated { turn_item } if turn_item.id.ends_with(":request"))
+    })
+    .await;
+    let item = json_of(before.last().unwrap())["turnItem"].clone();
+    assert_eq!(item["type"], "user_input_request");
+    assert_eq!(item["requestId"], "call_wGA02D7XQQj0vzorvK4ZrwKN");
+    assert_eq!(item["questions"][0]["id"], "schema_preference");
+    assert_eq!(item["questions"][0]["header"], "Fixture");
+    assert_eq!(
+        item["questions"][0]["options"][0],
+        json!({
+            "label": "Strict schemas (Recommended)",
+            "description": "Keep fixture data tightly validated, even if UI variations are harder to represent."
+        })
+    );
+
+    let mut answers = serde_json::Map::new();
+    answers.insert(
+        "schema_preference".into(),
+        json!("Strict schemas (Recommended)"),
+    );
+    session
+        .respond_to_runtime_request(RuntimeRequestResponse {
+            request_id: "call_wGA02D7XQQj0vzorvK4ZrwKN".into(),
+            answers: Some(answers),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let after = collect_turn(&mut events).await;
+    replay.script.finished().await.unwrap();
+    assert_eq!(
+        describe_all(&after)[0],
+        "request call_wGA02D7XQQj0vzorvK4ZrwKN user_input resolved"
+    );
+    // Plan mode goes out on the turn.
+    let turn_start = replay
+        .script
+        .outbound_frames()
+        .into_iter()
+        .find(|f| f["method"] == "turn/start")
+        .unwrap();
+    assert_eq!(turn_start["params"]["collaborationMode"]["mode"], "plan");
+    session.close().await;
+}
+
+#[tokio::test]
+async fn a_proposed_plan_streams_into_markdown() {
+    let replay = codex::replay("proposed_plan");
+    let mut input = codex::session_input(&replay, RuntimeMode::FullAccess);
+    input.runtime_policy.interaction_mode = InteractionMode::Plan;
+    let (session, mut events) = codex::adapter(&replay).open_session(input).await.unwrap();
+    session
+        .start_turn(turn("turn-1", "msg-1", &replay.prompts()[0]))
+        .await
+        .unwrap();
+    let seen = collect_turn(&mut events).await;
+    replay.script.finished().await.unwrap();
+
+    let item = last_item(&seen, "01a0d5ef-0c85-7f41-ad02-13753158be02-plan");
+    assert_eq!(item["type"], "proposed_plan");
+    assert_eq!(item["status"], "completed");
+    assert_eq!(item["streaming"], false);
+    assert!(
+        item["markdown"]
+            .as_str()
+            .unwrap()
+            .starts_with("1. **Find the replay boundary.**")
+    );
+    // It streamed first.
+    assert!(seen.iter().map(json_of).any(|e| e["turnItem"]["streaming"] == true
+        && e["turnItem"]["type"] == "proposed_plan"));
+    session.close().await;
+}
+
+#[tokio::test]
+async fn plan_updates_become_a_todo_list() {
+    let replay = codex::replay("todo_list");
+    let (session, mut events) = codex::open(&replay, RuntimeMode::FullAccess).await;
+    session
+        .start_turn(turn("turn-1", "msg-1", &replay.prompts()[0]))
+        .await
+        .unwrap();
+    let seen = collect_turn(&mut events).await;
+    replay.script.finished().await.unwrap();
+
+    let id = "turn-plan:01a0d691-5c9c-7873-a191-5a599fd58099";
+    let snapshots: Vec<_> = seen
+        .iter()
+        .map(json_of)
+        .filter(|e| e["type"] == "turn_item.updated" && e["turnItem"]["id"] == id)
+        .map(|e| e["turnItem"]["steps"].clone())
+        .collect();
+    assert_eq!(snapshots.len(), 2);
+    assert_eq!(
+        snapshots[0],
+        json!([
+            {"id": "step-1", "text": "Inspect package.json", "status": "running"},
+            {"id": "step-2", "text": "Inspect tsconfig.json", "status": "pending"},
+            {"id": "step-3", "text": "Report completion", "status": "pending"},
+        ])
+    );
+    assert!(
+        snapshots[1]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["status"] == "completed")
+    );
+    session.close().await;
+}
+
+#[tokio::test]
+async fn web_searches_name_their_query() {
+    let replay = codex::replay("web_search");
+    let (session, mut events) = codex::open(&replay, RuntimeMode::FullAccess).await;
+    session
+        .start_turn(turn("turn-1", "msg-1", &replay.prompts()[0]))
+        .await
+        .unwrap();
+    let seen = collect_turn(&mut events).await;
+    replay.script.finished().await.unwrap();
+    let item = last_item(&seen, "exec-f0a0c7db-02b9-449e-9981-9d588f7509ad");
+    assert_eq!(item["type"], "web_search");
+    assert_eq!(item["status"], "completed");
+    assert_eq!(
+        item["patterns"],
+        json!(["FIFA World Cup 2026 ticket prices official"])
+    );
+    session.close().await;
+}
+
+#[tokio::test]
+async fn command_output_streams_into_the_command_item() {
+    let replay = codex::replay("command_output_streaming");
+    let (session, mut events) = codex::open(&replay, RuntimeMode::FullAccess).await;
+    session
+        .start_turn(turn("turn-1", "msg-1", &replay.prompts()[0]))
+        .await
+        .unwrap();
+    let seen = collect_turn(&mut events).await;
+    replay.script.finished().await.unwrap();
+    let item = last_item(&seen, "exec-1a2dcd5e-1591-48a8-bb8e-47cb40883d2c");
+    assert_eq!(item["type"], "command_execution");
+    assert_eq!(item["status"], "completed");
+    let output = item["output"].as_str().unwrap();
+    assert!(output.contains("stream line 2"), "{output:?}");
+    assert!(output.contains("progress 100%"), "{output:?}");
+    session.close().await;
+}
+
+#[tokio::test]
+async fn steering_is_sent_with_the_expected_turn_and_acknowledged() {
+    let replay = codex::replay("message_steering");
+    let (session, mut events) = codex::open(&replay, RuntimeMode::FullAccess).await;
+    session
+        .start_turn(turn("turn-1", "msg-1", &replay.prompts()[0]))
+        .await
+        .unwrap();
+    session
+        .steer_turn(SteerInput {
+            provider_turn_id: "turn-1".into(),
+            message: TurnMessage {
+                message_id: "msg-2".into(),
+                text: "Actually, respond with exactly: steering fixture observed".into(),
+                ..Default::default()
+            },
+        })
+        .await
+        .unwrap();
+    let seen = collect_turn(&mut events).await;
+    replay.script.finished().await.unwrap();
+
+    let lines = describe_all(&seen);
+    assert!(lines.contains(&"steer msg-2 pending".to_string()));
+    assert!(lines.contains(&"steer msg-2 completed".to_string()));
+    assert!(lines.contains(&"item assistant_message msg_082e3c417c674aca016ab5bdd2530487d08314cbb7d690f5d2 completed: steering fixture observed".to_string()));
+    assert_eq!(lines.last().unwrap(), "terminal turn-1 completed");
+    let steer = replay
+        .script
+        .outbound_frames()
+        .into_iter()
+        .find(|f| f["method"] == "turn/steer")
+        .unwrap();
+    assert_eq!(
+        steer["params"],
+        json!({
+            "threadId": "01a0d5ed-65ea-7d42-b8e9-d06f045cfa86",
+            "expectedTurnId": "01a0d5ed-670e-7032-9a87-707c736491a6",
+            "input": [{"type": "text", "text": "Actually, respond with exactly: steering fixture observed"}],
+        })
+    );
+    session.close().await;
+}
+
+#[tokio::test]
+async fn interrupting_ends_the_turn_as_interrupted() {
+    let replay = codex::replay("turn_interrupt");
+    let (session, mut events) = codex::open(&replay, RuntimeMode::FullAccess).await;
+    session
+        .start_turn(turn("turn-1", "msg-1", &replay.prompts()[0]))
+        .await
+        .unwrap();
+    session.interrupt_turn("turn-1").await.unwrap();
+    let seen = collect_turn(&mut events).await;
+    replay.script.finished().await.unwrap();
+    assert_eq!(
+        describe_all(&seen).last().unwrap(),
+        "terminal turn-1 interrupted"
+    );
+    let interrupt = replay
+        .script
+        .outbound_frames()
+        .into_iter()
+        .find(|f| f["method"] == "turn/interrupt")
+        .unwrap();
+    assert_eq!(
+        interrupt["params"],
+        json!({"threadId": "01a0d5ed-3804-72d0-9a3f-929885a11f32", "turnId": "01a0d5ed-38b3-7a11-9203-bd9650a02764"})
+    );
+    session.close().await;
+}
+
+#[tokio::test]
+async fn interrupting_mid_command_also_ends_its_process() {
+    let replay = codex::replay("turn_interrupt_mid_tool");
+    let (session, mut events) = codex::open(&replay, RuntimeMode::FullAccess).await;
+    session
+        .start_turn(turn("turn-1", "msg-1", &replay.prompts()[0]))
+        .await
+        .unwrap();
+    // Wait until the command is running.
+    collect_until(&mut events, |e| {
+        matches!(e, ProviderEvent::TurnItemUpdated { turn_item }
+            if turn_item.id.starts_with("exec-"))
+    })
+    .await;
+    session.interrupt_turn("turn-1").await.unwrap();
+    let seen = collect_turn(&mut events).await;
+    replay.script.finished().await.unwrap();
+
+    let lines = describe_all(&seen);
+    assert_eq!(lines.last().unwrap(), "terminal turn-1 interrupted");
+    // The command that never finished is settled as interrupted, not left running.
+    let command = last_item(&seen, "exec-0ce96e49-aa1c-4bae-b4f8-687a7473017c");
+    assert_eq!(command["status"], "interrupted");
+    let terminate = replay
+        .script
+        .outbound_frames()
+        .into_iter()
+        .find(|f| f["method"] == "thread/backgroundTerminals/terminate")
+        .unwrap();
+    assert_eq!(terminate["params"]["processId"], "87302");
+    session.close().await;
+}
+
+#[tokio::test]
+async fn a_usage_limit_failure_is_classified() {
+    let replay = codex::replay("usage_limit");
+    let (session, mut events) = codex::open(&replay, RuntimeMode::FullAccess).await;
+    session
+        .start_turn(turn("turn-1", "msg-1", &replay.prompts()[0]))
+        .await
+        .unwrap();
+    let seen = collect_turn(&mut events).await;
+    replay.script.finished().await.unwrap();
+
+    let terminal = json_of(seen.last().unwrap());
+    assert_eq!(terminal["status"], "failed");
+    assert_eq!(
+        terminal["failure"],
+        json!({"class": "usage_limit", "message": "Try again at 4:15 PM.", "code": "usageLimitExceeded", "retryable": null})
+    );
+    let error = last_item(&seen, "turn-1:error");
+    assert_eq!(error["type"], "error");
+    assert_eq!(error["failure"]["class"], "usage_limit");
+    assert_eq!(terminal["threadDisposition"], "reusable");
+    session.close().await;
+}
+
+#[tokio::test]
+async fn the_server_exiting_mid_turn_fails_the_turn_and_breaks_the_thread() {
+    let replay = codex::replay("process_exit_mid_turn");
+    let (session, mut events) = codex::open(&replay, RuntimeMode::FullAccess).await;
+    session
+        .start_turn(turn("turn-1", "msg-1", &replay.prompts()[0]))
+        .await
+        .unwrap();
+    let seen = collect_turn(&mut events).await;
+    let terminal = json_of(seen.last().unwrap());
+    assert_eq!(terminal["status"], json!(TurnStatus::Failed));
+    assert_eq!(terminal["failure"]["class"], "transport_error");
+    assert_eq!(terminal["failure"]["code"], "process_exit");
+    assert_eq!(terminal["threadDisposition"], "broken");
+    let after = collect_until(&mut events, |e| {
+        matches!(e, ProviderEvent::SessionUpdated { .. })
+    })
+    .await;
+    assert_eq!(describe_all(&after).last().unwrap(), "session error");
+    session.close().await;
+}
+
+#[tokio::test]
+async fn a_thread_resumes_on_a_fresh_app_server_after_the_old_one_exits() {
+    let replay = codex::replay("provider_thread_resume");
+    let prompts = replay.prompts();
+    let (session, mut events) = codex::open(&replay, RuntimeMode::FullAccess).await;
+    let native = session.native_thread_id().to_string();
+    session
+        .start_turn(turn("turn-1", "msg-1", &prompts[0]))
+        .await
+        .unwrap();
+    collect_turn(&mut events).await;
+    // The recording's runtime exits here; the session notices.
+    let stopped = collect_until(&mut events, |e| {
+        matches!(e, ProviderEvent::SessionUpdated { .. })
+    })
+    .await;
+    assert_eq!(describe_all(&stopped), ["session stopped"]);
+    session.close().await;
+
+    let mut input = codex::session_input(&replay, RuntimeMode::FullAccess);
+    input.native_thread = NativeThread::Resume(native.clone());
+    let (session, mut events) = codex::adapter_for(&replay)
+        .open_session(input)
+        .await
+        .unwrap();
+    assert_eq!(session.native_thread_id(), native);
+    session
+        .start_turn(turn("turn-2", "msg-2", &prompts[1]))
+        .await
+        .unwrap();
+    let seen = collect_turn(&mut events).await;
+    replay.script.finished().await.unwrap();
+    assert_eq!(
+        describe_all(&seen).last().unwrap(),
+        "terminal turn-2 completed"
+    );
+    let resume = replay
+        .script
+        .outbound_frames()
+        .into_iter()
+        .find(|f| f["method"] == "thread/resume")
+        .unwrap();
+    assert_eq!(resume["params"]["threadId"], native);
+    assert_eq!(resume["params"]["excludeTurns"], true);
+    session.close().await;
+}
+
+#[tokio::test]
+async fn closing_a_session_mid_turn_stops_the_turn_and_reports_it() {
+    let replay = codex::replay("turn_interrupt");
+    let (session, mut events) = codex::open(&replay, RuntimeMode::FullAccess).await;
+    session
+        .start_turn(turn("turn-1", "msg-1", &replay.prompts()[0]))
+        .await
+        .unwrap();
+    session.close().await;
+    let seen = collect_turn(&mut events).await;
+    replay.script.finished().await.unwrap();
+    assert_eq!(
+        describe_all(&seen).last().unwrap(),
+        "terminal turn-1 interrupted"
+    );
+    assert!(
+        replay
+            .script
+            .outbound_frames()
+            .iter()
+            .any(|f| f["method"] == "turn/interrupt")
+    );
+}
+
+#[tokio::test]
+async fn a_message_with_an_image_reaches_codex_as_a_text_item_and_a_data_url() {
+    use base64::Engine as _;
+    use kiln_providers::codex::replay::CodexReplay;
+    use kiln_providers::provider::{TurnAttachment, TurnInput};
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("shot.png");
+    let png: &[u8] = b"\x89PNG\r\n\x1a\nrest";
+    std::fs::write(&image, png).unwrap();
+    let want = json!([
+        {"type": "text", "text": format!(
+            "look\n\n[Attached image \"shot.png\" is saved at: {}]", image.display())},
+        {"type": "image", "url": format!(
+            "data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png))},
+    ]);
+    let path = format!(
+        "{}/tests/fixtures/codex/simple.ndjson",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let patched: Vec<String> = std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let mut entry: Value = serde_json::from_str(line).unwrap();
+            if entry["label"] == "turn/start" && entry["type"] == "expect_outbound" {
+                entry["frame"]["params"]["input"] = want.clone();
+            }
+            entry.to_string()
+        })
+        .collect();
+    let replay = CodexReplay::parse(&patched.join("\n"), WORKSPACE).unwrap();
+    let (session, mut events) = codex::open(&replay, RuntimeMode::FullAccess).await;
+    session
+        .start_turn(TurnInput {
+            provider_turn_id: "turn-1".into(),
+            message: TurnMessage {
+                message_id: "msg-1".into(),
+                text: "look".into(),
+                attachments: vec![TurnAttachment {
+                    kind: "image".into(),
+                    id: "a".into(),
+                    name: "shot.png".into(),
+                    mime_type: "image/png".into(),
+                    path: image,
+                }],
+            },
+        })
+        .await
+        .unwrap();
+    collect_turn(&mut events).await;
+    replay.script.finished().await.unwrap();
+    session.close().await;
+}

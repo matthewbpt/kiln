@@ -4422,6 +4422,221 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
+name = "kiln-app"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-channel",
+ "async-trait",
+ "chrono",
+ "gpui-kit",
+ "gpui-pre-platform",
+ "if-addrs",
+ "image",
+ "jsonschema",
+ "kiln-client",
+ "kiln-protocol",
+ "kiln-search",
+ "kiln-server",
+ "kiln-terminal",
+ "notify-rust",
+ "qrcode",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "kiln-client"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "futures",
+ "kiln-protocol",
+ "kiln-server",
+ "rand 0.9.5",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "kiln-domain"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "chrono-tz",
+ "kiln-protocol",
+ "kiln-search",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "kiln-git"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "hex",
+ "rand 0.9.5",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "kiln-mcp"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "jsonschema",
+ "kiln-protocol",
+ "rand 0.9.5",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "kiln-protocol"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "jsonschema",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "thiserror 2.0.21",
+ "url",
+]
+
+[[package]]
+name = "kiln-providers"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "kiln-search"
+version = "0.1.0"
+dependencies = [
+ "regex",
+ "serde",
+ "serde_json",
+ "unicode-general-category",
+ "unicode-normalization",
+]
+
+[[package]]
+name = "kiln-server"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "chrono-tz",
+ "clap",
+ "futures",
+ "hex",
+ "hmac",
+ "iana-time-zone",
+ "jsonschema",
+ "kiln-domain",
+ "kiln-git",
+ "kiln-mcp",
+ "kiln-protocol",
+ "kiln-providers",
+ "kiln-search",
+ "kiln-store",
+ "libc",
+ "portable-pty",
+ "qrcode",
+ "rand 0.9.5",
+ "regex",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "tower-http 0.7.1",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "kiln-store"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "kiln-domain",
+ "kiln-protocol",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "kiln-terminal"
+version = "0.1.0"
+dependencies = [
+ "async-channel",
+ "ghostty-vt",
+ "portable-pty",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "kqueue"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7806,221 +8021,6 @@ checksum = "8e1d1b10ced5ca923a1fcb8d03e96b8d3268065d724548c0211415ff6ac6bac4"
 dependencies = [
  "core-foundation-sys",
  "libc",
-]
-
-[[package]]
-name = "t3-app"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-channel",
- "async-trait",
- "chrono",
- "gpui-kit",
- "gpui-pre-platform",
- "if-addrs",
- "image",
- "jsonschema",
- "notify-rust",
- "qrcode",
- "reqwest",
- "serde",
- "serde_json",
- "t3-client",
- "t3-protocol",
- "t3-search",
- "t3-server",
- "t3-terminal",
- "tempfile",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "url",
- "uuid",
-]
-
-[[package]]
-name = "t3-client"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "base64 0.22.1",
- "futures",
- "rand 0.9.5",
- "reqwest",
- "serde",
- "serde_json",
- "serde_urlencoded",
- "t3-protocol",
- "t3-server",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tokio-tungstenite 0.30.0",
- "tracing",
- "url",
-]
-
-[[package]]
-name = "t3-domain"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "chrono-tz",
- "serde",
- "serde_json",
- "t3-protocol",
- "t3-search",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "t3-git"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "hex",
- "rand 0.9.5",
- "regex",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "url",
- "uuid",
-]
-
-[[package]]
-name = "t3-mcp"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "axum",
- "base64 0.22.1",
- "jsonschema",
- "rand 0.9.5",
- "reqwest",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "t3-protocol",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "t3-protocol"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "jsonschema",
- "serde",
- "serde_json",
- "serde_urlencoded",
- "thiserror 2.0.21",
- "url",
-]
-
-[[package]]
-name = "t3-providers"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "base64 0.22.1",
- "chrono",
- "libc",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "t3-search"
-version = "0.1.0"
-dependencies = [
- "regex",
- "serde",
- "serde_json",
- "unicode-general-category",
- "unicode-normalization",
-]
-
-[[package]]
-name = "t3-server"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "axum",
- "base64 0.22.1",
- "chrono",
- "chrono-tz",
- "clap",
- "futures",
- "hex",
- "hmac",
- "iana-time-zone",
- "jsonschema",
- "libc",
- "portable-pty",
- "qrcode",
- "rand 0.9.5",
- "regex",
- "reqwest",
- "rusqlite",
- "serde",
- "serde_json",
- "serde_urlencoded",
- "sha2 0.10.9",
- "t3-domain",
- "t3-git",
- "t3-mcp",
- "t3-protocol",
- "t3-providers",
- "t3-search",
- "t3-store",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tokio-tungstenite 0.30.0",
- "tower-http 0.7.1",
- "tracing",
- "tracing-subscriber",
- "url",
- "uuid",
-]
-
-[[package]]
-name = "t3-store"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "rusqlite",
- "serde",
- "serde_json",
- "t3-domain",
- "t3-protocol",
- "tempfile",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "t3-terminal"
-version = "0.1.0"
-dependencies = [
- "async-channel",
- "ghostty-vt",
- "portable-pty",
- "thiserror 2.0.21",
 ]
 
 [[package]]

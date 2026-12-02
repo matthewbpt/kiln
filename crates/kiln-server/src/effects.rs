@@ -1,0 +1,1358 @@
+//! The effect worker: claims outbox rows (per-thread FIFO, retried with backoff) and runs them.
+//!
+//! [`EffectWorker`] is the generic loop over `kiln_store`'s outbox; [`OrchestratorEffects`] is what
+//! runs the effects the domain enqueues: provider turns, steers, interrupts, request answers,
+//! checkpoints and titles. A turn start finishes once the provider has the prompt; the turn's
+//! events then arrive on the session's pump, so the thread's lane is free for an interrupt.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use kiln_domain::{Effect, ProviderInput, TitleKind, TurnOutcome, TurnStarted};
+use kiln_protocol::ids::{self, ProviderTurnId, RunId, ThreadId};
+use kiln_protocol::orchestration::{
+    Checkpoint, CheckpointFileSummary, CheckpointStatus, CreationSource, ProviderRef,
+    ProviderSession, ProviderSessionStatus, RunStatus,
+};
+use kiln_providers::provider::{
+    McpServerConfig, NativeThread, OpenSessionInput, RuntimePolicy, RuntimeRequestResponse,
+    SteerInput, TurnInput, TurnMessage,
+};
+use kiln_store::{EffectRecord, REPLAY_SAFE_EFFECT_TYPES, RetryOutcome, Store};
+use serde_json::{Value, json};
+use tokio::sync::{Notify, watch};
+
+use crate::orchestrator::{EventMapper, Orchestrator, failure};
+use crate::sessions::LiveSession;
+
+/// How long a claimed effect stays ours before another worker may take it.
+const LEASE_SECONDS: i64 = 120;
+/// How often an idle worker looks at the outbox anyway (a missed wake, a backoff expiring).
+const IDLE_POLL: Duration = Duration::from_millis(250);
+
+#[async_trait]
+pub trait EffectHandler: Send + Sync {
+    /// Runs one effect. `Err` retries it with backoff, up to the store's attempt limit.
+    async fn run(&self, effect: &EffectRecord) -> Result<(), String>;
+    /// Called once an effect has failed for the last time.
+    async fn exhausted(&self, _effect: &EffectRecord, _error: &str) {}
+}
+
+pub struct EffectWorker {
+    store: Store,
+    handler: Arc<dyn EffectHandler>,
+    name: String,
+}
+
+impl EffectWorker {
+    pub fn new(store: Store, handler: Arc<dyn EffectHandler>, name: impl Into<String>) -> Self {
+        EffectWorker {
+            store,
+            handler,
+            name: name.into(),
+        }
+    }
+
+    /// Claims and runs at most one effect. Returns whether there was one.
+    pub async fn step(&self) -> bool {
+        let store = self.store.clone();
+        let name = self.name.clone();
+        let claimed = tokio::task::spawn_blocking(move || {
+            store.claim_next_effect(&name, chrono::Duration::seconds(LEASE_SECONDS))
+        })
+        .await;
+        let record = match claimed {
+            Ok(Ok(Some(record))) => record,
+            Ok(Ok(None)) => return false,
+            Ok(Err(error)) => {
+                tracing::error!(%error, "claiming an effect failed");
+                return false;
+            }
+            Err(error) => {
+                tracing::error!(%error, "claiming an effect panicked");
+                return false;
+            }
+        };
+        let outcome = self.handler.run(&record).await;
+        let store = self.store.clone();
+        match outcome {
+            Ok(()) => {
+                let record = record.clone();
+                let id = record.effect_id.clone();
+                match tokio::task::spawn_blocking(move || store.succeed_effect(&record)).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => {
+                        tracing::error!(effect = %id, %error, "marking an effect done failed")
+                    }
+                    Err(error) => {
+                        tracing::error!(effect = %id, %error, "marking an effect done panicked")
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::warn!(effect = %record.effect_id, attempt = record.attempt_count, %error, "effect failed");
+                let (failed, message) = (record.clone(), error.clone());
+                let retry = tokio::task::spawn_blocking(move || {
+                    store.fail_effect_attempt(&failed, &message)
+                })
+                .await;
+                if matches!(retry, Ok(Ok(Some(RetryOutcome::Failed)))) {
+                    self.handler.exhausted(&record, &error).await;
+                }
+            }
+        }
+        true
+    }
+
+    /// Works until shutdown: runs effects back to back, then sleeps until woken or the poll
+    /// interval passes.
+    pub async fn run(self: Arc<Self>, wake: Arc<Notify>, mut shutdown: watch::Receiver<bool>) {
+        loop {
+            if *shutdown.borrow() {
+                return;
+            }
+            let notified = wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.step().await {
+                continue;
+            }
+            tokio::select! {
+                () = &mut notified => {}
+                () = tokio::time::sleep(IDLE_POLL) => {}
+                _ = shutdown.changed() => {}
+            }
+        }
+    }
+}
+
+/// Starts the workers for an orchestrator. Returns their join handles.
+pub(crate) fn spawn_workers(
+    orchestrator: &Orchestrator,
+    shutdown: watch::Receiver<bool>,
+    count: usize,
+) -> Vec<tokio::task::JoinHandle<()>> {
+    let handler: Arc<dyn EffectHandler> = Arc::new(OrchestratorEffects {
+        orchestrator: orchestrator.clone(),
+    });
+    (0..count)
+        .map(|n| {
+            let worker = Arc::new(EffectWorker::new(
+                orchestrator.store().clone(),
+                handler.clone(),
+                format!("worker-{n}"),
+            ));
+            tokio::spawn(worker.run(orchestrator.inner.wake.clone(), shutdown.clone()))
+        })
+        .collect()
+}
+
+/// Startup recovery: requeue replay-safe effects that were running, retire the process-bound
+/// ones (running or still waiting: their provider session died with the process), interrupt
+/// every run whose provider turn died with the old process (which also cancels the requests it
+/// was waiting on), and replay delegation settlement the old process did not get to.
+pub(crate) async fn recover(orchestrator: &Orchestrator) {
+    match orchestrator
+        .blocking(|store| store.reconcile_outbox(REPLAY_SAFE_EFFECT_TYPES))
+        .await
+    {
+        Ok(report) => tracing::info!(
+            requeued = report.requeued,
+            cancelled = report.cancelled,
+            "outbox reconciled"
+        ),
+        Err(error) => tracing::error!(%error, "outbox reconciliation failed"),
+    }
+    let Ok(snapshot) = orchestrator.blocking(|store| store.shell_snapshot()).await else {
+        return;
+    };
+    for thread in snapshot.threads {
+        let Some(run_id) = thread.active_run_id else {
+            continue;
+        };
+        let input = ProviderInput::TurnCompleted {
+            run_id: run_id.clone(),
+            outcome: TurnOutcome::Interrupted,
+        };
+        match orchestrator.ingest(&thread.id, input).await {
+            Ok(()) => {
+                tracing::info!(thread = %thread.id, run = %run_id, "interrupted an orphaned run")
+            }
+            Err(error) => {
+                tracing::warn!(thread = %thread.id, %error, "could not interrupt an orphaned run")
+            }
+        }
+    }
+    // Results that landed just before the old process died, and the wakes they should cause.
+    orchestrator.settle_delegations_after_restart().await;
+}
+
+/// A provider session's record, as attached to a thread.
+#[allow(clippy::too_many_arguments)]
+fn session_record(
+    instance: &dyn kiln_providers::provider::ProviderInstance,
+    driver: &str,
+    id: &kiln_protocol::ids::ProviderSessionId,
+    instance_id: &str,
+    cwd: &std::path::Path,
+    model: &str,
+    status: ProviderSessionStatus,
+    now: kiln_protocol::time::Timestamp,
+) -> Option<ProviderSession> {
+    let capabilities = serde_json::to_value(instance.adapter().capabilities())
+        .ok()
+        .and_then(|v| serde_json::from_value(v).ok())?;
+    Some(ProviderSession {
+        id: id.clone(),
+        driver: driver.into(),
+        provider_instance_id: instance_id.into(),
+        status,
+        cwd: cwd.display().to_string(),
+        model: Some(model.to_owned()),
+        capabilities,
+        extension_statuses: None,
+        startup_phase: None,
+        startup_phase_thread_id: None,
+        created_at: now,
+        updated_at: now,
+        last_error: None,
+    })
+}
+
+pub(crate) struct OrchestratorEffects {
+    orchestrator: Orchestrator,
+}
+
+/// A run that still owns its thread's provider turn (the domain's `isActiveRun`).
+pub(crate) fn run_is_open(run: &kiln_protocol::orchestration::Run) -> bool {
+    matches!(
+        run.status,
+        RunStatus::Preparing | RunStatus::Starting | RunStatus::Running | RunStatus::Waiting
+    )
+}
+
+fn text(error: impl std::fmt::Display) -> String {
+    error.to_string()
+}
+
+#[async_trait]
+impl EffectHandler for OrchestratorEffects {
+    async fn run(&self, record: &EffectRecord) -> Result<(), String> {
+        let effect: Effect = serde_json::from_value(record.payload.clone()).map_err(text)?;
+        let thread_id = &record.thread_id;
+        match effect {
+            Effect::ProviderTurnStart { run_id } => self.turn_start(thread_id, &run_id).await,
+            Effect::ProviderTurnInterrupt {
+                provider_turn_id, ..
+            } => self.interrupt(thread_id, provider_turn_id).await,
+            Effect::ProviderTurnSteer {
+                provider_turn_id,
+                message_id,
+                ..
+            } => self.steer(thread_id, provider_turn_id, message_id).await,
+            Effect::RuntimeRequestRespond {
+                request_id,
+                decision,
+                feedback,
+                answers,
+                ..
+            } => {
+                self.respond(thread_id, request_id, decision, feedback, answers)
+                    .await
+            }
+            Effect::CheckpointCapture { run_id, scope_id } => {
+                self.capture(thread_id, &run_id, &scope_id, false).await
+            }
+            Effect::ProviderThreadRollback {
+                restore_files,
+                provider_thread_id,
+                checkpoint_id,
+                scope_id,
+            } => {
+                self.rollback(
+                    thread_id,
+                    record.command_id.clone(),
+                    &provider_thread_id,
+                    &checkpoint_id,
+                    &scope_id,
+                    restore_files,
+                )
+                .await
+            }
+            Effect::ThreadTitleGenerate { kind } => {
+                self.title(thread_id, &record.effect_id, kind).await
+            }
+        }
+    }
+
+    async fn exhausted(&self, record: &EffectRecord, error: &str) {
+        match serde_json::from_value::<Effect>(record.payload.clone()) {
+            // The run never reached its provider: end it, or the thread's queue stalls.
+            Ok(Effect::ProviderTurnStart { run_id }) => {
+                self.fail_run(&record.thread_id, run_id, error).await
+            }
+            // The domain starts the next queued run once a checkpoint lands, so land a failed one.
+            Ok(Effect::CheckpointCapture { run_id, scope_id }) => {
+                if let Err(landing) = self
+                    .capture(&record.thread_id, &run_id, &scope_id, true)
+                    .await
+                {
+                    tracing::error!(thread = %record.thread_id, %landing, "could not land an error checkpoint");
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Why a rollback could not be done: the message the thread shows, and the detail for the log.
+struct RollbackFailure {
+    message: String,
+    detail: String,
+}
+
+impl RollbackFailure {
+    /// A refusal whose reason the user can act on.
+    fn invalid(message: &str) -> Self {
+        Self {
+            message: message.to_owned(),
+            detail: message.to_owned(),
+        }
+    }
+
+    /// Anything else (git, the file system): T3 shows its generic message and logs the rest.
+    fn unexpected(error: impl std::fmt::Display) -> Self {
+        Self {
+            message: ROLLBACK_FAILED_MESSAGE.to_owned(),
+            detail: error.to_string(),
+        }
+    }
+}
+
+/// `ROLLBACK_FAILED_MESSAGE` in T3's `CheckpointRollbackService`.
+const ROLLBACK_FAILED_MESSAGE: &str = "The provider could not roll back this conversation. Try again; if it keeps failing, check the provider and server logs.";
+
+impl OrchestratorEffects {
+    async fn fail_run(&self, thread_id: &ThreadId, run_id: RunId, message: &str) {
+        let input = ProviderInput::TurnCompleted {
+            run_id,
+            outcome: TurnOutcome::Failed(failure(message)),
+        };
+        if let Err(error) = self.orchestrator.ingest(thread_id, input).await {
+            tracing::warn!(%thread_id, %error, "could not fail the run");
+        }
+    }
+
+    async fn turn_start(&self, thread_id: &ThreadId, run_id: &RunId) -> Result<(), String> {
+        let orchestrator = &self.orchestrator;
+        let projection = orchestrator
+            .projection(thread_id)
+            .await
+            .map_err(text)?
+            .ok_or("The thread no longer exists.")?;
+        let Some(run) = projection.runs.iter().find(|r| &r.id == run_id).cloned() else {
+            return Ok(());
+        };
+        if run.status != RunStatus::Starting {
+            return Ok(()); // stopped or replaced before it began
+        }
+        let message = projection
+            .messages
+            .iter()
+            .find(|m| m.id == run.user_message_id)
+            .ok_or("The run's message is missing.")?;
+        let turn_message = self.turn_message(message)?;
+        let thread = &projection.thread;
+        let project_id = thread.project_id.clone();
+        let root = orchestrator
+            .blocking(move |store| store.project(&project_id))
+            .await
+            .map_err(text)?
+            .map(|p| p.workspace_root)
+            .ok_or("The thread's project no longer exists.")?;
+        let cwd = PathBuf::from(thread.worktree_path.clone().unwrap_or(root));
+
+        let live = self.session_for(&projection, &run, &cwd).await?;
+        let driver = orchestrator
+            .inner
+            .providers
+            .get(&live.instance_id)
+            .map(|s| s.driver.clone())
+            .unwrap_or_default();
+        let provider_turn_id = ids::provider_turn(&driver.as_str().into(), run_id.as_str());
+        live.mapper
+            .lock()
+            .unwrap()
+            .register_turn(provider_turn_id.as_str(), run_id.clone());
+
+        self.capture_baseline(&projection, &run).await;
+
+        let now = orchestrator.now();
+        let session = orchestrator
+            .inner
+            .providers
+            .get(&live.instance_id)
+            .and_then(|spec| {
+                session_record(
+                    spec.instance.as_ref(),
+                    &spec.driver,
+                    &live.provider_session_id,
+                    &live.instance_id,
+                    &cwd,
+                    &run.model_selection.model,
+                    ProviderSessionStatus::Running,
+                    now,
+                )
+            });
+        orchestrator
+            .ingest(
+                thread_id,
+                ProviderInput::TurnStarted(TurnStarted {
+                    run_id: run_id.clone(),
+                    provider_turn_id: provider_turn_id.clone(),
+                    native_turn_ref: None,
+                    native_thread_ref: Some(ProviderRef {
+                        driver: driver.as_str().into(),
+                        native_id: Some(live.native_thread_id.clone()),
+                        strength: kiln_protocol::orchestration::NativeRefStrength::Strong,
+                        fingerprint: None,
+                        ordinal: None,
+                    }),
+                    provider_session: session,
+                }),
+            )
+            .await
+            .map_err(text)?;
+
+        let input = TurnInput {
+            provider_turn_id: provider_turn_id.to_string(),
+            message: turn_message,
+        };
+        // A message the provider made for a turn it began itself (`dispatch_wake`) is not sent:
+        // the turn shows what the provider already does.
+        let started = if message.creation_source == CreationSource::Provider
+            && message.notification.is_some()
+        {
+            live.start_wake_turn(input).await
+        } else {
+            live.start_turn(input).await
+        };
+        if let Err(error) = started {
+            // The run is already `running`; retrying the effect would not help it.
+            self.fail_run(thread_id, run_id.clone(), &error.to_string())
+                .await;
+        }
+        Ok(())
+    }
+
+    /// A message as a provider takes it: its text and the attachment files, which must exist.
+    fn turn_message(
+        &self,
+        message: &kiln_protocol::orchestration::ConversationMessage,
+    ) -> Result<TurnMessage, String> {
+        let store = &self.orchestrator.inner.attachments;
+        let mut attachments = Vec::new();
+        for attachment in &message.attachments {
+            if !matches!(attachment.kind.as_str(), "image" | "file") {
+                continue;
+            }
+            let path = store
+                .resolve_path(attachment)
+                .filter(|path| path.is_file())
+                .ok_or_else(|| {
+                    format!("Attachment '{}' is no longer available.", attachment.name)
+                })?;
+            attachments.push(kiln_providers::provider::TurnAttachment {
+                kind: attachment.kind.clone(),
+                id: attachment.id.to_string(),
+                name: attachment.name.clone(),
+                mime_type: attachment.mime_type.clone(),
+                path,
+            });
+        }
+        Ok(TurnMessage {
+            message_id: message.id.to_string(),
+            text: message.text.clone(),
+            attachments,
+        })
+    }
+
+    /// The thread's live session, opening (or reopening) it when needed.
+    async fn session_for(
+        &self,
+        projection: &kiln_protocol::orchestration::ThreadProjection,
+        run: &kiln_protocol::orchestration::Run,
+        cwd: &std::path::Path,
+    ) -> Result<Arc<LiveSession>, String> {
+        let orchestrator = &self.orchestrator;
+        let thread = &projection.thread;
+        let instance_id = run.provider_instance_id.to_string();
+        if let Some(live) = orchestrator.inner.sessions.get(thread.id.as_str()) {
+            if live.instance_id == instance_id && live.cwd == cwd {
+                return Ok(live);
+            }
+            orchestrator
+                .inner
+                .sessions
+                .remove_if(thread.id.as_str(), &live);
+            orchestrator
+                .record_session_end(&thread.id, &live, ProviderSessionStatus::Stopped, None)
+                .await;
+            live.close().await;
+        }
+        let spec = orchestrator
+            .inner
+            .providers
+            .get(&instance_id)
+            .ok_or_else(|| format!("Provider instance {instance_id} is not available."))?;
+        let provider_session_id = Orchestrator::provider_session_id(&thread.id, &instance_id);
+        let native = projection
+            .provider_threads
+            .iter()
+            .filter(|pt| Some(&pt.id) == run.provider_thread_id.as_ref())
+            .find_map(|pt| pt.native_thread_ref.as_ref()?.native_id.clone())
+            .map(NativeThread::Resume)
+            .unwrap_or_else(NativeThread::start_new);
+        // A rewound (or just finished) Claude thread resumes at its head, not at the newest
+        // message in its transcript, which a rollback may have discarded.
+        let resume_session_at = match (&native, spec.driver == "claudeAgent") {
+            (NativeThread::Resume(_), true) => projection
+                .provider_threads
+                .iter()
+                .filter(|pt| Some(&pt.id) == run.provider_thread_id.as_ref())
+                .find_map(|pt| pt.native_conversation_head_ref.as_ref()?.native_id.clone()),
+            _ => None,
+        };
+        let mcp = orchestrator.inner.mcp_endpoint.get().map(|endpoint| {
+            orchestrator.inner.mcp_tokens.revoke_thread(&thread.id);
+            let mut grant = kiln_mcp::TokenGrant::new(
+                orchestrator.environment_id(),
+                kiln_mcp::ThreadCaller {
+                    thread_id: thread.id.clone(),
+                    project_id: thread.project_id.clone(),
+                    provider_session_id: provider_session_id.to_string(),
+                },
+                kiln_mcp::Modes {
+                    runtime_mode: thread.runtime_mode,
+                    interaction_mode: thread.interaction_mode,
+                },
+            );
+            // Claude can hold its thread in Working for background work (`t3_background_wait`).
+            if spec.driver == "claudeAgent" {
+                grant = grant.with_capability(kiln_mcp::Capability::BackgroundWait);
+            }
+            // An agent in a thread a peer link started stays within that link's fence.
+            if let Some(origin) = &thread.link_origin {
+                grant = grant.with_link_origin(origin.clone());
+            }
+            let issued = orchestrator.inner.mcp_tokens.issue(grant);
+            McpServerConfig {
+                endpoint: endpoint.clone(),
+                authorization_header: issued.authorization_header,
+            }
+        });
+        // A new native session for a thread that already has turns knows none of them: it is given
+        // the transcript (T3 hands it a `full_thread_summary` context handoff).
+        let append_system_prompt = match native {
+            NativeThread::Start(_) => crate::import::transcript::preamble(projection, run),
+            NativeThread::Resume(_) => None,
+        };
+        let input = OpenSessionInput {
+            thread_id: thread.id.to_string(),
+            cwd: cwd.to_path_buf(),
+            model_selection: provider_model_selection(&run.model_selection),
+            runtime_policy: RuntimePolicy {
+                runtime_mode: runtime_mode(thread.runtime_mode),
+                interaction_mode: interaction_mode(thread.interaction_mode),
+            },
+            native_thread: native,
+            mcp,
+            additional_directories: Vec::new(),
+            append_system_prompt,
+            title: Some(thread.title.clone()),
+            resume_session_at,
+        };
+        let (session, mut events) = spec
+            .instance
+            .adapter()
+            .open_session(input)
+            .await
+            .map_err(text)?;
+        let mapper = EventMapper::new(
+            thread.id.clone(),
+            spec.driver.as_str().into(),
+            provider_session_id.clone(),
+        );
+        let mut mapper = mapper;
+        if let Some(record) = session_record(
+            spec.instance.as_ref(),
+            &spec.driver,
+            &provider_session_id,
+            &instance_id,
+            cwd,
+            &run.model_selection.model,
+            ProviderSessionStatus::Starting,
+            orchestrator.now(),
+        ) {
+            mapper.set_session(record);
+        }
+        let live = Arc::new(LiveSession::new(
+            instance_id,
+            provider_session_id,
+            cwd.to_path_buf(),
+            session,
+            mapper,
+        ));
+        orchestrator
+            .inner
+            .sessions
+            .insert(thread.id.as_str(), live.clone());
+        let pump = {
+            let (orchestrator, live, thread_id) =
+                (orchestrator.clone(), live.clone(), thread.id.clone());
+            tokio::spawn(async move {
+                while let Some(event) = events.recv().await {
+                    let now = orchestrator.now();
+                    if let kiln_providers::events::ProviderEvent::WakeRequested { notice, detail } =
+                        &event
+                    {
+                        dispatch_wake(&orchestrator, &thread_id, notice, detail.as_deref()).await;
+                        continue;
+                    }
+                    if let kiln_providers::events::ProviderEvent::UsageLimitsUpdated { windows } =
+                        &event
+                    {
+                        orchestrator.inner.providers.record_usage(
+                            &live.instance_id,
+                            windows,
+                            &now.to_string(),
+                        );
+                    }
+                    let inputs = live.mapper.lock().unwrap().map(event, now);
+                    for input in inputs {
+                        if let Err(error) = orchestrator.ingest(&thread_id, input).await {
+                            tracing::warn!(%thread_id, %error, "provider input rejected");
+                        }
+                    }
+                }
+                // The session ended: whatever turn it was running ended with it.
+                orchestrator
+                    .inner
+                    .sessions
+                    .remove_if(thread_id.as_str(), &live);
+                let open = live.mapper.lock().unwrap().open_runs();
+                let (status, last_error) = if open.is_empty() {
+                    (ProviderSessionStatus::Stopped, None)
+                } else {
+                    (
+                        ProviderSessionStatus::Error,
+                        Some("The provider session ended before the turn finished.".to_owned()),
+                    )
+                };
+                orchestrator
+                    .record_session_end(&thread_id, &live, status, last_error)
+                    .await;
+                for run_id in open {
+                    let input = ProviderInput::TurnCompleted {
+                        run_id,
+                        outcome: TurnOutcome::Failed(failure(
+                            "The provider session ended before the turn finished.",
+                        )),
+                    };
+                    let _ = orchestrator.ingest(&thread_id, input).await;
+                }
+            })
+        };
+        live.set_pump(pump.abort_handle());
+        Ok(live)
+    }
+
+    /// The run a provider turn belongs to, if that run still owns the thread's turn. An effect
+    /// outlives the run it was meant for (a retry, a lost race, a restart), so every effect that
+    /// acts on a turn checks this first and does nothing for a run that is over.
+    fn open_run_of_turn(
+        projection: &kiln_protocol::orchestration::ThreadProjection,
+        provider_turn_id: &ProviderTurnId,
+    ) -> Option<kiln_protocol::orchestration::Run> {
+        let turn = projection
+            .provider_turns
+            .iter()
+            .find(|turn| &turn.id == provider_turn_id)?;
+        let run_id = projection
+            .nodes
+            .iter()
+            .find(|node| node.id == turn.node_id)?
+            .run_id
+            .as_ref()?;
+        projection
+            .runs
+            .iter()
+            .find(|run| &run.id == run_id)
+            .filter(|run| run_is_open(run))
+            .cloned()
+    }
+
+    async fn interrupt(
+        &self,
+        thread_id: &ThreadId,
+        provider_turn_id: ProviderTurnId,
+    ) -> Result<(), String> {
+        if let Some(live) = self.orchestrator.inner.sessions.get(thread_id.as_str()) {
+            // A live session reports its own turns' ends; one that no longer owns the turn has
+            // already ended it (or is about to commit that), so there is nothing to interrupt.
+            if !live.has_turn(provider_turn_id.as_str()) {
+                return Ok(());
+            }
+            return live
+                .interrupt_turn(provider_turn_id.to_string())
+                .await
+                .map_err(text);
+        }
+        // No session at all: its process is gone (a restart). Only that turn's own run is
+        // settled, and only if it is still open; a newer run is not ours.
+        let projection = self
+            .orchestrator
+            .projection(thread_id)
+            .await
+            .map_err(text)?;
+        if let Some(run) = projection.and_then(|p| Self::open_run_of_turn(&p, &provider_turn_id)) {
+            let input = ProviderInput::TurnCompleted {
+                run_id: run.id,
+                outcome: TurnOutcome::Interrupted,
+            };
+            self.orchestrator
+                .ingest(thread_id, input)
+                .await
+                .map_err(text)?;
+        }
+        Ok(())
+    }
+
+    async fn steer(
+        &self,
+        thread_id: &ThreadId,
+        provider_turn_id: ProviderTurnId,
+        message_id: kiln_protocol::ids::MessageId,
+    ) -> Result<(), String> {
+        let Some(projection) = self
+            .orchestrator
+            .projection(thread_id)
+            .await
+            .map_err(text)?
+        else {
+            return Ok(()); // a deleted thread has nobody left to steer
+        };
+        let live = self
+            .orchestrator
+            .inner
+            .sessions
+            .get(thread_id.as_str())
+            .filter(|live| live.has_turn(provider_turn_id.as_str()));
+        let Some(live) = live else {
+            // The turn is over: there is nobody to steer. A turn that should still be running
+            // but has no session is worth a retry.
+            return match Self::open_run_of_turn(&projection, &provider_turn_id) {
+                Some(_) => {
+                    Err("The provider session is gone, so the message cannot be delivered.".into())
+                }
+                None => Ok(()),
+            };
+        };
+        let message = projection
+            .messages
+            .iter()
+            .find(|m| m.id == message_id)
+            .ok_or("The steering message is missing.")?;
+        live.steer_turn(SteerInput {
+            provider_turn_id: provider_turn_id.to_string(),
+            message: self.turn_message(message)?,
+        })
+        .await
+        .map_err(text)
+    }
+
+    /// Hands a person's answer to the provider session that asked. An answer for a run that has
+    /// ended has nobody to hear it.
+    async fn respond(
+        &self,
+        thread_id: &ThreadId,
+        request_id: kiln_protocol::ids::RuntimeRequestId,
+        decision: Option<kiln_protocol::orchestration::ApprovalDecision>,
+        feedback: Option<String>,
+        answers: Option<serde_json::Map<String, Value>>,
+    ) -> Result<(), String> {
+        let projection = self
+            .orchestrator
+            .projection(thread_id)
+            .await
+            .map_err(text)?;
+        // A deleted thread has nobody left to hear an answer.
+        let run_is_open = projection.is_some_and(|p| {
+            p.runtime_requests
+                .iter()
+                .find(|request| request.id == request_id)
+                .and_then(|request| p.nodes.iter().find(|node| node.id == request.node_id))
+                .and_then(|node| node.run_id.as_ref())
+                .and_then(|run_id| p.runs.iter().find(|run| &run.id == run_id))
+                .is_some_and(run_is_open)
+        });
+        if !run_is_open {
+            return Ok(());
+        }
+        let live = self
+            .orchestrator
+            .inner
+            .sessions
+            .get(thread_id.as_str())
+            .ok_or("The provider session is gone, so the request cannot be answered.")?;
+        let decision = decision
+            .and_then(|d| serde_json::to_value(d).ok())
+            .and_then(|d| serde_json::from_value(d).ok());
+        live.respond(RuntimeRequestResponse {
+            request_id: request_id.to_string(),
+            decision,
+            feedback,
+            answers,
+        })
+        .await
+        .map_err(text)
+    }
+
+    /// Snapshots the workspace before a run, so the turn's changes can be diffed. Best effort,
+    /// with a short budget: a turn starts without one rather than wait. When no checkpoint
+    /// already stands for the state before the run (the first run's, or the one after a rollback
+    /// made it stale) a baseline checkpoint records it, as T3 does, so "before this message" is
+    /// a place to rewind to.
+    async fn capture_baseline(
+        &self,
+        projection: &kiln_protocol::orchestration::ThreadProjection,
+        run: &kiln_protocol::orchestration::Run,
+    ) {
+        let scope_id = ids::checkpoint_scope(&projection.thread.id, "root");
+        let Some(scope) = projection
+            .checkpoint_scopes
+            .iter()
+            .find(|s| s.id == scope_id)
+        else {
+            return;
+        };
+        let ordinal = run.ordinal.saturating_sub(1);
+        let reference = kiln_git::checkpoint::checkpoint_ref(scope_id.as_str(), ordinal as u32);
+        let already = projection.checkpoints.iter().any(|c| {
+            c.scope_id == scope_id
+                && c.ordinal_within_scope == ordinal
+                && c.status == CheckpointStatus::Ready
+        });
+        let cwd = PathBuf::from(&scope.cwd);
+        // Never over a checkpoint that exists: ref `n-1` is the previous run's own snapshot, and
+        // what changed between the turns belongs to the next turn's diff, as in T3.
+        if already {
+            return;
+        }
+        let capture = kiln_git::checkpoint::capture_checkpoint(&cwd, &reference);
+        let captured = match tokio::time::timeout(Duration::from_secs(10), capture).await {
+            Ok(Ok(_)) => true,
+            Ok(Err(error)) => {
+                tracing::debug!(%error, "no baseline checkpoint");
+                false
+            }
+            Err(_) => {
+                tracing::debug!("baseline checkpoint timed out");
+                false
+            }
+        };
+        let Some(node_id) = run.root_node_id.clone() else {
+            return;
+        };
+        let baseline = Checkpoint {
+            id: ids::checkpoint(&scope_id, &ordinal.to_string()),
+            thread_id: projection.thread.id.clone(),
+            scope_id: scope_id.clone(),
+            run_id: None,
+            node_id,
+            parent_checkpoint_id: None,
+            ordinal_within_scope: ordinal,
+            app_run_ordinal: None,
+            git_ref: reference.into(),
+            status: if captured {
+                CheckpointStatus::Ready
+            } else {
+                CheckpointStatus::Missing
+            },
+            files: Vec::new(),
+            files_total: None,
+            captured_at: self.orchestrator.now(),
+        };
+        if let Err(error) = self
+            .orchestrator
+            .ingest(
+                &projection.thread.id,
+                ProviderInput::BaselineCaptured(baseline),
+            )
+            .await
+        {
+            tracing::warn!(%error, "could not record the baseline checkpoint");
+        }
+    }
+
+    /// Lands the checkpoint of a finished run. Always lands one, even a failed one: the domain
+    /// starts the next queued run only once it has.
+    async fn capture(
+        &self,
+        thread_id: &ThreadId,
+        run_id: &RunId,
+        scope_id: &kiln_protocol::ids::CheckpointScopeId,
+        give_up: bool,
+    ) -> Result<(), String> {
+        let orchestrator = &self.orchestrator;
+        let projection = orchestrator
+            .projection(thread_id)
+            .await
+            .map_err(text)?
+            .ok_or("The thread no longer exists.")?;
+        let Some(run) = projection.runs.iter().find(|r| &r.id == run_id) else {
+            return Ok(());
+        };
+        if run.checkpoint_id.is_some() {
+            return Ok(()); // a retry of an effect that already landed
+        }
+        let Some(scope) = projection
+            .checkpoint_scopes
+            .iter()
+            .find(|s| &s.id == scope_id)
+        else {
+            return Err("The checkpoint scope is missing.".into());
+        };
+        let ordinal = run.ordinal;
+        let reference = kiln_git::checkpoint::checkpoint_ref(scope_id.as_str(), ordinal as u32);
+        let baseline = kiln_git::checkpoint::checkpoint_ref(
+            scope_id.as_str(),
+            ordinal.saturating_sub(1) as u32,
+        );
+        let cwd = PathBuf::from(&scope.cwd);
+        let captured = if give_up {
+            Ok(Err(kiln_git::GitError::Invalid(
+                "capture gave up after repeated failures".into(),
+            )))
+        } else {
+            let work = async {
+                kiln_git::checkpoint::capture_checkpoint(&cwd, &reference).await?;
+                // The baseline may be missing (no repository at the time); then there is no diff.
+                let files = kiln_git::checkpoint::diff_checkpoints(&cwd, &baseline, &reference)
+                    .await
+                    .map(|diff| {
+                        diff.files
+                            .into_iter()
+                            .map(|f| CheckpointFileSummary {
+                                kind: if f.previous_path.is_some() {
+                                    "renamed"
+                                } else {
+                                    "modified"
+                                }
+                                .to_owned(),
+                                path: f.path,
+                                additions: f.additions,
+                                deletions: f.deletions,
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                Ok::<_, kiln_git::GitError>(files)
+            };
+            tokio::time::timeout(Duration::from_secs(60), work).await
+        };
+        let (status, files) = match captured {
+            Ok(Ok(files)) => (CheckpointStatus::Ready, files),
+            // A folder that is not a repository has no snapshot to take, by design.
+            Ok(Err(_)) if kiln_git::repo::repository_root(&cwd).await.is_none() => {
+                (CheckpointStatus::Missing, Vec::new())
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "checkpoint capture failed; landing an error checkpoint");
+                (CheckpointStatus::Error, Vec::new())
+            }
+            Err(_) => {
+                tracing::warn!("checkpoint capture timed out; landing an error checkpoint");
+                (CheckpointStatus::Error, Vec::new())
+            }
+        };
+        // The checkpoint before it: the previous run's, or the baseline taken before this run.
+        let parent = projection
+            .checkpoints
+            .iter()
+            .find(|c| {
+                &c.scope_id == scope_id
+                    && c.ordinal_within_scope + 1 == ordinal
+                    && c.status == CheckpointStatus::Ready
+            })
+            .map(|c| c.id.clone());
+        let checkpoint = Checkpoint {
+            id: ids::checkpoint(scope_id, &ordinal.to_string()),
+            thread_id: thread_id.clone(),
+            scope_id: scope_id.clone(),
+            run_id: Some(run_id.clone()),
+            node_id: scope.node_id.clone(),
+            parent_checkpoint_id: parent,
+            ordinal_within_scope: ordinal,
+            app_run_ordinal: Some(ordinal),
+            git_ref: reference.into(),
+            status,
+            files,
+            files_total: None,
+            captured_at: orchestrator.now(),
+        };
+        orchestrator
+            .ingest(
+                thread_id,
+                ProviderInput::CheckpointCaptured {
+                    run_id: run_id.clone(),
+                    checkpoint,
+                },
+            )
+            .await
+            .map_err(text)
+    }
+
+    /// `checkpoint.rollback`: rewinds the provider's conversation to the checkpoint's turn and,
+    /// unless told not to, the files to what the checkpoint captured. A failure is recorded on
+    /// the thread (`rollbackFailure`) instead of retried: a retry would fail the same way.
+    async fn rollback(
+        &self,
+        thread_id: &ThreadId,
+        command_id: Option<kiln_protocol::ids::CommandId>,
+        provider_thread_id: &kiln_protocol::ids::ProviderThreadId,
+        checkpoint_id: &kiln_protocol::ids::CheckpointId,
+        scope_id: &kiln_protocol::ids::CheckpointScopeId,
+        restore_files: Option<bool>,
+    ) -> Result<(), String> {
+        let orchestrator = &self.orchestrator;
+        let Some(projection) = orchestrator.projection(thread_id).await.map_err(text)? else {
+            return Ok(());
+        };
+        if projection.thread.deleted_at.is_some() {
+            return Ok(());
+        }
+        // The request this effect belongs to; a newer one has superseded it otherwise.
+        let Some(request_id) = command_id else {
+            return Ok(());
+        };
+        if projection.thread.rollback_request_id.as_ref() != Some(&request_id) {
+            return Ok(());
+        }
+        // The provider cannot rewind under a turn started since the request.
+        if projection.runs.iter().any(|run| {
+            matches!(
+                run.status,
+                RunStatus::Starting | RunStatus::Running | RunStatus::Waiting
+            )
+        }) {
+            return Err("A turn is running; the rollback waits for it.".into());
+        }
+        match self
+            .try_rollback(
+                &request_id,
+                &projection,
+                provider_thread_id,
+                checkpoint_id,
+                scope_id,
+                restore_files != Some(false),
+            )
+            .await
+        {
+            Ok(applied) => {
+                orchestrator
+                    .ingest(thread_id, ProviderInput::RollbackApplied(applied))
+                    .await
+                    .map_err(text)?;
+            }
+            Err(failure) => {
+                tracing::warn!(%thread_id, %checkpoint_id, detail = %failure.detail, "rollback failed");
+                orchestrator
+                    .ingest(
+                        thread_id,
+                        ProviderInput::RollbackFailed {
+                            request_id,
+                            message: failure.message,
+                        },
+                    )
+                    .await
+                    .map_err(text)?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn try_rollback(
+        &self,
+        request_id: &kiln_protocol::ids::CommandId,
+        projection: &kiln_protocol::orchestration::ThreadProjection,
+        provider_thread_id: &kiln_protocol::ids::ProviderThreadId,
+        checkpoint_id: &kiln_protocol::ids::CheckpointId,
+        scope_id: &kiln_protocol::ids::CheckpointScopeId,
+        restore_files: bool,
+    ) -> Result<kiln_domain::RollbackApplied, RollbackFailure> {
+        use kiln_protocol::orchestration::{NativeRefStrength, ProviderThreadStatus};
+        let thread = &projection.thread;
+        let provider_thread = projection
+            .provider_threads
+            .iter()
+            .find(|p| &p.id == provider_thread_id)
+            .ok_or_else(|| RollbackFailure::invalid("The provider thread is gone."))?;
+        if thread.active_provider_thread_id.as_ref() != Some(&provider_thread.id) {
+            return Err(RollbackFailure::invalid(
+                "The thread's provider changed before the rollback could run.",
+            ));
+        }
+        let checkpoint = projection
+            .checkpoints
+            .iter()
+            .find(|c| &c.id == checkpoint_id && &c.scope_id == scope_id)
+            .ok_or_else(|| RollbackFailure::invalid("The checkpoint is gone."))?;
+        let scope = projection
+            .checkpoint_scopes
+            .iter()
+            .find(|s| &s.id == scope_id)
+            .ok_or_else(|| RollbackFailure::invalid("The checkpoint scope is gone."))?;
+        let target = checkpoint.app_run_ordinal.unwrap_or(0);
+        let rolling_back = projection.runs.iter().any(|run| {
+            run.ordinal > target
+                && matches!(
+                    run.status,
+                    RunStatus::Completed
+                        | RunStatus::Interrupted
+                        | RunStatus::Failed
+                        | RunStatus::Cancelled
+                )
+        });
+
+        // Where the conversation resumes: the kept turn's last message, or a fresh session.
+        let mut rewound = provider_thread.clone();
+        if rolling_back {
+            if target == 0 {
+                rewound.native_thread_ref = None;
+                rewound.native_conversation_head_ref = None;
+            } else {
+                let kept = projection
+                    .runs
+                    .iter()
+                    .find(|run| run.ordinal == target && run.status != RunStatus::RolledBack)
+                    .ok_or_else(|| RollbackFailure::invalid("The target turn is gone."))?;
+                let cursor = projection
+                    .provider_turns
+                    .iter()
+                    .find(|turn| {
+                        turn.run_attempt_id.is_some()
+                            && turn.run_attempt_id == kept.active_attempt_id
+                    })
+                    .and_then(|turn| turn.native_turn_ref.clone())
+                    .and_then(|r| r.native_id)
+                    .ok_or_else(|| {
+                        RollbackFailure::invalid(
+                            "This turn has no recorded resume point (it ran before rewinding was supported), so the conversation cannot be rewound to it.",
+                        )
+                    })?;
+                rewound.native_conversation_head_ref =
+                    Some(kiln_protocol::orchestration::ProviderRef {
+                        driver: provider_thread.driver.clone(),
+                        native_id: Some(cursor),
+                        strength: NativeRefStrength::Weak,
+                        fingerprint: None,
+                        ordinal: None,
+                    });
+            }
+            rewound.status = ProviderThreadStatus::Idle;
+        }
+
+        if restore_files {
+            let cwd = PathBuf::from(&scope.cwd);
+            let own = thread.worktree_path.as_deref().map(PathBuf::from);
+            let isolated = own.is_some_and(|own| match (own.canonicalize(), cwd.canonicalize()) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => own == cwd,
+            });
+            if !isolated {
+                return Err(RollbackFailure::invalid(
+                    kiln_domain::SHARED_WORKSPACE_RESTORE_MESSAGE,
+                ));
+            }
+            if checkpoint.status != CheckpointStatus::Ready {
+                return Err(RollbackFailure::invalid(
+                    "The checkpoint has no snapshot to restore the files from.",
+                ));
+            }
+            match kiln_git::checkpoint::restore_checkpoint(&cwd, checkpoint.git_ref.as_str()).await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(RollbackFailure::invalid(
+                        "The checkpoint's snapshot no longer exists, so the files cannot be restored.",
+                    ));
+                }
+                Err(error) => return Err(RollbackFailure::unexpected(error)),
+            }
+            // The refs of the discarded turns are not a place to go back to any more.
+            for stale in projection.checkpoints.iter().filter(|c| {
+                &c.scope_id == scope_id
+                    && c.status == CheckpointStatus::Ready
+                    && c.app_run_ordinal.is_some_and(|o| o > target)
+            }) {
+                let _ = kiln_git::checkpoint::delete_checkpoint(&cwd, stale.git_ref.as_str()).await;
+            }
+        }
+
+        // The live session still holds the discarded conversation: the next turn reopens it
+        // resuming at the kept message.
+        let orchestrator = &self.orchestrator;
+        if rolling_back && let Some(live) = orchestrator.inner.sessions.get(thread.id.as_str()) {
+            orchestrator
+                .inner
+                .sessions
+                .remove_if(thread.id.as_str(), &live);
+            orchestrator
+                .record_session_end(&thread.id, &live, ProviderSessionStatus::Stopped, None)
+                .await;
+            live.close().await;
+        }
+        Ok(kiln_domain::RollbackApplied {
+            request_id: request_id.clone(),
+            scope_id: scope_id.clone(),
+            target_ordinal: target,
+            provider_thread: rewound,
+        })
+    }
+
+    /// Names a thread after the start of its first message (a stand-in for a model-written title).
+    async fn title(
+        &self,
+        thread_id: &ThreadId,
+        effect_id: &str,
+        kind: TitleKind,
+    ) -> Result<(), String> {
+        let projection = self
+            .orchestrator
+            .projection(thread_id)
+            .await
+            .map_err(text)?
+            .ok_or("The thread no longer exists.")?;
+        let source = match &kind {
+            TitleKind::Initial { message_id } => {
+                projection.messages.iter().find(|m| &m.id == message_id)
+            }
+            TitleKind::Regenerate => projection
+                .messages
+                .iter()
+                .find(|m| m.role == kiln_protocol::orchestration::MessageRole::User),
+        };
+        let Some(source) = source else { return Ok(()) };
+        let title = title_from(&source.text);
+        let command: kiln_protocol::orchestration::Command = serde_json::from_value(json!({
+            "type": "thread.metadata.update",
+            "commandId": format!("{effect_id}:title"),
+            "threadId": thread_id,
+            "title": title,
+        }))
+        .map_err(text)?;
+        self.orchestrator.dispatch(command).await.map_err(text)?;
+        Ok(())
+    }
+}
+
+/// The first words of a message, as a thread title.
+/// The provider began a turn on its own (background work reported back): a message for it
+/// starts a run, at once on an idle thread or after the active one
+/// (`ProviderContinuationService.dispatchContinuation`). Its text is what the provider said
+/// about it; its notification is what the transcript shows.
+async fn dispatch_wake(
+    orchestrator: &Orchestrator,
+    thread_id: &ThreadId,
+    notice: &kiln_providers::background::WakeNotice,
+    detail: Option<&str>,
+) {
+    let message_id = format!("message:provider-continuation:{}", uuid::Uuid::new_v4());
+    let command = serde_json::from_value(serde_json::json!({
+        "type": "message.dispatch",
+        "commandId": format!("provider-continuation:{message_id}"),
+        "threadId": thread_id,
+        "messageId": message_id,
+        "text": detail.unwrap_or("Background task completed."),
+        "notification": notice,
+        "attachments": [],
+        "dispatchMode": {"type": "queue_after_active"},
+        "createdBy": "agent",
+        "creationSource": "provider",
+    }));
+    let command = match command {
+        Ok(command) => command,
+        Err(error) => {
+            tracing::warn!(%thread_id, %error, "wake message does not decode");
+            return;
+        }
+    };
+    if let Err(error) = orchestrator.dispatch(command).await {
+        tracing::warn!(%thread_id, %error, "could not start the provider's wake turn");
+    }
+}
+
+pub(crate) fn title_from(message: &str) -> String {
+    let words: Vec<&str> = message.split_whitespace().take(8).collect();
+    let mut title = words.join(" ");
+    if title.chars().count() > 60 {
+        title = title.chars().take(57).collect::<String>() + "...";
+    } else if message.split_whitespace().count() > 8 {
+        title.push_str("...");
+    }
+    if title.is_empty() {
+        "New thread".into()
+    } else {
+        title
+    }
+}
+
+fn runtime_mode(
+    mode: kiln_protocol::orchestration::RuntimeMode,
+) -> kiln_providers::provider::RuntimeMode {
+    use kiln_protocol::orchestration::RuntimeMode as Wire;
+    use kiln_providers::provider::RuntimeMode as Provider;
+    match mode {
+        Wire::ApprovalRequired => Provider::ApprovalRequired,
+        Wire::AutoAcceptEdits => Provider::AutoAcceptEdits,
+        Wire::Auto => Provider::Auto,
+        Wire::FullAccess => Provider::FullAccess,
+    }
+}
+
+fn interaction_mode(
+    mode: kiln_protocol::orchestration::InteractionMode,
+) -> kiln_providers::provider::InteractionMode {
+    use kiln_protocol::orchestration::InteractionMode as Wire;
+    use kiln_providers::provider::InteractionMode as Provider;
+    match mode {
+        Wire::Default => Provider::Default,
+        Wire::Plan => Provider::Plan,
+    }
+}
+
+fn provider_model_selection(
+    selection: &kiln_protocol::orchestration::ModelSelection,
+) -> kiln_providers::models::ModelSelection {
+    let mut out = kiln_providers::models::ModelSelection::new(selection.model.clone());
+    if let Some(Value::Array(options)) = &selection.options {
+        for option in options {
+            let (Some(id), value) = (option["id"].as_str(), &option["value"]) else {
+                continue;
+            };
+            match value {
+                Value::String(v) => {
+                    out = out.with_option(id, kiln_providers::models::OptionValue::Text(v.clone()))
+                }
+                Value::Bool(v) => {
+                    out = out.with_option(id, kiln_providers::models::OptionValue::Flag(*v))
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}

@@ -51,7 +51,7 @@ impl Pty {
             Err(_) => cmd.env("TERM", "xterm-256color"),
         }
         cmd.env("COLORTERM", "truecolor");
-        cmd.env("TERM_PROGRAM", "t3-rust-spike");
+        cmd.env("TERM_PROGRAM", "kiln-spike");
 
         let child = pair.slave.spawn_command(cmd).context("spawn shell")?;
         // Drop the slave so the reader sees EOF when the child exits.

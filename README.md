@@ -1,14 +1,30 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# t3-rust
+# Kiln
 
-Created in [T3 Code](https://t3.codes).
+Kiln: a native Rust harness for coding agents. Inspired by [T3 Code](https://github.com/pingdotgg/t3code)
+and wire-compatible with it: the T3 mobile app and T3 environments can connect to Kiln, and Kiln can
+connect to them.
+
+Claude Code, Codex and Antigravity run as providers. A Tokio server, a GPUI desktop app and libghostty
+terminals; macOS and Linux.
+
+## Running the app
+
+```sh
+cargo run -p kiln-app --bin kiln
+```
+
+State lives in `~/.kiln` (or `$KILN_HOME`). A `~/.t3r` folder from before the rename is moved there
+on first start and a `~/.t3r` symlink left behind. The old `T3R_*` variables still work, with a
+warning. Generated worktree branches are named `kiln/<hex>`; set `"worktreeBranchPrefix"` in
+`~/.kiln/settings.json` to change the prefix. Branches T3 made (`t3/<hex>`) are still recognised.
 
 ## Running the server and pairing a phone
 
 ```sh
-cargo run -p t3-server --bin t3r-server -- serve            # 0.0.0.0:3774, state in $T3R_HOME or ~/.t3r
-cargo run -p t3-server --bin t3r-server -- auth pairing create   # QR + pairing link, valid 5 minutes
+cargo run -p kiln-server --bin kiln-server -- serve            # 0.0.0.0:3774, state in $KILN_HOME or ~/.kiln
+cargo run -p kiln-server --bin kiln-server -- auth pairing create   # QR + pairing link, valid 5 minutes
 ```
 
 Scan the QR code with the T3 Code mobile app (or enter the host and token by hand). The default port

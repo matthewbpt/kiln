@@ -1,0 +1,141 @@
+//! `kiln`: the desktop app.
+//!
+//! Starts the server in-process on port 3774 (the same as `kiln-server`), pairs with it and shows
+//! it as the "Local" environment next to any saved remote environments. It listens on loopback
+//! only until network access is switched on in Settings, which lets the T3 mobile app and other
+//! machines pair with it. When a `kiln-server` of the same home already runs on the port, the app
+//! uses that one.
+//!
+//! Flags:
+//!   --no-embedded-server       don't start the in-process server (remote environments only)
+//!   --remote-access            allow network access for this run (not saved)
+//!   --local-only               loopback only for this run (not saved)
+//!   --pair <link>              pair with a server on startup (pairing link)
+//! Env (the old `T3R_*` names still work for HOME, PORT, DEMO, APPEARANCE and
+//! WINDOW_DECORATIONS, with a deprecation warning):
+//!   KILN_HOME=dir              state directory (default ~/.kiln; moved from ~/.t3r on first start)
+//!   KILN_PORT=N                server port (default 3774; 0: any free port)
+//!   KILN_DEMO=1                in-memory demo data instead of real servers
+//!   KILN_APPEARANCE=light|dark force an appearance instead of following the system
+//!   KILN_EXIT_AFTER=N          quit after N seconds (scripted screenshots)
+//!   KILN_WINDOW_DECORATIONS=server  (Linux) ask the window manager for its title bar instead
+//!                              of drawing ours (the compositor may not offer one)
+
+use std::rc::Rc;
+use std::time::Duration;
+
+use gpui_kit::*;
+use kiln_app::backend::Backend;
+use kiln_app::demo::DemoBackend;
+use kiln_app::launch::{Launch, LaunchOptions, launch};
+use kiln_app::network::Exposure;
+use kiln_app::theme;
+use kiln_app::ui::Workspace;
+
+/// Flags and env → how to start. `None` means the demo backend.
+fn launch_options() -> Option<LaunchOptions> {
+    if kiln_server::env_var("KILN_DEMO").is_some_and(|v| !v.is_empty() && v != "0") {
+        return None;
+    }
+    let mut options = LaunchOptions::new(kiln_server::default_home());
+    if let Some(port) = kiln_server::env_var("KILN_PORT").and_then(|p| p.parse().ok()) {
+        options.port = port;
+    }
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--no-embedded-server" => options.embedded = false,
+            "--remote-access" => options.exposure = Some(Exposure::NetworkAccessible),
+            "--local-only" => options.exposure = Some(Exposure::LocalOnly),
+            "--pair" => options.pair = args.next(),
+            other => eprintln!("kiln: ignoring unknown argument {other:?}"),
+        }
+    }
+    Some(options)
+}
+
+fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+
+    // GPUI's executors aren't tokio; backend I/O runs on this runtime and is
+    // bridged back through channels (see docs/reference/gpui-libghostty.md).
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let handle = runtime.handle().clone();
+
+    // UI preferences (theme, default and last-used models) live next to the server data; the
+    // demo world keeps none.
+    let preferences_path = launch_options().map(|options| options.home.join("ui-preferences.json"));
+    let (backend, launched): (Rc<dyn Backend>, Option<Launch>) = match launch_options() {
+        None => (Rc::new(DemoBackend::new(handle.clone())), None),
+        Some(options) => match runtime.block_on(launch(handle.clone(), options)) {
+            Ok(launched) => (
+                Rc::new(launched.backend.clone()) as Rc<dyn Backend>,
+                Some(launched),
+            ),
+            Err(error) => {
+                eprintln!("kiln: could not start: {error:#}");
+                std::process::exit(1);
+            }
+        },
+    };
+
+    gpui_kit::application()
+        .with_assets(kiln_app::assets::AppAssets)
+        .run(move |cx: &mut App| {
+            kiln_app::init(cx);
+
+            let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
+            gpui_kit::open_window(
+                kiln_app::ui::main_window_options(bounds),
+                cx,
+                move |window, cx| {
+                    theme::follow_system_appearance(window, cx);
+                    let workspace = cx.new(|cx| {
+                        let mut workspace = Workspace::new(backend, window, cx);
+                        workspace.set_notification_delivery(kiln_app::notify::platform());
+                        if let Some(path) = preferences_path {
+                            // First run next to a T3 Code install: offer to bring it over, once.
+                            let marker = path.with_file_name("import-offered");
+                            workspace.set_preferences_file(path, window, cx);
+                            workspace.offer_import_on_first_run(marker, window, cx);
+                        }
+                        workspace
+                    });
+                    if let Some(appearance) = theme::forced_appearance() {
+                        theme::apply(appearance, cx);
+                    }
+                    workspace
+                },
+            )
+            .expect("failed to open window");
+
+            cx.on_window_closed(|cx, _| cx.quit()).detach();
+            cx.activate(true);
+
+            if let Some(secs) = std::env::var("KILN_EXIT_AFTER")
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                cx.spawn(async move |cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_secs(secs))
+                        .await;
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            }
+        });
+    if let Some(launched) = launched {
+        runtime.block_on(launched.shutdown());
+    }
+    drop(runtime);
+}

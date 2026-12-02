@@ -1,13 +1,13 @@
 # Composer: `@` mentions, `/` commands, queue and steer (F2)
 
-How T3's composer does these, and what t3-rust does the same. Sources: T3 `apps/web/src/composer-logic.ts`,
+How T3's composer does these, and what Kiln does the same. Sources: T3 `apps/web/src/composer-logic.ts`,
 `packages/shared/src/composerTrigger.ts`, `composerInlineTokens.ts`, `components/chat/useComposerMenuItems.ts`,
 `composerSlashCommandSearch.ts`, `QueuedRunsControl.tsx`, `useQueuedRunEdit.ts`,
 `packages/client-runtime/src/state/composerDispatch.ts`, `threadWorkflows.ts`, `operations/commands.ts`.
 
-Code: pure rules in `t3-app/src/model/composer_menu.rs` and `queue.rs`; state in `composer_state.rs`; views in
+Code: pure rules in `kiln-app/src/model/composer_menu.rs` and `queue.rs`; state in `composer_state.rs`; views in
 `ui/composer_menu.rs`, `ui/queue.rs`; wire mapping in `client/map.rs`; provider commands in
-`t3-providers/src/skills.rs` and `t3-server/src/providers.rs`.
+`kiln-providers/src/skills.rs` and `kiln-server/src/providers.rs`.
 
 ## 1. The trigger word
 
@@ -94,4 +94,4 @@ Against `t3 serve` (isolated base dir): `projects.searchEntries` accepts an empt
 real server (it starts), so edit / cancel / start frames are only schema-checked there.
 
 Screenshots: `docs/reference/img/composer-slash.png`, `composer-mention.png`, `composer-queue.png`
-(`cargo run -p t3-app --example screenshot -- out.png --demo --select Relay --compose "/co"`, `--queue`).
+(`cargo run -p kiln-app --example screenshot -- out.png --demo --select Relay --compose "/co"`, `--queue`).

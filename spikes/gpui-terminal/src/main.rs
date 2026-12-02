@@ -48,7 +48,7 @@ impl Render for Workspace {
                     .bg(theme.sidebar)
                     .border_r_1()
                     .border_color(theme.border)
-                    .child(Label::new("t3-rust").text_sm())
+                    .child(Label::new("kiln").text_sm())
                     .child(div().h(px(8.)))
                     .child(Label::new("PROJECTS").text_xs().text_color(theme.muted_foreground))
                     .children(threads.iter().map(|t| {
@@ -126,7 +126,7 @@ fn main() {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("t3-rust · gpui + libghostty spike".into()),
+                    title: Some("kiln · gpui + libghostty spike".into()),
                     appears_transparent: true,
                     ..Default::default()
                 }),

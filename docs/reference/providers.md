@@ -1,13 +1,13 @@
 # Provider adapters: Claude Code, Codex, Antigravity
 
-Research notes for `t3-rust`: how T3 Code drives its three agent providers, and how a Rust
+Research notes for Kiln: how T3 Code drives its three agent providers, and how a Rust
 server should do the same while staying wire-compatible with the T3 mobile app.
 
 - Reference checkout: `/Users/matthew/Projects/reference/t3code` at `1068d8a6`. Every path below
   is relative to that checkout unless it starts with `~` or `/`.
 - Installed CLIs checked on 2026-11-28: `claude` 2.1.332, `agy` 1.4.0. `codex` 0.172.0 was
   verified on 2026-11-29 (Linux): the §3 handshake, `model/list`, `thread/start` and a turn work as
-  documented (live smoke test `crates/t3-providers/tests/codex_live.rs`).
+  documented (live smoke test `crates/kiln-providers/tests/codex_live.rs`).
 - Lines marked **UNVERIFIED** are inferences or facts not confirmed against a running binary.
 
 ## Contents
@@ -290,7 +290,7 @@ control request carrying `hooks` (callback ids), `sdkMcpServers`, `systemPrompt`
 `--permission-prompt-tool`, `--thinking`, `--thinking-display` and `--resume-session-at` are **not
 listed** in `--help`. They are hidden but used by the SDK. `--permission-prompt-tool stdio` was
 verified to work (see 2.4). `--thinking adaptive --thinking-display summarized` and `--settings
-'{"showThinkingSummaries":true}'` were verified on 2.1.332 by the `t3-providers` live smoke test
+'{"showThinkingSummaries":true}'` were verified on 2.1.332 by the `kiln-providers` live smoke test
 (2026-11-29), as was a stdin user line with a `uuid` and no `session_id`. `--resume-session-at`
 remains **UNVERIFIED**.
 
@@ -591,8 +591,8 @@ Antigravity-specific quirks live in `apps/server/src/provider/acp/Antigravity*.t
 
 ### 4.1a Verified against `agy` 1.5.19 / `agy acp` 1.5.20 (2026-11-29)
 
-Recorded live by `crates/t3-providers/examples/acp_record.rs` (transcripts in
-`crates/t3-providers/tests/fixtures/antigravity/`); this corrects the 1.4.0 notes above.
+Recorded live by `crates/kiln-providers/examples/acp_record.rs` (transcripts in
+`crates/kiln-providers/tests/fixtures/antigravity/`); this corrects the 1.4.0 notes above.
 
 - `agy --version` prints `1.5.19`; **`agy acp` exists** (`agy acp --help` lists `--gemini-dir`,
   `--app-data-dir`, `--login`, `--add-dir`, `--dangerously-skip-permissions`, …). The ACP server

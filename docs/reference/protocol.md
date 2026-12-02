@@ -1,6 +1,6 @@
 # T3 Code wire protocol
 
-This spec lets `t3-rust` talk to T3 Code peers over the wire without reading the TypeScript:
+This spec lets Kiln talk to T3 Code peers over the wire without reading the TypeScript:
 
 - the T3 Code mobile app and other T3 Code clients must connect to the Rust server exactly as they
   connect to the TS server, and

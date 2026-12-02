@@ -1,0 +1,23 @@
+[package]
+name = "kiln-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kiln-protocol = { path = "../kiln-protocol" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+sha2.workspace = true
+base64.workspace = true
+rand.workspace = true
+axum.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+jsonschema.workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true
