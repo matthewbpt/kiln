@@ -98,7 +98,7 @@ Parity gaps found 2026-12-01 by comparing T3's `apps/web/src/components` with ou
 
 **Queued (agreed 2026-12-02, in this order):**
 
-1. **IMP1:** import projects, threads and settings from a T3 installation, local or remote (in progress).
+1. **IMP1:** import projects, threads and settings from a T3 installation, local or remote — ticket IMP1, done.
 2. **DOG1, dogfooding:** make Kiln good enough to develop Kiln in, replacing T3 for this project.
    - Verify with real Claude, and fix what breaks:
      - provider-started turns: delegated-task completions and background-task notifications arrive as new turns without user input;
