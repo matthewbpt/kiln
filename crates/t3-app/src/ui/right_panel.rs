@@ -8,6 +8,7 @@ use gpui_kit::*;
 
 use super::diff_panel::icon_button;
 use super::sidebar::TITLEBAR_HEIGHT;
+use super::window_frame::claim_press;
 use super::{ToggleDiff, ToggleFiles, Workspace};
 use crate::model::{Command, PanelView};
 use crate::theme::{ActiveTokens as _, Tokens};
@@ -24,6 +25,16 @@ pub(crate) fn default_width() -> Pixels {
 impl Workspace {
     pub fn right_panel_open(&self) -> bool {
         self.state.right_panel().open
+    }
+
+    /// Whether the panel is drawn: open, and not beside a read of a thread on another machine
+    /// (which has no folder, changes or tasks of its own here).
+    pub(super) fn right_panel_shown(&self) -> bool {
+        self.right_panel_open()
+            && !self
+                .state
+                .selected()
+                .is_some_and(|id| self.state.is_linked(id))
     }
 
     /// The view the panel is on, or was last on while it is closed.
@@ -82,13 +93,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
         let panel = self.state.right_panel();
-        // A read of a thread on another machine has no folder, changes or tasks of its own here.
-        if !panel.open
-            || self
-                .state
-                .selected()
-                .is_some_and(|id| self.state.is_linked(id))
-        {
+        if !self.right_panel_shown() {
             return None;
         }
         let tokens = *cx.tokens();
@@ -146,6 +151,8 @@ impl Workspace {
                 .border_l_1()
                 .border_color(tokens.border)
                 .bg(tokens.background)
+                .rounded_tr(self.corner_radii.top_right)
+                .rounded_br(self.corner_radii.bottom_right)
                 .child(
                     // Drag handle straddling the left border.
                     div()
@@ -180,8 +187,10 @@ impl Workspace {
                                 .px_3()
                                 .border_b_1()
                                 .border_color(tokens.border)
-                                .window_control_area(WindowControlArea::Drag)
-                                .child(tabs(
+                                .when(self.chrome.draws_controls(), |d| {
+                                    d.pr(px(super::window_frame::CONTROLS_WIDTH))
+                                })
+                                .child(claim_press(tabs(
                                     [
                                         tab(
                                             PanelView::Changes,
@@ -192,16 +201,17 @@ impl Workspace {
                                         tab(PanelView::Tasks, "right-panel-tasks", tasks_label),
                                     ],
                                     &tokens,
-                                ))
+                                )))
                                 .child(div().flex_1().min_w_0())
-                                .child(
+                                .child(claim_press(
                                     icon_button("right-panel-close", IconName::Close, &tokens)
                                         .on_click(
                                             cx.listener(|this, _, _, cx| {
                                                 this.close_right_panel(cx)
                                             }),
                                         ),
-                                ),
+                                ))
+                                .map(|strip| self.title_strip(strip, cx)),
                         )
                         .children(toolbar)
                         .child(body),
