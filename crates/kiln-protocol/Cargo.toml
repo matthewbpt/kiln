@@ -1,0 +1,16 @@
+[package]
+name = "kiln-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+serde_urlencoded.workspace = true
+jsonschema.workspace = true

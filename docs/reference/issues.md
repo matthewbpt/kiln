@@ -4,7 +4,7 @@ How T3 Code links issues to threads, reads them, and shows them, and what this b
 The issue counterpart of [`pull-requests.md`](pull-requests.md); sources are under
 `/Users/matthew/Projects/reference/t3code`, paths below are relative to it. This is the spec for
 ticket F6. Fixtures were captured from `t3 serve` 0.1.13 by
-`crates/t3-client/tests/real_t3_issues.rs` (ignored; needs `~/.t3/bin/t3`, `git` and a signed-in
+`crates/kiln-client/tests/real_t3_issues.rs` (ignored; needs `~/.t3/bin/t3`, `git` and a signed-in
 `gh`; reads one public issue, writes nothing).
 
 ## 1. Data model (`packages/contracts/src/issue.ts`)
@@ -93,9 +93,9 @@ from the real `tools/list`. In listing order: `list_issues`, `read_issue`, `crea
 
 Done:
 
-- Types: `ThreadIssueLink`/`ThreadIssueKey`/`IssueLinkSource` (`t3-protocol` `orchestration/issue.rs`),
+- Types: `ThreadIssueLink`/`ThreadIssueKey`/`IssueLinkSource` (`kiln-protocol` `orchestration/issue.rs`),
   typed `thread.issues` on threads and shells, typed `thread.issue.link|unlink` commands;
-  `t3_protocol::issue` for the RPC shapes. Round-trip tests against the real-server fixture
+  `kiln_protocol::issue` for the RPC shapes. Round-trip tests against the real-server fixture
   (`tests/fixtures/issues.json`).
 - Domain: `decide/issue.rs` (link/unlink as §2); `thread.issue-synced` was already projected by
   domain, store and client.

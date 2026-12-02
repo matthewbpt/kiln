@@ -1,6 +1,6 @@
 # T3 Code orchestration (v2): reference for the Rust reimplementation
 
-This is what `t3-rust` has to reproduce to be wire-compatible with the T3 mobile app and to read
+This is what Kiln has to reproduce to be wire-compatible with the T3 mobile app and to read
 or replace T3 Code's state: the orchestration domain model, its commands and events, the SQLite
 event log and projections, the shell and thread streams, worktrees and checkpoints.
 
@@ -68,7 +68,7 @@ workflow agents are epoch milliseconds (`:960`).
 Fields with `Schema.withDecodingDefault` (`settledOverride`, `settledAt`, `lastVisitedAt`,
 `pendingBackgroundTasks`, `contextUsage`, `extensionStatuses`, `runtimePolicy`, …) are absent
 from some stored payloads, not just null or empty: the server encodes whatever object it built.
-`t3-protocol` keeps absent and null apart (`Option<Option<T>>`, `Option<Vec<T>>`) so a
+`kiln-protocol` keeps absent and null apart (`Option<Option<T>>`, `Option<Vec<T>>`) so a
 decode and re-encode is lossless.
 
 ### 1.1 Common enums
@@ -194,7 +194,7 @@ Verified against t3code (`R` = `packages/contracts/src/orchestrationV2.ts`, `TS`
   T3's own surface for them is the thread-details "Agents/lineage" section plus subagent cards in
   the transcript and a right-panel tab, not a dedicated sidebar list.
 
-**Our client (UI12).** `crates/t3-app` reads the same wire fields: `ThreadShell.lineage`
+**Our client (UI12).** `crates/kiln-app` reads the same wire fields: `ThreadShell.lineage`
 (`parentThreadId`, `relationshipToParent`, `sideChat`, `workflowStep`) and `delegatedFrom`;
 `Lineage::is_listed` is `isListedThreadLineage`, `AppState::is_listed` adds the
 `delegatedUnderParent` rule (parent thread known, in the delegating environment, not archived).
@@ -228,7 +228,7 @@ Subagent rows without a `childThreadId` (listed, not clickable).
 Ours: Tasks view rows open the child thread, a *read* of the remote thread (`model/linked.rs`: a
 hidden stand-in thread, `linked:<via>:<env>:<thread>`, a child of the delegating thread, drawn by the
 ordinary transcript list; `ui/linked.rs` the header, failure alert, "Load earlier turns" and the
-read-only bar; client side `t3_client::linked`), or, for a task with neither, a detail pane
+read-only bar; client side `kiln_client::linked`), or, for a task with neither, a detail pane
 (`ui/tasks_panel.rs`) with T3's hover-card fields plus the full prompt, progress and result. A read is
 opened even when this client has not seen a link to the machine (T3 leaves such a row unclickable);
 the relay's refusal says why. Deferred: "Connect to interact", `peerLinks.threadItem` for deferred item
@@ -975,6 +975,9 @@ The flow in `apps/server/src/orchestration-v2/ThreadLaunchService.ts`:
    An LLM branch name is generated in parallel from the first message, and the temporary branch is
    renamed once the worktree exists (`:1016-1070`; temporary names are recognised by
    `isTemporaryWorktreeBranch`, `git.ts:128`).
+   **Kiln:** the prefix is ours, `kiln/<8 hex>`, or `worktreeBranchPrefix` from
+   `<home>/settings.json` (`kiln-server/src/server_settings.rs`; never sent to clients). T3's
+   `t3/<hex>`, `t3-<hex>` and `t3code…` names stay recognised as temporary whatever the prefix.
 3. Dispatch `prepared-run.progress {phase:"worktree"}`. With `startFromOrigin`, fetch the base from
    its remote first. Then create the worktree (`:886`):
    - First `git branch <newRef> <startRef>`, then `git worktree add [--lock --reason t3-create-<uuid>] -- <path> <newRef>`
@@ -1084,7 +1087,7 @@ order: project override, then environment setting, then `t3.json`, then the buil
 
 ### 5.3a Checkpoints and revert as implemented (F4)
 
-Checked against a real T3 server (`crates/t3-server/tests/checkpoints_oracle.rs`, ignored; frames
+Checked against a real T3 server (`crates/kiln-server/tests/checkpoints_oracle.rs`, ignored; frames
 in `fixtures/ws/oracle/checkpoints.json`). Screenshots: `img/checkpoints-*.png`.
 
 **What the real server does** (and we now match):
@@ -1129,17 +1132,17 @@ in `fixtures/ws/oracle/checkpoints.json`). Screenshots: `img/checkpoints-*.png`.
   head). Verified with the real CLI (`live_claude.rs`). Turns recorded before this change have no
   cursor and cannot be rewound to. Codex and ACP/Antigravity report `false` (T3's ACP replays the kept
   history into a fresh session; we have no handoff yet).
-- File restore uses `t3_git::checkpoint::restore_checkpoint` (`git restore --source` + `git clean -fd`)
+- File restore uses `kiln_git::checkpoint::restore_checkpoint` (`git restore --source` + `git clean -fd`)
   only in a worktree the thread owns (`thread.worktreePath` equals the scope's `cwd`). We do not check
   other live threads sharing that worktree, tracked repositories (`rollbackUnrestored`), task folders
   or the per-thread workspace lease.
 - Failures set `rollbackFailure {requestId, message}` immediately (no retries) with T3's generic
   message for git errors.
 - Diffs are not truncated at `CHECKPOINT_DIFF_MAX_OUTPUT_BYTES` and git-imported files are not filtered.
-- The store derives `visibleTurnItems` with the domain's rule (`t3_domain::refresh_visible_turn_items`),
+- The store derives `visibleTurnItems` with the domain's rule (`kiln_domain::refresh_visible_turn_items`),
   and updates `thread.activeProviderThreadId` when a provider thread appears.
 
-**Client (`t3-app`):** `client::map::checkpoints` derives the turns with diffs and each user message's
+**Client (`kiln-app`):** `client::map::checkpoints` derives the turns with diffs and each user message's
 rewind point; `ItemKind::TurnChanges` is the transcript card for a `checkpoint` turn item (files,
 `+/-`, *View diff* opens the Changes panel on that turn); the diff panel's scope menu lists the
 turns that exist. `Command::RevertToTurn` is `checkpoint.rollback`.
@@ -1193,7 +1196,7 @@ t3-core (no I/O)
      run.rs         interrupt/stop/queue ops/prepared-run/runtime-request respond
   shell.rs          derive ThreadShell from projection (status = latest run status, pendingRuntimeRequest, …)
 
-t3-store (sqlite)
+kiln-store (sqlite)
   migrations        own schema mirroring §3 (events, receipts, projection tables w/ payload_json, outbox, positions, metadata)
   event_store.rs    append (in tx), read_range(thread?, after, through), head sequence, pruned_through
   projections.rs    persist reducer output; load ThreadProjection; list shells
@@ -1210,7 +1213,7 @@ t3-orchestrator (tokio)
   recovery.rs       on boot: reconcile outbox, mark orphaned starting/running runs interrupted (or continue)
 
 t3-workspace
-  worktree.rs       branch naming (t3/<hex>, rename), path hashing (§5.1), git worktree add/remove
+  worktree.rs       branch naming (kiln/<hex>, rename), path hashing (§5.1), git worktree add/remove
   t3json.rs         load t3.json (never fail), merge scripts/settings
   setup_script.rs   run runOnWorktreeCreate in a libghostty/PTY terminal with T3CODE_* env
   checkpoint.rs     scratch-index capture → hidden ref, diff, restore/clean
@@ -1268,12 +1271,12 @@ id table, older-settled trimming, task folders (multi-repository), `restart_acti
 
 ---
 
-## 8. As built in `t3-server` (SV2)
+## 8. As built in `kiln-server` (SV2)
 
 What runs today, and where it differs from upstream.
 
-- **Orchestrator** (`crates/t3-server/src/orchestrator/`): per-thread tokio lock → receipt replay
-  (`Store::replay_command`) → `t3_domain::decide` → `Store::commit` → publish on a `broadcast`
+- **Orchestrator** (`crates/kiln-server/src/orchestrator/`): per-thread tokio lock → receipt replay
+  (`Store::replay_command`) → `kiln_domain::decide` → `Store::commit` → publish on a `broadcast`
   lane (commit and send happen under one mutex) → wake the effect workers. Rejections are recorded
   as rejected receipts. Projects lock on `project:<id>` and are their own aggregate
   (`projects.mutate`). Provider reports take the same path without a receipt (`Orchestrator::ingest`).
@@ -1307,10 +1310,10 @@ What runs today, and where it differs from upstream.
   an interrupt or steer for a turn it still owns, so a stale or retried effect can never end a
   newer run.
 - **Launch**: a launch with a message into a `worktree` strategy creates the thread bound to a
-  temporary `t3/<hex>` branch and dispatches the message `defer_start`: the run is `preparing`
+  temporary `kiln/<hex>` branch (the prefix is a setting, see §5) and dispatches the message `defer_start`: the run is `preparing`
   (a `workspace-preparation:<run>` command-execution row shows it) and `orchestrator/prepare.rs`
   prepares it in the background (`after_commit` sees the `run.created`): `prepared-run.progress`
-  (`worktree`) → `t3_git::worktree::create_worktree` → `thread.metadata.update` (branch, worktree
+  (`worktree`) → `kiln_git::worktree::create_worktree` → `thread.metadata.update` (branch, worktree
   path) → the branch is renamed from the first message (`rename_branch`; the name is the first
   five words, not an LLM) → `progress` (`setup`) → the setup script (project script with
   `runOnWorktreeCreate`, else `t3.json`'s) run to completion with `T3CODE_PROJECT_ROOT` /
@@ -1328,7 +1331,7 @@ What runs today, and where it differs from upstream.
   strategy there becomes that folder. A launch that fails before its thread exists removes the
   (still empty) folder it claimed. `server.getConfig` carries `scratchWorkspaceRoot` and
   `newProjectsRoot`; the descriptor advertises `threadProjectFromScratch` and `vcsBranchStatus`.
-- **Workspace and VCS RPCs** (`workspace.rs`, `vcs_rpc.rs`, `t3-git::repo`): `filesystem.browse` /
+- **Workspace and VCS RPCs** (`workspace.rs`, `vcs_rpc.rs`, `kiln-git::repo`): `filesystem.browse` /
   `getMetadata`, `projects.listEntries` / `searchEntries` / `readFile` / `writeFile`, `vcs.listRefs` /
   `refreshStatus` / `refreshBranch` / `createRef` / `switchRef` / `createWorktree` /
   `removeWorktree` / `init` / `pull`, and the `subscribeVcsBranch` / `subscribeVcsStatus` streams
@@ -1368,7 +1371,7 @@ it).
 
 ## Sidebar read state, settle and repository identity (UI6)
 
-What the desktop sidebar (`crates/t3-app/src/model/sidebar.rs`) takes from the shell, after
+What the desktop sidebar (`crates/kiln-app/src/model/sidebar.rs`) takes from the shell, after
 `apps/web/src/components/Sidebar.logic.ts` and `packages/client-runtime/src/state/{threadInbox,threadSort}.ts`:
 
 - **Working** = a run is going (`status` preparing/queued/starting/running/waiting) and nothing waits on the

@@ -1,5 +1,5 @@
 {
- "_about": "Captured from a real T3 server (~/.t3/bin/t3 serve, claudeAgent/haiku) by crates/t3-server/tests/checkpoints_oracle.rs: a worktree thread with two turns (one.txt, two.txt), a revert to turn 1 with restoreFiles, then a third turn (three.txt). Ids are real; paths are temp dirs.",
+ "_about": "Captured from a real T3 server (~/.t3/bin/t3 serve, claudeAgent/haiku) by crates/kiln-server/tests/checkpoints_oracle.rs: a worktree thread with two turns (one.txt, two.txt), a revert to turn 1 with restoreFiles, then a third turn (three.txt). Ids are real; paths are temp dirs.",
  "afterTurn2": {
   "thread": {
    "createdBy": "user",

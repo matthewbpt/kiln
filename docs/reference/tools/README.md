@@ -6,7 +6,7 @@ using a scratch copy and only the `effect` npm package. Nothing runs inside the 
 
 ```sh
 T3=/path/to/t3code                  # read-only
-REF=/path/to/t3-rust/docs/reference
+REF=/path/to/kiln/docs/reference
 EFFECT=$(grep -E '^  effect:' "$T3/pnpm-workspace.yaml" | awk '{print $2}')   # 4.1.6 at the pinned commit
 
 python3 -I "$REF/tools/mobile-reachability.py" "$T3" "$REF/schemas/mobile-reachable-methods.json"

@@ -1,0 +1,366 @@
+//! The transactional effect outbox.
+//!
+//! A command never calls a provider; it enqueues an effect in the same transaction as its
+//! events. A worker (in `kiln-server`) claims, runs and settles effects through this API.
+//!
+//! * **Per-thread FIFO.** An effect is claimable only if nothing older is pending or running on
+//!   its thread. A retrying effect keeps its place, so backoff blocks the lane on purpose (a
+//!   turn must not overtake a pending rollback).
+//! * **Retry.** Each claim counts as an attempt. After a failed attempt `n` the effect is
+//!   retried after `min(30s, 100ms * 2^(n-1))`; after [`MAX_ATTEMPTS`] it is `failed`.
+//! * **Leases.** A claim holds a lease; one that expires is released by the next claim, and
+//!   [`Store::reconcile_outbox`] releases or cancels everything left running by a dead process.
+//!
+//! Deferred: upstream's separate lane for `thread-title.generate`, and pruning of settled rows.
+
+use chrono::Duration;
+use kiln_protocol::ids::{CommandId, ThreadId};
+use kiln_protocol::time::Timestamp;
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use serde_json::Value;
+
+use crate::clock::stamp;
+use crate::db::Store;
+use crate::error::{Result, StoreError};
+
+pub const MAX_ATTEMPTS: u32 = 5;
+const MAX_BACKOFF_MS: i64 = 30_000;
+const BASE_BACKOFF_MS: i64 = 100;
+
+/// Effects that are safe to run again after the process died mid-run (`EffectOutbox.ts:150-171`).
+/// Everything else is process-bound (its live provider session is gone) and is cancelled.
+pub const REPLAY_SAFE_EFFECT_TYPES: &[&str] = &[
+    "provider-runtime.continue",
+    "provider-session.detach",
+    "provider-thread.rollback",
+    "checkpoint.capture",
+    "scheduled-tasks.cleanup",
+    "terminal.cleanup",
+    "preview.cleanup",
+    "attachment.cleanup",
+    "thread-content.purge",
+    "thread-title.generate",
+    "delegated-tasks.stop",
+];
+
+/// Effects tied to a live provider session (`EffectOutbox.ts` `PROCESS_BOUND_EFFECT_TYPES`). Once
+/// the process is gone so is the session, so they are retired on recovery, never replayed.
+pub const PROCESS_BOUND_EFFECT_TYPES: &[&str] = &[
+    "provider-session.apply-model-selection",
+    "provider-session.apply-thread-title",
+    "provider-turn.start",
+    "provider-turn.interrupt",
+    "provider-turn.steer",
+    "provider-turn.restart",
+    "runtime-request.respond",
+];
+
+/// The delay before retrying after failed attempt number `attempt` (1-based).
+pub fn retry_delay(attempt: u32) -> Duration {
+    let shift = attempt.saturating_sub(1).min(20);
+    Duration::milliseconds((BASE_BACKOFF_MS << shift).min(MAX_BACKOFF_MS))
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewEffect {
+    /// Deterministic where a retried command could enqueue it twice (e.g.
+    /// `effect:checkpoint.capture:<runId>`); enqueueing an id that exists is a no-op.
+    pub effect_id: String,
+    pub thread_id: ThreadId,
+    pub effect_type: String,
+    pub payload: Value,
+}
+
+/// Cancels a thread's unsettled effects, optionally only of the given types.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EffectCancel {
+    pub thread_id: ThreadId,
+    pub effect_types: Option<Vec<String>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EffectStatus {
+    Pending,
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+impl EffectStatus {
+    fn parse(text: &str) -> Result<Self> {
+        Ok(match text {
+            "pending" => Self::Pending,
+            "running" => Self::Running,
+            "succeeded" => Self::Succeeded,
+            "failed" => Self::Failed,
+            "cancelled" => Self::Cancelled,
+            other => return Err(StoreError::Corrupt(format!("effect status {other}"))),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct EffectRecord {
+    pub effect_id: String,
+    pub command_id: Option<CommandId>,
+    pub thread_id: ThreadId,
+    pub effect_type: String,
+    pub payload: Value,
+    pub status: EffectStatus,
+    pub attempt_count: u32,
+    pub available_at: Timestamp,
+    pub last_error: Option<String>,
+}
+
+/// What a failed attempt led to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetryOutcome {
+    /// Back to `pending`, claimable again at `available_at`.
+    Retrying { available_at: Timestamp },
+    /// Out of attempts: now `failed`.
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReconcileReport {
+    pub requeued: u64,
+    pub cancelled: u64,
+}
+
+const COLUMNS: &str = "effect_id, command_id, thread_id, effect_type, payload_json, status, attempt_count, available_at, last_error";
+
+fn record(row: &Row<'_>) -> Result<EffectRecord> {
+    let available_at: String = row.get(7)?;
+    Ok(EffectRecord {
+        effect_id: row.get(0)?,
+        command_id: row.get::<_, Option<String>>(1)?.map(CommandId::from),
+        thread_id: ThreadId::new(row.get::<_, String>(2)?),
+        effect_type: row.get(3)?,
+        payload: serde_json::from_str(&row.get::<_, String>(4)?)?,
+        status: EffectStatus::parse(&row.get::<_, String>(5)?)?,
+        attempt_count: row.get::<_, i64>(6)? as u32,
+        available_at: available_at
+            .parse()
+            .map_err(|e| StoreError::Corrupt(format!("available_at: {e}")))?,
+        last_error: row.get(8)?,
+    })
+}
+
+pub(crate) fn enqueue(
+    conn: &Connection,
+    effect: &NewEffect,
+    command_id: Option<&CommandId>,
+    now: &str,
+) -> Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO effect_outbox (effect_id, command_id, thread_id, effect_type, payload_json, status, available_at, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?6, ?6)",
+        params![
+            effect.effect_id,
+            command_id.map(CommandId::as_str),
+            effect.thread_id.as_str(),
+            effect.effect_type,
+            serde_json::to_string(&effect.payload)?,
+            now
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn cancel_unsettled(
+    conn: &Connection,
+    thread_id: &ThreadId,
+    types: Option<&[String]>,
+    now: &str,
+) -> Result<u64> {
+    let mut stmt = conn.prepare(
+        "SELECT effect_id, effect_type FROM effect_outbox WHERE thread_id = ?1 AND status IN ('pending', 'running')",
+    )?;
+    let rows: Vec<(String, String)> = stmt
+        .query_map(params![thread_id.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<std::result::Result<_, _>>()?;
+    let mut cancelled = 0;
+    for (id, effect_type) in rows {
+        if types.is_some_and(|t| !t.contains(&effect_type)) {
+            continue;
+        }
+        cancelled += conn.execute(
+            "UPDATE effect_outbox SET status = 'cancelled', completed_at = ?1, updated_at = ?1, lease_owner = NULL, lease_expires_at = NULL WHERE effect_id = ?2",
+            params![now, id],
+        )? as u64;
+    }
+    Ok(cancelled)
+}
+
+impl Store {
+    pub fn enqueue_effect(&self, effect: &NewEffect) -> Result<()> {
+        let now = self.now_text();
+        self.write(|conn| enqueue(conn, effect, None, &now))
+    }
+
+    /// Claims the oldest claimable effect for `worker`, holding it for `lease`.
+    pub fn claim_next_effect(&self, worker: &str, lease: Duration) -> Result<Option<EffectRecord>> {
+        let now = self.now();
+        let (now_text, expires) = (stamp(now), stamp(now + lease));
+        self.write(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            // A lease that ran out belonged to a worker that vanished: that attempt failed.
+            tx.execute(
+                "UPDATE effect_outbox SET status = 'failed', completed_at = ?1, updated_at = ?1, lease_owner = NULL, lease_expires_at = NULL, last_error = 'lease expired'
+                 WHERE status = 'running' AND lease_expires_at <= ?1 AND attempt_count >= ?2",
+                params![now_text, MAX_ATTEMPTS],
+            )?;
+            tx.execute(
+                "UPDATE effect_outbox SET status = 'pending', lease_owner = NULL, lease_expires_at = NULL, updated_at = ?1
+                 WHERE status = 'running' AND lease_expires_at <= ?1",
+                params![now_text],
+            )?;
+            let id: Option<String> = tx
+                .query_row(
+                    "SELECT e.effect_id FROM effect_outbox e
+                     WHERE e.status = 'pending' AND e.available_at <= ?1
+                       AND NOT EXISTS (
+                         SELECT 1 FROM effect_outbox o
+                         WHERE o.thread_id = e.thread_id AND o.rowid <> e.rowid
+                           AND (o.status = 'running' OR (o.status = 'pending' AND o.rowid < e.rowid)))
+                     ORDER BY e.rowid LIMIT 1",
+                    params![now_text],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(id) = id else {
+                // Keep the lease releases above even when nothing is claimable.
+                tx.commit()?;
+                return Ok(None);
+            };
+            tx.execute(
+                "UPDATE effect_outbox SET status = 'running', attempt_count = attempt_count + 1, lease_owner = ?1, lease_expires_at = ?2, updated_at = ?3 WHERE effect_id = ?4",
+                params![worker, expires, now_text, id],
+            )?;
+            let claimed = tx.query_row(
+                &format!("SELECT {COLUMNS} FROM effect_outbox WHERE effect_id = ?1"),
+                params![id],
+                |row| Ok(record(row)),
+            )??;
+            tx.commit()?;
+            Ok(Some(claimed))
+        })
+    }
+
+    /// Marks a claimed effect done. `false` if this claim is no longer current: the effect was
+    /// cancelled, or its lease expired and another worker claimed it (each claim is a new
+    /// attempt, so a stale holder cannot settle the newer claim).
+    pub fn succeed_effect(&self, claimed: &EffectRecord) -> Result<bool> {
+        let now = self.now_text();
+        self.write(|conn| {
+            Ok(conn.execute(
+                "UPDATE effect_outbox SET status = 'succeeded', completed_at = ?1, updated_at = ?1, lease_owner = NULL, lease_expires_at = NULL, last_error = NULL
+                 WHERE effect_id = ?2 AND status = 'running' AND attempt_count = ?3",
+                params![now, claimed.effect_id, claimed.attempt_count],
+            )? > 0)
+        })
+    }
+
+    /// Records a failed attempt of a claimed effect: retry with backoff, or fail it for good.
+    /// `None` if this claim is no longer current (see [`Store::succeed_effect`]).
+    pub fn fail_effect_attempt(
+        &self,
+        claimed: &EffectRecord,
+        error: &str,
+    ) -> Result<Option<RetryOutcome>> {
+        let effect_id = claimed.effect_id.as_str();
+        let now = self.now();
+        let now_text = stamp(now);
+        self.write(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let attempts: Option<i64> = tx
+                .query_row(
+                    "SELECT attempt_count FROM effect_outbox WHERE effect_id = ?1 AND status = 'running' AND attempt_count = ?2",
+                    params![effect_id, claimed.attempt_count],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(attempts) = attempts else { return Ok(None) };
+            let outcome = if attempts as u32 >= MAX_ATTEMPTS {
+                tx.execute(
+                    "UPDATE effect_outbox SET status = 'failed', completed_at = ?1, updated_at = ?1, last_error = ?2, lease_owner = NULL, lease_expires_at = NULL WHERE effect_id = ?3",
+                    params![now_text, error, effect_id],
+                )?;
+                RetryOutcome::Failed
+            } else {
+                let available_at = now + retry_delay(attempts as u32);
+                tx.execute(
+                    "UPDATE effect_outbox SET status = 'pending', available_at = ?1, updated_at = ?2, last_error = ?3, lease_owner = NULL, lease_expires_at = NULL WHERE effect_id = ?4",
+                    params![stamp(available_at), now_text, error, effect_id],
+                )?;
+                RetryOutcome::Retrying { available_at: Timestamp::new(available_at) }
+            };
+            tx.commit()?;
+            Ok(Some(outcome))
+        })
+    }
+
+    /// Cancels a thread's pending and running effects (optionally only some types).
+    pub fn cancel_unsettled_effects(
+        &self,
+        thread_id: &ThreadId,
+        types: Option<&[String]>,
+    ) -> Result<u64> {
+        let now = self.now_text();
+        self.write(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let n = cancel_unsettled(&tx, thread_id, types, &now)?;
+            tx.commit()?;
+            Ok(n)
+        })
+    }
+
+    /// Startup recovery. A `running` effect belonged to a process that is gone: a replay-safe
+    /// type goes back to `pending`. Process-bound effects are cancelled whether they were running
+    /// or still waiting, since the provider session they target died with the process (the
+    /// server settles the affected runs and requests itself). Other pending rows are kept.
+    pub fn reconcile_outbox(&self, replay_safe: &[&str]) -> Result<ReconcileReport> {
+        let now = self.now_text();
+        self.write(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let unsettled: Vec<(String, String, String)> = tx
+                .prepare(
+                    "SELECT effect_id, effect_type, status FROM effect_outbox WHERE status IN ('pending', 'running')",
+                )?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<std::result::Result<_, _>>()?;
+            let mut report = ReconcileReport::default();
+            for (id, effect_type, status) in unsettled {
+                let running = status == "running";
+                if running && replay_safe.contains(&effect_type.as_str()) {
+                    tx.execute(
+                        "UPDATE effect_outbox SET status = 'pending', available_at = ?1, updated_at = ?1, lease_owner = NULL, lease_expires_at = NULL, last_error = 'released on startup' WHERE effect_id = ?2",
+                        params![now, id],
+                    )?;
+                    report.requeued += 1;
+                } else if running || PROCESS_BOUND_EFFECT_TYPES.contains(&effect_type.as_str()) {
+                    tx.execute(
+                        "UPDATE effect_outbox SET status = 'cancelled', completed_at = ?1, updated_at = ?1, lease_owner = NULL, lease_expires_at = NULL, last_error = 'process-bound effect lost on restart' WHERE effect_id = ?2",
+                        params![now, id],
+                    )?;
+                    report.cancelled += 1;
+                }
+            }
+            tx.commit()?;
+            Ok(report)
+        })
+    }
+
+    pub fn effect(&self, effect_id: &str) -> Result<Option<EffectRecord>> {
+        self.read(|conn| {
+            conn.query_row(
+                &format!("SELECT {COLUMNS} FROM effect_outbox WHERE effect_id = ?1"),
+                params![effect_id],
+                |row| Ok(record(row)),
+            )
+            .optional()?
+            .transpose()
+        })
+    }
+}

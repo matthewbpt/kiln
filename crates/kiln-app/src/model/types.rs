@@ -1,0 +1,661 @@
+//! Plain data types of the view-model, kept close to T3's client shell types
+//! (`EnvironmentThreadShell`, orchestration messages/activities) but only with
+//! what the desktop UI renders.
+
+use chrono::{DateTime, Utc};
+
+pub use super::attachments::{AttachmentKind, MessageAttachment};
+pub use super::pull_requests::ThreadPullRequests;
+pub use super::question::{Question, QuestionOption};
+
+macro_rules! string_id {
+    ($($(#[$doc:meta])* $name:ident),* $(,)?) => {$(
+        $(#[$doc])*
+        #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        pub struct $name(pub String);
+
+        impl $name {
+            pub fn new(id: impl Into<String>) -> Self {
+                Self(id.into())
+            }
+
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+    )*};
+}
+
+string_id!(
+    /// A T3 environment (a server the client is connected to).
+    EnvironmentId,
+    ProjectId,
+    ThreadId,
+    /// Id of one transcript item (message id, activity id, …).
+    ItemId,
+    /// Id of a pending approval request.
+    RequestId,
+);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnvironmentKind {
+    /// The server embedded in this app.
+    Local,
+    /// A remote T3 server reached over the network.
+    Remote,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectionState {
+    Connected,
+    Connecting,
+    /// Waiting to retry after a failure.
+    Backoff,
+    /// The server refused our credentials; nothing retries until re-paired.
+    AuthFailed,
+    Disconnected,
+}
+
+impl ConnectionState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Connected => "Connected",
+            Self::Connecting => "Connecting…",
+            Self::Backoff => "Reconnecting…",
+            Self::AuthFailed => "Sign-in failed",
+            Self::Disconnected => "Offline",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Environment {
+    pub id: EnvironmentId,
+    pub label: String,
+    pub kind: EnvironmentKind,
+    pub connection: ConnectionState,
+    /// Where this server keeps its "No project" threads (`scratchWorkspaceRoot` in its config):
+    /// `Some` means it can start a thread without a project, and the project whose folder this
+    /// is *is* that "No project" project.
+    pub scratch_root: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Project {
+    pub id: ProjectId,
+    pub environment_id: EnvironmentId,
+    pub name: String,
+    pub workspace_root: String,
+    /// Archived projects leave the sidebar (and every picker); their threads and files are kept.
+    pub archived: bool,
+    /// What the same repository is called on every machine (T3's `repositoryGroupingKeyOf`: the
+    /// canonical key of the fork's origin, else of the repository). `None` when the server did
+    /// not resolve one (no git remote, or a server that never does).
+    pub repository_key: Option<String>,
+    /// The repository's `owner/name`, for naming a group whose folders are named differently.
+    pub repository_name: Option<String>,
+    /// The project's folder is its repository's top level (not a sub-folder of it).
+    pub repository_at_root: bool,
+    /// The project's own `defaultThreadEnvMode`: where a new thread starts. `None` leaves it to
+    /// the default (the current checkout).
+    pub default_workspace: Option<DefaultWorkspace>,
+    /// Pinned projects lead the by-project list and every project picker.
+    pub pinned: bool,
+    /// What the project settings page edits.
+    pub settings: ProjectSettings,
+}
+
+/// `ThreadEnvMode`: where a new thread works by default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DefaultWorkspace {
+    /// The project's own folder.
+    Local,
+    /// A worktree of its own.
+    Worktree,
+}
+
+impl DefaultWorkspace {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Local => "Current checkout",
+            Self::Worktree => "New worktree",
+        }
+    }
+}
+
+/// A command the project can run from a thread (T3's `ProjectScript`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProjectScript {
+    pub id: String,
+    pub name: String,
+    pub command: String,
+    /// `play`, `test`, `lint`, `configure`, `build` or `debug`.
+    pub icon: String,
+    pub run_on_worktree_create: bool,
+    /// Keys this app does not edit (`runOnSettle`, `stopOnSettle`, `async`, `previewUrl`, …),
+    /// sent back as they came so editing a script never drops them.
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// The editable settings of a project (T3's project settings page) beyond what the list needs.
+/// Where new threads start is [`Project::default_workspace`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ProjectSettings {
+    /// The model new threads start with (`None`: follow the app's last pick).
+    pub default_model: Option<ModelSelection>,
+    /// Fast-forward the default branch from its upstream when it is clean.
+    pub auto_pull: bool,
+    pub scripts: Vec<ProjectScript>,
+}
+
+/// The folders a server found under a partly typed path (`filesystem.browse`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DirectoryListing {
+    /// The folder the entries are in.
+    pub parent_path: String,
+    pub entries: Vec<DirectoryEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirectoryEntry {
+    pub name: String,
+    pub full_path: String,
+}
+
+/// Provider driver kinds (wire values from `ProviderDriverKind`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ProviderKind {
+    Codex,
+    ClaudeAgent,
+    Antigravity,
+}
+
+impl ProviderKind {
+    pub const ALL: [ProviderKind; 3] = [Self::Codex, Self::ClaudeAgent, Self::Antigravity];
+
+    pub fn default_instance_id(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::ClaudeAgent => "claudeAgent",
+            Self::Antigravity => "antigravity",
+        }
+    }
+
+    /// The driver a provider instance (or driver) id belongs to. Instance ids are
+    /// user-chosen (`codex`, `claudeAgent`, `codex_work`, …), so this goes by what they mention.
+    pub fn from_instance(instance_id: &str) -> Self {
+        let id = instance_id.to_ascii_lowercase();
+        if id.contains("claude") {
+            Self::ClaudeAgent
+        } else if id.contains("antigravity") || id.contains("gemini") {
+            Self::Antigravity
+        } else {
+            Self::Codex
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Codex => "Codex",
+            Self::ClaudeAgent => "Claude",
+            Self::Antigravity => "Antigravity",
+        }
+    }
+
+    /// Models offered by the picker for this provider (demo list until the
+    /// server's provider snapshot is wired in).
+    pub fn models(self) -> &'static [&'static str] {
+        match self {
+            Self::Codex => &["gpt-5.5-codex", "gpt-5.5"],
+            Self::ClaudeAgent => &["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],
+            Self::Antigravity => &["gemini-3-pro"],
+        }
+    }
+}
+
+/// The value of one model option (reasoning effort, fast mode, …).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OptionValue {
+    Choice(String),
+    Flag(bool),
+}
+
+/// What the composer sends with a message: a provider instance, one of its models and any
+/// option values picked for that model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelSelection {
+    /// Which driver the instance runs (labels and fallbacks only; routing uses `instance_id`).
+    pub provider: ProviderKind,
+    /// The configured provider instance (`codex`, `claudeAgent`, `codex_work`, …).
+    pub instance_id: String,
+    pub model: String,
+    pub options: Vec<(String, OptionValue)>,
+}
+
+impl ModelSelection {
+    /// A selection on the driver's default instance, with no options.
+    pub fn new(provider: ProviderKind, model: impl Into<String>) -> Self {
+        Self {
+            provider,
+            instance_id: provider.default_instance_id().to_owned(),
+            model: model.into(),
+            options: Vec::new(),
+        }
+    }
+}
+
+/// Wire values from `RuntimeMode` in `packages/contracts/src/providerPolicy.ts`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum RuntimeMode {
+    ApprovalRequired,
+    AutoAcceptEdits,
+    Auto,
+    #[default]
+    FullAccess,
+}
+
+impl RuntimeMode {
+    pub const ALL: [RuntimeMode; 4] = [
+        Self::ApprovalRequired,
+        Self::AutoAcceptEdits,
+        Self::Auto,
+        Self::FullAccess,
+    ];
+
+    pub fn wire(self) -> &'static str {
+        match self {
+            Self::ApprovalRequired => "approval-required",
+            Self::AutoAcceptEdits => "auto-accept-edits",
+            Self::Auto => "auto",
+            Self::FullAccess => "full-access",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ApprovalRequired => "Supervised",
+            Self::AutoAcceptEdits => "Auto-accept edits",
+            Self::Auto => "Auto",
+            Self::FullAccess => "Full access",
+        }
+    }
+}
+
+/// Provider session status of a thread (subset of T3's session statuses).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionStatus {
+    Starting,
+    Running,
+    /// Session alive, turn finished.
+    Ready,
+    Interrupted,
+    Stopped,
+    Error,
+}
+
+/// What the sidebar dot and header show, derived from the shell (see
+/// [`ThreadShell::status`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThreadStatus {
+    /// A turn is running.
+    Running,
+    /// The agent is waiting on the user (approval / input).
+    Waiting,
+    Idle,
+    Error,
+}
+
+/// The shell timestamps and flags that place a thread in the sidebar (T3's `Sidebar.logic.ts`
+/// and `threadSort.ts` read the same fields).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ThreadActivity {
+    /// How often and from which searches the user opened the thread (ranks search results).
+    pub opens: Option<kiln_search::ThreadOpens>,
+    pub run_requested_at: Option<DateTime<Utc>>,
+    pub run_started_at: Option<DateTime<Utc>>,
+    /// When the latest run reached a terminal status.
+    pub run_completed_at: Option<DateTime<Utc>>,
+    /// What the user last wrote (agent-authored "user" messages excluded when the server says).
+    pub last_user_message_at: Option<DateTime<Utc>>,
+    /// The read watermark: a completion newer than this is unseen. `None` on servers that never
+    /// record visits, which then never show a thread as done.
+    pub last_visited_at: Option<DateTime<Utc>>,
+    /// `settledOverride == "settled"`: the thread sits in the Settled section.
+    pub settled: bool,
+    pub settled_at: Option<DateTime<Utc>>,
+    /// When the user last brought the thread back from Settled (it re-enters the list there).
+    pub unsettled_at: Option<DateTime<Utc>>,
+    /// Pinned threads sit in their own section at the top, in `pin_order_key` order.
+    pub pinned_at: Option<DateTime<Utc>>,
+    pub pin_order_key: Option<String>,
+    /// Hidden until this time (see [`super::snooze`]).
+    pub snoozed_until: Option<DateTime<Utc>>,
+    pub snoozed_at: Option<DateTime<Utc>>,
+    /// When the thread was archived.
+    pub archived_at: Option<DateTime<Utc>>,
+    /// The server is writing a new title (`titleRegeneration`).
+    pub regenerating_title: bool,
+    /// The user opted this thread out of automatic settlement.
+    pub auto_settle_disabled: bool,
+    /// The thread's oldest open request, when it has one.
+    pub pending_request: Option<PendingRequest>,
+    /// Guests have written to the thread and the owner has not answered.
+    pub pending_guest_messages: u64,
+    /// Plan mode with a proposed plan to act on: the user's move, not the agent's.
+    pub plan_ready: bool,
+    /// A run is going (preparing, starting, running or waiting), as the server counts it.
+    pub run_active: bool,
+    /// What desktop notifications key on (T3's `ThreadNotificationCoordinator`):
+    /// the id of the thread's oldest open request, so a new request is told from the same one.
+    pub pending_request_id: Option<String>,
+    /// The thread's latest run, so a failure is told from an earlier one.
+    pub latest_run_id: Option<String>,
+    /// The latest run completed (not failed, stopped or rolled back; an idle thread is waiting).
+    pub latest_run_ok: bool,
+    /// The user asked the latest run to stop: its ending is not worth a notification.
+    pub stop_requested: bool,
+    /// The latest run answers a background-work wake (a monitor line), not the user.
+    pub background_wake: bool,
+    /// Background work (an awaited task, a subagent) keeps the thread from being done.
+    pub background_hold: bool,
+    /// A monitor still runs behind a wake run, so that run's completion is not final.
+    pub monitor_holds_wake: bool,
+    /// The failure is a provider usage limit.
+    pub usage_limited: bool,
+    /// When the provider says the limit lifts (`usageLimitResetAt`).
+    pub usage_limit_reset_at: Option<DateTime<Utc>>,
+}
+
+/// A request the agent is waiting on.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingRequest {
+    /// A question for the user, as opposed to an approval.
+    pub is_question: bool,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ThreadShell {
+    pub id: ThreadId,
+    pub project_id: ProjectId,
+    pub title: String,
+    pub session: Option<SessionStatus>,
+    pub has_pending_approval: bool,
+    pub last_error: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub branch: Option<String>,
+    pub worktree_path: Option<String>,
+    pub model: ModelSelection,
+    pub runtime_mode: RuntimeMode,
+    pub archived: bool,
+    pub activity: ThreadActivity,
+    /// Linked pull requests and the one the branch has (empty when the thread has none).
+    pub pull_requests: ThreadPullRequests,
+    /// The issues linked to the thread (empty when it has none).
+    pub issues: super::issues::ThreadIssues,
+    /// Whose child this thread is, if anyone's (wire `lineage` and `delegatedFrom`).
+    pub lineage: Lineage,
+}
+
+/// Where a thread sits relative to others. T3 lists only threads that nobody else drives:
+/// subagents (delegated tasks and provider-native ones), side chats and workflow steps live
+/// inside their parent's view (`isListedThreadLineage`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Lineage {
+    /// The thread this one was forked or spawned from.
+    pub parent: Option<ThreadId>,
+    /// `relationshipToParent == "subagent"`: a task or subagent of `parent`.
+    pub subagent: bool,
+    pub side_chat: bool,
+    pub workflow_step: bool,
+    /// Set when a thread in a linked environment delegated this one.
+    pub delegated_from: Option<DelegatedFrom>,
+}
+
+/// The thread in a linked environment that delegated a task (`delegatedFrom`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DelegatedFrom {
+    pub environment_id: EnvironmentId,
+    pub thread_id: ThreadId,
+    pub title: String,
+}
+
+impl Lineage {
+    /// T3's `isListedThreadLineage`: whether the thread has its own row in thread lists.
+    pub fn is_listed(&self) -> bool {
+        !self.subagent && !self.side_chat && !self.workflow_step
+    }
+}
+
+impl ThreadShell {
+    /// Status precedence follows T3's `resolveSidebarThreadStatus`: requests
+    /// for the user first, then a running turn, then failures.
+    pub fn status(&self) -> ThreadStatus {
+        if self.has_pending_approval {
+            return ThreadStatus::Waiting;
+        }
+        match self.session {
+            Some(SessionStatus::Starting | SessionStatus::Running) => ThreadStatus::Running,
+            Some(SessionStatus::Error) => ThreadStatus::Error,
+            _ if self.last_error.is_some() => ThreadStatus::Error,
+            _ => ThreadStatus::Idle,
+        }
+    }
+
+    /// A run finished that the user has not looked at yet (T3's `hasUnseenCompletion`): the
+    /// latest run completed after the read watermark. Interrupted and stopped runs never count.
+    pub fn has_unseen_completion(&self) -> bool {
+        let a = &self.activity;
+        if matches!(
+            self.session,
+            Some(SessionStatus::Interrupted | SessionStatus::Stopped)
+        ) {
+            return false;
+        }
+        match (a.run_completed_at, a.last_visited_at) {
+            (Some(completed), Some(visited)) => completed > visited,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolStatus {
+    Running,
+    Completed,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApprovalDecision {
+    Approve,
+    Deny,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApprovalState {
+    Pending,
+    Resolved(ApprovalDecision),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuestionState {
+    Pending,
+    Answered,
+    /// Cancelled, expired or dismissed without an answer.
+    Dismissed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlanStepStatus {
+    Pending,
+    InProgress,
+    Completed,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlanStep {
+    pub text: String,
+    pub status: PlanStepStatus,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ItemKind {
+    UserMessage {
+        text: String,
+        /// Images and files sent with it.
+        attachments: Vec<MessageAttachment>,
+    },
+    AssistantMessage {
+        markdown: String,
+        streaming: bool,
+    },
+    ToolCall {
+        name: String,
+        summary: String,
+        status: ToolStatus,
+        detail: String,
+    },
+    Approval {
+        request_id: RequestId,
+        summary: String,
+        detail: String,
+        state: ApprovalState,
+    },
+    /// The agent asks the user one or more questions (`user_input_request`).
+    Question {
+        request_id: RequestId,
+        questions: Vec<Question>,
+        state: QuestionState,
+        /// `(question header, answer)` once answered.
+        answers: Vec<(String, String)>,
+    },
+    Plan {
+        steps: Vec<PlanStep>,
+    },
+    Error {
+        message: String,
+    },
+    /// What a turn changed in the workspace (T3's `checkpoint` turn item): the files, and the
+    /// way to open that turn's diff.
+    TurnChanges(TurnChanges),
+    /// A one-line lifecycle row: a context compaction, or the notification a provider-started
+    /// turn answers (a background task finished, a delegated task reported back).
+    Notice {
+        text: String,
+        tone: NoticeTone,
+    },
+    /// An agent asks for a secret in a private card.
+    SecretRequest(SecretCard),
+}
+
+/// The private card `request_secret` shows (`secret_request`). It never holds the value: what
+/// the user types goes straight to the server (`secrets.answerRequest`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SecretCard {
+    /// The turn item the answer names.
+    pub turn_item_id: String,
+    pub label: String,
+    pub reason: String,
+    /// A sign-in or setup page, shown as a button.
+    pub url: Option<String>,
+    /// The agent's commands will read the value from a file.
+    pub to_file: bool,
+    /// One input per value; a card without fields has one unnamed input.
+    pub fields: Vec<SecretCardField>,
+    pub status: SecretCardStatus,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SecretCardField {
+    /// `None` for the single value of a card without fields.
+    pub name: Option<String>,
+    pub label: String,
+    pub placeholder: Option<String>,
+    /// Typed text is masked unless `false` (an email).
+    pub secret: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SecretCardStatus {
+    Pending,
+    Saved,
+    Declined,
+    Cancelled,
+}
+
+/// The user's answer to a [`SecretCard`].
+#[derive(Clone, PartialEq, Eq)]
+pub enum SecretAnswer {
+    /// One value per field (`None` names a card's single value).
+    Save(Vec<(Option<String>, String)>),
+    Decline,
+}
+
+impl std::fmt::Debug for SecretAnswer {
+    /// Never prints the values.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Save(values) => write!(f, "Save({} values)", values.len()),
+            Self::Decline => write!(f, "Decline"),
+        }
+    }
+}
+
+/// How a [`ItemKind::Notice`] reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoticeTone {
+    Info,
+    Error,
+}
+
+/// The files one turn changed, from its checkpoint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TurnChanges {
+    /// The turn count the server's diffs address it by (the run's ordinal).
+    pub turn: u64,
+    /// A prefix of the changed files when `total_files` is larger.
+    pub files: Vec<ChangedFile>,
+    pub total_files: u64,
+    pub additions: u64,
+    pub deletions: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChangedFile {
+    pub path: String,
+    pub additions: u64,
+    pub deletions: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TranscriptItem {
+    pub id: ItemId,
+    pub created_at: DateTime<Utc>,
+    pub kind: ItemKind,
+}
+
+impl TranscriptItem {
+    /// An approval or a question the agent is waiting on.
+    pub fn is_awaiting_user(&self) -> bool {
+        self.is_pending_approval()
+            || matches!(
+                self.kind,
+                ItemKind::Question {
+                    state: QuestionState::Pending,
+                    ..
+                }
+            )
+    }
+
+    pub fn is_pending_approval(&self) -> bool {
+        matches!(
+            self.kind,
+            ItemKind::Approval {
+                state: ApprovalState::Pending,
+                ..
+            }
+        )
+    }
+}

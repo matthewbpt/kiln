@@ -1,0 +1,390 @@
+//! Crash safety: what a restart on the same home does with the work a dead process left behind,
+//! and effects that outlive the run they were meant for.
+
+mod support;
+
+use std::time::Duration;
+
+use kiln_domain::{ProviderInput, TurnOutcome};
+use kiln_protocol::ids::{RunId, ThreadId};
+use kiln_protocol::peer::McpClientAccess;
+use kiln_store::{EffectStatus, NewEffect, NewEvent, Store};
+use serde_json::{Value, json};
+use support::fake_provider::*;
+use support::peers::{Env, link};
+use support::rpc::Rpc;
+use support::{Harness, init_repo};
+
+async fn project(rpc: &mut Rpc, root: &std::path::Path) {
+    rpc.ok(
+        "projects.mutate",
+        json!({"type": "project.create", "commandId": "p", "projectId": "project-1",
+               "title": "Demo", "workspaceRoot": root.display().to_string()}),
+    )
+    .await;
+}
+
+fn create_thread(thread: &str, command: &str) -> Value {
+    json!({
+        "type": "thread.create", "createdBy": "user", "creationSource": "mobile",
+        "commandId": command, "threadId": thread, "projectId": "project-1", "title": "Empty",
+        "modelSelection": {"instanceId": "claudeAgent", "model": "fake-model"},
+        "runtimeMode": "full-access", "interactionMode": "default",
+        "branch": null, "worktreePath": null,
+    })
+}
+
+fn send(thread: &str, command: &str, text: &str) -> Value {
+    json!({
+        "type": "message.dispatch", "createdBy": "user", "creationSource": "mobile",
+        "commandId": command, "threadId": thread, "messageId": format!("m-{command}"),
+        "text": text, "attachments": [], "dispatchMode": {"type": "start_immediately"},
+    })
+}
+
+async fn wait_for(rpc: &mut Rpc, thread: &str, ready: impl Fn(&Value) -> bool) -> Value {
+    let mut last = Value::Null;
+    for _ in 0..200 {
+        last = rpc
+            .ok(
+                "orchestration.getThreadProjection",
+                json!({"threadId": thread}),
+            )
+            .await;
+        if ready(&last) {
+            return last;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the thread never reached the expected state: {last:#}");
+}
+
+fn store_of(home: &std::path::Path) -> Store {
+    Store::open(home.join("state.sqlite")).unwrap()
+}
+
+/// An outbox row for the provider turn of `projection`'s run `run`, as the domain would write it.
+fn provider_effect(
+    id: &str,
+    thread: &str,
+    kind: &str,
+    projection: &Value,
+    run: usize,
+) -> NewEffect {
+    // One provider turn per run, in run order.
+    let turn = projection["providerTurns"][run].clone();
+    let thread_row = &projection["providerThreads"][0];
+    let mut payload = json!({
+        "type": kind,
+        "providerSessionId": thread_row["providerSessionId"],
+        "providerThreadId": thread_row["id"],
+        "providerTurnId": turn["id"],
+    });
+    match kind {
+        "provider-turn.steer" => payload["messageId"] = json!("m-late"),
+        "runtime-request.respond" => {
+            payload = json!({
+                "type": kind,
+                "providerSessionId": thread_row["providerSessionId"],
+                "requestId": "req-1",
+                "decision": "accept",
+            })
+        }
+        _ => {}
+    }
+    NewEffect {
+        effect_id: id.to_owned(),
+        thread_id: ThreadId::new(thread),
+        effect_type: kind.to_owned(),
+        payload,
+    }
+}
+
+#[tokio::test]
+async fn a_stale_interrupt_cannot_end_a_newer_run() {
+    let fake = FakeProvider::new();
+    let harness = Harness::start_fake(&fake).await;
+    let repo = init_repo();
+    let mut rpc = harness.rpc().await;
+    project(&mut rpc, repo.path()).await;
+    rpc.ok("orchestration.dispatchCommand", create_thread("t-1", "c-1"))
+        .await;
+    fake.script(|ctx| reply(ctx, "first"));
+    rpc.ok("orchestration.dispatchCommand", send("t-1", "c-2", "one"))
+        .await;
+    wait_for(&mut rpc, "t-1", |p| {
+        p["runs"][0]["checkpointId"].is_string()
+    })
+    .await;
+    fake.script(|ctx| hold_at(ctx, "go", "second"));
+    rpc.ok("orchestration.dispatchCommand", send("t-1", "c-3", "two"))
+        .await;
+    let running = wait_for(&mut rpc, "t-1", |p| p["runs"][1]["status"] == "running").await;
+
+    // An interrupt aimed at the first run's turn turns up late (a retry, a lost race).
+    let stale = provider_effect("stale-int", "t-1", "provider-turn.interrupt", &running, 0);
+    harness
+        .server
+        .orchestrator()
+        .store()
+        .enqueue_effect(&stale)
+        .unwrap();
+    wait_effect(&harness, "stale-int", EffectStatus::Succeeded).await;
+    assert!(
+        fake.interrupts().is_empty(),
+        "the stale interrupt reached the provider: {:?}",
+        fake.interrupts()
+    );
+
+    fake.release("go");
+    let done = wait_for(&mut rpc, "t-1", |p| p["runs"][1]["status"] == "completed").await;
+    assert_eq!(done["runs"][0]["status"], "completed");
+}
+
+async fn wait_effect(harness: &Harness, id: &str, status: EffectStatus) {
+    let store = harness.server.orchestrator().store().clone();
+    for _ in 0..200 {
+        if store
+            .effect(id)
+            .unwrap()
+            .is_some_and(|e| e.status == status)
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!(
+        "effect {id} never became {status:?}: {:?}",
+        store.effect(id)
+    );
+}
+
+#[tokio::test]
+async fn a_restart_retires_provider_effects_aimed_at_the_lost_process_and_settles_their_runs() {
+    let fake = FakeProvider::new();
+    let harness = Harness::start_fake(&fake).await;
+    let repo = init_repo();
+    let mut rpc = harness.rpc().await;
+    project(&mut rpc, repo.path()).await;
+    rpc.ok("orchestration.dispatchCommand", create_thread("t-1", "c-1"))
+        .await;
+    fake.script(|ctx| approval_then_reply(ctx, "req-1", "unreachable"));
+    rpc.ok("orchestration.dispatchCommand", send("t-1", "c-2", "work"))
+        .await;
+    let waiting = wait_for(&mut rpc, "t-1", |p| {
+        p["runtimeRequests"][0]["status"] == "pending"
+    })
+    .await;
+    drop(rpc);
+    let home = harness.stop().await;
+
+    // The old process left an interrupt, a steer and an answer behind.
+    let store = store_of(home.path());
+    for (id, kind) in [
+        ("int", "provider-turn.interrupt"),
+        ("steer", "provider-turn.steer"),
+        ("respond", "runtime-request.respond"),
+    ] {
+        store
+            .enqueue_effect(&provider_effect(id, "t-1", kind, &waiting, 0))
+            .unwrap();
+    }
+    drop(store);
+
+    let fake = FakeProvider::new();
+    let harness = Harness::start_fake_in(home, &fake).await;
+    let mut rpc = harness.rpc().await;
+    for id in ["int", "steer", "respond"] {
+        wait_effect(&harness, id, EffectStatus::Cancelled).await;
+    }
+    let settled = wait_for(&mut rpc, "t-1", |p| {
+        p["runs"][0]["checkpointId"].is_string()
+    })
+    .await;
+    assert_eq!(settled["runs"][0]["status"], "interrupted");
+    assert_eq!(settled["runtimeRequests"][0]["status"], "cancelled");
+    assert!(
+        fake.interrupts().is_empty() && fake.steers().is_empty() && fake.responses().is_empty()
+    );
+
+    // The thread works again, and nothing stale ends the new run.
+    rpc.ok("orchestration.dispatchCommand", send("t-1", "c-3", "again"))
+        .await;
+    wait_for(&mut rpc, "t-1", |p| p["runs"][1]["status"] == "completed").await;
+}
+
+/// Commits what a provider would have reported, as a process that died right after it did.
+fn commit_as_crashed_process(store: &Store, thread: &str, input: ProviderInput) {
+    let thread_id = ThreadId::new(thread);
+    let projection = store.thread_projection(&thread_id).unwrap().unwrap();
+    let caps = kiln_domain::Caps {
+        driver: "claudeAgent".into(),
+        provider_session_id: "provider-session:test".into(),
+        workspace_root: String::new(),
+        turns: Default::default(),
+        can_rollback_thread: false,
+    };
+    struct Ids;
+    impl kiln_domain::IdSource for Ids {
+        fn uuid(&mut self) -> String {
+            uuid::Uuid::new_v4().to_string()
+        }
+    }
+    let plan = kiln_domain::ingest(
+        &input,
+        &projection,
+        &caps,
+        kiln_protocol::time::Timestamp::new(chrono::Utc::now()),
+        &mut Ids,
+    )
+    .unwrap();
+    store
+        .commit(kiln_store::Commit {
+            command_receipt: None,
+            events: plan.events.into_iter().map(NewEvent::Thread).collect(),
+            effects: vec![],
+            cancel_effects: vec![],
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_child_that_finished_as_the_server_died_is_settled_on_the_next_boot() {
+    let fake = FakeProvider::new();
+    let harness = Harness::start_fake(&fake).await;
+    let repo = init_repo();
+    let mut rpc = harness.rpc().await;
+    project(&mut rpc, repo.path()).await;
+    fake.script(|ctx| hold_at(ctx, "parent", "parent done"));
+    let launched = rpc
+        .ok(
+            "orchestration.launchThread",
+            json!({"commandId": "l", "projectId": "project-1", "title": "Parent",
+                   "modelSelection": {"instanceId": "claudeAgent", "model": "fake-model"},
+                   "runtimeMode": "full-access", "interactionMode": "default",
+                   "workspaceStrategy": {"type": "root"},
+                   "initialMessage": {"text": "parent task", "attachments": []}}),
+        )
+        .await;
+    let parent = launched["threadId"].as_str().unwrap().to_owned();
+    wait_for(&mut rpc, &parent, |p| p["runs"][0]["status"] == "running").await;
+    let config = fake.opened()[0].mcp.clone().unwrap();
+    let mut mcp = support::mcp::Mcp::connect(&config.endpoint, &config.authorization_header).await;
+    fake.script(|ctx| hold_at(ctx, "child", "child result"));
+    let task = mcp
+        .tool(
+            "delegate_task",
+            json!({"task": "do the child work", "mode": "async"}),
+        )
+        .await
+        .expect("delegate");
+    let child = task["childThreadId"].as_str().unwrap().to_owned();
+    let working = wait_for(&mut rpc, &child, |p| p["runs"][0]["status"] == "running").await;
+    drop(rpc);
+    let home = harness.stop().await;
+
+    // The child's run ended, and the process died before anyone told the parent.
+    let store = store_of(home.path());
+    commit_as_crashed_process(
+        &store,
+        &child,
+        ProviderInput::TurnCompleted {
+            run_id: RunId::new(working["runs"][0]["id"].as_str().unwrap()),
+            outcome: TurnOutcome::Completed,
+        },
+    );
+    let child_id = ThreadId::new(&child);
+    assert_eq!(
+        store.thread_projection(&child_id).unwrap().unwrap().runs[0].status,
+        kiln_protocol::orchestration::RunStatus::Completed
+    );
+    drop(store);
+
+    let fake = FakeProvider::new();
+    fake.script(|ctx| reply(ctx, "noted"));
+    let harness = Harness::start_fake_in(home, &fake).await;
+    let mut rpc = harness.rpc().await;
+    // The parent's own run died with the process; the child's result wakes it with a new run.
+    // Settling a finished wake is a follow-up commit after the run's own, so wait for the
+    // delivery too: the run completing alone is visible a moment before it.
+    let woken = wait_for(&mut rpc, &parent, |p| {
+        p["runs"][1]["status"] == "completed"
+            && p["subagents"][0]["completionDelivery"]["state"] == "delivered"
+    })
+    .await;
+    assert_eq!(woken["runs"][0]["status"], "interrupted");
+    let wake = fake.turns().pop().expect("the wake turn");
+    assert!(wake.text.contains("Delegated task"), "{}", wake.text);
+    assert!(wake.text.contains("[completed]"), "{}", wake.text);
+    assert_eq!(woken["subagents"][0]["status"], "completed");
+    assert_eq!(
+        woken["subagents"][0]["completionDelivery"]["state"],
+        "delivered"
+    );
+}
+
+#[tokio::test]
+async fn a_remote_task_delivered_as_the_server_died_is_marked_delivered_on_the_next_boot() {
+    let mut a = Env::start("project-a").await;
+    let b = Env::start("project-b").await;
+    let b_env = link(&mut a, &b, McpClientAccess::Auto).await["environmentId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    a.fake.script(|ctx| hold_at(ctx, "parent", "parent done"));
+    let (mut agent, parent) = a.agent_thread("project-a", "full-access").await;
+    a.until(&parent, |p| p["runs"][0]["status"] == "running")
+        .await;
+    b.fake.script(|ctx| reply(ctx, "remote result"));
+    agent
+        .tool(
+            "delegate_task",
+            json!({"task": "do the remote work", "mode": "async",
+                   "target": {"environmentId": b_env, "projectId": "project-b"}}),
+        )
+        .await
+        .expect("delegate");
+    a.until(&parent, |p| p["subagents"][0]["result"] == "remote result")
+        .await;
+
+    // The parent's turn ends and the result wakes it; the wake is still running ...
+    a.fake.script(|ctx| hold_at(ctx, "wake", "noted"));
+    a.fake.release("parent");
+    let waking = a
+        .until(&parent, |p| p["runs"][1]["status"] == "running")
+        .await;
+    let wake_run = RunId::new(waking["runs"][1]["id"].as_str().unwrap());
+    let turns = a.fake.turns().len();
+
+    // ... when the process dies, right after the wake's run ended and before the task was marked.
+    let child = parent.clone();
+    let mut a = a
+        .restart_with(|home| {
+            commit_as_crashed_process(
+                &store_of(home),
+                &child,
+                ProviderInput::TurnCompleted {
+                    run_id: wake_run,
+                    outcome: TurnOutcome::Completed,
+                },
+            );
+        })
+        .await;
+
+    // Nothing offers the parent's only task again; the restart marks it delivered.
+    let settled = a
+        .until(&parent, |p| {
+            p["subagents"][0]["completionDelivery"]["state"] == "delivered"
+        })
+        .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(a.fake.turns().len(), turns, "no second wake");
+    assert_eq!(
+        a.projection(&parent).await["runs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(settled["runs"][1]["status"], "completed");
+}

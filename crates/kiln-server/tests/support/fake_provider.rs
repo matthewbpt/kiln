@@ -1,0 +1,540 @@
+//! A scripted provider: implements the real `ProviderInstance`/`ProviderAdapter`/`ProviderSession`
+//! traits and plays back [`Step`]s, so server tests drive the whole turn pipeline without a CLI.
+
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use kiln_providers::capabilities::ProviderCapabilities;
+use kiln_providers::claude::CLAUDE_CAPABILITIES;
+use kiln_providers::error::{ProviderError, Result};
+use kiln_providers::events::*;
+use kiln_providers::models::ProviderModel;
+use kiln_providers::provider::*;
+use tokio::sync::{Notify, mpsc};
+
+/// What a script sees about the turn it plays.
+#[derive(Clone, Debug)]
+pub struct TurnCtx {
+    pub provider_turn_id: String,
+    pub native_thread_id: String,
+    pub text: String,
+    pub attachments: Vec<TurnAttachment>,
+    pub cwd: PathBuf,
+}
+
+#[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
+pub enum Step {
+    Emit(ProviderEvent),
+    /// Wait until the test calls [`FakeProvider::release`] with this name.
+    Gate(String),
+    /// Wait for the orchestrator to answer this runtime request.
+    AwaitResponse(String),
+}
+
+pub type Script = Box<dyn Fn(&TurnCtx) -> Vec<Step> + Send + Sync>;
+
+#[derive(Default)]
+struct State {
+    scripts: VecDeque<Script>,
+    opened: Vec<OpenSessionInput>,
+    turns: Vec<TurnCtx>,
+    steers: Vec<(String, String)>,
+    interrupts: Vec<String>,
+    responses: Vec<RuntimeRequestResponse>,
+    released: HashMap<String, bool>,
+    fail_open: VecDeque<String>,
+    /// What the next probes report about the account's allowance.
+    usage: Option<kiln_providers::models::UsageProbe>,
+    /// Background tasks the sessions say are running (`await_background_tasks`).
+    background: Vec<String>,
+}
+
+#[derive(Default)]
+struct Inner {
+    state: Mutex<State>,
+    wake: Notify,
+}
+
+#[derive(Clone, Default)]
+pub struct FakeProvider {
+    inner: Arc<Inner>,
+}
+
+impl FakeProvider {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The next turn plays this script (scripts queue in order).
+    pub fn script(&self, script: impl Fn(&TurnCtx) -> Vec<Step> + Send + Sync + 'static) {
+        self.inner
+            .state
+            .lock()
+            .unwrap()
+            .scripts
+            .push_back(Box::new(script));
+    }
+
+    pub fn release(&self, gate: &str) {
+        self.inner
+            .state
+            .lock()
+            .unwrap()
+            .released
+            .insert(gate.to_owned(), true);
+        self.inner.wake.notify_waiters();
+    }
+
+    pub fn fail_open_with(&self, message: &str) {
+        self.inner
+            .state
+            .lock()
+            .unwrap()
+            .fail_open
+            .push_back(message.to_owned());
+    }
+
+    /// Background shells the sessions run from now on: `t3_background_wait` can wait on them.
+    pub fn set_background(&self, task_ids: &[&str]) {
+        self.inner.state.lock().unwrap().background =
+            task_ids.iter().map(|id| (*id).to_owned()).collect();
+    }
+
+    /// The allowance probes will find from now on.
+    pub fn set_usage(&self, usage: kiln_providers::models::UsageProbe) {
+        self.inner.state.lock().unwrap().usage = Some(usage);
+    }
+
+    pub fn opened(&self) -> Vec<OpenSessionInput> {
+        self.inner.state.lock().unwrap().opened.clone()
+    }
+
+    pub fn turns(&self) -> Vec<TurnCtx> {
+        self.inner.state.lock().unwrap().turns.clone()
+    }
+
+    pub fn steers(&self) -> Vec<(String, String)> {
+        self.inner.state.lock().unwrap().steers.clone()
+    }
+
+    pub fn interrupts(&self) -> Vec<String> {
+        self.inner.state.lock().unwrap().interrupts.clone()
+    }
+
+    pub fn responses(&self) -> Vec<RuntimeRequestResponse> {
+        self.inner.state.lock().unwrap().responses.clone()
+    }
+
+    pub fn models() -> Vec<ProviderModel> {
+        vec![ProviderModel {
+            slug: "fake-model".into(),
+            name: "Fake model".into(),
+            short_name: None,
+            is_custom: false,
+            is_default: Some(true),
+            capabilities: None,
+        }]
+    }
+
+    pub fn instance(&self, instance_id: &str) -> Arc<dyn ProviderInstance> {
+        Arc::new(FakeInstance {
+            id: instance_id.to_owned(),
+            provider: self.clone(),
+        })
+    }
+}
+
+struct FakeInstance {
+    id: String,
+    provider: FakeProvider,
+}
+
+#[async_trait]
+impl ProviderInstance for FakeInstance {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn adapter(&self) -> Arc<dyn ProviderAdapter> {
+        Arc::new(FakeAdapter {
+            provider: self.provider.clone(),
+        })
+    }
+    async fn list_models(&self, _cwd: PathBuf) -> Result<Vec<ProviderModel>> {
+        Ok(FakeProvider::models())
+    }
+    async fn probe(&self, _cwd: PathBuf) -> Result<kiln_providers::models::ProviderProbe> {
+        use kiln_providers::models::{ProviderSkill, ProviderSlashCommand, SlashCommandInput};
+        Ok(kiln_providers::models::ProviderProbe {
+            models: FakeProvider::models(),
+            slash_commands: vec![
+                ProviderSlashCommand {
+                    name: "compact".into(),
+                    description: Some("Summarize the conversation".into()),
+                    input: Some(SlashCommandInput {
+                        hint: "<instructions>".into(),
+                    }),
+                },
+                ProviderSlashCommand {
+                    name: "cost".into(),
+                    description: None,
+                    input: None,
+                },
+            ],
+            skills: vec![ProviderSkill {
+                name: "review".into(),
+                description: Some("Review the changes".into()),
+                path: "/skills/review/SKILL.md".into(),
+                scope: Some("user".into()),
+                enabled: true,
+                user_invocation_only: Some(true),
+                user_invocable: None,
+            }],
+            usage: self.provider.inner.state.lock().unwrap().usage.clone(),
+        })
+    }
+}
+
+struct FakeAdapter {
+    provider: FakeProvider,
+}
+
+#[async_trait]
+impl ProviderAdapter for FakeAdapter {
+    fn driver(&self) -> &'static str {
+        driver_kind::CLAUDE_AGENT
+    }
+    fn capabilities(&self) -> &'static ProviderCapabilities {
+        &CLAUDE_CAPABILITIES
+    }
+    async fn open_session(
+        &self,
+        input: OpenSessionInput,
+    ) -> Result<(Box<dyn ProviderSession>, EventStream)> {
+        let (events, stream) = mpsc::unbounded_channel();
+        {
+            let mut state = self.provider.inner.state.lock().unwrap();
+            if let Some(message) = state.fail_open.pop_front() {
+                return Err(ProviderError::Spawn(message));
+            }
+            state.opened.push(input.clone());
+        }
+        let native = input.native_thread.id().to_owned();
+        let _ = events.send(ProviderEvent::SessionUpdated {
+            session: ProviderSessionState {
+                status: SessionStatus::Ready,
+                native_thread_id: native.clone(),
+                cwd: input.cwd.to_string_lossy().into_owned(),
+                model: Some(input.model_selection.model.clone()),
+                startup_phase: None,
+                last_error: None,
+            },
+        });
+        Ok((
+            Box::new(FakeSession {
+                provider: self.provider.clone(),
+                native,
+                cwd: input.cwd.clone(),
+                events,
+                running: Mutex::new(None),
+            }),
+            stream,
+        ))
+    }
+}
+
+struct FakeSession {
+    provider: FakeProvider,
+    native: String,
+    cwd: PathBuf,
+    events: mpsc::UnboundedSender<ProviderEvent>,
+    running: Mutex<Option<tokio::task::AbortHandle>>,
+}
+
+impl FakeSession {
+    fn terminal(&self, turn_id: &str, status: TurnStatus) -> ProviderEvent {
+        ProviderEvent::TurnTerminal(TurnTerminal {
+            provider_turn_id: turn_id.to_owned(),
+            native_thread_id: self.native.clone(),
+            status,
+            failure: None,
+            thread_disposition: ThreadDisposition::Reusable,
+            usage: None,
+            // Like Claude's last assistant message uuid: where a rollback resumes.
+            native_turn_id: (status == TurnStatus::Completed).then(|| format!("cursor:{turn_id}")),
+        })
+    }
+}
+
+#[async_trait]
+impl ProviderSession for FakeSession {
+    fn native_thread_id(&self) -> &str {
+        &self.native
+    }
+    fn models(&self) -> Vec<ProviderModel> {
+        FakeProvider::models()
+    }
+    async fn start_turn(&self, input: TurnInput) -> Result<()> {
+        let ctx = TurnCtx {
+            provider_turn_id: input.provider_turn_id.clone(),
+            native_thread_id: self.native.clone(),
+            text: input.message.text.clone(),
+            attachments: input.message.attachments.clone(),
+            cwd: self.cwd.clone(),
+        };
+        let script = {
+            let mut state = self.provider.inner.state.lock().unwrap();
+            state.turns.push(ctx.clone());
+            state.scripts.pop_front()
+        };
+        let steps = match script {
+            Some(script) => script(&ctx),
+            None => reply(&ctx, "ok"),
+        };
+        let events = self.events.clone();
+        let provider = self.provider.clone();
+        let task = tokio::spawn(async move {
+            for step in steps {
+                match step {
+                    Step::Emit(event) => {
+                        let _ = events.send(event);
+                    }
+                    Step::Gate(name) => loop {
+                        let notified = provider.inner.wake.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        if provider
+                            .inner
+                            .state
+                            .lock()
+                            .unwrap()
+                            .released
+                            .contains_key(&name)
+                        {
+                            break;
+                        }
+                        notified.await;
+                    },
+                    Step::AwaitResponse(request_id) => loop {
+                        let notified = provider.inner.wake.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        if provider
+                            .inner
+                            .state
+                            .lock()
+                            .unwrap()
+                            .responses
+                            .iter()
+                            .any(|r| r.request_id == request_id)
+                        {
+                            break;
+                        }
+                        notified.await;
+                    },
+                }
+            }
+        });
+        *self.running.lock().unwrap() = Some(task.abort_handle());
+        Ok(())
+    }
+    async fn steer_turn(&self, input: SteerInput) -> Result<()> {
+        self.provider
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .steers
+            .push((input.provider_turn_id, input.message.text));
+        Ok(())
+    }
+    async fn await_background_tasks(
+        &self,
+        task_ids: Vec<String>,
+        awaited: bool,
+    ) -> Result<Vec<String>> {
+        let running = self.provider.inner.state.lock().unwrap().background.clone();
+        let matched: Vec<String> = task_ids
+            .into_iter()
+            .filter(|id| running.contains(id))
+            .collect();
+        let tasks = running
+            .iter()
+            .map(|id| kiln_providers::background::BackgroundTask {
+                task_id: id.clone(),
+                kind: kiln_providers::background::BackgroundKind::Command,
+                description: None,
+                tool_use_id: None,
+                awaited: awaited && matched.contains(id),
+            })
+            .collect();
+        let _ = self
+            .events
+            .send(ProviderEvent::BackgroundTasksUpdated { tasks });
+        Ok(matched)
+    }
+    async fn interrupt_turn(&self, provider_turn_id: &str) -> Result<()> {
+        self.provider
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .interrupts
+            .push(provider_turn_id.to_owned());
+        if let Some(handle) = self.running.lock().unwrap().take() {
+            handle.abort();
+        }
+        let _ = self
+            .events
+            .send(self.terminal(provider_turn_id, TurnStatus::Interrupted));
+        Ok(())
+    }
+    async fn respond_to_runtime_request(&self, response: RuntimeRequestResponse) -> Result<()> {
+        self.provider
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .responses
+            .push(response);
+        self.provider.inner.wake.notify_waiters();
+        Ok(())
+    }
+    async fn close(self: Box<Self>) {}
+}
+
+// ---- script building blocks -------------------------------------------------------------
+
+pub fn turn_running(ctx: &TurnCtx) -> Step {
+    Step::Emit(ProviderEvent::TurnUpdated {
+        turn: ProviderTurn {
+            id: ctx.provider_turn_id.clone(),
+            native_thread_id: ctx.native_thread_id.clone(),
+            native_turn_id: None,
+            status: TurnStatus::Running,
+            model: Some("fake-model".into()),
+            token_usage: None,
+        },
+    })
+}
+
+/// The turn reports how full its context window is.
+pub fn context_usage(ctx: &TurnCtx, used: u64, max: u64) -> Step {
+    Step::Emit(ProviderEvent::TurnUpdated {
+        turn: ProviderTurn {
+            id: ctx.provider_turn_id.clone(),
+            native_thread_id: ctx.native_thread_id.clone(),
+            native_turn_id: None,
+            status: TurnStatus::Running,
+            model: Some("fake-model".into()),
+            token_usage: Some(kiln_providers::events::TokenUsage {
+                used_tokens: used,
+                max_tokens: Some(max),
+                input_tokens: used - 10,
+                cached_input_tokens: used / 2,
+                output_tokens: 10,
+                reasoning_output_tokens: 0,
+                prompt_cache_ttl_ms: None,
+            }),
+        },
+    })
+}
+
+pub fn assistant(ctx: &TurnCtx, id: &str, text: &str, streaming: bool) -> Step {
+    Step::Emit(ProviderEvent::TurnItemUpdated {
+        turn_item: TurnItem {
+            id: id.to_owned(),
+            provider_turn_id: ctx.provider_turn_id.clone(),
+            native_item_ref: Some(id.to_owned()),
+            parent_item_id: None,
+            status: if streaming {
+                ItemStatus::Running
+            } else {
+                ItemStatus::Completed
+            },
+            title: None,
+            kind: TurnItemKind::AssistantMessage {
+                text: text.to_owned(),
+                streaming,
+            },
+        },
+    })
+}
+
+pub fn terminal(ctx: &TurnCtx, status: TurnStatus) -> Step {
+    Step::Emit(ProviderEvent::TurnTerminal(TurnTerminal {
+        provider_turn_id: ctx.provider_turn_id.clone(),
+        native_thread_id: ctx.native_thread_id.clone(),
+        status,
+        failure: None,
+        thread_disposition: ThreadDisposition::Reusable,
+        usage: None,
+        native_turn_id: (status == TurnStatus::Completed)
+            .then(|| format!("cursor:{}", ctx.provider_turn_id)),
+    }))
+}
+
+/// A turn that streams `text` and completes.
+pub fn reply(ctx: &TurnCtx, text: &str) -> Vec<Step> {
+    vec![
+        turn_running(ctx),
+        assistant(ctx, &format!("{}:a1", ctx.provider_turn_id), text, true),
+        assistant(ctx, &format!("{}:a1", ctx.provider_turn_id), text, false),
+        terminal(ctx, TurnStatus::Completed),
+    ]
+}
+
+/// A turn that asks to run a command and, once answered, replies.
+pub fn approval_then_reply(ctx: &TurnCtx, request_id: &str, text: &str) -> Vec<Step> {
+    vec![
+        turn_running(ctx),
+        Step::Emit(ProviderEvent::RuntimeRequestUpdated {
+            runtime_request: RuntimeRequest {
+                id: request_id.to_owned(),
+                provider_turn_id: ctx.provider_turn_id.clone(),
+                native_request_ref: Some("cli-1".into()),
+                kind: RequestKind::Command,
+                status: RuntimeRequestStatus::Pending,
+                decision: None,
+                answers: None,
+            },
+        }),
+        Step::Emit(ProviderEvent::TurnItemUpdated {
+            turn_item: TurnItem {
+                id: format!("approval:{request_id}"),
+                provider_turn_id: ctx.provider_turn_id.clone(),
+                native_item_ref: None,
+                parent_item_id: None,
+                status: ItemStatus::Waiting,
+                title: None,
+                kind: TurnItemKind::ApprovalRequest {
+                    request_id: request_id.to_owned(),
+                    request_kind: RequestKind::Command,
+                    prompt: Some("rm -rf build".into()),
+                    reason: None,
+                },
+            },
+        }),
+        Step::AwaitResponse(request_id.to_owned()),
+        assistant(ctx, &format!("{}:a1", ctx.provider_turn_id), text, false),
+        terminal(ctx, TurnStatus::Completed),
+    ]
+}
+
+/// A turn that starts, then waits at `gate` (so tests can act while it runs).
+pub fn hold_at(ctx: &TurnCtx, gate: &str, text: &str) -> Vec<Step> {
+    vec![
+        turn_running(ctx),
+        assistant(
+            ctx,
+            &format!("{}:a1", ctx.provider_turn_id),
+            "working",
+            true,
+        ),
+        Step::Gate(gate.to_owned()),
+        assistant(ctx, &format!("{}:a1", ctx.provider_turn_id), text, false),
+        terminal(ctx, TurnStatus::Completed),
+    ]
+}

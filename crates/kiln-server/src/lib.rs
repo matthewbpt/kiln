@@ -1,0 +1,458 @@
+//! The Kiln server: T3 Code's HTTP + WebSocket transport, environment auth and RPC dispatch.
+//!
+//! ```no_run
+//! # async fn run() -> anyhow::Result<()> {
+//! let app = kiln_server::App::open(kiln_server::ServerOptions::new(kiln_server::default_home()))?;
+//! let registry = app.default_registry();
+//! let server = app.serve(registry).await?;
+//! println!("listening on {}", server.local_addr());
+//! server.wait().await;
+//! # Ok(()) }
+//! ```
+
+mod access;
+pub mod attachments;
+pub mod auth;
+pub mod cli;
+pub mod effects;
+pub mod environment;
+pub mod git_actions;
+pub mod home;
+mod http;
+pub mod import;
+pub mod issues;
+mod mcp_api;
+mod mcp_issues;
+mod mcp_manage;
+mod mcp_pull_requests;
+mod mcp_secrets;
+mod methods;
+pub mod oauth;
+mod orchestration_rpc;
+pub mod orchestrator;
+pub mod peer;
+pub mod providers;
+pub mod pull_requests;
+mod repository_identity;
+pub mod rpc;
+pub mod runtime_state;
+pub mod scheduled_tasks;
+mod secrets;
+pub mod server_settings;
+mod session;
+mod sessions;
+pub mod settlement;
+pub mod terminal;
+mod thread_search;
+pub mod usage;
+mod vcs_rpc;
+mod workspace;
+mod workspace_assets;
+
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Context;
+use chrono::{DateTime, Utc};
+use kiln_protocol::auth::ServerAuthDescriptor;
+use kiln_protocol::server_config::ExecutionEnvironmentDescriptor;
+use tokio::sync::watch;
+
+use crate::auth::AuthStore;
+use crate::orchestrator::Orchestrator;
+use crate::providers::{ProviderRegistry, ProviderSetup};
+use crate::rpc::Registry;
+
+/// Default port. T3 Code uses 3773; we stay off it so both can run side by side.
+pub const DEFAULT_PORT: u16 = 3774;
+pub use home::{HOME_ENV, default_home, env_var};
+
+#[derive(Debug, Clone)]
+pub struct ServerOptions {
+    /// State directory: environment id, auth database, runtime state.
+    pub home: PathBuf,
+    /// Bind address. The default (`0.0.0.0`) is reachable from phones on the LAN; every request
+    /// still needs a credential.
+    pub host: String,
+    /// `0` picks a free port.
+    pub port: u16,
+    /// `serverVersion` in the environment descriptor.
+    pub version: String,
+    /// Environment label; defaults to the host name.
+    pub label: Option<String>,
+    /// Interval of the unsolicited `Pong` heartbeat on RPC sockets.
+    pub heartbeat_interval: Duration,
+    /// Which provider instances the server offers.
+    pub providers: ProviderSetup,
+    /// Effect workers (provider turns, checkpoints, titles run here).
+    pub effect_workers: usize,
+    /// Linked environments (`settings.linkedEnvironmentsEnabled`): links to other environments
+    /// and from them. On by default here; upstream ships it off while in beta.
+    pub linked_environments: bool,
+    /// How pull requests are read from their code host. `None`: the GitHub CLI (`gh`).
+    pub source_control: Option<Arc<dyn pull_requests::SourceControl>>,
+    /// Who writes commit messages and pull request text for git actions. `None`: the Claude CLI,
+    /// with plain words when it is missing or fails.
+    pub text_generation: Option<Arc<dyn git_actions::text::TextGeneration>>,
+    /// What scheduled tasks read time and their zone from. `None`: the system's.
+    pub scheduler: Option<scheduled_tasks::SchedulerOptions>,
+}
+
+impl ServerOptions {
+    pub fn new(home: PathBuf) -> Self {
+        ServerOptions {
+            home,
+            host: "0.0.0.0".into(),
+            port: DEFAULT_PORT,
+            version: env!("CARGO_PKG_VERSION").into(),
+            label: None,
+            heartbeat_interval: Duration::from_secs(20),
+            providers: ProviderSetup::Detect,
+            effect_workers: 4,
+            linked_environments: true,
+            source_control: None,
+            text_generation: None,
+            scheduler: None,
+        }
+    }
+}
+
+/// State shared by every route and RPC handler.
+pub(crate) struct ServerState {
+    pub descriptor: ExecutionEnvironmentDescriptor,
+    pub auth: ServerAuthDescriptor,
+    pub auth_store: AuthStore,
+    pub home: PathBuf,
+    pub cwd: String,
+    pub started_at: DateTime<Utc>,
+    pub heartbeat_interval: Duration,
+    pub shutdown: watch::Receiver<bool>,
+    pub orchestrator: Orchestrator,
+    pub terminals: terminal::TerminalManager,
+    pub connections: Arc<access::Connections>,
+    pub attachments: attachments::AttachmentStore,
+}
+
+/// A server that has loaded its home directory but is not listening yet.
+pub struct App {
+    state: Arc<ServerState>,
+    options: ServerOptions,
+    shutdown: watch::Sender<bool>,
+    /// Routes of other crates (such as `/mcp`), served beside the built-in ones.
+    extra_routes: Option<axum::Router>,
+    peer: Arc<peer::PeerSupport>,
+    pull_requests: pull_requests::PullRequestSync,
+    issues: issues::IssueService,
+    scheduled_tasks: scheduled_tasks::ScheduledTaskService,
+}
+
+impl App {
+    pub fn open(options: ServerOptions) -> anyhow::Result<App> {
+        let environment_id = environment::load_or_create_environment_id(&options.home)
+            .with_context(|| format!("reading environment id in {}", options.home.display()))?;
+        let label = options
+            .label
+            .clone()
+            .unwrap_or_else(environment::default_label);
+        let loopback_only = options
+            .host
+            .parse::<IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(options.host == "localhost");
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let store = kiln_store::Store::open_with_clock(
+            options.home.join("state.sqlite"),
+            std::sync::Arc::new(kiln_store::SystemClock),
+        )
+        .context("opening the orchestration store")?;
+        let auth_store = AuthStore::open(&options.home).context("opening auth database")?;
+        let attachments = attachments::AttachmentStore::new(
+            options.home.join("attachments"),
+            auth::named_secret(
+                &auth_store.db,
+                attachments::AttachmentStore::signing_secret_name(),
+            )
+            .context("loading the attachment signing key")?,
+        );
+        let orchestrator = Orchestrator::new(crate::orchestrator::OrchestratorParts {
+            attachments: attachments.clone(),
+            store,
+            clock: std::sync::Arc::new(kiln_store::SystemClock),
+            environment_id: environment_id.clone(),
+            worktrees_dir: options.home.join("worktrees"),
+            home: options.home.clone(),
+            descriptor: environment::descriptor(&environment_id, &label, &options.version),
+            providers: ProviderRegistry::new(&options.providers, &options.home),
+        });
+        let state = ServerState {
+            descriptor: environment::descriptor(&environment_id, &label, &options.version),
+            auth: environment::auth_descriptor(loopback_only),
+            auth_store,
+            home: options.home.clone(),
+            cwd: std::env::current_dir()
+                .map(|cwd| cwd.display().to_string())
+                .unwrap_or_else(|_| "/".into()),
+            started_at: Utc::now(),
+            heartbeat_interval: options.heartbeat_interval,
+            shutdown: shutdown_rx,
+            orchestrator,
+            terminals: terminal::TerminalManager::new(terminal::ManagerOptions::default()),
+            connections: Arc::new(access::Connections::new()),
+            attachments,
+        };
+        let state = Arc::new(state);
+        let peer = Arc::new(
+            peer::PeerSupport::new(state.clone(), options.linked_environments)
+                .context("setting up peer links")?,
+        );
+        let source: Arc<dyn pull_requests::SourceControl> = options
+            .source_control
+            .clone()
+            .unwrap_or_else(|| Arc::new(pull_requests::GhCli::default()));
+        let issues = issues::IssueService::new(state.orchestrator.clone(), source.clone());
+        let pull_requests = pull_requests::PullRequestSync::new(state.orchestrator.clone(), source);
+        let scheduled_tasks = scheduled_tasks::ScheduledTaskService::new(
+            state.orchestrator.clone(),
+            options.scheduler.clone().unwrap_or_default(),
+        );
+        Ok(App {
+            state,
+            options,
+            shutdown,
+            extra_routes: None,
+            peer,
+            pull_requests,
+            issues,
+            scheduled_tasks,
+        })
+    }
+
+    /// Serves `routes` beside the built-in routes, outside their CORS layer. Used to mount
+    /// `kiln_mcp::McpServer::router()` at `/mcp`.
+    pub fn merge_routes(mut self, routes: axum::Router) -> Self {
+        self.extra_routes = Some(match self.extra_routes.take() {
+            Some(existing) => existing.merge(routes),
+            None => routes,
+        });
+        self
+    }
+
+    /// The built-in methods. Callers may register more before serving.
+    pub fn default_registry(&self) -> Registry {
+        let mut registry = Registry::default();
+        methods::register(&mut registry, self.state.clone());
+        access::register(&mut registry, self.state.clone());
+        orchestration_rpc::register(&mut registry, &self.state.orchestrator);
+        secrets::register(&mut registry, &self.state.orchestrator);
+        import::register(&mut registry, &self.state.orchestrator);
+        thread_search::register(&mut registry, &self.state.orchestrator);
+        usage::register(&mut registry, user_home());
+        self.peer.register(&mut registry);
+        workspace::register(&mut registry, &self.state.orchestrator);
+        vcs_rpc::register(
+            &mut registry,
+            &self.state.orchestrator,
+            self.pull_requests.source().clone(),
+        );
+        pull_requests::register(&mut registry, &self.state.orchestrator, &self.pull_requests);
+        git_actions::register(
+            &mut registry,
+            git_actions::Deps {
+                source: self.pull_requests.source().clone(),
+                text: self
+                    .options
+                    .text_generation
+                    .clone()
+                    .unwrap_or_else(|| Arc::new(git_actions::text::ClaudeCli::default())),
+                orchestrator: self.state.orchestrator.clone(),
+                sync: self.pull_requests.clone(),
+            },
+        );
+        issues::register(&mut registry, &self.state.orchestrator, &self.issues);
+        scheduled_tasks::register(&mut registry, &self.scheduled_tasks);
+        terminal::register(&mut registry, &self.state.terminals);
+        attachments::register(
+            &mut registry,
+            &self.state.attachments,
+            &self.state.orchestrator,
+        );
+        registry
+    }
+
+    pub fn environment(&self) -> &ExecutionEnvironmentDescriptor {
+        &self.state.descriptor
+    }
+
+    /// OAuth sign-in for outside agents, peer links to and from other environments.
+    pub fn peer(&self) -> Arc<peer::PeerSupport> {
+        self.peer.clone()
+    }
+
+    /// The orchestrator behind the RPC methods and `/mcp`.
+    pub fn orchestrator(&self) -> &Orchestrator {
+        &self.state.orchestrator
+    }
+
+    /// Binds and starts serving in the background.
+    pub async fn serve(self, registry: Registry) -> anyhow::Result<RunningServer> {
+        let listener =
+            tokio::net::TcpListener::bind((self.options.host.as_str(), self.options.port))
+                .await
+                .with_context(|| format!("binding {}:{}", self.options.host, self.options.port))?;
+        let addr = listener.local_addr()?;
+        runtime_state::write(
+            &self.options.home,
+            &runtime_state::RuntimeState {
+                host: self.options.host.clone(),
+                port: addr.port(),
+                pid: std::process::id(),
+            },
+        )
+        .context("writing runtime state")?;
+        let orchestrator = self.state.orchestrator.clone();
+        let _ = orchestrator
+            .inner
+            .mcp_endpoint
+            .set(kiln_mcp::mcp_endpoint(addr));
+        // Learn up front whether scratch threads are possible; configs read the answer.
+        let _ = orchestrator.scratch_workspace_root().await;
+        // Settled before the first request can start a run for recovery to interrupt.
+        effects::recover(&orchestrator).await;
+        let mcp = kiln_mcp::McpServer::new(
+            std::sync::Arc::new(
+                crate::mcp_api::OrchestratorApi::new(orchestrator.clone())
+                    .with_remote(self.peer.remote_delegation())
+                    .with_pull_requests(self.pull_requests.clone())
+                    .with_issues(self.issues.clone()),
+            ),
+            orchestrator.mcp_tokens().clone(),
+        );
+        let mcp = self.peer.attach(mcp);
+        let mut router = http::router(self.state.clone(), registry)
+            .merge(self.peer.routes())
+            .merge(attachments::routes(self.state.attachments.clone()))
+            .merge(mcp.router());
+        if let Some(extra) = self.extra_routes {
+            router = router.merge(extra);
+        }
+        let mut stopping = self.state.shutdown.clone();
+        let task = tokio::spawn(async move {
+            let served = axum::serve(listener, router)
+                .with_graceful_shutdown(async move {
+                    let _ = stopping.wait_for(|stop| *stop).await;
+                })
+                .await;
+            if let Err(error) = served {
+                tracing::error!(%error, "server stopped");
+            }
+        });
+        let mut workers = effects::spawn_workers(
+            &orchestrator,
+            self.state.shutdown.clone(),
+            self.options.effect_workers.max(1),
+        );
+        workers.push(settlement::spawn(
+            orchestrator.clone(),
+            self.state.home.clone(),
+            self.state.shutdown.clone(),
+        ));
+        // Linked pull requests stay fresh, and threads' branches are looked up for theirs.
+        workers.push(
+            self.pull_requests
+                .clone()
+                .watch_events(self.state.shutdown.clone()),
+        );
+        workers.push(
+            self.pull_requests
+                .clone()
+                .spawn(self.state.shutdown.clone()),
+        );
+        workers.extend(self.scheduled_tasks.spawn(self.state.shutdown.clone()));
+        orchestrator.wake_effects();
+        // Tasks that were waiting on another environment when the last run stopped.
+        self.peer.remote_delegation().resume().await;
+        let probe = orchestrator.clone();
+        let cwd = PathBuf::from(&self.state.cwd);
+        tokio::spawn(async move { probe.inner.providers.probe_models(cwd).await });
+        Ok(RunningServer {
+            addr,
+            shutdown: self.shutdown,
+            task,
+            workers,
+            orchestrator,
+            terminals: self.state.terminals.clone(),
+            pull_requests: self.pull_requests,
+            issues: self.issues,
+            scheduled_tasks: self.scheduled_tasks,
+        })
+    }
+}
+
+pub struct RunningServer {
+    addr: SocketAddr,
+    shutdown: watch::Sender<bool>,
+    task: tokio::task::JoinHandle<()>,
+    workers: Vec<tokio::task::JoinHandle<()>>,
+    orchestrator: Orchestrator,
+    terminals: terminal::TerminalManager,
+    pull_requests: pull_requests::PullRequestSync,
+    issues: issues::IssueService,
+    scheduled_tasks: scheduled_tasks::ScheduledTaskService,
+}
+
+impl RunningServer {
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Closes every RPC socket and stops listening.
+    pub async fn shutdown(self) {
+        let _ = self.shutdown.send(true);
+        let _ = self.task.await;
+        for worker in self.workers {
+            let _ = worker.await;
+        }
+        self.terminals.shutdown();
+        for (thread_id, session) in self.orchestrator.inner.sessions.drain() {
+            self.orchestrator
+                .record_session_end(
+                    &kiln_protocol::ids::ThreadId::new(thread_id),
+                    &session,
+                    kiln_protocol::orchestration::ProviderSessionStatus::Stopped,
+                    None,
+                )
+                .await;
+            session.close().await;
+        }
+    }
+
+    pub fn orchestrator(&self) -> &Orchestrator {
+        &self.orchestrator
+    }
+
+    /// The scheduler, for a test or tool that drives due work itself.
+    pub fn scheduled_tasks(&self) -> &scheduled_tasks::ScheduledTaskService {
+        &self.scheduled_tasks
+    }
+
+    /// The pull request tracking service, for sweeps a test or tool wants to run itself.
+    pub fn issues(&self) -> &issues::IssueService {
+        &self.issues
+    }
+
+    pub fn pull_requests(&self) -> &pull_requests::PullRequestSync {
+        &self.pull_requests
+    }
+
+    /// Runs until the server stops.
+    pub async fn wait(self) {
+        let _ = self.task.await;
+    }
+}
+
+/// The home directory whose agent transcripts the usage summary reads.
+fn user_home() -> PathBuf {
+    std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"))
+}

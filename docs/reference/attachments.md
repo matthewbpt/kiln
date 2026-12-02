@@ -1,11 +1,11 @@
 # Message attachments
 
-How T3 sends images and files with a message, what the wire carries, and what t3-rust does about
+How T3 sends images and files with a message, what the wire carries, and what Kiln does about
 it (ticket F1). Sources: `apps/server/src/{attachmentStore,attachmentPaths,assets/AttachmentUpload,
 assets/AssetAccess,http,ws}.ts`, `orchestration-v2/{AttachmentClaims,ThreadMessageIntake}.ts`,
 `packages/contracts/src/{chatAttachment,assets}.ts`, `packages/provider-core/src/server/
 attachmentPrompt.ts`, the adapters, and `packages/client-runtime/src/state/attachment*.ts`.
-Frames below were captured from a real T3 0.1.13 server (`crates/t3-server/tests/attachments_oracle.rs`;
+Frames below were captured from a real T3 0.1.13 server (`crates/kiln-server/tests/attachments_oracle.rs`;
 the exits are kept in `fixtures/ws/oracle/attachments.json` and checked by `tests/attachments.rs`).
 
 ## 1. The wire
@@ -67,7 +67,7 @@ bearer) → the bytes, `content-type` from the stored extension, `cache-control:
 `assets.createUrl {resource:{_tag:"workspace-file", threadId, path}}` signs a URL for an image in
 the thread's workspace (its worktree, else its project folder), as T3's file viewer asks for them
 (frames in `fixtures/ws/oracle/workspace-assets.json`, captured from a real server by
-`t3-server/tests/workspace_assets_oracle.rs`). Result as above (`relativeUrl`, `expiresAt` ~60 min,
+`kiln-server/tests/workspace_assets_oracle.rs`). Result as above (`relativeUrl`, `expiresAt` ~60 min,
 `imageDimensions` for PNG/JPEG/GIF/WebP, never for SVG; `fileRevision` only for HTML, which we do not
 serve). The token's claims are `{version:1, kind:"workspace-file-exact", workspaceRoot, relativePath,
 expiresAt}`; the URL's last segment must be the file's name and the file is resolved again on every
@@ -99,16 +99,16 @@ directory as an extra root). On top of that:
 | Codex (app-server) | `turn/start.input` = `[{type:"text",text}, {type:"image",url:"data:<mime>;base64,…"}…]` |
 | ACP (Antigravity, …) | `session/prompt.prompt` = text block, then `{type:"image",data,mimeType}` blocks — only when the agent's `promptCapabilities.image` is true (a flavor may force it) |
 
-## 3. t3-rust
+## 3. Kiln
 
 | piece | where |
 |---|---|
-| store, ids, claims, signing, upload and asset routes, RPCs | `t3-server/src/attachments.rs` (key: `asset-access-signing-key` in the auth DB) |
+| store, ids, claims, signing, upload and asset routes, RPCs | `kiln-server/src/attachments.rs` (key: `asset-access-signing-key` in the auth DB) |
 | claim on `message.dispatch` / `queued-run.edit` (and so `launchThread`'s first message) | `Orchestrator::dispatch` |
-| turn input | `t3-providers` `TurnMessage.attachments: Vec<TurnAttachment>`, built in `effects.rs`; Claude `claude/session.rs`, Codex `codex/session.rs`, ACP `acp/session.rs` |
-| rules (classify, limits) and `EnvironmentClient::{upload,discard,fetch}_attachment` | `t3-client/src/attachments.rs` |
-| composer list, previews, `Command::{SendMessage,LaunchThread}.attachments`, `LoadAttachment` | `t3-app/src/model/attachments.rs`, `client/mod.rs` |
-| view: paste (`Textarea::on_paste`), drop (`ExternalPaths`), paperclip, strip, transcript | `t3-app/src/ui/attachments.rs` |
+| turn input | `kiln-providers` `TurnMessage.attachments: Vec<TurnAttachment>`, built in `effects.rs`; Claude `claude/session.rs`, Codex `codex/session.rs`, ACP `acp/session.rs` |
+| rules (classify, limits) and `EnvironmentClient::{upload,discard,fetch}_attachment` | `kiln-client/src/attachments.rs` |
+| composer list, previews, `Command::{SendMessage,LaunchThread}.attachments`, `LoadAttachment` | `kiln-app/src/model/attachments.rs`, `client/mod.rs` |
+| view: paste (`Textarea::on_paste`), drop (`ExternalPaths`), paperclip, strip, transcript | `kiln-app/src/ui/attachments.rs` |
 
 Behaviour notes:
 
@@ -123,11 +123,11 @@ Behaviour notes:
 - The transcript shows images as 128 px thumbnails (a fixed size, so a row's height does not change
   when the bytes arrive) and files as chips with name and size. A message sent from this computer
   keeps the bytes it already has; others fetch them through `assets.createUrl`.
-- Verified against a real T3 server (`t3-client/tests/real_t3.rs`, `--ignored`): our client uploads
+- Verified against a real T3 server (`kiln-client/tests/real_t3.rs`, `--ignored`): our client uploads
   an image and a file, the real server claims them into the thread, and serves the image back.
 
 Screenshots: `img/attachments-composer.png`, `img/attachments-sent.png`
-(`cargo run -p t3-app --example screenshot -- out.png --demo --attach [--send-attached]`).
+(`cargo run -p kiln-app --example screenshot -- out.png --demo --attach [--send-attached]`).
 
 ## 4. Not done
 
@@ -142,4 +142,4 @@ Screenshots: `img/attachments-composer.png`, `img/attachments-sent.png`
 - Drag and drop targets only the composer card (T3 also accepts drops over the thread).
 - A message whose upload fails is not sent, and its composer has already been emptied: the files are
   lost (the transcript shows the error). The decoded-image cache of the view is never evicted.
-- Linked-environment launches refuse attachments (as in `t3-mcp/forward.rs`).
+- Linked-environment launches refuse attachments (as in `kiln-mcp/forward.rs`).

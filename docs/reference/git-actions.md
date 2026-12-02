@@ -5,7 +5,7 @@ on the wire, and what this build does. Sources are under `/Users/matthew/Project
 paths below are relative to it. This is the spec for ticket F3. Wire shapes were captured from a
 real T3 server (`~/.t3/bin/t3 serve`, isolated base dir) against a temp repository with a local
 bare `origin`: `docs/reference/fixtures/ws/oracle/git-actions.json`. Re-capture with
-`cargo test -p t3-server --test git_actions_oracle -- --ignored --nocapture`.
+`cargo test -p kiln-server --test git_actions_oracle -- --ignored --nocapture`.
 
 ## 1. `git.runStackedAction` (`packages/contracts/src/git.ts`, `apps/server/src/git/GitManager.ts`)
 

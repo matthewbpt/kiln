@@ -1,0 +1,2393 @@
+//! The view-model: UI-agnostic application state for the desktop shell.
+//!
+//! A [`Backend`](crate::backend::Backend) streams [`Update`]s in; [`AppState::apply`]
+//! folds them into environments → projects → threads and per-thread
+//! transcripts. User intents (send, stop, approve, new thread) are methods that
+//! update local state optimistically and return the [`Command`] the UI forwards
+//! to the backend. Nothing in here touches GPUI, so it is unit-tested directly.
+
+pub mod archived;
+pub mod attachments;
+pub mod catalog;
+pub mod checkpoints;
+pub mod composer_menu;
+mod composer_state;
+pub mod diff;
+pub mod draft;
+pub mod files;
+pub mod git_actions;
+pub mod import;
+pub mod issues;
+pub mod linked;
+pub mod links;
+pub mod manage;
+pub mod markdown_images;
+pub mod network;
+pub mod notifications;
+pub mod palette;
+pub mod path_links;
+pub mod prefs;
+pub mod projects;
+pub mod pull_requests;
+pub mod question;
+pub mod queue;
+pub mod scheduled;
+pub mod search;
+pub mod sidebar;
+pub mod snooze;
+mod tasks;
+mod transcript;
+mod types;
+pub mod usage;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::{HashMap, HashSet};
+
+use chrono::{DateTime, Utc};
+
+pub use archived::{ArchivedSnapshot, ArchivedView};
+pub use attachments::{ComposerAttachment, ComposerAttachments, ComposerTarget, Preview};
+pub use catalog::Catalog;
+pub use checkpoints::{PendingRevert, RevertPoint, ThreadCheckpoints};
+pub use composer_state::{ComposerMenu, MenuAccept, PATH_SEARCH_LIMIT};
+pub use draft::{
+    BranchChoice, BranchPicker, BranchSearch, DraftTarget, GitRef, LaunchTarget, MachineChoice,
+    NewThreadChoice, NewThreadDraft, REFS_PAGE_SIZE, RefList, WorkspaceMode, WorkspaceOption,
+    WorkspacePlan,
+};
+pub use files::{
+    EntryKind, FileBody, FileDoc, FileEntry, FileRef, FileTree, FilesState, IMAGE_MAX_BYTES,
+    IconKind, PanelView, RightPanel, RowKind, TabId, TabInfo, TreeRow, ViewMode, WorkspaceRoot,
+    image_mime,
+};
+pub use git_actions::{
+    Cta, DefaultBranchCopy, GitAction, GitActionResult, GitFile, GitNotice, GitPullRequest,
+    GitStatus, MenuItem, MenuKind, Quick, RunRequest, ThreadGit,
+};
+pub use issues::{IssueRef, IssueStatus, IssueTone, ThreadIssues};
+pub use linked::{LinkedHistory, LinkedRead, LinkedThread, RemoteOpening, linked_thread_id};
+pub use links::{LinkAccess, LinkStatus, LinkedEnvironment};
+pub use manage::{Confirmation, ConfirmedAction};
+pub use network::{CreatedPairing, NetworkAccess};
+pub use notifications::{Alert, NotificationMode, NotificationSettings};
+pub use prefs::{Confirmations, Preferences, SidebarListMode, ThemePreference};
+pub use projects::AddProject;
+pub use pull_requests::{
+    BadgeKind, PullRequestBadge, PullRequestRef, PullRequestState, ThreadPullRequests,
+};
+pub use queue::{EditingQueued, FollowUp, QueuedMessage, SendMode, ThreadQueue};
+pub use scheduled::{
+    EnvironmentTasks, LastRun, ScheduleKind, ScheduledTask, ScheduledTasks, TaskAction, TaskDraft,
+    TaskSchedule, TaskWorkspace, ThreadMode, WorkspaceKind,
+};
+pub use sidebar::{GroupKey, SidebarGroup, SidebarList, SidebarRow, SidebarShelf};
+pub use tasks::{
+    RemoteTask, Task, TaskDetail, TaskStatus, detail_preview, display_title, elapsed_label,
+};
+pub use transcript::{Transcript, TranscriptChange};
+pub use types::*;
+
+/// Everything a backend knows at subscribe time.
+#[derive(Clone, Debug, Default)]
+pub struct Snapshot {
+    pub environments: Vec<Environment>,
+    pub projects: Vec<Project>,
+    pub threads: Vec<ThreadShell>,
+    pub transcripts: Vec<(ThreadId, Vec<TranscriptItem>)>,
+    pub catalogs: Vec<(EnvironmentId, Catalog)>,
+    pub checkpoints: Vec<(ThreadId, ThreadCheckpoints)>,
+}
+
+/// A change pushed by the backend.
+// Updates are sent and applied once; a thread shell is the common one, so boxing it would only
+// add an allocation to every upsert.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Debug)]
+pub enum Update {
+    Snapshot(Snapshot),
+    EnvironmentUpserted(Environment),
+    /// Drops the environment with everything under it (projects, threads).
+    EnvironmentRemoved(EnvironmentId),
+    ProjectUpserted(Project),
+    ProjectRemoved(ProjectId),
+    ThreadUpserted(ThreadShell),
+    ThreadRemoved(ThreadId),
+    /// Replaces a whole transcript (first load of a thread, or a re-ordering).
+    TranscriptLoaded {
+        thread_id: ThreadId,
+        items: Vec<TranscriptItem>,
+    },
+    ItemUpserted {
+        thread_id: ThreadId,
+        item: TranscriptItem,
+    },
+    /// The subagents a thread's projection lists (delegated tasks and native subagents), as of
+    /// now: replaces what was held for the thread.
+    TasksLoaded {
+        thread_id: ThreadId,
+        tasks: Vec<Task>,
+    },
+    /// How full a thread's context window is, from its projection (`None`: not measured).
+    ContextLoaded {
+        thread_id: ThreadId,
+        context: Option<usage::ContextWindow>,
+    },
+    /// The environment's providers and models (its server config changed).
+    ProvidersUpdated {
+        environment_id: EnvironmentId,
+        catalog: Catalog,
+    },
+    /// What reading a linked issue (`issues.detail`) found, answering a [`Command::LoadIssue`].
+    IssueLoaded {
+        /// The issue's identity ([`IssueRef::id`]).
+        id: String,
+        result: Result<IssueStatus, String>,
+    },
+    /// A thread's checkpoints: the turns that have diffs and where it can be rewound to.
+    Checkpoints {
+        thread_id: ThreadId,
+        checkpoints: ThreadCheckpoints,
+    },
+    /// The server's answer to a [`Command::LoadDiff`]: the diff text, or why it failed.
+    DiffLoaded {
+        thread_id: ThreadId,
+        scope: diff::DiffScope,
+        result: Result<String, String>,
+    },
+    /// The import wizard's backend work (IMP1).
+    Import(import::ImportEvent),
+    /// The outcome of a [`Command::AddEnvironment`]: `None` on success.
+    AddEnvironmentFinished {
+        error: Option<String>,
+    },
+    AssistantDelta {
+        thread_id: ThreadId,
+        item_id: ItemId,
+        delta: String,
+    },
+    /// A [`Command::CreateProject`] the server refused (or could not be asked). Success needs no
+    /// update of its own: the project arrives as a [`Update::ProjectUpserted`].
+    ProjectCreateFailed {
+        project_id: ProjectId,
+        message: String,
+    },
+    /// A project or thread command the server refused (or could not be asked): the message to
+    /// show. Success needs no update of its own; the change arrives through the shell stream.
+    ActionFailed {
+        message: String,
+    },
+    /// The server's answer to a [`Command::BrowseDirectory`].
+    DirectoryBrowsed {
+        environment_id: EnvironmentId,
+        partial_path: String,
+        result: Result<DirectoryListing, String>,
+    },
+    /// The links this computer's server holds to other environments (`peerLinks.list`).
+    LinksLoaded(Vec<LinkedEnvironment>),
+    /// This computer's server as Settings shows it: addresses, paired devices.
+    NetworkAccessChanged(Box<NetworkAccess>),
+    /// The answer to a [`Command::CreatePairingLink`].
+    PairingLinkCreated(Result<CreatedPairing, String>),
+    /// The outcome of a [`Command::LinkEnvironment`]: `None` on success.
+    LinkEnvironmentFinished {
+        error: Option<String>,
+    },
+    /// A project's git refs (`vcs.listRefs`), answering a [`Command::LoadRefs`].
+    RefsLoaded {
+        environment_id: EnvironmentId,
+        cwd: String,
+        /// What was searched for (empty: all refs) and where the page started.
+        query: String,
+        cursor: u64,
+        result: Result<RefList, String>,
+    },
+    /// A folder's entries (`projects.listEntries`), answering a [`Command::ListDirectory`].
+    DirectoryListed {
+        environment_id: EnvironmentId,
+        cwd: String,
+        /// The folder listed, relative to `cwd` (empty: the top level).
+        directory: String,
+        result: Result<Vec<FileEntry>, String>,
+    },
+    /// A file's contents (`projects.readFile`), answering a [`Command::ReadFile`].
+    FileRead {
+        environment_id: EnvironmentId,
+        cwd: String,
+        path: String,
+        result: Result<FileBody, String>,
+    },
+    /// An environment's scheduled tasks, whole (`scheduledTasks.subscribe` sends the list each
+    /// time it changes).
+    ScheduledTasksChanged {
+        environment_id: EnvironmentId,
+        tasks: EnvironmentTasks,
+    },
+    /// What a [`Command::SaveScheduledTask`] or its siblings came to.
+    ScheduledTaskActionDone {
+        action: TaskAction,
+        result: Result<(), String>,
+    },
+    /// The server's answer to a [`Command::LoadArchived`].
+    ArchivedLoaded {
+        environment_id: EnvironmentId,
+        result: Result<ArchivedSnapshot, String>,
+    },
+    /// A thread folder's git status (`vcs.refreshStatus`), answering a
+    /// [`Command::LoadGitStatus`].
+    GitStatusLoaded {
+        thread_id: ThreadId,
+        result: Result<GitStatus, String>,
+    },
+    /// A running git action moved to a new phase, or a commit hook printed a line.
+    GitActionProgress {
+        thread_id: ThreadId,
+        action_id: String,
+        label: Option<String>,
+        output: Option<String>,
+    },
+    /// A git action ended: its toast, or why it failed.
+    GitActionFinished {
+        thread_id: ThreadId,
+        action_id: String,
+        result: Result<GitActionResult, String>,
+    },
+    /// An image's bytes (`assets.createUrl` then the signed GET), answering a
+    /// [`Command::LoadAttachment`].
+    AttachmentLoaded {
+        attachment_id: String,
+        result: Result<std::sync::Arc<[u8]>, String>,
+    },
+    /// The answer to a [`Command::SearchEntries`]: the workspace's files and folders matching
+    /// what follows `@`.
+    EntriesSearched {
+        target: ComposerTarget,
+        query: String,
+        result: Result<Vec<FileEntry>, String>,
+    },
+    /// How reading a thread of a linked environment is going (the backend's answer to a
+    /// [`Command::OpenLinkedThread`], again at every change).
+    LinkedRead {
+        thread_id: ThreadId,
+        read: LinkedRead,
+    },
+    /// One environment's answer to a [`Command::SearchThreads`].
+    ThreadsSearched {
+        query: String,
+        environment_id: EnvironmentId,
+        result: Result<Vec<search::SearchHit>, String>,
+    },
+    /// The messages waiting behind a thread's running agent (from its projection).
+    QueueLoaded {
+        thread_id: ThreadId,
+        queue: ThreadQueue,
+    },
+    /// A [`Command::LaunchThread`] the server refused (or could not be asked): the thread was
+    /// never created.
+    LaunchFailed {
+        thread_id: ThreadId,
+        message: String,
+    },
+}
+
+/// An intent for the backend, produced by [`AppState`] methods.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Command {
+    /// The import wizard's reads and writes (IMP1).
+    Import(import::ImportRequest),
+    SendMessage {
+        thread_id: ThreadId,
+        /// Client-chosen, like T3's `messageId`, so the echo dedupes.
+        message_id: ItemId,
+        text: String,
+        model: ModelSelection,
+        runtime_mode: RuntimeMode,
+        /// Uploaded before the message is sent.
+        attachments: Vec<kiln_client::attachments::OutgoingAttachment>,
+        /// Start a run, queue behind the running one, or steer it.
+        mode: SendMode,
+    },
+    /// Search a workspace for the files `@` offers (`projects.searchEntries`); answered by
+    /// [`Update::EntriesSearched`].
+    SearchEntries {
+        target: ComposerTarget,
+        environment_id: EnvironmentId,
+        cwd: String,
+        query: String,
+    },
+    /// Rewrite a queued message (`queued-run.edit`; its attachments are kept).
+    EditQueuedRun {
+        thread_id: ThreadId,
+        run_id: String,
+        text: String,
+    },
+    /// Drop a queued message (`queued-run.cancel`).
+    CancelQueuedRun {
+        thread_id: ThreadId,
+        run_id: String,
+    },
+    /// Steer a queued message into the running turn (`queued-message.promote-to-steer`).
+    SteerQueuedRun {
+        thread_id: ThreadId,
+        run_id: String,
+    },
+    /// Start a queued message now, while nothing runs (`queued-run.start`).
+    StartQueuedRun {
+        thread_id: ThreadId,
+        run_id: String,
+    },
+    /// Fetch an image a message carries, for its thumbnail; answered by
+    /// [`Update::AttachmentLoaded`].
+    LoadAttachment {
+        thread_id: ThreadId,
+        attachment: MessageAttachment,
+    },
+    Stop {
+        thread_id: ThreadId,
+    },
+    /// Fetch an image a message names by path (`assets.createUrl` with a `media-file`, then the
+    /// GET); answered by [`Update::AttachmentLoaded`] under [`markdown_image_key`].
+    LoadMarkdownImage {
+        thread_id: ThreadId,
+        /// As the message wrote it.
+        source: String,
+    },
+    /// Answers to a pending question, keyed by question id.
+    RespondToQuestion {
+        thread_id: ThreadId,
+        request_id: RequestId,
+        answers: Vec<(String, question::Answer)>,
+    },
+    DismissQuestion {
+        thread_id: ThreadId,
+        request_id: RequestId,
+    },
+    /// Answers a `request_secret` card (`secrets.answerRequest`). The values go to the server
+    /// only; nothing keeps them.
+    AnswerSecret {
+        thread_id: ThreadId,
+        turn_item_id: String,
+        answer: SecretAnswer,
+    },
+    ArchiveThread {
+        thread_id: ThreadId,
+    },
+    UnarchiveThread {
+        thread_id: ThreadId,
+    },
+    /// `thread.visit`: the user opened the thread (or a run finished while they were on it), so
+    /// what finished before `visited_at` is read (clears the *Done* tag).
+    VisitThread {
+        thread_id: ThreadId,
+        visited_at: DateTime<Utc>,
+        /// The user opened the thread, as opposed to new activity on an open one.
+        opened: bool,
+        /// The palette query the thread was picked from (`thread.visit`'s `searchQuery`).
+        search_query: Option<String>,
+    },
+    /// Search every message of the listed environments (`orchestration.searchThreads`); answered
+    /// by one [`Update::ThreadsSearched`] each.
+    SearchThreads {
+        query: String,
+        environment_ids: Vec<EnvironmentId>,
+    },
+    /// `thread.settle` / `thread.unsettle`.
+    SetThreadSettled {
+        thread_id: ThreadId,
+        settled: bool,
+    },
+    /// Permanently delete a thread and its history (`thread.delete`).
+    DeleteThread {
+        thread_id: ThreadId,
+    },
+    /// `thread.pin` / `thread.unpin`.
+    SetThreadPinned {
+        thread_id: ThreadId,
+        pinned: bool,
+    },
+    /// `thread.snooze`: hide the thread until `until`.
+    SnoozeThread {
+        thread_id: ThreadId,
+        until: DateTime<Utc>,
+    },
+    /// `thread.unsnooze`: wake the thread now.
+    WakeThread {
+        thread_id: ThreadId,
+    },
+    /// `thread.mark-unread`: the thread's last run reads as unseen again.
+    MarkThreadUnread {
+        thread_id: ThreadId,
+    },
+    /// `thread.metadata.update` with `regenerateTitle`: the server writes a new title.
+    RegenerateThreadTitle {
+        thread_id: ThreadId,
+    },
+    /// `thread.auto-settle.set`: let the thread settle on its own, or never.
+    SetThreadAutoSettle {
+        thread_id: ThreadId,
+        enabled: bool,
+    },
+    /// `scheduledTasks.upsert`: create or edit a task; `input` is the whole input. Answered by
+    /// [`Update::ScheduledTaskActionDone`].
+    SaveScheduledTask {
+        environment_id: EnvironmentId,
+        input: serde_json::Value,
+    },
+    /// `scheduledTasks.setEnabled`: pause or resume.
+    SetScheduledTaskEnabled {
+        environment_id: EnvironmentId,
+        id: String,
+        enabled: bool,
+    },
+    /// `scheduledTasks.runNow`.
+    RunScheduledTask {
+        environment_id: EnvironmentId,
+        id: String,
+    },
+    /// `scheduledTasks.delete`.
+    DeleteScheduledTask {
+        environment_id: EnvironmentId,
+        id: String,
+    },
+    /// Read a linked issue's state (`issues.detail`); answered by [`Update::IssueLoaded`].
+    LoadIssue {
+        environment_id: EnvironmentId,
+        link: IssueRef,
+    },
+    /// `thread.issue.unlink`: stop showing this issue beside the thread. The issue is untouched.
+    UnlinkIssue {
+        thread_id: ThreadId,
+        link: IssueRef,
+    },
+    /// `thread.pull-request.unlink`: stop tracking this pull request (by its URL) on the thread.
+    UnlinkPullRequest {
+        thread_id: ThreadId,
+        url: String,
+    },
+    RenameThread {
+        thread_id: ThreadId,
+        title: String,
+    },
+    /// `project.update` with a new title.
+    RenameProject {
+        project_id: ProjectId,
+        title: String,
+    },
+    /// `project.update` archiving (or bringing back) a project; threads and files are kept.
+    SetProjectArchived {
+        project_id: ProjectId,
+        archived: bool,
+    },
+    /// `project.delete` with `force`: the project's threads go with it. Files on disk stay.
+    DeleteProject {
+        project_id: ProjectId,
+    },
+    /// `project.update` pinning (or unpinning) a project.
+    SetProjectPinned {
+        project_id: ProjectId,
+        pinned: bool,
+    },
+    /// `project.update` of one project setting.
+    UpdateProject {
+        project_id: ProjectId,
+        change: ProjectChange,
+    },
+    /// Read a thread of a linked environment through `via`, the environment that holds the
+    /// link (`peerLinks.subscribeThread`). `id` is the stand-in thread the read is held under;
+    /// answered by [`Update::LinkedRead`] and the stand-in's transcript. Asking again for a
+    /// read the backend has is harmless.
+    OpenLinkedThread {
+        id: ThreadId,
+        via: EnvironmentId,
+        environment_id: String,
+        thread_id: ThreadId,
+    },
+    /// Ask a linked thread's environment again now (the read failed, or waits to try again).
+    RetryLinkedThread {
+        id: ThreadId,
+    },
+    /// Load the turns before the ones a linked thread shows (`peerLinks.threadHistoryPage`).
+    LoadEarlierLinked {
+        id: ThreadId,
+    },
+    /// Read the archived threads of an environment (`orchestration.getArchivedShellSnapshot`);
+    /// answered by [`Update::ArchivedLoaded`].
+    LoadArchived {
+        environment_id: EnvironmentId,
+    },
+    /// Rename an environment locally (the server's own name is untouched).
+    RenameEnvironment {
+        environment_id: EnvironmentId,
+        label: String,
+    },
+    /// Retry connecting now.
+    ReconnectEnvironment {
+        environment_id: EnvironmentId,
+    },
+    /// Fetch a diff; answered by [`Update::DiffLoaded`].
+    LoadDiff {
+        thread_id: ThreadId,
+        scope: diff::DiffScope,
+        request: diff::DiffRequest,
+    },
+    RespondToApproval {
+        thread_id: ThreadId,
+        request_id: RequestId,
+        decision: ApprovalDecision,
+    },
+    /// `checkpoint.rollback`: rewind the thread to a checkpoint, restoring its files too when
+    /// asked. The later runs leave the transcript once the server has rewound.
+    RevertToTurn {
+        thread_id: ThreadId,
+        checkpoint_id: String,
+        scope_id: String,
+        restore_files: bool,
+    },
+    /// The first send of a new-thread draft (`orchestration.launchThread`): creates the thread
+    /// in the chosen workspace with its first message. A new worktree is prepared by the server.
+    LaunchThread {
+        /// Client-chosen, like T3's `threadId`.
+        thread_id: ThreadId,
+        /// Client-chosen, so the server's echo of the message dedupes.
+        message_id: ItemId,
+        environment_id: EnvironmentId,
+        target: LaunchTarget,
+        text: String,
+        model: ModelSelection,
+        runtime_mode: RuntimeMode,
+        workspace: WorkspacePlan,
+        attachments: Vec<kiln_client::attachments::OutgoingAttachment>,
+    },
+    /// Read a thread folder's git status (`vcs.refreshStatus`); answered by
+    /// [`Update::GitStatusLoaded`].
+    LoadGitStatus {
+        thread_id: ThreadId,
+        environment_id: EnvironmentId,
+        cwd: String,
+    },
+    /// Commit, push and/or open a pull request (`git.runStackedAction`); progress and the end
+    /// come back as [`Update::GitActionProgress`] and [`Update::GitActionFinished`].
+    RunGitAction {
+        thread_id: ThreadId,
+        environment_id: EnvironmentId,
+        cwd: String,
+        project_id: ProjectId,
+        /// Client-chosen, to match progress to the action.
+        action_id: String,
+        action: GitAction,
+        commit_message: Option<String>,
+        /// Check out a new branch named from the commit first.
+        feature_branch: bool,
+        /// Only these files (`None`: all changes).
+        file_paths: Option<Vec<String>>,
+    },
+    /// Fast-forward the branch (`vcs.pull`); ends as an [`Update::GitActionFinished`].
+    PullGitBranch {
+        thread_id: ThreadId,
+        environment_id: EnvironmentId,
+        cwd: String,
+        action_id: String,
+    },
+    /// `thread.metadata.update` with a new branch: the thread follows the branch an action made.
+    SetThreadBranch {
+        thread_id: ThreadId,
+        branch: String,
+        /// The branch the thread has now, so a thread that moved meanwhile is left alone.
+        expected: Option<String>,
+    },
+    /// List a project's git refs (`vcs.listRefs`); answered by [`Update::RefsLoaded`].
+    LoadRefs {
+        environment_id: EnvironmentId,
+        cwd: String,
+        /// Only refs matching this (empty: all of them).
+        query: String,
+        /// Where the page starts (`0` for the first).
+        cursor: u64,
+    },
+    /// List one folder of a workspace (`projects.listEntries`); answered by
+    /// [`Update::DirectoryListed`].
+    ListDirectory {
+        environment_id: EnvironmentId,
+        cwd: String,
+        /// Relative to `cwd`; empty for the top level.
+        directory: String,
+    },
+    /// Read a workspace file (`projects.readFile`); answered by [`Update::FileRead`].
+    ReadFile {
+        environment_id: EnvironmentId,
+        cwd: String,
+        path: String,
+    },
+    /// Fetch an image of a thread's workspace through a signed asset URL (`assets.createUrl`
+    /// with a `workspace-file`, then the GET), as T3's file viewer does; answered by
+    /// [`Update::FileRead`] like [`Command::ReadFile`].
+    ReadImage {
+        environment_id: EnvironmentId,
+        /// The folder the thread's files are in, which names the tab the answer is for.
+        cwd: String,
+        thread_id: ThreadId,
+        /// Relative to the thread's folder.
+        path: String,
+    },
+    /// Register a folder on an environment's machine as a project (`projects.mutate`
+    /// `project.create`). The project shows up as an [`Update::ProjectUpserted`].
+    CreateProject {
+        environment_id: EnvironmentId,
+        /// Client-chosen, like T3's `newProjectId()`.
+        project_id: ProjectId,
+        title: String,
+        workspace_root: String,
+    },
+    /// List the folders matching `partial_path` on an environment's machine
+    /// (`filesystem.browse`); answered by [`Update::DirectoryBrowsed`].
+    BrowseDirectory {
+        environment_id: EnvironmentId,
+        partial_path: String,
+    },
+    /// Pair with a server: `target` is a pairing link, or a host when `code` is given.
+    AddEnvironment {
+        target: String,
+        code: Option<String>,
+    },
+    RemoveEnvironment {
+        environment_id: EnvironmentId,
+    },
+    /// Look at the network addresses again (answered by [`Update::NetworkAccessChanged`]).
+    RefreshNetworkAccess,
+    /// Let devices on the network connect to this computer's server (or only this computer).
+    /// Restarts the server; failures come back as [`Update::ActionFailed`].
+    SetRemoteAccess {
+        enabled: bool,
+    },
+    /// Make a one-time pairing link for `base_url` (one of the server's addresses); answered by
+    /// [`Update::PairingLinkCreated`].
+    CreatePairingLink {
+        base_url: String,
+    },
+    /// End a paired device's session.
+    RevokeDevice {
+        session_id: String,
+    },
+    /// Cancel a pairing code that has not been used.
+    RevokePairingLink {
+        id: String,
+    },
+    /// End every paired device's session but this app's own.
+    RevokeOtherDevices,
+    /// Ask the server for its links; answered by [`Update::LinksLoaded`].
+    RefreshLinks,
+    /// Link another environment to this computer's server: `target` is a link URL (with the
+    /// code in it), or a host when `code` is given. Answered by
+    /// [`Update::LinkEnvironmentFinished`].
+    LinkEnvironment {
+        target: String,
+        code: Option<String>,
+        access: LinkAccess,
+    },
+    /// Forget a link (and end its session there).
+    UnlinkEnvironment {
+        linked_environment_id: String,
+    },
+}
+
+/// One edit of a project's settings.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ProjectChange {
+    DefaultModel(Option<ModelSelection>),
+    DefaultThreadEnvMode(Option<DefaultWorkspace>),
+    AutoPull(bool),
+    /// The whole list of scripts.
+    Scripts(Vec<ProjectScript>),
+}
+
+/// What [`AppState::apply`] changed that a view may need to react to.
+#[derive(Debug, Default)]
+pub struct ApplyOutcome {
+    pub transcript_changes: Vec<(ThreadId, TranscriptChange)>,
+    /// Set by [`Update::AddEnvironmentFinished`]: `Err` carries the message to show.
+    pub add_environment: Option<Result<(), String>>,
+    /// Set by [`Update::LinkEnvironmentFinished`]: `Err` carries the message to show.
+    pub link_environment: Option<Result<(), String>>,
+    /// Threads whose turn count changed (an open diff should refresh).
+    pub turns_changed: Vec<ThreadId>,
+    /// The project a [`Command::CreateProject`] made has arrived: open it.
+    pub added_project: Option<ProjectId>,
+    /// Set by [`Update::ProjectCreateFailed`]: the message to show.
+    pub add_project_error: Option<String>,
+    /// Set by [`Update::ActionFailed`]: the message to show.
+    pub action_error: Option<String>,
+    /// Set by [`Update::DirectoryBrowsed`]: what was asked, and what came back.
+    pub directory_listing: Option<(EnvironmentId, String, Result<DirectoryListing, String>)>,
+    /// The thread a new-thread draft launched has arrived and is now the open thread.
+    pub launched: Option<ThreadId>,
+    /// Threads whose git status is out of date (an action just ran): read it again.
+    pub git_refresh: Vec<ThreadId>,
+    /// A git action checked out a new branch for this thread.
+    pub git_branch_created: Option<(ThreadId, String)>,
+    /// A scheduled-task request finished: the page closes its form or shows the failure.
+    pub scheduled_action: Option<(TaskAction, Result<(), String>)>,
+}
+
+/// Where a terminal for a thread can run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TerminalTarget {
+    /// On this machine, in `cwd`.
+    Local { cwd: String },
+    /// On the thread's remote environment's server, over the terminal RPCs.
+    Remote {
+        environment_id: EnvironmentId,
+        cwd: String,
+    },
+    /// The thread is unknown.
+    Unsupported,
+}
+
+/// The composer's primary button.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComposerAction {
+    Send { enabled: bool },
+    Stop,
+}
+
+#[derive(Default)]
+pub struct AppState {
+    thread_search: search::ThreadSearch,
+    /// The message a search hit opened, until the user dismisses it.
+    find_target: Option<search::FindTarget>,
+    /// The search a thread was just opened from: sent with its `thread.visit`.
+    pending_pick: Option<(ThreadId, String)>,
+    environments: Vec<Environment>,
+    projects: Vec<Project>,
+    threads: HashMap<ThreadId, ThreadShell>,
+    transcripts: HashMap<ThreadId, Transcript>,
+    /// The subagent rows each thread's projection lists (see [`tasks`]).
+    tasks: HashMap<ThreadId, Vec<Task>>,
+    /// Threads of linked environments read through another (see [`linked`]).
+    linked: linked::LinkedThreads,
+    /// The task each thread's Tasks view has open in its detail pane.
+    task_details: HashMap<ThreadId, String>,
+    /// Each thread's context-window fill, from its projection (see [`usage`]).
+    contexts: HashMap<ThreadId, usage::ContextWindow>,
+    /// The thread whose limits strip is open above the composer (`/usage-limits`).
+    usage_strip: Option<ThreadId>,
+    selected: Option<ThreadId>,
+    /// Groups of the thread list the user closed.
+    collapsed: HashSet<GroupKey>,
+    show_archived: bool,
+    list_mode: SidebarListMode,
+    /// The Working and Settled shelves, closed unless the user opens them.
+    working_expanded: bool,
+    snoozed_expanded: bool,
+    settled_expanded: bool,
+    /// Threads that just stopped working and are held in Working for a moment.
+    working_holds: HashMap<ThreadId, sidebar::WorkingHold>,
+    /// Which thread actions ask first.
+    confirmations: Confirmations,
+    /// Which alerts are watched for and how they are shown (see [`notifications`]).
+    notification_settings: notifications::NotificationSettings,
+    watcher: notifications::Watcher,
+    toasts: notifications::Toasts,
+    /// The thread whose opening the server has been told about.
+    visit_opened: Option<ThreadId>,
+    expanded_items: HashSet<ItemId>,
+    drafts: HashMap<ThreadId, String>,
+    /// The files waiting in each thread's composer.
+    composer_attachments: HashMap<ThreadId, ComposerAttachments>,
+    /// What Enter does while the agent runs.
+    follow_up: FollowUp,
+    /// The messages waiting behind each thread's running agent.
+    queues: HashMap<ThreadId, ThreadQueue>,
+    /// The queued message each thread's composer is editing.
+    editing_queued: HashMap<ThreadId, EditingQueued>,
+    /// The open `@` / `/` suggestion popup.
+    menu: Option<ComposerMenu>,
+    /// The composer's text field must be set to this draft (a queued edit ended on its own).
+    composer_reset: Option<String>,
+    /// Thumbnails of the images messages carry, by attachment id.
+    previews: HashMap<String, Preview>,
+    /// What each linked issue looked like when last read.
+    issue_states: issues::IssueStates,
+    /// Fetches the model wants made; the view hands them to the backend.
+    pending_loads: Vec<Command>,
+    composer_overrides: HashMap<ThreadId, (ModelSelection, RuntimeMode)>,
+    /// Threads with a send in flight that the backend hasn't reported on yet.
+    pending_send: HashSet<ThreadId>,
+    /// Draft typed with no thread selected.
+    orphan_draft: String,
+    empty_transcript: Transcript,
+    catalogs: HashMap<EnvironmentId, Catalog>,
+    diffs: diff::DiffPanelState,
+    /// Where each thread can be rewound to, and which turns have diffs.
+    checkpoints: HashMap<ThreadId, ThreadCheckpoints>,
+    /// The "Edit from here?" question being asked.
+    pending_revert: Option<PendingRevert>,
+    /// The sidebar's file tree and each thread's open file tabs.
+    files: FilesState,
+    question_drafts: HashMap<RequestId, HashMap<String, question::DraftAnswer>>,
+    /// The last model picked in each project: what its next new thread starts with.
+    last_model: HashMap<ProjectId, ModelSelection>,
+    /// The user's default model (settings), used when a project has no last pick.
+    default_model: Option<ModelSelection>,
+    /// The machines this computer's server is linked to, in the order it lists them.
+    linked_environments: Vec<LinkedEnvironment>,
+    network: Option<NetworkAccess>,
+    scheduled: ScheduledTasks,
+    created_pairing: Option<Result<CreatedPairing, String>>,
+    /// Threads the user confirmed deleting, until the server reports them gone.
+    deleting: HashSet<ThreadId>,
+    /// A project we asked the server to create and will open once it shows up.
+    pending_project: Option<ProjectId>,
+    /// The new-thread page, while it is up (no thread is selected then).
+    new_draft: Option<NewThreadDraft>,
+    /// What each environment's archived threads look like (the archived browser).
+    archived: HashMap<EnvironmentId, ArchivedView>,
+    /// Unsent drafts set aside while the user looks elsewhere, by repository (or project).
+    stashed_drafts: HashMap<String, NewThreadDraft>,
+    /// The workspace last picked for each repository (or project): where its next draft starts.
+    last_workspace: HashMap<String, WorkspaceMode>,
+    /// The base branch last picked for each repository (or project).
+    last_base_branch: HashMap<String, String>,
+    /// Each thread folder's git status and the action running in it.
+    git: HashMap<ThreadId, ThreadGit>,
+}
+
+fn fallback_catalog() -> &'static Catalog {
+    static FALLBACK: std::sync::OnceLock<Catalog> = std::sync::OnceLock::new();
+    FALLBACK.get_or_init(Catalog::fallback)
+}
+
+impl AppState {
+    // ---- backend updates ----------------------------------------------------
+
+    pub fn apply(&mut self, update: Update) -> ApplyOutcome {
+        let mut out = ApplyOutcome::default();
+        match update {
+            Update::Snapshot(snapshot) => {
+                self.environments = snapshot.environments;
+                self.projects = snapshot.projects;
+                // The reads of linked threads are this client's own, not the backend's.
+                let stand_ins: Vec<ThreadShell> = self
+                    .linked
+                    .ids()
+                    .filter_map(|id| self.threads.get(id).cloned())
+                    .collect();
+                self.threads = snapshot
+                    .threads
+                    .into_iter()
+                    .chain(stand_ins)
+                    .map(|t| (t.id.clone(), t))
+                    .collect();
+                for (id, items) in &snapshot.transcripts {
+                    for item in items {
+                        self.want_previews(id, &item.kind);
+                    }
+                }
+                self.transcripts = snapshot
+                    .transcripts
+                    .into_iter()
+                    .map(|(id, items)| (id, Transcript::new(items)))
+                    .collect();
+                self.catalogs = snapshot.catalogs.into_iter().collect();
+                self.checkpoints = snapshot.checkpoints.into_iter().collect();
+                let threads = &self.threads;
+                self.tasks.retain(|id, _| threads.contains_key(id));
+                self.pending_send.clear();
+                self.drop_orphaned_draft();
+                out.added_project = self.take_pending_project_if_present();
+                if self
+                    .selected
+                    .as_ref()
+                    .is_some_and(|id| !self.threads.contains_key(id))
+                {
+                    self.selected = None;
+                }
+                for id in self.threads.keys() {
+                    out.transcript_changes
+                        .push((id.clone(), TranscriptChange::Reset));
+                }
+                let with_issues: Vec<ThreadId> = self
+                    .threads
+                    .values()
+                    .filter(|t| !t.issues.is_empty())
+                    .map(|t| t.id.clone())
+                    .collect();
+                for id in with_issues {
+                    self.want_issues(&id);
+                }
+            }
+            Update::EnvironmentUpserted(env) => {
+                match self.environments.iter_mut().find(|e| e.id == env.id) {
+                    Some(existing) => *existing = env,
+                    None => self.environments.push(env),
+                }
+            }
+            Update::EnvironmentRemoved(id) => {
+                self.forget_linked_via(&id);
+                self.environments.retain(|e| e.id != id);
+                self.catalogs.remove(&id);
+                self.scheduled.forget(&id);
+                let gone: Vec<ProjectId> = self
+                    .projects
+                    .iter()
+                    .filter(|p| p.environment_id == id)
+                    .map(|p| p.id.clone())
+                    .collect();
+                for project in gone {
+                    self.remove_project(&project);
+                }
+                self.drop_orphaned_draft();
+            }
+            Update::ProjectUpserted(project) => {
+                match self.projects.iter_mut().find(|p| p.id == project.id) {
+                    Some(existing) => *existing = project,
+                    None => self.projects.push(project),
+                }
+                out.added_project = self.take_pending_project_if_present();
+            }
+            Update::ProjectCreateFailed {
+                project_id,
+                message,
+            } => {
+                // A refusal for a project we are no longer waiting on (cancelled, replaced) is stale.
+                if self.pending_project.as_ref() == Some(&project_id) {
+                    self.pending_project = None;
+                    out.add_project_error = Some(message);
+                }
+            }
+            Update::EntriesSearched { .. } => self.apply_entries(update),
+            Update::ThreadsSearched {
+                query,
+                environment_id,
+                result,
+            } => self.apply_thread_search(query, environment_id, result),
+            Update::QueueLoaded { thread_id, queue } => self.set_queue(thread_id, queue),
+            Update::LinkedRead { thread_id, read } => self.set_linked_read(&thread_id, read),
+            Update::ActionFailed { message } => {
+                // A refused delete leaves its thread where it was.
+                self.deleting.clear();
+                out.action_error = Some(message);
+            }
+            Update::DirectoryBrowsed {
+                environment_id,
+                partial_path,
+                result,
+            } => out.directory_listing = Some((environment_id, partial_path, result)),
+            Update::ProjectRemoved(id) => {
+                self.remove_project(&id);
+                self.drop_orphaned_draft();
+            }
+            Update::ThreadUpserted(shell) => {
+                self.pending_send.remove(&shell.id);
+                out.launched = self.finish_launch(&shell);
+                let id = shell.id.clone();
+                self.threads.insert(id.clone(), shell);
+                self.want_issues(&id);
+            }
+            Update::ScheduledTasksChanged {
+                environment_id,
+                tasks,
+            } => self.scheduled.set(environment_id, tasks),
+            Update::ScheduledTaskActionDone { action, result } => {
+                out.scheduled_action = Some((action, result));
+            }
+            Update::IssueLoaded { id, result } => {
+                self.issue_states
+                    .finish(&id, result, std::time::Instant::now());
+            }
+            Update::RefsLoaded {
+                environment_id,
+                cwd,
+                query,
+                cursor,
+                result,
+            } => self.apply_refs(&environment_id, &cwd, &query, cursor, result),
+            Update::GitStatusLoaded { thread_id, result } => {
+                // A folder that cannot be read keeps what it showed: the next read may work.
+                if let Ok(status) = result {
+                    self.git.entry(thread_id).or_default().status = Some(status);
+                }
+            }
+            Update::GitActionProgress {
+                thread_id,
+                action_id,
+                label,
+                output,
+            } => {
+                if let Some(running) = self
+                    .git
+                    .get_mut(&thread_id)
+                    .and_then(|g| g.running.as_mut())
+                    .filter(|r| r.action_id == action_id)
+                {
+                    running.label = label.unwrap_or_else(|| running.label.clone());
+                    if output.is_some() {
+                        running.output = output;
+                    }
+                }
+            }
+            Update::GitActionFinished {
+                thread_id,
+                action_id,
+                result,
+            } => self.finish_git_action(thread_id, &action_id, result, &mut out),
+            Update::LaunchFailed { thread_id, message } => self.fail_launch(&thread_id, message),
+            Update::ArchivedLoaded {
+                environment_id,
+                result,
+            } => self.finish_archived_load(environment_id, result),
+            Update::ThreadRemoved(id) => {
+                // A server drops an archived thread from its live shell stream; a thread archived
+                // here stays (as archived) unless it is being deleted.
+                let deleting = self.deleting.remove(&id);
+                if deleting || !self.threads.get(&id).is_some_and(|t| t.archived) {
+                    self.remove_thread(&id);
+                }
+            }
+            Update::TranscriptLoaded { thread_id, items } => {
+                for item in &items {
+                    self.want_previews(&thread_id, &item.kind);
+                }
+                self.transcripts
+                    .insert(thread_id.clone(), Transcript::new(items));
+                self.sync_pending_approval(&thread_id);
+                out.transcript_changes
+                    .push((thread_id, TranscriptChange::Reset));
+            }
+            Update::ItemUpserted { thread_id, item } => {
+                let transcript = self.transcripts.entry(thread_id.clone()).or_default();
+                let change = transcript.upsert(item);
+                // After the upsert: it keeps the bytes a message sent from here already has.
+                let (TranscriptChange::Inserted(ix) | TranscriptChange::Updated(ix)) = change
+                else {
+                    unreachable!("an upsert inserts or updates")
+                };
+                let kind = transcript.items()[ix].kind.clone();
+                self.want_previews(&thread_id, &kind);
+                self.sync_pending_approval(&thread_id);
+                out.transcript_changes.push((thread_id, change));
+            }
+            Update::TasksLoaded { thread_id, tasks } => self.set_tasks(thread_id, tasks),
+            Update::ContextLoaded { thread_id, context } => self.set_context(thread_id, context),
+            Update::AttachmentLoaded {
+                attachment_id,
+                result,
+            } => {
+                self.previews.insert(
+                    attachment_id,
+                    match result {
+                        Ok(bytes) => Preview::Ready(bytes),
+                        Err(error) => Preview::Failed(error),
+                    },
+                );
+            }
+            Update::ProvidersUpdated {
+                environment_id,
+                catalog,
+            } => {
+                self.catalogs.insert(environment_id, catalog);
+            }
+            Update::Checkpoints {
+                thread_id,
+                checkpoints,
+            } => {
+                if self.diffs.set_turns(&thread_id, checkpoints.turns.clone()) {
+                    out.turns_changed.push(thread_id.clone());
+                }
+                self.checkpoints.insert(thread_id, checkpoints);
+            }
+            Update::DiffLoaded {
+                thread_id,
+                scope,
+                result,
+            } => self.diffs.finish(&thread_id, scope, result),
+            Update::DirectoryListed {
+                environment_id,
+                cwd,
+                directory,
+                result,
+            } => self.files.apply_listing(
+                &WorkspaceRoot {
+                    environment_id,
+                    cwd,
+                },
+                &directory,
+                result,
+            ),
+            Update::FileRead {
+                environment_id,
+                cwd,
+                path,
+                result,
+            } => self.files.apply_read(
+                &FileRef {
+                    root: WorkspaceRoot {
+                        environment_id,
+                        cwd,
+                    },
+                    path,
+                },
+                result,
+            ),
+            // The wizard (in the view) takes these; nothing here changes.
+            Update::Import(_) => {}
+            Update::AddEnvironmentFinished { error } => {
+                out.add_environment = Some(error.map_or(Ok(()), Err));
+            }
+            Update::LinksLoaded(links) => self.linked_environments = links,
+            Update::NetworkAccessChanged(network) => self.network = Some(*network),
+            Update::PairingLinkCreated(result) => self.created_pairing = Some(result),
+            Update::LinkEnvironmentFinished { error } => {
+                out.link_environment = Some(error.map_or(Ok(()), Err));
+            }
+            Update::AssistantDelta {
+                thread_id,
+                item_id,
+                delta,
+            } => {
+                if let Some(change) = self
+                    .transcripts
+                    .get_mut(&thread_id)
+                    .and_then(|t| t.append_assistant_delta(&item_id, &delta))
+                {
+                    out.transcript_changes.push((thread_id, change));
+                }
+            }
+        }
+        out
+    }
+
+    fn remove_project(&mut self, id: &ProjectId) {
+        self.projects.retain(|p| &p.id != id);
+        let gone: Vec<ThreadId> = self
+            .threads
+            .values()
+            .filter(|t| &t.project_id == id)
+            .map(|t| t.id.clone())
+            .collect();
+        for thread in gone {
+            self.remove_thread(&thread);
+        }
+    }
+
+    fn remove_thread(&mut self, id: &ThreadId) {
+        self.linked.remove(id);
+        self.task_details.remove(id);
+        self.threads.remove(id);
+        self.diffs.forget(id);
+        self.checkpoints.remove(id);
+        self.files.forget_thread(id);
+        self.transcripts.remove(id);
+        self.tasks.remove(id);
+        self.drafts.remove(id);
+        self.composer_overrides.remove(id);
+        self.pending_send.remove(id);
+        self.queues.remove(id);
+        self.editing_queued.remove(id);
+        if self.selected.as_ref() == Some(id) {
+            self.selected = None;
+        }
+    }
+
+    fn sync_pending_approval(&mut self, thread_id: &ThreadId) {
+        let pending = self
+            .transcripts
+            .get(thread_id)
+            .is_some_and(Transcript::has_pending_approval);
+        if let Some(shell) = self.threads.get_mut(thread_id) {
+            shell.has_pending_approval = pending;
+        }
+    }
+
+    // ---- reads ----------------------------------------------------------------
+
+    pub fn environments(&self) -> &[Environment] {
+        &self.environments
+    }
+
+    /// The machines this computer's server is linked to (Settings → Linked environments).
+    pub fn linked_environments(&self) -> &[LinkedEnvironment] {
+        &self.linked_environments
+    }
+
+    /// This computer's server as Settings shows it; `None` until known, or when the app has no
+    /// server of its own (demo, remote-only).
+    /// Every environment's scheduled tasks.
+    pub fn scheduled_tasks(&self) -> &ScheduledTasks {
+        &self.scheduled
+    }
+
+    /// The projects a scheduled task can run in on `environment`: not archived, pinned first.
+    pub fn task_projects(&self, environment: &EnvironmentId) -> Vec<&Project> {
+        let mut projects: Vec<&Project> = self
+            .projects
+            .iter()
+            .filter(|p| &p.environment_id == environment && !p.archived)
+            .collect();
+        projects.sort_by(|a, b| {
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        projects
+    }
+
+    /// The catalog a task on `environment` picks its model from.
+    pub fn catalog_for(&self, environment: &EnvironmentId) -> &Catalog {
+        self.catalog_of_environment(environment)
+    }
+
+    pub fn network_access(&self) -> Option<&NetworkAccess> {
+        self.network.as_ref()
+    }
+
+    /// The pairing link made last (or why it failed), until [`AppState::clear_created_pairing`].
+    pub fn created_pairing(&self) -> Option<&Result<CreatedPairing, String>> {
+        self.created_pairing.as_ref()
+    }
+
+    pub fn clear_created_pairing(&mut self) {
+        self.created_pairing = None;
+    }
+
+    // ---- linked environments ----------------------------------------------------
+
+    /// The command that links the machine `target` names, or `None` while nothing is typed.
+    /// A link URL carries its code; a bare host needs `code`.
+    pub fn link_environment(
+        &self,
+        target: &str,
+        code: &str,
+        access: LinkAccess,
+    ) -> Option<Command> {
+        let (target, code) = (target.trim(), code.trim());
+        (!target.is_empty()).then(|| Command::LinkEnvironment {
+            target: target.to_owned(),
+            code: (!code.is_empty()).then(|| code.to_owned()),
+            access,
+        })
+    }
+
+    /// Forgets a link: gone from the list at once, and the command ends it on the server.
+    pub fn unlink_environment(&mut self, linked_environment_id: &str) -> Command {
+        self.linked_environments
+            .retain(|link| link.environment_id != linked_environment_id);
+        Command::UnlinkEnvironment {
+            linked_environment_id: linked_environment_id.to_owned(),
+        }
+    }
+
+    pub fn has_projects(&self) -> bool {
+        !self.projects.is_empty()
+    }
+
+    pub fn thread(&self, id: &ThreadId) -> Option<&ThreadShell> {
+        self.threads.get(id)
+    }
+
+    pub fn project(&self, id: &ProjectId) -> Option<&Project> {
+        self.projects.iter().find(|p| &p.id == id)
+    }
+
+    pub fn selected(&self) -> Option<&ThreadId> {
+        self.selected.as_ref()
+    }
+
+    pub fn selected_thread(&self) -> Option<&ThreadShell> {
+        self.selected.as_ref().and_then(|id| self.threads.get(id))
+    }
+
+    pub fn transcript(&self, id: &ThreadId) -> &Transcript {
+        self.transcripts.get(id).unwrap_or(&self.empty_transcript)
+    }
+
+    pub fn show_archived(&self) -> bool {
+        self.show_archived
+    }
+
+    pub fn is_expanded(&self, id: &ItemId) -> bool {
+        self.expanded_items.contains(id)
+    }
+
+    /// The derived status, with the loaded transcript (which sees local
+    /// approval responses first) taking precedence over the shell's flag and
+    /// an in-flight send counting as running.
+    pub fn thread_status(&self, id: &ThreadId) -> Option<ThreadStatus> {
+        let shell = self.threads.get(id)?;
+        let pending_approval = match self.transcripts.get(id) {
+            Some(t) => t.has_pending_approval(),
+            None => shell.has_pending_approval,
+        };
+        if pending_approval {
+            return Some(ThreadStatus::Waiting);
+        }
+        if self.pending_send.contains(id) {
+            return Some(ThreadStatus::Running);
+        }
+        let status = ThreadShell {
+            has_pending_approval: false,
+            ..shell.clone()
+        }
+        .status();
+        Some(status)
+    }
+
+    /// Where a terminal for `id` runs: the thread's worktree, else its project's workspace
+    /// root. In this machine's environment that is a local PTY; in any other, the server's.
+    pub fn terminal_target(&self, id: &ThreadId) -> TerminalTarget {
+        let Some(thread) = self.threads.get(id) else {
+            return TerminalTarget::Unsupported;
+        };
+        let Some(project) = self.project(&thread.project_id) else {
+            return TerminalTarget::Unsupported;
+        };
+        let local = self
+            .environments
+            .iter()
+            .any(|e| e.id == project.environment_id && e.kind == EnvironmentKind::Local);
+        let cwd = thread
+            .worktree_path
+            .clone()
+            .unwrap_or_else(|| project.workspace_root.clone());
+        if local {
+            TerminalTarget::Local { cwd }
+        } else {
+            TerminalTarget::Remote {
+                environment_id: project.environment_id.clone(),
+                cwd,
+            }
+        }
+    }
+
+    // ---- sidebar intents -----------------------------------------------------------
+
+    pub fn select(&mut self, id: &ThreadId) {
+        if self.threads.contains_key(id) {
+            self.selected = Some(id.clone());
+            self.menu = None;
+            self.stash_draft();
+            // Opening a thread reads its issues again once the last read is stale.
+            self.want_issues(id);
+        }
+    }
+
+    pub fn select_next(&mut self) {
+        self.select_offset(1);
+    }
+
+    pub fn select_previous(&mut self) {
+        self.select_offset(-1);
+    }
+
+    fn select_offset(&mut self, delta: isize) {
+        let order = self.navigation_order();
+        if order.is_empty() {
+            return;
+        }
+        // Inside a task, the list's place is the thread that started it.
+        let current = self
+            .selected
+            .as_ref()
+            .map(|id| self.listed_ancestor(id))
+            .and_then(|id| order.iter().position(|o| *o == id));
+        let ix = match current {
+            Some(ix) => ix.saturating_add_signed(delta).min(order.len() - 1),
+            None if delta > 0 => 0,
+            None => order.len() - 1,
+        };
+        self.selected = Some(order[ix].clone());
+        self.stash_draft();
+    }
+
+    pub fn toggle_show_archived(&mut self) {
+        self.show_archived = !self.show_archived;
+    }
+
+    pub fn toggle_item_expanded(&mut self, id: &ItemId) {
+        if !self.expanded_items.remove(id) {
+            self.expanded_items.insert(id.clone());
+        }
+    }
+
+    // ---- composer ------------------------------------------------------------------
+
+    pub fn draft(&self) -> &str {
+        if let Some(draft) = &self.new_draft {
+            return &draft.text;
+        }
+        match &self.selected {
+            Some(id) => self.drafts.get(id).map_or("", String::as_str),
+            None => &self.orphan_draft,
+        }
+    }
+
+    pub fn set_draft(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        if let Some(draft) = &mut self.new_draft {
+            draft.text = text;
+            return;
+        }
+        match &self.selected {
+            Some(id) => {
+                self.drafts.insert(id.clone(), text);
+            }
+            None => self.orphan_draft = text,
+        }
+    }
+
+    // ---- composer attachments (see `attachments`) ---------------------------------------
+
+    /// The files waiting in the open composer (a thread's, or the new-thread page's).
+    pub fn composer_attachments(&self) -> &[ComposerAttachment] {
+        if let Some(draft) = &self.new_draft {
+            return draft.attachments.items();
+        }
+        self.selected
+            .as_ref()
+            .and_then(|id| self.composer_attachments.get(id))
+            .map_or(&[], ComposerAttachments::items)
+    }
+
+    /// The composer that is open now.
+    pub fn composer_target(&self) -> ComposerTarget {
+        if self.new_draft.is_some() {
+            ComposerTarget::Draft
+        } else {
+            self.selected
+                .clone()
+                .map_or(ComposerTarget::Nothing, ComposerTarget::Thread)
+        }
+    }
+
+    fn attachments_of(&mut self, target: &ComposerTarget) -> Option<&mut ComposerAttachments> {
+        match target {
+            ComposerTarget::Draft => self.new_draft.as_mut().map(|d| &mut d.attachments),
+            ComposerTarget::Thread(id) if self.threads.contains_key(id) => {
+                Some(self.composer_attachments.entry(id.clone()).or_default())
+            }
+            _ => None,
+        }
+    }
+
+    /// Adds a pasted, dropped or picked file to the open composer; `Err` says why it cannot be
+    /// sent.
+    pub fn add_composer_attachment(
+        &mut self,
+        name: &str,
+        mime_type: &str,
+        bytes: std::sync::Arc<[u8]>,
+    ) -> Result<(), String> {
+        let target = self.composer_target();
+        self.add_composer_attachment_to(&target, name, mime_type, bytes)
+    }
+
+    /// Adds a file to the composer it was meant for, which may no longer be the open one. `Err`
+    /// also when that composer is gone (its thread deleted, its draft closed).
+    pub fn add_composer_attachment_to(
+        &mut self,
+        target: &ComposerTarget,
+        name: &str,
+        mime_type: &str,
+        bytes: std::sync::Arc<[u8]>,
+    ) -> Result<(), String> {
+        let attachments = self
+            .attachments_of(target)
+            .ok_or_else(|| format!("'{name}' was not attached: that message is no longer open."))?;
+        attachments.add(name, mime_type, bytes).map(|_| ())
+    }
+
+    pub fn remove_composer_attachment(&mut self, id: u64) {
+        let target = self.composer_target();
+        if let Some(attachments) = self.attachments_of(&target) {
+            attachments.remove(id);
+        }
+    }
+
+    /// The bytes to draw an attachment's thumbnail from, if this computer has them.
+    pub fn attachment_preview(
+        &self,
+        attachment: &MessageAttachment,
+    ) -> Option<std::sync::Arc<[u8]>> {
+        attachment
+            .local
+            .clone()
+            .or_else(|| match self.previews.get(&attachment.id) {
+                Some(Preview::Ready(bytes)) => Some(bytes.clone()),
+                _ => None,
+            })
+    }
+
+    /// Whether fetching an attachment's bytes failed (the thumbnail shows a placeholder).
+    pub fn attachment_failed(&self, attachment: &MessageAttachment) -> bool {
+        matches!(self.previews.get(&attachment.id), Some(Preview::Failed(_)))
+    }
+
+    /// The fetches the model wants made: thumbnails messages need that are not here yet (each
+    /// asked for once), and linked issues not read lately.
+    pub fn take_attachment_loads(&mut self) -> Vec<Command> {
+        std::mem::take(&mut self.pending_loads)
+    }
+
+    /// Asks for the state of each issue the thread links that has not been read lately (or ever).
+    fn want_issues(&mut self, thread_id: &ThreadId) {
+        let Some(thread) = self.threads.get(thread_id) else {
+            return;
+        };
+        if thread.issues.is_empty() {
+            return;
+        }
+        let Some(environment_id) = self
+            .project(&thread.project_id)
+            .map(|project| project.environment_id.clone())
+        else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        for link in thread.issues.links.clone() {
+            if self.issue_states.want(&link, now) {
+                self.pending_loads.push(Command::LoadIssue {
+                    environment_id: environment_id.clone(),
+                    link,
+                });
+            }
+        }
+    }
+
+    /// What the last read of a linked issue found.
+    pub fn issue_status(&self, link: &IssueRef) -> Option<&IssueStatus> {
+        self.issue_states.status(link)
+    }
+
+    /// What a thread's issues look like together (the sidebar badge's colour), once read.
+    pub fn thread_issue_status(&self, thread: &ThreadShell) -> Option<&IssueStatus> {
+        let statuses: Vec<Option<&IssueStatus>> = thread
+            .issues
+            .links
+            .iter()
+            .map(|link| self.issue_states.status(link))
+            .collect();
+        issues::aggregate(&statuses)
+    }
+
+    /// Stops showing one of the thread's linked issues.
+    pub fn unlink_issue(&self, id: &ThreadId, issue_id: &str) -> Option<Command> {
+        let thread = self.threads.get(id).filter(|t| !t.archived)?;
+        thread
+            .issues
+            .links
+            .iter()
+            .find(|link| link.id == issue_id)
+            .map(|link| Command::UnlinkIssue {
+                thread_id: id.clone(),
+                link: link.clone(),
+            })
+    }
+
+    /// The bytes of an image a message of `thread_id` names by path, once fetched.
+    pub fn markdown_image(
+        &self,
+        thread_id: &ThreadId,
+        source: &str,
+    ) -> Option<std::sync::Arc<[u8]>> {
+        match self.previews.get(&markdown_image_key(thread_id, source)) {
+            Some(Preview::Ready(bytes)) => Some(bytes.clone()),
+            _ => None,
+        }
+    }
+
+    fn want_previews(&mut self, thread_id: &ThreadId, kind: &ItemKind) {
+        if let ItemKind::AssistantMessage {
+            markdown,
+            streaming: false,
+        } = kind
+        {
+            for source in markdown_images::local_image_sources(markdown) {
+                let key = markdown_image_key(thread_id, &source);
+                if image_mime(&markdown_images::media_path(&source)).is_none()
+                    || self.previews.contains_key(&key)
+                {
+                    continue;
+                }
+                self.previews.insert(key, Preview::Loading);
+                self.pending_loads.push(Command::LoadMarkdownImage {
+                    thread_id: thread_id.clone(),
+                    source,
+                });
+            }
+            return;
+        }
+        let ItemKind::UserMessage { attachments, .. } = kind else {
+            return;
+        };
+        for attachment in attachments.iter().filter(|a| a.needs_fetch()) {
+            if self.previews.contains_key(&attachment.id) {
+                continue;
+            }
+            self.previews
+                .insert(attachment.id.clone(), Preview::Loading);
+            self.pending_loads.push(Command::LoadAttachment {
+                thread_id: thread_id.clone(),
+                attachment: attachment.clone(),
+            });
+        }
+    }
+
+    fn composer_selection(&self, id: &ThreadId) -> Option<(ModelSelection, RuntimeMode)> {
+        self.composer_overrides.get(id).cloned().or_else(|| {
+            self.threads
+                .get(id)
+                .map(|t| (t.model.clone(), t.runtime_mode))
+        })
+    }
+
+    pub fn composer_model(&self) -> Option<ModelSelection> {
+        if let Some(draft) = &self.new_draft {
+            return Some(draft.model.clone());
+        }
+        self.selected
+            .as_ref()
+            .and_then(|id| self.composer_selection(id))
+            .map(|(m, _)| m)
+    }
+
+    pub fn composer_runtime_mode(&self) -> Option<RuntimeMode> {
+        if let Some(draft) = &self.new_draft {
+            return Some(draft.runtime_mode);
+        }
+        self.selected
+            .as_ref()
+            .and_then(|id| self.composer_selection(id))
+            .map(|(_, r)| r)
+    }
+
+    pub fn set_composer_model(&mut self, model: ModelSelection) {
+        self.edit_composer_selection(|m, _| *m = model);
+        self.remember_model();
+    }
+
+    /// The selected thread's environment's catalog (the built-in list when the server
+    /// reported none).
+    pub fn composer_catalog(&self) -> &Catalog {
+        if let Some(draft) = &self.new_draft {
+            return self.catalog_of_environment(&draft.environment_id);
+        }
+        match self
+            .selected_thread()
+            .map(|t| self.catalog_of_project(&t.project_id))
+        {
+            Some(catalog) => catalog,
+            None => fallback_catalog(),
+        }
+    }
+
+    /// The models a project's machine offers (its settings' default-model picker).
+    pub fn project_catalog(&self, project: &ProjectId) -> &Catalog {
+        self.catalog_of_project(project)
+    }
+
+    fn catalog_of_project(&self, project: &ProjectId) -> &Catalog {
+        match self.project(project) {
+            Some(p) => self.catalog_of_environment(&p.environment_id),
+            None => fallback_catalog(),
+        }
+    }
+
+    fn catalog_of_environment(&self, environment: &EnvironmentId) -> &Catalog {
+        self.catalogs
+            .get(environment)
+            .filter(|c| !c.is_empty())
+            .unwrap_or_else(|| fallback_catalog())
+    }
+
+    /// The catalog the settings' default-model picker offers: the local environment's, else any
+    /// environment's, else the built-in list.
+    pub fn settings_catalog(&self) -> &Catalog {
+        let local = self
+            .environments
+            .iter()
+            .filter(|e| e.kind == EnvironmentKind::Local)
+            .chain(self.environments.iter())
+            .find_map(|e| self.catalogs.get(&e.id).filter(|c| !c.is_empty()));
+        local.unwrap_or_else(|| fallback_catalog())
+    }
+
+    /// Picks a model from the catalog (resetting its options).
+    pub fn select_composer_model(&mut self, instance_id: &str, slug: &str) {
+        if let Some(selection) = self.composer_catalog().select_model(instance_id, slug) {
+            self.set_composer_model(selection);
+        }
+    }
+
+    pub fn set_composer_option(&mut self, id: &str, value: OptionValue) {
+        if let Some(current) = self.composer_model() {
+            self.set_composer_model(catalog::with_option(&current, id, value));
+        }
+    }
+
+    fn remember_model(&mut self) {
+        if let Some(draft) = &self.new_draft {
+            if let Some(project) = draft.project_id.clone() {
+                self.last_model.insert(project, draft.model.clone());
+            }
+            return;
+        }
+        if let (Some(thread), Some(model)) = (self.selected_thread(), self.composer_model()) {
+            let project = thread.project_id.clone();
+            self.last_model.insert(project, model);
+        }
+    }
+
+    pub fn default_model(&self) -> Option<&ModelSelection> {
+        self.default_model.as_ref()
+    }
+
+    pub fn set_default_model(&mut self, model: Option<ModelSelection>) {
+        self.default_model = model;
+    }
+
+    pub fn last_models(&self) -> &HashMap<ProjectId, ModelSelection> {
+        &self.last_model
+    }
+
+    pub fn restore_last_models(&mut self, models: HashMap<ProjectId, ModelSelection>) {
+        self.last_model = models;
+    }
+
+    pub fn set_composer_runtime_mode(&mut self, mode: RuntimeMode) {
+        self.edit_composer_selection(|_, r| *r = mode);
+    }
+
+    fn edit_composer_selection(
+        &mut self,
+        edit: impl FnOnce(&mut ModelSelection, &mut RuntimeMode),
+    ) {
+        if let Some(draft) = &mut self.new_draft {
+            edit(&mut draft.model, &mut draft.runtime_mode);
+            return;
+        }
+        let Some(id) = self.selected.clone() else {
+            return;
+        };
+        let Some((mut model, mut mode)) = self.composer_selection(&id) else {
+            return;
+        };
+        edit(&mut model, &mut mode);
+        self.composer_overrides.insert(id, (model, mode));
+    }
+
+    pub fn composer_action(&self) -> ComposerAction {
+        if self.new_draft.is_some() {
+            return ComposerAction::Send {
+                enabled: self.draft_can_send(),
+            };
+        }
+        let has_content =
+            !self.draft().trim().is_empty() || !self.composer_attachments().is_empty();
+        // A running agent shows Stop until there is something to send it (a follow-up).
+        if self.composer_running() && !has_content && self.editing_queued().is_none() {
+            ComposerAction::Stop
+        } else {
+            ComposerAction::Send {
+                enabled: self.selected.is_some() && has_content,
+            }
+        }
+    }
+
+    /// Enter / Send: emits the message, appends it optimistically, clears the
+    /// draft and bumps the thread. `None` when there's nothing to send or a
+    /// turn is already running.
+    pub fn submit_composer(&mut self, now: DateTime<Utc>) -> Option<Command> {
+        self.submit_composer_with(now, false)
+    }
+
+    /// [`Self::submit_composer`] with ⌘/Ctrl held (`alternate`): while the agent runs, the
+    /// other of queueing and steering.
+    pub fn submit_composer_with(&mut self, now: DateTime<Utc>, alternate: bool) -> Option<Command> {
+        if self.new_draft.is_some() {
+            return self.submit_draft();
+        }
+        if self.composer_action() != (ComposerAction::Send { enabled: true }) {
+            return None;
+        }
+        let thread_id = self.selected.clone()?;
+        self.menu = None;
+        if self.editing_queued.contains_key(&thread_id) {
+            // A queued message cannot be emptied: remove it instead.
+            if self.draft().trim().is_empty() {
+                return None;
+            }
+            let editing = self.editing_queued.remove(&thread_id).expect("checked");
+            let text = self.draft().trim().to_string();
+            self.drafts.insert(thread_id.clone(), editing.stashed);
+            return Some(Command::EditQueuedRun {
+                thread_id,
+                run_id: editing.run_id,
+                text,
+            });
+        }
+        let (model, runtime_mode) = self.composer_selection(&thread_id)?;
+        let mode = queue::resolve_send_mode(
+            self.composer_running(),
+            self.follow_up,
+            alternate,
+            self.composer_can_steer(),
+        );
+        let text = self.draft().trim().to_string();
+        let message_id = ItemId::new(uuid::Uuid::new_v4().to_string());
+        let (attachments, shown) = self
+            .composer_attachments
+            .remove(&thread_id)
+            .map(|mut a| a.take())
+            .unwrap_or_default();
+
+        self.drafts.remove(&thread_id);
+        // A queued message is not part of the conversation yet: it waits above the composer
+        // until its run starts.
+        if mode != SendMode::Queue {
+            self.transcripts
+                .entry(thread_id.clone())
+                .or_default()
+                .upsert(TranscriptItem {
+                    id: message_id.clone(),
+                    created_at: now,
+                    kind: ItemKind::UserMessage {
+                        text: text.clone(),
+                        attachments: shown,
+                    },
+                });
+            if let Some(shell) = self.threads.get_mut(&thread_id) {
+                shell.updated_at = now;
+            }
+            self.pending_send.insert(thread_id.clone());
+        }
+        Some(Command::SendMessage {
+            thread_id,
+            message_id,
+            text,
+            model,
+            runtime_mode,
+            attachments,
+            mode,
+        })
+    }
+
+    pub fn stop(&mut self) -> Option<Command> {
+        if !self.composer_running() {
+            return None;
+        }
+        let thread_id = self.selected.clone()?;
+        Some(Command::Stop { thread_id })
+    }
+
+    // ---- command palette -------------------------------------------------------------
+
+    /// Everything the palette lists, in default order: actions, then threads (newest first,
+    /// archived last), then "new thread in …" per project.
+    pub fn palette_items(&self, shortcut: &dyn Fn(&str) -> String) -> Vec<palette::PaletteItem> {
+        use palette::{PaletteAction as A, PaletteGroup, PaletteItem, PaletteTarget};
+        let mut items = Vec::new();
+        let has_projects = !self.projects.is_empty();
+        if has_projects {
+            items.push(PaletteItem::action(
+                A::NewThread,
+                "New thread",
+                &shortcut("N"),
+            ));
+        }
+        if self.selected.is_some() {
+            items.push(PaletteItem::action(
+                A::ToggleTerminal,
+                "Toggle terminal",
+                &shortcut("J"),
+            ));
+            items.push(PaletteItem::action(
+                A::ToggleDiff,
+                "Toggle diff panel",
+                &shortcut("D"),
+            ));
+            items.push(PaletteItem::action(
+                A::ToggleFiles,
+                "Toggle files panel",
+                &shortcut("⇧E"),
+            ));
+        }
+        let connected = self.connected_environments();
+        if connected.len() > 1 {
+            for environment in connected {
+                items.push(PaletteItem {
+                    group: PaletteGroup::Action,
+                    title: format!("Add project on {}…", environment.label),
+                    subtitle: String::new(),
+                    hint: String::new(),
+                    target: PaletteTarget::AddProjectIn(environment.id.clone()),
+                });
+            }
+        } else {
+            items.push(PaletteItem::action(A::AddProject, "Add project…", ""));
+        }
+        items.push(PaletteItem::action(
+            A::AddEnvironment,
+            "Add environment…",
+            "",
+        ));
+        items.push(PaletteItem::action(
+            A::ImportFromT3,
+            "Import from T3 Code…",
+            "",
+        ));
+        if let Some(thread) = self.selected_thread().filter(|t| !t.archived) {
+            items.push(PaletteItem::action(
+                A::ArchiveThread,
+                &format!("Archive thread: {}", thread.title),
+                "",
+            ));
+        }
+        if let Some(thread) = self.selected_thread().filter(|t| t.archived) {
+            items.push(PaletteItem::action(
+                A::UnarchiveThread,
+                &format!("Unarchive thread: {}", thread.title),
+                "",
+            ));
+        }
+        if let Some(thread) = self.selected_thread() {
+            items.push(PaletteItem::action(
+                A::RenameThread,
+                &format!("Rename thread: {}", thread.title),
+                "",
+            ));
+        }
+        items.push(PaletteItem::action(
+            A::ToggleArchived,
+            if self.show_archived {
+                "Hide archived threads"
+            } else {
+                "Show archived threads"
+            },
+            "",
+        ));
+        items.push(PaletteItem::action(
+            A::SwitchTheme,
+            "Switch theme",
+            "system → light → dark",
+        ));
+        items.push(PaletteItem::action(
+            A::OpenSettings,
+            "Open settings",
+            &shortcut(","),
+        ));
+        items.push(PaletteItem::action(
+            A::OpenScheduledTasks,
+            "Scheduled tasks",
+            "Prompts that run on a schedule",
+        ));
+
+        let env_label = |project: &Project| {
+            self.environments
+                .iter()
+                .find(|e| e.id == project.environment_id)
+                .map(|e| e.label.clone())
+                .unwrap_or_default()
+        };
+        let mut threads: Vec<&ThreadShell> = self
+            .threads
+            .values()
+            .filter(|thread| self.is_listed(thread))
+            .collect();
+        threads.sort_by(|a, b| {
+            a.archived
+                .cmp(&b.archived)
+                .then(b.updated_at.cmp(&a.updated_at))
+                .then(a.id.cmp(&b.id))
+        });
+        for thread in threads {
+            let Some(project) = self.project(&thread.project_id) else {
+                continue;
+            };
+            let mut subtitle = format!("{} · {}", project.name, env_label(project));
+            if thread.archived {
+                subtitle = format!("Archived · {subtitle}");
+            }
+            items.push(PaletteItem {
+                group: PaletteGroup::Thread,
+                title: thread.title.clone(),
+                subtitle,
+                hint: String::new(),
+                target: PaletteTarget::Thread(thread.id.clone()),
+            });
+        }
+        for project in self
+            .projects
+            .iter()
+            .filter(|p| !p.archived && !self.is_scratch(p))
+        {
+            items.push(PaletteItem {
+                group: PaletteGroup::Project,
+                title: format!("New thread in {}", project.name),
+                subtitle: env_label(project),
+                hint: String::new(),
+                target: PaletteTarget::NewThreadIn(project.id.clone()),
+            });
+        }
+        items
+    }
+
+    /// Archives a thread (optimistically) and moves the selection to a neighbour.
+    pub fn archive_thread(&mut self, id: &ThreadId) -> Option<Command> {
+        if self.threads.get(id).is_none_or(|t| t.archived) {
+            return None;
+        }
+        let order = self.navigation_order();
+        let at = order.iter().position(|o| o == id);
+        // An archived task leaves you on the thread that started it.
+        let ancestor = self.listed_ancestor(id);
+        if let Some(thread) = self.threads.get_mut(id) {
+            thread.archived = true;
+        }
+        if self.selected.as_ref() == Some(id) && !self.show_archived && at.is_none() {
+            self.selected = (&ancestor != id).then_some(ancestor);
+        } else if self.selected.as_ref() == Some(id) && !self.show_archived {
+            self.selected = at.and_then(|ix| {
+                order
+                    .get(ix + 1)
+                    .or_else(|| ix.checked_sub(1).and_then(|p| order.get(p)))
+                    .cloned()
+            });
+        }
+        Some(Command::ArchiveThread {
+            thread_id: id.clone(),
+        })
+    }
+
+    // ---- diff panel ------------------------------------------------------------------
+
+    pub fn diffs(&self) -> &diff::DiffPanelState {
+        &self.diffs
+    }
+
+    pub fn diffs_mut(&mut self) -> &mut diff::DiffPanelState {
+        &mut self.diffs
+    }
+
+    // ---- checkpoints -------------------------------------------------------------------
+
+    /// Where "Edit from here" on this user message would rewind to, if it can: the provider
+    /// rewinds conversations, nothing is running, and the thread kept a checkpoint for it.
+    pub fn revert_point(&self, thread: &ThreadId, message: &ItemId) -> Option<&RevertPoint> {
+        if !self.can_rewind(thread) {
+            return None;
+        }
+        self.checkpoints.get(thread)?.reverts.get(message)
+    }
+
+    /// The thread's provider can rewind its conversation and no turn is running.
+    fn can_rewind(&self, thread: &ThreadId) -> bool {
+        let Some(shell) = self.threads.get(thread) else {
+            return false;
+        };
+        if shell.activity.run_active || shell.has_pending_approval {
+            return false;
+        }
+        self.project(&shell.project_id)
+            .map(|p| self.catalog_of_environment(&p.environment_id))
+            .and_then(|catalog| catalog.instance(&shell.model.instance_id))
+            .is_some_and(|instance| instance.supports_rollback)
+    }
+
+    /// The user chose "Edit from here" on a message: asks what to do with the files.
+    pub fn begin_revert(&mut self, thread: &ThreadId, message: &ItemId) {
+        let Some(point) = self.revert_point(thread, message).cloned() else {
+            return;
+        };
+        let text = match self.transcript(thread).get(message).map(|i| &i.kind) {
+            Some(ItemKind::UserMessage { text, .. }) => text.clone(),
+            _ => return,
+        };
+        let can_restore_files = self
+            .threads
+            .get(thread)
+            .is_some_and(|t| t.worktree_path.is_some());
+        self.pending_revert = Some(PendingRevert {
+            thread_id: thread.clone(),
+            message_id: message.clone(),
+            text,
+            point,
+            can_restore_files,
+        });
+    }
+
+    pub fn pending_revert(&self) -> Option<&PendingRevert> {
+        self.pending_revert.as_ref()
+    }
+
+    pub fn cancel_revert(&mut self) {
+        self.pending_revert = None;
+    }
+
+    /// Confirms the question: the command that rewinds the thread, and the message goes back to
+    /// the composer (after what is already typed there, as in T3).
+    pub fn confirm_revert(&mut self, restore_files: bool) -> Option<Command> {
+        let pending = self.pending_revert.take()?;
+        if restore_files && !pending.files_enabled() {
+            return None;
+        }
+        let current = self
+            .drafts
+            .get(&pending.thread_id)
+            .cloned()
+            .unwrap_or_default();
+        let restored = match (current.is_empty(), pending.text.is_empty()) {
+            (_, true) => current,
+            (true, false) => pending.text.clone(),
+            (false, false) => format!("{current}\n\n{}", pending.text),
+        };
+        self.drafts.insert(pending.thread_id.clone(), restored);
+        Some(Command::RevertToTurn {
+            thread_id: pending.thread_id,
+            checkpoint_id: pending.point.checkpoint_id,
+            scope_id: pending.point.scope_id,
+            restore_files,
+        })
+    }
+
+    // ---- questions ------------------------------------------------------------------
+
+    /// The first unanswered question in the selected thread.
+    /// The selected thread's first secret card still waiting for the user.
+    pub fn pending_secret(&self) -> Option<&SecretCard> {
+        let id = self.selected.as_ref()?;
+        self.transcripts
+            .get(id)?
+            .items()
+            .iter()
+            .find_map(|i| match &i.kind {
+                ItemKind::SecretRequest(card) if card.status == SecretCardStatus::Pending => {
+                    Some(card)
+                }
+                _ => None,
+            })
+    }
+
+    /// Answers a pending secret card of the selected thread, closing it here at once (the
+    /// server's update follows). `None` when it is not pending.
+    pub fn answer_secret(&mut self, turn_item_id: &str, answer: SecretAnswer) -> Option<Command> {
+        let thread_id = self.selected.clone()?;
+        let transcript = self.transcripts.get_mut(&thread_id)?;
+        let item = transcript
+            .items()
+            .iter()
+            .find(|i| {
+                matches!(&i.kind, ItemKind::SecretRequest(card)
+                    if card.turn_item_id == turn_item_id && card.status == SecretCardStatus::Pending)
+            })
+            .map(|i| i.id.clone())?;
+        let status = match answer {
+            SecretAnswer::Save(_) => SecretCardStatus::Saved,
+            SecretAnswer::Decline => SecretCardStatus::Declined,
+        };
+        transcript.update_kind(&item, |kind| {
+            if let ItemKind::SecretRequest(card) = kind {
+                card.status = status;
+            }
+            true
+        });
+        Some(Command::AnswerSecret {
+            thread_id,
+            turn_item_id: turn_item_id.to_owned(),
+            answer,
+        })
+    }
+
+    pub fn pending_question(&self) -> Option<&TranscriptItem> {
+        let id = self.selected.as_ref()?;
+        self.transcripts.get(id)?.items().iter().find(|i| {
+            matches!(
+                i.kind,
+                ItemKind::Question {
+                    state: QuestionState::Pending,
+                    ..
+                }
+            )
+        })
+    }
+
+    pub fn question_draft(
+        &self,
+        request: &RequestId,
+        question_id: &str,
+    ) -> Option<&question::DraftAnswer> {
+        self.question_drafts.get(request)?.get(question_id)
+    }
+
+    fn question_of(&self, request: &RequestId, question_id: &str) -> Option<Question> {
+        let transcript = self.transcripts.get(self.selected.as_ref()?)?;
+        transcript.items().iter().find_map(|i| match &i.kind {
+            ItemKind::Question {
+                request_id,
+                questions,
+                state: QuestionState::Pending,
+                ..
+            } if request_id == request => questions.iter().find(|q| q.id == question_id).cloned(),
+            _ => None,
+        })
+    }
+
+    pub fn toggle_question_option(&mut self, request: &RequestId, question_id: &str, value: &str) {
+        let Some(q) = self.question_of(request, question_id) else {
+            return;
+        };
+        let drafts = self.question_drafts.entry(request.clone()).or_default();
+        let next = question::toggle_option(&q, drafts.get(question_id), value);
+        drafts.insert(question_id.to_owned(), next);
+    }
+
+    pub fn set_question_custom(&mut self, request: &RequestId, question_id: &str, text: &str) {
+        let Some(q) = self.question_of(request, question_id) else {
+            return;
+        };
+        let drafts = self.question_drafts.entry(request.clone()).or_default();
+        let next = question::set_custom_answer(&q, drafts.get(question_id), text);
+        drafts.insert(question_id.to_owned(), next);
+    }
+
+    /// Whether every required question has an answer.
+    pub fn question_ready(&self, request: &RequestId) -> bool {
+        self.pending_question_questions(request)
+            .is_some_and(|qs| question::build_answers(&qs, &self.drafts_of(request)).is_some())
+    }
+
+    fn drafts_of(&self, request: &RequestId) -> HashMap<String, question::DraftAnswer> {
+        self.question_drafts
+            .get(request)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn pending_question_questions(&self, request: &RequestId) -> Option<Vec<Question>> {
+        let transcript = self.transcripts.get(self.selected.as_ref()?)?;
+        transcript.items().iter().find_map(|i| match &i.kind {
+            ItemKind::Question {
+                request_id,
+                questions,
+                state: QuestionState::Pending,
+                ..
+            } if request_id == request => Some(questions.clone()),
+            _ => None,
+        })
+    }
+
+    /// Sends the answers (marking the question answered locally). `None` while a required
+    /// question is unanswered.
+    pub fn submit_question(&mut self, request: &RequestId) -> Option<Command> {
+        let thread_id = self.selected.clone()?;
+        let questions = self.pending_question_questions(request)?;
+        let answers = question::build_answers(&questions, &self.drafts_of(request))?;
+        let summary: Vec<(String, String)> = answers
+            .iter()
+            .map(|(id, answer)| {
+                let header = questions
+                    .iter()
+                    .find(|q| &q.id == id)
+                    .map_or(id.clone(), |q| q.header.clone());
+                let text = match answer {
+                    question::Answer::Single(s) => s.clone(),
+                    question::Answer::Multi(list) => list.join(", "),
+                };
+                (header, text)
+            })
+            .collect();
+        self.resolve_question(&thread_id, request, QuestionState::Answered, summary);
+        Some(Command::RespondToQuestion {
+            thread_id,
+            request_id: request.clone(),
+            answers,
+        })
+    }
+
+    pub fn dismiss_question(&mut self, request: &RequestId) -> Option<Command> {
+        let thread_id = self.selected.clone()?;
+        self.pending_question_questions(request)?;
+        self.resolve_question(&thread_id, request, QuestionState::Dismissed, Vec::new());
+        Some(Command::DismissQuestion {
+            thread_id,
+            request_id: request.clone(),
+        })
+    }
+
+    fn resolve_question(
+        &mut self,
+        thread_id: &ThreadId,
+        request: &RequestId,
+        new_state: QuestionState,
+        summary: Vec<(String, String)>,
+    ) {
+        self.question_drafts.remove(request);
+        if let Some(transcript) = self.transcripts.get_mut(thread_id) {
+            let item = transcript
+                .items()
+                .iter()
+                .find(|i| matches!(&i.kind, ItemKind::Question { request_id, .. } if request_id == request))
+                .map(|i| i.id.clone());
+            if let Some(item) = item {
+                transcript.update_kind(&item, |kind| {
+                    if let ItemKind::Question { state, answers, .. } = kind {
+                        *state = new_state;
+                        *answers = summary;
+                    }
+                    true
+                });
+            }
+        }
+        self.sync_pending_approval(thread_id);
+    }
+
+    // ---- approvals -----------------------------------------------------------------
+
+    /// The first unresolved approval in the selected thread.
+    pub fn pending_approval(&self) -> Option<&TranscriptItem> {
+        let id = self.selected.as_ref()?;
+        self.transcripts
+            .get(id)?
+            .items()
+            .iter()
+            .find(|i| i.is_pending_approval())
+    }
+
+    /// Resolves a pending approval in the selected thread optimistically.
+    pub fn respond_to_approval(
+        &mut self,
+        request: &RequestId,
+        decision: ApprovalDecision,
+    ) -> Option<Command> {
+        let thread_id = self.selected.clone()?;
+        let transcript = self.transcripts.get_mut(&thread_id)?;
+        let item_id = transcript
+            .items()
+            .iter()
+            .find(|i| {
+                matches!(&i.kind, ItemKind::Approval { request_id, state: ApprovalState::Pending, .. } if request_id == request)
+            })?
+            .id
+            .clone();
+        transcript.update_kind(&item_id, |kind| {
+            if let ItemKind::Approval { state, .. } = kind {
+                *state = ApprovalState::Resolved(decision);
+            }
+            true
+        });
+        self.sync_pending_approval(&thread_id);
+        Some(Command::RespondToApproval {
+            thread_id,
+            request_id: request.clone(),
+            decision,
+        })
+    }
+}
+
+fn default_model() -> ModelSelection {
+    ModelSelection::new(ProviderKind::Codex, ProviderKind::Codex.models()[0])
+}
+
+/// Where an image a message names by path is kept among the fetched previews.
+pub fn markdown_image_key(thread_id: &ThreadId, source: &str) -> String {
+    format!("markdown-image:{}:{source}", thread_id.as_str())
+}

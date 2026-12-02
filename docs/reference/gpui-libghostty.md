@@ -179,11 +179,11 @@ a writer thread for large pastes, and dirty-row caching.
 
 ```
 crates/
-  t3-protocol/      # wire types for the t3 server (serde), no runtime deps
-  t3-client/        # tokio-based server connection (WebSocket/JSON-RPC), exposes channels + handles
+  kiln-protocol/      # wire types for the t3 server (serde), no runtime deps
+  kiln-client/        # tokio-based server connection (WebSocket/JSON-RPC), exposes channels + handles
   t3-runtime/       # tokio↔GPUI bridge (see below)
-  t3-terminal/      # PTY + ghostty-vt session, Grid snapshot model, key mapping; NO gpui dependency → headless tests
-  t3-terminal-view/ # GPUI view/element: painter, input handler, selection, scrollbar (depends on gpui-kit)
+  kiln-terminal/      # PTY + ghostty-vt session, Grid snapshot model, key mapping; NO gpui dependency → headless tests
+  kiln-terminal-view/ # GPUI view/element: painter, input handler, selection, scrollbar (depends on gpui-kit)
   t3-ui/            # app shell: sidebar, thread view, composer, diff view (gpui-kit + gpui-component)
   t3-desktop/       # bin: Application setup, menus, keymaps, window state
 ```
@@ -211,7 +211,7 @@ Pattern (the same as Zed's `gpui_tokio` crate):
 5. Blocking PTY reads use a plain `std::thread` per terminal, as in the spike. A writer thread per terminal
    (bounded channel) prevents a stalled program from blocking the UI when large pastes are written.
 
-## 5. `crates/t3-terminal` (TERM1)
+## 5. `crates/kiln-terminal` (TERM1)
 
 The spike's model, promoted, with no gpui dependency and tested headlessly.
 - `Terminal::new(size, theme)` gives a headless terminal; `feed(bytes) -> Vec<TerminalEvent>` (Title/Cwd/Bell).

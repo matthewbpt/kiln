@@ -4,7 +4,7 @@ How T3 reports what the agents cost and how much allowance is left, and what we 
 Reference: `packages/contracts/src/{providerUsageLimits,usage,providerRuntime}.ts`,
 `apps/web/src/components/{usage,chat}/…`, `apps/server/src/usage/`, `provider/{claude,codex}UsageLimits.ts`.
 Wire frames from a real server: `fixtures/ws/oracle/usage.json` (captured by
-`crates/t3-server/tests/usage_oracle.rs`, scrubbed of host, paths and counts).
+`crates/kiln-server/tests/usage_oracle.rs`, scrubbed of host, paths and counts).
 
 ## 1. Three kinds of data
 
@@ -30,7 +30,7 @@ Wire frames from a real server: `fixtures/ws/oracle/usage.json` (captured by
 - ACP / Antigravity: nothing reported (T3's ACP adapter only has it in tests).
 - Domain: `ProviderInput::TokenUsage` stamps `updatedAt` (server clock) on the running turn
   (`provider-turn.updated`); the turn keeps it when it completes.
-- Client (`t3-app/src/client/usage.rs`, port of `deriveLatestContextWindowSnapshot`): newest
+- Client (`kiln-app/src/client/usage.rs`, port of `deriveLatestContextWindowSnapshot`): newest
   `updatedAt` among the active provider thread's turns (ties to the later), else the provider
   thread's `contextUsage`. Compaction items: Claude's `status: compacting` / `compact_boundary` become a `compaction` turn item and the fill drops to `compact_metadata.post_tokens` (DOG1). **Deferred**: the fork transfer fallback.
 
@@ -70,7 +70,7 @@ session counts; `sources[]` per transcript root (`ok`/`missing`, scanned files, 
 after untilDay 'Y'*, *Hourly usage requires valid sinceTime and untilTime instants* (identical to the
 oracle's frames, tested).
 
-Ours (`t3-server/src/usage.rs`): reads `~/.claude/projects/**/*.jsonl` (first sighting of each
+Ours (`kiln-server/src/usage.rs`): reads `~/.claude/projects/**/*.jsonl` (first sighting of each
 `message.id`+`requestId`) and `~/.codex/sessions/**/*.jsonl` (`token_count.last_token_usage`; Codex
 input includes the cached part, reasoning is part of output); files older than a day before the window
 are skipped by mtime. Grok / Pi / OpenCode / Antigravity are listed as `missing`. Prices come from a

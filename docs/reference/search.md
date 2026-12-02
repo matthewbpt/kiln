@@ -27,7 +27,7 @@ How T3 Code searches thread messages, what we copied, and where we differ. Sourc
 - Not implemented: `orchestration.searchThread` / `searchThreadStream` (T3's server-side in-thread find over rendered
   markdown). Our server does not advertise `threadFind`, so clients do not call them; our own client finds locally.
 
-Oracle: `crates/t3-client/tests/real_t3.rs::thread_search_answers_as_a_real_t3_server_does` (ignored; seeds three threads
+Oracle: `crates/kiln-client/tests/real_t3.rs::thread_search_answers_as_a_real_t3_server_does` (ignored; seeds three threads
 and asks a dozen queries). Its answers are the fixture `fixtures/ws/search-threads-real-t3.json`; 
 `tests/thread_search.rs` runs the same scenario on our server and requires the same answers (modulo ids and times).
 Differences seen: the installed `t3` 0.1.13 ignores `projectIds` (the source and we filter by them); our provider's failed
@@ -37,14 +37,14 @@ run leaves an assistant message naming the model, which the comparison drops.
 
 T3 keeps a contentless FTS5 table, `tokenize = 'trigram remove_diacritics 1'`, fed by triggers on the messages table:
 finished (`streaming = 0`) user messages written by the user (not agent notices) and assistant messages, outside subagent
-threads, not the attachment-only placeholder; apostrophes folded straight. We do the same in `t3-store` (`search.rs`,
+threads, not the attachment-only placeholder; apostrophes folded straight. We do the same in `kiln-store` (`search.rs`,
 migration 2: table, triggers, backfill). Search reads the newest 2000 hits (10 000 candidates are passed over to fill that;
 an exact multi-word query reads every candidate) and only reaches live, unarchived threads of live projects that are neither
 subagents nor side chats, excluding `async-answer:` messages and messages of rolled-back runs (or cancelled runs no shown
 item carries). Query words of ≥3 chars (or 2 CJK) go to the index as quoted phrases (`NEAR(…, n)` for an exact query);
 other words only narrow, via the grader. Without the index (2-char CJK) the newest 20 000 messages are scanned.
 
-Ranking (`t3-search`, a port of `paletteSearch.ts`): per message `MessageMatcher` grades quality and the snippet offset; per
+Ranking (`kiln-search`, a port of `paletteSearch.ts`): per message `MessageMatcher` grades quality and the snippet offset; per
 thread the best (quality, then user over agent, then newest); then `rank_message_matches`: word matches first, then a pick
 for the query, then quality, then `1+log2(1+hits)` × use boost (recency of the user's last message and open count, capped
 2.5), then newest. Snippets (`build_search_snippet`): ~24 chars of lead, whitespace collapsed, `**` and backticks dropped,
@@ -66,15 +66,15 @@ tokens only, short tokens at word starts, exact queries only where the words sit
 - Opening a row selects the thread, sends the visit with the query (the pick), scrolls the transcript to the message, tints
   it and lights up the words in user messages; a pill `Found “…” ✕` clears it. Assistant messages are rendered markdown,
   which the gpui text view cannot partially highlight, so they get the tint only.
-- Code: `t3-search` (pure port), `t3-protocol::orchestration::search`, `t3-store::search`,
-  `t3-server::thread_search`, `t3-domain` `thread.visit`, `t3-app::model::search` (state, ranking, find target),
+- Code: `kiln-search` (pure port), `kiln-protocol::orchestration::search`, `kiln-store::search`,
+  `kiln-server::thread_search`, `kiln-domain` `thread.visit`, `kiln-app::model::search` (state, ranking, find target),
   `ui/palette.rs`, `ui/thread_view.rs`, `ui/mod.rs::jump_to_find_target`. Screenshots: `img/search-palette.png`,
-  `img/search-jump.png` (`cargo run -p t3-app --example screenshot -- out.png --demo --select "Fix flaky" --search-open "view-model"`).
+  `img/search-jump.png` (`cargo run -p kiln-app --example screenshot -- out.png --demo --select "Fix flaky" --search-open "view-model"`).
 
 ## 5. Deferred
 
 `searchThread(Stream)` and an in-thread find bar; title ranking in the palette still uses our own fuzzy matcher (the T3
-title scorer is ported in `t3-search::rank_threads`, with typos, picks and PR/branch/project fields, but not wired into
+title scorer is ported in `kiln-search::rank_threads`, with typos, picks and PR/branch/project fields, but not wired into
 the palette's thread rows, and without its "why it matched" hints); `projectIds` scope and `shellOlderSettled` older-settled
 rows; assistant citation text (`search_text`); webhook-token redaction in snippets; a shown-order latch so late answers
 do not reorder rows; archived-thread search.

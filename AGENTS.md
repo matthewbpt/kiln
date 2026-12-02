@@ -1,8 +1,13 @@
-# t3-rust
+# Kiln
 
-A native Rust reimplementation of [T3 Code](https://github.com/pingdotgg/t3code): a GUI harness for
-coding agents (Claude Code, Codex, Antigravity). Tokio server + GPUI desktop client + libghostty
-terminals. Runs on macOS and Linux.
+Kiln: a native Rust harness for coding agents (Claude Code, Codex, Antigravity), inspired by
+[T3 Code](https://github.com/pingdotgg/t3code) and wire-compatible with it. Tokio server + GPUI
+desktop client + libghostty terminals. Runs on macOS and Linux.
+
+Our own identity is Kiln (crates `kiln-*`, binaries `kiln` / `kiln-server`, `~/.kiln`, `KILN_*`
+variables, `kiln/` worktree branches). Anything that crosses the wire or names T3 itself keeps its
+T3 name: RPC, command and event names, `t3.json`, auth and pairing paths and headers, MCP tool names
+(`t3_thread_send`, …), `t3-thread://` links, and the import's reading of `~/.t3/userdata`.
 
 **Hard requirement: wire compatibility.** The T3 Code mobile app and real T3 Code environments must
 be able to connect to our server, and our client must connect to real T3 servers. When in doubt,
@@ -32,19 +37,19 @@ Capturing real frames from it beats guessing.
 
 ## Layout
 
-| Crate          | Owns                                                                                  |
-| -------------- | ------------------------------------------------------------------------------------- |
-| `t3-protocol`  | Wire types (serde) matching `packages/contracts`, RPC framing, ids. No I/O.            |
-| `t3-domain`    | Orchestrator: commands → events → projections. Pure, no I/O.                           |
-| `t3-store`     | SQLite persistence (events, projections, receipts, outbox).                            |
-| `t3-search`    | Thread search: query folding, message grading, snippets, highlights, ranking. Pure.   |
-| `t3-git`       | Git worktrees, checkpoints (hidden refs), diffs.                                       |
-| `t3-providers` | Provider trait + adapters: Claude (CLI stream-json), Codex (app-server), ACP/Antigravity |
-| `t3-mcp`       | T3 MCP server exposed to agents (orchestration tools).                                 |
-| `t3-server`    | HTTP/WebSocket server, auth/pairing, RPC dispatch, effect worker, peer links. Bin `t3r-server`. |
-| `t3-client`    | Connection runtime + client state (UI-agnostic), talks to any T3 server.               |
-| `t3-terminal`  | PTY + libghostty VT state, UI-agnostic grid model.                                     |
-| `t3-app`       | GPUI desktop app. Bin `t3r`. Embeds the server.                                        |
+| Crate            | Owns                                                                                    |
+| ---------------- | --------------------------------------------------------------------------------------- |
+| `kiln-protocol`  | Wire types (serde) matching `packages/contracts`, RPC framing, ids. No I/O.             |
+| `kiln-domain`    | Orchestrator: commands → events → projections. Pure, no I/O.                            |
+| `kiln-store`     | SQLite persistence (events, projections, receipts, outbox).                             |
+| `kiln-search`    | Thread search: query folding, message grading, snippets, highlights, ranking. Pure.     |
+| `kiln-git`       | Git worktrees, checkpoints (hidden refs), diffs.                                        |
+| `kiln-providers` | Provider trait + adapters: Claude (CLI stream-json), Codex (app-server), ACP/Antigravity |
+| `kiln-mcp`       | T3 MCP server exposed to agents (orchestration tools).                                  |
+| `kiln-server`    | HTTP/WebSocket server, auth/pairing, RPC dispatch, effect worker, peer links. Bin `kiln-server`. |
+| `kiln-client`    | Connection runtime + client state (UI-agnostic), talks to any T3 server.                |
+| `kiln-terminal`  | PTY + libghostty VT state, UI-agnostic grid model.                                      |
+| `kiln-app`       | GPUI desktop app. Bin `kiln`. Embeds the server.                                        |
 
 Shared dependency versions go in the root `[workspace.dependencies]`.
 
@@ -67,7 +72,7 @@ modules deep and interfaces small. YAGNI.
 
 - `~/.t3/userdata` is the user's **live** T3 Code install (running on port 3773). Read only. Never
   start a server against it or write to it.
-- Our dev servers use their own home dir (e.g. `T3R_HOME=$(mktemp -d)`) and ports other than 3773.
+- Our dev servers use their own home dir (e.g. `KILN_HOME=$(mktemp -d)`) and ports other than 3773.
 - Never kill processes by pattern (`pkill -f`, etc.). Only kill PIDs you spawned.
 - Never commit secrets.
 
