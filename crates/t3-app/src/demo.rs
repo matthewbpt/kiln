@@ -2127,7 +2127,7 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
         ));
     }
 
-    Snapshot {
+    let mut snapshot = Snapshot {
         environments: vec![
             Environment {
                 id: EnvironmentId::new("env-local"),
@@ -2186,7 +2186,6 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
             },
         ],
         threads: vec![
-            dogfood,
             sidebar_thread,
             flaky,
             bench,
@@ -2208,11 +2207,18 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
             (ThreadId::new("t-diff"), diff_items),
             (ThreadId::new("t-long"), long_items),
             (ThreadId::new("t-review"), review_items),
-            (ThreadId::new("t-dogfood"), dogfood_items),
         ],
         checkpoints: vec![(ThreadId::new("t-review"), review_checkpoints)],
         catalogs: vec![(EnvironmentId::new("env-local"), demo_catalog())],
+    };
+    // DOG1's screenshot thread; opt-in so the demo the UI tests drive stays as it was.
+    if std::env::var_os("T3R_DEMO_DOG1").is_some() {
+        snapshot.threads.insert(0, dogfood);
+        snapshot
+            .transcripts
+            .push((ThreadId::new("t-dogfood"), dogfood_items));
     }
+    snapshot
 }
 
 /// The subagent rows the sidebar thread's projection would list besides its delegated tasks: a
