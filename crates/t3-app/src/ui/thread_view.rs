@@ -417,10 +417,12 @@ impl Workspace {
                     .child(
                         TextView::markdown(element_id, source)
                             .selectable(true)
-                            .on_link_click(move |href, _, _, cx| {
+                            .on_link_click(move |href, _, window, cx| {
                                 let href = href.to_string();
                                 entity
-                                    .update(cx, |this, cx| this.open_transcript_link(&href, cx))
+                                    .update(cx, |this, cx| {
+                                        this.open_transcript_link(&href, window, cx)
+                                    })
                                     .ok();
                             }),
                     )

@@ -2017,3 +2017,60 @@ fn unlinking_an_issue_names_the_link_and_ignores_unknown_ones() {
     assert!(s.unlink_issue(&ThreadId::new("a1"), "nope").is_none());
     assert!(s.unlink_issue(&ThreadId::new("missing"), &id).is_none());
 }
+
+// ---- thread links ------------------------------------------------------------
+
+#[test]
+fn a_thread_link_opens_the_thread_it_names_on_its_environment() {
+    let mut s = state();
+    // Same environment as the message.
+    assert_eq!(
+        s.thread_link_target(&ThreadId::new("a1"), "t3-thread://v2/local/b1"),
+        Some(ThreadId::new("b1"))
+    );
+    // Another connected environment.
+    assert_eq!(
+        s.thread_link_target(&ThreadId::new("a1"), "t3-thread://v2/remote/r1"),
+        Some(ThreadId::new("r1"))
+    );
+    // A v1 link names the message's environment.
+    assert_eq!(
+        s.thread_link_target(&ThreadId::new("a1"), "t3-thread://v1/a2"),
+        Some(ThreadId::new("a2"))
+    );
+}
+
+#[test]
+fn a_thread_link_opens_a_delegated_child_hidden_from_the_sidebar() {
+    let mut s = state();
+    let mut child = thread("child-1", "a", 6);
+    child.lineage = Lineage {
+        parent: Some(ThreadId::new("a1")),
+        subagent: true,
+        ..Lineage::default()
+    };
+    s.apply(Update::ThreadUpserted(child));
+    assert!(!list_ids(&s).contains(&"child-1".to_owned()));
+    assert_eq!(
+        s.thread_link_target(&ThreadId::new("a1"), "t3-thread://v2/local/child-1"),
+        Some(ThreadId::new("child-1"))
+    );
+}
+
+#[test]
+fn a_thread_link_to_an_unknown_thread_or_the_wrong_environment_opens_nothing() {
+    let mut s = state();
+    for href in [
+        "t3-thread://v2/local/missing",
+        // r1 is on `remote`, not `local`.
+        "t3-thread://v2/local/r1",
+        "https://example.com",
+        "crates/foo.rs",
+    ] {
+        assert_eq!(
+            s.thread_link_target(&ThreadId::new("a1"), href),
+            None,
+            "{href}"
+        );
+    }
+}

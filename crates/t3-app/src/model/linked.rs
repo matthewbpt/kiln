@@ -268,3 +268,40 @@ impl AppState {
         }
     }
 }
+
+impl AppState {
+    /// The thread a `t3-thread://` link in a message of `from` opens (T3's `MarkdownThreadLink`):
+    /// the thread on the environment the link names (a v1 link names `from`'s), delegated
+    /// children hidden from the sidebar included. A thread on a machine this client reaches only
+    /// through `from`'s environment's link opens as a read of it there. `None` when the href is
+    /// not a thread link or names nothing this client can open.
+    pub fn thread_link_target(&mut self, from: &ThreadId, href: &str) -> Option<ThreadId> {
+        let link = t3_protocol::thread_link::parse_thread_link_href(href)?;
+        let here = self.environment_of(from)?.id.clone();
+        for (environment, thread) in link.candidates(here.as_str()) {
+            let id = ThreadId::new(thread);
+            if self
+                .environment_of(&id)
+                .is_some_and(|env| env.id.as_str() == environment)
+            {
+                return Some(id);
+            }
+        }
+        let environment = link.environment_id.as_deref()?;
+        let known = self
+            .environments
+            .iter()
+            .any(|env| env.id.as_str() == environment);
+        if environment == here.as_str() || known {
+            return None;
+        }
+        let remote = RemoteTask {
+            environment_id: environment.to_owned(),
+            thread_id: link.thread_id.clone(),
+            label: None,
+        };
+        match self.open_remote_task(from, &remote, "Linked thread")? {
+            RemoteOpening::Direct(id) | RemoteOpening::Linked(id) => Some(id),
+        }
+    }
+}

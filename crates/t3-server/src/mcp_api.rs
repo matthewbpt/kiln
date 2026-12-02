@@ -64,9 +64,10 @@ impl OrchestratorApi {
     }
 
     pub(crate) fn link(&self, thread_id: &str, title: &str) -> String {
-        format!(
-            "[{title}](t3-thread://v2/{}/{thread_id})",
-            self.orchestrator.environment_id()
+        t3_protocol::thread_link::format_thread_link(
+            self.orchestrator.environment_id(),
+            thread_id,
+            Some(title),
         )
     }
 

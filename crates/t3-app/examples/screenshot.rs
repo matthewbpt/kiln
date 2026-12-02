@@ -255,7 +255,7 @@ fn main() {
                                 ws.expand_tools_for_screenshot(cx);
                             }
                             for href in &open_links {
-                                ws.open_link_for_screenshot(href, cx);
+                                ws.open_link_for_screenshot(href, window, cx);
                             }
                             if source {
                                 ws.set_file_mode(t3_app::model::ViewMode::Source, cx);
