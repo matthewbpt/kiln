@@ -404,8 +404,14 @@ pub(super) fn unpin(ctx: &mut Ctx) -> Result<(), Rejection> {
 }
 
 /// A visit changes read state only, so its event carries just `{lastVisitedAt, opens}`. One
-/// that does not move the read mark forward and opens nothing produces no events.
-pub(super) fn visit(ctx: &mut Ctx, visited_at: &str, opened: bool) -> Result<(), Rejection> {
+/// that does not move the read mark forward and opens nothing produces no events. An open from
+/// search carries its query, which the thread remembers as a pick (`recordThreadOpen`).
+pub(super) fn visit(
+    ctx: &mut Ctx,
+    visited_at: &str,
+    opened: bool,
+    search_query: Option<&str>,
+) -> Result<(), Rejection> {
     let thread = &ctx.projection.thread;
     let visited_at: Timestamp = visited_at.parse().map_err(|_| {
         Rejection::Invalid(format!(
@@ -417,20 +423,14 @@ pub(super) fn visit(ctx: &mut Ctx, visited_at: &str, opened: bool) -> Result<(),
     let moves_forward = last.is_none_or(|last| visited_at > last);
     // Opens are timed by the server clock so devices with skewed clocks agree.
     let opens = opened.then(|| {
-        let previous = thread.opens.clone().flatten();
-        let score = previous
-            .as_ref()
-            .and_then(|opens| opens["score"].as_u64())
-            .unwrap_or(0)
-            + 1;
-        let picks = previous
-            .as_ref()
-            .map_or(json!([]), |opens| opens["picks"].clone());
-        json!({
-            "openedAt": ctx.now.as_datetime().timestamp_millis(),
-            "score": score,
-            "picks": picks,
-        })
+        let previous = thread
+            .opens
+            .clone()
+            .flatten()
+            .and_then(|opens| serde_json::from_value::<t3_search::ThreadOpens>(opens).ok());
+        let now = ctx.now.as_datetime().timestamp_millis() as f64;
+        let recorded = t3_search::record_thread_open(previous.as_ref(), now, search_query);
+        serde_json::to_value(recorded).expect("open stats serialize")
     });
     if !moves_forward && opens.is_none() {
         return Ok(());

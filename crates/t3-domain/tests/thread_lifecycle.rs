@@ -172,6 +172,49 @@ fn visit_records_read_state_only_and_ignores_a_stale_visit() {
 }
 
 #[test]
+fn a_visit_from_search_records_the_query_as_a_pick() {
+    let mut h = Harness::with_thread();
+    let at = h.now().to_string();
+    let plan = h
+        .dispatch(cmd(
+            "thread.visit",
+            json!({"visitedAt": at, "opened": true, "searchQuery": "  Fix  Sidebar "}),
+        ))
+        .unwrap();
+    let opens = serde_json::to_value(&plan.events[0]).unwrap()["payload"]["opens"].clone();
+    assert_eq!(opens["score"], 1);
+    assert_eq!(opens["picks"][0]["query"], "fix sidebar");
+    assert_eq!(opens["picks"][0]["at"], opens["openedAt"]);
+    // The server's clock times the open, in epoch milliseconds.
+    assert_eq!(
+        opens["openedAt"].as_i64().unwrap(),
+        h.now().as_datetime().timestamp_millis()
+    );
+
+    // A second open within ten minutes adds the pick, not another open.
+    let later = h.tick(60_000).to_string();
+    let plan = h
+        .dispatch(cmd(
+            "thread.visit",
+            json!({"visitedAt": later, "opened": true, "searchQuery": "sidebar"}),
+        ))
+        .unwrap();
+    let opens = serde_json::to_value(&plan.events[0]).unwrap()["payload"]["opens"].clone();
+    assert_eq!(opens["score"], 1);
+    assert_eq!(opens["picks"][0]["query"], "sidebar");
+    assert_eq!(opens["picks"][1]["query"], "fix sidebar");
+
+    // An open without a query keeps the picks and, a day on, decays the count.
+    let day = h.tick(24 * 3600 * 1000).to_string();
+    let plan = h
+        .dispatch(cmd("thread.visit", json!({"visitedAt": day, "opened": true})))
+        .unwrap();
+    let opens = serde_json::to_value(&plan.events[0]).unwrap()["payload"]["opens"].clone();
+    assert!(opens["score"].as_f64().unwrap() > 1.9 && opens["score"].as_f64().unwrap() < 2.0);
+    assert_eq!(opens["picks"].as_array().unwrap().len(), 2);
+}
+
+#[test]
 fn metadata_update_renames_and_guards_against_races() {
     let mut h = Harness::with_thread();
     let plan = h

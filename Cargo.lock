@@ -7838,6 +7838,7 @@ dependencies = [
  "serde",
  "serde_json",
  "t3-protocol",
+ "t3-search",
  "thiserror 2.0.21",
 ]
 
