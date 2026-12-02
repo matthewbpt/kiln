@@ -910,7 +910,7 @@ fn tree_row(
 }
 
 /// The icon and its color for a kind of file or folder.
-fn file_icon(kind: IconKind, open: bool, tokens: &Tokens) -> (Icon, Hsla) {
+pub(super) fn file_icon(kind: IconKind, open: bool, tokens: &Tokens) -> (Icon, Hsla) {
     let muted = tokens.muted_foreground;
     let (icon, color): (Icon, Hsla) = match kind {
         IconKind::Folder => (

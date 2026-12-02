@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use serde_json::{Value, json};
-use t3_providers::models::ProviderModel;
+use t3_providers::models::{ProviderModel, ProviderSkill, ProviderSlashCommand};
 use t3_providers::provider::{InstanceConfig, ProviderDriver, ProviderInstance, driver_kind};
 
 /// One configured provider instance.
@@ -42,9 +42,14 @@ pub enum ProviderSetup {
     Explicit(Vec<ProviderInstanceSpec>),
 }
 
+/// What an instance's composer completes: its slash commands and skills.
+type ComposerCatalog = (Vec<ProviderSlashCommand>, Vec<ProviderSkill>);
+
 pub(crate) struct ProviderRegistry {
     specs: Vec<ProviderInstanceSpec>,
     models: RwLock<HashMap<String, Vec<ProviderModel>>>,
+    /// What each instance's composer completes, from its last probe: slash commands and skills.
+    composer: RwLock<HashMap<String, ComposerCatalog>>,
     /// Latest usage windows per instance: `(checkedAt, windows by id)`.
     usage: RwLock<HashMap<String, (String, Vec<Value>)>>,
     /// Bumped whenever what `server_providers` reports changes.
@@ -64,6 +69,7 @@ impl ProviderRegistry {
         ProviderRegistry {
             specs,
             models: RwLock::new(models),
+            composer: RwLock::new(HashMap::new()),
             usage: RwLock::new(HashMap::new()),
             changes: tokio::sync::watch::channel(0).0,
         }
@@ -125,21 +131,33 @@ impl ProviderRegistry {
             .map(|m| m.slug.clone())
     }
 
-    /// Asks each provider for its own model list and keeps what answers.
+    /// Asks each provider what it offers (models, slash commands, skills) and keeps what answers.
     pub async fn probe_models(&self, cwd: PathBuf) {
+        let mut changed = false;
         for spec in &self.specs {
-            match spec.instance.list_models(cwd.clone()).await {
-                Ok(models) if !models.is_empty() => {
-                    self.models
-                        .write()
-                        .unwrap()
-                        .insert(spec.instance_id.clone(), models);
+            match spec.instance.probe(cwd.clone()).await {
+                Ok(probe) => {
+                    if !probe.models.is_empty() {
+                        let mut models = self.models.write().unwrap();
+                        if models.get(&spec.instance_id) != Some(&probe.models) {
+                            models.insert(spec.instance_id.clone(), probe.models);
+                            changed = true;
+                        }
+                    }
+                    let found = (probe.slash_commands, probe.skills);
+                    let mut composer = self.composer.write().unwrap();
+                    if composer.get(&spec.instance_id) != Some(&found) {
+                        composer.insert(spec.instance_id.clone(), found);
+                        changed = true;
+                    }
                 }
-                Ok(_) => {}
                 Err(error) => {
-                    tracing::warn!(instance = %spec.instance_id, %error, "model probe failed")
+                    tracing::warn!(instance = %spec.instance_id, %error, "provider probe failed")
                 }
             }
+        }
+        if changed {
+            self.changes.send_modify(|revision| *revision += 1);
         }
     }
 
@@ -149,6 +167,13 @@ impl ProviderRegistry {
             .iter()
             .map(|spec| {
                 let capabilities = spec.instance.adapter().capabilities().clone();
+                let (slash_commands, skills) = self
+                    .composer
+                    .read()
+                    .unwrap()
+                    .get(&spec.instance_id)
+                    .map(|(commands, skills)| (json!(commands), json!(skills)))
+                    .unwrap_or_else(|| (json!([]), json!([])));
                 let mut provider = json!({
                     "instanceId": spec.instance_id,
                     "driver": spec.driver,
@@ -166,6 +191,8 @@ impl ProviderRegistry {
                     "models": self.models(&spec.instance_id).iter()
                         .map(|m| serde_json::to_value(m).unwrap_or(Value::Null))
                         .collect::<Vec<_>>(),
+                    "slashCommands": slash_commands,
+                    "skills": skills,
                 });
                 if let Some((checked, windows)) = self.usage.read().unwrap().get(&spec.instance_id) {
                     provider["usageLimits"] = json!({"checkedAt": checked, "windows": windows});

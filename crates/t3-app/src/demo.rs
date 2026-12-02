@@ -28,6 +28,8 @@ struct DemoInner {
     turns: HashMap<ThreadId, JoinHandle<()>>,
     /// Approvals the fake agent is blocked on, with the turn's prompt.
     blocked: HashMap<RequestId, (ThreadId, String)>,
+    /// Messages waiting behind each thread's running turn.
+    queues: HashMap<ThreadId, Vec<QueuedMessage>>,
     next_id: u64,
     /// How far each thread's pretend repository has come: 0 changes not committed, 1 committed,
     /// 2 pushed, 3 with a pull request.
@@ -136,6 +138,43 @@ impl DemoInner {
         self.snapshot.threads.iter().find(|t| &t.id == id).cloned()
     }
 
+    /// Tells the view what is queued for `thread_id`.
+    fn publish_queue(&mut self, thread_id: &ThreadId) {
+        let messages = self.queues.get(thread_id).cloned().unwrap_or_default();
+        let running = self.turns.contains_key(thread_id);
+        self.broadcast(Update::QueueLoaded {
+            thread_id: thread_id.clone(),
+            queue: ThreadQueue {
+                messages,
+                can_promote: running,
+                can_send_now: !running,
+                ..ThreadQueue::default()
+            },
+        });
+    }
+
+    /// The next queued message starts: it joins the conversation and the thread works again.
+    fn start_queued(&mut self, thread_id: &ThreadId, index: usize) -> Option<String> {
+        let queued = {
+            let queue = self.queues.get_mut(thread_id)?;
+            (index < queue.len()).then(|| queue.remove(index))?
+        };
+        self.publish_queue(thread_id);
+        self.broadcast(Update::ItemUpserted {
+            thread_id: thread_id.clone(),
+            item: TranscriptItem {
+                id: queued.message_id,
+                created_at: Utc::now(),
+                kind: ItemKind::UserMessage {
+                    text: queued.text.clone(),
+                    attachments: queued.attachments,
+                },
+            },
+        });
+        self.set_session(thread_id, SessionStatus::Running);
+        Some(queued.text)
+    }
+
     fn set_session(&mut self, id: &ThreadId, session: SessionStatus) {
         if let Some(mut shell) = self.shell(id) {
             shell.session = Some(session);
@@ -210,11 +249,33 @@ impl DemoBackend {
         let tid = thread_id.clone();
         let task = self.handle.spawn(async move {
             let needs_approval = runtime_mode == RuntimeMode::ApprovalRequired;
-            fake_turn(&inner, &tid, &prompt, needs_approval).await;
+            let mut prompt = prompt;
+            loop {
+                fake_turn(&inner, &tid, &prompt, needs_approval).await;
+                // A turn waiting on an approval is not over; one that ended starts the next
+                // queued message.
+                let next = {
+                    let mut g = inner.lock().unwrap();
+                    if g.blocked.values().any(|(t, _)| t == &tid) {
+                        None
+                    } else {
+                        g.start_queued(&tid, 0)
+                    }
+                };
+                match next {
+                    Some(text) => prompt = text,
+                    None => break,
+                }
+            }
+            let mut g = inner.lock().unwrap();
+            g.turns.remove(&tid);
+            g.publish_queue(&tid);
         });
-        if let Some(old) = self.inner.lock().unwrap().turns.insert(thread_id, task) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(old) = inner.turns.insert(thread_id.clone(), task) {
             old.abort();
         }
+        inner.publish_queue(&thread_id);
     }
 }
 
@@ -240,7 +301,38 @@ impl Backend for DemoBackend {
                 runtime_mode,
                 model,
                 attachments,
+                mode,
             } => {
+                let shown_attachments: Vec<MessageAttachment> = attachments
+                    .iter()
+                    .map(|a| MessageAttachment {
+                        id: format!("demo-{}", a.name),
+                        name: a.name.clone(),
+                        mime_type: a.mime_type.clone(),
+                        size_bytes: a.bytes.len() as u64,
+                        kind: match a.mime_type.starts_with("image/") {
+                            true => AttachmentKind::Image,
+                            false => AttachmentKind::File,
+                        },
+                        local: Some(a.bytes.clone()),
+                    })
+                    .collect();
+                if mode == SendMode::Queue {
+                    let mut inner = self.inner.lock().unwrap();
+                    let run_id = inner.id("run");
+                    inner
+                        .queues
+                        .entry(thread_id.clone())
+                        .or_default()
+                        .push(QueuedMessage {
+                            run_id,
+                            message_id,
+                            text,
+                            attachments: shown_attachments,
+                        });
+                    inner.publish_queue(&thread_id);
+                    return;
+                }
                 {
                     let mut inner = self.inner.lock().unwrap();
                     inner.broadcast(Update::ItemUpserted {
@@ -250,20 +342,7 @@ impl Backend for DemoBackend {
                             created_at: Utc::now(),
                             kind: ItemKind::UserMessage {
                                 text: text.clone(),
-                                attachments: attachments
-                                    .iter()
-                                    .map(|a| MessageAttachment {
-                                        id: format!("demo-{}", a.name),
-                                        name: a.name.clone(),
-                                        mime_type: a.mime_type.clone(),
-                                        size_bytes: a.bytes.len() as u64,
-                                        kind: match a.mime_type.starts_with("image/") {
-                                            true => AttachmentKind::Image,
-                                            false => AttachmentKind::File,
-                                        },
-                                        local: Some(a.bytes.clone()),
-                                    })
-                                    .collect(),
+                                attachments: shown_attachments,
                             },
                         },
                     });
@@ -280,6 +359,55 @@ impl Backend for DemoBackend {
                     }
                 }
                 self.start_turn(thread_id, text, runtime_mode);
+            }
+            Command::EditQueuedRun {
+                thread_id,
+                run_id,
+                text,
+            } => {
+                let mut inner = self.inner.lock().unwrap();
+                if let Some(queued) = inner
+                    .queues
+                    .get_mut(&thread_id)
+                    .and_then(|q| q.iter_mut().find(|m| m.run_id == run_id))
+                {
+                    queued.text = text;
+                }
+                inner.publish_queue(&thread_id);
+            }
+            Command::CancelQueuedRun { thread_id, run_id } => {
+                let mut inner = self.inner.lock().unwrap();
+                if let Some(queue) = inner.queues.get_mut(&thread_id) {
+                    queue.retain(|m| m.run_id != run_id);
+                }
+                inner.publish_queue(&thread_id);
+            }
+            // Steering restarts the demo's scripted turn with the message; starting one now is
+            // the same while nothing runs.
+            Command::SteerQueuedRun { thread_id, run_id }
+            | Command::StartQueuedRun { thread_id, run_id } => {
+                let started = {
+                    let mut inner = self.inner.lock().unwrap();
+                    let index = inner
+                        .queues
+                        .get(&thread_id)
+                        .and_then(|q| q.iter().position(|m| m.run_id == run_id));
+                    index.and_then(|ix| inner.start_queued(&thread_id, ix))
+                };
+                if let Some(text) = started {
+                    self.start_turn(thread_id, text, RuntimeMode::FullAccess);
+                }
+            }
+            Command::SearchEntries { target, query, .. } => {
+                let result = Ok(files::search(&query, PATH_SEARCH_LIMIT));
+                self.inner
+                    .lock()
+                    .unwrap()
+                    .broadcast(Update::EntriesSearched {
+                        target,
+                        query,
+                        result,
+                    });
             }
             Command::Stop { thread_id } => {
                 let mut inner = self.inner.lock().unwrap();
@@ -406,6 +534,7 @@ impl Backend for DemoBackend {
                     model,
                     runtime_mode,
                     attachments,
+                    mode: SendMode::Start,
                 });
             }
             // Demo attachments carry their bytes.
@@ -1683,6 +1812,19 @@ fn demo_catalog() -> Catalog {
             "instanceId": "claudeAgent", "driver": "claudeAgent", "displayName": "Claude",
             "enabled": true, "installed": true, "status": "ready",
             "supportsConversationRollback": true,
+            "slashCommands": [
+                {"name": "compact", "description": "Summarize the conversation and reduce context usage"},
+                {"name": "context", "description": "Show what is using the context window"},
+                {"name": "cost", "description": "Show token usage and cost for this session"},
+                {"name": "init", "description": "Create a CLAUDE.md file for this project"},
+                {"name": "review", "description": "Review a pull request"}
+            ],
+            "skills": [
+                {"name": "tdd", "description": "Test-driven development: red, green, refactor",
+                 "path": "/skills/tdd/SKILL.md", "scope": "user", "enabled": true},
+                {"name": "code-review", "description": "Review the changes since a fixed point",
+                 "path": "/skills/code-review/SKILL.md", "scope": "user", "enabled": true}
+            ],
             "models": [
                 model("claude-opus-5-5", "Claude Opus 5.5", true, &[&effort, &fast]),
                 model("claude-sonnet-5-5", "Claude Sonnet 5.5", false, &[&effort]),

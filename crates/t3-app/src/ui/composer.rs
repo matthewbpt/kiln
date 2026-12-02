@@ -17,7 +17,9 @@ use crate::theme::{ActiveTokens as _, Tokens};
 impl Workspace {
     pub(super) fn render_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let tokens = *cx.tokens();
+        self.sync_composer_menu(cx);
         let action = self.state.composer_action();
+        let running = self.state.composer_running();
         let model = self.state.composer_model();
         let mode = self.state.composer_runtime_mode().unwrap_or_default();
         let entity = cx.entity().downgrade();
@@ -74,28 +76,72 @@ impl Workspace {
         let drafting = self.state.is_drafting();
         let mode_picker = runtime_mode_button(mode, entity.clone());
 
+        let stop = Button::new("stop")
+            .icon(IconName::Square)
+            .small()
+            .danger()
+            .tooltip("Stop")
+            .on_click(cx.listener(|this, _, _, cx| this.stop_turn(cx)));
+        let editing_queued = self.state.editing_queued().is_some();
         let primary = match action {
-            ComposerAction::Stop => Button::new("stop")
-                .icon(IconName::Square)
-                .small()
-                .danger()
-                .tooltip("Stop")
-                .on_click(cx.listener(|this, _, _, cx| this.stop_turn(cx)))
-                .into_any_element(),
-            ComposerAction::Send { enabled } => Button::new("send")
-                .icon(IconName::ArrowUp)
-                .small()
-                .primary()
-                .disabled(!enabled)
-                .tooltip("Send (Enter)")
-                .on_click(cx.listener(|this, _, window, cx| this.submit_composer(window, cx)))
-                .into_any_element(),
+            ComposerAction::Stop => stop.into_any_element(),
+            ComposerAction::Send { enabled } => {
+                // While the agent works, sending queues or steers (the setting says which;
+                // ⌘/Ctrl-click does the other) and Stop stays beside it.
+                let tooltip = if editing_queued {
+                    "Save queued message (Enter)".to_owned()
+                } else if running {
+                    let first = crate::model::queue::resolve_send_mode(
+                        true,
+                        self.state.follow_up(),
+                        false,
+                        self.state.composer_can_steer(),
+                    );
+                    let (this_way, other) = if first == crate::model::SendMode::Steer {
+                        ("Steer message (Enter)", "Queue")
+                    } else {
+                        ("Queue message (Enter)", "Steer")
+                    };
+                    if self.state.composer_can_steer() {
+                        format!("{this_way} · {other} with {}-Enter", modifier_label())
+                    } else {
+                        this_way.to_owned()
+                    }
+                } else {
+                    "Send (Enter)".to_owned()
+                };
+                let send = Button::new("send")
+                    .icon(IconName::ArrowUp)
+                    .small()
+                    .primary()
+                    .disabled(!enabled)
+                    .tooltip(tooltip)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let alternate = window.modifiers().secondary(cx);
+                        this.submit_composer_with(alternate, window, cx)
+                    }));
+                if running && !editing_queued {
+                    div()
+                        .flex()
+                        .gap_1()
+                        .child(stop)
+                        .child(send)
+                        .into_any_element()
+                } else {
+                    send.into_any_element()
+                }
+            }
         };
+        let queue = self.render_queue(cx);
+        let editing_banner = self.render_queue_editing(cx);
+        let menu = self.render_composer_menu(cx);
+        let menu_open = menu.is_some();
 
         let strip = self.render_composer_attachments(cx);
         let card = div()
             .id("composer-card")
             .test_support()
+            .relative()
             .flex()
             .flex_col()
             .w_full()
@@ -113,10 +159,20 @@ impl Workspace {
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 this.attach_paths(paths.paths().to_vec(), cx);
             }))
+            .when(menu_open, |card| {
+                card.key_context("ComposerMenu")
+                    .on_action(cx.listener(Self::composer_menu_next))
+                    .on_action(cx.listener(Self::composer_menu_previous))
+                    .on_action(cx.listener(Self::composer_menu_accept))
+                    .on_action(cx.listener(Self::composer_menu_dismiss))
+            })
+            .when_some(menu, |card, menu| card.child(menu))
+            .when_some(editing_banner, |card, banner| card.child(banner))
             .when_some(strip, |card, strip| card.child(strip))
             .child(
                 div().px_2().pt_2().child(
                     Textarea::new(&self.composer)
+                        .token(|context, _, cx| super::composer_menu::mention_chip(context, cx))
                         .aria_label("Message")
                         .appearance(false)
                         .bordered(false)
@@ -159,6 +215,7 @@ impl Workspace {
             .pb_4()
             .when_some(self.render_question_card(window, cx), |d, c| d.child(c))
             .when_some(self.render_approval_card(&tokens, cx), |d, c| d.child(c))
+            .when_some(queue, |d, q| d.child(q))
             .child(card)
     }
 
@@ -240,6 +297,15 @@ impl Workspace {
                         ),
                 ),
         )
+    }
+}
+
+/// The key that does the other of queue and steer.
+fn modifier_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "⌘"
+    } else {
+        "Ctrl"
     }
 }
 

@@ -62,8 +62,8 @@ impl Workspace {
         }
         self.execute(command);
         let draft = self.state.draft().to_string();
-        self.composer
-            .update(cx, |c, cx| c.set_value(draft, window, cx));
+        // The message comes back with its file mentions as chips.
+        self.set_composer_text(&draft, window, cx);
         self.composer.focus_handle(cx).focus(window, cx);
         cx.notify();
     }

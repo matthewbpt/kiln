@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 use crate::capabilities::ProviderCapabilities;
 use crate::error::{ProviderError, Result};
 use crate::events::{ApprovalDecision, ProviderEvent};
-use crate::models::{ModelSelection, ProviderModel};
+use crate::models::{ModelSelection, ProviderModel, ProviderProbe};
 
 /// Driver kind slugs (`ProviderDriverKind`).
 pub mod driver_kind {
@@ -46,6 +46,15 @@ pub trait ProviderInstance: Send + Sync {
     fn adapter(&self) -> Arc<dyn ProviderAdapter>;
     /// Asks the provider which models it offers (a probe; no model call).
     async fn list_models(&self, cwd: PathBuf) -> Result<Vec<ProviderModel>>;
+    /// Everything the composer needs to know about the provider in `cwd`: models, slash commands
+    /// and skills. Providers that learn more than the models from their handshake override this
+    /// to ask once; the default asks for the models only.
+    async fn probe(&self, cwd: PathBuf) -> Result<ProviderProbe> {
+        Ok(ProviderProbe {
+            models: self.list_models(cwd).await?,
+            ..ProviderProbe::default()
+        })
+    }
 }
 
 /// Opens sessions for one instance.

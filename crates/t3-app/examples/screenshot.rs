@@ -8,9 +8,11 @@
 //!       [--revert N] [--turn-diff N]
 //!       [--files] [--open PATH]... [--expand DIR]... [--source] [--tab N] [--size WxH]
 //!       [--git commit|confirm:ACTION|run:ACTION]...
-//!       [--attach] [--send-attached]
+//!       [--attach] [--send-attached] [--compose TEXT] [--queue]
 //! `--attach` puts a generated image and a text file in the composer; `--send-attached` also
 //! sends them (with `--demo`, so the transcript shows them as sent).
+//! `--compose TEXT` types TEXT in the composer (`@ma` and `/` open the suggestion popup); `--queue`
+//! shows the thread working with two messages queued behind it.
 //! `--diff` / `--files` / `--tasks` open the right panel on Changes / Files / Tasks;
 //! `--select-thread ID` opens a thread by id (tasks are not in the sidebar list).
 //! Env: T3R_HOME (use a temp dir!).
@@ -97,6 +99,7 @@ fn main() {
     let mut git = Vec::<String>::new();
     let (mut revert, mut turn_diff) = (None::<usize>, None::<u64>);
     let (mut attach, mut send_attached) = (false, false);
+    let (mut compose, mut queue) = (None::<String>, false);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--pair" => options.pair = args.next(),
@@ -118,6 +121,8 @@ fn main() {
             "--expand" => expand.extend(args.next()),
             "--source" => source = true,
             "--attach" => attach = true,
+            "--compose" => compose = args.next(),
+            "--queue" => queue = true,
             "--send-attached" => {
                 attach = true;
                 send_attached = true;
@@ -227,6 +232,12 @@ fn main() {
                                 if send_attached {
                                     ws.send_for_screenshot(window, cx);
                                 }
+                            }
+                            if queue {
+                                ws.queue_for_screenshot(cx);
+                            }
+                            if let Some(text) = &compose {
+                                ws.compose_for_screenshot(text, window, cx);
                             }
                             if let Some(n) = tab {
                                 ws.activate_nth_tab_for_screenshot(n, cx);

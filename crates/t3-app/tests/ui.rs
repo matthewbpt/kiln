@@ -3758,3 +3758,396 @@ fn a_dropped_file_becomes_a_chip_and_an_unsendable_one_is_a_notice(cx: &mut Test
     })
     .unwrap();
 }
+
+// ---- the composer's popup, queue and follow-ups (F2) -----------------------------------------
+
+mod composer_f2 {
+    use super::*;
+    use std::time::Duration;
+    use t3_app::model::{
+        Catalog, ComposerTarget, EntryKind, EnvironmentId, FileEntry, ItemId, QueuedMessage,
+        SendMode, SessionStatus, ThreadQueue,
+    };
+
+    fn catalog() -> Catalog {
+        let provider = |id: &str| {
+            serde_json::json!({
+                "instanceId": id, "driver": id, "displayName": id,
+                "enabled": true, "installed": true, "status": "ready",
+                "models": [{"slug": "m1", "name": "M1", "isCustom": false},
+                           {"slug": "m2", "name": "M2", "isCustom": false}],
+                "slashCommands": [
+                    {"name": "compact", "description": "Summarize the conversation"},
+                    {"name": "cost", "description": "Show cost"}
+                ],
+                "skills": [{"name": "review", "description": "Review the changes",
+                            "path": "/s/SKILL.md", "enabled": true}]
+            })
+        };
+        Catalog::from_wire(&[provider("codex"), provider("claudeAgent")])
+    }
+
+    type Opened = (
+        WindowHandle<Root>,
+        Entity<Workspace>,
+        Rc<RefCell<Vec<Command>>>,
+        async_channel::Sender<Update>,
+    );
+
+    /// A window on the demo thread `t-relay` with the commands above available and its composer
+    /// focused.
+    fn open_composer(cx: &mut TestAppContext) -> Opened {
+        let (window, workspace, commands, _, pushed) = open_with_hooks(cx);
+        let tx = pushed.borrow().clone().unwrap();
+        tx.try_send(Update::ProvidersUpdated {
+            environment_id: EnvironmentId::new("env-local"),
+            catalog: catalog(),
+        })
+        .unwrap();
+        cx.run_until_parked();
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            window.click("thread-t-relay", cx);
+            workspace
+                .read(cx)
+                .composer_focus_handle(cx)
+                .focus(window, cx);
+        });
+        (window, workspace, commands, tx)
+    }
+
+    fn rows(window: &mut gpui_kit::Window) -> usize {
+        window.find_all("composer-menu-row-0").len()
+            + (1..30)
+                .take_while(|ix| window.try_find(format!("composer-menu-row-{ix}")).is_some())
+                .count()
+    }
+
+    #[gpui_kit::test]
+    fn a_slash_opens_the_command_list_and_enter_picks_the_highlighted_row(cx: &mut TestAppContext) {
+        let (window, workspace, commands, _tx) = open_composer(cx);
+        step_in(cx, window, &|window, cx| window.input("/", cx));
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("composer-menu").is_some());
+            // /model, /compact, /cost, /skill:review
+            assert_eq!(rows(window), 4);
+        });
+        step_in(cx, window, &|window, cx| window.press("down", cx));
+        step_in(cx, window, &|window, cx| window.press("enter", cx));
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert_eq!(workspace.read(cx).composer_value(cx), "/compact ");
+            assert_eq!(workspace.read(cx).state().draft(), "/compact ");
+            assert!(window.try_find("composer-menu").is_none());
+        });
+        // Picking is not sending.
+        assert!(commands.borrow().is_empty(), "{:?}", commands.borrow());
+    }
+
+    #[gpui_kit::test]
+    fn typing_narrows_the_list_and_escape_closes_it(cx: &mut TestAppContext) {
+        let (window, _workspace, _commands, _tx) = open_composer(cx);
+        step_in(cx, window, &|window, cx| window.input("/co", cx));
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert_eq!(rows(window), 2);
+        });
+        step_in(cx, window, &|window, cx| window.press("escape", cx));
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("composer-menu").is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn tab_picks_and_a_click_picks_the_row_clicked(cx: &mut TestAppContext) {
+        let (window, workspace, _commands, _tx) = open_composer(cx);
+        step_in(cx, window, &|window, cx| window.input("/", cx));
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            window.click("composer-menu-row-2", cx);
+        });
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert_eq!(workspace.read(cx).composer_value(cx), "/cost ");
+        });
+        step_in(cx, window, &|window, cx| window.input("$re", cx));
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert_eq!(rows(window), 1);
+        });
+        step_in(cx, window, &|window, cx| window.press("tab", cx));
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert_eq!(workspace.read(cx).composer_value(cx), "/cost $review ");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn enter_with_no_matching_command_sends_the_text(cx: &mut TestAppContext) {
+        let (window, _workspace, commands, _tx) = open_composer(cx);
+        step_in(cx, window, &|window, cx| window.input("/nothing", cx));
+        step_in(cx, window, &|window, cx| window.render_frame(cx));
+        step_in(cx, window, &|window, cx| window.press("enter", cx));
+        let sent = commands.borrow().clone();
+        assert!(
+            matches!(&sent[..], [Command::SendMessage { text, .. }] if text == "/nothing"),
+            "{sent:?}"
+        );
+    }
+
+    fn entry(path: &str) -> FileEntry {
+        FileEntry {
+            path: path.into(),
+            kind: EntryKind::File,
+            ignored: false,
+        }
+    }
+
+    #[gpui_kit::test]
+    fn at_searches_the_workspace_and_a_pick_becomes_a_chip(cx: &mut TestAppContext) {
+        let (window, workspace, commands, tx) = open_composer(cx);
+        step_in(cx, window, &|window, cx| window.input("look at @ma", cx));
+        step_in(cx, window, &|window, cx| window.render_frame(cx));
+        // The search waits out a short rest, so a word typed fast is searched once.
+        let searched = |commands: &Rc<RefCell<Vec<Command>>>| -> Vec<(String, String)> {
+            commands
+                .borrow()
+                .iter()
+                .filter_map(|c| match c {
+                    Command::SearchEntries { query, cwd, .. } => Some((query.clone(), cwd.clone())),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert!(
+            searched(&commands)
+                .iter()
+                .all(|(query, _)| query.is_empty())
+        );
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        let searches = searched(&commands);
+        let (query, cwd) = searches.last().unwrap();
+        assert_eq!(query, "ma");
+        assert!(!cwd.is_empty());
+        assert_eq!(searches.iter().filter(|(q, _)| q == "ma").count(), 1);
+
+        tx.try_send(Update::EntriesSearched {
+            target: ComposerTarget::Thread(ThreadId::new("t-relay")),
+            query: "ma".into(),
+            result: Ok(vec![entry("src/main.rs"), entry("README.md")]),
+        })
+        .unwrap();
+        cx.run_until_parked();
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert_eq!(rows(window), 2);
+        });
+        step_in(cx, window, &|window, cx| window.press("enter", cx));
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            let ws = workspace.read(cx);
+            assert_eq!(ws.composer_value(cx), "look at [main.rs](src/main.rs) ");
+            assert_eq!(ws.state().draft(), "look at [main.rs](src/main.rs) ");
+            // One atomic chip, shown by the file's name.
+            assert_eq!(ws.composer_chips(cx), ["main.rs"]);
+        });
+        // Typing on keeps the chip and sends the link as the message's text.
+        step_in(cx, window, &|window, cx| window.input("please", cx));
+        step_in(cx, window, &|window, cx| window.press("enter", cx));
+        let sent = commands.borrow().clone();
+        let Some(Command::SendMessage { text, .. }) = sent.last() else {
+            panic!("{sent:?}");
+        };
+        assert_eq!(text, "look at [main.rs](src/main.rs) please");
+    }
+
+    #[gpui_kit::test]
+    fn a_chip_is_removed_whole_by_backspace(cx: &mut TestAppContext) {
+        let (window, workspace, _commands, tx) = open_composer(cx);
+        step_in(cx, window, &|window, cx| window.input("@ma", cx));
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        tx.try_send(Update::EntriesSearched {
+            target: ComposerTarget::Thread(ThreadId::new("t-relay")),
+            query: "ma".into(),
+            result: Ok(vec![entry("src/main.rs")]),
+        })
+        .unwrap();
+        cx.run_until_parked();
+        step_in(cx, window, &|window, cx| window.render_frame(cx));
+        step_in(cx, window, &|window, cx| window.press("tab", cx));
+        step_in(cx, window, &|window, cx| window.press("backspace", cx));
+        step_in(cx, window, &|window, cx| window.press("backspace", cx));
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert_eq!(workspace.read(cx).composer_value(cx), "");
+            assert!(workspace.read(cx).composer_chips(cx).is_empty());
+        });
+    }
+
+    fn make_running(
+        cx: &mut TestAppContext,
+        window: WindowHandle<Root>,
+        workspace: &Entity<Workspace>,
+        tx: &async_channel::Sender<Update>,
+    ) {
+        let mut shell = cx.update(|cx| {
+            workspace
+                .read(cx)
+                .state()
+                .thread(&ThreadId::new("t-relay"))
+                .unwrap()
+                .clone()
+        });
+        shell.session = Some(SessionStatus::Running);
+        tx.try_send(Update::ThreadUpserted(shell)).unwrap();
+        cx.run_until_parked();
+        step_in(cx, window, &|window, cx| window.render_frame(cx));
+    }
+
+    #[gpui_kit::test]
+    fn while_the_agent_works_enter_steers_and_the_modifier_queues(cx: &mut TestAppContext) {
+        let (window, workspace, commands, tx) = open_composer(cx);
+        make_running(cx, window, &workspace, &tx);
+        step_in(cx, window, &|window, cx| {
+            // Stop, and a send beside it once there is text.
+            assert!(window.try_find("stop").is_some());
+            window.input("one more thing", cx);
+        });
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("send").is_some());
+            assert!(window.try_find("stop").is_some());
+        });
+        step_in(cx, window, &|window, cx| window.press("enter", cx));
+        step_in(cx, window, &|window, cx| window.input("and this", cx));
+        step_in(cx, window, &|window, cx| {
+            window.press("secondary-enter", cx)
+        });
+        let modes: Vec<SendMode> = commands
+            .borrow()
+            .iter()
+            .filter_map(|c| match c {
+                Command::SendMessage { mode, .. } => Some(*mode),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(modes, [SendMode::Steer, SendMode::Queue]);
+    }
+
+    fn queued(run: &str, text: &str) -> QueuedMessage {
+        QueuedMessage {
+            run_id: run.into(),
+            message_id: ItemId::new(format!("m-{run}")),
+            text: text.into(),
+            attachments: Vec::new(),
+        }
+    }
+
+    #[gpui_kit::test]
+    fn queued_messages_show_above_the_composer_and_can_be_removed_steered_or_edited(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, workspace, commands, tx) = open_composer(cx);
+        make_running(cx, window, &workspace, &tx);
+        tx.try_send(Update::QueueLoaded {
+            thread_id: ThreadId::new("t-relay"),
+            queue: ThreadQueue {
+                messages: vec![queued("r1", "first thing"), queued("r2", "second thing")],
+                can_promote: true,
+                ..ThreadQueue::default()
+            },
+        })
+        .unwrap();
+        cx.run_until_parked();
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("queued-messages").is_some());
+            assert!(window.try_find("queued-row-r1").is_some());
+            assert!(window.try_find("queued-row-r2").is_some());
+            // Not sendable now: the agent is still working.
+            assert!(window.try_find("queued-send-now-r1").is_none());
+            window.click("queued-remove-r1", cx);
+        });
+        step_in(cx, window, &|window, cx| {
+            window.click("queued-steer-r2", cx);
+        });
+        let sent = commands.borrow().clone();
+        assert!(
+            matches!(
+                &sent[..],
+                [
+                    Command::CancelQueuedRun { run_id: a, .. },
+                    Command::SteerQueuedRun { run_id: b, .. }
+                ] if a == "r1" && b == "r2"
+            ),
+            "{sent:?}"
+        );
+        commands.borrow_mut().clear();
+
+        step_in(cx, window, &|window, cx| window.click("queued-edit-r2", cx));
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert_eq!(workspace.read(cx).composer_value(cx), "second thing");
+            assert!(window.try_find("queued-editing").is_some());
+            window.input("!", cx);
+        });
+        step_in(cx, window, &|window, cx| window.press("enter", cx));
+        let sent = commands.borrow().clone();
+        assert!(
+            matches!(
+                &sent[..],
+                [Command::EditQueuedRun { run_id, text, .. }]
+                    if run_id == "r2" && text == "second thing!"
+            ),
+            "{sent:?}"
+        );
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("queued-editing").is_none());
+            assert_eq!(workspace.read(cx).composer_value(cx), "");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_stopped_threads_queue_offers_send_now_and_cancelling_an_edit_restores_the_draft(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, workspace, commands, tx) = open_composer(cx);
+        tx.try_send(Update::QueueLoaded {
+            thread_id: ThreadId::new("t-relay"),
+            queue: ThreadQueue {
+                messages: vec![queued("r1", "first thing")],
+                can_send_now: true,
+                held: true,
+                ..ThreadQueue::default()
+            },
+        })
+        .unwrap();
+        cx.run_until_parked();
+        step_in(cx, window, &|window, cx| window.input("my draft", cx));
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("queued-steer-r1").is_none());
+            window.click("queued-edit-r1", cx);
+        });
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert_eq!(workspace.read(cx).composer_value(cx), "first thing");
+            window.click("queued-edit-cancel", cx);
+        });
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert_eq!(workspace.read(cx).composer_value(cx), "my draft");
+            window.click("queued-send-now-r1", cx);
+        });
+        let sent = commands.borrow().clone();
+        assert!(
+            matches!(&sent[..], [Command::StartQueuedRun { run_id, .. }] if run_id == "r1"),
+            "{sent:?}"
+        );
+    }
+}

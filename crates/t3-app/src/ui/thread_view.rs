@@ -318,7 +318,7 @@ impl Workspace {
                                         .py_2p5()
                                         .rounded_xl()
                                         .bg(tokens.message_surface)
-                                        .child(text.clone()),
+                                        .child(message_text(text, tokens)),
                                 )
                             }),
                     )
@@ -697,5 +697,21 @@ fn status_pill(status: ThreadStatus, tokens: &Tokens) -> impl IntoElement {
         .text_color(color)
         .child(div().size(px(6.)).rounded_full().bg(color))
         .child(label)
+        .into_any_element()
+}
+
+/// A user message's text, with its file mentions shown as marked file names.
+fn message_text(text: &str, tokens: &Tokens) -> AnyElement {
+    let (shown, marks) = crate::model::composer_menu::mentions_as_names(text);
+    if marks.is_empty() {
+        return text.to_owned().into_any_element();
+    }
+    let style = HighlightStyle {
+        background_color: Some(tokens.muted),
+        font_weight: Some(FontWeight::MEDIUM),
+        ..Default::default()
+    };
+    StyledText::new(shown)
+        .with_highlights(marks.into_iter().map(|range| (range, style)))
         .into_any_element()
 }

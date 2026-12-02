@@ -23,7 +23,9 @@ use crate::model::{
     ThreadActivity, ThreadCheckpoints, ThreadId, ThreadPullRequests, ThreadShell, ToolStatus,
     TranscriptItem, TurnChanges, WorkspacePlan,
 };
-use crate::model::{DelegatedFrom, Lineage, RemoteTask, Task, TaskStatus};
+use crate::model::{
+    DelegatedFrom, Lineage, QueuedMessage, RemoteTask, SendMode, Task, TaskStatus, ThreadQueue,
+};
 use crate::model::{IssueRef, IssueStatus, IssueTone, ThreadIssues};
 
 // ---- environments, projects, threads ---------------------------------------------------
@@ -579,10 +581,116 @@ fn background_work_holds_completion(tasks: &[wire::PendingBackgroundTask]) -> bo
 pub fn transcript(projection: &wire::ThreadProjection) -> Vec<TranscriptItem> {
     let mut rows: Vec<&wire::ProjectedTurnItem> = projection.visible_turn_items.iter().collect();
     rows.sort_by_key(|row| row.position);
+    // A message waiting for its turn is shown above the composer, not in the conversation
+    // (T3's `activeVisibleTurnItems`); it joins the transcript when its run starts.
+    let queued: std::collections::HashSet<&str> = projection
+        .runs
+        .iter()
+        .filter(|run| run.status == wire::RunStatus::Queued)
+        .map(|run| run.user_message_id.as_str())
+        .collect();
     rows.into_iter()
         .filter_map(|row| row.item.known())
+        .filter(|item| {
+            !matches!(&item.body, wire::TurnItemBody::UserMessage(m) if queued.contains(m.message_id.as_str()))
+        })
         .filter_map(|item| transcript_item(item, projection))
         .collect()
+}
+
+// ---- the queue ---------------------------------------------------------------------------------
+
+/// The thread's queued messages and what can be done with them (`deriveThreadQueueWorkflowState`).
+pub fn queue(projection: &wire::ThreadProjection) -> ThreadQueue {
+    use wire::RunStatus as R;
+    let active = projection.runs.iter().rev().find(|run| {
+        matches!(
+            run.status,
+            R::Preparing | R::Starting | R::Running | R::Waiting
+        )
+    });
+    // Delegated completions and notifications queue themselves; they are not the person's.
+    let automatic: std::collections::HashSet<&str> = projection
+        .messages
+        .iter()
+        .filter(|m| m.delegated_completion.is_some() || m.notification.is_some())
+        .map(|m| m.id.as_str())
+        .collect();
+    let mut queued: Vec<&wire::Run> = projection
+        .runs
+        .iter()
+        .filter(|run| run.status == R::Queued && !automatic.contains(run.user_message_id.as_str()))
+        .collect();
+    queued.sort_by_key(|run| {
+        (
+            run.queue_position.flatten().unwrap_or(run.ordinal),
+            run.ordinal,
+        )
+    });
+    let messages = queued
+        .into_iter()
+        .map(|run| {
+            let message = projection
+                .messages
+                .iter()
+                .find(|m| m.id == run.user_message_id);
+            QueuedMessage {
+                run_id: run.id.as_str().to_owned(),
+                message_id: ItemId::new(run.user_message_id.as_str()),
+                text: message.map_or_else(|| "Queued message".to_owned(), |m| m.text.clone()),
+                attachments: message
+                    .map(|m| m.attachments.iter().map(Into::into).collect())
+                    .unwrap_or_default(),
+            }
+        })
+        .collect();
+    // The provider session the thread's runs are on says whether it takes steering input; no
+    // session yet reads as yes.
+    let can_steer = projection
+        .provider_sessions
+        .iter()
+        .rev()
+        .find(|s| {
+            !matches!(
+                s.status,
+                wire::ProviderSessionStatus::Stopped | wire::ProviderSessionStatus::Error
+            )
+        })
+        .map(|s| &s.capabilities.turns)
+        .is_none_or(|turns| {
+            turns.supports_active_steering
+                || (turns.supports_interrupt && turns.supports_steering_by_interrupt_restart)
+        });
+    let has_running_turn = active.is_some_and(|run| {
+        run.status == R::Running
+            && run.active_attempt_id.is_some()
+            && projection.provider_turns.iter().any(|turn| {
+                turn.run_attempt_id == run.active_attempt_id
+                    && turn.status == wire::ProviderTurnStatus::Running
+            })
+    });
+    let can_promote = active
+        .is_some_and(|run| matches!(run.status, R::Preparing | R::Starting) && can_steer)
+        || (has_running_turn && can_steer);
+    ThreadQueue {
+        messages,
+        held: projection
+            .runs
+            .iter()
+            .any(|run| run.status == R::Queued && run.queue_held == Some(true)),
+        can_steer,
+        can_promote,
+        can_send_now: active.is_none()
+            && projection.thread.archived_at.is_none()
+            && projection.thread.deleted_at.is_none(),
+    }
+}
+
+/// The `projects.searchEntries` input for what follows `@`.
+pub fn search_entries_input(cwd: &str, query: &str) -> Value {
+    // T3 sends at most 256 characters, never cutting a character in two.
+    let query: String = query.trim().chars().take(256).collect();
+    serde_json::json!({"cwd": cwd, "query": query, "limit": crate::model::PATH_SEARCH_LIMIT})
 }
 
 fn transcript_item(
@@ -1001,6 +1109,7 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
             runtime_mode: _,
             // Uploaded first; the backend puts the uploaded attachments in.
             attachments: _,
+            mode,
         } => Some(wire::Command::MessageDispatch(Box::new(
             wire::MessageDispatch {
                 notification: None,
@@ -1028,12 +1137,53 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
                 steer_follow_up_of_run_id: None,
                 steer_follow_up_after_run_ordinal: None,
                 usage_limit_recovery_request_id: None,
-                delivery_intent: None,
+                // As T3's `dispatchThreadMessage`: a queued message names no intent and waits
+                // its turn; the others ask the server to start, or to steer the running turn.
+                delivery_intent: match mode {
+                    SendMode::Start => Some(wire::DeliveryIntent::Auto),
+                    SendMode::Steer => Some(wire::DeliveryIntent::Steer),
+                    SendMode::Queue => None,
+                },
                 explicit_queue: None,
                 delegated_completion: None,
-                dispatch_mode: wire::DispatchMode::StartImmediately,
+                dispatch_mode: match mode {
+                    SendMode::Queue => wire::DispatchMode::QueueAfterActive,
+                    SendMode::Start | SendMode::Steer => wire::DispatchMode::StartImmediately,
+                },
             },
         ))),
+        Command::EditQueuedRun {
+            thread_id,
+            run_id,
+            text,
+        } => Some(wire::Command::QueuedRunEdit {
+            model_selection: None,
+            context: None,
+            command_id: command_id(),
+            thread_id: wire_ids::ThreadId::new(thread_id.as_str()),
+            run_id: wire_ids::RunId::new(run_id.as_str()),
+            text: text.clone(),
+            // Absent: the message keeps its attachments.
+            attachments: None,
+        }),
+        Command::CancelQueuedRun { thread_id, run_id } => Some(wire::Command::QueuedRunCancel {
+            command_id: command_id(),
+            thread_id: wire_ids::ThreadId::new(thread_id.as_str()),
+            run_id: wire_ids::RunId::new(run_id.as_str()),
+        }),
+        Command::StartQueuedRun { thread_id, run_id } => Some(wire::Command::QueuedRunStart {
+            command_id: command_id(),
+            thread_id: wire_ids::ThreadId::new(thread_id.as_str()),
+            run_id: wire_ids::RunId::new(run_id.as_str()),
+        }),
+        Command::SteerQueuedRun { thread_id, run_id } => {
+            Some(wire::Command::QueuedMessagePromoteToSteer {
+                command_id: command_id(),
+                thread_id: wire_ids::ThreadId::new(thread_id.as_str()),
+                queued_run_id: wire_ids::RunId::new(run_id.as_str()),
+                target_run_id: facts.active_run_id.clone()?,
+            })
+        }
         Command::Stop { thread_id } => Some(wire::Command::RunInterrupt {
             command_id: command_id(),
             thread_id: wire_ids::ThreadId::new(thread_id.as_str()),
@@ -1233,6 +1383,7 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
         | Command::PullGitBranch { .. }
         | Command::ListDirectory { .. }
         | Command::ReadFile { .. }
+        | Command::SearchEntries { .. }
         | Command::RenameProject { .. }
         | Command::SetProjectArchived { .. }
         | Command::SetProjectPinned { .. }

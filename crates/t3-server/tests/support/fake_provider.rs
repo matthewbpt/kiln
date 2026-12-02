@@ -150,6 +150,35 @@ impl ProviderInstance for FakeInstance {
     async fn list_models(&self, _cwd: PathBuf) -> Result<Vec<ProviderModel>> {
         Ok(FakeProvider::models())
     }
+    async fn probe(&self, _cwd: PathBuf) -> Result<t3_providers::models::ProviderProbe> {
+        use t3_providers::models::{ProviderSkill, ProviderSlashCommand, SlashCommandInput};
+        Ok(t3_providers::models::ProviderProbe {
+            models: FakeProvider::models(),
+            slash_commands: vec![
+                ProviderSlashCommand {
+                    name: "compact".into(),
+                    description: Some("Summarize the conversation".into()),
+                    input: Some(SlashCommandInput {
+                        hint: "<instructions>".into(),
+                    }),
+                },
+                ProviderSlashCommand {
+                    name: "cost".into(),
+                    description: None,
+                    input: None,
+                },
+            ],
+            skills: vec![ProviderSkill {
+                name: "review".into(),
+                description: Some("Review the changes".into()),
+                path: "/skills/review/SKILL.md".into(),
+                scope: Some("user".into()),
+                enabled: true,
+                user_invocation_only: Some(true),
+                user_invocable: None,
+            }],
+        })
+    }
 }
 
 struct FakeAdapter {

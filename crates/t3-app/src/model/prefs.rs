@@ -8,6 +8,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use super::notifications::{NotificationMode, NotificationSettings};
+use super::queue::FollowUp;
 use super::types::{ModelSelection, OptionValue, ProviderKind};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -115,6 +116,8 @@ pub struct Preferences {
     pub sidebar_mode: SidebarListMode,
     pub confirmations: Confirmations,
     pub notifications: NotificationSettings,
+    /// What Enter does while the agent works (T3's `followUpBehavior`).
+    pub follow_up: FollowUp,
     pub default_model: Option<ModelSelection>,
     /// Project id → the model last picked there.
     pub last_models: BTreeMap<String, ModelSelection>,
@@ -185,6 +188,7 @@ impl Preferences {
             "confirmThreadUnpin": self.confirmations.thread_unpin,
             "notificationMode": self.notifications.mode.wire(),
             "inAppNotificationsEnabled": self.notifications.in_app,
+            "followUpBehavior": self.follow_up.wire(),
             "defaultModel": self.default_model.as_ref().map(model_json),
             "lastModels": self.last_models.iter()
                 .map(|(project, model)| (project.clone(), model_json(model)))
@@ -226,6 +230,11 @@ impl Preferences {
                     .and_then(Value::as_bool)
                     .unwrap_or_default(),
             },
+            follow_up: value
+                .get("followUpBehavior")
+                .and_then(Value::as_str)
+                .and_then(FollowUp::parse)
+                .unwrap_or_default(),
             default_model: value.get("defaultModel").and_then(model_from_json),
             last_models: value
                 .get("lastModels")
@@ -287,6 +296,7 @@ mod tests {
                 mode: NotificationMode::NotificationsAndSound,
                 in_app: true,
             },
+            follow_up: FollowUp::Queue,
             default_model: Some(model(
                 "claudeAgent",
                 "claude-opus-5-5",

@@ -1,0 +1,585 @@
+//! The composer's popup and queue as the app state runs them.
+
+use chrono::{DateTime, TimeZone, Utc};
+use serde_json::json;
+
+use crate::model::composer_menu::{MenuItem, TriggerKind};
+use crate::model::files::{EntryKind, FileEntry};
+use crate::model::*;
+
+fn t(min: i64) -> DateTime<Utc> {
+    Utc.timestamp_opt(1_790_000_000 + min * 60, 0).unwrap()
+}
+
+fn claude_catalog() -> Catalog {
+    Catalog::from_wire(&[json!({
+        "instanceId": "claudeAgent", "driver": "claudeAgent", "displayName": "Claude",
+        "enabled": true, "installed": true, "status": "ready",
+        "models": [
+            {"slug": "claude-sonnet-5-5", "name": "Sonnet 5.5", "isCustom": false},
+            {"slug": "claude-opus-5-5", "name": "Opus 5.5", "isCustom": false}
+        ],
+        "slashCommands": [
+            {"name": "compact", "description": "Summarize the conversation",
+             "input": {"hint": "<instructions>"}},
+            {"name": "clear", "description": "Provider clear"},
+            {"name": "model", "description": "Provider model"},
+            {"name": "review"},
+            {"name": "cost", "description": "Show cost"}
+        ],
+        "skills": [
+            {"name": "review", "description": "Review the changes", "path": "/s/review/SKILL.md",
+             "scope": "user", "enabled": true},
+            {"name": "hidden", "path": "/s/hidden/SKILL.md", "enabled": true, "userInvocable": false},
+            {"name": "off", "path": "/s/off/SKILL.md", "enabled": false}
+        ]
+    })])
+}
+
+fn state() -> AppState {
+    let mut s = AppState::default();
+    let local = EnvironmentId::new("local");
+    s.apply(Update::Snapshot(Snapshot {
+        environments: vec![Environment {
+            id: local.clone(),
+            label: "local".into(),
+            kind: EnvironmentKind::Local,
+            connection: ConnectionState::Connected,
+            scratch_root: None,
+        }],
+        projects: vec![Project {
+            id: ProjectId::new("p"),
+            environment_id: local.clone(),
+            name: "p".into(),
+            workspace_root: "/src/p".into(),
+            archived: false,
+            repository_key: None,
+            repository_name: None,
+            repository_at_root: false,
+            default_workspace: None,
+            pinned: false,
+            settings: Default::default(),
+        }],
+        threads: vec![ThreadShell {
+            id: ThreadId::new("t1"),
+            project_id: ProjectId::new("p"),
+            title: "t1".into(),
+            session: None,
+            has_pending_approval: false,
+            last_error: None,
+            created_at: t(1),
+            updated_at: t(1),
+            branch: None,
+            worktree_path: Some("/wt/t1".into()),
+            model: ModelSelection::new(ProviderKind::ClaudeAgent, "claude-sonnet-5-5"),
+            runtime_mode: RuntimeMode::FullAccess,
+            archived: false,
+            activity: ThreadActivity::default(),
+            pull_requests: Default::default(),
+            issues: Default::default(),
+            lineage: Default::default(),
+        }],
+        catalogs: vec![(local, claude_catalog())],
+        ..Default::default()
+    }));
+    s.select(&ThreadId::new("t1"));
+    s
+}
+
+fn labels(s: &AppState) -> Vec<String> {
+    s.composer_menu()
+        .map(|m| m.items.iter().map(MenuItem::label).collect())
+        .unwrap_or_default()
+}
+
+fn typed(s: &mut AppState, text: &str) -> Vec<Command> {
+    s.set_draft(text);
+    s.composer_text_changed(text, text.len())
+}
+
+// ---- `/` -----------------------------------------------------------------------------------
+
+#[test]
+fn a_slash_at_the_start_lists_the_built_ins_the_providers_commands_and_its_skills() {
+    let mut s = state();
+    assert!(typed(&mut s, "/").is_empty());
+    // T3's /model replaces the provider's; /clear is not offered; a command with a skill's name
+    // shows once, as the skill.
+    assert_eq!(
+        labels(&s),
+        ["/model", "/compact", "/clear", "/cost", "/skill:review"]
+    );
+    assert_eq!(s.composer_menu().unwrap().kind(), Some(TriggerKind::Slash));
+}
+
+#[test]
+fn typing_narrows_the_commands() {
+    let mut s = state();
+    typed(&mut s, "/co");
+    // Both start with "co"; the shorter name ranks first, as in T3.
+    assert_eq!(labels(&s), ["/cost", "/compact"]);
+    typed(&mut s, "/zzz");
+    assert!(s.composer_menu().unwrap().items.is_empty());
+    assert_eq!(
+        s.composer_menu().unwrap().empty_message(),
+        "No matching command."
+    );
+}
+
+#[test]
+fn away_from_the_start_only_skills_and_model_remain() {
+    let mut s = state();
+    typed(&mut s, "please /");
+    assert_eq!(labels(&s), ["/model", "/skill:review"]);
+}
+
+#[test]
+fn a_dollar_lists_skills_only() {
+    let mut s = state();
+    typed(&mut s, "use $re");
+    assert_eq!(labels(&s), ["/skill:review"]);
+}
+
+#[test]
+fn picking_a_command_writes_its_name_and_a_space() {
+    let mut s = state();
+    typed(&mut s, "/comp");
+    let accept = s.accept_menu_item(None, "/comp").unwrap();
+    assert_eq!(
+        accept,
+        MenuAccept::Replace {
+            range: 0..5,
+            text: "/compact ".into(),
+            mention: None
+        }
+    );
+    assert!(s.composer_menu().is_none());
+}
+
+#[test]
+fn picking_a_skill_writes_slash_name_for_claude_at_the_start_and_dollar_name_elsewhere() {
+    let mut s = state();
+    typed(&mut s, "/rev");
+    assert_eq!(
+        s.accept_menu_item(None, "/rev"),
+        Some(MenuAccept::Replace {
+            range: 0..4,
+            text: "/review ".into(),
+            mention: None
+        })
+    );
+    typed(&mut s, "do $rev");
+    assert_eq!(
+        s.accept_menu_item(None, "do $rev"),
+        Some(MenuAccept::Replace {
+            range: 3..7,
+            text: "$review ".into(),
+            mention: None
+        })
+    );
+}
+
+#[test]
+fn model_opens_the_model_list_which_stays_until_something_is_typed() {
+    let mut s = state();
+    typed(&mut s, "/mod");
+    let accept = s.accept_menu_item(None, "/mod").unwrap();
+    assert_eq!(accept, MenuAccept::OpenModels { range: 0..4 });
+    s.set_draft("");
+    s.open_model_menu("");
+    assert_eq!(labels(&s), ["Sonnet 5.5", "Opus 5.5"]);
+    // The caret moving without a change keeps it.
+    assert!(s.composer_text_changed("", 0).is_empty());
+    assert!(s.composer_menu().is_some());
+    s.move_menu_highlight(1);
+    assert_eq!(
+        s.accept_menu_item(None, ""),
+        Some(MenuAccept::PickModel {
+            instance_id: "claudeAgent".into(),
+            slug: "claude-opus-5-5".into()
+        })
+    );
+    // Typing closes it.
+    s.open_model_menu("");
+    s.composer_text_changed("h", 1);
+    assert!(s.composer_menu().is_none());
+}
+
+#[test]
+fn the_highlight_wraps_and_the_menu_closes_when_the_word_stops_being_a_trigger() {
+    let mut s = state();
+    typed(&mut s, "/");
+    s.move_menu_highlight(-1);
+    assert_eq!(s.composer_menu().unwrap().highlighted, 4);
+    s.move_menu_highlight(1);
+    assert_eq!(s.composer_menu().unwrap().highlighted, 0);
+    s.composer_text_changed("/ ", 2);
+    assert!(s.composer_menu().is_none());
+}
+
+// ---- `@` -----------------------------------------------------------------------------------
+
+fn entry(path: &str, kind: EntryKind) -> FileEntry {
+    FileEntry {
+        path: path.into(),
+        kind,
+        ignored: false,
+    }
+}
+
+#[test]
+fn an_at_searches_the_threads_worktree() {
+    let mut s = state();
+    let commands = typed(&mut s, "see @sr");
+    let [
+        Command::SearchEntries {
+            target,
+            environment_id,
+            cwd,
+            query,
+        },
+    ] = commands.as_slice()
+    else {
+        panic!("{commands:?}");
+    };
+    assert_eq!(*target, ComposerTarget::Thread(ThreadId::new("t1")));
+    assert_eq!(environment_id.as_str(), "local");
+    assert_eq!(cwd, "/wt/t1");
+    assert_eq!(query, "sr");
+    let menu = s.composer_menu().unwrap();
+    assert!(menu.loading && menu.items.is_empty());
+    assert_eq!(menu.empty_message(), "Searching…");
+}
+
+#[test]
+fn the_answer_fills_the_popup_and_a_pick_becomes_a_chip_with_its_trailing_space() {
+    let mut s = state();
+    typed(&mut s, "see @sr");
+    s.apply(Update::EntriesSearched {
+        target: ComposerTarget::Thread(ThreadId::new("t1")),
+        query: "sr".into(),
+        result: Ok(vec![
+            entry("src/main.rs", EntryKind::File),
+            entry("src", EntryKind::Directory),
+        ]),
+    });
+    assert_eq!(labels(&s), ["main.rs", "src"]);
+    assert!(!s.composer_menu().unwrap().loading);
+    let text = "see @sr please";
+    s.composer_text_changed(text, 7);
+    let accept = s.accept_menu_item(None, text).unwrap();
+    // The space after the word is swallowed: the link brings its own.
+    assert_eq!(
+        accept,
+        MenuAccept::Replace {
+            range: 4..8,
+            text: "[main.rs](src/main.rs) ".into(),
+            mention: Some(0.."[main.rs](src/main.rs)".len())
+        }
+    );
+}
+
+#[test]
+fn a_late_answer_for_an_older_query_is_ignored() {
+    let mut s = state();
+    typed(&mut s, "@a");
+    let commands = typed(&mut s, "@ab");
+    assert_eq!(commands.len(), 1);
+    s.apply(Update::EntriesSearched {
+        target: ComposerTarget::Thread(ThreadId::new("t1")),
+        query: "a".into(),
+        result: Ok(vec![entry("a.rs", EntryKind::File)]),
+    });
+    assert!(s.composer_menu().unwrap().items.is_empty());
+    assert!(s.composer_menu().unwrap().loading);
+    s.apply(Update::EntriesSearched {
+        target: ComposerTarget::Thread(ThreadId::new("t1")),
+        query: "ab".into(),
+        result: Ok(vec![entry("ab.rs", EntryKind::File)]),
+    });
+    assert_eq!(labels(&s), ["ab.rs"]);
+}
+
+#[test]
+fn the_last_answer_stays_up_while_the_next_is_awaited_and_no_search_repeats() {
+    let mut s = state();
+    typed(&mut s, "@a");
+    s.apply(Update::EntriesSearched {
+        target: ComposerTarget::Thread(ThreadId::new("t1")),
+        query: "a".into(),
+        result: Ok(vec![entry("a.rs", EntryKind::File)]),
+    });
+    // Moving the caret within the same word asks nothing new.
+    assert!(s.composer_text_changed("@a", 2).is_empty());
+    assert_eq!(labels(&s), ["a.rs"]);
+    // Another letter keeps the old rows until the answer comes.
+    assert_eq!(typed(&mut s, "@ab").len(), 1);
+    assert_eq!(labels(&s), ["a.rs"]);
+    assert!(s.composer_menu().unwrap().loading);
+}
+
+#[test]
+fn a_failed_search_shows_no_files() {
+    let mut s = state();
+    typed(&mut s, "@a");
+    s.apply(Update::EntriesSearched {
+        target: ComposerTarget::Thread(ThreadId::new("t1")),
+        query: "a".into(),
+        result: Err("outside the workspace".into()),
+    });
+    let menu = s.composer_menu().unwrap();
+    assert!(menu.items.is_empty() && !menu.loading);
+    assert_eq!(menu.empty_message(), "No matching files or folders.");
+}
+
+#[test]
+fn an_answer_for_another_composer_is_ignored() {
+    let mut s = state();
+    typed(&mut s, "@a");
+    s.apply(Update::EntriesSearched {
+        target: ComposerTarget::Draft,
+        query: "a".into(),
+        result: Ok(vec![entry("a.rs", EntryKind::File)]),
+    });
+    assert!(s.composer_menu().unwrap().items.is_empty());
+}
+
+// ---- sending while the agent works ---------------------------------------------------------
+
+fn running(s: &mut AppState) {
+    let mut shell = s.thread(&ThreadId::new("t1")).unwrap().clone();
+    shell.session = Some(SessionStatus::Running);
+    s.apply(Update::ThreadUpserted(shell));
+}
+
+fn queued(run: &str, text: &str) -> QueuedMessage {
+    QueuedMessage {
+        run_id: run.into(),
+        message_id: ItemId::new(format!("m-{run}")),
+        text: text.into(),
+        attachments: Vec::new(),
+    }
+}
+
+fn sent(command: Option<Command>) -> (SendMode, String) {
+    match command {
+        Some(Command::SendMessage { mode, text, .. }) => (mode, text),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_running_thread_shows_stop_until_there_is_something_to_send() {
+    let mut s = state();
+    running(&mut s);
+    assert_eq!(s.composer_action(), ComposerAction::Stop);
+    s.set_draft("also");
+    assert_eq!(s.composer_action(), ComposerAction::Send { enabled: true });
+    // Stop still works with a draft in the box.
+    assert!(s.stop().is_some());
+}
+
+#[test]
+fn enter_steers_by_default_and_the_modifier_queues() {
+    let mut s = state();
+    running(&mut s);
+    s.set_draft("one");
+    let (mode, text) = sent(s.submit_composer(t(2)));
+    assert_eq!((mode, text.as_str()), (SendMode::Steer, "one"));
+    // A steer joins the conversation at once.
+    assert_eq!(s.transcript(&ThreadId::new("t1")).items().len(), 1);
+
+    s.set_draft("two");
+    assert_eq!(sent(s.submit_composer_with(t(3), true)).0, SendMode::Queue);
+}
+
+#[test]
+fn a_queued_message_waits_above_the_composer_not_in_the_conversation() {
+    let mut s = state();
+    running(&mut s);
+    s.set_follow_up(FollowUp::Queue);
+    s.set_draft("later");
+    let (mode, _) = sent(s.submit_composer(t(2)));
+    assert_eq!(mode, SendMode::Queue);
+    assert!(s.transcript(&ThreadId::new("t1")).items().is_empty());
+    assert_eq!(s.draft(), "");
+    // The other way round with the modifier.
+    s.set_draft("now");
+    assert_eq!(sent(s.submit_composer_with(t(3), true)).0, SendMode::Steer);
+}
+
+#[test]
+fn a_provider_that_cannot_steer_always_queues() {
+    let mut s = state();
+    running(&mut s);
+    s.apply(Update::QueueLoaded {
+        thread_id: ThreadId::new("t1"),
+        queue: ThreadQueue {
+            can_steer: false,
+            ..ThreadQueue::default()
+        },
+    });
+    s.set_draft("x");
+    assert_eq!(sent(s.submit_composer(t(2))).0, SendMode::Queue);
+    s.set_draft("y");
+    assert_eq!(sent(s.submit_composer_with(t(3), true)).0, SendMode::Queue);
+}
+
+#[test]
+fn an_idle_thread_starts_a_run() {
+    let mut s = state();
+    s.set_draft("go");
+    assert_eq!(sent(s.submit_composer(t(2))).0, SendMode::Start);
+}
+
+#[test]
+fn the_queue_of_the_open_thread_is_what_the_server_sent() {
+    let mut s = state();
+    assert!(s.queue().is_empty());
+    s.apply(Update::QueueLoaded {
+        thread_id: ThreadId::new("t1"),
+        queue: ThreadQueue {
+            messages: vec![queued("r1", "first"), queued("r2", "second")],
+            can_promote: true,
+            ..ThreadQueue::default()
+        },
+    });
+    assert_eq!(s.queue().messages.len(), 2);
+    assert!(s.queue().can_promote);
+    // Gone with the thread.
+    s.apply(Update::ThreadRemoved(ThreadId::new("t1")));
+    assert!(s.queue().is_empty());
+}
+
+// ---- editing a queued message ----------------------------------------------------------------
+
+fn with_queue(s: &mut AppState) {
+    s.apply(Update::QueueLoaded {
+        thread_id: ThreadId::new("t1"),
+        queue: ThreadQueue {
+            messages: vec![queued("r1", "first"), queued("r2", "second")],
+            ..ThreadQueue::default()
+        },
+    });
+}
+
+#[test]
+fn editing_loads_the_message_and_saving_edits_that_run() {
+    let mut s = state();
+    with_queue(&mut s);
+    s.set_draft("my draft");
+    assert_eq!(s.begin_edit_queued("r2"), Some("second".into()));
+    assert_eq!(s.draft(), "second");
+    assert_eq!(s.editing_queued().unwrap().run_id, "r2");
+    s.set_draft("second, better");
+    assert_eq!(
+        s.submit_composer(t(2)),
+        Some(Command::EditQueuedRun {
+            thread_id: ThreadId::new("t1"),
+            run_id: "r2".into(),
+            text: "second, better".into()
+        })
+    );
+    // The draft that was there comes back.
+    assert_eq!(s.draft(), "my draft");
+    assert!(s.editing_queued().is_none());
+}
+
+#[test]
+fn cancelling_an_edit_restores_the_draft() {
+    let mut s = state();
+    with_queue(&mut s);
+    s.set_draft("my draft");
+    s.begin_edit_queued("r1");
+    assert_eq!(s.cancel_edit_queued(), Some("my draft".into()));
+    assert_eq!(s.draft(), "my draft");
+    assert_eq!(s.cancel_edit_queued(), None);
+}
+
+#[test]
+fn editing_another_message_keeps_the_first_drafts_stash() {
+    let mut s = state();
+    with_queue(&mut s);
+    s.set_draft("my draft");
+    s.begin_edit_queued("r1");
+    s.begin_edit_queued("r2");
+    assert_eq!(s.cancel_edit_queued(), Some("my draft".into()));
+}
+
+#[test]
+fn a_message_that_leaves_the_queue_while_edited_ends_the_edit_and_keeps_the_text() {
+    let mut s = state();
+    with_queue(&mut s);
+    s.set_draft("my draft");
+    s.begin_edit_queued("r1");
+    s.apply(Update::QueueLoaded {
+        thread_id: ThreadId::new("t1"),
+        queue: ThreadQueue {
+            messages: vec![queued("r2", "second")],
+            ..ThreadQueue::default()
+        },
+    });
+    assert!(s.editing_queued().is_none());
+    // The text was never changed, so the displaced draft returns.
+    assert_eq!(s.draft(), "my draft");
+
+    s.begin_edit_queued("r2");
+    s.set_draft("second, changed");
+    s.apply(Update::QueueLoaded {
+        thread_id: ThreadId::new("t1"),
+        queue: ThreadQueue::default(),
+    });
+    // Changed text stays for the person to send again.
+    assert_eq!(s.draft(), "second, changed");
+    assert!(s.editing_queued().is_none());
+}
+
+#[test]
+fn editing_an_unknown_message_does_nothing() {
+    let mut s = state();
+    assert_eq!(s.begin_edit_queued("nope"), None);
+}
+
+#[test]
+fn an_edit_that_ends_on_its_own_hands_the_draft_back_to_the_field() {
+    let mut s = state();
+    with_queue(&mut s);
+    s.set_draft("my draft");
+    s.begin_edit_queued("r1");
+    assert_eq!(s.take_composer_reset(), None);
+    s.apply(Update::QueueLoaded {
+        thread_id: ThreadId::new("t1"),
+        queue: ThreadQueue::default(),
+    });
+    assert_eq!(s.take_composer_reset(), Some("my draft".into()));
+    assert_eq!(s.take_composer_reset(), None);
+}
+
+#[test]
+fn a_queued_message_cannot_be_saved_empty() {
+    let mut s = state();
+    with_queue(&mut s);
+    s.begin_edit_queued("r1");
+    s.set_draft("  ");
+    assert_eq!(s.submit_composer(t(2)), None);
+    // Still editing; nothing was lost.
+    assert!(s.editing_queued().is_some());
+}
+
+#[test]
+fn a_waiting_run_counts_as_running() {
+    let mut s = state();
+    let mut shell = s.thread(&ThreadId::new("t1")).unwrap().clone();
+    shell.has_pending_approval = true;
+    s.apply(Update::ThreadUpserted(shell));
+    assert!(s.composer_running());
+}
+
+#[test]
+fn a_pick_whose_word_has_moved_on_is_dropped_not_misapplied() {
+    let mut s = state();
+    typed(&mut s, "é /mo");
+    // The text changed under the popup: its range no longer sits on character boundaries.
+    assert_eq!(s.accept_menu_item(None, "ééé"), None);
+    assert!(s.composer_menu().is_none());
+}

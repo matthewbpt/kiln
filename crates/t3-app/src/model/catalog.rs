@@ -64,9 +64,30 @@ pub struct ProviderInstance {
     /// Why it isn't usable (the server's message), if it said.
     pub note: Option<String>,
     pub models: Vec<ModelEntry>,
+    /// The commands the provider's own composer completes (`/compact`).
+    pub slash_commands: Vec<SlashCommandEntry>,
+    /// The skills it found that a person may invoke.
+    pub skills: Vec<SkillEntry>,
     /// The provider can rewind a conversation (`supportsConversationRollback`), which "edit from
     /// here" needs.
     pub supports_rollback: bool,
+}
+
+/// `ServerProviderSlashCommand`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlashCommandEntry {
+    pub name: String,
+    pub description: Option<String>,
+    /// What the command takes after its name.
+    pub hint: Option<String>,
+}
+
+/// `ServerProviderSkill`, as the composer needs it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkillEntry {
+    pub name: String,
+    pub description: Option<String>,
+    pub scope: Option<String>,
 }
 
 /// One environment's providers.
@@ -148,6 +169,43 @@ fn model(v: &Value) -> Option<ModelEntry> {
     })
 }
 
+fn slash_command(v: &Value) -> Option<SlashCommandEntry> {
+    Some(SlashCommandEntry {
+        name: str_of(v, "name")?.trim().to_owned(),
+        description: str_of(v, "description").map(str::to_owned),
+        hint: v
+            .pointer("/input/hint")
+            .and_then(Value::as_str)
+            .filter(|h| !h.is_empty())
+            .map(str::to_owned),
+    })
+}
+
+/// `getProviderSkillsForSlashMenu`: enabled skills a person can invoke (not Claude's
+/// `user-invocable: false`), the first of each name.
+fn skills(v: &Value) -> Vec<SkillEntry> {
+    let mut seen = std::collections::HashSet::new();
+    v.get("skills")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|s| {
+            s.get("enabled").and_then(Value::as_bool) != Some(false)
+                && s.get("userInvocable").and_then(Value::as_bool) != Some(false)
+        })
+        .filter_map(|s| {
+            let name = str_of(s, "name")?.trim().to_owned();
+            seen.insert(name.to_lowercase()).then(|| SkillEntry {
+                description: str_of(s, "shortDescription")
+                    .or_else(|| str_of(s, "description"))
+                    .map(str::to_owned),
+                scope: str_of(s, "scope").map(str::to_owned),
+                name,
+            })
+        })
+        .collect()
+}
+
 fn instance(v: &Value) -> Option<ProviderInstance> {
     let instance_id = str_of(v, "instanceId")?.to_owned();
     let driver = str_of(v, "driver").unwrap_or(&instance_id);
@@ -169,6 +227,12 @@ fn instance(v: &Value) -> Option<ProviderInstance> {
             .and_then(Value::as_array)
             .map(|a| a.iter().filter_map(model).collect())
             .unwrap_or_default(),
+        slash_commands: v
+            .get("slashCommands")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(slash_command).collect())
+            .unwrap_or_default(),
+        skills: skills(v),
         supports_rollback: flag("supportsConversationRollback", false),
         instance_id,
         kind,
@@ -208,6 +272,8 @@ impl Catalog {
                             options: Vec::new(),
                         })
                         .collect(),
+                    slash_commands: Vec::new(),
+                    skills: Vec::new(),
                 })
                 .collect(),
         }

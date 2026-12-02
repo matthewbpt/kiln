@@ -18,11 +18,12 @@ use tokio::sync::mpsc;
 use crate::capabilities::*;
 use crate::error::{ProviderError, Result};
 use crate::events::{ProviderEvent, ProviderSessionState, SessionStatus};
-use crate::models::ProviderModel;
+use crate::models::{ProviderModel, ProviderProbe, ProviderSkill};
 use crate::provider::{
     EventStream, InstanceConfig, NativeThread, OpenSessionInput, ProviderAdapter, ProviderDriver,
     ProviderInstance, ProviderSession, driver_kind,
 };
+use crate::skills;
 use crate::transport::{Launcher, ProcessLauncher};
 
 pub use turn::{AUTH_FAILURE_MESSAGE, PLAN_CAPTURED_MESSAGE};
@@ -43,6 +44,21 @@ impl Default for ClaudeAdapterConfig {
     }
 }
 
+impl ClaudeAdapterConfig {
+    /// Where Claude keeps its settings, skills and commands: `CLAUDE_CONFIG_DIR` (instance
+    /// environment first), else `~/.claude`.
+    fn config_dir(&self) -> Option<PathBuf> {
+        let from_instance = self
+            .env
+            .iter()
+            .find(|(key, _)| key == "CLAUDE_CONFIG_DIR")
+            .map(|(_, value)| PathBuf::from(value));
+        from_instance
+            .or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from))
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".claude")))
+    }
+}
+
 pub struct ClaudeAdapter {
     config: ClaudeAdapterConfig,
     launcher: Arc<dyn Launcher>,
@@ -54,8 +70,29 @@ impl ClaudeAdapter {
         Self { config, launcher }
     }
 
+    /// The skill folders Claude would read for `cwd`: the user's, then the project's
+    /// (`discoverClaudeSkills`).
+    fn skills(&self, cwd: &std::path::Path) -> Vec<ProviderSkill> {
+        let mut found = self
+            .config
+            .config_dir()
+            .map(|dir| skills::scan_skills(&dir.join("skills"), "user"))
+            .unwrap_or_default();
+        found.extend(skills::scan_skills(
+            &cwd.join(".claude").join("skills"),
+            "project",
+        ));
+        found
+    }
+
     /// Spawns a handshake-only `claude` and returns the models its `initialize` reply lists.
     pub async fn probe_models(&self, cwd: PathBuf) -> Result<Vec<ProviderModel>> {
+        Ok(self.probe(cwd).await?.models)
+    }
+
+    /// The same handshake, read for everything the composer offers: models, the slash commands
+    /// Claude completes (built-ins, custom commands and skills) and the skill folders.
+    pub async fn probe(&self, cwd: PathBuf) -> Result<ProviderProbe> {
         let spec = args::probe_launch_spec(&self.config.binary_path, &cwd, &self.config.env);
         let mut transport = self.launcher.launch(spec).await?;
         let request = json!({"type": "control_request", "request_id": "t3r_probe",
@@ -70,7 +107,11 @@ impl ClaudeAdapter {
                 let response = &frame["response"];
                 if frame["type"] == "control_response" && response["request_id"] == "t3r_probe" {
                     return match response["subtype"].as_str() {
-                        Some("success") => Ok(models::reported_models(&response["response"])),
+                        Some("success") => Ok(ProviderProbe {
+                            models: models::reported_models(&response["response"]),
+                            slash_commands: skills::reported_slash_commands(&response["response"]),
+                            skills: self.skills(&cwd),
+                        }),
                         _ => Err(ProviderError::Protocol(
                             response["error"]
                                 .as_str()
@@ -177,6 +218,10 @@ impl ProviderInstance for ClaudeInstance {
 
     async fn list_models(&self, cwd: PathBuf) -> Result<Vec<ProviderModel>> {
         self.adapter.probe_models(cwd).await
+    }
+
+    async fn probe(&self, cwd: PathBuf) -> Result<ProviderProbe> {
+        self.adapter.probe(cwd).await
     }
 }
 

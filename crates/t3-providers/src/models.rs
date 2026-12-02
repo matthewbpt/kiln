@@ -109,3 +109,47 @@ impl ModelSelection {
             })
     }
 }
+
+/// `ServerProviderSlashCommand`: a command the provider's own composer would complete.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProviderSlashCommand {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// What the command takes after its name (`ServerProviderSlashCommandInput.hint`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input: Option<SlashCommandInput>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SlashCommandInput {
+    pub hint: String,
+}
+
+/// `ServerProviderSkill`: a skill folder the provider found (`SKILL.md`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderSkill {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    pub enabled: bool,
+    /// Claude's `disable-model-invocation`: only the user can invoke it, so composers offer it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_invocation_only: Option<bool>,
+    /// Claude's `user-invocable: false`: only the agent can invoke it, so composers hide it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_invocable: Option<bool>,
+}
+
+/// What a provider reports about itself without a model call: its models, the slash commands
+/// its composer completes and the skills it found.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ProviderProbe {
+    pub models: Vec<ProviderModel>,
+    pub slash_commands: Vec<ProviderSlashCommand>,
+    pub skills: Vec<ProviderSkill>,
+}
