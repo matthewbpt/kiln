@@ -1202,3 +1202,69 @@ async fn a_message_whose_upload_fails_is_not_sent_and_says_why() {
     );
     launched.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_thread_of_a_linked_machine_is_read_through_the_embedded_server() {
+    let home = tempfile::tempdir().unwrap();
+    let launched = launch(
+        tokio::runtime::Handle::current(),
+        local_options(home.path()),
+    )
+    .await
+    .unwrap();
+    let rx = launched.backend.subscribe();
+    let local = next(&rx, |u| connected(u, "Local")).await;
+
+    // The embedded server links to a second one of ours.
+    let remote_home = tempfile::tempdir().unwrap();
+    let mut options = ServerOptions::new(remote_home.path().to_path_buf());
+    options.host = "127.0.0.1".into();
+    options.port = 0;
+    options.label = Some("Build box".into());
+    let app = App::open(options).unwrap();
+    let registry = app.default_registry();
+    let remote = app.serve(registry).await.unwrap();
+    let code = issue_pairing_credential(
+        remote_home.path(),
+        PairingOptions {
+            access: Some(t3_protocol::peer::McpClientAccess::ReadOnly),
+            purpose: Some(t3_protocol::peer::PairingPurpose::PeerLink),
+            ..PairingOptions::default()
+        },
+    )
+    .unwrap()
+    .credential;
+    launched.backend.execute(Command::LinkEnvironment {
+        target: format!("http://{}", remote.local_addr()),
+        code: Some(code),
+        access: LinkAccess::ReadOnly,
+    });
+    let linked = next(&rx, |u| match u {
+        Update::LinksLoaded(links) => links.first().cloned(),
+        Update::LinkEnvironmentFinished { error: Some(e) } => panic!("linking failed: {e}"),
+        _ => None,
+    })
+    .await;
+
+    // Reading a thread the machine does not have: the relay's own refusal comes back, typed.
+    let id = linked_thread_id(&local.id, &linked.environment_id, "no-such-thread");
+    launched.backend.select_thread(Some(id.clone()));
+    launched.backend.execute(Command::OpenLinkedThread {
+        id: id.clone(),
+        via: local.id.clone(),
+        environment_id: linked.environment_id.clone(),
+        thread_id: ThreadId::new("no-such-thread"),
+    });
+    let read = next(&rx, |u| match u {
+        Update::LinkedRead { thread_id, read } if *thread_id == id && read.error.is_some() => {
+            Some(read.clone())
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        read.error.unwrap().reason,
+        t3_client::linked::ReadFailure::ThreadNotFound
+    );
+    assert!(!read.loaded);
+}

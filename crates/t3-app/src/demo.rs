@@ -1099,8 +1099,8 @@ impl Backend for DemoBackend {
                         read: LinkedRead {
                             error: Some(t3_client::linked::ReadError {
                                 reason: t3_client::linked::ReadFailure::Unreachable,
-                                label: None,
-                                message: "Devbox did not answer.".into(),
+                                label: Some("Build box".into()),
+                                message: "Build box did not answer.".into(),
                             }),
                             ..LinkedRead::default()
                         },
@@ -2200,6 +2200,25 @@ pub fn demo_tasks() -> Vec<Task> {
                 label: None,
             }),
             started_at: Some(Utc::now() - chrono::Duration::minutes(2)),
+            summary: None,
+            detail: None,
+        },
+        // A machine the demo pretends is not answering.
+        Task {
+            id: "remote-offline".into(),
+            title: "Profile the indexer on the build box".into(),
+            child: None,
+            provider: Some(ProviderKind::ClaudeAgent),
+            model: Some("claude-sonnet-5-5".into()),
+            status: TaskStatus::Working,
+            native: false,
+            machine: None,
+            remote: Some(RemoteTask {
+                environment_id: "env-offline".into(),
+                thread_id: "far-profile".into(),
+                label: Some("Build box".into()),
+            }),
+            started_at: Some(Utc::now() - chrono::Duration::minutes(4)),
             summary: None,
             detail: None,
         },

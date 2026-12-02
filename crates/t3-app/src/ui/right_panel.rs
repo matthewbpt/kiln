@@ -82,7 +82,13 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
         let panel = self.state.right_panel();
-        if !panel.open {
+        // A read of a thread on another machine has no folder, changes or tasks of its own here.
+        if !panel.open
+            || self
+                .state
+                .selected()
+                .is_some_and(|id| self.state.is_linked(id))
+        {
             return None;
         }
         let tokens = *cx.tokens();

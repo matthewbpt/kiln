@@ -206,6 +206,40 @@ its parent (`task_parent`), and the sidebar highlights the parent's row. Left ou
 `remoteChild` task (its thread lives on another machine; T3 reads it through the relay) and
 Subagent rows without a `childThreadId` (listed, not clickable).
 
+**Opening a task (F8).** What T3 does for a click on a task row (`ThreadRelationshipsControl.tsx`
+`RemoteSubagentRow`, `V2LifecycleRow.tsx` `SubagentTimelineLink`, `useLinkedThreadOpener` in
+`apps/web/src/state/linkedThreadView.ts`, `LinkedThreadPane.tsx`):
+
+- A subagent with a `childThreadId` opens that thread (read-only for `creationSource: "provider"`).
+- A task with `remoteChild` (it runs on a linked machine) opens by `resolveLinkedThreadOpen`: this
+  client's own connection to that machine wins and opens the thread in place; otherwise it is *read*
+  through the machine that holds the link: `peerLinks.subscribeThread {environmentId, threadId}`
+  streams the owner's thread items (a bounded snapshot, then events; no completion marker),
+  `peerLinks.threadHistoryPage {…, cursor}` loads the turns before the window, `peerLinks.threadItem`
+  an item in full. The page is read-only ("Read-only · On {label} via {via} · Working"), shows
+  `linkedThreadFailure` text when the read fails (only `unreachable` is asked again by itself, after
+  15 s; "Try again" for it and for an untyped failure) and keeps what was read through a failure.
+  "Connect to interact" pairs this client with the machine over a full-access link (`peerLinks.pairClient`).
+- A native subagent with neither (Claude's Task tool: `exposesSubagentThreadIds: false`) is **not
+  clickable in T3**: its transcript card shows title, status, elapsed and a detail line, and a hover
+  card shows model, status, elapsed, workspace and `subagentDetailPreview` (280 characters of the
+  progress while going, of the result when finished). It has no transcript of its own.
+
+Ours: Tasks view rows open the child thread, a *read* of the remote thread (`model/linked.rs`: a
+hidden stand-in thread, `linked:<via>:<env>:<thread>`, a child of the delegating thread, drawn by the
+ordinary transcript list; `ui/linked.rs` the header, failure alert, "Load earlier turns" and the
+read-only bar; client side `t3_client::linked`), or, for a task with neither, a detail pane
+(`ui/tasks_panel.rs`) with T3's hover-card fields plus the full prompt, progress and result. A read is
+opened even when this client has not seen a link to the machine (T3 leaves such a row unclickable);
+the relay's refusal says why. Deferred: "Connect to interact", `peerLinks.threadItem` for deferred item
+bodies, opening a remote read in a side panel (T3's default; ours is the main view), partial-timeline
+event handling for a bounded window.
+
+The `delegatedUnderParent` rule (a remote child is hidden only when the delegating parent's
+environment is enabled in this client and the parent is not archived) holds by construction: this
+client has no per-environment disable switch, so every registered environment counts as enabled, and
+`AppState::is_listed` already requires the parent thread to be known in that environment.
+
 ### 1.5 Run (one user turn) and RunAttempt
 
 `OrchestrationV2Run` (`:822-868`):

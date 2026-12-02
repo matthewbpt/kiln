@@ -81,6 +81,24 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Clicks the task `id` of the selected thread, for the screenshot example; the Tasks view
+    /// is shown first, so a task with a detail pane is seen as a click on it would show it.
+    pub fn open_task_for_screenshot(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(parent) = self.state.selected().cloned() else {
+            return;
+        };
+        let Some(task) = self.state.tasks(&parent).into_iter().find(|t| t.id == id) else {
+            return;
+        };
+        self.show_right_panel(PanelView::Tasks, cx);
+        self.open_task(&parent, &task, window, cx);
+    }
+
     /// The Tasks view's toolbar (how many tasks, how many going) and body.
     pub(super) fn render_tasks_view(
         &mut self,

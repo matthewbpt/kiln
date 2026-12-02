@@ -244,6 +244,8 @@ impl LinkedThreadState {
                     _ => None,
                 };
                 self.history = HistoryLoad::Idle;
+                // The link's stream carries no completion marker: the snapshot is the catch-up.
+                self.status = SyncStatus::Live;
             }
             ThreadStreamItem::Synchronized => self.status = SyncStatus::Live,
             ThreadStreamItem::Event { sequence, event } => {

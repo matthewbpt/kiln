@@ -14,6 +14,7 @@
 //! `--compose TEXT` types TEXT in the composer (`@ma` and `/` open the suggestion popup); `--queue`
 //! shows the thread working with two messages queued behind it.
 //! `--diff` / `--files` / `--tasks` open the right panel on Changes / Files / Tasks;
+//! `--open-task ID` clicks a task of the selected thread (a detail pane, or a read through a link).
 //! `--select-thread ID` opens a thread by id (tasks are not in the sidebar list).
 //! Env: T3R_HOME (use a temp dir!).
 //! Linux: GPUI cannot render offscreen there, so the example falls back to capturing the live X11
@@ -90,6 +91,7 @@ fn main() {
     let (mut select, mut dialog, mut wait, mut dark) = (None, false, 4u64, false);
     let (mut demo, mut terminal, mut diff) = (false, None::<String>, false);
     let (mut tasks, mut select_thread) = (false, None::<String>);
+    let mut open_task = None::<String>;
     let (mut palette, mut settings) = (None::<String>, false);
     let mut scheduled = None::<bool>;
     let mut search_open = false;
@@ -113,6 +115,7 @@ fn main() {
             "--demo" => demo = true,
             "--diff" => diff = true,
             "--tasks" => tasks = true,
+            "--open-task" => open_task = args.next(),
             "--select-thread" => select_thread = args.next(),
             "--settings" => settings = true,
             "--scheduled" => scheduled = Some(false),
@@ -222,6 +225,9 @@ fn main() {
                                     window,
                                     cx,
                                 );
+                            }
+                            if let Some(id) = &open_task {
+                                ws.open_task_for_screenshot(id, window, cx);
                             }
                             if files {
                                 ws.show_right_panel(t3_app::model::PanelView::Files, cx);
