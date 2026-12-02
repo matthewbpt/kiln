@@ -107,6 +107,37 @@ CREATE INDEX effect_outbox_thread_status_idx ON effect_outbox(thread_id, status)
 CREATE INDEX effect_outbox_status_idx ON effect_outbox(status, available_at);
 ";
 
+/// `scheduled_tasks`, as T3's table of the same name (`ScheduledTaskService.ts`), minus the
+/// webhook delivery log, which this server does not keep.
+const SCHEDULED_TASKS: &str = "
+CREATE TABLE scheduled_tasks (
+  task_id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  prompt TEXT NOT NULL,
+  enabled INTEGER NOT NULL,
+  schedule_json TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  thread_id TEXT,
+  thread_mode TEXT NOT NULL DEFAULT 'new_thread',
+  workspace_strategy_json TEXT NOT NULL,
+  model_selection_json TEXT NOT NULL,
+  runtime_mode TEXT NOT NULL,
+  interaction_mode TEXT NOT NULL,
+  created_by TEXT NOT NULL,
+  creation_source TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  next_run_at TEXT,
+  last_run_at TEXT,
+  last_run_status TEXT NOT NULL DEFAULT 'never',
+  last_run_error TEXT,
+  run_count INTEGER NOT NULL DEFAULT 0,
+  webhook_token TEXT,
+  webhook_secret TEXT
+);
+CREATE INDEX scheduled_tasks_due_idx ON scheduled_tasks(enabled, next_run_at);
+CREATE INDEX scheduled_tasks_thread_idx ON scheduled_tasks(thread_id);
+";
 /// The first migration, for a test that needs a database one version behind.
 #[cfg(test)]
 pub(crate) fn foundation_for_tests() -> String {
@@ -141,6 +172,7 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
     let migrations: Vec<String> = vec![
         format!("{FOUNDATION}\n{}", entity_table_ddl()),
         crate::search::migration(),
+        SCHEDULED_TASKS.to_owned(),
     ];
     let applied = conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))? as usize;
     if applied > migrations.len() {

@@ -3,7 +3,7 @@
 //!
 //!   cargo run -p t3-app --example screenshot -- out.png [--pair LINK] [--select TITLE]
 //!       [--dialog] [--wait SECS] [--dark] [--no-embedded-server] [--demo]
-//!       [--terminal SCRIPT] [--palette [QUERY]] [--settings] [--diff]
+//!       [--terminal SCRIPT] [--palette [QUERY]] [--settings] [--scheduled [form]] [--diff]
 //!       [--list-mode merged|byMachine|byProject] [--open-shelves]
 //!       [--revert N] [--turn-diff N]
 //!       [--files] [--open PATH]... [--expand DIR]... [--source] [--tab N] [--size WxH]
@@ -91,6 +91,7 @@ fn main() {
     let (mut demo, mut terminal, mut diff) = (false, None::<String>, false);
     let (mut tasks, mut select_thread) = (false, None::<String>);
     let (mut palette, mut settings) = (None::<String>, false);
+    let mut scheduled = None::<bool>;
     let mut search_open = false;
     let (mut list_mode, mut open_shelves) = (None::<String>, false);
     let mut size_arg = None::<(f32, f32)>;
@@ -114,6 +115,8 @@ fn main() {
             "--tasks" => tasks = true,
             "--select-thread" => select_thread = args.next(),
             "--settings" => settings = true,
+            "--scheduled" => scheduled = Some(false),
+            "form" if scheduled == Some(false) => scheduled = Some(true),
             "--palette" => palette = Some(args.next().unwrap_or_default()),
             "--search-open" => {
                 palette = args.next();
@@ -272,6 +275,9 @@ fn main() {
                             }
                             if let Some(query) = &palette {
                                 ws.show_palette(query, window, cx);
+                            }
+                            if let Some(form) = scheduled {
+                                ws.scheduled_for_screenshot(form, window, cx);
                             }
                             if settings {
                                 ws.open_settings(window, cx);

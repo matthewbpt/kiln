@@ -720,6 +720,7 @@ impl T3Api for OrchestratorApi {
                     text,
                     context: None,
                     attachments: Vec::new(),
+                    scheduled_task_id: None,
                 }
             }),
             // Work a peer link starts here stays within that link.

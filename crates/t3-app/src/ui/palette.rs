@@ -397,6 +397,7 @@ impl Workspace {
                     self.set_theme_preference(next, window, cx);
                 }
                 PaletteAction::OpenSettings => self.open_settings(window, cx),
+                PaletteAction::OpenScheduledTasks => self.open_scheduled_tasks(window, cx),
             },
         }
     }

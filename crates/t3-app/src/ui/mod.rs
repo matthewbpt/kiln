@@ -26,6 +26,7 @@ mod question_card;
 mod queue;
 mod revert;
 mod right_panel;
+mod scheduled_tasks;
 mod settings;
 mod sidebar;
 mod tasks_panel;
@@ -150,6 +151,8 @@ pub struct Workspace {
     palette: Option<palette::PaletteState>,
     branch_picker: Option<branch_picker::BranchPickerState>,
     settings_open: bool,
+    /// The Scheduled tasks page, when open.
+    scheduled: Option<scheduled_tasks::ScheduledUi>,
     settings_rename: Option<settings::RenameState>,
     settings_link: Option<settings::LinkForm>,
     network_ui: network::NetworkUi,
@@ -320,6 +323,7 @@ impl Workspace {
             palette: None,
             branch_picker: None,
             settings_open: false,
+            scheduled: None,
             settings_rename: None,
             settings_link: None,
             network_ui: Default::default(),
@@ -438,6 +442,9 @@ impl Workspace {
         }
         if let Some(message) = outcome.action_error {
             self.notice = Some(message);
+        }
+        if let Some((action, result)) = outcome.scheduled_action {
+            self.finish_scheduled_action(action, result);
         }
         if let Some(message) = outcome.add_project_error {
             self.finish_add_project_error(message);
@@ -691,6 +698,8 @@ impl Workspace {
             self.cancel_inline_rename(window, cx);
         } else if self.custom_snooze.is_some() {
             self.close_custom_snooze(window, cx);
+        } else if self.scheduled.is_some() {
+            self.escape_scheduled_tasks(window, cx);
         } else if self.project_settings.is_some() {
             self.close_project_settings(window, cx);
         } else if self.rename.is_some() {
@@ -879,6 +888,9 @@ impl Render for Workspace {
             .children(self.render_right_panel(cx))
             .when(self.settings_open, |d| {
                 d.child(self.render_settings(window, cx))
+            })
+            .when(self.scheduled.is_some(), |d| {
+                d.child(self.render_scheduled_tasks(window, cx))
             })
             .when(self.palette.is_some(), |d| {
                 d.child(self.render_palette(window, cx))

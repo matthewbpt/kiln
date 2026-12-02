@@ -33,6 +33,7 @@ pub mod pull_requests;
 mod repository_identity;
 pub mod rpc;
 pub mod runtime_state;
+pub mod scheduled_tasks;
 mod session;
 mod sessions;
 pub mod settlement;
@@ -100,6 +101,8 @@ pub struct ServerOptions {
     /// Who writes commit messages and pull request text for git actions. `None`: the Claude CLI,
     /// with plain words when it is missing or fails.
     pub text_generation: Option<Arc<dyn git_actions::text::TextGeneration>>,
+    /// What scheduled tasks read time and their zone from. `None`: the system's.
+    pub scheduler: Option<scheduled_tasks::SchedulerOptions>,
 }
 
 impl ServerOptions {
@@ -116,6 +119,7 @@ impl ServerOptions {
             linked_environments: true,
             source_control: None,
             text_generation: None,
+            scheduler: None,
         }
     }
 }
@@ -146,6 +150,7 @@ pub struct App {
     peer: Arc<peer::PeerSupport>,
     pull_requests: pull_requests::PullRequestSync,
     issues: issues::IssueService,
+    scheduled_tasks: scheduled_tasks::ScheduledTaskService,
 }
 
 impl App {
@@ -213,6 +218,10 @@ impl App {
             .unwrap_or_else(|| Arc::new(pull_requests::GhCli::default()));
         let issues = issues::IssueService::new(state.orchestrator.clone(), source.clone());
         let pull_requests = pull_requests::PullRequestSync::new(state.orchestrator.clone(), source);
+        let scheduled_tasks = scheduled_tasks::ScheduledTaskService::new(
+            state.orchestrator.clone(),
+            options.scheduler.clone().unwrap_or_default(),
+        );
         Ok(App {
             state,
             options,
@@ -221,6 +230,7 @@ impl App {
             peer,
             pull_requests,
             issues,
+            scheduled_tasks,
         })
     }
 
@@ -264,6 +274,7 @@ impl App {
             },
         );
         issues::register(&mut registry, &self.state.orchestrator, &self.issues);
+        scheduled_tasks::register(&mut registry, &self.scheduled_tasks);
         terminal::register(&mut registry, &self.state.terminals);
         attachments::register(&mut registry, &self.state.attachments);
         registry
@@ -357,6 +368,7 @@ impl App {
                 .clone()
                 .spawn(self.state.shutdown.clone()),
         );
+        workers.extend(self.scheduled_tasks.spawn(self.state.shutdown.clone()));
         orchestrator.wake_effects();
         // Tasks that were waiting on another environment when the last run stopped.
         self.peer.remote_delegation().resume().await;
@@ -372,6 +384,7 @@ impl App {
             terminals: self.state.terminals.clone(),
             pull_requests: self.pull_requests,
             issues: self.issues,
+            scheduled_tasks: self.scheduled_tasks,
         })
     }
 }
@@ -385,6 +398,7 @@ pub struct RunningServer {
     terminals: terminal::TerminalManager,
     pull_requests: pull_requests::PullRequestSync,
     issues: issues::IssueService,
+    scheduled_tasks: scheduled_tasks::ScheduledTaskService,
 }
 
 impl RunningServer {
@@ -415,6 +429,11 @@ impl RunningServer {
 
     pub fn orchestrator(&self) -> &Orchestrator {
         &self.orchestrator
+    }
+
+    /// The scheduler, for a test or tool that drives due work itself.
+    pub fn scheduled_tasks(&self) -> &scheduled_tasks::ScheduledTaskService {
+        &self.scheduled_tasks
     }
 
     /// The pull request tracking service, for sweeps a test or tool wants to run itself.

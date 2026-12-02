@@ -7864,6 +7864,7 @@ name = "t3-domain"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "chrono-tz",
  "serde",
  "serde_json",
  "t3-protocol",
@@ -7965,6 +7966,7 @@ dependencies = [
  "futures",
  "hex",
  "hmac",
+ "iana-time-zone",
  "jsonschema",
  "libc",
  "portable-pty",
