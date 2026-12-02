@@ -109,7 +109,10 @@ fn main() {
                         let mut workspace = Workspace::new(backend, window, cx);
                         workspace.set_notification_delivery(t3_app::notify::platform());
                         if let Some(path) = preferences_path {
+                            // First run next to a T3 Code install: offer to bring it over, once.
+                            let marker = path.with_file_name("import-offered");
                             workspace.set_preferences_file(path, window, cx);
+                            workspace.offer_import_on_first_run(marker, window, cx);
                         }
                         workspace
                     });

@@ -152,6 +152,15 @@ pub(crate) fn events_for(
             EventBody::ContextTransferCreated(Box::new(transfer.clone())),
         );
     }
+    // Provider-thread events move `activeProviderThreadId`; the source's thread has the last word.
+    push(
+        None,
+        None,
+        EventBody::ThreadChanged(
+            ThreadChange::MetadataUpdated,
+            Box::new(projection.thread.clone()),
+        ),
+    );
     events
 }
 

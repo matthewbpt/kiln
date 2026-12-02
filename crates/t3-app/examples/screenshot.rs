@@ -9,6 +9,9 @@
 //!       [--files] [--open PATH]... [--expand DIR]... [--source] [--tab N] [--size WxH]
 //!       [--git commit|confirm:ACTION|run:ACTION]...
 //!       [--attach] [--send-attached] [--compose TEXT] [--queue] [--usage strip]
+//!       [--import PATH [--import-steps N]]
+//! `--import PATH` opens the import wizard on a T3 data folder; `--import-steps N` presses
+//! Continue N times (2 s apart) before the capture.
 //! `--attach` puts a generated image and a text file in the composer; `--send-attached` also
 //! sends them (with `--demo`, so the transcript shows them as sent).
 //! `--compose TEXT` types TEXT in the composer (`@ma` and `/` open the suggestion popup); `--queue`
@@ -96,6 +99,7 @@ fn main() {
     let mut open_task = None::<String>;
     let (mut palette, mut settings) = (None::<String>, false);
     let mut scheduled = None::<bool>;
+    let (mut import, mut import_steps) = (None::<String>, 0usize);
     let mut search_open = false;
     let (mut list_mode, mut open_shelves) = (None::<String>, false);
     let mut size_arg = None::<(f32, f32)>;
@@ -121,6 +125,10 @@ fn main() {
             "--open-task" => open_task = args.next(),
             "--select-thread" => select_thread = args.next(),
             "--settings" => settings = true,
+            "--import" => import = Some(args.next().unwrap_or_default()),
+            "--import-steps" => {
+                import_steps = args.next().and_then(|s| s.parse().ok()).unwrap_or(0)
+            }
             "--scheduled" => scheduled = Some(false),
             "form" if scheduled == Some(false) => scheduled = Some(true),
             "--palette" => palette = Some(args.next().unwrap_or_default()),
@@ -299,11 +307,20 @@ fn main() {
                             if settings {
                                 ws.open_settings(window, cx);
                             }
+                            if let Some(path) = &import {
+                                ws.import_for_screenshot(path, window, cx);
+                            }
                             if let Some(script) = &terminal {
                                 ws.set_terminal_command("sh", vec!["-c".into(), script.clone()]);
                                 ws.toggle_terminal_for_screenshot(window, cx);
                             }
                         });
+                    });
+                }
+                for _ in 0..import_steps {
+                    cx.background_executor().timer(Duration::from_secs(2)).await;
+                    let _ = window.update(cx, |_, _, cx| {
+                        view.update(cx, |ws, cx| ws.import_continue_for_screenshot(cx))
                     });
                 }
                 cx.background_executor().timer(Duration::from_secs(3)).await;

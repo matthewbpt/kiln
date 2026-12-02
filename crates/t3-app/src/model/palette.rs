@@ -11,6 +11,8 @@ pub enum PaletteAction {
     ToggleFiles,
     AddProject,
     AddEnvironment,
+    /// The import wizard (IMP1).
+    ImportFromT3,
     ArchiveThread,
     UnarchiveThread,
     RenameThread,

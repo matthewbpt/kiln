@@ -104,7 +104,8 @@ pub async fn launch(handle: Handle, options: LaunchOptions) -> anyhow::Result<La
         BackoffPolicy::default(),
     ));
     registry.load()?;
-    let mut backend = ClientBackend::new(handle, registry.clone(), local_id.clone());
+    let mut backend = ClientBackend::new(handle, registry.clone(), local_id.clone())
+        .with_home(options.home.clone());
     if let Some(host) = &host {
         backend = backend.with_server(host.clone());
     }

@@ -39,6 +39,10 @@ async fn a_thread_is_imported_once_with_its_transcript_and_ids() {
     assert_eq!(imported["runs"], source["runs"]);
     assert_eq!(imported["thread"]["title"], "Greeting");
     assert_eq!(
+        imported["thread"]["activeProviderThreadId"],
+        source["thread"]["activeProviderThreadId"]
+    );
+    assert_eq!(
         imported["thread"]["updatedAt"], source["thread"]["updatedAt"],
         "the thread sorts where it did at the source"
     );

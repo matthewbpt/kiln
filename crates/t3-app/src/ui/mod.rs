@@ -13,6 +13,7 @@ mod draft;
 mod environment_dialog;
 mod files;
 mod git_actions;
+mod import_wizard;
 mod issues;
 mod keymap;
 mod linked;
@@ -53,6 +54,7 @@ use crate::model::{
 use crate::notify::{Delivery, NullDelivery};
 use crate::theme::ActiveTokens as _;
 use environment_dialog::AddEnvironmentDialog;
+use import_wizard::ImportWizardView;
 pub use keymap::Platform;
 use project_dialog::AddProjectDialog;
 use terminal_dock::ThreadTerminals;
@@ -165,6 +167,7 @@ pub struct Workspace {
     network_ui: network::NetworkUi,
     preferences_path: Option<std::path::PathBuf>,
     add_environment: Option<AddEnvironmentDialog>,
+    import_wizard: Option<ImportWizardView>,
     add_project: Option<AddProjectDialog>,
     rename: Option<manage::RenameDialog>,
     /// A thread's title being edited in its sidebar row.
@@ -338,6 +341,7 @@ impl Workspace {
             network_ui: Default::default(),
             preferences_path: None,
             add_environment: None,
+            import_wizard: None,
             add_project: None,
             rename: None,
             inline_rename: None,
@@ -435,6 +439,10 @@ impl Workspace {
     }
 
     fn apply_update_inner(&mut self, update: Update, cx: &App) {
+        if let Update::Import(event) = update {
+            self.apply_import_event(event, cx);
+            return;
+        }
         let is_snapshot = matches!(update, Update::Snapshot(_));
         let outcome = self.state.apply(update);
         for load in self.state.take_attachment_loads() {
@@ -713,6 +721,8 @@ impl Workspace {
             self.close_project_settings(window, cx);
         } else if self.rename.is_some() {
             self.close_rename(window, cx);
+        } else if self.import_wizard.is_some() {
+            self.close_import_wizard(cx);
         } else if self.add_environment.is_some() {
             self.add_environment = None;
             cx.notify();
@@ -909,6 +919,9 @@ impl Render for Workspace {
             })
             .when(self.add_environment.is_some(), |d| {
                 d.child(self.render_add_environment(window, cx))
+            })
+            .when(self.import_wizard.is_some(), |d| {
+                d.child(self.render_import_wizard(window, cx))
             })
             .when(self.add_project.is_some(), |d| {
                 d.child(self.render_add_project(window, cx))

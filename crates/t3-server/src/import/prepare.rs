@@ -70,10 +70,7 @@ pub(crate) fn prepare(
     let mut dropped_native = 0usize;
     for provider_thread in &mut p.provider_threads {
         provider_thread.provider_session_id = None;
-        if matches!(
-            provider_thread.status,
-            ProviderThreadStatus::Active | ProviderThreadStatus::NotLoaded
-        ) {
+        if provider_thread.status == ProviderThreadStatus::Active {
             provider_thread.status = ProviderThreadStatus::Idle;
         }
         if !input.same_machine {

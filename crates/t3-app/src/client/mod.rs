@@ -7,6 +7,7 @@
 //! commands and dispatched on the tokio runtime.
 
 mod git_actions;
+mod import;
 pub mod map;
 pub mod network;
 mod usage;
@@ -290,9 +291,18 @@ struct Shared {
     host: std::sync::OnceLock<Arc<crate::host::ServerControl>>,
     /// Mirrors [`Shared::host`] into the view; stopped with the backend.
     network_task: Mutex<Option<JoinHandle<()>>>,
+    /// The state directory (`T3R_HOME`), where imported server settings are written.
+    home: std::sync::OnceLock<std::path::PathBuf>,
+    /// The import wizard's open source.
+    import: Mutex<Option<import::ImportSession>>,
 }
 
 impl Shared {
+    /// The embedded server's client.
+    fn local_client(&self) -> Option<Arc<EnvironmentClient>> {
+        self.registry.get(self.local_environment_id.as_deref()?)
+    }
+
     fn broadcast(&self, update: Update) {
         self.hub.lock().unwrap().broadcast(update);
     }
@@ -700,6 +710,8 @@ impl ClientBackend {
             watchers: Mutex::default(),
             host: std::sync::OnceLock::new(),
             network_task: Mutex::new(None),
+            home: std::sync::OnceLock::new(),
+            import: Mutex::new(None),
         });
         let watcher = handle.spawn({
             let shared = shared.clone();
@@ -726,6 +738,28 @@ impl ClientBackend {
             shared,
             commands,
             _tasks: [watcher, worker],
+        }
+    }
+
+    /// Where server settings are written by an import.
+    pub fn with_home(self, home: std::path::PathBuf) -> Self {
+        let _ = self.shared.home.set(home);
+        self
+    }
+
+    fn import(&self, request: crate::model::import::ImportRequest) {
+        use crate::model::import::ImportRequest;
+        let shared = self.shared.clone();
+        match request {
+            ImportRequest::Load(source) => {
+                self.shared.handle.spawn(import::load(shared, source));
+            }
+            ImportRequest::Run { plan, settings } => {
+                self.shared
+                    .handle
+                    .spawn(import::run(shared, plan, settings));
+            }
+            ImportRequest::Cancel => import::cancel(&shared),
         }
     }
 
@@ -1493,6 +1527,7 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::SetThreadBranch { thread_id, .. }
         | Command::RenameThread { thread_id, .. } => thread_id.clone(),
         Command::AddEnvironment { .. }
+        | Command::Import(_)
         | Command::CreateProject { .. }
         | Command::LaunchThread { .. }
         | Command::LoadIssue { .. }
@@ -1604,6 +1639,7 @@ impl Backend for ClientBackend {
     fn execute(&self, command: Command) {
         match command {
             Command::AddEnvironment { target, code } => self.add_environment(target, code),
+            Command::Import(request) => self.import(request),
             Command::RemoveEnvironment { environment_id } => {
                 if self.shared.local_environment_id.as_deref() != Some(environment_id.as_str())
                     && let Err(error) = self.shared.registry.remove(environment_id.as_str())
