@@ -8,6 +8,7 @@ use gpui_kit::*;
 
 use super::Workspace;
 use super::sidebar::TITLEBAR_HEIGHT;
+use super::window_frame::claim_press;
 use crate::model::ItemId;
 use crate::model::path_links;
 use crate::model::{
@@ -51,7 +52,7 @@ impl Workspace {
                     "Add project",
                 )
             };
-            return main.child(self.render_empty_header(&tokens)).child(
+            return main.child(self.render_empty_header(&tokens, cx)).child(
                 div()
                     .flex()
                     .flex_col()
@@ -96,8 +97,10 @@ impl Workspace {
             .px_4()
             .border_b_1()
             .border_color(tokens.border)
-            .window_control_area(WindowControlArea::Drag)
-            .children(self.back_to_parent(&thread.id, &tokens, cx))
+            .children(
+                self.back_to_parent(&thread.id, &tokens, cx)
+                    .map(|back| claim_press(div().flex().flex_none().child(back))),
+            )
             .child(
                 div()
                     .flex()
@@ -123,16 +126,22 @@ impl Workspace {
                     .gap_2()
                     .text_xs()
                     .text_color(tokens.muted_foreground)
-                    .children(super::pull_requests::header_chip(
-                        "thread-pull-request",
-                        &thread.pull_requests,
-                        &tokens,
-                    ))
-                    .children(super::issues::header_chip(
-                        "thread-issue",
-                        self.issue_rows(&thread),
-                        &tokens,
-                    ))
+                    .children(
+                        super::pull_requests::header_chip(
+                            "thread-pull-request",
+                            &thread.pull_requests,
+                            &tokens,
+                        )
+                        .map(|chip| claim_press(div().flex().child(chip))),
+                    )
+                    .children(
+                        super::issues::header_chip(
+                            "thread-issue",
+                            self.issue_rows(&thread),
+                            &tokens,
+                        )
+                        .map(|chip| claim_press(div().flex().child(chip))),
+                    )
                     .child(chip(IconName::Folder, project, &tokens))
                     .when_some(thread.branch.clone(), |d, b| {
                         d.child(chip(IconName::Network, b, &tokens))
@@ -146,43 +155,47 @@ impl Workspace {
                         &tokens,
                     )),
             )
-            .children(self.tasks_button(&thread.id, &tokens, cx))
-            .children(self.git_actions_control(&thread.id, &tokens, cx))
             .child(
-                div()
-                    .id("toggle-right-panel")
-                    .test_support()
-                    .flex_none()
-                    .cursor_pointer()
-                    .p_1()
-                    .rounded_md()
-                    .text_color(tokens.muted_foreground)
-                    .hover(|s| s.bg(tokens.accent))
-                    .tooltip(|window, cx| {
-                        gpui_kit::component::tooltip::Tooltip::new("Toggle side panel")
-                            .build(window, cx)
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_right_panel(cx)))
-                    .child(Icon::new(IconName::PanelRight).small()),
-            )
-            .child(
-                div()
-                    .id("toggle-terminal")
-                    .flex_none()
-                    .cursor_pointer()
-                    .p_1()
-                    .rounded_md()
-                    .text_color(tokens.muted_foreground)
-                    .hover(|s| s.bg(tokens.accent))
-                    .tooltip(|window, cx| {
-                        gpui_kit::component::tooltip::Tooltip::new("Toggle terminal")
-                            .build(window, cx)
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_terminal(&super::ToggleTerminal, window, cx)
-                    }))
-                    .child(Icon::new(IconName::SquareTerminal).small()),
+                claim_press(div().flex().flex_none().items_center().gap_3())
+                    .children(self.tasks_button(&thread.id, &tokens, cx))
+                    .children(self.git_actions_control(&thread.id, &tokens, cx))
+                    .child(
+                        div()
+                            .id("toggle-right-panel")
+                            .test_support()
+                            .flex_none()
+                            .cursor_pointer()
+                            .p_1()
+                            .rounded_md()
+                            .text_color(tokens.muted_foreground)
+                            .hover(|s| s.bg(tokens.accent))
+                            .tooltip(|window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new("Toggle side panel")
+                                    .build(window, cx)
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_right_panel(cx)))
+                            .child(Icon::new(IconName::PanelRight).small()),
+                    )
+                    .child(
+                        div()
+                            .id("toggle-terminal")
+                            .flex_none()
+                            .cursor_pointer()
+                            .p_1()
+                            .rounded_md()
+                            .text_color(tokens.muted_foreground)
+                            .hover(|s| s.bg(tokens.accent))
+                            .tooltip(|window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new("Toggle terminal")
+                                    .build(window, cx)
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_terminal(&super::ToggleTerminal, window, cx)
+                            }))
+                            .child(Icon::new(IconName::SquareTerminal).small()),
+                    ),
             );
+        let header = self.main_title_strip(header, cx);
 
         let list = list(
             self.transcript.clone(),
@@ -267,13 +280,13 @@ impl Workspace {
             .children(self.render_terminal_dock(cx))
     }
 
-    fn render_empty_header(&self, tokens: &Tokens) -> Div {
-        div()
+    fn render_empty_header(&self, tokens: &Tokens, cx: &mut Context<Self>) -> Div {
+        let header = div()
             .flex_none()
             .h(px(TITLEBAR_HEIGHT))
             .border_b_1()
-            .border_color(tokens.border)
-            .window_control_area(WindowControlArea::Drag)
+            .border_color(tokens.border);
+        self.main_title_strip(header, cx)
     }
 
     pub(super) fn render_item(

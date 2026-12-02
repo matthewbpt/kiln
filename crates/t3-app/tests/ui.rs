@@ -4451,3 +4451,103 @@ mod composer_f2 {
         );
     }
 }
+
+/// Opens the workspace as if on `platform` with the window decorated by `decorations`, and
+/// reports which of the window controls (minimise, maximise, close) were drawn.
+fn window_controls_drawn(
+    cx: &mut TestAppContext,
+    platform: t3_app::ui::Platform,
+    decorations: gpui_kit::Decorations,
+) -> Vec<&'static str> {
+    let (window, _, _) = open(cx);
+    cx.update(|cx| t3_app::ui::set_window_platform(platform, cx));
+    cx.simulate_window_decorations_change(window.into(), decorations);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        ["window-minimize", "window-maximize", "window-close"]
+            .into_iter()
+            .filter(|id| window.try_find(*id).is_some())
+            .collect()
+    })
+    .unwrap()
+}
+
+#[gpui_kit::test]
+fn linux_with_client_decorations_draws_its_own_window_controls(cx: &mut TestAppContext) {
+    let drawn = window_controls_drawn(
+        cx,
+        t3_app::ui::Platform::Linux,
+        gpui_kit::Decorations::Client {
+            tiling: Default::default(),
+        },
+    );
+    assert_eq!(
+        drawn,
+        ["window-minimize", "window-maximize", "window-close"]
+    );
+}
+
+#[gpui_kit::test]
+fn linux_with_server_decorations_leaves_the_controls_to_the_window_manager(
+    cx: &mut TestAppContext,
+) {
+    let drawn = window_controls_drawn(
+        cx,
+        t3_app::ui::Platform::Linux,
+        gpui_kit::Decorations::Server,
+    );
+    assert!(drawn.is_empty(), "{drawn:?}");
+}
+
+#[gpui_kit::test]
+fn macos_keeps_its_traffic_lights(cx: &mut TestAppContext) {
+    let drawn = window_controls_drawn(
+        cx,
+        t3_app::ui::Platform::Mac,
+        gpui_kit::Decorations::Client {
+            tiling: Default::default(),
+        },
+    );
+    assert!(drawn.is_empty(), "{drawn:?}");
+}
+
+#[gpui_kit::test]
+fn the_close_control_closes_the_window(cx: &mut TestAppContext) {
+    let (window, _, _) = open(cx);
+    cx.update(|cx| t3_app::ui::set_window_platform(t3_app::ui::Platform::Linux, cx));
+    cx.simulate_window_decorations_change(
+        window.into(),
+        gpui_kit::Decorations::Client {
+            tiling: Default::default(),
+        },
+    );
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("window-close", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(cx.update_window(window.into(), |_, _, _| ()).is_err());
+}
+
+#[gpui_kit::test]
+fn buttons_in_our_title_bar_take_their_clicks_without_zooming_the_window(cx: &mut TestAppContext) {
+    // A double-click on the bar itself maximises the window (the test window can't, and
+    // panics if asked), so this passes only if the button keeps its presses to itself.
+    let (window, workspace, _) = open(cx);
+    cx.update(|cx| t3_app::ui::set_window_platform(t3_app::ui::Platform::Linux, cx));
+    cx.simulate_window_decorations_change(
+        window.into(),
+        gpui_kit::Decorations::Client {
+            tiling: Default::default(),
+        },
+    );
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let was_open = workspace.read(cx).right_panel_open();
+        window.click("toggle-right-panel", cx);
+        assert_ne!(workspace.read(cx).right_panel_open(), was_open);
+        window.double_click("toggle-right-panel", cx);
+    })
+    .unwrap();
+}
