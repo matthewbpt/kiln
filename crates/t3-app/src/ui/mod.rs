@@ -32,6 +32,7 @@ mod tasks_panel;
 mod terminal_dock;
 pub mod terminal_pane;
 mod thread_view;
+mod usage;
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -725,6 +726,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.state.take_usage_command() {
+            self.set_composer_text("", window, cx);
+            cx.notify();
+            return;
+        }
         let command = self.state.submit_composer_with(Utc::now(), alternate);
         // A draft keeps its text until the server has the thread (a refusal leaves it to resend).
         if command.is_some() && !self.state.is_drafting() {

@@ -132,6 +132,14 @@ impl Workspace {
                 }
             }
         };
+        let usage_chip = self
+            .state
+            .selected_thread()
+            .map(|t| t.id.clone())
+            .filter(|_| !self.state.is_drafting())
+            .and_then(|id| self.usage_chip(&id, cx));
+        let usage_strip = self.render_usage_strip(cx);
+        let usage_banner = self.render_usage_limit_banner(cx);
         let queue = self.render_queue(cx);
         let editing_banner = self.render_queue_editing(cx);
         let menu = self.render_composer_menu(cx);
@@ -199,6 +207,7 @@ impl Workspace {
                     .children(option_pickers)
                     .when(!drafting, |d| d.child(mode_picker))
                     .child(div().flex_1())
+                    .children(usage_chip)
                     .child(primary),
             );
 
@@ -216,6 +225,8 @@ impl Workspace {
             .when_some(self.render_question_card(window, cx), |d, c| d.child(c))
             .when_some(self.render_approval_card(&tokens, cx), |d, c| d.child(c))
             .when_some(queue, |d, q| d.child(q))
+            .when_some(usage_banner, |d, b| d.child(b))
+            .when_some(usage_strip, |d, s| d.child(s))
             .child(card)
     }
 

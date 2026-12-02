@@ -8,7 +8,7 @@
 //!       [--revert N] [--turn-diff N]
 //!       [--files] [--open PATH]... [--expand DIR]... [--source] [--tab N] [--size WxH]
 //!       [--git commit|confirm:ACTION|run:ACTION]...
-//!       [--attach] [--send-attached] [--compose TEXT] [--queue]
+//!       [--attach] [--send-attached] [--compose TEXT] [--queue] [--usage strip]
 //! `--attach` puts a generated image and a text file in the composer; `--send-attached` also
 //! sends them (with `--demo`, so the transcript shows them as sent).
 //! `--compose TEXT` types TEXT in the composer (`@ma` and `/` open the suggestion popup); `--queue`
@@ -101,6 +101,7 @@ fn main() {
     let (mut revert, mut turn_diff) = (None::<usize>, None::<u64>);
     let (mut attach, mut send_attached) = (false, false);
     let (mut compose, mut queue) = (None::<String>, false);
+    let mut usage: Vec<String> = Vec::new();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--pair" => options.pair = args.next(),
@@ -128,6 +129,7 @@ fn main() {
             "--attach" => attach = true,
             "--compose" => compose = args.next(),
             "--queue" => queue = true,
+            "--usage" => usage.extend(args.next()),
             "--send-attached" => {
                 attach = true;
                 send_attached = true;
@@ -240,6 +242,9 @@ fn main() {
                             }
                             if queue {
                                 ws.queue_for_screenshot(cx);
+                            }
+                            for what in &usage {
+                                ws.usage_for_screenshot(what, cx);
                             }
                             if let Some(text) = &compose {
                                 ws.compose_for_screenshot(text, window, cx);

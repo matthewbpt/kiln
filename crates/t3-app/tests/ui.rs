@@ -4100,6 +4100,139 @@ mod composer_f2 {
         assert_eq!(modes, [SendMode::Steer, SendMode::Queue]);
     }
 
+    #[gpui_kit::test]
+    fn the_context_chip_shows_and_usage_limits_opens_the_strip_instead_of_sending(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, workspace, commands, tx) = open_composer(cx);
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            // Nothing measured and no limits for this (Codex) thread: no chip.
+            assert!(window.try_find("usage-chip").is_none());
+        });
+        tx.try_send(Update::ContextLoaded {
+            thread_id: ThreadId::new("t-relay"),
+            context: Some(t3_app::model::usage::ContextWindow {
+                used_tokens: 12_400,
+                max_tokens: Some(200_000),
+                auto_compact_threshold: None,
+                updated_at: None,
+            }),
+        })
+        .unwrap();
+        cx.run_until_parked();
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("usage-chip").is_some());
+            // This thread's provider has no limits, so there is no strip to open and the
+            // command is an ordinary prompt.
+            window.click("usage-chip", cx);
+        });
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("usage-strip").is_none());
+        });
+        cx.read(|cx| {
+            assert!(
+                workspace
+                    .read(cx)
+                    .state()
+                    .context_window(&ThreadId::new("t-relay"))
+                    .is_some()
+            )
+        });
+        let _ = commands;
+    }
+
+    #[gpui_kit::test]
+    fn usage_limits_on_a_provider_with_limits_opens_the_strip_instead_of_sending(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, workspace, commands, tx) = open_composer(cx);
+        // The demo's Claude threads run on the provider that reports limits.
+        tx.try_send(Update::ProvidersUpdated {
+            environment_id: EnvironmentId::new("env-local"),
+            catalog: t3_app::model::catalog::Catalog::from_wire(&[serde_json::json!({
+                "instanceId": "claudeAgent", "driver": "claudeAgent", "displayName": "Claude",
+                "enabled": true, "installed": true, "status": "ready",
+                "slashCommands": [{"name": "usage-limits",
+                                   "description": "Show this provider's usage limits"}],
+                "usageLimits": {"checkedAt": "2026-12-02T08:00:00.000Z", "windows": [
+                    {"id": "five_hour", "kind": "session", "label": "Session", "usedPercent": 71.0}]},
+                "models": [{"slug": "claude-opus-5-5", "name": "Claude Opus 5.5", "isCustom": false}]
+            })]),
+        })
+        .unwrap();
+        cx.run_until_parked();
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            window.click("thread-t-sidebar", cx);
+            workspace
+                .read(cx)
+                .composer_focus_handle(cx)
+                .focus(window, cx);
+        });
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("usage-chip").is_some());
+            assert!(window.try_find("usage-strip").is_none());
+            window.click("usage-chip", cx);
+        });
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("usage-strip").is_some());
+            window.click("usage-strip-dismiss", cx);
+        });
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("usage-strip").is_none());
+            workspace
+                .read(cx)
+                .composer_focus_handle(cx)
+                .focus(window, cx);
+            window.input("/usage-limits", cx);
+        });
+        step_in(cx, window, &|window, cx| window.press("enter", cx));
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("usage-strip").is_some());
+            assert_eq!(workspace.read(cx).composer_value(cx), "");
+        });
+        assert!(
+            !commands
+                .borrow()
+                .iter()
+                .any(|c| matches!(c, Command::SendMessage { .. })),
+            "the command is the client's, not a prompt"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_run_that_stopped_on_a_usage_limit_says_so_above_the_composer(cx: &mut TestAppContext) {
+        let (window, workspace, _commands, tx) = open_composer(cx);
+        let mut shell = cx.read(|cx| {
+            workspace
+                .read(cx)
+                .state()
+                .thread(&ThreadId::new("t-relay"))
+                .cloned()
+                .unwrap()
+        });
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("usage-limit-banner").is_none());
+        });
+        shell.activity.usage_limited = true;
+        shell.activity.run_active = false;
+        shell.activity.usage_limit_reset_at = Some(Utc::now() + chrono::Duration::hours(2));
+        tx.try_send(Update::ThreadUpserted(shell)).unwrap();
+        cx.run_until_parked();
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("usage-limit-banner").is_some());
+        });
+    }
+
     fn queued(run: &str, text: &str) -> QueuedMessage {
         QueuedMessage {
             run_id: run.into(),

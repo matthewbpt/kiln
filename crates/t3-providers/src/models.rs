@@ -152,4 +152,27 @@ pub struct ProviderProbe {
     pub models: Vec<ProviderModel>,
     pub slash_commands: Vec<ProviderSlashCommand>,
     pub skills: Vec<ProviderSkill>,
+    /// The account's allowance, when the provider can be asked without a model call.
+    pub usage: Option<UsageProbe>,
+}
+
+/// `ServerProviderUsageLimits` as a probe reads it: windows, or why there are none.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UsageProbe {
+    Windows {
+        windows: Vec<crate::events::UsageWindow>,
+        /// A `$0` monthly spend cap has no percentage, so it cannot be a window.
+        zero_spend_cap: bool,
+    },
+    /// `unavailable.reason`: `unsupported` (this account has no windows to read) or `probeFailed`.
+    Unavailable {
+        reason: UsageUnavailableReason,
+        message: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsageUnavailableReason {
+    Unsupported,
+    ProbeFailed,
 }

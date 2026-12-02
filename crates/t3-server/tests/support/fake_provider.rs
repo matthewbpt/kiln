@@ -46,6 +46,8 @@ struct State {
     responses: Vec<RuntimeRequestResponse>,
     released: HashMap<String, bool>,
     fail_open: VecDeque<String>,
+    /// What the next probes report about the account's allowance.
+    usage: Option<t3_providers::models::UsageProbe>,
 }
 
 #[derive(Default)]
@@ -91,6 +93,11 @@ impl FakeProvider {
             .unwrap()
             .fail_open
             .push_back(message.to_owned());
+    }
+
+    /// The allowance probes will find from now on.
+    pub fn set_usage(&self, usage: t3_providers::models::UsageProbe) {
+        self.inner.state.lock().unwrap().usage = Some(usage);
     }
 
     pub fn opened(&self) -> Vec<OpenSessionInput> {
@@ -177,6 +184,7 @@ impl ProviderInstance for FakeInstance {
                 user_invocation_only: Some(true),
                 user_invocable: None,
             }],
+            usage: self.provider.inner.state.lock().unwrap().usage.clone(),
         })
     }
 }
@@ -374,6 +382,29 @@ pub fn turn_running(ctx: &TurnCtx) -> Step {
             native_turn_id: None,
             status: TurnStatus::Running,
             model: Some("fake-model".into()),
+            token_usage: None,
+        },
+    })
+}
+
+/// The turn reports how full its context window is.
+pub fn context_usage(ctx: &TurnCtx, used: u64, max: u64) -> Step {
+    Step::Emit(ProviderEvent::TurnUpdated {
+        turn: ProviderTurn {
+            id: ctx.provider_turn_id.clone(),
+            native_thread_id: ctx.native_thread_id.clone(),
+            native_turn_id: None,
+            status: TurnStatus::Running,
+            model: Some("fake-model".into()),
+            token_usage: Some(t3_providers::events::TokenUsage {
+                used_tokens: used,
+                max_tokens: Some(max),
+                input_tokens: used - 10,
+                cached_input_tokens: used / 2,
+                output_tokens: 10,
+                reasoning_output_tokens: 0,
+                prompt_cache_ttl_ms: None,
+            }),
         },
     })
 }

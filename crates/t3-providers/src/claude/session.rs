@@ -12,6 +12,7 @@ use tokio::task::JoinHandle;
 use super::args::permission_mode;
 use super::models::reported_models;
 use super::turn::{ActiveTurn, Events};
+use super::usage;
 use crate::error::{ProviderError, Result};
 use crate::events::{ProviderEvent, ProviderSessionState, SessionStatus};
 use crate::models::ProviderModel;
@@ -64,6 +65,7 @@ impl ClaudeSession {
             models: models.clone(),
             next_request: 0,
             turn: None,
+            context_window: None,
             ready: Some(ready_tx),
             failed: false,
         };
@@ -162,6 +164,8 @@ struct Actor {
     models: Arc<Mutex<Vec<ProviderModel>>>,
     next_request: u64,
     turn: Option<ActiveTurn>,
+    /// The context window Claude last reported for this session's model.
+    context_window: Option<u64>,
     ready: Option<oneshot::Sender<Result<()>>>,
     /// The handshake failed; the actor stops without reporting a second status.
     failed: bool,
@@ -268,6 +272,7 @@ impl Actor {
             &input.provider_turn_id,
             &self.native_thread_id,
             self.model.clone(),
+            self.context_window,
             &input.message,
             &mut out,
         );
@@ -333,6 +338,12 @@ impl Actor {
     async fn on_frame(&mut self, frame: Value) {
         match frame["type"].as_str().unwrap_or_default() {
             "keep_alive" => {}
+            "rate_limit_event" => {
+                let windows = usage::rate_limit_windows(&frame["rate_limit_info"]);
+                if !windows.is_empty() {
+                    self.emit(vec![ProviderEvent::UsageLimitsUpdated { windows }]);
+                }
+            }
             "control_response" => self.on_control_response(&frame["response"]),
             "control_request" => self.on_control_request(&frame).await,
             "control_cancel_request" => {
@@ -349,7 +360,9 @@ impl Actor {
                     .as_mut()
                     .and_then(|t| t.on_message(&frame, &mut out));
                 if let Some(terminal) = terminal {
-                    self.turn = None;
+                    if let Some(turn) = self.turn.take() {
+                        self.context_window = turn.context_window().or(self.context_window);
+                    }
                     out.push(ProviderEvent::TurnTerminal(terminal));
                 }
                 self.emit(out);
