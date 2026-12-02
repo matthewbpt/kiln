@@ -452,10 +452,12 @@ fn composer_submit_emits_send_appends_user_message_clears_draft_and_bumps_thread
     assert_eq!(s.sidebar_list().working.count, 1);
     assert_eq!(list_ids(&s), ids(&["a2", "b1", "r1"]));
 
-    // Running → the button becomes Stop and Enter does nothing.
+    // Running → the button is Stop until there is something to say; then Enter steers (see
+    // the queue tests for what a follow-up does).
     assert_eq!(s.composer_action(), ComposerAction::Stop);
     s.set_draft("more");
-    assert_eq!(s.submit_composer(t(11)), None);
+    assert_eq!(s.composer_action(), ComposerAction::Send { enabled: true });
+    s.set_draft("");
 
     // Backend echo of the optimistic message is deduplicated by id.
     let out = s.apply(Update::ItemUpserted {

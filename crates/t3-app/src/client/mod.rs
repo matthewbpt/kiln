@@ -486,6 +486,7 @@ async fn mirror_thread(shared: Arc<Shared>, thread_id: ThreadId, subscription: T
     let mut prev: Option<Vec<TranscriptItem>> = None;
     let mut turns: Option<u64> = None;
     let mut tasks: Option<Vec<Task>> = None;
+    let mut queue: Option<crate::model::ThreadQueue> = None;
     loop {
         let count = state.read().projection.as_ref().map(map::turn_count);
         if let Some(count) = count
@@ -505,6 +506,16 @@ async fn mirror_thread(shared: Arc<Shared>, thread_id: ThreadId, subscription: T
             shared.broadcast(Update::TasksLoaded {
                 thread_id: thread_id.clone(),
                 tasks: next_tasks,
+            });
+        }
+        let next_queue = state.read().projection.as_ref().map(map::queue);
+        if let Some(next_queue) = next_queue
+            && queue.as_ref() != Some(&next_queue)
+        {
+            queue = Some(next_queue.clone());
+            shared.broadcast(Update::QueueLoaded {
+                thread_id: thread_id.clone(),
+                queue: next_queue,
             });
         }
         let next = state.read().projection.as_ref().map(map::transcript);
@@ -814,6 +825,36 @@ impl ClientBackend {
         });
     }
 
+    /// Searches a workspace for the files and folders `@` offers (`projects.searchEntries`).
+    fn search_entries(
+        &self,
+        target: crate::model::ComposerTarget,
+        environment_id: EnvironmentId,
+        cwd: String,
+        query: String,
+    ) {
+        let shared = self.shared.clone();
+        let client = self.shared.registry.get(environment_id.as_str());
+        self.shared.handle.spawn(async move {
+            let result = match client {
+                None => Err("The environment is not available.".to_owned()),
+                Some(client) => client
+                    .call(
+                        "projects.searchEntries",
+                        map::search_entries_input(&cwd, &query),
+                    )
+                    .await
+                    .map(|value| map::file_entries(&value))
+                    .map_err(|error| map::file_error(&error)),
+            };
+            shared.broadcast(Update::EntriesSearched {
+                target,
+                query,
+                result,
+            });
+        });
+    }
+
     /// Reads a workspace file (the file viewer). A file that is not text is reported with its
     /// size instead of failing.
     fn read_file(&self, environment_id: EnvironmentId, cwd: String, path: String) {
@@ -1038,6 +1079,10 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         Command::SendMessage { thread_id, .. }
         | Command::LoadAttachment { thread_id, .. }
         | Command::Stop { thread_id }
+        | Command::EditQueuedRun { thread_id, .. }
+        | Command::CancelQueuedRun { thread_id, .. }
+        | Command::SteerQueuedRun { thread_id, .. }
+        | Command::StartQueuedRun { thread_id, .. }
         | Command::RespondToApproval { thread_id, .. }
         | Command::RespondToQuestion { thread_id, .. }
         | Command::DismissQuestion { thread_id, .. }
@@ -1061,6 +1106,7 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::LoadRefs { .. }
         | Command::ListDirectory { .. }
         | Command::ReadFile { .. }
+        | Command::SearchEntries { .. }
         | Command::RenameProject { .. }
         | Command::SetProjectArchived { .. }
         | Command::SetProjectPinned { .. }
@@ -1210,6 +1256,12 @@ impl Backend for ClientBackend {
                 cwd,
                 path,
             } => self.read_file(environment_id, cwd, path),
+            Command::SearchEntries {
+                target,
+                environment_id,
+                cwd,
+                query,
+            } => self.search_entries(target, environment_id, cwd, query),
             launch @ Command::LaunchThread { .. } => self.launch_thread(launch),
             Command::LoadAttachment {
                 thread_id,

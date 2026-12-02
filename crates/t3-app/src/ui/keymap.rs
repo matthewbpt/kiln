@@ -14,7 +14,8 @@
 use gpui_kit::*;
 
 use super::{
-    CloseFileTab, CloseOverlay, FindInFile, NewTerminal, NewThread, NewThreadInCurrentProject,
+    CloseFileTab, CloseOverlay, ComposerMenuAccept, ComposerMenuDismiss, ComposerMenuNext,
+    ComposerMenuPrevious, FindInFile, NewTerminal, NewThread, NewThreadInCurrentProject,
     NewThreadWithoutProject, NextFileTab, OpenSettings, PaletteNext, PalettePrevious,
     PreviousFileTab, Quit, SelectNextThread, SelectPreviousThread, ToggleCommandPalette,
     ToggleDiff, ToggleFiles, ToggleTerminal,
@@ -105,6 +106,11 @@ fn table() -> Vec<Spec> {
         // The palette's search field would otherwise keep the arrow keys for itself.
         spec("down", PaletteNext, Some("Palette > Input")),
         spec("up", PalettePrevious, Some("Palette > Input")),
+        // The composer's suggestion popup, while it is open (the card carries its key context).
+        spec("down", ComposerMenuNext, Some("ComposerMenu > Input")),
+        spec("up", ComposerMenuPrevious, Some("ComposerMenu > Input")),
+        spec("tab", ComposerMenuAccept, Some("ComposerMenu > Input")),
+        spec("escape", ComposerMenuDismiss, Some("ComposerMenu > Input")),
         spec("escape", CloseOverlay, Some("Palette > Input")),
         spec("escape", CloseOverlay, Some("Settings > Input")),
         spec("escape", CloseOverlay, Some("RenameDialog > Input")),

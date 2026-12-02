@@ -19,11 +19,12 @@ use tokio::sync::{Mutex, mpsc};
 use crate::capabilities::*;
 use crate::error::{ProviderError, Result};
 use crate::events::{ProviderEvent, ProviderSessionState, SessionStatus};
-use crate::models::ProviderModel;
+use crate::models::{ProviderModel, ProviderProbe, ProviderSkill};
 use crate::provider::{
     EventStream, InstanceConfig, NativeThread, OpenSessionInput, ProviderAdapter, ProviderDriver,
     ProviderInstance, ProviderSession, driver_kind,
 };
+use crate::skills;
 use crate::transport::{LaunchSpec, Launcher, ProcessLauncher};
 use server::AppServer;
 
@@ -98,6 +99,28 @@ impl CodexAdapter {
         let server = AppServer::start(self.launcher.as_ref(), self.launch_spec(cwd)).await?;
         *slot = Some(server.clone());
         Ok(server)
+    }
+
+    /// The skill folders Codex reads for `cwd`: `$CODEX_HOME/skills` (default `~/.codex`), the
+    /// shared `~/.agents/skills`, and the project's `.agents/skills`.
+    fn skills(&self, cwd: &std::path::Path) -> Vec<ProviderSkill> {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let codex_home = self
+            .config
+            .env
+            .iter()
+            .find(|(key, _)| key == "CODEX_HOME")
+            .map(|(_, value)| PathBuf::from(value))
+            .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
+            .or_else(|| home.clone().map(|h| h.join(".codex")));
+        let mut found = codex_home
+            .map(|dir| skills::scan_skills(&dir.join("skills"), "user"))
+            .unwrap_or_default();
+        if let Some(home) = home {
+            found.extend(skills::scan_skills(&home.join(".agents").join("skills"), "user"));
+        }
+        found.extend(skills::scan_skills(&cwd.join(".agents").join("skills"), "repo"));
+        found
     }
 
     /// Lists the models Codex offers (`model/list`, all pages).
@@ -217,6 +240,15 @@ impl ProviderInstance for CodexInstance {
 
     async fn list_models(&self, cwd: PathBuf) -> Result<Vec<ProviderModel>> {
         self.adapter.probe_models(cwd).await
+    }
+
+    async fn probe(&self, cwd: PathBuf) -> Result<ProviderProbe> {
+        let skills = self.adapter.skills(&cwd);
+        Ok(ProviderProbe {
+            models: self.adapter.probe_models(cwd).await?,
+            slash_commands: Vec::new(),
+            skills,
+        })
     }
 }
 

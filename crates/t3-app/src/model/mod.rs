@@ -9,6 +9,8 @@
 pub mod archived;
 pub mod attachments;
 pub mod catalog;
+pub mod composer_menu;
+mod composer_state;
 pub mod diff;
 pub mod draft;
 pub mod files;
@@ -19,6 +21,7 @@ pub mod notifications;
 pub mod palette;
 pub mod prefs;
 pub mod projects;
+pub mod queue;
 pub mod pull_requests;
 pub mod question;
 pub mod sidebar;
@@ -37,6 +40,7 @@ use chrono::{DateTime, Utc};
 pub use archived::{ArchivedSnapshot, ArchivedView};
 pub use attachments::{ComposerAttachment, ComposerAttachments, ComposerTarget, Preview};
 pub use catalog::Catalog;
+pub use composer_state::{ComposerMenu, MenuAccept, PATH_SEARCH_LIMIT};
 pub use draft::{
     BranchChoice, BranchPicker, BranchSearch, DraftTarget, GitRef, LaunchTarget, MachineChoice,
     NewThreadChoice, NewThreadDraft, REFS_PAGE_SIZE, RefList, WorkspaceMode, WorkspaceOption,
@@ -52,6 +56,7 @@ pub use network::{CreatedPairing, NetworkAccess};
 pub use notifications::{Alert, NotificationMode, NotificationSettings};
 pub use prefs::{Confirmations, Preferences, SidebarListMode, ThemePreference};
 pub use projects::AddProject;
+pub use queue::{SendMode, EditingQueued, FollowUp, QueuedMessage, ThreadQueue};
 pub use pull_requests::{
     BadgeKind, PullRequestBadge, PullRequestRef, PullRequestState, ThreadPullRequests,
 };
@@ -186,6 +191,18 @@ pub enum Update {
         attachment_id: String,
         result: Result<std::sync::Arc<[u8]>, String>,
     },
+    /// The answer to a [`Command::SearchEntries`]: the workspace's files and folders matching
+    /// what follows `@`.
+    EntriesSearched {
+        target: ComposerTarget,
+        query: String,
+        result: Result<Vec<FileEntry>, String>,
+    },
+    /// The messages waiting behind a thread's running agent (from its projection).
+    QueueLoaded {
+        thread_id: ThreadId,
+        queue: ThreadQueue,
+    },
     /// A [`Command::LaunchThread`] the server refused (or could not be asked): the thread was
     /// never created.
     LaunchFailed {
@@ -206,6 +223,37 @@ pub enum Command {
         runtime_mode: RuntimeMode,
         /// Uploaded before the message is sent.
         attachments: Vec<t3_client::attachments::OutgoingAttachment>,
+        /// Start a run, queue behind the running one, or steer it.
+        mode: SendMode,
+    },
+    /// Search a workspace for the files `@` offers (`projects.searchEntries`); answered by
+    /// [`Update::EntriesSearched`].
+    SearchEntries {
+        target: ComposerTarget,
+        environment_id: EnvironmentId,
+        cwd: String,
+        query: String,
+    },
+    /// Rewrite a queued message (`queued-run.edit`; its attachments are kept).
+    EditQueuedRun {
+        thread_id: ThreadId,
+        run_id: String,
+        text: String,
+    },
+    /// Drop a queued message (`queued-run.cancel`).
+    CancelQueuedRun {
+        thread_id: ThreadId,
+        run_id: String,
+    },
+    /// Steer a queued message into the running turn (`queued-message.promote-to-steer`).
+    SteerQueuedRun {
+        thread_id: ThreadId,
+        run_id: String,
+    },
+    /// Start a queued message now, while nothing runs (`queued-run.start`).
+    StartQueuedRun {
+        thread_id: ThreadId,
+        run_id: String,
     },
     /// Fetch an image a message carries, for its thumbnail; answered by
     /// [`Update::AttachmentLoaded`].
@@ -517,6 +565,14 @@ pub struct AppState {
     drafts: HashMap<ThreadId, String>,
     /// The files waiting in each thread's composer.
     composer_attachments: HashMap<ThreadId, ComposerAttachments>,
+    /// What Enter does while the agent runs.
+    follow_up: FollowUp,
+    /// The messages waiting behind each thread's running agent.
+    queues: HashMap<ThreadId, ThreadQueue>,
+    /// The queued message each thread's composer is editing.
+    editing_queued: HashMap<ThreadId, EditingQueued>,
+    /// The open `@` / `/` suggestion popup.
+    menu: Option<ComposerMenu>,
     /// Thumbnails of the images messages carry, by attachment id.
     previews: HashMap<String, Preview>,
     /// Fetches the model wants made; the view hands them to the backend.
@@ -635,6 +691,8 @@ impl AppState {
                     out.add_project_error = Some(message);
                 }
             }
+            Update::EntriesSearched { .. } => self.apply_entries(update),
+            Update::QueueLoaded { thread_id, queue } => self.set_queue(thread_id, queue),
             Update::ActionFailed { message } => {
                 // A refused delete leaves its thread where it was.
                 self.deleting.clear();
@@ -802,6 +860,8 @@ impl AppState {
         self.drafts.remove(id);
         self.composer_overrides.remove(id);
         self.pending_send.remove(id);
+        self.queues.remove(id);
+        self.editing_queued.remove(id);
         if self.selected.as_ref() == Some(id) {
             self.selected = None;
         }
@@ -957,6 +1017,7 @@ impl AppState {
     pub fn select(&mut self, id: &ThreadId) {
         if self.threads.contains_key(id) {
             self.selected = Some(id.clone());
+            self.menu = None;
             self.stash_draft();
         }
     }
@@ -1283,14 +1344,13 @@ impl AppState {
                 enabled: self.draft_can_send(),
             };
         }
-        let running = self.selected.as_ref().and_then(|id| self.thread_status(id))
-            == Some(ThreadStatus::Running);
-        if running {
+        let has_content = !self.draft().trim().is_empty() || !self.composer_attachments().is_empty();
+        // A running agent shows Stop until there is something to send it (a follow-up).
+        if self.composer_running() && !has_content && self.editing_queued().is_none() {
             ComposerAction::Stop
         } else {
             ComposerAction::Send {
-                enabled: self.selected.is_some()
-                    && (!self.draft().trim().is_empty() || !self.composer_attachments().is_empty()),
+                enabled: self.selected.is_some() && has_content,
             }
         }
     }
@@ -1299,6 +1359,12 @@ impl AppState {
     /// draft and bumps the thread. `None` when there's nothing to send or a
     /// turn is already running.
     pub fn submit_composer(&mut self, now: DateTime<Utc>) -> Option<Command> {
+        self.submit_composer_with(now, false)
+    }
+
+    /// [`Self::submit_composer`] with ⌘/Ctrl held (`alternate`): while the agent runs, the
+    /// other of queueing and steering.
+    pub fn submit_composer_with(&mut self, now: DateTime<Utc>, alternate: bool) -> Option<Command> {
         if self.new_draft.is_some() {
             return self.submit_draft();
         }
@@ -1306,7 +1372,23 @@ impl AppState {
             return None;
         }
         let thread_id = self.selected.clone()?;
+        self.menu = None;
+        if let Some(editing) = self.editing_queued.remove(&thread_id) {
+            let text = self.draft().trim().to_string();
+            self.drafts.insert(thread_id.clone(), editing.stashed);
+            return Some(Command::EditQueuedRun {
+                thread_id,
+                run_id: editing.run_id,
+                text,
+            });
+        }
         let (model, runtime_mode) = self.composer_selection(&thread_id)?;
+        let mode = queue::resolve_send_mode(
+            self.composer_running(),
+            self.follow_up,
+            alternate,
+            self.composer_can_steer(),
+        );
         let text = self.draft().trim().to_string();
         let message_id = ItemId::new(uuid::Uuid::new_v4().to_string());
         let (attachments, shown) = self
@@ -1316,21 +1398,25 @@ impl AppState {
             .unwrap_or_default();
 
         self.drafts.remove(&thread_id);
-        self.transcripts
-            .entry(thread_id.clone())
-            .or_default()
-            .upsert(TranscriptItem {
-                id: message_id.clone(),
-                created_at: now,
-                kind: ItemKind::UserMessage {
-                    text: text.clone(),
-                    attachments: shown,
-                },
-            });
-        if let Some(shell) = self.threads.get_mut(&thread_id) {
-            shell.updated_at = now;
+        // A queued message is not part of the conversation yet: it waits above the composer
+        // until its run starts.
+        if mode != SendMode::Queue {
+            self.transcripts
+                .entry(thread_id.clone())
+                .or_default()
+                .upsert(TranscriptItem {
+                    id: message_id.clone(),
+                    created_at: now,
+                    kind: ItemKind::UserMessage {
+                        text: text.clone(),
+                        attachments: shown,
+                    },
+                });
+            if let Some(shell) = self.threads.get_mut(&thread_id) {
+                shell.updated_at = now;
+            }
+            self.pending_send.insert(thread_id.clone());
         }
-        self.pending_send.insert(thread_id.clone());
         Some(Command::SendMessage {
             thread_id,
             message_id,
@@ -1338,11 +1424,12 @@ impl AppState {
             model,
             runtime_mode,
             attachments,
+            mode,
         })
     }
 
     pub fn stop(&mut self) -> Option<Command> {
-        if self.composer_action() != ComposerAction::Stop {
+        if !self.composer_running() {
             return None;
         }
         let thread_id = self.selected.clone()?;

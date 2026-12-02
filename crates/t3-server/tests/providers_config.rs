@@ -53,3 +53,34 @@ async fn the_config_snapshot_lists_the_providers_and_their_models() {
         json!({"limits": []})
     );
 }
+
+#[tokio::test]
+async fn the_config_snapshot_lists_the_slash_commands_and_skills_the_provider_found() {
+    let fake = FakeProvider::new();
+    let harness = Harness::start_fake(&fake).await;
+    let mut rpc = harness.rpc().await;
+    // The startup probe runs in the background; a refresh waits for it.
+    let refreshed = rpc.ok("server.refreshProviders", json!({})).await;
+    let provider = &refreshed["providers"][0];
+    assert_eq!(
+        provider["slashCommands"],
+        json!([
+            {"name": "compact", "description": "Summarize the conversation",
+             "input": {"hint": "<instructions>"}},
+            {"name": "cost"}
+        ])
+    );
+    assert_eq!(
+        provider["skills"],
+        json!([{"name": "review", "description": "Review the changes",
+                "path": "/skills/review/SKILL.md", "scope": "user", "enabled": true,
+                "userInvocationOnly": true}])
+    );
+    assert!(
+        ws_schema_validator("ServerProvider").is_valid(provider),
+        "{provider}"
+    );
+    // And the same through the unary config.
+    let config = rpc.ok("server.getConfig", json!({})).await;
+    assert_eq!(config["providers"][0]["skills"][0]["name"], "review");
+}

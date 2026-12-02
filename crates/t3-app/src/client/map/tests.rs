@@ -386,6 +386,7 @@ fn sending_a_message_dispatches_message_dispatch_with_the_composers_model() {
         model: codex("gpt-5.4"),
         runtime_mode: RuntimeMode::FullAccess,
         attachments: Vec::new(),
+        mode: SendMode::Start,
     };
     let wire = dispatch_command(
         &command,
@@ -407,6 +408,7 @@ fn sending_a_message_dispatches_message_dispatch_with_the_composers_model() {
         json!({"instanceId": "codex", "model": "gpt-5.4"})
     );
     assert_eq!(json["dispatchMode"], json!({"type": "start_immediately"}));
+    assert_eq!(json["deliveryIntent"], "auto");
     assert_eq!(json["attachments"], json!([]));
     // Same shape as a real message.dispatch from the fixtures: decodes back as one.
     let decoded: wire::Command = serde_json::from_value(json).unwrap();
@@ -619,6 +621,7 @@ fn a_changed_composer_mode_is_applied_before_the_message() {
         model: codex("gpt-5.4"),
         runtime_mode: RuntimeMode::ApprovalRequired,
         attachments: Vec::new(),
+        mode: SendMode::Start,
     };
     let facts = |mode| ThreadFacts {
         runtime_mode: mode,

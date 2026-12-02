@@ -169,6 +169,62 @@ pub(super) fn list(directory: &str) -> Result<Vec<FileEntry>, String> {
     Ok(entries)
 }
 
+/// What `@query` finds: every file and folder whose path holds the query's letters in order,
+/// names that start with it first (a stand-in for the server's search).
+pub(super) fn search(query: &str, limit: usize) -> Vec<FileEntry> {
+    let query = query.trim().to_lowercase();
+    let mut all: Vec<FileEntry> = Vec::new();
+    for (path, _) in files() {
+        let mut so_far = String::new();
+        let mut parts = path.split('/').peekable();
+        while let Some(part) = parts.next() {
+            if !so_far.is_empty() {
+                so_far.push('/');
+            }
+            so_far.push_str(part);
+            let kind = if parts.peek().is_some() {
+                EntryKind::Directory
+            } else {
+                EntryKind::File
+            };
+            if !all.iter().any(|e| e.path == so_far) {
+                all.push(FileEntry {
+                    ignored: is_ignored(&so_far),
+                    path: so_far.clone(),
+                    kind,
+                });
+            }
+        }
+    }
+    let subsequence = |needle: &str, haystack: &str| {
+        let mut rest = haystack.chars();
+        needle.chars().all(|n| rest.any(|h| h == n))
+    };
+    let rank = |entry: &FileEntry| {
+        let path = entry.path.to_lowercase();
+        let name = path.rsplit('/').next().unwrap_or(&path).to_owned();
+        if query.is_empty() {
+            Some(3)
+        } else if name.starts_with(&query) {
+            Some(0)
+        } else if name.contains(&query) {
+            Some(1)
+        } else if path.contains(&query) {
+            Some(2)
+        } else if subsequence(&query, &path) {
+            Some(3)
+        } else {
+            None
+        }
+    };
+    let mut ranked: Vec<(u8, usize, FileEntry)> = all
+        .into_iter()
+        .filter_map(|e| Some((rank(&e)?, e.path.len(), e)))
+        .collect();
+    ranked.sort_by_key(|(rank, len, _)| (*rank, *len));
+    ranked.into_iter().take(limit).map(|(_, _, e)| e).collect()
+}
+
 pub(super) fn read(path: &str) -> Result<FileBody, String> {
     match files().into_iter().find(|(p, _)| *p == path) {
         Some((_, Content::Text(text))) => Ok(FileBody::Text {

@@ -6,6 +6,7 @@ mod archived;
 mod attachments;
 mod branch_picker;
 mod composer;
+mod composer_menu;
 mod confirm_settings;
 mod diff_panel;
 mod draft;
@@ -20,6 +21,7 @@ mod project_dialog;
 mod project_settings;
 mod pull_requests;
 mod question_card;
+mod queue;
 mod right_panel;
 mod settings;
 mod sidebar;
@@ -70,6 +72,10 @@ actions!(
         SelectNextThread,
         SelectPreviousThread,
         CloseOverlay,
+        ComposerMenuNext,
+        ComposerMenuPrevious,
+        ComposerMenuAccept,
+        ComposerMenuDismiss,
         Quit
     ]
 );
@@ -101,6 +107,13 @@ pub struct Workspace {
     backend: Rc<dyn Backend>,
     focus: FocusHandle,
     composer: Entity<TextareaState>,
+    /// What the suggestion popup was last asked about: the composer, its text and its caret.
+    menu_synced: Option<(crate::model::ComposerTarget, String, usize)>,
+    /// A `@` search waiting out its rest before it is sent.
+    menu_search: Option<Task<()>>,
+    menu_scroll: ScrollHandle,
+    /// The queue shows all its messages, not the first few.
+    queue_expanded: bool,
     transcript: ListState,
     /// Thread whose transcript `transcript` currently mirrors.
     list_thread: Option<ThreadId>,
@@ -260,6 +273,10 @@ impl Workspace {
             backend,
             focus: cx.focus_handle(),
             composer,
+            menu_synced: None,
+            menu_search: None,
+            menu_scroll: ScrollHandle::new(),
+            queue_expanded: false,
             transcript,
             list_thread: None,
             images: HashMap::new(),
@@ -456,8 +473,7 @@ impl Workspace {
         if self.state.selected() != self.list_thread.as_ref() {
             self.sync_transcript_list();
             let draft = self.state.draft().to_string();
-            self.composer
-                .update(cx, |c, cx| c.set_value(draft, window, cx));
+            self.set_composer_text(&draft, window, cx);
         }
         if self.state.right_panel().shows_changes()
             && let Some(thread) = self.state.selected()
@@ -552,8 +568,7 @@ impl Workspace {
         self.palette = None;
         self.selection_changed(window, cx);
         let draft = self.state.draft().to_string();
-        self.composer
-            .update(cx, |c, cx| c.set_value(draft, window, cx));
+        self.set_composer_text(&draft, window, cx);
         self.composer.focus_handle(cx).focus(window, cx);
     }
 
@@ -611,11 +626,23 @@ impl Workspace {
     }
 
     pub(crate) fn submit_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let command = self.state.submit_composer(Utc::now());
+        self.submit_composer_with(false, window, cx);
+    }
+
+    /// Sends the message; `alternate` (⌘/Ctrl held) does the other of queue and steer while the
+    /// agent works.
+    pub(crate) fn submit_composer_with(
+        &mut self,
+        alternate: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let command = self.state.submit_composer_with(Utc::now(), alternate);
         // A draft keeps its text until the server has the thread (a refusal leaves it to resend).
         if command.is_some() && !self.state.is_drafting() {
-            self.composer
-                .update(cx, |c, cx| c.set_value("", window, cx));
+            // Normally empty; after saving an edited queued message, the draft it displaced.
+            let draft = self.state.draft().to_string();
+            self.set_composer_text(&draft, window, cx);
             self.after_local_transcript_edit();
         }
         self.execute(command);
@@ -643,7 +670,19 @@ impl Workspace {
                     cx.notify();
                 }
             }
-            InputEvent::PressEnter { shift: false, .. } => self.submit_composer(window, cx),
+            InputEvent::PressEnter { shift: false, .. }
+                if self.composer_menu_takes_enter() =>
+            {
+                self.accept_menu_item(None, window, cx)
+            }
+            InputEvent::PressEnter {
+                shift: false,
+                secondary,
+            } => self.submit_composer_with(*secondary, window, cx),
+            InputEvent::Blur => {
+                self.state.close_composer_menu();
+                cx.notify();
+            }
             _ => {}
         }
     }
