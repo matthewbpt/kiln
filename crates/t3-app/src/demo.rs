@@ -1661,6 +1661,8 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
     sidebar_thread.issues =
         demo_issues(&[(481, "Sidebar rows lose their unread dot after a restart")]);
 
+    let mut dogfood = shell("t-dogfood", "p-t3r", "Ship DOG1", 1, &claude);
+    dogfood.session = Some(SessionStatus::Running);
     let mut flaky = shell("t-flaky", "p-t3r", "Fix flaky checkpoint test", 5, &codex);
     flaky.session = Some(SessionStatus::Running);
     flaky.branch = Some("t3/fix-flaky-checkpoint".into());
@@ -1966,6 +1968,79 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
             }),
         )
     };
+    // What a day of developing in the app itself looks like: a background run reporting back, a
+    // thread link, an image the agent made, a compaction, a send_to_user draft, a secret card.
+    let screenshot = format!(
+        "{}/../../docs/reference/img/files-image-png.png",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let dogfood_items = vec![
+        item(
+            "g1",
+            ItemKind::UserMessage {
+                text: "Run the workspace tests in the background and tell me when they finish."
+                    .into(),
+                attachments: Vec::new(),
+            },
+        ),
+        item(
+            "g2",
+            ItemKind::AssistantMessage {
+                markdown: "Started `cargo test --workspace --no-fail-fast` in the background.".into(),
+                streaming: false,
+            },
+        ),
+        item(
+            "g3",
+            ItemKind::Notice {
+                text: "Command \"cargo test --workspace\" finished (exit 0)".into(),
+                tone: NoticeTone::Info,
+            },
+        ),
+        item(
+            "g4",
+            ItemKind::AssistantMessage {
+                markdown: format!(
+                    "All 3,412 tests pass. The flaky one is tracked in \
+                     [Fix flaky checkpoint test](t3-thread://v2/env-local/t-flaky).\n\n\
+                     Here is the image viewer as it renders now:\n\n![The image viewer]({screenshot})"
+                ),
+                streaming: false,
+            },
+        ),
+        item(
+            "g5",
+            ItemKind::Notice {
+                text: "Context compacted 39.3K → 10.7K tokens".into(),
+                tone: NoticeTone::Info,
+            },
+        ),
+        item(
+            "g6",
+            ItemKind::AssistantMessage {
+                markdown: "## Draft release note\n\n- Background tasks wake the thread when they finish.\n- Thread links open the thread they name.".into(),
+                streaming: false,
+            },
+        ),
+        item(
+            "g7",
+            ItemKind::SecretRequest(SecretCard {
+                turn_item_id: "g7".into(),
+                label: "GitHub token".into(),
+                reason: "To push the branch and open the pull request.".into(),
+                url: Some("https://github.com/settings/tokens".into()),
+                to_file: true,
+                fields: vec![SecretCardField {
+                    name: None,
+                    label: "GitHub token".into(),
+                    placeholder: Some("ghp_…".into()),
+                    secret: true,
+                }],
+                status: SecretCardStatus::Pending,
+            }),
+        ),
+    ];
+
     let review_items = vec![
         item(
             "r1",
@@ -2111,6 +2186,7 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
             },
         ],
         threads: vec![
+            dogfood,
             sidebar_thread,
             flaky,
             bench,
@@ -2132,6 +2208,7 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
             (ThreadId::new("t-diff"), diff_items),
             (ThreadId::new("t-long"), long_items),
             (ThreadId::new("t-review"), review_items),
+            (ThreadId::new("t-dogfood"), dogfood_items),
         ],
         checkpoints: vec![(ThreadId::new("t-review"), review_checkpoints)],
         catalogs: vec![(EnvironmentId::new("env-local"), demo_catalog())],

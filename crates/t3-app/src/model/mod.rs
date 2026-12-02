@@ -878,6 +878,11 @@ impl AppState {
                     .chain(stand_ins)
                     .map(|t| (t.id.clone(), t))
                     .collect();
+                for (id, items) in &snapshot.transcripts {
+                    for item in items {
+                        self.want_previews(id, &item.kind);
+                    }
+                }
                 self.transcripts = snapshot
                     .transcripts
                     .into_iter()
