@@ -360,6 +360,41 @@ fn a_notification_is_a_notice_with_its_summary() {
     ));
 }
 
+#[test]
+fn a_send_to_user_call_reads_as_the_agents_own_message() {
+    for tool in [
+        "mcp__t3-code__send_to_user",
+        "t3-code.send_to_user",
+        "send_to_user",
+    ] {
+        let items = transcript(&projection_with_row(json!({
+            "type": "dynamic_tool", "status": "completed", "toolName": tool,
+            "input": {"message": "## Draft\n\nRead this first."},
+            "output": {"sentMessage": "## Draft", "message": "Shown to the user. Don't repeat it."},
+        })));
+        let [
+            TranscriptItem {
+                kind:
+                    ItemKind::AssistantMessage {
+                        markdown,
+                        streaming: false,
+                    },
+                ..
+            },
+        ] = &items[..]
+        else {
+            panic!("{tool}: {items:?}")
+        };
+        assert_eq!(markdown, "## Draft\n\nRead this first.");
+    }
+    // Another server's tool of the same name is just a tool.
+    let other = transcript(&projection_with_row(json!({
+        "type": "dynamic_tool", "status": "completed", "toolName": "mcp__slack__send_to_user",
+        "input": {"message": "hi"},
+    })));
+    assert!(matches!(other[0].kind, ItemKind::ToolCall { .. }));
+}
+
 /// A projection with one approval row, built from the real fixture plus a hand-written
 /// `approval_request` item (the fixtures have none) and its runtime request.
 fn approval_projection(request_status: &str, decision: Option<&str>) -> wire::ThreadProjection {

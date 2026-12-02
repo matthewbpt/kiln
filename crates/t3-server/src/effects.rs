@@ -539,6 +539,10 @@ impl OrchestratorEffects {
                     interaction_mode: thread.interaction_mode,
                 },
             );
+            // Claude can hold its thread in Working for background work (`t3_background_wait`).
+            if spec.driver == "claudeAgent" {
+                grant = grant.with_capability(t3_mcp::Capability::BackgroundWait);
+            }
             // An agent in a thread a peer link started stays within that link's fence.
             if let Some(origin) = &thread.link_origin {
                 grant = grant.with_link_origin(origin.clone());

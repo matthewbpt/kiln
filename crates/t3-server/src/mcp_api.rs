@@ -1287,6 +1287,60 @@ impl T3Api for OrchestratorApi {
         self.issue_tools_impl(caller, call).await
     }
 
+    async fn background_wait(
+        &self,
+        caller: &CallerContext,
+        input: BackgroundWaitInput,
+    ) -> ToolResult {
+        let thread = caller
+            .thread
+            .as_ref()
+            .ok_or_else(|| McpFailure::target_required("Background work belongs to a thread."))?;
+        let awaited = input.waiting.unwrap_or(true);
+        // `ThreadManagementBackgroundWaitError` messages.
+        let Some(live) = self
+            .orchestrator
+            .inner
+            .sessions
+            .get(thread.thread_id.as_str())
+        else {
+            return Err(McpFailure::new(
+                FailureCode::OrchestrationError,
+                "This thread has no live provider session.",
+            ));
+        };
+        let matched = match live
+            .await_background_tasks(input.task_ids.clone(), awaited)
+            .await
+        {
+            Ok(matched) => matched,
+            Err(t3_providers::error::ProviderError::Unsupported { .. }) => {
+                return Err(McpFailure::new(
+                    FailureCode::InvalidRequest,
+                    "This provider cannot mark background work as awaited.",
+                ));
+            }
+            Err(_) => {
+                return Err(McpFailure::new(
+                    FailureCode::OrchestrationError,
+                    "Failed to update the awaited background work.",
+                ));
+            }
+        };
+        if awaited && matched.is_empty() {
+            return Err(McpFailure::new(
+                FailureCode::InvalidRequest,
+                "None of these IDs is running background work on this thread, so this request registers no wait for them. If the task already finished, read its output now. Otherwise pass the task ID of a background command or Monitor you started. Subagent, Agent tool, and Workflow runs already keep the thread working until they finish, and delegate_task IDs don't go here either.",
+            ));
+        }
+        let unmatched: Vec<&String> = input
+            .task_ids
+            .iter()
+            .filter(|id| !matched.contains(id))
+            .collect();
+        Ok(json!({"matched": matched, "unmatched": unmatched}))
+    }
+
     async fn task_cancel(&self, caller: &CallerContext, input: TaskCancelInput) -> ToolResult {
         let thread = caller
             .thread

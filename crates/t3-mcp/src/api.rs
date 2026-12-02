@@ -131,6 +131,26 @@ pub trait T3Api: Send + Sync + 'static {
         Err(unsupported("Cancelling delegated tasks"))
     }
 
+    /// Marks the calling thread's background tasks as waited on, so it shows as Working until
+    /// they end (`ThreadManagementService.awaitBackgroundTasks`). `{matched, unmatched}`.
+    async fn background_wait(
+        &self,
+        _caller: &CallerContext,
+        _input: BackgroundWaitInput,
+    ) -> ToolResult {
+        Err(unsupported("Waiting on background work"))
+    }
+
+    /// Shows a private card for a secret in the calling thread's run and waits for the user
+    /// (`OrchestratorMcpService.requestSecret`).
+    async fn request_secret(
+        &self,
+        _caller: &CallerContext,
+        _input: RequestSecretInput,
+    ) -> ToolResult {
+        Err(unsupported("Asking for secrets"))
+    }
+
     /// Creates top-level threads in the caller's checkout, starting each one that has a prompt.
     async fn create_threads(
         &self,

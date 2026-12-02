@@ -385,6 +385,7 @@ async fn tools_list_offers_the_upstream_tools_to_a_thread() {
             "delegate_task",
             "task_status",
             "task_cancel",
+            "request_secret",
             "create_threads",
             "t3_thread_list",
             "t3_thread_read",
@@ -416,6 +417,7 @@ async fn tools_list_offers_the_upstream_tools_to_a_thread() {
             "link_issue",
             "unlink_issue",
             "list_thread_issues",
+            "send_to_user",
         ]
     );
     let wait = tools
@@ -462,6 +464,9 @@ async fn tools_that_act_as_the_thread_are_hidden_from_outside_clients() {
         "task_status",
         "task_cancel",
         "create_threads",
+        "t3_background_wait",
+        "request_secret",
+        "send_to_user",
     ] {
         assert!(!names.contains(&hidden), "{hidden}");
     }
@@ -513,6 +518,68 @@ async fn oauth_hint_is_offered_only_when_an_authenticator_exists() {
         challenge(Some("abc")).await,
         r#"Bearer error="invalid_token""#
     );
+}
+
+/// `t3_background_wait` shows only to a thread whose provider can hold for background work
+/// (`hiddenWithoutBackgroundWait`); its definition is the one a real T3 server advertises.
+#[tokio::test]
+async fn background_wait_is_offered_to_threads_whose_provider_can_wait() {
+    let h = Harness::start().await;
+    let issued = h.tokens.issue(
+        grant("thr-1", "proj-1", RuntimeMode::FullAccess)
+            .with_capability(t3_mcp::Capability::BackgroundWait),
+    );
+    let token = issued
+        .authorization_header
+        .trim_start_matches("Bearer ")
+        .to_owned();
+    let tools = tools_list(&h, &token).await;
+    let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names[4..6], ["t3_background_wait", "request_secret"]);
+    let wait = tools
+        .iter()
+        .find(|t| t["name"] == "t3_background_wait")
+        .unwrap();
+    assert_eq!(
+        wait["description"],
+        "Keep this thread in Working while background work runs. Pass its task ID once started. Not for work left running (dev server, watcher). `waiting=false` clears. Doesn't stop tasks."
+    );
+    assert_eq!(
+        wait["inputSchema"]["properties"]["taskIds"],
+        json!({"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 20})
+    );
+    let secret = tools
+        .iter()
+        .find(|t| t["name"] == "request_secret")
+        .unwrap();
+    assert_eq!(secret["_meta"], json!({"anthropic/alwaysLoad": true}));
+    assert!(secret.get("outputSchema").is_none());
+}
+
+/// `send_to_user` answers as T3's `MessageToolkit` does; the message itself is the call's
+/// input, which clients render as the agent's words.
+#[tokio::test]
+async fn send_to_user_answers_like_t3() {
+    let h = Harness::start().await;
+    let token = h.token();
+    let session = h.initialize(&token).await;
+    let body = h
+        .call(
+            &token,
+            &session,
+            "send_to_user",
+            json!({"message": "**Draft**"}),
+        )
+        .await;
+    assert_eq!(body["result"]["isError"], false);
+    assert_eq!(
+        body["result"]["structuredContent"],
+        json!({"sentMessage": "**Draft**", "message": "Shown to the user. Don't repeat it."})
+    );
+    let empty = h
+        .call(&token, &session, "send_to_user", json!({"message": ""}))
+        .await;
+    assert_eq!(empty["error"]["code"], -32602, "{empty}");
 }
 
 // --- tools/call ---------------------------------------------------------------------------

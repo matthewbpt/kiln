@@ -596,3 +596,56 @@ mod tests {
         assert_eq!(input.delegated_from.unwrap().title, "p");
     }
 }
+
+/// `t3_background_wait`.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundWaitInput {
+    /// 1 to 20 trimmed ids.
+    pub task_ids: Vec<String>,
+    /// `false` stops waiting; absent means `true`.
+    pub waiting: Option<bool>,
+}
+
+/// `send_to_user`.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct SendToUserInput {
+    /// Markdown, at most 4000 characters.
+    pub message: String,
+}
+
+/// `request_secret` (`OrchestratorMcpRequestSecretInput`).
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestSecretInput {
+    pub label: String,
+    pub reason: String,
+    pub url: Option<String>,
+    pub placeholder: Option<String>,
+    pub delivery: Option<SecretDelivery>,
+    pub fields: Option<Vec<SecretField>>,
+    /// A secret the user already pasted in the thread: saved to a file, no card.
+    pub value: Option<String>,
+    pub timeout_ms: Option<u64>,
+    pub client_request_id: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SecretDelivery {
+    SecretRef,
+    File,
+}
+
+/// One input of a multi-value secret card.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecretField {
+    pub name: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
+    /// `false` shows what the user types (an email).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<bool>,
+}

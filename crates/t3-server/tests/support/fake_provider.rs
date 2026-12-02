@@ -48,6 +48,8 @@ struct State {
     fail_open: VecDeque<String>,
     /// What the next probes report about the account's allowance.
     usage: Option<t3_providers::models::UsageProbe>,
+    /// Background tasks the sessions say are running (`await_background_tasks`).
+    background: Vec<String>,
 }
 
 #[derive(Default)]
@@ -93,6 +95,12 @@ impl FakeProvider {
             .unwrap()
             .fail_open
             .push_back(message.to_owned());
+    }
+
+    /// Background shells the sessions run from now on: `t3_background_wait` can wait on them.
+    pub fn set_background(&self, task_ids: &[&str]) {
+        self.inner.state.lock().unwrap().background =
+            task_ids.iter().map(|id| (*id).to_owned()).collect();
     }
 
     /// The allowance probes will find from now on.
@@ -341,6 +349,31 @@ impl ProviderSession for FakeSession {
             .steers
             .push((input.provider_turn_id, input.message.text));
         Ok(())
+    }
+    async fn await_background_tasks(
+        &self,
+        task_ids: Vec<String>,
+        awaited: bool,
+    ) -> Result<Vec<String>> {
+        let running = self.provider.inner.state.lock().unwrap().background.clone();
+        let matched: Vec<String> = task_ids
+            .into_iter()
+            .filter(|id| running.contains(id))
+            .collect();
+        let tasks = running
+            .iter()
+            .map(|id| t3_providers::background::BackgroundTask {
+                task_id: id.clone(),
+                kind: t3_providers::background::BackgroundKind::Command,
+                description: None,
+                tool_use_id: None,
+                awaited: awaited && matched.contains(id),
+            })
+            .collect();
+        let _ = self
+            .events
+            .send(ProviderEvent::BackgroundTasksUpdated { tasks });
+        Ok(matched)
     }
     async fn interrupt_turn(&self, provider_turn_id: &str) -> Result<()> {
         self.provider

@@ -867,6 +867,17 @@ fn transcript_item(
                 tool("Web search", summary.join(", "), detail),
             )
         }
+        B::DynamicTool(t)
+            if is_send_to_user(t.tool_name.as_deref()) && t.input["message"].is_string() =>
+        {
+            (
+                item.id.as_str(),
+                ItemKind::AssistantMessage {
+                    markdown: t.input["message"].as_str().unwrap_or_default().to_owned(),
+                    streaming: false,
+                },
+            )
+        }
         B::DynamicTool(t) => {
             let name = t.tool_name.as_deref().unwrap_or("Tool");
             let summary = compact_json(&t.input, 120);
@@ -1058,6 +1069,25 @@ fn transcript_item(
         created_at,
         kind,
     })
+}
+
+/// T3's own `send_to_user` tool, however the provider names it (`resolveT3McpToolId`):
+/// `mcp__t3-code__send_to_user`, `t3-code.send_to_user` or bare.
+fn is_send_to_user(tool_name: Option<&str>) -> bool {
+    let Some(name) = tool_name else {
+        return false;
+    };
+    let server = name
+        .strip_prefix("mcp__")
+        .and_then(|rest| rest.strip_suffix("__send_to_user"))
+        .or_else(|| name.strip_suffix(".send_to_user"));
+    match server {
+        Some(server) => matches!(
+            server.to_ascii_lowercase().as_str(),
+            "t3-code" | "t3_code" | "t3code" | "t3-code-direct" | "t3_code_direct"
+        ),
+        None => name == "send_to_user",
+    }
 }
 
 /// `contextCompactionLabel` (`client-runtime/src/work-log/presentation.ts`).
