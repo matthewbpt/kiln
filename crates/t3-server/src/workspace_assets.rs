@@ -52,8 +52,17 @@ pub(crate) async fn create_url(
     store: &AttachmentStore,
     resource: &Value,
 ) -> Result<Value, RpcError> {
-    let thread_id = resource["threadId"].as_str().unwrap_or_default().to_owned();
     let requested = resource["path"].as_str().unwrap_or_default().to_owned();
+    let root = thread_root(orchestrator, resource).await?;
+    let (store, resource) = (store.clone(), resource.clone());
+    tokio::task::spawn_blocking(move || issue(&store, &resource, &root, &requested))
+        .await
+        .map_err(RpcError::defect)?
+}
+
+/// The folder of the thread a resource names (its worktree, else its project's root).
+async fn thread_root(orchestrator: &Orchestrator, resource: &Value) -> Result<String, RpcError> {
+    let thread_id = resource["threadId"].as_str().unwrap_or_default().to_owned();
     let snapshot = orchestrator
         .blocking(|store| store.shell_snapshot())
         .await
@@ -84,14 +93,123 @@ pub(crate) async fn create_url(
             None,
         ));
     };
-    let root = thread
+    Ok(thread
         .worktree_path
         .clone()
-        .unwrap_or_else(|| project.workspace_root.clone());
+        .unwrap_or_else(|| project.workspace_root.clone()))
+}
+
+const MEDIA_KIND: &str = "media-file-exact";
+
+/// Resolves `assets.createUrl` for a `media-file`: an image a message names by path. Any image
+/// file by absolute path (`~/` is the home folder), or a path relative to the thread's folder
+/// (`AssetAccess.ts`, `finalizeAbsoluteMediaFileAsset`).
+pub(crate) async fn create_media_url(
+    orchestrator: &Orchestrator,
+    store: &AttachmentStore,
+    resource: &Value,
+) -> Result<Value, RpcError> {
+    let written = resource["path"].as_str().unwrap_or_default().to_owned();
+    let root = thread_root(orchestrator, resource).await?;
     let (store, resource) = (store.clone(), resource.clone());
-    tokio::task::spawn_blocking(move || issue(&store, &resource, &root, &requested))
+    tokio::task::spawn_blocking(move || issue_media(&store, &resource, &root, &written))
         .await
         .map_err(RpcError::defect)?
+}
+
+fn issue_media(
+    store: &AttachmentStore,
+    resource: &Value,
+    root: &str,
+    written: &str,
+) -> Result<Value, RpcError> {
+    let expanded = match written.strip_prefix("~/") {
+        Some(rest) => dirs_home().map_or_else(|| PathBuf::from(written), |home| home.join(rest)),
+        None => PathBuf::from(written),
+    };
+    let requested = if expanded.is_absolute() {
+        expanded
+    } else {
+        Path::new(root).join(expanded)
+    };
+    let not_found = || {
+        RpcError::Fail(json!({"_tag": "AssetWorkspaceAssetNotFoundError",
+            "resource": resource, "checkedPath": written}))
+    };
+    let canonical = std::fs::canonicalize(&requested)
+        .ok()
+        .filter(|file| file.is_file())
+        .ok_or_else(not_found)?;
+    let Some(_) = image_mime(&canonical) else {
+        return Err(failure("AssetPreviewTypeValidationError", resource, None));
+    };
+    let name = canonical
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut claims = json!({
+        "version": 1, "kind": MEDIA_KIND,
+        "filePath": canonical.to_string_lossy(),
+        "expiresAt": now_ms() + ASSET_TOKEN_TTL_MS,
+    });
+    if let Some((device, inode)) = identity(&canonical) {
+        claims["device"] = json!(device);
+        claims["inode"] = json!(inode);
+    }
+    let mut result = json!({
+        "relativeUrl": format!("/api/assets/{}/{}", store.token(&claims), crate::attachments::urlencode(&name)),
+        "expiresAt": claims["expiresAt"],
+    });
+    if let Some((width, height)) = image_dimensions(&canonical) {
+        result["imageDimensions"] = json!({"width": width, "height": height});
+    }
+    Ok(result)
+}
+
+fn dirs_home() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from)
+}
+
+/// The file's device and inode, as strings, so a replaced file is not served under an old URL.
+fn identity(path: &Path) -> Option<(String, String)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = std::fs::metadata(path).ok()?;
+        Some((meta.dev().to_string(), meta.ino().to_string()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// What a `GET /api/assets/{token}/{name}` for media claims serves, or `None`.
+pub(crate) fn resolve_media(claims: &Value, name: &str) -> Option<ResolvedAsset> {
+    let path = PathBuf::from(claims["filePath"].as_str()?);
+    if path.file_name()?.to_string_lossy() != name {
+        return None;
+    }
+    // Checked again: the path must still be that very file, and an image.
+    if std::fs::canonicalize(&path).ok()? != path || !path.is_file() {
+        return None;
+    }
+    if let Some(device) = claims["device"].as_str() {
+        let (now_device, now_inode) = identity(&path)?;
+        if now_device != device || claims["inode"].as_str() != Some(now_inode.as_str()) {
+            return None;
+        }
+    }
+    let mime = image_mime(&path)?;
+    Some(ResolvedAsset {
+        path,
+        download: false,
+        file_name: None,
+        mime_type: None,
+        content_type: Some(mime),
+        content_security_policy: (mime == "image/svg+xml").then_some(SVG_CSP),
+    })
 }
 
 fn issue(

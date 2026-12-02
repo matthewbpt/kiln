@@ -232,3 +232,86 @@ async fn refusals_equal_the_frames_captured_from_a_real_t3_server() {
         assert_eq!(exit, case["exit"], "{name}");
     }
 }
+
+async fn media_url(rpc: &mut Rpc, thread: &str, path: &str) -> Result<Value, Value> {
+    rpc.call(
+        "assets.createUrl",
+        json!({"resource": {"_tag": "media-file", "threadId": thread, "path": path}}),
+    )
+    .await
+}
+
+/// `media-file` is how T3 shows an image a message names (`![](/abs/path.png)`): any image
+/// file of the machine by absolute path (an agent's screenshot in a scratch folder), or a
+/// path relative to the thread's workspace (`AssetAccess.ts`, `finalizeAbsoluteMediaFileAsset`).
+#[tokio::test]
+async fn a_media_file_is_any_image_the_message_names_by_path() {
+    let (harness, mut rpc, root, _base) = setup().await;
+    let outside = root.parent().unwrap().join("outside.png");
+    let asset = media_url(&mut rpc, "thread-1", &outside.display().to_string())
+        .await
+        .unwrap();
+    assert_eq!(asset["imageDimensions"], json!({"width": 1, "height": 1}));
+    let relative = asset["relativeUrl"].as_str().unwrap();
+    assert!(relative.ends_with("/outside.png"), "{relative}");
+    let fetched = harness
+        .http
+        .get(harness.url(relative))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fetched.status(), 200);
+    assert_eq!(fetched.headers()["content-type"], "image/png");
+    assert_eq!(fetched.bytes().await.unwrap().as_ref(), PNG);
+
+    // Relative to the workspace.
+    let asset = media_url(&mut rpc, "thread-1", "img dir/Mixed Case.PNG")
+        .await
+        .unwrap();
+    let fetched = harness
+        .http
+        .get(harness.url(asset["relativeUrl"].as_str().unwrap()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fetched.status(), 200);
+
+    // Only images, and only files that exist.
+    let text = media_url(
+        &mut rpc,
+        "thread-1",
+        &root.join("notes.txt").display().to_string(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error_of(&text)["_tag"], "AssetPreviewTypeValidationError");
+    let missing = media_url(&mut rpc, "thread-1", "/nowhere/gone.png")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error_of(&missing)["_tag"],
+        "AssetWorkspaceAssetNotFoundError"
+    );
+    assert_eq!(error_of(&missing)["checkedPath"], "/nowhere/gone.png");
+    let unknown = media_url(&mut rpc, "nope", "/x.png").await.unwrap_err();
+    assert_eq!(
+        error_of(&unknown)["_tag"],
+        "AssetWorkspaceContextResolutionError"
+    );
+}
+
+/// A file replaced after its URL was issued is not served under the old URL.
+#[tokio::test]
+async fn a_media_url_stops_serving_a_replaced_file() {
+    let (harness, mut rpc, root, _base) = setup().await;
+    let asset = media_url(&mut rpc, "thread-1", "pixel.png").await.unwrap();
+    std::fs::remove_file(root.join("pixel.png")).unwrap();
+    std::fs::write(root.join("pixel.png"), PNG).unwrap();
+    let fetched = harness
+        .http
+        .get(harness.url(asset["relativeUrl"].as_str().unwrap()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fetched.status(), 404);
+}

@@ -409,6 +409,23 @@ impl Workspace {
                     Some(root) => self.linkified_markdown(item.id.as_str(), markdown, root),
                     None => SharedString::from(markdown.clone()),
                 };
+                // Images the message names by path, as far as they are fetched.
+                let images: std::collections::HashMap<String, std::sync::Arc<Image>> =
+                    match (self.list_thread.clone(), *streaming) {
+                        (Some(thread), false) => {
+                            crate::model::markdown_images::local_image_sources(markdown)
+                                .into_iter()
+                                .filter_map(|source| {
+                                    let bytes = self.state.markdown_image(&thread, &source)?;
+                                    let path = crate::model::markdown_images::media_path(&source);
+                                    let mime = crate::model::image_mime(&path)?;
+                                    let key = crate::model::markdown_image_key(&thread, &source);
+                                    Some((source, self.image_for(&key, mime, &bytes)))
+                                })
+                                .collect()
+                        }
+                        _ => Default::default(),
+                    };
                 let entity = cx.entity().downgrade();
                 div()
                     .flex()
@@ -416,6 +433,10 @@ impl Workspace {
                     .gap_1()
                     .child(
                         TextView::markdown(element_id, source)
+                            .image_source(move |uri| match images.get(uri.as_ref()) {
+                                Some(image) => ImageSource::Image(image.clone()),
+                                None => uri.clone().into(),
+                            })
                             .selectable(true)
                             .on_link_click(move |href, _, window, cx| {
                                 let href = href.to_string();

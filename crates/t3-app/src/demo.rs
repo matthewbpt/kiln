@@ -834,6 +834,20 @@ impl Backend for DemoBackend {
             }
             // Demo attachments carry their bytes.
             Command::LoadAttachment { .. } => {}
+            // The demo machine is this one: an image a message names is read from disk.
+            Command::LoadMarkdownImage { thread_id, source } => {
+                let path = crate::model::markdown_images::media_path(&source);
+                let result = std::fs::read(&path)
+                    .map(std::sync::Arc::<[u8]>::from)
+                    .map_err(|error| error.to_string());
+                self.inner
+                    .lock()
+                    .unwrap()
+                    .broadcast(Update::AttachmentLoaded {
+                        attachment_id: crate::model::markdown_image_key(&thread_id, &source),
+                        result,
+                    });
+            }
             Command::LoadIssue { link, .. } => {
                 let status = demo_issue_status(&link);
                 self.inner.lock().unwrap().broadcast(Update::IssueLoaded {

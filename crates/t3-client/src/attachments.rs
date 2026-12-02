@@ -245,6 +245,22 @@ impl EnvironmentClient {
         .await
     }
 
+    /// The bytes of an image a message names by path (`media-file`: an absolute path, or one
+    /// relative to the thread's folder), through a signed asset URL as T3's chat view fetches
+    /// it. A file larger than `max_bytes` is not read.
+    pub async fn fetch_media_image(
+        &self,
+        thread_id: &str,
+        path: &str,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, AttachmentError> {
+        self.fetch_asset(
+            json!({"_tag": "media-file", "threadId": thread_id, "path": path}),
+            Some(max_bytes),
+        )
+        .await
+    }
+
     async fn fetch_asset(
         &self,
         resource: Value,

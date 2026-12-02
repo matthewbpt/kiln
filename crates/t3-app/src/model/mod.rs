@@ -21,6 +21,7 @@ pub mod issues;
 pub mod linked;
 pub mod links;
 pub mod manage;
+pub mod markdown_images;
 pub mod network;
 pub mod notifications;
 pub mod palette;
@@ -344,6 +345,13 @@ pub enum Command {
     },
     Stop {
         thread_id: ThreadId,
+    },
+    /// Fetch an image a message names by path (`assets.createUrl` with a `media-file`, then the
+    /// GET); answered by [`Update::AttachmentLoaded`] under [`markdown_image_key`].
+    LoadMarkdownImage {
+        thread_id: ThreadId,
+        /// As the message wrote it.
+        source: String,
     },
     /// Answers to a pending question, keyed by question id.
     RespondToQuestion {
@@ -1570,7 +1578,39 @@ impl AppState {
             })
     }
 
+    /// The bytes of an image a message of `thread_id` names by path, once fetched.
+    pub fn markdown_image(
+        &self,
+        thread_id: &ThreadId,
+        source: &str,
+    ) -> Option<std::sync::Arc<[u8]>> {
+        match self.previews.get(&markdown_image_key(thread_id, source)) {
+            Some(Preview::Ready(bytes)) => Some(bytes.clone()),
+            _ => None,
+        }
+    }
+
     fn want_previews(&mut self, thread_id: &ThreadId, kind: &ItemKind) {
+        if let ItemKind::AssistantMessage {
+            markdown,
+            streaming: false,
+        } = kind
+        {
+            for source in markdown_images::local_image_sources(markdown) {
+                let key = markdown_image_key(thread_id, &source);
+                if image_mime(&markdown_images::media_path(&source)).is_none()
+                    || self.previews.contains_key(&key)
+                {
+                    continue;
+                }
+                self.previews.insert(key, Preview::Loading);
+                self.pending_loads.push(Command::LoadMarkdownImage {
+                    thread_id: thread_id.clone(),
+                    source,
+                });
+            }
+            return;
+        }
         let ItemKind::UserMessage { attachments, .. } = kind else {
             return;
         };
@@ -2340,4 +2380,9 @@ impl AppState {
 
 fn default_model() -> ModelSelection {
     ModelSelection::new(ProviderKind::Codex, ProviderKind::Codex.models()[0])
+}
+
+/// Where an image a message names by path is kept among the fetched previews.
+pub fn markdown_image_key(thread_id: &ThreadId, source: &str) -> String {
+    format!("markdown-image:{}:{source}", thread_id.as_str())
 }

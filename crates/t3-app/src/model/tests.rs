@@ -2123,3 +2123,51 @@ fn a_pending_secret_card_is_answered_once_and_closes_at_once() {
     let shown = format!("{:?}", s.transcript(&a1).items());
     assert!(!shown.contains("tok\""), "{shown}");
 }
+
+// ---- images in messages ------------------------------------------------------
+
+#[test]
+fn a_finished_message_asks_once_for_each_local_image_it_names() {
+    let mut s = state();
+    let a1 = ThreadId::new("a1");
+    let message = |streaming: bool| TranscriptItem {
+        id: ItemId::new("m1"),
+        created_at: t(1),
+        kind: ItemKind::AssistantMessage {
+            markdown: "Done: ![shot](/tmp/shot.png) ![web](https://x.test/a.png)".into(),
+            streaming,
+        },
+    };
+    s.apply(Update::ItemUpserted {
+        thread_id: a1.clone(),
+        item: message(true),
+    });
+    assert!(s.take_attachment_loads().is_empty(), "not while streaming");
+    s.apply(Update::ItemUpserted {
+        thread_id: a1.clone(),
+        item: message(false),
+    });
+    let loads = s.take_attachment_loads();
+    assert_eq!(
+        loads,
+        [Command::LoadMarkdownImage {
+            thread_id: a1.clone(),
+            source: "/tmp/shot.png".into(),
+        }]
+    );
+    s.apply(Update::ItemUpserted {
+        thread_id: a1.clone(),
+        item: message(false),
+    });
+    assert!(s.take_attachment_loads().is_empty(), "asked once");
+
+    assert!(s.markdown_image(&a1, "/tmp/shot.png").is_none());
+    s.apply(Update::AttachmentLoaded {
+        attachment_id: markdown_image_key(&a1, "/tmp/shot.png"),
+        result: Ok(std::sync::Arc::from(&b"png"[..])),
+    });
+    assert_eq!(
+        s.markdown_image(&a1, "/tmp/shot.png").unwrap().as_ref(),
+        b"png"
+    );
+}

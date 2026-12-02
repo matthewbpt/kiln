@@ -1619,7 +1619,8 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
         | Command::RetryLinkedThread { .. }
         | Command::LoadEarlierLinked { .. }
         | Command::LoadDiff { .. }
-        | Command::AnswerSecret { .. } => None,
+        | Command::AnswerSecret { .. }
+        | Command::LoadMarkdownImage { .. } => None,
     }
 }
 

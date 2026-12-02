@@ -150,7 +150,12 @@ impl Workspace {
     }
 
     /// The decoded image for some bytes, kept so each frame does not hash and decode again.
-    fn image_for(&mut self, key: &str, mime_type: &str, bytes: &Arc<[u8]>) -> Arc<Image> {
+    pub(super) fn image_for(
+        &mut self,
+        key: &str,
+        mime_type: &str,
+        bytes: &Arc<[u8]>,
+    ) -> Arc<Image> {
         self.images
             .entry(key.to_owned())
             .or_insert_with(|| {
@@ -158,6 +163,9 @@ impl Workspace {
                     "image/jpeg" => ImageFormat::Jpeg,
                     "image/gif" => ImageFormat::Gif,
                     "image/webp" => ImageFormat::Webp,
+                    "image/svg+xml" => ImageFormat::Svg,
+                    "image/bmp" => ImageFormat::Bmp,
+                    "image/x-icon" => ImageFormat::Ico,
                     _ => ImageFormat::Png,
                 };
                 Arc::new(Image::from_bytes(format, bytes.to_vec()))

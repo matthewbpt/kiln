@@ -930,6 +930,28 @@ impl ClientBackend {
         });
     }
 
+    /// Fetches an image a message names by path, as a `media-file` asset of its thread's
+    /// environment (the same way for a local or a remote one).
+    fn load_markdown_image(&self, thread_id: ThreadId, source: String) {
+        let shared = self.shared.clone();
+        let client = shared.environment_of(&thread_id);
+        self.shared.handle.spawn(async move {
+            let path = crate::model::markdown_images::media_path(&source);
+            let result = match client {
+                None => Err("The environment is not available.".to_owned()),
+                Some(client) => client
+                    .fetch_media_image(thread_id.as_str(), &path, crate::model::IMAGE_MAX_BYTES)
+                    .await
+                    .map(Arc::<[u8]>::from)
+                    .map_err(|error| error.to_string()),
+            };
+            shared.broadcast(Update::AttachmentLoaded {
+                attachment_id: crate::model::markdown_image_key(&thread_id, &source),
+                result,
+            });
+        });
+    }
+
     /// Reads the archived threads of an environment (the archived browser).
     fn load_archived(&self, environment_id: EnvironmentId) {
         let shared = self.shared.clone();
@@ -1550,6 +1572,7 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::SetProjectPinned { .. }
         | Command::UpdateProject { .. }
         | Command::LoadArchived { .. }
+        | Command::LoadMarkdownImage { .. }
         | Command::DeleteProject { .. }
         | Command::BrowseDirectory { .. }
         | Command::RemoveEnvironment { .. }
@@ -1805,6 +1828,9 @@ impl Backend for ClientBackend {
                 thread_id,
                 attachment,
             } => self.load_attachment(thread_id, attachment),
+            Command::LoadMarkdownImage { thread_id, source } => {
+                self.load_markdown_image(thread_id, source)
+            }
             command @ (Command::RenameProject { .. }
             | Command::SetProjectArchived { .. }
             | Command::SetProjectPinned { .. }
