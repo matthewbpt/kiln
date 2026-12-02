@@ -8,11 +8,13 @@ use serde_json::Value;
 use t3_protocol::ids::ThreadId;
 use t3_protocol::orchestration::{Command, DispatchCommandResult};
 use t3_protocol::server_config::ServerConfig;
+use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 
 use crate::access::{self, AccessState};
 use crate::connection::Connector;
 use crate::credentials::EnvironmentRecord;
+use crate::linked::{HistoryPage, LinkedThreadState};
 use crate::observable::Observable;
 use crate::session::{RpcError, RpcSession, SessionClosed};
 use crate::shell::ShellState;
@@ -83,6 +85,81 @@ impl ThreadSubscription {
     }
 }
 
+struct LinkedInner {
+    state: Observable<LinkedThreadState>,
+    task: JoinHandle<()>,
+    /// Asks the stream again now: skips the wait, or restarts a stream that gave up.
+    retry: Arc<Notify>,
+    sessions: watch::Receiver<Option<RpcSession>>,
+}
+
+impl Drop for LinkedInner {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// A live read of a thread in a linked environment, through this environment
+/// (`peerLinks.subscribeThread`). Clones share it; the stream is interrupted when the last one
+/// is dropped.
+#[derive(Clone)]
+pub struct LinkedThreadSubscription {
+    inner: Arc<LinkedInner>,
+}
+
+impl LinkedThreadSubscription {
+    pub fn state(&self) -> &Observable<LinkedThreadState> {
+        &self.inner.state
+    }
+
+    /// Asks for the thread again now, after the read failed or while it waits to try again.
+    pub fn retry(&self) {
+        self.inner.retry.notify_one();
+    }
+
+    /// Reads the turns before the ones held (`peerLinks.threadHistoryPage`). Does nothing while
+    /// a page is loading or none is left. Needs a Tokio runtime context.
+    pub fn load_earlier(&self) {
+        let state = self.inner.state.clone();
+        let Some(cursor) = state.update(|s| {
+            let cursor = s.next_page();
+            (cursor.is_some(), cursor)
+        }) else {
+            return;
+        };
+        let session = self
+            .inner
+            .sessions
+            .borrow()
+            .clone()
+            .filter(|session| !session.is_closed());
+        let (environment_id, thread_id) = {
+            let held = state.read();
+            (held.environment_id.clone(), held.thread_id.clone())
+        };
+        tokio::spawn(async move {
+            let page = async {
+                let payload = serde_json::json!({
+                    "environmentId": environment_id,
+                    "threadId": thread_id,
+                    "cursor": cursor,
+                });
+                let value = session?
+                    .call("peerLinks.threadHistoryPage", payload)
+                    .await
+                    .ok()?;
+                serde_json::from_value::<HistoryPage>(value).ok()
+            }
+            .await
+            .ok_or(());
+            state.update(|s| {
+                s.apply_page(&cursor, page);
+                (true, ())
+            });
+        });
+    }
+}
+
 struct AccessInner {
     state: Observable<AccessState>,
     task: JoinHandle<()>,
@@ -115,6 +192,7 @@ pub struct EnvironmentClient {
     shell: Observable<ShellState>,
     shell_task: JoinHandle<()>,
     threads: Mutex<HashMap<ThreadId, Weak<ThreadInner>>>,
+    linked: Mutex<HashMap<(String, ThreadId), Weak<LinkedInner>>>,
 }
 
 impl EnvironmentClient {
@@ -135,6 +213,7 @@ impl EnvironmentClient {
             shell,
             shell_task,
             threads: Mutex::new(HashMap::new()),
+            linked: Mutex::new(HashMap::new()),
         }
     }
 
@@ -172,6 +251,33 @@ impl EnvironmentClient {
         threads.insert(thread_id.clone(), Arc::downgrade(&inner));
         threads.retain(|_, weak| weak.strong_count() > 0);
         ThreadSubscription { inner }
+    }
+
+    /// Reads a thread of the linked environment `environment_id` through this one
+    /// (`peerLinks.subscribeThread`). Subscribing again while a handle is alive shares it.
+    pub fn subscribe_linked_thread(
+        &self,
+        environment_id: &str,
+        thread_id: &ThreadId,
+    ) -> LinkedThreadSubscription {
+        let key = (environment_id.to_owned(), thread_id.clone());
+        let mut linked = self.linked.lock().unwrap();
+        if let Some(inner) = linked.get(&key).and_then(Weak::upgrade) {
+            return LinkedThreadSubscription { inner };
+        }
+        let state = Observable::new(LinkedThreadState::new(environment_id, thread_id.clone()));
+        let retry = Arc::new(Notify::new());
+        let sessions = self.supervisor.session();
+        let task = subscription::spawn_with(state.clone(), sessions.clone(), Some(retry.clone()));
+        let inner = Arc::new(LinkedInner {
+            state,
+            task,
+            retry,
+            sessions,
+        });
+        linked.insert(key, Arc::downgrade(&inner));
+        linked.retain(|_, weak| weak.strong_count() > 0);
+        LinkedThreadSubscription { inner }
     }
 
     /// Subscribes to the environment's access list (`subscribeAuthAccess`, needs `access:read`).
