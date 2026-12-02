@@ -42,11 +42,14 @@ pub enum ProviderSetup {
     Explicit(Vec<ProviderInstanceSpec>),
 }
 
+/// What an instance's composer completes: its slash commands and skills.
+type ComposerCatalog = (Vec<ProviderSlashCommand>, Vec<ProviderSkill>);
+
 pub(crate) struct ProviderRegistry {
     specs: Vec<ProviderInstanceSpec>,
     models: RwLock<HashMap<String, Vec<ProviderModel>>>,
     /// What each instance's composer completes, from its last probe: slash commands and skills.
-    composer: RwLock<HashMap<String, (Vec<ProviderSlashCommand>, Vec<ProviderSkill>)>>,
+    composer: RwLock<HashMap<String, ComposerCatalog>>,
     /// Latest usage windows per instance: `(checkedAt, windows by id)`.
     usage: RwLock<HashMap<String, (String, Vec<Value>)>>,
     /// Bumped whenever what `server_providers` reports changes.
@@ -135,11 +138,11 @@ impl ProviderRegistry {
             match spec.instance.probe(cwd.clone()).await {
                 Ok(probe) => {
                     if !probe.models.is_empty() {
-                        self.models
-                            .write()
-                            .unwrap()
-                            .insert(spec.instance_id.clone(), probe.models);
-                        changed = true;
+                        let mut models = self.models.write().unwrap();
+                        if models.get(&spec.instance_id) != Some(&probe.models) {
+                            models.insert(spec.instance_id.clone(), probe.models);
+                            changed = true;
+                        }
                     }
                     let found = (probe.slash_commands, probe.skills);
                     let mut composer = self.composer.write().unwrap();

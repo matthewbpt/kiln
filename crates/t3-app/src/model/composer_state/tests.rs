@@ -105,7 +105,10 @@ fn a_slash_at_the_start_lists_the_built_ins_the_providers_commands_and_its_skill
     assert!(typed(&mut s, "/").is_empty());
     // T3's /model replaces the provider's; /clear is not offered; a command with a skill's name
     // shows once, as the skill.
-    assert_eq!(labels(&s), ["/model", "/compact", "/cost", "/skill:review"]);
+    assert_eq!(
+        labels(&s),
+        ["/model", "/compact", "/clear", "/cost", "/skill:review"]
+    );
     assert_eq!(s.composer_menu().unwrap().kind(), Some(TriggerKind::Slash));
 }
 
@@ -207,7 +210,7 @@ fn the_highlight_wraps_and_the_menu_closes_when_the_word_stops_being_a_trigger()
     let mut s = state();
     typed(&mut s, "/");
     s.move_menu_highlight(-1);
-    assert_eq!(s.composer_menu().unwrap().highlighted, 3);
+    assert_eq!(s.composer_menu().unwrap().highlighted, 4);
     s.move_menu_highlight(1);
     assert_eq!(s.composer_menu().unwrap().highlighted, 0);
     s.composer_text_changed("/ ", 2);
@@ -535,4 +538,48 @@ fn a_message_that_leaves_the_queue_while_edited_ends_the_edit_and_keeps_the_text
 fn editing_an_unknown_message_does_nothing() {
     let mut s = state();
     assert_eq!(s.begin_edit_queued("nope"), None);
+}
+
+#[test]
+fn an_edit_that_ends_on_its_own_hands_the_draft_back_to_the_field() {
+    let mut s = state();
+    with_queue(&mut s);
+    s.set_draft("my draft");
+    s.begin_edit_queued("r1");
+    assert_eq!(s.take_composer_reset(), None);
+    s.apply(Update::QueueLoaded {
+        thread_id: ThreadId::new("t1"),
+        queue: ThreadQueue::default(),
+    });
+    assert_eq!(s.take_composer_reset(), Some("my draft".into()));
+    assert_eq!(s.take_composer_reset(), None);
+}
+
+#[test]
+fn a_queued_message_cannot_be_saved_empty() {
+    let mut s = state();
+    with_queue(&mut s);
+    s.begin_edit_queued("r1");
+    s.set_draft("  ");
+    assert_eq!(s.submit_composer(t(2)), None);
+    // Still editing; nothing was lost.
+    assert!(s.editing_queued().is_some());
+}
+
+#[test]
+fn a_waiting_run_counts_as_running() {
+    let mut s = state();
+    let mut shell = s.thread(&ThreadId::new("t1")).unwrap().clone();
+    shell.has_pending_approval = true;
+    s.apply(Update::ThreadUpserted(shell));
+    assert!(s.composer_running());
+}
+
+#[test]
+fn a_pick_whose_word_has_moved_on_is_dropped_not_misapplied() {
+    let mut s = state();
+    typed(&mut s, "é /mo");
+    // The text changed under the popup: its range no longer sits on character boundaries.
+    assert_eq!(s.accept_menu_item(None, "ééé"), None);
+    assert!(s.composer_menu().is_none());
 }

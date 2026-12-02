@@ -2243,7 +2243,7 @@ fn automatic_wake_ups_are_not_the_persons_queue() {
 
 #[test]
 fn steering_is_refused_by_a_provider_that_cannot_take_it() {
-    let mut value = serde_json::to_value(&projection_with_a_queue()).unwrap();
+    let mut value = serde_json::to_value(projection_with_a_queue()).unwrap();
     let turns = &mut value["providerSessions"][0]["capabilities"]["turns"];
     turns["supportsActiveSteering"] = json!(false);
     turns["supportsSteeringByInterruptRestart"] = json!(false);

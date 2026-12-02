@@ -226,6 +226,10 @@ impl Workspace {
                     if std::mem::take(&mut this.launched) {
                         this.draft_launched(window, cx);
                     }
+                    // A queued message being edited left the queue: the field gets the draft back.
+                    if let Some(draft) = this.state.take_composer_reset() {
+                        this.set_composer_text(&draft, window, cx);
+                    }
                     this.process_notifications(Utc::now());
                     this.flush_visits(window, false);
                     cx.notify();
@@ -510,6 +514,7 @@ impl Workspace {
             self.backend.execute(load);
         }
         if self.state.selected() != self.list_thread.as_ref() {
+            self.queue_expanded = false;
             self.sync_transcript_list();
             let draft = self.state.draft().to_string();
             self.set_composer_text(&draft, window, cx);

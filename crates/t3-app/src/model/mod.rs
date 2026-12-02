@@ -667,6 +667,8 @@ pub struct AppState {
     editing_queued: HashMap<ThreadId, EditingQueued>,
     /// The open `@` / `/` suggestion popup.
     menu: Option<ComposerMenu>,
+    /// The composer's text field must be set to this draft (a queued edit ended on its own).
+    composer_reset: Option<String>,
     /// Thumbnails of the images messages carry, by attachment id.
     previews: HashMap<String, Preview>,
     /// What each linked issue looked like when last read.
@@ -1584,7 +1586,12 @@ impl AppState {
         }
         let thread_id = self.selected.clone()?;
         self.menu = None;
-        if let Some(editing) = self.editing_queued.remove(&thread_id) {
+        if self.editing_queued.contains_key(&thread_id) {
+            // A queued message cannot be emptied: remove it instead.
+            if self.draft().trim().is_empty() {
+                return None;
+            }
+            let editing = self.editing_queued.remove(&thread_id).expect("checked");
             let text = self.draft().trim().to_string();
             self.drafts.insert(thread_id.clone(), editing.stashed);
             return Some(Command::EditQueuedRun {

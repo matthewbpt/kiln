@@ -47,11 +47,11 @@ in `model/composer_menu/tests.rs`.
   `ServerProvider` frames validate against T3's generated schema (`providers_config.rs`).
 - **The popup.** T3's order: built-ins, provider commands, skills (as `/skill:name`), ranked by `scoreQueryMatch`
   (exact < prefix < word-boundary < substring < fuzzy; names before descriptions). A provider command with a visible
-  skill's name shows once, as the skill; T3's own `/model` and `/clear` replace the provider's.
+  skill's name shows once, as the skill; T3's own `/model` replaces the provider's. (T3's `/clear` also replaces the provider's; ours does not exist yet, so the provider's `/clear` stays.)
 - **Picking.** A command writes `/name `. A skill writes `$name ` (T3 inserts that and rewrites it for the provider);
   for Claude at the start of the message we write `/name ` directly, which Claude expands. `/model` removes its text and
   lists the models (picking one switches the thread's model).
-- Deferred: `/side`, `/btw`, `/clear` (side chats, fresh session), `$name` rewriting on the server for Codex,
+- Deferred: `/side`, `/btw`, T3's `/clear` (side chats, fresh session), `$name` rewriting on the server for Codex,
   per-workspace snapshots (`workspaceSnapshots`) and the `/compact` / `/usage` special cases.
 
 ## 4. Sending while the agent works
@@ -83,7 +83,7 @@ automatic wake-ups (messages with `delegatedCompletion` / `notification`). Each 
 | send now | `queued-run.start {runId}` | nothing is running (a failure or stop holds the queue: `queueHeld`) |
 | remove | `queued-run.cancel {runId}` | always |
 
-More than three rows fold behind *Show N more*. Deferred: reordering (`queued-run.reorder`), `queue.resume`, keyboard
+Steering is also refused by T3 once Stop was requested or while compacting (`threadCanSteer`); we only look at the provider's capabilities. T3's `restart` delivery is not offered. Send-now and steer are two buttons here, one "Send now" in T3. More than three rows fold behind *Show N more*. Deferred: reordering (`queued-run.reorder`), `queue.resume`, keyboard
 shortcuts for steer-next / edit-latest, editing a queued message's attachments.
 
 ## 6. Oracle notes

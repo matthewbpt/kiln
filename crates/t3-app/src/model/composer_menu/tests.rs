@@ -366,3 +366,10 @@ fn a_sent_message_shows_its_mentions_by_name() {
     );
     assert_eq!(mentions_as_names("plain"), ("plain".to_owned(), vec![]));
 }
+
+#[test]
+fn a_malformed_percent_escape_is_not_decoded_and_never_panics() {
+    for text in ["[a](%aé) ", "[a](%+f) ", "[a](%) ", "[a](%4) ", "[é](%é) "] {
+        let _ = find_mentions(text);
+    }
+}

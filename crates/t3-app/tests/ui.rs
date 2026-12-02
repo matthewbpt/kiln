@@ -3787,16 +3787,16 @@ mod composer_f2 {
         Catalog::from_wire(&[provider("codex"), provider("claudeAgent")])
     }
 
-    /// A window on the demo thread `t-relay` with the commands above available and its composer
-    /// focused.
-    fn open_composer(
-        cx: &mut TestAppContext,
-    ) -> (
+    type Opened = (
         WindowHandle<Root>,
         Entity<Workspace>,
         Rc<RefCell<Vec<Command>>>,
         async_channel::Sender<Update>,
-    ) {
+    );
+
+    /// A window on the demo thread `t-relay` with the commands above available and its composer
+    /// focused.
+    fn open_composer(cx: &mut TestAppContext) -> Opened {
         let (window, workspace, commands, _, pushed) = open_with_hooks(cx);
         let tx = pushed.borrow().clone().unwrap();
         tx.try_send(Update::ProvidersUpdated {

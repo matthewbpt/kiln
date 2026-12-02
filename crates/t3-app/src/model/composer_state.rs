@@ -101,10 +101,19 @@ impl AppState {
         {
             let editing = self.editing_queued.remove(&thread_id).expect("checked");
             if self.drafts.get(&thread_id).map(String::as_str) == Some(editing.original.as_str()) {
-                self.drafts.insert(thread_id.clone(), editing.stashed);
+                self.drafts
+                    .insert(thread_id.clone(), editing.stashed.clone());
+                if self.selected.as_ref() == Some(&thread_id) {
+                    self.composer_reset = Some(editing.stashed);
+                }
             }
         }
         self.queues.insert(thread_id, queue);
+    }
+
+    /// The draft the text field must show now, if a queued edit ended without the view's help.
+    pub fn take_composer_reset(&mut self) -> Option<String> {
+        self.composer_reset.take()
     }
 
     /// Whether the selected thread's run can take a steering message (the provider allows it).
@@ -117,9 +126,18 @@ impl AppState {
 
     /// Whether the selected thread has an agent running (a send then queues or steers).
     pub fn composer_running(&self) -> bool {
+        // A run waiting on an approval is as active as one working.
         self.new_draft.is_none()
-            && self.selected.as_ref().and_then(|id| self.thread_status(id))
-                == Some(super::ThreadStatus::Running)
+            && self
+                .selected
+                .as_ref()
+                .and_then(|id| self.thread_status(id))
+                .is_some_and(|s| {
+                    matches!(
+                        s,
+                        super::ThreadStatus::Running | super::ThreadStatus::Waiting
+                    )
+                })
     }
 
     /// The queued message being edited in the selected thread's composer.
@@ -203,8 +221,9 @@ impl AppState {
             .map(|s| s.name.to_lowercase())
             .collect();
         // T3's own commands replace the provider's of the same name, and a skill shows once,
-        // as a skill.
-        let own = |name: &str| matches!(name.to_lowercase().as_str(), "model" | "clear");
+        // as a skill. (T3 also replaces `/clear`, with a fresh session we do not have yet: the
+        // provider's stays.)
+        let own = |name: &str| name.eq_ignore_ascii_case("model");
         items.extend(
             instance
                 .slash_commands
@@ -279,8 +298,9 @@ impl AppState {
                     menu.answered = previous.answered;
                     menu.requested = previous.requested;
                 }
+                let root = self.mention_root();
                 if menu.requested.as_deref() != Some(trigger.query.as_str())
-                    && let Some((environment_id, cwd)) = self.mention_root()
+                    && let Some((environment_id, cwd)) = root.clone()
                 {
                     menu.requested = Some(trigger.query.clone());
                     commands.push(Command::SearchEntries {
@@ -290,7 +310,9 @@ impl AppState {
                         query: trigger.query.clone(),
                     });
                 }
-                menu.loading = menu.answered.as_deref() != Some(trigger.query.as_str());
+                // Without a workspace there is nothing to wait for.
+                menu.loading =
+                    root.is_some() && menu.answered.as_deref() != Some(trigger.query.as_str());
             }
         }
         self.menu = Some(menu);
@@ -356,7 +378,16 @@ impl AppState {
     pub fn accept_menu_item(&mut self, index: Option<usize>, text: &str) -> Option<MenuAccept> {
         let menu = self.menu.as_ref()?;
         let item = menu.items.get(index.unwrap_or(menu.highlighted))?.clone();
-        let range = menu.trigger.as_ref().map(|t| t.range.clone());
+        // The word the popup was opened for must still be there (the text may have moved on).
+        let range = menu
+            .trigger
+            .as_ref()
+            .map(|t| t.range.clone())
+            .filter(|r| text.is_char_boundary(r.start) && text.is_char_boundary(r.end));
+        if menu.trigger.is_some() && range.is_none() {
+            self.menu = None;
+            return None;
+        }
         let accept = match (item, range) {
             (MenuItem::Path { path, .. }, Some(range)) => {
                 let link = rules::serialize_file_link(&path);

@@ -111,8 +111,9 @@ impl Workspace {
     ) -> AnyElement {
         let run_id = message.run_id.clone();
         let key = |what: &str| SharedString::from(format!("queued-{what}-{run_id}"));
-        let first_line = message
-            .text
+        // Mentions read as file names, as in the conversation.
+        let (shown, _) = crate::model::composer_menu::mentions_as_names(&message.text);
+        let first_line = shown
             .lines()
             .find(|line| !line.trim().is_empty())
             .unwrap_or("")
