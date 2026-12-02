@@ -76,6 +76,7 @@ fn state() -> AppState {
             archived: false,
             activity: ThreadActivity::default(),
             pull_requests: Default::default(),
+            issues: Default::default(),
             lineage: Default::default(),
         }],
         catalogs: vec![(local, claude_catalog())],
