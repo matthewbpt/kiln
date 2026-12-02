@@ -117,6 +117,14 @@ enum Content {
     Binary(u64),
 }
 
+const DIAGRAM_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="360" height="200" viewBox="0 0 360 200">
+  <rect width="360" height="200" rx="14" fill="#f4f1ff"/>
+  <rect x="24" y="30" width="100" height="44" rx="8" fill="#7c5cff"/>
+  <rect x="130" y="130" width="100" height="44" rx="8" fill="#3aa675"/>
+  <rect x="236" y="30" width="100" height="44" rx="8" fill="#e8873a"/>
+  <path d="M124 52 L180 52 L180 130 M236 52 L180 52" stroke="#444" stroke-width="3" fill="none"/>
+</svg>"##;
+
 fn files() -> Vec<(&'static str, Content)> {
     use Content::{Binary, Text};
     vec![
@@ -129,6 +137,9 @@ fn files() -> Vec<(&'static str, Content)> {
         ("crates/t3-app/src/ui/mod.rs", Text(UI_MOD_RS)),
         ("crates/t3-domain/src/lib.rs", Text(LIB_RS)),
         ("assets/logo.png", Binary(48_213)),
+        ("assets/diagram.svg", Text(DIAGRAM_SVG)),
+        ("assets/panorama.png", Binary(120_586_240)),
+        ("assets/app.icns", Binary(271_834)),
         ("target/debug/t3r", Binary(51_380_224)),
     ]
 }
@@ -223,6 +234,43 @@ pub(super) fn search(query: &str, limit: usize) -> Vec<FileEntry> {
         .collect();
     ranked.sort_by_key(|(rank, len, _)| (*rank, *len));
     ranked.into_iter().take(limit).map(|(_, _, e)| e).collect()
+}
+
+/// What the image fetch (`assets.createUrl` + GET) gives for the demo's images: a generated
+/// gradient for the PNG, the SVG as is, a too-large notice for the panorama.
+pub(super) fn read_image(path: &str) -> Result<FileBody, String> {
+    match path {
+        "assets/logo.png" => {
+            let (width, height) = (320u32, 180u32);
+            let pixels = image::RgbaImage::from_fn(width, height, |x, y| {
+                image::Rgba([
+                    (40 + x * 200 / width) as u8,
+                    (90 + y * 120 / height) as u8,
+                    230u8.saturating_sub((x * 120 / width) as u8),
+                    255,
+                ])
+            });
+            let mut bytes = Vec::new();
+            image::DynamicImage::ImageRgba8(pixels)
+                .write_to(
+                    &mut std::io::Cursor::new(&mut bytes),
+                    image::ImageFormat::Png,
+                )
+                .map_err(|e| e.to_string())?;
+            Ok(FileBody::Image {
+                bytes: bytes.into(),
+                mime: "image/png",
+            })
+        }
+        "assets/diagram.svg" => Ok(FileBody::Image {
+            bytes: DIAGRAM_SVG.as_bytes().into(),
+            mime: "image/svg+xml",
+        }),
+        "assets/panorama.png" => Ok(FileBody::TooLarge {
+            byte_length: 120_586_240,
+        }),
+        _ => Err("Workspace asset was not found.".to_owned()),
+    }
 }
 
 pub(super) fn read(path: &str) -> Result<FileBody, String> {

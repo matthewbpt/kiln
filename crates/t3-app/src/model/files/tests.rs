@@ -774,3 +774,73 @@ fn a_folders_name_is_its_last_segment() {
     assert_eq!(root("/a/b/c/").name(), "c");
     assert_eq!(root("/").name(), "/");
 }
+
+// ---- images -----------------------------------------------------------------------------------
+
+#[test]
+fn images_are_read_through_their_threads_assets_not_as_text() {
+    let mut files = FilesState::default();
+    let t = tid("t1");
+    let logo = file("/w", "art/Logo.PNG");
+    assert_eq!(
+        files.open_file(&t, logo.clone()),
+        vec![Command::ReadImage {
+            environment_id: eid("local"),
+            cwd: "/w".into(),
+            thread_id: t.clone(),
+            path: "art/Logo.PNG".into(),
+        }]
+    );
+    // Coming back to the tab and reloading read it again the same way.
+    files.open_file(&t, file("/w", "a.rs"));
+    let back = files.activate(&t, &TabId::File(logo));
+    assert!(matches!(back.as_slice(), [Command::ReadImage { .. }]));
+    assert!(matches!(
+        files.reload_active(&t).as_slice(),
+        [Command::ReadImage { .. }]
+    ));
+}
+
+#[test]
+fn what_the_viewer_draws_is_decided_by_extension() {
+    for (path, mime) in [
+        ("a.png", "image/png"),
+        ("dir/a.JPG", "image/jpeg"),
+        ("a.jpeg", "image/jpeg"),
+        ("a.gif", "image/gif"),
+        ("a.webp", "image/webp"),
+        ("logo.svg", "image/svg+xml"),
+        ("a.bmp", "image/bmp"),
+        ("favicon.ico", "image/x-icon"),
+    ] {
+        assert_eq!(image_mime(path), Some(mime), "{path}");
+    }
+    for path in ["a.rs", "png", "dir.png/readme", "a.heic", "notes.svg.txt"] {
+        assert_eq!(image_mime(path), None, "{path}");
+    }
+}
+
+#[test]
+fn an_image_body_is_kept_and_a_new_read_replaces_it() {
+    let mut files = FilesState::default();
+    let t = tid("t1");
+    let logo = file("/w", "logo.png");
+    files.open_file(&t, logo.clone());
+    let image = |bytes: &[u8]| FileBody::Image {
+        bytes: bytes.into(),
+        mime: "image/png",
+    };
+    files.apply_read(&logo, Ok(image(b"one")));
+    let revision = files.doc(&logo).unwrap().revision;
+    // The same bytes again change nothing a view would redraw.
+    files.apply_read(&logo, Ok(image(b"one")));
+    assert_eq!(files.doc(&logo).unwrap().revision, revision);
+    files.apply_read(&logo, Ok(image(b"two")));
+    assert_eq!(files.doc(&logo).unwrap().body, Some(image(b"two")));
+    assert!(files.doc(&logo).unwrap().revision > revision);
+    files.apply_read(&logo, Ok(FileBody::TooLarge { byte_length: 99 }));
+    assert_eq!(
+        files.doc(&logo).unwrap().body,
+        Some(FileBody::TooLarge { byte_length: 99 })
+    );
+}

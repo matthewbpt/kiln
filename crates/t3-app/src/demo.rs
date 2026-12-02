@@ -940,6 +940,20 @@ impl Backend for DemoBackend {
                         result,
                     });
             }
+            Command::ReadImage {
+                environment_id,
+                cwd,
+                path,
+                ..
+            } => {
+                let result = files::read_image(&path);
+                self.inner.lock().unwrap().broadcast(Update::FileRead {
+                    environment_id,
+                    cwd,
+                    path,
+                    result,
+                });
+            }
             Command::ReadFile {
                 environment_id,
                 cwd,

@@ -9,6 +9,7 @@ name = "t3r"
 path = "src/main.rs"
 
 [dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
 t3-protocol = { path = "../t3-protocol" }
 t3-search = { path = "../t3-search" }
 t3-client = { path = "../t3-client" }
@@ -37,7 +38,6 @@ gpui_platform = { workspace = true, features = ["wayland", "x11"] }
 notify-rust.workspace = true
 
 [dev-dependencies]
-image = { version = "0.25", default-features = false, features = ["png"] }
 tempfile.workspace = true
 jsonschema.workspace = true
 gpui-kit = { workspace = true, features = ["test-support"] }

@@ -55,8 +55,9 @@ pub use draft::{
     WorkspacePlan,
 };
 pub use files::{
-    EntryKind, FileBody, FileDoc, FileEntry, FileRef, FileTree, FilesState, IconKind, PanelView,
-    RightPanel, RowKind, TabId, TabInfo, TreeRow, ViewMode, WorkspaceRoot,
+    EntryKind, FileBody, FileDoc, FileEntry, FileRef, FileTree, FilesState, IMAGE_MAX_BYTES,
+    IconKind, PanelView, RightPanel, RowKind, TabId, TabInfo, TreeRow, ViewMode, WorkspaceRoot,
+    image_mime,
 };
 pub use git_actions::{
     Cta, DefaultBranchCopy, GitAction, GitActionResult, GitFile, GitNotice, GitPullRequest,
@@ -595,6 +596,17 @@ pub enum Command {
     ReadFile {
         environment_id: EnvironmentId,
         cwd: String,
+        path: String,
+    },
+    /// Fetch an image of a thread's workspace through a signed asset URL (`assets.createUrl`
+    /// with a `workspace-file`, then the GET), as T3's file viewer does; answered by
+    /// [`Update::FileRead`] like [`Command::ReadFile`].
+    ReadImage {
+        environment_id: EnvironmentId,
+        /// The folder the thread's files are in, which names the tab the answer is for.
+        cwd: String,
+        thread_id: ThreadId,
+        /// Relative to the thread's folder.
         path: String,
     },
     /// Register a folder on an environment's machine as a project (`projects.mutate`

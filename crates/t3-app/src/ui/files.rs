@@ -3,6 +3,7 @@
 //! lives in [`crate::model::files`]; files are listed and read through the thread's own server.
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::assets::IconName as FileIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -29,10 +30,12 @@ const TAB_BAR_HEIGHT: f32 = 36.;
 /// What the main view shows for one open file once its text is in: the text for the preview and
 /// the editor that shows it (made when the file is first shown as text).
 pub(super) struct FileViewer {
-    /// The [`FileDoc`](crate::model::FileDoc) revision `text` and `editor` hold.
+    /// The [`FileDoc`](crate::model::FileDoc) revision `text`, `editor` and `image` hold.
     revision: u64,
     text: SharedString,
     editor: Option<Entity<EditorState>>,
+    /// The picture of an image file, made once per revision so frames do not decode again.
+    image: Option<Arc<Image>>,
 }
 
 impl FileViewer {
@@ -228,10 +231,40 @@ impl Workspace {
         let Some(doc) = self.state.files().doc(&file) else {
             return;
         };
+        let revision = doc.revision;
+        if let Some(FileBody::Image { bytes, mime }) = &doc.body {
+            let current = self.file_viewers.get(&file).map(|v| v.revision);
+            if current != Some(revision)
+                || self
+                    .file_viewers
+                    .get(&file)
+                    .is_some_and(|v| v.image.is_none())
+            {
+                let format = match *mime {
+                    "image/jpeg" => ImageFormat::Jpeg,
+                    "image/gif" => ImageFormat::Gif,
+                    "image/webp" => ImageFormat::Webp,
+                    "image/svg+xml" => ImageFormat::Svg,
+                    "image/bmp" => ImageFormat::Bmp,
+                    "image/x-icon" => ImageFormat::Ico,
+                    _ => ImageFormat::Png,
+                };
+                let image = Arc::new(Image::from_bytes(format, bytes.to_vec()));
+                self.file_viewers.insert(
+                    file,
+                    FileViewer {
+                        revision,
+                        text: SharedString::default(),
+                        editor: None,
+                        image: Some(image),
+                    },
+                );
+            }
+            return;
+        }
         let Some(FileBody::Text { contents, .. }) = &doc.body else {
             return;
         };
-        let revision = doc.revision;
         let current = self.file_viewers.get(&file).map(|v| v.revision);
         let text = if current == Some(revision) {
             None
@@ -247,6 +280,7 @@ impl Workspace {
                 revision,
                 text: SharedString::default(),
                 editor: None,
+                image: None,
             });
         let mut refill = false;
         if let Some(text) = text {
@@ -573,6 +607,8 @@ impl Workspace {
         enum Shown {
             Text { size: u64, truncated: bool },
             Binary(Option<u64>),
+            Image { size: u64 },
+            TooLarge(u64),
             Failed(String),
             Loading,
         }
@@ -590,6 +626,10 @@ impl Workspace {
                     truncated: *truncated,
                 },
                 (Some(FileBody::Binary { byte_length }), _) => Shown::Binary(*byte_length),
+                (Some(FileBody::Image { bytes, .. }), _) => Shown::Image {
+                    size: bytes.len() as u64,
+                },
+                (Some(FileBody::TooLarge { byte_length }), _) => Shown::TooLarge(*byte_length),
                 (None, Some(error)) => Shown::Failed(error.clone()),
                 (None, None) => Shown::Loading,
             },
@@ -614,6 +654,21 @@ impl Workspace {
                 ),
                 None,
             ),
+            Shown::TooLarge(size) => (
+                placeholder(
+                    "file-too-large",
+                    Icon::new(FileIcon::File).size(px(28.)),
+                    "Can't show this file",
+                    format!(
+                        "This file is too large to preview · {}",
+                        model::format_bytes(size)
+                    ),
+                    None,
+                    &tokens,
+                ),
+                None,
+            ),
+            Shown::Image { size } => (self.render_image_body(&file, size, &tokens), None),
             Shown::Failed(error) => (
                 placeholder(
                     "file-error",
@@ -753,6 +808,47 @@ impl Workspace {
                 .child(body)
                 .into_any_element(),
         )
+    }
+
+    /// The picture of an image file, fitted to the space, with its type and size under it.
+    fn render_image_body(&self, file: &FileRef, size: u64, tokens: &Tokens) -> AnyElement {
+        let Some(image) = self.file_viewers.get(file).and_then(|v| v.image.clone()) else {
+            return div().flex_1().into_any_element();
+        };
+        let kind = model::image_mime(&file.path)
+            .and_then(|mime| mime.strip_prefix("image/"))
+            .map(|kind| kind.trim_end_matches("+xml").trim_start_matches("x-"))
+            .unwrap_or("image")
+            .to_uppercase();
+        div()
+            .id("file-image")
+            .test_support()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .bg(tokens.code_background)
+            .child(
+                div().flex_1().min_h_0().p_4().child(
+                    img(ImageSource::Image(image))
+                        .size_full()
+                        .object_fit(ObjectFit::Contain),
+                ),
+            )
+            .child(
+                div()
+                    .id("file-image-info")
+                    .test_support()
+                    .flex_none()
+                    .px_4()
+                    .py_1()
+                    .border_t_1()
+                    .border_color(tokens.border)
+                    .text_xs()
+                    .text_color(tokens.muted_foreground)
+                    .child(format!("{kind} · {}", model::format_bytes(size))),
+            )
+            .into_any_element()
     }
 
     /// The text of the file in view: its markdown rendered, or the read-only code editor.
