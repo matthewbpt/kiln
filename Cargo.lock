@@ -7799,6 +7799,7 @@ dependencies = [
  "serde_json",
  "t3-client",
  "t3-protocol",
+ "t3-search",
  "t3-server",
  "t3-terminal",
  "tempfile",

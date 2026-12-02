@@ -1,7 +1,6 @@
 //! Thread lifecycle and flags: create, archive, delete, settle, pin, visit, metadata and modes.
 //! Every `thread.*` mutation emits the whole updated thread (`Orchestrator.ts:5158`).
 
-use serde_json::json;
 use t3_protocol::ids::RunId;
 use t3_protocol::orchestration::{
     Actor, AppThread, Command, EventBody, InteractionMode, ModelSelection, ResponseCapability,

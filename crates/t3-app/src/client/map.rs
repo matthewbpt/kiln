@@ -508,6 +508,11 @@ fn thread_activity(shell: &wire::ThreadShell) -> ThreadActivity {
         .unwrap_or_default();
     let flat = |value: &Option<Option<t3_protocol::time::Timestamp>>| value.flatten().map(at);
     ThreadActivity {
+        opens: shell
+            .opens
+            .clone()
+            .flatten()
+            .and_then(|opens| serde_json::from_value(opens).ok()),
         run_requested_at: flat(&shell.latest_run_requested_at),
         run_started_at: flat(&shell.latest_run_started_at),
         run_completed_at: flat(&shell.latest_run_completed_at),
@@ -1240,13 +1245,14 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
             thread_id,
             visited_at,
             opened,
+            search_query,
         } => Some(wire::Command::ThreadVisit {
             command_id: command_id(),
             thread_id: wire_ids::ThreadId::new(thread_id.as_str()),
             visited_at: visited_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             // Older servers ignore the flag and only move the read watermark.
             opened: opened.then_some(true),
-            search_query: None,
+            search_query: search_query.clone(),
         }),
         Command::SetThreadSettled {
             thread_id,
@@ -1384,6 +1390,7 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
         | Command::ListDirectory { .. }
         | Command::ReadFile { .. }
         | Command::SearchEntries { .. }
+        | Command::SearchThreads { .. }
         | Command::RenameProject { .. }
         | Command::SetProjectArchived { .. }
         | Command::SetProjectPinned { .. }
@@ -2008,4 +2015,31 @@ pub fn rollback_failure(projection: &wire::ThreadProjection) -> Option<String> {
     (failure.get("requestId")?.as_str()? == request.as_str())
         .then(|| failure.get("message")?.as_str().map(str::to_owned))
         .flatten()
+}
+
+/// The `orchestration.searchThreads` input for the palette's query: T3 cuts it to 200 characters.
+pub fn search_threads_input(query: &str) -> Value {
+    let query: String = query.trim().chars().take(200).collect();
+    serde_json::json!({"query": query})
+}
+
+/// The message hits of one environment's answer.
+pub fn search_hits(environment_id: &EnvironmentId, answer: &Value) -> Vec<crate::model::search::SearchHit> {
+    let Ok(result) = serde_json::from_value::<wire::SearchThreadsResult>(answer.clone()) else {
+        return Vec::new();
+    };
+    result
+        .matches
+        .into_iter()
+        .map(|hit| crate::model::search::SearchHit {
+            environment_id: environment_id.clone(),
+            thread_id: ThreadId::new(hit.thread_id.as_str()),
+            message_id: hit.message_id.map(|id| id.to_string()),
+            from_user: hit.source == wire::ThreadSearchSource::User,
+            snippet: hit.snippet,
+            created_at: hit.message_created_at,
+            quality: hit.quality,
+            hits: hit.hits,
+        })
+        .collect()
 }
