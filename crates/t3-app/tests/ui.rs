@@ -30,6 +30,8 @@ thread_local! {
     static VISITS: RefCell<Vec<Command>> = const { RefCell::new(Vec::new()) };
     /// The git status reads: every thread that is opened or finishes an action causes one.
     static GIT_READS: RefCell<Vec<Command>> = const { RefCell::new(Vec::new()) };
+    /// The linked-issue reads the demo's threads cause when they load.
+    static ISSUE_READS: RefCell<Vec<Command>> = const { RefCell::new(Vec::new()) };
 }
 
 impl Backend for RecordingBackend {
@@ -50,6 +52,8 @@ impl Backend for RecordingBackend {
             VISITS.with(|v| v.borrow_mut().push(command));
         } else if matches!(command, Command::LoadGitStatus { .. }) {
             GIT_READS.with(|v| v.borrow_mut().push(command));
+        } else if matches!(command, Command::LoadIssue { .. }) {
+            ISSUE_READS.with(|v| v.borrow_mut().push(command));
         } else {
             self.commands.borrow_mut().push(command);
         }
@@ -2824,17 +2828,19 @@ fn the_badge_follows_the_pull_request_and_clicking_it_does_not_select_the_row(
 #[gpui_kit::test]
 fn a_thread_with_a_linked_issue_shows_its_badge_and_a_header_chip(cx: &mut TestAppContext) {
     use t3_app::model::{IssueStatus, IssueTone};
-    let (window, workspace, commands, _, pushed) = open_with_hooks(cx);
+    let (window, workspace, _, _, pushed) = open_with_hooks(cx);
     cx.run_until_parked();
     // The state of the open thread's issue was asked for, through the backend.
-    let asked: Vec<String> = commands
-        .borrow()
-        .iter()
-        .filter_map(|c| match c {
-            Command::LoadIssue { link, .. } => Some(link.key.clone()),
-            _ => None,
-        })
-        .collect();
+    let asked: Vec<String> = ISSUE_READS.with(|reads| {
+        reads
+            .borrow()
+            .iter()
+            .filter_map(|c| match c {
+                Command::LoadIssue { link, .. } => Some(link.key.clone()),
+                _ => None,
+            })
+            .collect()
+    });
     assert!(asked.contains(&"481".to_owned()), "{asked:?}");
     let id = workspace.read_with(cx, |ws, _| {
         ws.state()
