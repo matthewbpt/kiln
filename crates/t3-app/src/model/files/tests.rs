@@ -478,6 +478,7 @@ fn world() -> AppState {
             archived: false,
             activity: ThreadActivity::default(),
             pull_requests: Default::default(),
+            issues: Default::default(),
             lineage: Default::default(),
         }
     };

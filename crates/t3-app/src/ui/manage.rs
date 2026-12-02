@@ -73,6 +73,16 @@ pub(super) struct ThreadMenu {
     pub show_project_actions: bool,
     /// The thread's linked pull requests, for the Pull requests submenu.
     pub pull_requests: Vec<PullRequestMenuItem>,
+    /// The thread's linked issues, for the Issues submenu.
+    pub issues: Vec<IssueMenuItem>,
+}
+
+/// One linked issue in a thread's menu.
+#[derive(Clone)]
+pub(super) struct IssueMenuItem {
+    pub id: String,
+    pub display_key: String,
+    pub url: String,
 }
 
 /// One linked pull request in a thread's menu.
@@ -336,6 +346,38 @@ pub(super) fn thread_menu(workspace: Entity<Workspace>, info: ThreadMenu) -> Men
                     menu
                 });
         }
+        // Issues ▸ Open #12, Unlink #12: what the sidebar badge and header chip name.
+        if !info.issues.is_empty() {
+            let (workspace_for_issues, issues_info) = (workspace.clone(), info.clone());
+            menu =
+                menu.separator()
+                    .submenu("Issues", window, cx, move |mut menu, _, _| {
+                        for issue in issues_info.issues.iter().take(8) {
+                            let url = issue.url.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(format!("Open {}", issue.display_key))
+                                    .on_click(move |_, _, cx| cx.open_url(&url)),
+                            );
+                        }
+                        menu = menu.separator();
+                        for issue in issues_info.issues.iter().take(8) {
+                            let (workspace, id, issue_id) = (
+                                workspace_for_issues.clone(),
+                                issues_info.id.clone(),
+                                issue.id.clone(),
+                            );
+                            menu = menu.item(
+                                PopupMenuItem::new(format!("Unlink {}", issue.display_key))
+                                    .on_click(move |_, _, cx| {
+                                        workspace.update(cx, |this, cx| {
+                                            this.unlink_issue(&id, &issue_id, cx)
+                                        });
+                                    }),
+                            );
+                        }
+                        menu
+                    });
+        }
         // Copy ▸ Path, Branch, Thread ID.
         let (workspace_for_copy, copy_info) = (workspace.clone(), info.clone());
         menu = menu
@@ -452,6 +494,16 @@ impl Workspace {
                     state: link.display_state().label(),
                 })
                 .collect(),
+            issues: thread
+                .issues
+                .links
+                .iter()
+                .map(|link| IssueMenuItem {
+                    id: link.id.clone(),
+                    display_key: link.display_key.clone(),
+                    url: link.url.clone(),
+                })
+                .collect(),
         })
     }
 
@@ -537,6 +589,12 @@ impl Workspace {
 
     pub fn unlink_pull_request(&mut self, id: &ThreadId, url: &str, cx: &mut Context<Self>) {
         let command = self.state.unlink_pull_request(id, url);
+        self.execute(command);
+        cx.notify();
+    }
+
+    pub fn unlink_issue(&mut self, id: &ThreadId, issue_id: &str, cx: &mut Context<Self>) {
+        let command = self.state.unlink_issue(id, issue_id);
         self.execute(command);
         cx.notify();
     }

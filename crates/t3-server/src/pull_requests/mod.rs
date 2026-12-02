@@ -10,17 +10,20 @@ mod created;
 mod discovery;
 pub mod fake;
 mod gh;
+mod gh_issues;
 mod rpc;
 mod source;
 mod sync;
 
 pub use created::{CreatedPullRequest, pull_requests_created_by};
-pub use fake::{FakeSourceControl, summary as fake_summary};
+pub use fake::{
+    FakeSourceControl, IssueWrite, issue_read as fake_issue_read, summary as fake_summary,
+};
 pub use gh::GhCli;
 pub(crate) use rpc::register;
 pub use source::{
-    Availability, BranchPullRequest, NewPullRequest, OpenPullRequest, PullRequestSummary,
-    SourceControl, SourceError,
+    Availability, BranchPullRequest, CreatedIssue, IssueQuery, IssueRead, IssueTarget, NewIssue,
+    NewPullRequest, OpenPullRequest, PullRequestSummary, SourceControl, SourceError,
 };
 pub use sync::{
     PullRequestSync, QUIET_AFTER, QUIET_SYNC_INTERVAL, SLOW_SYNC_INTERVAL, Scope, SweepReport,

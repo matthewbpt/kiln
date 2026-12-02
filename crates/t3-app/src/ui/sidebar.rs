@@ -795,6 +795,8 @@ impl Workspace {
             .filter(|_| thread.is_snoozed(now));
         let is_selected = selected == Some(&thread.id);
         let menu = self.thread_menu_info(&thread.id);
+        let issue_rows = self.issue_rows(thread);
+        let issue_status = self.state.thread_issue_status(thread);
         let dot = tokens.status_color(row.status);
         let entity = cx.entity();
         let element = div()
@@ -897,6 +899,14 @@ impl Workspace {
             .children(super::pull_requests::row_badge(
                 SharedString::from(format!("pull-request-{}", thread.id.as_str())),
                 &thread.pull_requests,
+                tokens,
+            ))
+            .children(super::issues::row_badge(
+                SharedString::from(format!("issue-{}", thread.id.as_str())),
+                &thread.issues,
+                crate::model::issues::badge_label(&thread.issues, issue_status),
+                &issue_rows,
+                issue_status,
                 tokens,
             ))
             .child(

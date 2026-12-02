@@ -786,6 +786,27 @@ impl ClientBackend {
         });
     }
 
+    /// Reads a linked issue's live state (`issues.detail`): the sidebar badge's colour and the
+    /// header chip's hover card.
+    fn load_issue(&self, environment_id: EnvironmentId, link: crate::model::IssueRef) {
+        let shared = self.shared.clone();
+        let client = self.shared.registry.get(environment_id.as_str());
+        self.shared.handle.spawn(async move {
+            let result = match client {
+                None => Err("The environment is not available.".to_owned()),
+                Some(client) => client
+                    .call("issues.detail", map::issue_detail_input(&link))
+                    .await
+                    .map_err(|error| map::project_error(&error))
+                    .and_then(|value| map::issue_status(&value)),
+            };
+            shared.broadcast(Update::IssueLoaded {
+                id: link.id,
+                result,
+            });
+        });
+    }
+
     /// Reads a project folder's git refs (the draft's base-branch picker).
     fn load_refs(&self, environment_id: EnvironmentId, cwd: String, query: String, cursor: u64) {
         let shared = self.shared.clone();
@@ -1202,12 +1223,14 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::RegenerateThreadTitle { thread_id }
         | Command::SetThreadAutoSettle { thread_id, .. }
         | Command::UnlinkPullRequest { thread_id, .. }
+        | Command::UnlinkIssue { thread_id, .. }
         | Command::DeleteThread { thread_id }
         | Command::SetThreadBranch { thread_id, .. }
         | Command::RenameThread { thread_id, .. } => thread_id.clone(),
         Command::AddEnvironment { .. }
         | Command::CreateProject { .. }
         | Command::LaunchThread { .. }
+        | Command::LoadIssue { .. }
         | Command::LoadRefs { .. }
         | Command::LoadGitStatus { .. }
         | Command::RunGitAction { .. }
@@ -1347,6 +1370,10 @@ impl Backend for ClientBackend {
                 environment_id,
                 partial_path,
             } => self.browse_directory(environment_id, partial_path),
+            Command::LoadIssue {
+                environment_id,
+                link,
+            } => self.load_issue(environment_id, link),
             Command::LoadRefs {
                 environment_id,
                 cwd,

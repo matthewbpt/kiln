@@ -50,6 +50,7 @@ fn thread(id: &str, project: &str, updated: i64) -> ThreadShell {
         archived: false,
         activity: ThreadActivity::default(),
         pull_requests: Default::default(),
+        issues: Default::default(),
         lineage: Default::default(),
     }
 }
@@ -1899,4 +1900,117 @@ fn a_file_read_after_the_user_moved_on_goes_to_the_composer_it_was_added_to() {
     );
     s.select(&a1);
     assert_eq!(s.composer_attachments().len(), 1);
+}
+
+// ---- F6: linked issues ----------------------------------------------------------------------
+
+fn issue_link(key: &str) -> IssueRef {
+    IssueRef {
+        id: issues::issue_id("github", "github.com", "acme/app", key),
+        tracker: "github".into(),
+        host: "github.com".into(),
+        scope: "acme/app".into(),
+        key: key.into(),
+        project_id: ProjectId::new("a"),
+        url: format!("https://github.com/acme/app/issues/{key}"),
+        display_key: format!("#{key}"),
+        title: format!("Issue {key}"),
+    }
+}
+
+fn open_status() -> IssueStatus {
+    IssueStatus {
+        state: "Open".into(),
+        tone: IssueTone::Open,
+        title: "Issue 12".into(),
+        author: None,
+        comment_count: 0,
+        created_at: "2026-12-01T10:00:00Z".into(),
+        scope: "acme/app".into(),
+    }
+}
+
+fn with_issue(mut s: AppState, thread_id: &str, keys: &[&str]) -> AppState {
+    let mut shell = s.thread(&ThreadId::new(thread_id)).unwrap().clone();
+    shell.issues.links = keys.iter().map(|k| issue_link(k)).collect();
+    s.apply(Update::ThreadUpserted(shell));
+    s
+}
+
+fn issue_loads(s: &mut AppState) -> Vec<(EnvironmentId, String)> {
+    s.take_attachment_loads()
+        .into_iter()
+        .filter_map(|c| match c {
+            Command::LoadIssue {
+                environment_id,
+                link,
+            } => Some((environment_id, link.key)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_thread_that_links_an_issue_asks_for_its_state_once_in_its_projects_environment() {
+    let mut s = with_issue(state(), "r1", &["12"]);
+    assert_eq!(
+        issue_loads(&mut s),
+        [(EnvironmentId::new("remote"), "12".to_owned())]
+    );
+    // The same shell again, and selecting it, do not ask while the read is in flight or fresh.
+    let shell = s.thread(&ThreadId::new("r1")).unwrap().clone();
+    s.apply(Update::ThreadUpserted(shell));
+    s.select(&ThreadId::new("r1"));
+    assert_eq!(issue_loads(&mut s), []);
+}
+
+#[test]
+fn a_loaded_issue_shows_its_state_and_a_thread_without_issues_asks_for_nothing() {
+    let mut s = with_issue(state(), "a1", &["12", "13"]);
+    assert_eq!(issue_loads(&mut s).len(), 2);
+    let shell = s.thread(&ThreadId::new("a1")).unwrap().clone();
+    let first = shell.issues.links[0].clone();
+    assert_eq!(s.issue_status(&first), None);
+    assert!(s.thread_issue_status(&shell).is_none());
+    s.apply(Update::IssueLoaded {
+        id: first.id.clone(),
+        result: Ok(open_status()),
+    });
+    assert_eq!(s.issue_status(&first).unwrap().state, "Open");
+    // One open issue is enough for the badge, though the other is unread.
+    assert_eq!(s.thread_issue_status(&shell).unwrap().tone, IssueTone::Open);
+    assert_eq!(issue_loads(&mut state()), []);
+}
+
+#[test]
+fn a_snapshot_asks_for_every_threads_issues() {
+    let mut s = AppState::default();
+    let mut a = thread("a1", "a", 1);
+    a.issues.links = vec![issue_link("1")];
+    let mut b = thread("b1", "b", 2);
+    b.issues.links = vec![issue_link("2")];
+    s.apply(Update::Snapshot(Snapshot {
+        environments: vec![env("local", EnvironmentKind::Local)],
+        projects: vec![project("a", "local"), project("b", "local")],
+        threads: vec![a, b, thread("c1", "a", 3)],
+        transcripts: vec![],
+        ..Default::default()
+    }));
+    let mut keys: Vec<String> = issue_loads(&mut s).into_iter().map(|(_, k)| k).collect();
+    keys.sort();
+    assert_eq!(keys, ["1", "2"]);
+}
+
+#[test]
+fn unlinking_an_issue_names_the_link_and_ignores_unknown_ones() {
+    let s = with_issue(state(), "a1", &["12"]);
+    let id = issues::issue_id("github", "github.com", "acme/app", "12");
+    match s.unlink_issue(&ThreadId::new("a1"), &id) {
+        Some(Command::UnlinkIssue { thread_id, link }) => {
+            assert_eq!((thread_id.as_str(), link.key.as_str()), ("a1", "12"));
+        }
+        other => panic!("expected an unlink, got {other:?}"),
+    }
+    assert!(s.unlink_issue(&ThreadId::new("a1"), "nope").is_none());
+    assert!(s.unlink_issue(&ThreadId::new("missing"), &id).is_none());
 }

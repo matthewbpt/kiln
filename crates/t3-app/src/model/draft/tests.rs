@@ -61,6 +61,7 @@ fn thread(id: &str, project: &str, updated: i64) -> ThreadShell {
         archived: false,
         activity: ThreadActivity::default(),
         pull_requests: Default::default(),
+        issues: Default::default(),
         lineage: Default::default(),
     }
 }

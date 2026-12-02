@@ -186,6 +186,12 @@ pub trait T3Api: Send + Sync + 'static {
         Err(unsupported("Pull request tracking"))
     }
 
+    /// Reads and writes issues in a project's tracker, and links them to a thread. The
+    /// implementation checks the target thread against `caller.limits` for the link tools.
+    async fn issues(&self, _caller: &CallerContext, _call: IssueCall) -> ToolResult {
+        Err(unsupported("Issue tracking"))
+    }
+
     /// Renames a thread or regenerates its title.
     async fn thread_update(
         &self,

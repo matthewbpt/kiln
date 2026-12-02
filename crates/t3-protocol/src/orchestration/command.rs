@@ -13,6 +13,7 @@ use super::common::{
     DelegatedCompletionRef, IdleCompaction, InteractionMode, LinkOrigin, LinkedThread,
     ModelSelection, ProviderFailure, RuntimeMode, SourcePlanRef, WorkflowOrigin, WorkspaceStrategy,
 };
+use super::issue::IssueLinkSource;
 use super::pull_request::{
     LinkSource, LinkedPullRequest, PullRequestSnapshot, PullRequestStack, WatchUntil,
 };
@@ -233,8 +234,27 @@ commands! {
         snapshot: PullRequestSnapshot,
         stack: Option<PullRequestStack>,
     },
-    ThreadIssueLink = "thread.issue.link" (Map<String, Value>),
-    ThreadIssueUnlink = "thread.issue.unlink" (Map<String, Value>),
+    ThreadIssueLink = "thread.issue.link" {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        tracker: String,
+        host: String,
+        scope: String,
+        key: String,
+        project_id: ProjectId,
+        url: String,
+        display_key: String,
+        title: String,
+        source: IssueLinkSource,
+    },
+    ThreadIssueUnlink = "thread.issue.unlink" {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        tracker: String,
+        host: String,
+        scope: String,
+        key: String,
+    },
     ThreadPullRequestWatch = "thread.pull-request.watch" {
         command_id: CommandId,
         thread_id: ThreadId,

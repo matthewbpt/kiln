@@ -52,6 +52,14 @@ enum ToolId {
     ListThreadPullRequests,
     WatchPullRequest,
     UnwatchPullRequest,
+    ListIssues,
+    ReadIssue,
+    CreateIssue,
+    CommentOnIssue,
+    SetIssueState,
+    LinkIssue,
+    UnlinkIssue,
+    ListThreadIssues,
 }
 
 /// How each tool is guarded: `(name, id, access, visibility, capability)`. The order is the
@@ -266,6 +274,62 @@ const TABLE: &[(&str, ToolId, Access, Visibility, Option<Capability>)] = &[
         Access::WritesThreads,
         Visibility::Everyone,
         Some(Capability::PullRequests),
+    ),
+    (
+        "list_issues",
+        ToolId::ListIssues,
+        Access::Reads,
+        Visibility::Everyone,
+        Some(Capability::Issues),
+    ),
+    (
+        "read_issue",
+        ToolId::ReadIssue,
+        Access::Reads,
+        Visibility::Everyone,
+        Some(Capability::Issues),
+    ),
+    (
+        "create_issue",
+        ToolId::CreateIssue,
+        Access::WritesWithCapability,
+        Visibility::Everyone,
+        Some(Capability::Issues),
+    ),
+    (
+        "comment_on_issue",
+        ToolId::CommentOnIssue,
+        Access::WritesWithCapability,
+        Visibility::Everyone,
+        Some(Capability::Issues),
+    ),
+    (
+        "set_issue_state",
+        ToolId::SetIssueState,
+        Access::WritesWithCapability,
+        Visibility::Everyone,
+        Some(Capability::Issues),
+    ),
+    (
+        "link_issue",
+        ToolId::LinkIssue,
+        Access::WritesThreads,
+        Visibility::Everyone,
+        Some(Capability::Issues),
+    ),
+    (
+        "unlink_issue",
+        ToolId::UnlinkIssue,
+        Access::WritesThreads,
+        Visibility::Everyone,
+        Some(Capability::Issues),
+    ),
+    (
+        "list_thread_issues",
+        ToolId::ListThreadIssues,
+        Access::Reads,
+        Visibility::Everyone,
+        Some(Capability::Issues),
     ),
 ];
 
@@ -649,6 +713,62 @@ impl Tool {
                 };
                 api.thread_pull_requests(caller, call).await
             }
+            ToolId::ListIssues
+            | ToolId::ReadIssue
+            | ToolId::CreateIssue
+            | ToolId::CommentOnIssue
+            | ToolId::SetIssueState
+            | ToolId::LinkIssue
+            | ToolId::UnlinkIssue
+            | ToolId::ListThreadIssues => {
+                let args: IssueArguments = parse(arguments)?;
+                let state = args.state.clone();
+                let missing = |name: &str| format!("{name} is required");
+                let call = match self.id {
+                    ToolId::ListIssues => IssueCall::List {
+                        project_id: args.target.project_id,
+                        state: match state.as_deref() {
+                            None => IssueListFilter::Open,
+                            Some(value) => serde_json::from_value(Value::String(value.into()))
+                                .map_err(|e| e.to_string())?,
+                        },
+                        query: args.query,
+                        limit: args.limit,
+                        cursors: args.cursors,
+                    },
+                    ToolId::ReadIssue => IssueCall::Read {
+                        target: args.target,
+                    },
+                    ToolId::CreateIssue => IssueCall::Create {
+                        project_id: args.target.project_id,
+                        scope: args.scope,
+                        title: args.title.ok_or_else(|| missing("title"))?,
+                        body: args.body,
+                        labels: args.labels.unwrap_or_default(),
+                        assignees: args.assignees.unwrap_or_default(),
+                    },
+                    ToolId::CommentOnIssue => IssueCall::Comment {
+                        target: args.target,
+                        body: args.body.ok_or_else(|| missing("body"))?,
+                    },
+                    ToolId::SetIssueState => IssueCall::SetState {
+                        target: args.target,
+                        state: state.ok_or_else(|| missing("state"))?,
+                    },
+                    ToolId::LinkIssue => IssueCall::Link {
+                        thread_id: args.thread_id,
+                        target: args.target,
+                    },
+                    ToolId::UnlinkIssue => IssueCall::Unlink {
+                        thread_id: args.thread_id,
+                        target: args.target,
+                    },
+                    _ => IssueCall::ListThread {
+                        thread_id: args.thread_id,
+                    },
+                };
+                api.issues(caller, call).await
+            }
         })
     }
 }
@@ -720,6 +840,14 @@ mod tests {
                 "list_thread_pull_requests",
                 "watch_pull_request",
                 "unwatch_pull_request",
+                "list_issues",
+                "read_issue",
+                "create_issue",
+                "comment_on_issue",
+                "set_issue_state",
+                "link_issue",
+                "unlink_issue",
+                "list_thread_issues",
             ]
         );
         for tool in &registry.tools {

@@ -14,6 +14,7 @@ pub mod diff;
 pub mod draft;
 pub mod files;
 pub mod git_actions;
+pub mod issues;
 pub mod links;
 pub mod manage;
 pub mod network;
@@ -53,6 +54,7 @@ pub use git_actions::{
     Cta, DefaultBranchCopy, GitAction, GitActionResult, GitFile, GitNotice, GitPullRequest,
     GitStatus, MenuItem, MenuKind, Quick, RunRequest, ThreadGit,
 };
+pub use issues::{IssueRef, IssueStatus, IssueTone, ThreadIssues};
 pub use links::{LinkAccess, LinkStatus, LinkedEnvironment};
 pub use manage::{Confirmation, ConfirmedAction};
 pub use network::{CreatedPairing, NetworkAccess};
@@ -111,6 +113,12 @@ pub enum Update {
     ProvidersUpdated {
         environment_id: EnvironmentId,
         catalog: Catalog,
+    },
+    /// What reading a linked issue (`issues.detail`) found, answering a [`Command::LoadIssue`].
+    IssueLoaded {
+        /// The issue's identity ([`IssueRef::id`]).
+        id: String,
+        result: Result<IssueStatus, String>,
     },
     /// A thread's checkpoints: the turns that have diffs and where it can be rewound to.
     Checkpoints {
@@ -302,6 +310,16 @@ pub enum Command {
     SetThreadAutoSettle {
         thread_id: ThreadId,
         enabled: bool,
+    },
+    /// Read a linked issue's state (`issues.detail`); answered by [`Update::IssueLoaded`].
+    LoadIssue {
+        environment_id: EnvironmentId,
+        link: IssueRef,
+    },
+    /// `thread.issue.unlink`: stop showing this issue beside the thread. The issue is untouched.
+    UnlinkIssue {
+        thread_id: ThreadId,
+        link: IssueRef,
     },
     /// `thread.pull-request.unlink`: stop tracking this pull request (by its URL) on the thread.
     UnlinkPullRequest {
@@ -595,6 +613,8 @@ pub struct AppState {
     composer_attachments: HashMap<ThreadId, ComposerAttachments>,
     /// Thumbnails of the images messages carry, by attachment id.
     previews: HashMap<String, Preview>,
+    /// What each linked issue looked like when last read.
+    issue_states: issues::IssueStates,
     /// Fetches the model wants made; the view hands them to the backend.
     pending_loads: Vec<Command>,
     composer_overrides: HashMap<ThreadId, (ModelSelection, RuntimeMode)>,
@@ -680,6 +700,15 @@ impl AppState {
                     out.transcript_changes
                         .push((id.clone(), TranscriptChange::Reset));
                 }
+                let with_issues: Vec<ThreadId> = self
+                    .threads
+                    .values()
+                    .filter(|t| !t.issues.is_empty())
+                    .map(|t| t.id.clone())
+                    .collect();
+                for id in with_issues {
+                    self.want_issues(&id);
+                }
             }
             Update::EnvironmentUpserted(env) => {
                 match self.environments.iter_mut().find(|e| e.id == env.id) {
@@ -735,7 +764,13 @@ impl AppState {
             Update::ThreadUpserted(shell) => {
                 self.pending_send.remove(&shell.id);
                 out.launched = self.finish_launch(&shell);
-                self.threads.insert(shell.id.clone(), shell);
+                let id = shell.id.clone();
+                self.threads.insert(id.clone(), shell);
+                self.want_issues(&id);
+            }
+            Update::IssueLoaded { id, result } => {
+                self.issue_states
+                    .finish(&id, result, std::time::Instant::now());
             }
             Update::RefsLoaded {
                 environment_id,
@@ -1075,6 +1110,8 @@ impl AppState {
         if self.threads.contains_key(id) {
             self.selected = Some(id.clone());
             self.stash_draft();
+            // Opening a thread reads its issues again once the last read is stale.
+            self.want_issues(id);
         }
     }
 
@@ -1229,9 +1266,65 @@ impl AppState {
         matches!(self.previews.get(&attachment.id), Some(Preview::Failed(_)))
     }
 
-    /// The thumbnails messages need that are not here yet. Each is asked for once.
+    /// The fetches the model wants made: thumbnails messages need that are not here yet (each
+    /// asked for once), and linked issues not read lately.
     pub fn take_attachment_loads(&mut self) -> Vec<Command> {
         std::mem::take(&mut self.pending_loads)
+    }
+
+    /// Asks for the state of each issue the thread links that has not been read lately (or ever).
+    fn want_issues(&mut self, thread_id: &ThreadId) {
+        let Some(thread) = self.threads.get(thread_id) else {
+            return;
+        };
+        if thread.issues.is_empty() {
+            return;
+        }
+        let Some(environment_id) = self
+            .project(&thread.project_id)
+            .map(|project| project.environment_id.clone())
+        else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        for link in thread.issues.links.clone() {
+            if self.issue_states.want(&link, now) {
+                self.pending_loads.push(Command::LoadIssue {
+                    environment_id: environment_id.clone(),
+                    link,
+                });
+            }
+        }
+    }
+
+    /// What the last read of a linked issue found.
+    pub fn issue_status(&self, link: &IssueRef) -> Option<&IssueStatus> {
+        self.issue_states.status(link)
+    }
+
+    /// What a thread's issues look like together (the sidebar badge's colour), once read.
+    pub fn thread_issue_status(&self, thread: &ThreadShell) -> Option<&IssueStatus> {
+        let statuses: Vec<Option<&IssueStatus>> = thread
+            .issues
+            .links
+            .iter()
+            .map(|link| self.issue_states.status(link))
+            .collect();
+        issues::aggregate(&statuses)
+    }
+
+    /// Stops showing one of the thread's linked issues.
+    pub fn unlink_issue(&self, id: &ThreadId, issue_id: &str) -> Option<Command> {
+        let thread = self.threads.get(id).filter(|t| !t.archived)?;
+        thread
+            .issues
+            .links
+            .iter()
+            .find(|link| link.id == issue_id)
+            .map(|link| Command::UnlinkIssue {
+                thread_id: id.clone(),
+                link: link.clone(),
+            })
     }
 
     fn want_previews(&mut self, thread_id: &ThreadId, kind: &ItemKind) {

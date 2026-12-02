@@ -388,6 +388,8 @@ pub struct ThreadShell {
     pub activity: ThreadActivity,
     /// Linked pull requests and the one the branch has (empty when the thread has none).
     pub pull_requests: ThreadPullRequests,
+    /// The issues linked to the thread (empty when it has none).
+    pub issues: super::issues::ThreadIssues,
     /// Whose child this thread is, if anyone's (wire `lineage` and `delegatedFrom`).
     pub lineage: Lineage,
 }

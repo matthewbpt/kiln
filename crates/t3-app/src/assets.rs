@@ -17,6 +17,8 @@ icon_assets!(
         FileText,
         FileType,
         FileLock,
+        CircleDot,
+        CircleSlash,
         GitMerge,
         GitPullRequestArrow,
         GitPullRequestClosed,

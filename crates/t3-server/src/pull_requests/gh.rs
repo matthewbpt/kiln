@@ -24,9 +24,10 @@ use tokio::process::Command;
 use tokio::sync::Semaphore;
 
 use super::source::{
-    Availability, BranchPullRequest, NewPullRequest, OpenPullRequest, PullRequestSummary,
-    SourceControl, SourceError,
+    Availability, BranchPullRequest, CreatedIssue, IssueQuery, IssueRead, IssueTarget, NewIssue,
+    NewPullRequest, OpenPullRequest, PullRequestSummary, SourceControl, SourceError,
 };
+use t3_protocol::issue::{IssueState, IssueSummary};
 
 const CONCURRENCY: usize = 4;
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -53,7 +54,7 @@ impl GhCli {
         }
     }
 
-    async fn run(&self, cwd: &Path, args: &[&str]) -> Result<String, SourceError> {
+    pub(super) async fn run(&self, cwd: &Path, args: &[&str]) -> Result<String, SourceError> {
         let _permit = self.limit.acquire().await.expect("never closed");
         let mut command = Command::new(&self.program);
         command
@@ -252,6 +253,48 @@ impl SourceControl for GhCli {
             .ok_or_else(|| {
                 SourceError::Failed("the GitHub CLI did not say where the pull request is".into())
             })
+    }
+
+    async fn issue(&self, cwd: &Path, target: &IssueTarget) -> Result<IssueRead, SourceError> {
+        self.read_issue(cwd, target).await
+    }
+
+    async fn issues(
+        &self,
+        cwd: &Path,
+        host: &str,
+        scope: &str,
+        query: &IssueQuery,
+    ) -> Result<Vec<IssueSummary>, SourceError> {
+        self.list_issues(cwd, host, scope, query).await
+    }
+
+    async fn create_issue(
+        &self,
+        cwd: &Path,
+        host: &str,
+        scope: &str,
+        issue: &NewIssue,
+    ) -> Result<CreatedIssue, SourceError> {
+        self.file_issue(cwd, host, scope, issue).await
+    }
+
+    async fn comment_on_issue(
+        &self,
+        cwd: &Path,
+        target: &IssueTarget,
+        body: &str,
+    ) -> Result<(), SourceError> {
+        self.comment(cwd, target, body).await
+    }
+
+    async fn set_issue_state(
+        &self,
+        cwd: &Path,
+        target: &IssueTarget,
+        state: &IssueState,
+    ) -> Result<(), SourceError> {
+        self.move_issue(cwd, target, state).await
     }
 
     async fn availability(&self, host: &str) -> Availability {

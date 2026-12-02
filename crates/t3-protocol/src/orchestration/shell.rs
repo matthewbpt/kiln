@@ -7,6 +7,7 @@ use super::common::{
     Actor, CreationSource, InteractionMode, LinkOrigin, LinkedThread, ModelSelection,
     ProviderFailureClass, RuntimeMode, ThreadHistoryOrigin, WorkflowOrigin,
 };
+use super::issue::ThreadIssueLink;
 use super::provider::{PendingBackgroundTask, ProviderGoal};
 use super::pull_request::{LinkedPullRequest, PullRequestLink};
 use super::records::{MessageRole, RuntimeRequestKind};
@@ -48,7 +49,7 @@ pub struct ThreadShell {
     )]
     pub branch_pull_request: Option<Option<LinkedPullRequest>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub issues: Option<Vec<Value>>,
+    pub issues: Option<Vec<ThreadIssueLink>>,
     pub lineage: ThreadLineage,
     pub forked_from: Option<ThreadForkedFrom>,
     pub active_provider_thread_id: Option<ProviderThreadId>,

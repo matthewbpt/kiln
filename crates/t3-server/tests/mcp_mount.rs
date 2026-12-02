@@ -63,7 +63,7 @@ async fn the_mcp_router_serves_beside_the_built_in_routes() {
         .unwrap();
     // 20 orchestration tools, the three link tools (Linked environments is on) and the seven
     // pull request tools.
-    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 30);
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 38);
 
     // The environment's own auth does not apply to `/mcp`, and `/mcp` tokens do not apply to it.
     let descriptor = http

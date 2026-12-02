@@ -396,6 +396,7 @@ impl Backend for DemoBackend {
                         archived: false,
                         activity: Default::default(),
                         pull_requests: Default::default(),
+                        issues: Default::default(),
                         lineage: Default::default(),
                     }));
                 self.execute(Command::SendMessage {
@@ -409,6 +410,20 @@ impl Backend for DemoBackend {
             }
             // Demo attachments carry their bytes.
             Command::LoadAttachment { .. } => {}
+            Command::LoadIssue { link, .. } => {
+                let status = demo_issue_status(&link);
+                self.inner.lock().unwrap().broadcast(Update::IssueLoaded {
+                    id: link.id,
+                    result: Ok(status),
+                });
+            }
+            Command::UnlinkIssue { thread_id, link } => {
+                let mut inner = self.inner.lock().unwrap();
+                if let Some(mut shell) = inner.shell(&thread_id) {
+                    shell.issues.links.retain(|existing| existing.id != link.id);
+                    inner.broadcast(Update::ThreadUpserted(shell));
+                }
+            }
             Command::LoadRefs {
                 environment_id,
                 cwd,
@@ -1052,6 +1067,53 @@ fn demo_pull_requests(prs: &[(u64, PullRequestState)]) -> ThreadPullRequests {
     }
 }
 
+/// Linked issues for the demo threads: `(number, title)`.
+fn demo_issues(issues: &[(u64, &str)]) -> ThreadIssues {
+    ThreadIssues {
+        links: issues
+            .iter()
+            .map(|(number, title)| IssueRef {
+                id: crate::model::issues::issue_id(
+                    "github",
+                    "github.com",
+                    "pingdotgg/t3code",
+                    &number.to_string(),
+                ),
+                tracker: "github".into(),
+                host: "github.com".into(),
+                scope: "pingdotgg/t3code".into(),
+                key: number.to_string(),
+                project_id: ProjectId::new("p-t3r"),
+                url: format!("https://github.com/pingdotgg/t3code/issues/{number}"),
+                display_key: format!("#{number}"),
+                title: (*title).into(),
+            })
+            .collect(),
+    }
+}
+
+/// What reading a demo issue says: odd numbers are open, even ones completed, multiples of
+/// three not planned.
+fn demo_issue_status(link: &IssueRef) -> IssueStatus {
+    let number: u64 = link.key.parse().unwrap_or(0);
+    let (state, tone) = if number.is_multiple_of(3) {
+        ("Not planned", IssueTone::Stopped)
+    } else if number.is_multiple_of(2) {
+        ("Completed", IssueTone::Completed)
+    } else {
+        ("Open", IssueTone::Open)
+    };
+    IssueStatus {
+        state: state.into(),
+        tone,
+        title: link.title.clone(),
+        author: Some("juliusmarminge".into()),
+        comment_count: number % 7,
+        created_at: "2026-11-30T14:43:12Z".into(),
+        scope: link.scope.clone(),
+    }
+}
+
 /// A small but representative world: a local environment with two projects
 /// (one with a long thread to exercise the virtualized transcript) and a
 /// remote environment.
@@ -1076,6 +1138,7 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
             archived: false,
             activity: ThreadActivity::default(),
             pull_requests: Default::default(),
+            issues: Default::default(),
             lineage: Default::default(),
         };
 
@@ -1086,6 +1149,8 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
     sidebar_thread.has_pending_approval = true;
 
     sidebar_thread.pull_requests = demo_pull_requests(&[(482, PullRequestState::Open)]);
+    sidebar_thread.issues =
+        demo_issues(&[(481, "Sidebar rows lose their unread dot after a restart")]);
 
     let mut flaky = shell("t-flaky", "p-t3r", "Fix flaky checkpoint test", 5, &codex);
     flaky.session = Some(SessionStatus::Running);
@@ -1099,6 +1164,10 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
         &codex,
     );
     diff.pull_requests = demo_pull_requests(&[(477, PullRequestState::Draft)]);
+    diff.issues = demo_issues(&[
+        (470, "Show diffs side by side"),
+        (471, "Diff view loses scroll position"),
+    ]);
     diff.session = Some(SessionStatus::Error);
     diff.last_error = Some("Provider exited with status 1".into());
 

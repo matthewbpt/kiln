@@ -24,6 +24,7 @@ use crate::model::{
     TranscriptItem, TurnChanges, WorkspacePlan,
 };
 use crate::model::{DelegatedFrom, Lineage, RemoteTask, Task, TaskStatus};
+use crate::model::{IssueRef, IssueStatus, IssueTone, ThreadIssues};
 
 // ---- environments, projects, threads ---------------------------------------------------
 
@@ -286,6 +287,7 @@ pub fn thread_shell(shell: &wire::ThreadShell, archived: bool) -> ThreadShell {
         archived: archived || shell.archived_at.is_some(),
         activity: thread_activity(shell),
         pull_requests: pull_requests(shell),
+        issues: issues(shell),
         lineage: lineage(shell),
     }
 }
@@ -375,6 +377,62 @@ fn task_status(status: wire::ItemStatus) -> TaskStatus {
         S::Failed => TaskStatus::Failed,
         S::Cancelled | S::Interrupted => TaskStatus::Cancelled,
     }
+}
+
+/// The thread's linked issues, in the order they were linked.
+fn issues(shell: &wire::ThreadShell) -> ThreadIssues {
+    ThreadIssues {
+        links: shell
+            .issues
+            .iter()
+            .flatten()
+            .map(|link| IssueRef {
+                id: crate::model::issues::issue_id(
+                    &link.tracker,
+                    &link.host,
+                    &link.scope,
+                    &link.key,
+                ),
+                tracker: link.tracker.clone(),
+                host: link.host.clone(),
+                scope: link.scope.clone(),
+                key: link.key.clone(),
+                project_id: ProjectId::new(link.project_id.as_str()),
+                url: link.url.clone(),
+                display_key: link.display_key.clone(),
+                title: link.title.clone(),
+            })
+            .collect(),
+    }
+}
+
+/// `issues.detail`'s input for a linked issue.
+pub fn issue_detail_input(link: &IssueRef) -> serde_json::Value {
+    serde_json::json!({
+        "projectId": link.project_id.as_str(), "tracker": link.tracker, "host": link.host,
+        "scope": link.scope, "key": link.key,
+    })
+}
+
+/// What `issues.detail` said about an issue: its state and who opened it.
+pub fn issue_status(value: &serde_json::Value) -> Result<IssueStatus, String> {
+    let detail: t3_protocol::issue::IssueDetail = serde_json::from_value(value.clone())
+        .map_err(|error| format!("unreadable issue: {error}"))?;
+    let state = &detail.summary.state;
+    let tone = match (state.category, state.close_reason.as_deref()) {
+        (t3_protocol::issue::IssueStateCategory::Open, _) => IssueTone::Open,
+        (_, None | Some("completed")) => IssueTone::Completed,
+        _ => IssueTone::Stopped,
+    };
+    Ok(IssueStatus {
+        state: state.name.clone(),
+        tone,
+        title: detail.summary.title.clone(),
+        author: detail.summary.author.as_ref().map(|a| a.login.clone()),
+        comment_count: detail.summary.comment_count,
+        created_at: detail.summary.created_at.clone(),
+        scope: detail.summary.scope.clone(),
+    })
 }
 
 /// The thread's pull requests as the badge and chip read them. The current link, the badge and
@@ -1094,6 +1152,14 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
                 enabled: *enabled,
             })
         }
+        Command::UnlinkIssue { thread_id, link } => Some(wire::Command::ThreadIssueUnlink {
+            command_id: command_id(),
+            thread_id: wire_ids::ThreadId::new(thread_id.as_str()),
+            tracker: link.tracker.clone(),
+            host: link.host.clone(),
+            scope: link.scope.clone(),
+            key: link.key.clone(),
+        }),
         Command::UnlinkPullRequest { thread_id, url } => {
             // The key the server knows the link by is the one its URL names.
             let key = wire::parse_pull_request_url(url)?;
@@ -1160,6 +1226,7 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
         | Command::CreateProject { .. }
         | Command::LaunchThread { .. }
         | Command::LoadAttachment { .. }
+        | Command::LoadIssue { .. }
         | Command::LoadRefs { .. }
         | Command::LoadGitStatus { .. }
         | Command::RunGitAction { .. }
@@ -1497,6 +1564,7 @@ pub fn action_failure_title(command: &Command) -> Option<&'static str> {
         Command::RegenerateThreadTitle { .. } => "Failed to regenerate title",
         Command::SetThreadAutoSettle { .. } => "Failed to update auto-settle",
         Command::UnlinkPullRequest { .. } => "Failed to unlink pull request",
+        Command::UnlinkIssue { .. } => "Failed to unlink issue",
         Command::SetProjectPinned { pinned: true, .. } => "Failed to pin project",
         Command::SetProjectPinned { pinned: false, .. } => "Failed to unpin project",
         Command::UpdateProject { .. } => "Failed to save project settings",

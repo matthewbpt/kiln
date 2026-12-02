@@ -12,6 +12,7 @@ mod draft;
 mod environment_dialog;
 mod files;
 mod git_actions;
+mod issues;
 mod keymap;
 mod manage;
 mod network;
@@ -476,6 +477,10 @@ impl Workspace {
         // Opening a thread answers its toasts.
         if let Some(thread) = self.state.selected().cloned() {
             self.state.close_toasts_of(&thread);
+        }
+        // And reads its linked issues again if the last read is stale.
+        for load in self.state.take_attachment_loads() {
+            self.backend.execute(load);
         }
         if self.state.selected() != self.list_thread.as_ref() {
             self.sync_transcript_list();

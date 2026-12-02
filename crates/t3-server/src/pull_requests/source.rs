@@ -8,6 +8,7 @@ use std::path::Path;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use t3_protocol::issue::{IssueComment, IssueListState, IssueState, IssueSummary};
 use t3_protocol::orchestration::{
     ChecksState, Mergeability, PullRequestActor, PullRequestKey, PullRequestSnapshot,
     PullRequestState, ReviewDecision,
@@ -100,6 +101,60 @@ pub struct NewPullRequest {
     pub draft: bool,
 }
 
+/// An issue named on a host: `scope` is `owner/repo`, `key` the issue number.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IssueTarget {
+    pub host: String,
+    pub scope: String,
+    pub key: String,
+}
+
+impl IssueTarget {
+    /// `host/scope#key` without case, as a cache and a fake name it.
+    pub fn id(&self) -> String {
+        format!(
+            "{}/{}#{}",
+            self.host.to_lowercase(),
+            self.scope.to_lowercase(),
+            self.key
+        )
+    }
+}
+
+/// An issue as the host answered it: the summary a list shows, its body and every comment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IssueRead {
+    pub summary: IssueSummary,
+    pub body: String,
+    /// Oldest first.
+    pub comments: Vec<IssueComment>,
+}
+
+/// What a listing asks of one repository.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IssueQuery {
+    pub state: IssueListState,
+    pub query: Option<String>,
+    pub limit: usize,
+}
+
+/// An issue to file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewIssue {
+    pub title: String,
+    pub body: String,
+    pub labels: Vec<String>,
+    pub assignees: Vec<String>,
+}
+
+/// `IssueCreateResult`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreatedIssue {
+    pub key: String,
+    pub display_key: String,
+    pub url: String,
+}
+
 /// Why the host could not answer.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum SourceError {
@@ -174,4 +229,39 @@ pub trait SourceControl: Debug + Send + Sync + 'static {
     ) -> Result<String, SourceError>;
 
     async fn availability(&self, host: &str) -> Availability;
+
+    /// Reads one issue and its comments. `cwd` is a checkout of the project that serves it.
+    async fn issue(&self, cwd: &Path, target: &IssueTarget) -> Result<IssueRead, SourceError>;
+
+    /// The repository's issues, newest updated first.
+    async fn issues(
+        &self,
+        cwd: &Path,
+        host: &str,
+        scope: &str,
+        query: &IssueQuery,
+    ) -> Result<Vec<IssueSummary>, SourceError>;
+
+    async fn create_issue(
+        &self,
+        cwd: &Path,
+        host: &str,
+        scope: &str,
+        issue: &NewIssue,
+    ) -> Result<CreatedIssue, SourceError>;
+
+    async fn comment_on_issue(
+        &self,
+        cwd: &Path,
+        target: &IssueTarget,
+        body: &str,
+    ) -> Result<(), SourceError>;
+
+    /// Moves the issue to one of [`IssueState::github_states`].
+    async fn set_issue_state(
+        &self,
+        cwd: &Path,
+        target: &IssueTarget,
+        state: &IssueState,
+    ) -> Result<(), SourceError>;
 }
