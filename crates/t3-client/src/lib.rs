@@ -45,6 +45,7 @@ pub mod connection;
 pub mod credentials;
 pub mod environment;
 mod http;
+pub mod import;
 pub mod linked;
 pub mod observable;
 pub mod pairing;

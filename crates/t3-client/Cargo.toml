@@ -15,6 +15,7 @@ url.workspace = true
 rand.workspace = true
 futures.workspace = true
 async-trait.workspace = true
+base64.workspace = true
 serde_urlencoded.workspace = true
 tokio-tungstenite = { workspace = true, features = ["rustls-tls-native-roots"] }
 reqwest = { workspace = true, features = ["rustls"] }

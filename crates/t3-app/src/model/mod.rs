@@ -16,6 +16,7 @@ pub mod diff;
 pub mod draft;
 pub mod files;
 pub mod git_actions;
+pub mod import;
 pub mod issues;
 pub mod linked;
 pub mod links;
@@ -154,6 +155,8 @@ pub enum Update {
         scope: diff::DiffScope,
         result: Result<String, String>,
     },
+    /// The import wizard's backend work (IMP1).
+    Import(import::ImportEvent),
     /// The outcome of a [`Command::AddEnvironment`]: `None` on success.
     AddEnvironmentFinished {
         error: Option<String>,
@@ -290,6 +293,8 @@ pub enum Update {
 /// An intent for the backend, produced by [`AppState`] methods.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
+    /// The import wizard's reads and writes (IMP1).
+    Import(import::ImportRequest),
     SendMessage {
         thread_id: ThreadId,
         /// Client-chosen, like T3's `messageId`, so the echo dedupes.
@@ -1104,6 +1109,8 @@ impl AppState {
                 },
                 result,
             ),
+            // The wizard (in the view) takes these; nothing here changes.
+            Update::Import(_) => {}
             Update::AddEnvironmentFinished { error } => {
                 out.add_environment = Some(error.map_or(Ok(()), Err));
             }
@@ -1869,6 +1876,11 @@ impl AppState {
         items.push(PaletteItem::action(
             A::AddEnvironment,
             "Add environment…",
+            "",
+        ));
+        items.push(PaletteItem::action(
+            A::ImportFromT3,
+            "Import from T3 Code…",
             "",
         ));
         if let Some(thread) = self.selected_thread().filter(|t| !t.archived) {

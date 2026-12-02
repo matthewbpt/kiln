@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub mod fake_provider;
+pub mod import;
 pub mod mcp;
 pub mod oracle;
 pub mod peers;

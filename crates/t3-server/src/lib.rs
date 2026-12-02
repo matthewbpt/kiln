@@ -18,6 +18,7 @@ pub mod effects;
 pub mod environment;
 pub mod git_actions;
 mod http;
+pub mod import;
 pub mod issues;
 mod mcp_api;
 mod mcp_issues;
@@ -251,6 +252,7 @@ impl App {
         methods::register(&mut registry, self.state.clone());
         access::register(&mut registry, self.state.clone());
         orchestration_rpc::register(&mut registry, &self.state.orchestrator);
+        import::register(&mut registry, &self.state.orchestrator);
         thread_search::register(&mut registry, &self.state.orchestrator);
         usage::register(&mut registry, user_home());
         self.peer.register(&mut registry);

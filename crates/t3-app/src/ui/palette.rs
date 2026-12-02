@@ -375,6 +375,7 @@ impl Workspace {
                 PaletteAction::ToggleFiles => self.toggle_files(&ToggleFiles, window, cx),
                 PaletteAction::AddProject => self.open_add_project(None, window, cx),
                 PaletteAction::AddEnvironment => self.open_add_environment(window, cx),
+                PaletteAction::ImportFromT3 => self.open_import_wizard(window, cx),
                 PaletteAction::ArchiveThread => {
                     if let Some(id) = self.state.selected().cloned() {
                         let command = self.state.archive_thread(&id);

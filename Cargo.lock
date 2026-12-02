@@ -7814,6 +7814,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-channel",
+ "async-trait",
  "chrono",
  "gpui-kit",
  "gpui-pre-platform",
@@ -7843,6 +7844,7 @@ name = "t3-client"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "futures",
  "rand 0.9.5",
  "reqwest",

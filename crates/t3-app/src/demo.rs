@@ -979,6 +979,7 @@ impl Backend for DemoBackend {
             | Command::RevokeOtherDevices
             | Command::RefreshLinks
             | Command::LinkEnvironment { .. }
+            | Command::Import(_)
             | Command::UnlinkEnvironment { .. } => {}
             Command::RenameEnvironment {
                 environment_id,

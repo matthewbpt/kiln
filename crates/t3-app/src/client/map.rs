@@ -1462,6 +1462,7 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
         | Command::RevokeOtherDevices
         | Command::RefreshLinks
         | Command::LinkEnvironment { .. }
+        | Command::Import(_)
         | Command::UnlinkEnvironment { .. }
         | Command::OpenLinkedThread { .. }
         | Command::RetryLinkedThread { .. }

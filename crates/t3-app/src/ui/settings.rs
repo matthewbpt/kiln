@@ -69,7 +69,14 @@ impl Workspace {
         let Some(path) = &self.preferences_path else {
             return;
         };
-        let prefs = Preferences {
+        if let Err(error) = self.current_preferences(cx).save(path) {
+            tracing::warn!("saving preferences: {error}");
+        }
+    }
+
+    /// The preferences as they stand.
+    pub(super) fn current_preferences(&self, cx: &App) -> Preferences {
+        Preferences {
             theme: theme::preference(cx),
             sidebar_mode: self.state.list_mode(),
             confirmations: self.state.confirmations(),
@@ -82,9 +89,6 @@ impl Workspace {
                 .iter()
                 .map(|(project, model)| (project.as_str().to_owned(), model.clone()))
                 .collect(),
-        };
-        if let Err(error) = prefs.save(path) {
-            tracing::warn!("saving preferences: {error}");
         }
     }
 
@@ -598,7 +602,7 @@ impl Workspace {
                         .child(section("Environments"))
                         .child(environments)
                         .child(
-                            div().flex().child(
+                            div().flex().gap_2().child(
                                 Button::new("settings-add-environment")
                                     .outline()
                                     .small()
@@ -607,6 +611,17 @@ impl Workspace {
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.settings_open = false;
                                         this.open_add_environment(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("settings-import")
+                                    .outline()
+                                    .small()
+                                    .icon(IconName::ArrowDown)
+                                    .label("Import from T3 Code…")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.settings_open = false;
+                                        this.open_import_wizard(window, cx);
                                     })),
                             ),
                         ),

@@ -847,13 +847,14 @@ fn the_palette_lists_actions_then_threads_newest_first_then_projects() {
     let titles: Vec<_> = items.iter().map(|i| i.title.as_str()).collect();
     // No thread selected: no terminal/diff/archive actions.
     assert_eq!(
-        &titles[..7],
+        &titles[..8],
         [
             "New thread",
             // Two machines are connected: one entry for each, this computer first.
             "Add project on local…",
             "Add project on remote…",
             "Add environment…",
+            "Import from T3 Code…",
             "Show archived threads",
             "Switch theme",
             "Open settings"
