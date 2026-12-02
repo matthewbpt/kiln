@@ -79,6 +79,8 @@ pub(crate) struct ActiveTurn {
     token_usage: Option<TokenUsage>,
     /// The compaction item a `status: compacting` opened, until its boundary.
     compaction: Option<String>,
+    /// A turn Claude started on its own (a wake); its `task-notification` result ends it.
+    wake: bool,
 }
 
 impl ActiveTurn {
@@ -87,7 +89,7 @@ impl ActiveTurn {
         native_thread_id: &str,
         model: Option<String>,
         context_window: Option<u64>,
-        message: &TurnMessage,
+        message: Option<&TurnMessage>,
         out: &mut Events,
     ) -> Self {
         let mut turn = Self {
@@ -106,11 +108,16 @@ impl ActiveTurn {
             message_usage: None,
             token_usage: None,
             compaction: None,
+            wake: false,
         };
         out.push(ProviderEvent::TurnUpdated {
             turn: turn.provider_turn(TurnStatus::Running),
         });
-        turn.user_message(message, InputIntent::TurnStart, out);
+        if let Some(message) = message {
+            turn.user_message(message, InputIntent::TurnStart, out);
+        } else {
+            turn.wake = true;
+        }
         turn
     }
 
@@ -550,6 +557,11 @@ impl ActiveTurn {
     }
 
     fn on_result(&mut self, result: &Value, out: &mut Events) -> Option<TurnTerminal> {
+        // A wake's result in a user turn (one replayed into it, or one Claude ran before the
+        // queued prompt) is not that turn's end: the prompt's own result follows.
+        if result["origin"]["kind"] == "task-notification" && !self.wake {
+            return None;
+        }
         let aborted = matches!(
             result["terminal_reason"].as_str(),
             Some("aborted_streaming" | "aborted_tools")

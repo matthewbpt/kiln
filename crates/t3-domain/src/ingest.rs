@@ -75,6 +75,11 @@ pub enum ProviderInput {
         request_id: CommandId,
         message: String,
     },
+    /// The background work the thread's provider session still runs past its turns, in full
+    /// (the active provider thread's `pendingBackgroundTasks`). Not tied to a run.
+    BackgroundTasks {
+        tasks: Vec<t3_protocol::orchestration::PendingBackgroundTask>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -149,6 +154,7 @@ pub fn ingest(
             request_id,
             message,
         } => rollback_failed(&mut ctx, request_id, message)?,
+        ProviderInput::BackgroundTasks { tasks } => background_tasks(&mut ctx, tasks),
     }
     Ok(ctx.finish())
 }
@@ -798,6 +804,35 @@ fn turn_cursor(ctx: &mut Ctx, run_id: &RunId, cursor: &ProviderRef) -> Result<()
         );
     }
     Ok(())
+}
+
+fn background_tasks(ctx: &mut Ctx, tasks: &[t3_protocol::orchestration::PendingBackgroundTask]) {
+    let thread = &ctx.projection.thread;
+    let Some(mut provider_thread) = ctx
+        .projection
+        .provider_threads
+        .iter()
+        .find(|p| Some(&p.id) == thread.active_provider_thread_id.as_ref())
+        .or_else(|| ctx.projection.provider_threads.last())
+        .cloned()
+    else {
+        return;
+    };
+    if provider_thread.pending_background_tasks.as_deref() == Some(tasks) {
+        return;
+    }
+    provider_thread.pending_background_tasks = Some(tasks.to_vec());
+    provider_thread.updated_at = ctx.now;
+    let meta = Meta {
+        run_id: None,
+        node_id: None,
+        driver: Some(provider_thread.driver.clone()),
+        provider_instance_id: Some(provider_thread.provider_instance_id.clone()),
+    };
+    ctx.emit(
+        meta,
+        EventBody::ProviderThreadUpdated(Box::new(provider_thread)),
+    );
 }
 
 fn baseline_captured(ctx: &mut Ctx, checkpoint: &Checkpoint) {

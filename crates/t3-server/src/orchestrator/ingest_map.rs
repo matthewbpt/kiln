@@ -194,7 +194,33 @@ impl EventMapper {
                     },
                 }]
             }
-            ProviderEvent::SteerUpdated { .. } | ProviderEvent::UsageLimitsUpdated { .. } => vec![],
+            ProviderEvent::BackgroundTasksUpdated { tasks } => {
+                let tasks = tasks
+                    .iter()
+                    .filter_map(|task| {
+                        let mut value = serde_json::to_value(task).ok()?;
+                        let object = value.as_object_mut()?;
+                        object.remove("toolUseId");
+                        // `awaited` is written only when true.
+                        if !task.awaited {
+                            object.remove("awaited");
+                        }
+                        if let Some(id) = &task.tool_use_id {
+                            object.insert("nativeItemId".into(), json!(id));
+                            object.insert(
+                                "itemId".into(),
+                                json!(turn_item_from_provider_item(&self.driver, id)),
+                            );
+                        }
+                        serde_json::from_value(value).ok()
+                    })
+                    .collect();
+                vec![ProviderInput::BackgroundTasks { tasks }]
+            }
+            // The session pump starts the wake's run itself.
+            ProviderEvent::WakeRequested { .. }
+            | ProviderEvent::SteerUpdated { .. }
+            | ProviderEvent::UsageLimitsUpdated { .. } => vec![],
         }
     }
 
