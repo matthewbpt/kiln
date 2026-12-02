@@ -80,7 +80,11 @@ fn json_col<T: serde::de::DeserializeOwned>(row: &Row<'_>, index: usize, what: &
     serde_json::from_str(&text).map_err(|e| corrupt(what, e))
 }
 
-fn quoted_col<T: serde::de::DeserializeOwned>(row: &Row<'_>, index: usize, what: &str) -> Result<T> {
+fn quoted_col<T: serde::de::DeserializeOwned>(
+    row: &Row<'_>,
+    index: usize,
+    what: &str,
+) -> Result<T> {
     let text: String = row.get(index)?;
     serde_json::from_value(serde_json::Value::String(text)).map_err(|e| corrupt(what, e))
 }
@@ -112,8 +116,10 @@ fn decode(row: &Row<'_>) -> Result<StoredScheduledTask> {
         interaction_mode: quoted_col(row, 11, "interaction mode")?,
         created_by: quoted_col(row, 12, "creator")?,
         creation_source: quoted_col(row, 13, "creation source")?,
-        created_at: time_col(row, 14, "created_at")?.ok_or_else(|| corrupt("created_at", "null"))?,
-        updated_at: time_col(row, 15, "updated_at")?.ok_or_else(|| corrupt("updated_at", "null"))?,
+        created_at: time_col(row, 14, "created_at")?
+            .ok_or_else(|| corrupt("created_at", "null"))?,
+        updated_at: time_col(row, 15, "updated_at")?
+            .ok_or_else(|| corrupt("updated_at", "null"))?,
         next_run_at: time_col(row, 16, "next_run_at")?,
         last_run_at: time_col(row, 17, "last_run_at")?,
         last_run_status: RunStatus::parse(&status).ok_or_else(|| corrupt("run status", &status))?,
@@ -283,15 +289,21 @@ impl Store {
 
     pub fn delete_scheduled_task(&self, id: &ScheduledTaskId) -> Result<bool> {
         self.write(|conn| {
-            Ok(conn.execute("DELETE FROM scheduled_tasks WHERE task_id = ?1", [id.as_str()])? > 0)
+            Ok(conn.execute(
+                "DELETE FROM scheduled_tasks WHERE task_id = ?1",
+                [id.as_str()],
+            )? > 0)
         })
     }
 
     /// Deletes the tasks that still target `thread`; returns their ids.
-    pub fn delete_scheduled_tasks_for_thread(&self, thread: &ThreadId) -> Result<Vec<ScheduledTaskId>> {
+    pub fn delete_scheduled_tasks_for_thread(
+        &self,
+        thread: &ThreadId,
+    ) -> Result<Vec<ScheduledTaskId>> {
         self.write(|conn| {
-            let mut statement = conn
-                .prepare("DELETE FROM scheduled_tasks WHERE thread_id = ?1 RETURNING task_id")?;
+            let mut statement =
+                conn.prepare("DELETE FROM scheduled_tasks WHERE thread_id = ?1 RETURNING task_id")?;
             let ids = statement
                 .query_map([thread.as_str()], |row| row.get::<_, String>(0))?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -351,7 +363,11 @@ impl Store {
     }
 
     /// `markRunning`: `Ok(false)` when the task is gone.
-    pub fn mark_scheduled_task_running(&self, id: &ScheduledTaskId, started_at: Timestamp) -> Result<bool> {
+    pub fn mark_scheduled_task_running(
+        &self,
+        id: &ScheduledTaskId,
+        started_at: Timestamp,
+    ) -> Result<bool> {
         self.write(|conn| {
             Ok(conn.execute(
                 "UPDATE scheduled_tasks SET updated_at = ?2, last_run_at = ?2,
@@ -450,7 +466,11 @@ impl Store {
     }
 
     /// A first run binds the thread it made (`bindThread`): only a task that still has none.
-    pub fn bind_scheduled_task_thread(&self, task: &ScheduledTask, thread: &ThreadId) -> Result<bool> {
+    pub fn bind_scheduled_task_thread(
+        &self,
+        task: &ScheduledTask,
+        thread: &ThreadId,
+    ) -> Result<bool> {
         self.write(|conn| {
             Ok(conn.execute(
                 "UPDATE scheduled_tasks SET thread_id = ?2
@@ -467,7 +487,11 @@ impl Store {
     }
 
     /// A one-time task whose run completed at or after its time is spent (`recordRunOutcome`).
-    pub fn delete_spent_once_task(&self, id: &ScheduledTaskId, started_at: Timestamp) -> Result<bool> {
+    pub fn delete_spent_once_task(
+        &self,
+        id: &ScheduledTaskId,
+        started_at: Timestamp,
+    ) -> Result<bool> {
         self.write(|conn| {
             Ok(conn.execute(
                 "DELETE FROM scheduled_tasks

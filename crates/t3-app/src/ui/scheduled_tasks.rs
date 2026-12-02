@@ -14,8 +14,8 @@ use gpui_kit::*;
 use super::Workspace;
 use crate::model::scheduled::status_line;
 use crate::model::{
-    Command, EnvironmentId, LastRun, ProjectId, ScheduleKind, ScheduledTask, TaskAction,
-    TaskDraft, ThreadMode, WorkspaceKind, scheduled,
+    Command, EnvironmentId, LastRun, ProjectId, ScheduleKind, ScheduledTask, TaskAction, TaskDraft,
+    ThreadMode, WorkspaceKind, scheduled,
 };
 use crate::theme::ActiveTokens as _;
 
@@ -72,14 +72,24 @@ fn field(
         .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(label))
         .child(body)
         .when_some(hint, |d, hint| {
-            d.child(div().text_xs().text_color(tokens.muted_foreground).child(hint))
+            d.child(
+                div()
+                    .text_xs()
+                    .text_color(tokens.muted_foreground)
+                    .child(hint),
+            )
         })
 }
 
 impl Workspace {
     /// Opens the page, with the New task form when `form` (the screenshot example:
     /// `--scheduled [form]`).
-    pub fn scheduled_for_screenshot(&mut self, form: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn scheduled_for_screenshot(
+        &mut self,
+        form: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.open_scheduled_tasks(window, cx);
         if form && let Some(environment) = self.state.add_project_target() {
             let mut draft = TaskDraft::new(environment, Utc::now());
@@ -151,11 +161,11 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if draft.model.is_none() {
-            draft.model = self
-                .state
-                .default_model()
-                .cloned()
-                .or_else(|| self.state.catalog_for(&draft.environment_id).default_selection());
+            draft.model = self.state.default_model().cloned().or_else(|| {
+                self.state
+                    .catalog_for(&draft.environment_id)
+                    .default_selection()
+            });
         }
         if draft.project_id.is_none() {
             draft.project_id = self
@@ -164,12 +174,13 @@ impl Workspace {
                 .first()
                 .map(|p| p.id.clone());
         }
-        let text = |window: &mut Window, cx: &mut Context<Self>, value: &str, hint: &'static str| {
-            let input = cx.new(|cx| InputState::new(window, cx).placeholder(hint));
-            let value = value.to_owned();
-            input.update(cx, |input, cx| input.set_value(value, window, cx));
-            input
-        };
+        let text =
+            |window: &mut Window, cx: &mut Context<Self>, value: &str, hint: &'static str| {
+                let input = cx.new(|cx| InputState::new(window, cx).placeholder(hint));
+                let value = value.to_owned();
+                input.update(cx, |input, cx| input.set_value(value, window, cx));
+                input
+            };
         let title = text(window, cx, &draft.title, "e.g. Check for Sentry issues");
         let interval = text(window, cx, &draft.interval_minutes, "15");
         let time = text(window, cx, &draft.time_of_day, "09:00");
@@ -189,7 +200,13 @@ impl Workspace {
                 input,
                 window,
                 |this, _, event: &InputEvent, window, cx| {
-                    if matches!(event, InputEvent::PressEnter { secondary: false, .. }) {
+                    if matches!(
+                        event,
+                        InputEvent::PressEnter {
+                            secondary: false,
+                            ..
+                        }
+                    ) {
                         this.submit_task_form(window, cx);
                     }
                 },
@@ -214,7 +231,12 @@ impl Workspace {
         cx.notify();
     }
 
-    fn new_task(&mut self, environment: EnvironmentId, window: &mut Window, cx: &mut Context<Self>) {
+    fn new_task(
+        &mut self,
+        environment: EnvironmentId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.open_task_form(TaskDraft::new(environment, Utc::now()), window, cx);
     }
 
@@ -245,8 +267,10 @@ impl Workspace {
                 form.error = None;
                 form.busy = true;
                 let environment_id = form.draft.environment_id.clone();
-                self.backend
-                    .execute(Command::SaveScheduledTask { environment_id, input });
+                self.backend.execute(Command::SaveScheduledTask {
+                    environment_id,
+                    input,
+                });
             }
         }
         cx.notify();
@@ -313,8 +337,16 @@ impl Workspace {
         let tokens = *cx.tokens();
         let now = Utc::now();
         let notice = self.scheduled.as_ref().and_then(|ui| ui.notice.clone());
-        let confirming = self.scheduled.as_ref().and_then(|ui| ui.confirming_delete.clone());
-        let environments: Vec<_> = self.state.connected_environments().into_iter().cloned().collect();
+        let confirming = self
+            .scheduled
+            .as_ref()
+            .and_then(|ui| ui.confirming_delete.clone());
+        let environments: Vec<_> = self
+            .state
+            .connected_environments()
+            .into_iter()
+            .cloned()
+            .collect();
         let new_target = environments.first().map(|e| e.id.clone());
         let many = environments.len() > 1;
 
@@ -508,7 +540,12 @@ impl Workspace {
                     .flex_1()
                     .min_w_0()
                     .gap_0p5()
-                    .child(div().truncate().font_weight(FontWeight::MEDIUM).child(task.title.clone()))
+                    .child(
+                        div()
+                            .truncate()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(task.title.clone()),
+                    )
                     .child(
                         div()
                             .text_xs()
@@ -633,8 +670,9 @@ impl Workspace {
                                                     environment_id: env.clone(),
                                                     id: id.clone(),
                                                 };
-                                                let _ = run_entity
-                                                    .update(cx, |this, cx| this.act_on_task(command, cx));
+                                                let _ = run_entity.update(cx, |this, cx| {
+                                                    this.act_on_task(command, cx)
+                                                });
                                             },
                                         ));
                                     }
@@ -684,7 +722,12 @@ impl Workspace {
         let project_label = draft
             .project_id
             .as_ref()
-            .and_then(|id| projects.iter().find(|(p, _)| p == id).map(|(_, n)| n.clone()))
+            .and_then(|id| {
+                projects
+                    .iter()
+                    .find(|(p, _)| p == id)
+                    .map(|(_, n)| n.clone())
+            })
             .unwrap_or_else(|| "Select a project".into());
         let catalog = self.state.catalog_for(&environment).clone();
         let model_label = draft.model.as_ref().map_or_else(
@@ -692,11 +735,19 @@ impl Workspace {
             |m| format!("{} · {}", catalog.provider_label(m), catalog.model_label(m)),
         );
         let groups = catalog.picker(draft.model.as_ref());
-        let form = self.scheduled.as_ref().and_then(|ui| ui.form.as_ref()).expect("open");
+        let form = self
+            .scheduled
+            .as_ref()
+            .and_then(|ui| ui.form.as_ref())
+            .expect("open");
 
         let choice = |id: &'static str, label: &str, picked: bool| {
             let button = Button::new(id).small().label(label.to_owned());
-            if picked { button.primary() } else { button.outline() }
+            if picked {
+                button.primary()
+            } else {
+                button.outline()
+            }
         };
 
         // Destination, project, model, workspace pickers are menus; the schedule kind and the
@@ -715,7 +766,9 @@ impl Workspace {
                             move |_, _, cx| {
                                 let id = id.clone();
                                 let _ = entity.update(cx, |this, cx| {
-                                    if let Some(form) = this.scheduled.as_mut().and_then(|u| u.form.as_mut()) {
+                                    if let Some(form) =
+                                        this.scheduled.as_mut().and_then(|u| u.form.as_mut())
+                                    {
                                         form.draft.project_id = Some(id);
                                     }
                                     cx.notify();
@@ -739,7 +792,8 @@ impl Workspace {
                     for group in &groups {
                         menu = menu.label(group.label.clone());
                         for model in &group.models {
-                            let (instance_id, slug) = (group.instance_id.clone(), model.slug.clone());
+                            let (instance_id, slug) =
+                                (group.instance_id.clone(), model.slug.clone());
                             let (entity, catalog) = (entity.clone(), catalog.clone());
                             menu = menu.item(
                                 PopupMenuItem::new(model.name.clone())
@@ -748,8 +802,10 @@ impl Workspace {
                                     .on_click(move |_, _, cx| {
                                         let selection = catalog.select_model(&instance_id, &slug);
                                         let _ = entity.update(cx, |this, cx| {
-                                            if let Some(form) =
-                                                this.scheduled.as_mut().and_then(|u| u.form.as_mut())
+                                            if let Some(form) = this
+                                                .scheduled
+                                                .as_mut()
+                                                .and_then(|u| u.form.as_mut())
                                             {
                                                 form.draft.model = selection;
                                             }
@@ -775,7 +831,9 @@ impl Workspace {
                         menu = menu.item(PopupMenuItem::new(mode.label()).on_click(
                             move |_, _, cx| {
                                 let _ = entity.update(cx, |this, cx| {
-                                    if let Some(form) = this.scheduled.as_mut().and_then(|u| u.form.as_mut()) {
+                                    if let Some(form) =
+                                        this.scheduled.as_mut().and_then(|u| u.form.as_mut())
+                                    {
                                         form.draft.thread_mode = mode;
                                     }
                                     cx.notify();
@@ -794,12 +852,18 @@ impl Workspace {
                 .label(draft.workspace.label())
                 .dropdown_caret(true)
                 .dropdown_menu(move |mut menu, _, _| {
-                    for kind in [WorkspaceKind::Root, WorkspaceKind::Worktree, WorkspaceKind::Existing] {
+                    for kind in [
+                        WorkspaceKind::Root,
+                        WorkspaceKind::Worktree,
+                        WorkspaceKind::Existing,
+                    ] {
                         let entity = entity.clone();
                         menu = menu.item(PopupMenuItem::new(kind.label()).on_click(
                             move |_, _, cx| {
                                 let _ = entity.update(cx, |this, cx| {
-                                    if let Some(form) = this.scheduled.as_mut().and_then(|u| u.form.as_mut()) {
+                                    if let Some(form) =
+                                        this.scheduled.as_mut().and_then(|u| u.form.as_mut())
+                                    {
                                         form.draft.workspace = kind;
                                     }
                                     cx.notify();
@@ -811,24 +875,33 @@ impl Workspace {
                 })
         };
 
-        let schedule_kind = div().flex().gap_1().children(ScheduleKind::ALL.into_iter().map(|kind| {
-            let id = match kind {
-                ScheduleKind::Fixed => "task-kind-fixed",
-                ScheduleKind::Interval => "task-kind-interval",
-                ScheduleKind::Once => "task-kind-once",
-            };
-            choice(id, kind.label(), draft.kind == kind).on_click(cx.listener(move |this, _, _, cx| {
-                if let Some(form) = this.scheduled.as_mut().and_then(|u| u.form.as_mut()) {
-                    form.draft.kind = kind;
-                }
-                cx.notify();
-            }))
-        }));
+        let schedule_kind = div()
+            .flex()
+            .gap_1()
+            .children(ScheduleKind::ALL.into_iter().map(|kind| {
+                let id = match kind {
+                    ScheduleKind::Fixed => "task-kind-fixed",
+                    ScheduleKind::Interval => "task-kind-interval",
+                    ScheduleKind::Once => "task-kind-once",
+                };
+                choice(id, kind.label(), draft.kind == kind).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        if let Some(form) = this.scheduled.as_mut().and_then(|u| u.form.as_mut()) {
+                            form.draft.kind = kind;
+                        }
+                        cx.notify();
+                    },
+                ))
+            }));
         let weekdays = div().flex().gap_1().children((0..7usize).map(|day| {
             let button = Button::new(SharedString::from(format!("task-day-{day}")))
                 .small()
                 .label(&scheduled::weekday_short(day as u8)[..2]);
-            let button = if draft.weekdays[day] { button.primary() } else { button.outline() };
+            let button = if draft.weekdays[day] {
+                button.primary()
+            } else {
+                button.outline()
+            };
             button.on_click(cx.listener(move |this, _, _, cx| {
                 if let Some(form) = this.scheduled.as_mut().and_then(|u| u.form.as_mut()) {
                     form.draft.toggle_weekday(day);
@@ -842,7 +915,12 @@ impl Workspace {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child(field(&tokens, "Time", Some("24-hour, in the server's time zone."), Input::new(&form.time)))
+                .child(field(
+                    &tokens,
+                    "Time",
+                    Some("24-hour, in the server's time zone."),
+                    Input::new(&form.time),
+                ))
                 .child(field(&tokens, "Days to run", None, weekdays)),
             ScheduleKind::Interval => div().child(field(
                 &tokens,
@@ -879,16 +957,41 @@ impl Workspace {
                 ))
             })
             .child(field(&tokens, "Name", None, Input::new(&form.title)))
-            .child(field(&tokens, "Project", None, div().flex().child(project_menu)))
-            .child(field(&tokens, "Workspace", None, div().flex().child(workspace_menu)))
+            .child(field(
+                &tokens,
+                "Project",
+                None,
+                div().flex().child(project_menu),
+            ))
+            .child(field(
+                &tokens,
+                "Workspace",
+                None,
+                div().flex().child(workspace_menu),
+            ))
             .when(draft.workspace == WorkspaceKind::Worktree, |d| {
-                d.child(field(&tokens, "Base branch", None, Input::new(&form.base_ref)))
+                d.child(field(
+                    &tokens,
+                    "Base branch",
+                    None,
+                    Input::new(&form.base_ref),
+                ))
             })
             .when(draft.workspace == WorkspaceKind::Existing, |d| {
-                d.child(field(&tokens, "Checkout path", None, Input::new(&form.checkout)))
+                d.child(field(
+                    &tokens,
+                    "Checkout path",
+                    None,
+                    Input::new(&form.checkout),
+                ))
             })
             .child(field(&tokens, "Prompt", None, Textarea::new(&form.prompt)))
-            .child(field(&tokens, "Model", None, div().flex().child(model_menu)))
+            .child(field(
+                &tokens,
+                "Model",
+                None,
+                div().flex().child(model_menu),
+            ))
             .child(field(
                 &tokens,
                 "Destination",
@@ -937,9 +1040,11 @@ impl Workspace {
                                 "Create task"
                             })
                             .disabled(busy)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.submit_task_form(window, cx)
-                            })),
+                            .on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.submit_task_form(window, cx)
+                                }),
+                            ),
                     ),
             )
             .into_any_element()

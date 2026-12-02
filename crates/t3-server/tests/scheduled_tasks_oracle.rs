@@ -28,7 +28,10 @@ async fn capture_scheduled_task_frames() {
     let oracle = Oracle::start(cli).await;
     let mut rpc = oracle.rpc().await;
     let dir = tempfile::tempdir().unwrap();
-    let root = std::fs::canonicalize(dir.path()).unwrap().display().to_string();
+    let root = std::fs::canonicalize(dir.path())
+        .unwrap()
+        .display()
+        .to_string();
     let show = |label: &str, value: &Value| println!("{label}: {value}");
 
     rpc.ok(
@@ -43,61 +46,223 @@ async fn capture_scheduled_task_frames() {
 
     show(
         "upsert-interval",
-        &json!(rpc.call("scheduledTasks.upsert", task("t-interval", json!({"type": "interval", "everyMs": 900000}))).await),
+        &json!(
+            rpc.call(
+                "scheduledTasks.upsert",
+                task("t-interval", json!({"type": "interval", "everyMs": 900000}))
+            )
+            .await
+        ),
     );
     show("subscribe-after-interval", &rpc.next(stream).await);
     show(
         "upsert-fixed",
-        &json!(rpc.call("scheduledTasks.upsert", task("t-fixed", json!({"type": "fixed_time", "timeOfDay": "9:05", "weekdays": [1, 3]}))).await),
+        &json!(
+            rpc.call(
+                "scheduledTasks.upsert",
+                task(
+                    "t-fixed",
+                    json!({"type": "fixed_time", "timeOfDay": "9:05", "weekdays": [1, 3]})
+                )
+            )
+            .await
+        ),
     );
     show(
         "upsert-once",
-        &json!(rpc.call("scheduledTasks.upsert", task("t-once", json!({"type": "once", "runAt": "2099-01-01T12:00:00+01:00"}))).await),
+        &json!(
+            rpc.call(
+                "scheduledTasks.upsert",
+                task(
+                    "t-once",
+                    json!({"type": "once", "runAt": "2099-01-01T12:00:00+01:00"})
+                )
+            )
+            .await
+        ),
     );
     show(
         "upsert-once-past",
-        &json!(rpc.call("scheduledTasks.upsert", task("t-past", json!({"type": "once", "runAt": "2001-01-01T12:00:00Z"}))).await),
+        &json!(
+            rpc.call(
+                "scheduledTasks.upsert",
+                task(
+                    "t-past",
+                    json!({"type": "once", "runAt": "2001-01-01T12:00:00Z"})
+                )
+            )
+            .await
+        ),
     );
     show(
         "upsert-interval-too-short",
-        &json!(rpc.call("scheduledTasks.upsert", task("t-short", json!({"type": "interval", "everyMs": 1000}))).await),
+        &json!(
+            rpc.call(
+                "scheduledTasks.upsert",
+                task("t-short", json!({"type": "interval", "everyMs": 1000}))
+            )
+            .await
+        ),
     );
     show(
         "upsert-webhook",
-        &json!(rpc.call("scheduledTasks.upsert", task("t-hook", json!({"type": "webhook"}))).await),
+        &json!(
+            rpc.call(
+                "scheduledTasks.upsert",
+                task("t-hook", json!({"type": "webhook"}))
+            )
+            .await
+        ),
     );
-    let mut continuing = task("t-continue", json!({"type": "interval", "everyMs": 3600000}));
+    let mut continuing = task(
+        "t-continue",
+        json!({"type": "interval", "everyMs": 3600000}),
+    );
     continuing["threadMode"] = json!("fresh_session");
-    show("upsert-fresh-session", &json!(rpc.call("scheduledTasks.upsert", continuing).await));
+    show(
+        "upsert-fresh-session",
+        &json!(rpc.call("scheduledTasks.upsert", continuing).await),
+    );
     let mut by_command = task("ignored", json!({"type": "interval", "everyMs": 3600000}));
     by_command.as_object_mut().unwrap().remove("id");
     by_command["commandId"] = json!("cmd-1");
-    show("upsert-by-command-id", &json!(rpc.call("scheduledTasks.upsert", by_command).await));
-    let mut missing_project = task("t-noproject", json!({"type": "interval", "everyMs": 3600000}));
+    show(
+        "upsert-by-command-id",
+        &json!(rpc.call("scheduledTasks.upsert", by_command).await),
+    );
+    let mut missing_project = task(
+        "t-noproject",
+        json!({"type": "interval", "everyMs": 3600000}),
+    );
     missing_project["projectId"] = json!("nope");
-    show("upsert-unknown-project", &json!(rpc.call("scheduledTasks.upsert", missing_project).await));
-    let mut worktree = task("t-worktree", json!({"type": "interval", "everyMs": 3600000}));
+    show(
+        "upsert-unknown-project",
+        &json!(rpc.call("scheduledTasks.upsert", missing_project).await),
+    );
+    let mut worktree = task(
+        "t-worktree",
+        json!({"type": "interval", "everyMs": 3600000}),
+    );
     worktree["workspaceStrategy"] = json!({"type": "worktree", "baseRef": "main"});
-    show("upsert-worktree-on-non-git", &json!(rpc.call("scheduledTasks.upsert", worktree).await));
+    show(
+        "upsert-worktree-on-non-git",
+        &json!(rpc.call("scheduledTasks.upsert", worktree).await),
+    );
 
     // The project does not exist, so the run fails at launch, before any model is asked.
-    show("run-now-unknown-project", &json!(rpc.call("scheduledTasks.runNow", json!({"id": "t-noproject"})).await));
-    show("run-now-again", &json!(rpc.call("scheduledTasks.runNow", json!({"id": "t-noproject"})).await));
-    show("pause", &json!(rpc.call("scheduledTasks.setEnabled", json!({"id": "t-interval", "enabled": false})).await));
-    show("resume", &json!(rpc.call("scheduledTasks.setEnabled", json!({"id": "t-interval", "enabled": true})).await));
-    show("set-enabled-unknown", &json!(rpc.call("scheduledTasks.setEnabled", json!({"id": "nope", "enabled": true})).await));
-    show("rotate", &json!(rpc.call("scheduledTasks.rotateWebhookToken", json!({"id": "t-hook"})).await));
-    show("rotate-not-webhook", &json!(rpc.call("scheduledTasks.rotateWebhookToken", json!({"id": "t-interval"})).await));
-    show("run-now-webhook", &json!(rpc.call("scheduledTasks.runNow", json!({"id": "t-hook"})).await));
-    show("run-now-unknown", &json!(rpc.call("scheduledTasks.runNow", json!({"id": "nope"})).await));
-    show("deliveries", &json!(rpc.call("scheduledTasks.listWebhookDeliveries", json!({"id": "t-hook", "acceptAnyOutcome": true})).await));
-    show("delivery-unknown", &json!(rpc.call("scheduledTasks.getWebhookDelivery", json!({"id": "t-hook", "deliveryId": "x"})).await));
+    show(
+        "run-now-unknown-project",
+        &json!(
+            rpc.call("scheduledTasks.runNow", json!({"id": "t-noproject"}))
+                .await
+        ),
+    );
+    show(
+        "run-now-again",
+        &json!(
+            rpc.call("scheduledTasks.runNow", json!({"id": "t-noproject"}))
+                .await
+        ),
+    );
+    show(
+        "pause",
+        &json!(
+            rpc.call(
+                "scheduledTasks.setEnabled",
+                json!({"id": "t-interval", "enabled": false})
+            )
+            .await
+        ),
+    );
+    show(
+        "resume",
+        &json!(
+            rpc.call(
+                "scheduledTasks.setEnabled",
+                json!({"id": "t-interval", "enabled": true})
+            )
+            .await
+        ),
+    );
+    show(
+        "set-enabled-unknown",
+        &json!(
+            rpc.call(
+                "scheduledTasks.setEnabled",
+                json!({"id": "nope", "enabled": true})
+            )
+            .await
+        ),
+    );
+    show(
+        "rotate",
+        &json!(
+            rpc.call("scheduledTasks.rotateWebhookToken", json!({"id": "t-hook"}))
+                .await
+        ),
+    );
+    show(
+        "rotate-not-webhook",
+        &json!(
+            rpc.call(
+                "scheduledTasks.rotateWebhookToken",
+                json!({"id": "t-interval"})
+            )
+            .await
+        ),
+    );
+    show(
+        "run-now-webhook",
+        &json!(
+            rpc.call("scheduledTasks.runNow", json!({"id": "t-hook"}))
+                .await
+        ),
+    );
+    show(
+        "run-now-unknown",
+        &json!(
+            rpc.call("scheduledTasks.runNow", json!({"id": "nope"}))
+                .await
+        ),
+    );
+    show(
+        "deliveries",
+        &json!(
+            rpc.call(
+                "scheduledTasks.listWebhookDeliveries",
+                json!({"id": "t-hook", "acceptAnyOutcome": true})
+            )
+            .await
+        ),
+    );
+    show(
+        "delivery-unknown",
+        &json!(
+            rpc.call(
+                "scheduledTasks.getWebhookDelivery",
+                json!({"id": "t-hook", "deliveryId": "x"})
+            )
+            .await
+        ),
+    );
 
     let final_list = {
         let again = rpc.subscribe("scheduledTasks.subscribe", json!({})).await;
         rpc.next(again).await
     };
     show("subscribe-final", &final_list);
-    show("delete", &json!(rpc.call("scheduledTasks.delete", json!({"id": "t-interval"})).await));
-    show("delete-unknown", &json!(rpc.call("scheduledTasks.delete", json!({"id": "nope"})).await));
+    show(
+        "delete",
+        &json!(
+            rpc.call("scheduledTasks.delete", json!({"id": "t-interval"}))
+                .await
+        ),
+    );
+    show(
+        "delete-unknown",
+        &json!(
+            rpc.call("scheduledTasks.delete", json!({"id": "nope"}))
+                .await
+        ),
+    );
 }

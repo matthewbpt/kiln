@@ -16,9 +16,16 @@ use super::{EnvironmentId, ModelSelection, OptionValue, ProjectId, ThreadId};
 /// create them.
 #[derive(Clone, Debug, PartialEq)]
 pub enum TaskSchedule {
-    Interval { every_ms: u64 },
-    FixedTime { time_of_day: String, weekdays: Vec<u8> },
-    Once { run_at: DateTime<Utc> },
+    Interval {
+        every_ms: u64,
+    },
+    FixedTime {
+        time_of_day: String,
+        weekdays: Vec<u8>,
+    },
+    Once {
+        run_at: DateTime<Utc>,
+    },
     Webhook,
 }
 
@@ -379,7 +386,10 @@ impl TaskDraft {
 
     /// The form opened on an existing task (`taskToDraft`).
     pub fn edit(environment_id: EnvironmentId, task: &ScheduledTask) -> Self {
-        let mut draft = TaskDraft::new(environment_id.clone(), task.next_run_at.unwrap_or_else(Utc::now));
+        let mut draft = TaskDraft::new(
+            environment_id.clone(),
+            task.next_run_at.unwrap_or_else(Utc::now),
+        );
         draft.editing = Some((environment_id, task.id.clone()));
         draft.title = task.title.clone();
         draft.prompt = task.prompt.clone();
@@ -410,10 +420,15 @@ impl TaskDraft {
                 draft.kind = ScheduleKind::Interval;
                 draft.interval_minutes = format!("{}", (*every_ms as f64 / 60_000.0).max(1.0));
                 if draft.interval_minutes.ends_with(".0") {
-                    draft.interval_minutes.truncate(draft.interval_minutes.len() - 2);
+                    draft
+                        .interval_minutes
+                        .truncate(draft.interval_minutes.len() - 2);
                 }
             }
-            TaskSchedule::FixedTime { time_of_day, weekdays } => {
+            TaskSchedule::FixedTime {
+                time_of_day,
+                weekdays,
+            } => {
                 draft.kind = ScheduleKind::Fixed;
                 // A time field shows nothing for an unpadded hour such as 9:05.
                 draft.time_of_day = match parse_time(time_of_day) {
@@ -430,7 +445,10 @@ impl TaskDraft {
             }
             TaskSchedule::Once { run_at } => {
                 draft.kind = ScheduleKind::Once;
-                draft.once_at = run_at.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string();
+                draft.once_at = run_at
+                    .with_timezone(&Local)
+                    .format("%Y-%m-%d %H:%M")
+                    .to_string();
             }
             TaskSchedule::Webhook => draft.webhook = true,
         }
@@ -484,7 +502,11 @@ impl TaskDraft {
         self.to_upsert_in(now, &Local)
     }
 
-    pub fn to_upsert_in<Tz: TimeZone>(&self, now: DateTime<Utc>, zone: &Tz) -> Result<Value, String> {
+    pub fn to_upsert_in<Tz: TimeZone>(
+        &self,
+        now: DateTime<Utc>,
+        zone: &Tz,
+    ) -> Result<Value, String> {
         let (title, prompt) = (self.title.trim(), self.prompt.trim());
         let (Some(project), Some(model)) = (&self.project_id, self.model_wire()) else {
             return Err("Add a title, prompt, project, and model.".into());
@@ -512,7 +534,8 @@ impl TaskDraft {
                 let Some((hour, minute)) = parse_time(self.time_of_day.trim()) else {
                     return Err("Pick a time.".into());
                 };
-                let every_day = self.weekdays.iter().all(|d| *d) || self.weekdays.iter().all(|d| !*d);
+                let every_day =
+                    self.weekdays.iter().all(|d| *d) || self.weekdays.iter().all(|d| !*d);
                 let time = format!("{hour:02}:{minute:02}");
                 if every_day {
                     json!({"type": "fixed_time", "timeOfDay": time})
@@ -590,7 +613,9 @@ mod tests {
     use chrono::FixedOffset;
 
     fn at(text: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(text).unwrap().with_timezone(&Utc)
+        DateTime::parse_from_rfc3339(text)
+            .unwrap()
+            .with_timezone(&Utc)
     }
 
     fn task(schedule: TaskSchedule) -> ScheduledTask {
@@ -620,12 +645,27 @@ mod tests {
     #[test]
     fn schedules_read_as_t3_words_them() {
         let label = |s: TaskSchedule| schedule_label(&s, Some("Europe/Berlin"));
-        assert_eq!(label(TaskSchedule::Interval { every_ms: 900_000 }), "Every 15 min");
-        assert_eq!(label(TaskSchedule::Interval { every_ms: 30_000 }), "Every 30 sec");
-        let fixed = |days: Vec<u8>| TaskSchedule::FixedTime { time_of_day: "9:05".into(), weekdays: days };
+        assert_eq!(
+            label(TaskSchedule::Interval { every_ms: 900_000 }),
+            "Every 15 min"
+        );
+        assert_eq!(
+            label(TaskSchedule::Interval { every_ms: 30_000 }),
+            "Every 30 sec"
+        );
+        let fixed = |days: Vec<u8>| TaskSchedule::FixedTime {
+            time_of_day: "9:05".into(),
+            weekdays: days,
+        };
         assert_eq!(label(fixed(vec![])), "Daily at 09:05 Europe/Berlin");
-        assert_eq!(label(fixed(vec![0, 1, 2, 3, 4, 5, 6])), "Daily at 09:05 Europe/Berlin");
-        assert_eq!(label(fixed(vec![5, 4, 3, 2, 1])), "Weekdays at 09:05 Europe/Berlin");
+        assert_eq!(
+            label(fixed(vec![0, 1, 2, 3, 4, 5, 6])),
+            "Daily at 09:05 Europe/Berlin"
+        );
+        assert_eq!(
+            label(fixed(vec![5, 4, 3, 2, 1])),
+            "Weekdays at 09:05 Europe/Berlin"
+        );
         assert_eq!(label(fixed(vec![3, 1])), "Mon, Wed at 09:05 Europe/Berlin");
         assert_eq!(label(TaskSchedule::Webhook), "On webhook");
         assert_eq!(schedule_label(&fixed(vec![]), None), "Daily at 09:05");
@@ -634,11 +674,17 @@ mod tests {
     #[test]
     fn relative_times_use_the_largest_unit_that_fits() {
         let now = at("2030-01-01T10:00:00Z");
-        assert_eq!(relative_label(at("2030-01-01T10:00:59Z"), now), "in under a minute");
+        assert_eq!(
+            relative_label(at("2030-01-01T10:00:59Z"), now),
+            "in under a minute"
+        );
         assert_eq!(relative_label(at("2030-01-01T10:05:30Z"), now), "in 5m");
         assert_eq!(relative_label(at("2030-01-01T13:30:00Z"), now), "in 3h");
         assert_eq!(relative_label(at("2030-01-04T10:00:00Z"), now), "in 3d");
-        assert_eq!(relative_label(at("2029-12-31T10:00:00Z"), now), "in under a minute");
+        assert_eq!(
+            relative_label(at("2029-12-31T10:00:00Z"), now),
+            "in under a minute"
+        );
     }
 
     #[test]
@@ -653,7 +699,10 @@ mod tests {
         t.next_run_at = None;
         assert_eq!(status_line(&t, None, now), "Every 15 min · Not scheduled");
         t.blocked_by_policy = Some("Webhook tasks are turned off.".into());
-        assert_eq!(status_line(&t, None, now), "Every 15 min · Webhook tasks are turned off.");
+        assert_eq!(
+            status_line(&t, None, now),
+            "Every 15 min · Webhook tasks are turned off."
+        );
         let hook = task(TaskSchedule::Webhook);
         assert_eq!(status_line(&hook, None, now), "On webhook · Listening");
     }
@@ -663,7 +712,10 @@ mod tests {
         draft.title = " Check inbox ".into();
         draft.prompt = "Look.".into();
         draft.project_id = Some(ProjectId::new("project-1"));
-        draft.model = Some(ModelSelection::new(super::super::ProviderKind::ClaudeAgent, "haiku"));
+        draft.model = Some(ModelSelection::new(
+            super::super::ProviderKind::ClaudeAgent,
+            "haiku",
+        ));
         draft.kind = kind;
         draft
     }
@@ -673,7 +725,10 @@ mod tests {
         let now = at("2030-01-01T10:00:00Z");
         let mut draft = filled(ScheduleKind::Fixed);
         draft.title = "  ".into();
-        assert_eq!(draft.to_upsert(now), Err("Add a title, prompt, project, and model.".into()));
+        assert_eq!(
+            draft.to_upsert(now),
+            Err("Add a title, prompt, project, and model.".into())
+        );
         let mut draft = filled(ScheduleKind::Fixed);
         draft.model = None;
         assert!(draft.to_upsert(now).is_err());
@@ -683,11 +738,17 @@ mod tests {
     fn a_daily_task_leaves_weekdays_out_and_a_weekly_one_lists_them() {
         let now = at("2030-01-01T10:00:00Z");
         let input = filled(ScheduleKind::Fixed).to_upsert(now).unwrap();
-        assert_eq!(input["schedule"], json!({"type": "fixed_time", "timeOfDay": "09:00"}));
+        assert_eq!(
+            input["schedule"],
+            json!({"type": "fixed_time", "timeOfDay": "09:00"})
+        );
         assert_eq!(input["title"], "Check inbox");
         assert_eq!(input["threadMode"], "new_thread");
         assert_eq!(input["runtimeMode"], "full-access");
-        assert_eq!(input["modelSelection"], json!({"instanceId": "claudeAgent", "model": "haiku"}));
+        assert_eq!(
+            input["modelSelection"],
+            json!({"instanceId": "claudeAgent", "model": "haiku"})
+        );
         assert!(input.get("id").is_none());
 
         let mut weekly = filled(ScheduleKind::Fixed);
@@ -737,7 +798,12 @@ mod tests {
             Err("The run time has passed. Pick a time in the future.".into())
         );
         draft.once_at = "tomorrow".into();
-        assert!(draft.to_upsert_in(now, &plus_two).unwrap_err().starts_with("Pick a date and time"));
+        assert!(
+            draft
+                .to_upsert_in(now, &plus_two)
+                .unwrap_err()
+                .starts_with("Pick a date and time")
+        );
     }
 
     #[test]
@@ -745,14 +811,20 @@ mod tests {
         let now = at("2030-01-01T10:00:00Z");
         let mut draft = filled(ScheduleKind::Fixed);
         draft.workspace = WorkspaceKind::Worktree;
-        assert_eq!(draft.to_upsert(now), Err("Enter the branch the worktree starts from.".into()));
+        assert_eq!(
+            draft.to_upsert(now),
+            Err("Enter the branch the worktree starts from.".into())
+        );
         draft.base_ref = "main".into();
         assert_eq!(
             draft.to_upsert(now).unwrap()["workspaceStrategy"],
             json!({"type": "worktree", "baseRef": "main"})
         );
         draft.workspace = WorkspaceKind::Existing;
-        assert_eq!(draft.to_upsert(now), Err("Enter the path of the checkout to run in.".into()));
+        assert_eq!(
+            draft.to_upsert(now),
+            Err("Enter the path of the checkout to run in.".into())
+        );
         draft.checkout_path = "/work/tree".into();
         assert_eq!(
             draft.to_upsert(now).unwrap()["workspaceStrategy"],
@@ -778,22 +850,37 @@ mod tests {
         assert_eq!(input["interactionMode"], "plan");
 
         // Another model replaces the stored selection; a new thread each run drops the thread.
-        draft.model = Some(ModelSelection::new(super::super::ProviderKind::ClaudeAgent, "opus"));
+        draft.model = Some(ModelSelection::new(
+            super::super::ProviderKind::ClaudeAgent,
+            "opus",
+        ));
         draft.thread_mode = ThreadMode::NewThread;
         let input = draft.to_upsert(now).unwrap();
-        assert_eq!(input["modelSelection"], json!({"instanceId": "claudeAgent", "model": "opus"}));
+        assert_eq!(
+            input["modelSelection"],
+            json!({"instanceId": "claudeAgent", "model": "opus"})
+        );
         assert!(input.get("threadId").is_none());
     }
 
     #[test]
     fn editing_shows_an_unpadded_time_padded_and_a_stored_week_as_toggles() {
-        let stored = task(TaskSchedule::FixedTime { time_of_day: "9:05".into(), weekdays: vec![1, 3] });
+        let stored = task(TaskSchedule::FixedTime {
+            time_of_day: "9:05".into(),
+            weekdays: vec![1, 3],
+        });
         let draft = TaskDraft::edit(EnvironmentId::new("env"), &stored);
         assert_eq!(draft.time_of_day, "09:05");
-        assert_eq!(draft.weekdays, [false, true, false, true, false, false, false]);
+        assert_eq!(
+            draft.weekdays,
+            [false, true, false, true, false, false, false]
+        );
         let every_day = TaskDraft::edit(
             EnvironmentId::new("env"),
-            &task(TaskSchedule::FixedTime { time_of_day: "09:00".into(), weekdays: vec![] }),
+            &task(TaskSchedule::FixedTime {
+                time_of_day: "09:00".into(),
+                weekdays: vec![],
+            }),
         );
         assert_eq!(every_day.weekdays, [true; 7]);
     }

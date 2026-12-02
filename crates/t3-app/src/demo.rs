@@ -41,7 +41,10 @@ struct DemoInner {
 /// The tasks a demo machine starts with: one of each kind of trigger and each way a run ends.
 fn demo_scheduled_tasks(now: chrono::DateTime<Utc>) -> Vec<crate::model::ScheduledTask> {
     use crate::model::{LastRun, ScheduledTask, TaskSchedule, TaskWorkspace, ThreadMode};
-    let model = crate::model::ModelSelection::new(crate::model::ProviderKind::ClaudeAgent, "claude-sonnet-5-5");
+    let model = crate::model::ModelSelection::new(
+        crate::model::ProviderKind::ClaudeAgent,
+        "claude-sonnet-5-5",
+    );
     let wire = serde_json::json!({"instanceId": "claudeAgent", "model": "claude-sonnet-5-5"});
     let base = |id: &str, title: &str, prompt: &str, schedule: TaskSchedule| ScheduledTask {
         id: format!("scheduled-task:{id}"),
@@ -68,7 +71,10 @@ fn demo_scheduled_tasks(now: chrono::DateTime<Utc>) -> Vec<crate::model::Schedul
         "morning",
         "Morning triage",
         "Summarise the issues opened overnight and flag anything urgent.",
-        TaskSchedule::FixedTime { time_of_day: "09:00".into(), weekdays: vec![1, 2, 3, 4, 5] },
+        TaskSchedule::FixedTime {
+            time_of_day: "09:00".into(),
+            weekdays: vec![1, 2, 3, 4, 5],
+        },
     );
     morning.next_run_at = Some(now + chrono::Duration::hours(14));
     morning.last_run = LastRun::Succeeded;
@@ -78,7 +84,9 @@ fn demo_scheduled_tasks(now: chrono::DateTime<Utc>) -> Vec<crate::model::Schedul
         "deps",
         "Check dependency updates",
         "Look for outdated crates and open a PR for any safe upgrade.",
-        TaskSchedule::Interval { every_ms: 6 * 3_600_000 },
+        TaskSchedule::Interval {
+            every_ms: 6 * 3_600_000,
+        },
     );
     deps.thread_mode = ThreadMode::Continue;
     deps.thread_id = Some(ThreadId::new("t-sidebar"));
@@ -91,14 +99,19 @@ fn demo_scheduled_tasks(now: chrono::DateTime<Utc>) -> Vec<crate::model::Schedul
         "release",
         "Release checklist",
         "Run the release checklist and report what is left.",
-        TaskSchedule::Once { run_at: now + chrono::Duration::days(3) },
+        TaskSchedule::Once {
+            run_at: now + chrono::Duration::days(3),
+        },
     );
     release.next_run_at = Some(now + chrono::Duration::days(3));
     let mut backups = base(
         "backups",
         "Weekly backup audit",
         "Verify last week's backups restored cleanly.",
-        TaskSchedule::FixedTime { time_of_day: "07:30".into(), weekdays: vec![0] },
+        TaskSchedule::FixedTime {
+            time_of_day: "07:30".into(),
+            weekdays: vec![0],
+        },
     );
     backups.enabled = false;
     let mut hook = base(
@@ -188,10 +201,17 @@ impl DemoInner {
                     .ok_or("Expected an ISO date and time with an offset.")?,
             },
             _ => TaskSchedule::FixedTime {
-                time_of_day: input["schedule"]["timeOfDay"].as_str().unwrap_or("09:00").into(),
+                time_of_day: input["schedule"]["timeOfDay"]
+                    .as_str()
+                    .unwrap_or("09:00")
+                    .into(),
                 weekdays: input["schedule"]["weekdays"]
                     .as_array()
-                    .map(|days| days.iter().filter_map(|d| d.as_u64().map(|d| d as u8)).collect())
+                    .map(|days| {
+                        days.iter()
+                            .filter_map(|d| d.as_u64().map(|d| d as u8))
+                            .collect()
+                    })
                     .unwrap_or_default(),
             },
         };
@@ -232,7 +252,11 @@ impl DemoInner {
             run_count: 0,
             blocked_by_policy: None,
         };
-        match self.scheduled.iter_mut().find(|t| Some(&t.id) == existing.as_ref()) {
+        match self
+            .scheduled
+            .iter_mut()
+            .find(|t| Some(&t.id) == existing.as_ref())
+        {
             Some(slot) => {
                 let (last_run, last_at, count) = (slot.last_run, slot.last_run_at, slot.run_count);
                 *slot = crate::model::ScheduledTask {

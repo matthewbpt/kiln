@@ -28,8 +28,8 @@ use tokio::task::JoinHandle;
 use crate::backend::{Backend, TerminalRequest};
 use crate::model::{
     Catalog, Command, Environment, EnvironmentId, EnvironmentKind, ItemId, ItemKind, LaunchTarget,
-    LinkAccess, Project, ProjectId, Snapshot, Task, TaskAction, ThreadCheckpoints, ThreadId, ThreadShell,
-    TranscriptItem, Update,
+    LinkAccess, Project, ProjectId, Snapshot, Task, TaskAction, ThreadCheckpoints, ThreadId,
+    ThreadShell, TranscriptItem, Update,
 };
 use crate::terminal::remote::{RemoteCommand, RemoteLink};
 
@@ -1524,7 +1524,12 @@ impl Backend for ClientBackend {
             Command::SaveScheduledTask {
                 environment_id,
                 input,
-            } => self.scheduled_call(environment_id, TaskAction::Save, "scheduledTasks.upsert", input),
+            } => self.scheduled_call(
+                environment_id,
+                TaskAction::Save,
+                "scheduledTasks.upsert",
+                input,
+            ),
             Command::SetScheduledTaskEnabled {
                 environment_id,
                 id,

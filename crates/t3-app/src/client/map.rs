@@ -2060,11 +2060,15 @@ pub fn search_hits(
 // ---- scheduled tasks -----------------------------------------------------------------------
 
 /// A scheduled task as the page shows it.
-pub fn scheduled_task(task: &t3_protocol::scheduled_task::ScheduledTask) -> crate::model::ScheduledTask {
+pub fn scheduled_task(
+    task: &t3_protocol::scheduled_task::ScheduledTask,
+) -> crate::model::ScheduledTask {
     use crate::model::{LastRun, TaskSchedule, TaskWorkspace, ThreadMode};
     use t3_protocol::scheduled_task as st;
     let schedule = match &task.schedule {
-        st::Schedule::Interval { every_ms } => TaskSchedule::Interval { every_ms: *every_ms },
+        st::Schedule::Interval { every_ms } => TaskSchedule::Interval {
+            every_ms: *every_ms,
+        },
         st::Schedule::FixedTime {
             time_of_day,
             weekdays,
@@ -2083,9 +2087,11 @@ pub fn scheduled_task(task: &t3_protocol::scheduled_task::ScheduledTask) -> crat
         wire::WorkspaceStrategy::Worktree { base_ref, .. } => TaskWorkspace::Worktree {
             base_ref: base_ref.clone(),
         },
-        wire::WorkspaceStrategy::ExistingWorktree { worktree_path, .. } => TaskWorkspace::Existing {
-            path: worktree_path.clone(),
-        },
+        wire::WorkspaceStrategy::ExistingWorktree { worktree_path, .. } => {
+            TaskWorkspace::Existing {
+                path: worktree_path.clone(),
+            }
+        }
         wire::WorkspaceStrategy::Root { .. } => TaskWorkspace::Root,
     };
     let text = |value: Value| value.as_str().unwrap_or_default().to_owned();

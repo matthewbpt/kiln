@@ -71,11 +71,11 @@ pub use projects::AddProject;
 pub use pull_requests::{
     BadgeKind, PullRequestBadge, PullRequestRef, PullRequestState, ThreadPullRequests,
 };
+pub use queue::{EditingQueued, FollowUp, QueuedMessage, SendMode, ThreadQueue};
 pub use scheduled::{
     EnvironmentTasks, LastRun, ScheduleKind, ScheduledTask, ScheduledTasks, TaskAction, TaskDraft,
     TaskSchedule, TaskWorkspace, ThreadMode, WorkspaceKind,
 };
-pub use queue::{EditingQueued, FollowUp, QueuedMessage, SendMode, ThreadQueue};
 pub use sidebar::{GroupKey, SidebarGroup, SidebarList, SidebarRow, SidebarShelf};
 pub use tasks::{RemoteTask, Task, TaskStatus};
 pub use transcript::{Transcript, TranscriptChange};
@@ -1141,7 +1141,11 @@ impl AppState {
             .iter()
             .filter(|p| &p.environment_id == environment && !p.archived)
             .collect();
-        projects.sort_by(|a, b| b.pinned.cmp(&a.pinned).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+        projects.sort_by(|a, b| {
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
         projects
     }
 

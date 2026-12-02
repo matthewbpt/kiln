@@ -8,7 +8,11 @@ use t3_protocol::time::Timestamp;
 use t3_store::{RunCompletion, SaveScheduledTask, Store, WebhookWrite};
 
 fn at(text: &str) -> Timestamp {
-    Timestamp::new(DateTime::parse_from_rfc3339(text).unwrap().with_timezone(&Utc))
+    Timestamp::new(
+        DateTime::parse_from_rfc3339(text)
+            .unwrap()
+            .with_timezone(&Utc),
+    )
 }
 
 fn task(id: &str, created: &str) -> ScheduledTask {
@@ -56,10 +60,16 @@ fn a_saved_task_reads_back_as_the_wire_task() {
 fn tasks_list_newest_created_first() {
     let (_dir, store) = store();
     store
-        .save_scheduled_task(&save(task("scheduled-task:old", "2030-01-01T10:00:00.000Z")))
+        .save_scheduled_task(&save(task(
+            "scheduled-task:old",
+            "2030-01-01T10:00:00.000Z",
+        )))
         .unwrap();
     store
-        .save_scheduled_task(&save(task("scheduled-task:new", "2030-01-02T10:00:00.000Z")))
+        .save_scheduled_task(&save(task(
+            "scheduled-task:new",
+            "2030-01-02T10:00:00.000Z",
+        )))
         .unwrap();
     let ids: Vec<_> = store
         .scheduled_tasks()
@@ -147,10 +157,22 @@ fn a_completion_stamps_only_the_run_that_started_it() {
         status: RunStatus::Failed,
         error: Some("boom".into()),
     };
-    assert!(!store.complete_scheduled_task_run(&completion("2030-01-01T09:00:00.000Z")).unwrap());
-    assert!(store.complete_scheduled_task_run(&completion("2030-01-01T10:15:00.000Z")).unwrap());
+    assert!(
+        !store
+            .complete_scheduled_task_run(&completion("2030-01-01T09:00:00.000Z"))
+            .unwrap()
+    );
+    assert!(
+        store
+            .complete_scheduled_task_run(&completion("2030-01-01T10:15:00.000Z"))
+            .unwrap()
+    );
     // Already complete: a second completion finds nothing running.
-    assert!(!store.complete_scheduled_task_run(&completion("2030-01-01T10:15:00.000Z")).unwrap());
+    assert!(
+        !store
+            .complete_scheduled_task_run(&completion("2030-01-01T10:15:00.000Z"))
+            .unwrap()
+    );
 }
 
 #[test]
@@ -171,7 +193,9 @@ fn due_tasks_are_enabled_unfinished_and_soonest_first() {
     store
         .mark_scheduled_task_running(&late.id, at("2030-01-01T10:20:00.000Z"))
         .unwrap();
-    let due = store.due_scheduled_tasks(at("2030-01-01T12:00:00.000Z")).unwrap();
+    let due = store
+        .due_scheduled_tasks(at("2030-01-01T12:00:00.000Z"))
+        .unwrap();
     let ids: Vec<_> = due.iter().map(|t| t.task.id.to_string()).collect();
     assert_eq!(ids, ["scheduled-task:soon"]);
 }
@@ -180,11 +204,15 @@ fn due_tasks_are_enabled_unfinished_and_soonest_first() {
 fn a_spent_one_time_task_is_deleted_only_after_a_completed_run_at_or_after_its_time() {
     let (_dir, store) = store();
     let mut once = task("scheduled-task:once", "2030-01-01T10:00:00.000Z");
-    once.schedule = Schedule::Once { run_at: "2030-01-01T12:00:00.000Z".into() };
+    once.schedule = Schedule::Once {
+        run_at: "2030-01-01T12:00:00.000Z".into(),
+    };
     once.next_run_at = Some(at("2030-01-01T12:00:00.000Z"));
     store.save_scheduled_task(&save(once.clone())).unwrap();
     let ran = |at_text: &str| {
-        store.mark_scheduled_task_running(&once.id, at(at_text)).unwrap();
+        store
+            .mark_scheduled_task_running(&once.id, at(at_text))
+            .unwrap();
         store
             .complete_scheduled_task_run(&RunCompletion {
                 id: once.id.clone(),
@@ -198,9 +226,17 @@ fn a_spent_one_time_task_is_deleted_only_after_a_completed_run_at_or_after_its_t
     };
     // A manual run before its time does not use it up.
     ran("2030-01-01T11:00:00.000Z");
-    assert!(!store.delete_spent_once_task(&once.id, at("2030-01-01T11:00:00.000Z")).unwrap());
+    assert!(
+        !store
+            .delete_spent_once_task(&once.id, at("2030-01-01T11:00:00.000Z"))
+            .unwrap()
+    );
     ran("2030-01-01T12:00:00.000Z");
-    assert!(store.delete_spent_once_task(&once.id, at("2030-01-01T12:00:00.000Z")).unwrap());
+    assert!(
+        store
+            .delete_spent_once_task(&once.id, at("2030-01-01T12:00:00.000Z"))
+            .unwrap()
+    );
     assert!(store.scheduled_task(&once.id).unwrap().is_none());
 }
 
@@ -214,14 +250,23 @@ fn deleting_a_thread_takes_its_tasks_and_moving_it_follows() {
     store.save_scheduled_task(&save(bound.clone())).unwrap();
     store.save_scheduled_task(&save(other.clone())).unwrap();
     assert_eq!(
-        store.move_scheduled_tasks(&[ThreadId::new("thread-1")], &ProjectId::new("project-2")).unwrap(),
+        store
+            .move_scheduled_tasks(&[ThreadId::new("thread-1")], &ProjectId::new("project-2"))
+            .unwrap(),
         1
     );
     assert_eq!(
-        store.scheduled_task(&bound.id).unwrap().unwrap().task.project_id,
+        store
+            .scheduled_task(&bound.id)
+            .unwrap()
+            .unwrap()
+            .task
+            .project_id,
         ProjectId::new("project-2")
     );
-    let removed = store.delete_scheduled_tasks_for_thread(&ThreadId::new("thread-1")).unwrap();
+    let removed = store
+        .delete_scheduled_tasks_for_thread(&ThreadId::new("thread-1"))
+        .unwrap();
     assert_eq!(removed, vec![ScheduledTaskId::new("scheduled-task:bound")]);
     assert!(store.scheduled_task(&other.id).unwrap().is_some());
 }

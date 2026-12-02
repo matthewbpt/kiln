@@ -29,7 +29,9 @@ pub fn next_run_at<Tz: TimeZone>(schedule: &Schedule, from: DateTime<Tz>) -> Opt
     match schedule {
         Schedule::Webhook { .. } => None,
         Schedule::Once { run_at } => {
-            let at = DateTime::parse_from_rfc3339(run_at).ok()?.with_timezone(&Utc);
+            let at = DateTime::parse_from_rfc3339(run_at)
+                .ok()?
+                .with_timezone(&Utc);
             (at > from.with_timezone(&Utc)).then_some(at)
         }
         // Intervals advance elapsed time, including across daylight-saving changes.
@@ -106,7 +108,11 @@ pub fn is_same_schedule(a: &Schedule, b: &Schedule) -> bool {
 }
 
 /// `isMissedFixedTimeRun`.
-pub fn is_missed_fixed_time_run(schedule: &Schedule, due_at: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+pub fn is_missed_fixed_time_run(
+    schedule: &Schedule,
+    due_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> bool {
     matches!(schedule, Schedule::FixedTime { .. }) && now - due_at > MISSED_FIXED_TIME_GRACE
 }
 
@@ -116,7 +122,9 @@ mod tests {
     use chrono::FixedOffset;
 
     fn at(text: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(text).unwrap().with_timezone(&Utc)
+        DateTime::parse_from_rfc3339(text)
+            .unwrap()
+            .with_timezone(&Utc)
     }
 
     fn fixed(time: &str, weekdays: Option<Vec<u8>>) -> Schedule {
@@ -196,12 +204,18 @@ mod tests {
 
     #[test]
     fn an_unparseable_time_never_runs() {
-        assert_eq!(next_run_at(&fixed("25:00", None), at("2030-01-01T00:00:00Z")), None);
+        assert_eq!(
+            next_run_at(&fixed("25:00", None), at("2030-01-01T00:00:00Z")),
+            None
+        );
     }
 
     #[test]
     fn same_schedule_ignores_padding_order_and_spelling_of_every_day() {
-        assert!(is_same_schedule(&fixed("9:05", None), &fixed("09:05", None)));
+        assert!(is_same_schedule(
+            &fixed("9:05", None),
+            &fixed("09:05", None)
+        ));
         assert!(is_same_schedule(
             &fixed("09:05", Some(vec![5, 1])),
             &fixed("09:05", Some(vec![1, 5, 5]))
@@ -210,14 +224,21 @@ mod tests {
             &fixed("09:05", None),
             &fixed("09:05", Some((0..7).collect()))
         ));
-        assert!(!is_same_schedule(&fixed("09:05", None), &fixed("09:06", None)));
+        assert!(!is_same_schedule(
+            &fixed("09:05", None),
+            &fixed("09:06", None)
+        ));
         assert!(!is_same_schedule(
             &Schedule::Interval { every_ms: 60_000 },
             &Schedule::Interval { every_ms: 120_000 }
         ));
         assert!(is_same_schedule(
-            &Schedule::Once { run_at: "2030-01-01T12:00:00Z".into() },
-            &Schedule::Once { run_at: "2030-01-01T14:00:00+02:00".into() }
+            &Schedule::Once {
+                run_at: "2030-01-01T12:00:00Z".into()
+            },
+            &Schedule::Once {
+                run_at: "2030-01-01T14:00:00+02:00".into()
+            }
         ));
     }
 
@@ -225,8 +246,16 @@ mod tests {
     fn only_fixed_time_runs_are_missed_after_ten_minutes() {
         let due = at("2030-01-01T09:00:00Z");
         let schedule = fixed("09:00", None);
-        assert!(!is_missed_fixed_time_run(&schedule, due, at("2030-01-01T09:10:00Z")));
-        assert!(is_missed_fixed_time_run(&schedule, due, at("2030-01-01T09:10:01Z")));
+        assert!(!is_missed_fixed_time_run(
+            &schedule,
+            due,
+            at("2030-01-01T09:10:00Z")
+        ));
+        assert!(is_missed_fixed_time_run(
+            &schedule,
+            due,
+            at("2030-01-01T09:10:01Z")
+        ));
         // An interval catches up however late it is.
         assert!(!is_missed_fixed_time_run(
             &Schedule::Interval { every_ms: 60_000 },

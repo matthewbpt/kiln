@@ -46,8 +46,7 @@ pub const WEBHOOK_ROUTE_PREFIX: &str = "/api/hooks";
 const TICK: Duration = Duration::from_secs(5);
 /// How long a dispatched run is followed for its outcome (`RUN_OUTCOME_WAIT_MS`).
 const RUN_OUTCOME_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
-const HELD_OCCURRENCE_ERROR: &str =
-    "A previous occurrence is held in the thread queue. Resume or remove it to run this task again.";
+const HELD_OCCURRENCE_ERROR: &str = "A previous occurrence is held in the thread queue. Resume or remove it to run this task again.";
 const MISSED_ERROR: &str =
     "Missed a scheduled run because the server was not running at that time.";
 
@@ -230,7 +229,10 @@ impl ScheduledTaskService {
             && let Some(token) = stored.webhook_token
         {
             task.webhook = Some(WebhookEndpoint {
-                path: format!("{WEBHOOK_ROUTE_PREFIX}/{}/{token}", encode_part(task.id.as_str())),
+                path: format!(
+                    "{WEBHOOK_ROUTE_PREFIX}/{}/{token}",
+                    encode_part(task.id.as_str())
+                ),
                 url: None,
                 has_secret: stored.webhook_secret.is_some(),
             });
@@ -257,8 +259,10 @@ impl ScheduledTaskService {
 
     async fn find(&self, id: &ScheduledTaskId) -> Result<Option<StoredScheduledTask>, Failure> {
         let key = id.clone();
-        self.store(Some(id), "load the schedule task", move |s| s.scheduled_task(&key))
-            .await
+        self.store(Some(id), "load the schedule task", move |s| {
+            s.scheduled_task(&key)
+        })
+        .await
     }
 
     async fn load(&self, id: &ScheduledTaskId) -> Result<ScheduledTask, Failure> {
@@ -287,19 +291,22 @@ impl ScheduledTaskService {
         let service = self.clone();
         // Subscribe before reading, so a change between the two is not lost.
         let receiver = self.inner.changes.subscribe();
-        futures::stream::unfold((service, receiver, true), |(service, mut receiver, first)| async move {
-            if !first {
-                loop {
-                    match receiver.recv().await {
-                        // Lagging only means several changes: one fresh read covers them.
-                        Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => break,
-                        Err(broadcast::error::RecvError::Closed) => return None,
-                    }
+        futures::stream::unfold(
+            (service, receiver, true),
+            |(service, mut receiver, first)| async move {
+                // Lagging only means several changes: one fresh read covers them.
+                if !first
+                    && matches!(
+                        receiver.recv().await,
+                        Err(broadcast::error::RecvError::Closed)
+                    )
+                {
+                    return None;
                 }
-            }
-            let listed = service.list().await;
-            Some((listed, (service, receiver, false)))
-        })
+                let listed = service.list().await;
+                Some((listed, (service, receiver, false)))
+            },
+        )
     }
 
     // --- writes ------------------------------------------------------------------------------
@@ -344,7 +351,8 @@ impl ScheduledTaskService {
         if let Some(thread) = &thread_id
             && existing_task.and_then(|task| task.thread_id.as_ref()) != Some(thread)
         {
-            self.require_destination_thread(thread, &input.project_id, &id).await?;
+            self.require_destination_thread(thread, &input.project_id, &id)
+                .await?;
         }
 
         let schedule = self.stored_schedule(&input, existing_task, &id)?;
@@ -352,13 +360,14 @@ impl ScheduledTaskService {
 
         // A folder that is not a Git repository, Scratch included, cannot hold a worktree.
         // The project is not checked: a task may outlive it, and its runs then fail.
-        let workspace_strategy = if matches!(input.workspace_strategy, WorkspaceStrategy::Worktree { .. })
-            && self.holds_no_worktree(&input.project_id).await
-        {
-            WorkspaceStrategy::Root { branch: None }
-        } else {
-            input.workspace_strategy.clone()
-        };
+        let workspace_strategy =
+            if matches!(input.workspace_strategy, WorkspaceStrategy::Worktree { .. })
+                && self.holds_no_worktree(&input.project_id).await
+            {
+                WorkspaceStrategy::Root { branch: None }
+            } else {
+                input.workspace_strategy.clone()
+            };
 
         let schedule_unchanged = existing_task.is_some_and(|task| {
             task.enabled == input.enabled && is_same_schedule(&task.schedule, &schedule)
@@ -416,7 +425,9 @@ impl ScheduledTaskService {
             webhook,
         };
         let saved = self
-            .store(Some(&id), "save schedule task", move |s| s.save_scheduled_task(&save))
+            .store(Some(&id), "save schedule task", move |s| {
+                s.save_scheduled_task(&save)
+            })
             .await?;
         if !saved {
             return Err(fail("Schedule task not found.", Some(&id)));
@@ -439,7 +450,9 @@ impl ScheduledTaskService {
                 if *every_ms < MIN_INTERVAL_MS {
                     return Err(fail("An interval must be at least 60000 ms.", Some(id)));
                 }
-                Schedule::Interval { every_ms: *every_ms }
+                Schedule::Interval {
+                    every_ms: *every_ms,
+                }
             }
             UpsertSchedule::FixedTime {
                 time_of_day,
@@ -448,8 +461,14 @@ impl ScheduledTaskService {
                 if t3_protocol::scheduled_task::parse_time_of_day(time_of_day).is_none() {
                     return Err(fail("Time of day must be HH:MM.", Some(id)));
                 }
-                if weekdays.as_ref().is_some_and(|days| days.iter().any(|day| *day > 6)) {
-                    return Err(fail("Weekdays run from 0 (Sunday) to 6 (Saturday).", Some(id)));
+                if weekdays
+                    .as_ref()
+                    .is_some_and(|days| days.iter().any(|day| *day > 6))
+                {
+                    return Err(fail(
+                        "Weekdays run from 0 (Sunday) to 6 (Saturday).",
+                        Some(id),
+                    ));
                 }
                 Schedule::FixedTime {
                     time_of_day: time_of_day.clone(),
@@ -470,9 +489,9 @@ impl ScheduledTaskService {
                 filters,
             } => {
                 let stored = match existing.map(|task| &task.schedule) {
-                    Some(Schedule::Webhook { dedupe, filters, .. }) => {
-                        Some((dedupe.clone(), filters.clone()))
-                    }
+                    Some(Schedule::Webhook {
+                        dedupe, filters, ..
+                    }) => Some((dedupe.clone(), filters.clone())),
                     _ => None,
                 };
                 Schedule::Webhook {
@@ -516,7 +535,10 @@ impl ScheduledTaskService {
             Some(_) => provided.clone().or(stored_secret),
         };
         if signature.is_some() && secret.is_none() {
-            return Err(fail("A webhook signature check needs a signing secret.", Some(id)));
+            return Err(fail(
+                "A webhook signature check needs a signing secret.",
+                Some(id),
+            ));
         }
         Ok(WebhookWrite {
             token: Some(token),
@@ -547,7 +569,9 @@ impl ScheduledTaskService {
     ) -> Result<(), Failure> {
         let key = thread.clone();
         let shell = self
-            .store(Some(task), "read the destination thread", move |s| s.thread_shell(&key))
+            .store(Some(task), "read the destination thread", move |s| {
+                s.thread_shell(&key)
+            })
             .await?;
         let Some(shell) = shell else {
             return Err(fail("That thread no longer exists.", Some(task)));
@@ -559,7 +583,10 @@ impl ScheduledTaskService {
             ));
         }
         if &shell.project_id != project {
-            return Err(fail("That thread belongs to a different project.", Some(task)));
+            return Err(fail(
+                "That thread belongs to a different project.",
+                Some(task),
+            ));
         }
         Ok(())
     }
@@ -591,8 +618,10 @@ impl ScheduledTaskService {
 
     pub async fn delete(&self, id: &ScheduledTaskId) -> Result<DeleteResult, Failure> {
         let key = id.clone();
-        self.store(Some(id), "delete schedule task", move |s| s.delete_scheduled_task(&key))
-            .await?;
+        self.store(Some(id), "delete schedule task", move |s| {
+            s.delete_scheduled_task(&key)
+        })
+        .await?;
         self.notify();
         Ok(DeleteResult { id: id.clone() })
     }
@@ -628,7 +657,10 @@ impl ScheduledTaskService {
         Ok(())
     }
 
-    pub async fn rotate_webhook_token(&self, id: &ScheduledTaskId) -> Result<MutationResult, Failure> {
+    pub async fn rotate_webhook_token(
+        &self,
+        id: &ScheduledTaskId,
+    ) -> Result<MutationResult, Failure> {
         let task = self.load(id).await?;
         if !matches!(task.schedule, Schedule::Webhook { .. }) {
             return Err(fail("Only webhook tasks have a URL token.", Some(id)));
@@ -688,11 +720,14 @@ impl ScheduledTaskService {
         };
         let started_at = self.now();
         let mut marked = false;
-        let result = self.run_reserved(&task, trigger, started_at, &mut marked).await;
+        let result = self
+            .run_reserved(&task, trigger, started_at, &mut marked)
+            .await;
         if let Err(error) = &result
             && marked
         {
-            self.release_stuck_run(&task, started_at, &error.message).await;
+            self.release_stuck_run(&task, started_at, &error.message)
+                .await;
         }
         result
     }
@@ -710,7 +745,11 @@ impl ScheduledTaskService {
             dispatch_failed: false,
         };
         // Re-read stale poll snapshots so deleted, paused or postponed tasks cannot fire.
-        let Some(active) = self.find(&snapshot.id).await?.map(|stored| self.present(stored)) else {
+        let Some(active) = self
+            .find(&snapshot.id)
+            .await?
+            .map(|stored| self.present(stored))
+        else {
             return match trigger {
                 Trigger::Scheduled => Ok(skipped(snapshot.clone())),
                 Trigger::Manual => Err(fail("Schedule task not found.", Some(&snapshot.id))),
@@ -739,9 +778,11 @@ impl ScheduledTaskService {
         let started = ts(started_at);
         let key = active.id.clone();
         if !self
-            .store(Some(&key.clone()), "mark schedule task as running", move |s| {
-                s.mark_scheduled_task_running(&key, started)
-            })
+            .store(
+                Some(&key.clone()),
+                "mark schedule task as running",
+                move |s| s.mark_scheduled_task_running(&key, started),
+            )
             .await?
         {
             return Err(fail("Schedule task not found.", Some(&active.id)));
@@ -757,9 +798,7 @@ impl ScheduledTaskService {
         );
         let command_id = format!("scheduled-task:{fire_key}");
         let message_id = format!("scheduled-task-message:{fire_key}");
-        let dispatched = self
-            .dispatch(&active, &command_id, &message_id)
-            .await;
+        let dispatched = self.dispatch(&active, &command_id, &message_id).await;
 
         let completed_at = self.now();
         let (status, error, thread_id) = match dispatched {
@@ -767,7 +806,10 @@ impl ScheduledTaskService {
             Err(message) => (RunStatus::Failed, Some(message), None),
         };
         // The record is built from what is stored now: an edit may have landed mid-run.
-        let current = self.find(&active.id).await?.map(|stored| self.present(stored));
+        let current = self
+            .find(&active.id)
+            .await?
+            .map(|stored| self.present(stored));
         let Some(current) = current else {
             return Ok(RunOutcome {
                 dispatch_failed: status == RunStatus::Failed,
@@ -802,9 +844,15 @@ impl ScheduledTaskService {
             recorded = self.load(&active.id).await.unwrap_or(recorded);
             if let Some(thread) = &thread_id {
                 let service = self.clone();
-                let (id, thread, message) = (active.id.clone(), thread.clone(), MessageId::new(message_id));
+                let (id, thread, message) = (
+                    active.id.clone(),
+                    thread.clone(),
+                    MessageId::new(message_id),
+                );
                 tokio::spawn(async move {
-                    service.record_run_outcome(id, started, thread, message).await;
+                    service
+                        .record_run_outcome(id, started, thread, message)
+                        .await;
                 });
             }
         }
@@ -854,7 +902,9 @@ impl ScheduledTaskService {
                     .await
                     .map_err(|error| {
                         // T3 names the step that failed, not the reason.
-                        if error.message.ends_with("was not found.") && error.message.starts_with("Project ") {
+                        if error.message.ends_with("was not found.")
+                            && error.message.starts_with("Project ")
+                        {
                             format!("Thread launch {command_id} failed during resolve-project.")
                         } else {
                             error.message
@@ -912,7 +962,11 @@ impl ScheduledTaskService {
         }
     }
 
-    async fn queued_occurrence(&self, task: &ScheduledTaskId, thread: &ThreadId) -> Option<Occurrence> {
+    async fn queued_occurrence(
+        &self,
+        task: &ScheduledTaskId,
+        thread: &ThreadId,
+    ) -> Option<Occurrence> {
         let projection = self.inner.orchestrator.projection(thread).await.ok()??;
         let ours: HashSet<_> = projection
             .messages
@@ -923,7 +977,9 @@ impl ScheduledTaskService {
         let occurrences: Vec<_> = projection
             .runs
             .iter()
-            .filter(|run| run.status == ThreadRunStatus::Queued && ours.contains(&run.user_message_id))
+            .filter(|run| {
+                run.status == ThreadRunStatus::Queued && ours.contains(&run.user_message_id)
+            })
             .collect();
         if occurrences.is_empty() {
             None
@@ -946,9 +1002,11 @@ impl ScheduledTaskService {
         let snapshot = task.clone();
         let error = run_error.map(str::to_owned);
         let updated = self
-            .store(Some(&task.id), "reschedule missed schedule task run", move |s| {
-                s.reschedule_scheduled_task(&snapshot, next, ts(now), error.as_deref())
-            })
+            .store(
+                Some(&task.id),
+                "reschedule missed schedule task run",
+                move |s| s.reschedule_scheduled_task(&snapshot, next, ts(now), error.as_deref()),
+            )
             .await?;
         if updated {
             self.notify();
@@ -958,7 +1016,12 @@ impl ScheduledTaskService {
 
     /// A failure between marking a run and recording it must still write a terminal record:
     /// due work skips `running` rows forever, and the dispatch may already have gone out.
-    async fn release_stuck_run(&self, task: &ScheduledTask, started_at: DateTime<Utc>, message: &str) {
+    async fn release_stuck_run(
+        &self,
+        task: &ScheduledTask,
+        started_at: DateTime<Utc>,
+        message: &str,
+    ) {
         let now = self.now();
         let current = self.find(&task.id).await.ok().flatten();
         let Some(current) = current else { return };
@@ -1000,7 +1063,10 @@ impl ScheduledTaskService {
                 Ok(Some(projection)) => projection,
                 _ => return,
             };
-            if let Some(run) = projection.runs.iter().find(|run| run.user_message_id == message)
+            if let Some(run) = projection
+                .runs
+                .iter()
+                .find(|run| run.user_message_id == message)
                 && terminal(run.status)
             {
                 self.settle_outcome(&task, started, &projection, run).await;
@@ -1064,9 +1130,13 @@ impl ScheduledTaskService {
         });
         let key = task.clone();
         if let Ok(true) = self
-            .store(Some(task), "record the failed schedule task run", move |s| {
-                s.fail_dispatched_scheduled_run(&key, started, &error, HELD_OCCURRENCE_ERROR)
-            })
+            .store(
+                Some(task),
+                "record the failed schedule task run",
+                move |s| {
+                    s.fail_dispatched_scheduled_run(&key, started, &error, HELD_OCCURRENCE_ERROR)
+                },
+            )
             .await
         {
             self.notify();
@@ -1097,9 +1167,12 @@ impl ScheduledTaskService {
                 continue;
             };
             let outcome = if is_missed_fixed_time_run(&task.schedule, due_at, now) {
-                self.reschedule_missed_run(&task, now, Some(MISSED_ERROR)).await
+                self.reschedule_missed_run(&task, now, Some(MISSED_ERROR))
+                    .await
             } else {
-                self.run_task(task.clone(), Trigger::Scheduled).await.map(|_| ())
+                self.run_task(task.clone(), Trigger::Scheduled)
+                    .await
+                    .map(|_| ())
             };
             if let Err(error) = outcome {
                 tracing::warn!(task = %task.id, %error.message, "scheduled task run failed");
@@ -1110,7 +1183,9 @@ impl ScheduledTaskService {
     /// Fails runs a dead process left `running`: the due filter would skip them forever.
     pub async fn recover_interrupted(&self) {
         let Ok(stuck) = self
-            .store(None, "list running schedule tasks", |s| s.running_scheduled_tasks())
+            .store(None, "list running schedule tasks", |s| {
+                s.running_scheduled_tasks()
+            })
             .await
         else {
             return;
