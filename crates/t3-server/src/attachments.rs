@@ -362,6 +362,9 @@ impl AttachmentStore {
         if claims["kind"] == "workspace-file-exact" {
             return crate::workspace_assets::resolve(&claims, name);
         }
+        if claims["kind"] == "media-file-exact" {
+            return crate::workspace_assets::resolve_media(&claims, name);
+        }
         if claims["kind"] != "attachment" {
             return None;
         }
@@ -808,9 +811,13 @@ pub(crate) fn register(
                 if input.resource["_tag"] == "workspace-file" {
                     return crate::workspace_assets::create_url(&o, &s, &input.resource).await;
                 }
+                if input.resource["_tag"] == "media-file" {
+                    return crate::workspace_assets::create_media_url(&o, &s, &input.resource)
+                        .await;
+                }
                 if input.resource["_tag"] != "attachment" {
                     return Err(RpcError::defect(
-                        "This server serves only attachment and workspace-file assets.",
+                        "This server serves only attachment, workspace-file and media-file assets.",
                     ));
                 }
                 s.create_asset_url(&input.resource)

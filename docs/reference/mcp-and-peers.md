@@ -454,6 +454,29 @@ Description: "Ask the user to link another machine, in a card… Returns `pendin
   It keeps the thread "Working" while provider background tasks run.
 - **`t3_workflow_stop`** (`writesThreads`): `{ environmentId?, threadId, subagentId… }` → `{}`.
 
+### 2.2a `t3_background_wait`, `send_to_user`, `request_secret` (DOG1)
+
+Definitions captured from a patched oracle (`tools/list` hides them from outside clients), in
+`crates/t3-mcp/src/definitions.json` in upstream's order (`t3_background_wait`, `request_secret`
+after `task_cancel`; `send_to_user` last).
+
+- `t3_background_wait {taskIds (1-20), waiting?}` → `{matched, unmatched}`; shown only to a thread
+  whose credential has `background-wait` (`hiddenWithoutBackgroundWait`; we grant it to Claude
+  sessions). Refusals (`ThreadManagementBackgroundWaitError`): no session → `orchestration_error`
+  "This thread has no live provider session."; unsupported / nothing matched → `invalid_request`.
+- `send_to_user {message (1-4000)}` → `{sentMessage, message: "Shown to the user. Don't repeat it."}`.
+  Clients render the call (`dynamic_tool`, `mcp__t3-code__send_to_user`) as the agent's markdown.
+- `request_secret {label, reason, url?, placeholder?, delivery?: secretRef|file, fields?, value?,
+  timeoutMs? (1000-3600000, default 10 min), clientRequestId?}`, no output schema. Needs a live run
+  (`parent_not_active` otherwise). Records the server-only `secret_request.record` command (a
+  `secret_request` turn item: `waiting`/`pending` → `completed`/`saved` or `cancelled`), polls every
+  500 ms, closes the card `cancelled` on timeout, run end, restart or a dropped call. Answers:
+  `{status: "saved", secretRef: "secret-ref:<32 hex>"}`, `{status: "saved", file}` /
+  `{status: "saved", files: {name: path}}` (owner-only files; `fields` and `value` always use files),
+  or `{status: declined|cancelled|timed_out, note}` with `SECRET_REQUEST_UNSAVED_NOTE`. Clients
+  answer with RPC `secrets.answerRequest {threadId, turnItemId, answer: {type: save, secret} |
+  {type: save, values} | {type: decline}}`; errors `{_tag: SecretRequestError, reason}`.
+
 ### 2.3 Project toolkit (`apps/server/src/mcp/toolkits/project/tools.ts`, handlers `project/handlers.ts:226-671`)
 
 | Tool                | Access | Input | Output |

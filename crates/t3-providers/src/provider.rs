@@ -86,6 +86,27 @@ pub trait ProviderSession: Send + Sync {
             operation: "steer_turn",
         })
     }
+    /// Starts the turn the provider began on its own (after a
+    /// [`ProviderEvent::WakeRequested`](crate::events::ProviderEvent::WakeRequested)): nothing is
+    /// sent; the turn shows what the provider does, and ends with a `turn.terminal`.
+    async fn start_wake_turn(&self, _input: TurnInput) -> Result<()> {
+        Err(ProviderError::Unsupported {
+            driver: "unknown",
+            operation: "start_wake_turn",
+        })
+    }
+    /// Marks background tasks as waited on (`awaited`) or not (`t3_background_wait`). Returns
+    /// the ids the session knows as running.
+    async fn await_background_tasks(
+        &self,
+        _task_ids: Vec<String>,
+        _awaited: bool,
+    ) -> Result<Vec<String>> {
+        Err(ProviderError::Unsupported {
+            driver: "unknown",
+            operation: "await_background_tasks",
+        })
+    }
     /// Asks the provider to stop the running turn; the turn ends with a `turn.terminal`.
     async fn interrupt_turn(&self, provider_turn_id: &str) -> Result<()>;
     /// Answers a pending approval or question.

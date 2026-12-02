@@ -21,6 +21,7 @@ pub mod issues;
 pub mod linked;
 pub mod links;
 pub mod manage;
+pub mod markdown_images;
 pub mod network;
 pub mod notifications;
 pub mod palette;
@@ -345,6 +346,13 @@ pub enum Command {
     Stop {
         thread_id: ThreadId,
     },
+    /// Fetch an image a message names by path (`assets.createUrl` with a `media-file`, then the
+    /// GET); answered by [`Update::AttachmentLoaded`] under [`markdown_image_key`].
+    LoadMarkdownImage {
+        thread_id: ThreadId,
+        /// As the message wrote it.
+        source: String,
+    },
     /// Answers to a pending question, keyed by question id.
     RespondToQuestion {
         thread_id: ThreadId,
@@ -354,6 +362,13 @@ pub enum Command {
     DismissQuestion {
         thread_id: ThreadId,
         request_id: RequestId,
+    },
+    /// Answers a `request_secret` card (`secrets.answerRequest`). The values go to the server
+    /// only; nothing keeps them.
+    AnswerSecret {
+        thread_id: ThreadId,
+        turn_item_id: String,
+        answer: SecretAnswer,
     },
     ArchiveThread {
         thread_id: ThreadId,
@@ -863,6 +878,11 @@ impl AppState {
                     .chain(stand_ins)
                     .map(|t| (t.id.clone(), t))
                     .collect();
+                for (id, items) in &snapshot.transcripts {
+                    for item in items {
+                        self.want_previews(id, &item.kind);
+                    }
+                }
                 self.transcripts = snapshot
                     .transcripts
                     .into_iter()
@@ -1563,7 +1583,39 @@ impl AppState {
             })
     }
 
+    /// The bytes of an image a message of `thread_id` names by path, once fetched.
+    pub fn markdown_image(
+        &self,
+        thread_id: &ThreadId,
+        source: &str,
+    ) -> Option<std::sync::Arc<[u8]>> {
+        match self.previews.get(&markdown_image_key(thread_id, source)) {
+            Some(Preview::Ready(bytes)) => Some(bytes.clone()),
+            _ => None,
+        }
+    }
+
     fn want_previews(&mut self, thread_id: &ThreadId, kind: &ItemKind) {
+        if let ItemKind::AssistantMessage {
+            markdown,
+            streaming: false,
+        } = kind
+        {
+            for source in markdown_images::local_image_sources(markdown) {
+                let key = markdown_image_key(thread_id, &source);
+                if image_mime(&markdown_images::media_path(&source)).is_none()
+                    || self.previews.contains_key(&key)
+                {
+                    continue;
+                }
+                self.previews.insert(key, Preview::Loading);
+                self.pending_loads.push(Command::LoadMarkdownImage {
+                    thread_id: thread_id.clone(),
+                    source,
+                });
+            }
+            return;
+        }
         let ItemKind::UserMessage { attachments, .. } = kind else {
             return;
         };
@@ -2100,6 +2152,51 @@ impl AppState {
     // ---- questions ------------------------------------------------------------------
 
     /// The first unanswered question in the selected thread.
+    /// The selected thread's first secret card still waiting for the user.
+    pub fn pending_secret(&self) -> Option<&SecretCard> {
+        let id = self.selected.as_ref()?;
+        self.transcripts
+            .get(id)?
+            .items()
+            .iter()
+            .find_map(|i| match &i.kind {
+                ItemKind::SecretRequest(card) if card.status == SecretCardStatus::Pending => {
+                    Some(card)
+                }
+                _ => None,
+            })
+    }
+
+    /// Answers a pending secret card of the selected thread, closing it here at once (the
+    /// server's update follows). `None` when it is not pending.
+    pub fn answer_secret(&mut self, turn_item_id: &str, answer: SecretAnswer) -> Option<Command> {
+        let thread_id = self.selected.clone()?;
+        let transcript = self.transcripts.get_mut(&thread_id)?;
+        let item = transcript
+            .items()
+            .iter()
+            .find(|i| {
+                matches!(&i.kind, ItemKind::SecretRequest(card)
+                    if card.turn_item_id == turn_item_id && card.status == SecretCardStatus::Pending)
+            })
+            .map(|i| i.id.clone())?;
+        let status = match answer {
+            SecretAnswer::Save(_) => SecretCardStatus::Saved,
+            SecretAnswer::Decline => SecretCardStatus::Declined,
+        };
+        transcript.update_kind(&item, |kind| {
+            if let ItemKind::SecretRequest(card) = kind {
+                card.status = status;
+            }
+            true
+        });
+        Some(Command::AnswerSecret {
+            thread_id,
+            turn_item_id: turn_item_id.to_owned(),
+            answer,
+        })
+    }
+
     pub fn pending_question(&self) -> Option<&TranscriptItem> {
         let id = self.selected.as_ref()?;
         self.transcripts.get(id)?.items().iter().find(|i| {
@@ -2288,4 +2385,9 @@ impl AppState {
 
 fn default_model() -> ModelSelection {
     ModelSelection::new(ProviderKind::Codex, ProviderKind::Codex.models()[0])
+}
+
+/// Where an image a message names by path is kept among the fetched previews.
+pub fn markdown_image_key(thread_id: &ThreadId, source: &str) -> String {
+    format!("markdown-image:{}:{source}", thread_id.as_str())
 }

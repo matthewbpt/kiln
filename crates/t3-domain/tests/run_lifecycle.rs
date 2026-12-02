@@ -895,3 +895,74 @@ fn a_session_update_attaches_then_updates_the_sessions_record() {
     assert_eq!(serde_json::to_value(record.status).unwrap(), "error");
     assert_eq!(record.last_error.as_deref(), Some("it died"));
 }
+
+/// A provider-started turn (a background task reported back) is a message the provider made,
+/// carrying its notification. Its row is T3's `notification` item, not a user message
+/// (`notificationTurnItem`), and it starts at once on an idle thread.
+#[test]
+fn a_provider_wake_message_shows_as_its_notification() {
+    let mut h = Harness::with_thread();
+    let mut command = dispatch_message(
+        "wake-1",
+        "Background command \"sleep\" completed (exit code 0)",
+        json!({"type": "queue_after_active"}),
+    );
+    command["createdBy"] = json!("agent");
+    command["creationSource"] = json!("provider");
+    command["notification"] = json!({
+        "source": {"kind": "command"}, "outcome": "completed",
+        "summary": "Command \"sleep\" finished (exit 0)",
+    });
+    h.dispatch(command).unwrap();
+    assert_eq!(h.run_status(1), RunStatus::Starting);
+    let rows = h.item_of(|b| matches!(b, TurnItemBody::Notification(_)));
+    let [row] = rows.as_slice() else {
+        panic!("{:?}", h.turn_items())
+    };
+    let TurnItemBody::Notification(notification) = &row.body else {
+        unreachable!()
+    };
+    assert_eq!(notification.summary, "Command \"sleep\" finished (exit 0)");
+    assert!(
+        h.item_of(|b| matches!(b, TurnItemBody::UserMessage(_)))
+            .is_empty()
+    );
+    // The message itself keeps its text and notification.
+    assert!(h.projection().messages[0].notification.is_some());
+}
+
+/// The background work a provider still runs lands on the thread's provider thread
+/// (`pendingBackgroundTasks`) and on the thread's shell, where clients read it.
+#[test]
+fn background_work_lands_on_the_provider_thread_and_the_shell() {
+    let mut h = Harness::with_thread();
+    h.dispatch(dispatch_message(
+        "m1",
+        "build it",
+        json!({"type": "start_immediately"}),
+    ))
+    .unwrap();
+    h.ingest(turn_started(1)).unwrap();
+    let task = serde_json::from_value(json!({
+        "kind": "command", "taskId": "bnwpph4sl", "description": "Sleep", "awaited": true,
+    }))
+    .unwrap();
+    let plan = h
+        .ingest(ProviderInput::BackgroundTasks { tasks: vec![task] })
+        .unwrap();
+    assert_eq!(event_types(&plan), ["provider-thread.updated"]);
+    let pending = h.projection().provider_threads[0]
+        .pending_background_tasks
+        .clone()
+        .unwrap();
+    assert_eq!(pending[0].task_id, "bnwpph4sl");
+    assert_eq!(pending[0].awaited, Some(true));
+    assert_eq!(
+        h.shell().pending_background_tasks.unwrap()[0].task_id,
+        "bnwpph4sl"
+    );
+
+    h.ingest(ProviderInput::BackgroundTasks { tasks: vec![] })
+        .unwrap();
+    assert_eq!(h.shell().pending_background_tasks, Some(vec![]));
+}

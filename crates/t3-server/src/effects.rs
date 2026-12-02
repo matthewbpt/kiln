@@ -14,8 +14,8 @@ use serde_json::{Value, json};
 use t3_domain::{Effect, ProviderInput, TitleKind, TurnOutcome, TurnStarted};
 use t3_protocol::ids::{self, ProviderTurnId, RunId, ThreadId};
 use t3_protocol::orchestration::{
-    Checkpoint, CheckpointFileSummary, CheckpointStatus, ProviderRef, ProviderSession,
-    ProviderSessionStatus, RunStatus,
+    Checkpoint, CheckpointFileSummary, CheckpointStatus, CreationSource, ProviderRef,
+    ProviderSession, ProviderSessionStatus, RunStatus,
 };
 use t3_providers::provider::{
     McpServerConfig, NativeThread, OpenSessionInput, RuntimePolicy, RuntimeRequestResponse,
@@ -226,7 +226,7 @@ pub(crate) struct OrchestratorEffects {
 }
 
 /// A run that still owns its thread's provider turn (the domain's `isActiveRun`).
-fn is_open(run: &t3_protocol::orchestration::Run) -> bool {
+pub(crate) fn run_is_open(run: &t3_protocol::orchestration::Run) -> bool {
     matches!(
         run.status,
         RunStatus::Preparing | RunStatus::Starting | RunStatus::Running | RunStatus::Waiting
@@ -426,12 +426,19 @@ impl OrchestratorEffects {
             .await
             .map_err(text)?;
 
-        let started = live
-            .start_turn(TurnInput {
-                provider_turn_id: provider_turn_id.to_string(),
-                message: turn_message,
-            })
-            .await;
+        let input = TurnInput {
+            provider_turn_id: provider_turn_id.to_string(),
+            message: turn_message,
+        };
+        // A message the provider made for a turn it began itself (`dispatch_wake`) is not sent:
+        // the turn shows what the provider already does.
+        let started = if message.creation_source == CreationSource::Provider
+            && message.notification.is_some()
+        {
+            live.start_wake_turn(input).await
+        } else {
+            live.start_turn(input).await
+        };
         if let Err(error) = started {
             // The run is already `running`; retrying the effect would not help it.
             self.fail_run(thread_id, run_id.clone(), &error.to_string())
@@ -532,6 +539,10 @@ impl OrchestratorEffects {
                     interaction_mode: thread.interaction_mode,
                 },
             );
+            // Claude can hold its thread in Working for background work (`t3_background_wait`).
+            if spec.driver == "claudeAgent" {
+                grant = grant.with_capability(t3_mcp::Capability::BackgroundWait);
+            }
             // An agent in a thread a peer link started stays within that link's fence.
             if let Some(origin) = &thread.link_origin {
                 grant = grant.with_link_origin(origin.clone());
@@ -604,6 +615,12 @@ impl OrchestratorEffects {
             tokio::spawn(async move {
                 while let Some(event) = events.recv().await {
                     let now = orchestrator.now();
+                    if let t3_providers::events::ProviderEvent::WakeRequested { notice, detail } =
+                        &event
+                    {
+                        dispatch_wake(&orchestrator, &thread_id, notice, detail.as_deref()).await;
+                        continue;
+                    }
                     if let t3_providers::events::ProviderEvent::UsageLimitsUpdated { windows } =
                         &event
                     {
@@ -673,7 +690,7 @@ impl OrchestratorEffects {
             .runs
             .iter()
             .find(|run| &run.id == run_id)
-            .filter(|run| is_open(run))
+            .filter(|run| run_is_open(run))
             .cloned()
     }
 
@@ -779,7 +796,7 @@ impl OrchestratorEffects {
                 .and_then(|request| p.nodes.iter().find(|node| node.id == request.node_id))
                 .and_then(|node| node.run_id.as_ref())
                 .and_then(|run_id| p.runs.iter().find(|run| &run.id == run_id))
-                .is_some_and(is_open)
+                .is_some_and(run_is_open)
         });
         if !run_is_open {
             return Ok(());
@@ -1240,6 +1257,41 @@ impl OrchestratorEffects {
 }
 
 /// The first words of a message, as a thread title.
+/// The provider began a turn on its own (background work reported back): a message for it
+/// starts a run, at once on an idle thread or after the active one
+/// (`ProviderContinuationService.dispatchContinuation`). Its text is what the provider said
+/// about it; its notification is what the transcript shows.
+async fn dispatch_wake(
+    orchestrator: &Orchestrator,
+    thread_id: &ThreadId,
+    notice: &t3_providers::background::WakeNotice,
+    detail: Option<&str>,
+) {
+    let message_id = format!("message:provider-continuation:{}", uuid::Uuid::new_v4());
+    let command = serde_json::from_value(serde_json::json!({
+        "type": "message.dispatch",
+        "commandId": format!("provider-continuation:{message_id}"),
+        "threadId": thread_id,
+        "messageId": message_id,
+        "text": detail.unwrap_or("Background task completed."),
+        "notification": notice,
+        "attachments": [],
+        "dispatchMode": {"type": "queue_after_active"},
+        "createdBy": "agent",
+        "creationSource": "provider",
+    }));
+    let command = match command {
+        Ok(command) => command,
+        Err(error) => {
+            tracing::warn!(%thread_id, %error, "wake message does not decode");
+            return;
+        }
+    };
+    if let Err(error) = orchestrator.dispatch(command).await {
+        tracing::warn!(%thread_id, %error, "could not start the provider's wake turn");
+    }
+}
+
 pub(crate) fn title_from(message: &str) -> String {
     let words: Vec<&str> = message.split_whitespace().take(8).collect();
     let mut title = words.join(" ");

@@ -834,6 +834,20 @@ impl Backend for DemoBackend {
             }
             // Demo attachments carry their bytes.
             Command::LoadAttachment { .. } => {}
+            // The demo machine is this one: an image a message names is read from disk.
+            Command::LoadMarkdownImage { thread_id, source } => {
+                let path = crate::model::markdown_images::media_path(&source);
+                let result = std::fs::read(&path)
+                    .map(std::sync::Arc::<[u8]>::from)
+                    .map_err(|error| error.to_string());
+                self.inner
+                    .lock()
+                    .unwrap()
+                    .broadcast(Update::AttachmentLoaded {
+                        attachment_id: crate::model::markdown_image_key(&thread_id, &source),
+                        result,
+                    });
+            }
             Command::LoadIssue { link, .. } => {
                 let status = demo_issue_status(&link);
                 self.inner.lock().unwrap().broadcast(Update::IssueLoaded {
@@ -1323,7 +1337,9 @@ impl Backend for DemoBackend {
             Command::SetThreadBranch { .. } => {}
             // Answers are applied optimistically by the view-model; the scripted agent moves on
             // without them.
-            Command::RespondToQuestion { .. } | Command::DismissQuestion { .. } => {}
+            Command::RespondToQuestion { .. }
+            | Command::DismissQuestion { .. }
+            | Command::AnswerSecret { .. } => {}
             // The scripted threads have no checkpoints to rewind.
             Command::RevertToTurn { .. } => {}
             Command::LoadDiff {
@@ -1645,6 +1661,8 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
     sidebar_thread.issues =
         demo_issues(&[(481, "Sidebar rows lose their unread dot after a restart")]);
 
+    let mut dogfood = shell("t-dogfood", "p-t3r", "Ship DOG1", 1, &claude);
+    dogfood.session = Some(SessionStatus::Running);
     let mut flaky = shell("t-flaky", "p-t3r", "Fix flaky checkpoint test", 5, &codex);
     flaky.session = Some(SessionStatus::Running);
     flaky.branch = Some("t3/fix-flaky-checkpoint".into());
@@ -1950,6 +1968,79 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
             }),
         )
     };
+    // What a day of developing in the app itself looks like: a background run reporting back, a
+    // thread link, an image the agent made, a compaction, a send_to_user draft, a secret card.
+    let screenshot = format!(
+        "{}/../../docs/reference/img/files-image-png.png",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let dogfood_items = vec![
+        item(
+            "g1",
+            ItemKind::UserMessage {
+                text: "Run the workspace tests in the background and tell me when they finish."
+                    .into(),
+                attachments: Vec::new(),
+            },
+        ),
+        item(
+            "g2",
+            ItemKind::AssistantMessage {
+                markdown: "Started `cargo test --workspace --no-fail-fast` in the background.".into(),
+                streaming: false,
+            },
+        ),
+        item(
+            "g3",
+            ItemKind::Notice {
+                text: "Command \"cargo test --workspace\" finished (exit 0)".into(),
+                tone: NoticeTone::Info,
+            },
+        ),
+        item(
+            "g4",
+            ItemKind::AssistantMessage {
+                markdown: format!(
+                    "All 3,412 tests pass. The flaky one is tracked in \
+                     [Fix flaky checkpoint test](t3-thread://v2/env-local/t-flaky).\n\n\
+                     Here is the image viewer as it renders now:\n\n![The image viewer]({screenshot})"
+                ),
+                streaming: false,
+            },
+        ),
+        item(
+            "g5",
+            ItemKind::Notice {
+                text: "Context compacted 39.3K → 10.7K tokens".into(),
+                tone: NoticeTone::Info,
+            },
+        ),
+        item(
+            "g6",
+            ItemKind::AssistantMessage {
+                markdown: "## Draft release note\n\n- Background tasks wake the thread when they finish.\n- Thread links open the thread they name.".into(),
+                streaming: false,
+            },
+        ),
+        item(
+            "g7",
+            ItemKind::SecretRequest(SecretCard {
+                turn_item_id: "g7".into(),
+                label: "GitHub token".into(),
+                reason: "To push the branch and open the pull request.".into(),
+                url: Some("https://github.com/settings/tokens".into()),
+                to_file: true,
+                fields: vec![SecretCardField {
+                    name: None,
+                    label: "GitHub token".into(),
+                    placeholder: Some("ghp_…".into()),
+                    secret: true,
+                }],
+                status: SecretCardStatus::Pending,
+            }),
+        ),
+    ];
+
     let review_items = vec![
         item(
             "r1",
@@ -2036,7 +2127,7 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
         ));
     }
 
-    Snapshot {
+    let mut snapshot = Snapshot {
         environments: vec![
             Environment {
                 id: EnvironmentId::new("env-local"),
@@ -2119,7 +2210,15 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
         ],
         checkpoints: vec![(ThreadId::new("t-review"), review_checkpoints)],
         catalogs: vec![(EnvironmentId::new("env-local"), demo_catalog())],
+    };
+    // DOG1's screenshot thread; opt-in so the demo the UI tests drive stays as it was.
+    if std::env::var_os("T3R_DEMO_DOG1").is_some() {
+        snapshot.threads.insert(0, dogfood);
+        snapshot
+            .transcripts
+            .push((ThreadId::new("t-dogfood"), dogfood_items));
     }
+    snapshot
 }
 
 /// The subagent rows the sidebar thread's projection would list besides its delegated tasks: a

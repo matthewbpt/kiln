@@ -232,6 +232,11 @@ pub(crate) fn user_turn_item(
         }),
     );
     item.provider_thread_id = provider_thread_id;
+    // A message that carries a notification (a provider-started turn) shows as it
+    // (`notificationTurnItem`).
+    if let Some(notification) = &message.notification {
+        item.body = TurnItemBody::Notification(notification.clone());
+    }
     item.into()
 }
 

@@ -194,7 +194,33 @@ impl EventMapper {
                     },
                 }]
             }
-            ProviderEvent::SteerUpdated { .. } | ProviderEvent::UsageLimitsUpdated { .. } => vec![],
+            ProviderEvent::BackgroundTasksUpdated { tasks } => {
+                let tasks = tasks
+                    .iter()
+                    .filter_map(|task| {
+                        let mut value = serde_json::to_value(task).ok()?;
+                        let object = value.as_object_mut()?;
+                        object.remove("toolUseId");
+                        // `awaited` is written only when true.
+                        if !task.awaited {
+                            object.remove("awaited");
+                        }
+                        if let Some(id) = &task.tool_use_id {
+                            object.insert("nativeItemId".into(), json!(id));
+                            object.insert(
+                                "itemId".into(),
+                                json!(turn_item_from_provider_item(&self.driver, id)),
+                            );
+                        }
+                        serde_json::from_value(value).ok()
+                    })
+                    .collect();
+                vec![ProviderInput::BackgroundTasks { tasks }]
+            }
+            // The session pump starts the wake's run itself.
+            ProviderEvent::WakeRequested { .. }
+            | ProviderEvent::SteerUpdated { .. }
+            | ProviderEvent::UsageLimitsUpdated { .. } => vec![],
         }
     }
 
@@ -399,6 +425,9 @@ impl EventMapper {
             Some("todo_list" | "proposed_plan") => {
                 object.insert("planId".into(), json!(format!("plan:{}", item.id)));
             }
+            Some("compaction") => {
+                object.insert("driver".into(), json!(self.driver));
+            }
             _ => {}
         }
         let kind = object
@@ -509,6 +538,32 @@ mod tests {
             message.id.as_str(),
             "message:provider:claudeAgent:native-item:item-1"
         );
+    }
+
+    #[test]
+    fn a_compaction_item_is_t3s_compaction_with_its_driver_and_token_counts() {
+        let mut mapper = mapper();
+        let mut compaction = item(
+            TurnItemKind::Compaction {
+                before_token_count: Some(39_299),
+                after_token_count: Some(10_686),
+            },
+            ItemStatus::Completed,
+        );
+        if let ProviderEvent::TurnItemUpdated { turn_item } = &mut compaction {
+            turn_item.title = Some("Context compacted".into());
+        }
+        let inputs = mapper.map(compaction, now());
+        let [ProviderInput::ItemUpdated { item, .. }] = &inputs[..] else {
+            panic!("{inputs:?}")
+        };
+        let wire = serde_json::to_value(item).unwrap();
+        assert_eq!(wire["type"], "compaction");
+        assert_eq!(wire["driver"], "claudeAgent");
+        assert_eq!(wire["title"], "Context compacted");
+        assert_eq!(wire["beforeTokenCount"], 39_299);
+        assert_eq!(wire["afterTokenCount"], 10_686);
+        assert_eq!(wire["status"], "completed");
     }
 
     #[test]

@@ -239,3 +239,159 @@ async fn a_real_claude_thread_forgets_a_reverted_turn() {
     assert!(!worktree.join("banana.txt").exists());
     harness.stop().await;
 }
+
+/// A server whose provider is the real Claude CLI, with a git repo project `project-1`.
+async fn live_server() -> (Harness, support::rpc::Rpc, tempfile::TempDir) {
+    let instance = t3_providers::claude::ClaudeDriver
+        .create(InstanceConfig {
+            instance_id: "claudeAgent".into(),
+            binary_path: None,
+            env: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let mut options: ServerOptions = support::options(home.path());
+    options.providers = ProviderSetup::Explicit(vec![ProviderInstanceSpec {
+        instance_id: "claudeAgent".into(),
+        driver: "claudeAgent".into(),
+        display_name: "Claude".into(),
+        instance,
+        models: Vec::new(),
+        version: None,
+    }]);
+    let app = App::open(options).unwrap();
+    let registry = app.default_registry();
+    let server = app.serve(registry).await.unwrap();
+    let harness = Harness {
+        home,
+        base: format!("http://{}", server.local_addr()),
+        server,
+        http: reqwest::Client::new(),
+    };
+    let repo = init_repo();
+    let mut rpc = harness.rpc().await;
+    rpc.ok(
+        "projects.mutate",
+        json!({"type": "project.create", "commandId": "p", "projectId": "project-1",
+               "title": "Live", "workspaceRoot": repo.path().display().to_string()}),
+    )
+    .await;
+    (harness, rpc, repo)
+}
+
+async fn launch(rpc: &mut support::rpc::Rpc, prompt: &str) -> String {
+    let launched = rpc
+        .ok(
+            "orchestration.launchThread",
+            json!({"commandId": "l", "projectId": "project-1", "title": "Live",
+                   "modelSelection": {"instanceId": "claudeAgent", "model": "haiku"},
+                   "runtimeMode": "full-access", "interactionMode": "default",
+                   "workspaceStrategy": {"type": "root"},
+                   "initialMessage": {"text": prompt, "attachments": []}}),
+        )
+        .await;
+    launched["threadId"].as_str().unwrap().to_owned()
+}
+
+/// The thread once `ready` holds (up to `secs`).
+async fn wait_for(
+    rpc: &mut support::rpc::Rpc,
+    thread: &str,
+    secs: u64,
+    ready: impl Fn(&serde_json::Value) -> bool,
+) -> serde_json::Value {
+    let mut last = json!(null);
+    for _ in 0..secs * 2 {
+        last = rpc
+            .ok(
+                "orchestration.getThreadProjection",
+                json!({"threadId": thread}),
+            )
+            .await;
+        if ready(&last) {
+            return last;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    panic!("never ready: {last:#}");
+}
+
+fn assistant_texts(projection: &serde_json::Value, run: &serde_json::Value) -> String {
+    projection["turnItems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["runId"] == run["id"] && i["type"] == "assistant_message")
+        .filter_map(|i| i["text"].as_str())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A background shell Claude starts finishes after its turn: Claude wakes on its own and the
+/// thread gets a run for it, shown as a notification, without anyone sending a message.
+#[tokio::test]
+#[ignore = "needs the claude CLI, a login and network"]
+async fn a_real_background_command_finishing_wakes_its_thread() {
+    let (harness, mut rpc, _repo) = live_server().await;
+    let thread = launch(
+        &mut rpc,
+        "Use the Bash tool with run_in_background set to true to run exactly: sleep 6; echo BG_DONE \
+         . Then reply with exactly STARTED and end your turn. Do not wait for it or read its output. \
+         When you are told it finished, reply with exactly WAKE_DONE.",
+    )
+    .await;
+    let projection = wait_for(&mut rpc, &thread, 180, |p| {
+        let runs = p["runs"].as_array().unwrap();
+        runs.len() >= 2 && runs.iter().all(|r| r["status"] == "completed")
+    })
+    .await;
+    let wake = &projection["runs"][1];
+    let message = projection["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == wake["userMessageId"])
+        .unwrap();
+    println!("wake message: {message:#}");
+    assert_eq!(message["creationSource"], "provider");
+    assert_eq!(message["notification"]["source"]["kind"], "command");
+    let said = assistant_texts(&projection, wake);
+    println!("the wake said: {said}");
+    assert!(said.contains("WAKE_DONE"), "{said}");
+    harness.stop().await;
+}
+
+/// A child `delegate_task` starts finishes after the parent's turn: the parent wakes with the
+/// result (a delegated-completion message) and answers it.
+#[tokio::test]
+#[ignore = "needs the claude CLI, a login and network"]
+async fn a_real_delegated_task_finishing_wakes_its_parent() {
+    let (harness, mut rpc, _repo) = live_server().await;
+    let thread = launch(
+        &mut rpc,
+        "Call the T3 MCP tool delegate_task (mcp__t3-code__delegate_task; load it with ToolSearch \
+         first if it is deferred) with task \"Reply with exactly: CHILD_DONE\", mode \"async\" and \
+         target {\"model\": \"haiku\"}. Then reply with exactly DELEGATED and end your turn. When \
+         the delegated task's result arrives later, reply with exactly PARENT_WOKE.",
+    )
+    .await;
+    let projection = wait_for(&mut rpc, &thread, 240, |p| {
+        let runs = p["runs"].as_array().unwrap();
+        runs.len() >= 2 && runs.iter().all(|r| r["status"] == "completed")
+    })
+    .await;
+    let wake = &projection["runs"][1];
+    let message = projection["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == wake["userMessageId"])
+        .unwrap();
+    println!("wake message: {message:#}");
+    assert!(message["delegatedCompletion"].is_object(), "{message:#}");
+    let said = assistant_texts(&projection, wake);
+    println!("the parent said: {said}");
+    assert!(said.contains("PARENT_WOKE"), "{said}");
+    harness.stop().await;
+}

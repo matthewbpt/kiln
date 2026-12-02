@@ -77,6 +77,10 @@ pub(crate) struct ActiveTurn {
     message_usage: Option<(String, Value)>,
     /// The fill last reported, so an unchanged measurement is not sent again.
     token_usage: Option<TokenUsage>,
+    /// The compaction item a `status: compacting` opened, until its boundary.
+    compaction: Option<String>,
+    /// A turn Claude started on its own (a wake); its `task-notification` result ends it.
+    wake: bool,
 }
 
 impl ActiveTurn {
@@ -85,7 +89,7 @@ impl ActiveTurn {
         native_thread_id: &str,
         model: Option<String>,
         context_window: Option<u64>,
-        message: &TurnMessage,
+        message: Option<&TurnMessage>,
         out: &mut Events,
     ) -> Self {
         let mut turn = Self {
@@ -103,11 +107,17 @@ impl ActiveTurn {
             context_window,
             message_usage: None,
             token_usage: None,
+            compaction: None,
+            wake: false,
         };
         out.push(ProviderEvent::TurnUpdated {
             turn: turn.provider_turn(TurnStatus::Running),
         });
-        turn.user_message(message, InputIntent::TurnStart, out);
+        if let Some(message) = message {
+            turn.user_message(message, InputIntent::TurnStart, out);
+        } else {
+            turn.wake = true;
+        }
         turn
     }
 
@@ -229,9 +239,92 @@ impl ActiveTurn {
             }
             "user" => self.on_tool_results(frame, out),
             "result" => return self.on_result(frame, out),
+            "system" if parent.is_none() => self.on_system(frame, out),
             _ => {}
         }
         None
+    }
+
+    fn on_system(&mut self, frame: &Value, out: &mut Events) {
+        match frame["subtype"].as_str() {
+            Some("status") if frame["status"] == "compacting" => self.on_compacting(frame, out),
+            Some("compact_boundary") => self.on_compact_boundary(frame, out),
+            _ => {}
+        }
+    }
+
+    /// `status: compacting` opens the compaction item (`ClaudeAdapterV2.ts:12162`).
+    fn on_compacting(&mut self, frame: &Value, out: &mut Events) {
+        if self.compaction.is_some() {
+            return;
+        }
+        let Some(uuid) = frame["uuid"].as_str() else {
+            return;
+        };
+        let mut item = self.item(
+            uuid.to_owned(),
+            Some(uuid),
+            None,
+            ItemStatus::Running,
+            TurnItemKind::Compaction {
+                before_token_count: None,
+                after_token_count: None,
+            },
+        );
+        item.title = Some("Compacting context".into());
+        self.compaction = Some(item.id.clone());
+        self.publish(item, out);
+    }
+
+    /// `compact_boundary` completes it with the token counts, and the context now holds what
+    /// the boundary says is left.
+    fn on_compact_boundary(&mut self, frame: &Value, out: &mut Events) {
+        let metadata = &frame["compact_metadata"];
+        let before = metadata["pre_tokens"].as_u64();
+        let after = metadata["post_tokens"].as_u64().filter(|t| *t > 0);
+        let id = match self.compaction.take() {
+            Some(id) => id,
+            None => {
+                let Some(uuid) = frame["uuid"].as_str() else {
+                    return;
+                };
+                let item = self.item(
+                    uuid.to_owned(),
+                    Some(uuid),
+                    None,
+                    ItemStatus::Running,
+                    TurnItemKind::Compaction {
+                        before_token_count: None,
+                        after_token_count: None,
+                    },
+                );
+                self.items.insert(item.id.clone(), item);
+                uuid.to_owned()
+            }
+        };
+        self.update(&id, out, |item| {
+            item.status = ItemStatus::Completed;
+            item.title = Some("Context compacted".into());
+            item.kind = TurnItemKind::Compaction {
+                before_token_count: before,
+                after_token_count: after,
+            };
+        });
+        if let Some(after) = after {
+            self.message_usage = None;
+            self.token_usage = Some(TokenUsage {
+                used_tokens: after,
+                max_tokens: self.context_window,
+                input_tokens: after,
+                cached_input_tokens: 0,
+                output_tokens: 0,
+                reasoning_output_tokens: 0,
+                prompt_cache_ttl_ms: None,
+            });
+            out.push(ProviderEvent::TurnUpdated {
+                turn: self.provider_turn(TurnStatus::Running),
+            });
+        }
     }
 
     fn on_stream_event(&mut self, event: &Value, out: &mut Events) {
@@ -464,6 +557,11 @@ impl ActiveTurn {
     }
 
     fn on_result(&mut self, result: &Value, out: &mut Events) -> Option<TurnTerminal> {
+        // A wake's result in a user turn (one replayed into it, or one Claude ran before the
+        // queued prompt) is not that turn's end: the prompt's own result follows.
+        if result["origin"]["kind"] == "task-notification" && !self.wake {
+            return None;
+        }
         let aborted = matches!(
             result["terminal_reason"].as_str(),
             Some("aborted_streaming" | "aborted_tools")

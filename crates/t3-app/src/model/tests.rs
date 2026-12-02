@@ -2017,3 +2017,157 @@ fn unlinking_an_issue_names_the_link_and_ignores_unknown_ones() {
     assert!(s.unlink_issue(&ThreadId::new("a1"), "nope").is_none());
     assert!(s.unlink_issue(&ThreadId::new("missing"), &id).is_none());
 }
+
+// ---- thread links ------------------------------------------------------------
+
+#[test]
+fn a_thread_link_opens_the_thread_it_names_on_its_environment() {
+    let mut s = state();
+    // Same environment as the message.
+    assert_eq!(
+        s.thread_link_target(&ThreadId::new("a1"), "t3-thread://v2/local/b1"),
+        Some(ThreadId::new("b1"))
+    );
+    // Another connected environment.
+    assert_eq!(
+        s.thread_link_target(&ThreadId::new("a1"), "t3-thread://v2/remote/r1"),
+        Some(ThreadId::new("r1"))
+    );
+    // A v1 link names the message's environment.
+    assert_eq!(
+        s.thread_link_target(&ThreadId::new("a1"), "t3-thread://v1/a2"),
+        Some(ThreadId::new("a2"))
+    );
+}
+
+#[test]
+fn a_thread_link_opens_a_delegated_child_hidden_from_the_sidebar() {
+    let mut s = state();
+    let mut child = thread("child-1", "a", 6);
+    child.lineage = Lineage {
+        parent: Some(ThreadId::new("a1")),
+        subagent: true,
+        ..Lineage::default()
+    };
+    s.apply(Update::ThreadUpserted(child));
+    assert!(!list_ids(&s).contains(&"child-1".to_owned()));
+    assert_eq!(
+        s.thread_link_target(&ThreadId::new("a1"), "t3-thread://v2/local/child-1"),
+        Some(ThreadId::new("child-1"))
+    );
+}
+
+#[test]
+fn a_thread_link_to_an_unknown_thread_or_the_wrong_environment_opens_nothing() {
+    let mut s = state();
+    for href in [
+        "t3-thread://v2/local/missing",
+        // r1 is on `remote`, not `local`.
+        "t3-thread://v2/local/r1",
+        "https://example.com",
+        "crates/foo.rs",
+    ] {
+        assert_eq!(
+            s.thread_link_target(&ThreadId::new("a1"), href),
+            None,
+            "{href}"
+        );
+    }
+}
+
+// ---- secret cards ------------------------------------------------------------
+
+fn secret_card(id: &str, status: SecretCardStatus) -> TranscriptItem {
+    item(
+        id,
+        ItemKind::SecretRequest(SecretCard {
+            turn_item_id: id.into(),
+            label: "GitHub token".into(),
+            reason: "To push".into(),
+            url: None,
+            to_file: true,
+            fields: vec![SecretCardField {
+                name: None,
+                label: "GitHub token".into(),
+                placeholder: None,
+                secret: true,
+            }],
+            status,
+        }),
+    )
+}
+
+#[test]
+fn a_pending_secret_card_is_answered_once_and_closes_at_once() {
+    let mut s = state();
+    let a1 = ThreadId::new("a1");
+    s.select(&a1);
+    s.apply(Update::ItemUpserted {
+        thread_id: a1.clone(),
+        item: secret_card("card-1", SecretCardStatus::Pending),
+    });
+    assert_eq!(s.pending_secret().unwrap().turn_item_id, "card-1");
+
+    let command = s.answer_secret("card-1", SecretAnswer::Save(vec![(None, "tok".into())]));
+    assert_eq!(
+        command,
+        Some(Command::AnswerSecret {
+            thread_id: a1.clone(),
+            turn_item_id: "card-1".into(),
+            answer: SecretAnswer::Save(vec![(None, "tok".into())]),
+        })
+    );
+    assert!(s.pending_secret().is_none());
+    assert_eq!(s.answer_secret("card-1", SecretAnswer::Decline), None);
+    // The answer is not kept anywhere in the transcript.
+    let shown = format!("{:?}", s.transcript(&a1).items());
+    assert!(!shown.contains("tok\""), "{shown}");
+}
+
+// ---- images in messages ------------------------------------------------------
+
+#[test]
+fn a_finished_message_asks_once_for_each_local_image_it_names() {
+    let mut s = state();
+    let a1 = ThreadId::new("a1");
+    let message = |streaming: bool| TranscriptItem {
+        id: ItemId::new("m1"),
+        created_at: t(1),
+        kind: ItemKind::AssistantMessage {
+            markdown: "Done: ![shot](/tmp/shot.png) ![web](https://x.test/a.png)".into(),
+            streaming,
+        },
+    };
+    s.apply(Update::ItemUpserted {
+        thread_id: a1.clone(),
+        item: message(true),
+    });
+    assert!(s.take_attachment_loads().is_empty(), "not while streaming");
+    s.apply(Update::ItemUpserted {
+        thread_id: a1.clone(),
+        item: message(false),
+    });
+    let loads = s.take_attachment_loads();
+    assert_eq!(
+        loads,
+        [Command::LoadMarkdownImage {
+            thread_id: a1.clone(),
+            source: "/tmp/shot.png".into(),
+        }]
+    );
+    s.apply(Update::ItemUpserted {
+        thread_id: a1.clone(),
+        item: message(false),
+    });
+    assert!(s.take_attachment_loads().is_empty(), "asked once");
+
+    assert!(s.markdown_image(&a1, "/tmp/shot.png").is_none());
+    s.apply(Update::AttachmentLoaded {
+        attachment_id: markdown_image_key(&a1, "/tmp/shot.png"),
+        result: Ok(std::sync::Arc::from(&b"png"[..])),
+    });
+    assert_eq!(
+        s.markdown_image(&a1, "/tmp/shot.png").unwrap().as_ref(),
+        b"png"
+    );
+}

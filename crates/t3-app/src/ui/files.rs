@@ -238,9 +238,22 @@ impl Workspace {
         cx.notify();
     }
 
-    /// A link clicked in the transcript: a file of the thread's workspace opens in a tab (at its
-    /// line), a web link in the browser. Paths outside the workspace do nothing.
-    pub(super) fn open_transcript_link(&mut self, href: &str, cx: &mut Context<Self>) {
+    /// A link clicked in the transcript: a `t3-thread://` link opens its thread, a file of the
+    /// thread's workspace opens in a tab (at its line), a web link in the browser. Paths outside
+    /// the workspace do nothing.
+    pub(super) fn open_transcript_link(
+        &mut self,
+        href: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(from) = self.list_thread.clone()
+            && let Some(thread) = self.state.thread_link_target(&from, href)
+        {
+            self.select_thread(&thread, window, cx);
+            cx.notify();
+            return;
+        }
         let link = self
             .state
             .selected_file_root()
@@ -258,8 +271,13 @@ impl Workspace {
     }
 
     /// Clicks a transcript link (scripted setups, screenshots).
-    pub fn open_link_for_screenshot(&mut self, href: &str, cx: &mut Context<Self>) {
-        self.open_transcript_link(href, cx);
+    pub fn open_link_for_screenshot(
+        &mut self,
+        href: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_transcript_link(href, window, cx);
     }
 
     /// Opens every tool call of the selected thread's transcript (screenshots).

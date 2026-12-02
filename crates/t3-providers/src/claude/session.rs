@@ -1,6 +1,7 @@
 //! The per-thread Claude session: one CLI process, driven by an actor task that owns the
 //! transport, the control protocol (providers.md §2.3) and the active turn.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -13,6 +14,9 @@ use super::args::permission_mode;
 use super::models::reported_models;
 use super::turn::{ActiveTurn, Events};
 use super::usage;
+use crate::background::{
+    BackgroundKind, BackgroundReport, BackgroundTask, NoticeOutcome, WakeNotice,
+};
 use crate::error::{ProviderError, Result};
 use crate::events::{ProviderEvent, ProviderSessionState, SessionStatus};
 use crate::models::ProviderModel;
@@ -36,6 +40,8 @@ pub(crate) struct ClaudeSession {
 
 enum Command {
     StartTurn(TurnInput, oneshot::Sender<Result<()>>),
+    StartWake(TurnInput, oneshot::Sender<Result<()>>),
+    AwaitBackground(Vec<String>, bool, oneshot::Sender<Result<Vec<String>>>),
     Steer(SteerInput, oneshot::Sender<Result<()>>),
     Interrupt(String, oneshot::Sender<Result<()>>),
     Respond(RuntimeRequestResponse, oneshot::Sender<Result<()>>),
@@ -68,6 +74,11 @@ impl ClaudeSession {
             context_window: None,
             ready: Some(ready_tx),
             failed: false,
+            wake: None,
+            tool_names: HashMap::new(),
+            background: Vec::new(),
+            ended: HashMap::new(),
+            reports: Vec::new(),
         };
         let initialize = initialize_request(input);
         let actor = tokio::spawn(actor.run(command_rx, initialize));
@@ -127,6 +138,23 @@ impl ProviderSession for ClaudeSession {
         self.call(|tx| Command::StartTurn(input, tx)).await
     }
 
+    async fn start_wake_turn(&self, input: TurnInput) -> Result<()> {
+        self.call(|tx| Command::StartWake(input, tx)).await
+    }
+
+    async fn await_background_tasks(
+        &self,
+        task_ids: Vec<String>,
+        awaited: bool,
+    ) -> Result<Vec<String>> {
+        let (tx, rx) = oneshot::channel();
+        self.commands
+            .send(Command::AwaitBackground(task_ids, awaited, tx))
+            .await
+            .map_err(|_| ProviderError::SessionClosed)?;
+        rx.await.map_err(|_| ProviderError::SessionClosed)?
+    }
+
     async fn steer_turn(&self, input: SteerInput) -> Result<()> {
         self.call(|tx| Command::Steer(input, tx)).await
     }
@@ -169,9 +197,30 @@ struct Actor {
     ready: Option<oneshot::Sender<Result<()>>>,
     /// The handshake failed; the actor stops without reporting a second status.
     failed: bool,
+    /// What Claude said between turns, held for the turn that will show it.
+    wake: Option<WakeBuffer>,
+    /// Tool names by tool-use id, to tell a Monitor from a background shell.
+    tool_names: HashMap<String, String>,
+    /// Background work still running, in the order it started.
+    background: Vec<BackgroundTask>,
+    /// Work that left the roster before its notification arrived (Claude sends the roster
+    /// change first), so the notification can still name it.
+    ended: HashMap<String, BackgroundTask>,
+    /// What background work reported while no turn ran: what the next wake is about.
+    reports: Vec<BackgroundReport>,
+}
+
+/// Frames Claude sent while no turn ran (`wakeBuffers` in T3's adapter).
+#[derive(Default)]
+struct WakeBuffer {
+    frames: Vec<Value>,
+    /// Claude began a turn of its own and a turn for it was asked for.
+    requested: bool,
 }
 
 const INITIALIZE_ID: &str = "t3r_initialize";
+/// How many frames that start no wake are held between turns.
+const MAX_IDLE_FRAMES: usize = 10_000;
 
 impl Actor {
     async fn run(mut self, mut commands: mpsc::Receiver<Command>, initialize: Value) {
@@ -246,6 +295,12 @@ impl Actor {
             Command::StartTurn(input, reply) => {
                 let _ = reply.send(self.start_turn(input).await);
             }
+            Command::StartWake(input, reply) => {
+                let _ = reply.send(self.start_wake(input));
+            }
+            Command::AwaitBackground(task_ids, awaited, reply) => {
+                let _ = reply.send(Ok(self.await_background(&task_ids, awaited)));
+            }
             Command::Steer(input, reply) => {
                 let _ = reply.send(self.steer(input).await);
             }
@@ -267,19 +322,239 @@ impl Actor {
         }
         // Unreadable attachments fail before the turn exists, so nothing is left half started.
         let content = message_content(&input.message).await?;
+        // A wake Claude began before this message reached it replays into this turn; held
+        // frames of no wake are dropped.
+        let absorbed = self
+            .wake
+            .take()
+            .filter(|wake| wake.requested)
+            .map(|wake| wake.frames);
+        self.reports.clear();
         let mut out = Vec::new();
         let turn = ActiveTurn::start(
             &input.provider_turn_id,
             &self.native_thread_id,
             self.model.clone(),
             self.context_window,
-            &input.message,
+            Some(&input.message),
             &mut out,
         );
         self.turn = Some(turn);
         self.emit(out);
+        for frame in absorbed.unwrap_or_default() {
+            self.feed_turn(&frame);
+        }
         let uuid = uuid::Uuid::new_v4().to_string();
         self.write(user_message(content, &uuid, false)).await
+    }
+
+    /// The turn of a wake: replays what Claude already said in it; the rest arrives live.
+    fn start_wake(&mut self, input: TurnInput) -> Result<()> {
+        if self.turn.is_some() {
+            return Err(ProviderError::TurnInProgress);
+        }
+        let mut out = Vec::new();
+        let turn = ActiveTurn::start(
+            &input.provider_turn_id,
+            &self.native_thread_id,
+            self.model.clone(),
+            self.context_window,
+            None,
+            &mut out,
+        );
+        self.turn = Some(turn);
+        self.emit(out);
+        let frames = self.wake.take().map(|wake| wake.frames).unwrap_or_default();
+        if frames.is_empty() {
+            // The wake already went into a user turn: this one has nothing left to show.
+            self.feed_turn(
+                &json!({"type": "result", "subtype": "success", "num_turns": 0,
+                "result": "", "origin": {"kind": "task-notification"}}),
+            );
+        }
+        for frame in frames {
+            self.feed_turn(&frame);
+        }
+        Ok(())
+    }
+
+    /// `t3_background_wait`: marks the running tasks among `task_ids`; returns them.
+    fn await_background(&mut self, task_ids: &[String], awaited: bool) -> Vec<String> {
+        let mut matched = Vec::new();
+        for id in task_ids {
+            if let Some(task) = self.background.iter_mut().find(|t| &t.task_id == id) {
+                task.awaited = awaited;
+                if !matched.contains(id) {
+                    matched.push(id.clone());
+                }
+            }
+        }
+        if !matched.is_empty() {
+            self.emit_background();
+        }
+        matched
+    }
+
+    fn emit_background(&self) {
+        self.emit(vec![ProviderEvent::BackgroundTasksUpdated {
+            tasks: self.background.clone(),
+        }]);
+    }
+
+    /// Keeps the background roster (and tool names) up to date from any frame.
+    fn observe(&mut self, frame: &Value) {
+        let subtype = frame["subtype"].as_str().unwrap_or_default();
+        match (frame["type"].as_str().unwrap_or_default(), subtype) {
+            ("assistant", _) => {
+                for block in frame["message"]["content"].as_array().into_iter().flatten() {
+                    if let (Some("tool_use"), Some(id), Some(name)) = (
+                        block["type"].as_str(),
+                        block["id"].as_str(),
+                        block["name"].as_str(),
+                    ) {
+                        self.tool_names.insert(id.to_owned(), name.to_owned());
+                    }
+                }
+            }
+            ("system", "task_started") if frame["is_backgrounded"] == true => {
+                let Some(task_id) = frame["task_id"].as_str() else {
+                    return;
+                };
+                if self.background.iter().any(|t| t.task_id == task_id) {
+                    return;
+                }
+                let tool_use_id = frame["tool_use_id"].as_str().map(String::from);
+                self.background.push(BackgroundTask {
+                    task_id: task_id.to_owned(),
+                    kind: self.task_kind(frame["task_type"].as_str(), tool_use_id.as_deref()),
+                    description: frame["description"].as_str().map(String::from),
+                    tool_use_id,
+                    awaited: false,
+                });
+                self.emit_background();
+            }
+            ("system", "task_notification") => {
+                let task_id = frame["task_id"].as_str().unwrap_or_default();
+                let running = self
+                    .background
+                    .iter()
+                    .position(|t| t.task_id == task_id)
+                    .map(|i| self.background.remove(i));
+                let changed = running.is_some();
+                let running = running.or_else(|| self.ended.remove(task_id));
+                let tool_use_id = frame["tool_use_id"].as_str();
+                let report = BackgroundReport {
+                    kind: running.as_ref().map_or_else(
+                        || self.task_kind(frame["task_type"].as_str(), tool_use_id),
+                        |t| t.kind,
+                    ),
+                    label: running.as_ref().and_then(|t| t.description.clone()),
+                    outcome: match frame["status"].as_str() {
+                        Some("completed") => NoticeOutcome::Completed,
+                        Some("failed") => NoticeOutcome::Failed,
+                        Some("stopped" | "killed") => NoticeOutcome::Cancelled,
+                        _ => NoticeOutcome::Unknown,
+                    },
+                    exit_code: frame["summary"].as_str().and_then(exit_code),
+                };
+                if self.turn.is_none() {
+                    self.reports.push(report);
+                }
+                if changed {
+                    self.emit_background();
+                }
+            }
+            ("system", "background_tasks_changed") => {
+                let listed: Vec<&str> = frame["tasks"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|t| t["task_id"].as_str())
+                    .collect();
+                let (kept, left): (Vec<_>, Vec<_>) = std::mem::take(&mut self.background)
+                    .into_iter()
+                    .partition(|t| listed.contains(&t.task_id.as_str()));
+                self.background = kept;
+                if !left.is_empty() {
+                    for task in left {
+                        self.ended.insert(task.task_id.clone(), task);
+                    }
+                    self.emit_background();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn task_kind(&self, task_type: Option<&str>, tool_use_id: Option<&str>) -> BackgroundKind {
+        let tool = tool_use_id.and_then(|id| self.tool_names.get(id));
+        match task_type {
+            _ if tool.is_some_and(|t| t == "Monitor") => BackgroundKind::Monitor,
+            Some("local_bash") => BackgroundKind::Command,
+            Some("local_agent" | "remote_agent") => BackgroundKind::Subagent,
+            _ => BackgroundKind::BackgroundTask,
+        }
+    }
+
+    /// A frame while no turn runs: Claude may be starting a turn of its own (a background
+    /// task or monitor reported back). Its frames are held for the turn that will show them,
+    /// which is asked for once a root frame proves the wake began (T3's `offerWakeContinuation`).
+    fn on_idle_frame(&mut self, frame: Value) {
+        let kind = frame["type"].as_str().unwrap_or_default();
+        if !matches!(
+            kind,
+            "system" | "stream_event" | "assistant" | "user" | "result"
+        ) {
+            return;
+        }
+        let root = frame["parent_tool_use_id"].is_null();
+        let requested = self.wake.as_ref().is_some_and(|wake| wake.requested);
+        // Claude settles some notifications without a reply: nothing to show.
+        if kind == "result" && root && !requested && empty_notification_result(&frame) {
+            self.wake = None;
+            self.reports.clear();
+            return;
+        }
+        let starts = root
+            && (matches!(kind, "stream_event" | "assistant" | "user" | "result")
+                || frame["subtype"] == "init");
+        let wake = self.wake.get_or_insert_with(WakeBuffer::default);
+        // A background subagent can stream for a long time with no wake: keep only its latest
+        // frames until one begins.
+        if !wake.requested && wake.frames.len() >= MAX_IDLE_FRAMES {
+            wake.frames.drain(..MAX_IDLE_FRAMES / 2);
+        }
+        wake.frames.push(frame);
+        if !starts || wake.requested {
+            return;
+        }
+        wake.requested = true;
+        let detail = wake
+            .frames
+            .iter()
+            .rev()
+            .filter(|f| f["subtype"] == "task_notification")
+            .filter_map(|f| f["summary"].as_str())
+            .find(|s| !s.is_empty())
+            .map(String::from);
+        let notice = WakeNotice::from_reports(&std::mem::take(&mut self.reports));
+        self.emit(vec![ProviderEvent::WakeRequested { notice, detail }]);
+    }
+
+    /// Feeds a frame to the running turn, ending it on its terminal.
+    fn feed_turn(&mut self, frame: &Value) {
+        let mut out = Vec::new();
+        let terminal = self
+            .turn
+            .as_mut()
+            .and_then(|t| t.on_message(frame, &mut out));
+        if let Some(terminal) = terminal {
+            if let Some(turn) = self.turn.take() {
+                self.context_window = turn.context_window().or(self.context_window);
+            }
+            out.push(ProviderEvent::TurnTerminal(terminal));
+        }
+        self.emit(out);
     }
 
     fn active_turn(&mut self, turn_id: &str) -> Result<&mut ActiveTurn> {
@@ -354,18 +629,12 @@ impl Actor {
                 self.emit(out);
             }
             _ => {
-                let mut out = Vec::new();
-                let terminal = self
-                    .turn
-                    .as_mut()
-                    .and_then(|t| t.on_message(&frame, &mut out));
-                if let Some(terminal) = terminal {
-                    if let Some(turn) = self.turn.take() {
-                        self.context_window = turn.context_window().or(self.context_window);
-                    }
-                    out.push(ProviderEvent::TurnTerminal(terminal));
+                self.observe(&frame);
+                if self.turn.is_none() {
+                    self.on_idle_frame(frame);
+                } else {
+                    self.feed_turn(&frame);
                 }
-                self.emit(out);
             }
         }
     }
@@ -485,6 +754,22 @@ async fn message_content(message: &TurnMessage) -> Result<Value> {
         blocks.push(json!({"type": "text", "text": text}));
     }
     Ok(Value::Array(blocks))
+}
+
+/// The empty result Claude settles a notification with when it has nothing to say
+/// (`isClaudeEmptyTaskNotificationSuccess`).
+fn empty_notification_result(result: &Value) -> bool {
+    result["origin"]["kind"] == "task-notification"
+        && result["subtype"] == "success"
+        && result["is_error"] != true
+        && result["num_turns"] == 0
+        && result["result"].as_str().is_none_or(str::is_empty)
+}
+
+/// `… (exit code 2)` in a background command's notification summary.
+fn exit_code(summary: &str) -> Option<i64> {
+    let rest = &summary[summary.rfind("(exit code ")? + "(exit code ".len()..];
+    rest[..rest.find(')')?].trim().parse().ok()
 }
 
 /// An `SDKUserMessage` line. The uuid lets results echo which prompts Claude read.

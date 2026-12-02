@@ -72,6 +72,19 @@ impl LiveSession {
         self.with(|s| Box::pin(s.start_turn(input))).await
     }
 
+    pub async fn start_wake_turn(&self, input: TurnInput) -> Result<()> {
+        self.with(|s| Box::pin(s.start_wake_turn(input))).await
+    }
+
+    pub async fn await_background_tasks(
+        &self,
+        task_ids: Vec<String>,
+        awaited: bool,
+    ) -> Result<Vec<String>> {
+        self.with(|s| Box::pin(s.await_background_tasks(task_ids, awaited)))
+            .await
+    }
+
     pub async fn steer_turn(&self, input: SteerInput) -> Result<()> {
         self.with(|s| Box::pin(s.steer_turn(input))).await
     }

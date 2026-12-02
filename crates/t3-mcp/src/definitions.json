@@ -1132,6 +1132,145 @@
   }
  },
  {
+  "name": "t3_background_wait",
+  "title": "Wait on background work",
+  "description": "Keep this thread in Working while background work runs. Pass its task ID once started. Not for work left running (dev server, watcher). `waiting=false` clears. Doesn't stop tasks.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "taskIds": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     },
+     "minItems": 1,
+     "maxItems": 20
+    },
+    "waiting": {
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "taskIds"
+   ]
+  },
+  "outputSchema": {
+   "type": "object",
+   "properties": {
+    "matched": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     }
+    },
+    "unmatched": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     }
+    }
+   },
+   "required": [
+    "matched",
+    "unmatched"
+   ],
+   "additionalProperties": true
+  },
+  "annotations": {
+   "title": "Wait on background work",
+   "readOnlyHint": true,
+   "destructiveHint": false,
+   "idempotentHint": false,
+   "openWorldHint": true
+  }
+ },
+ {
+  "name": "request_secret",
+  "title": "Request a secret from the user",
+  "description": "Ask for secrets in a private card, one value per single-line input; never combine values in one. Open it, don't offer it. Returns one-use `secretRef`, or `delivery: \"file\"` a file read only in its command, e.g. `adb pair <ip:port> \"$(cat <file>)\"`. Asked how: call now. Sign-in link: `url`. Pasted secret for child/script: `value`. Never from an old thread.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "label": {
+     "type": "string"
+    },
+    "reason": {
+     "type": "string"
+    },
+    "url": {
+     "type": "string",
+     "description": "Sign-in or setup page for the value. Shown as a button."
+    },
+    "placeholder": {
+     "type": "string"
+    },
+    "delivery": {
+     "type": "string",
+     "enum": [
+      "secretRef",
+      "file"
+     ],
+     "description": "secretRef (default) for a T3 tool; file for a command."
+    },
+    "fields": {
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "name": {
+        "type": "string"
+       },
+       "label": {
+        "type": "string"
+       },
+       "placeholder": {
+        "type": "string"
+       },
+       "secret": {
+        "type": "boolean",
+        "description": "false shows the typed value, e.g. an email."
+       }
+      },
+      "required": [
+       "name",
+       "label"
+      ]
+     },
+     "minItems": 1,
+     "maxItems": 8,
+     "description": "Values only the user has, in one card, e.g. email + password, with delivery \"file\". Returns `files` by name."
+    },
+    "value": {
+     "type": "string",
+     "description": "Pasted in this thread; no card."
+    },
+    "timeoutMs": {
+     "type": "integer",
+     "minimum": 1000,
+     "maximum": 3600000
+    },
+    "clientRequestId": {
+     "type": "string",
+     "description": "Retry key."
+    }
+   },
+   "required": [
+    "label",
+    "reason"
+   ]
+  },
+  "annotations": {
+   "title": "Request a secret from the user",
+   "readOnlyHint": false,
+   "destructiveHint": false,
+   "idempotentHint": false,
+   "openWorldHint": true
+  },
+  "_meta": {
+   "anthropic/alwaysLoad": true
+  }
+ },
+ {
   "name": "create_threads",
   "title": "Create T3 threads",
   "description": "Create new top-level threads in this checkout. Not delegation. One thread or its own worktree: `t3_thread_launch`. Project, branch, and worktree inherit.",
@@ -7303,6 +7442,51 @@
    "destructiveHint": false,
    "idempotentHint": true,
    "openWorldHint": false
+  }
+ },
+ {
+  "name": "send_to_user",
+  "title": "Send a message to the user",
+  "description": "Show the user a Markdown message in this thread, exactly as written, before your turn ends. Use it for content the user must read in full mid-turn, such as a draft, a code block, or what a question you are about to ask refers to. Don't repeat it in your reply.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "message": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 4000,
+     "description": "Markdown, shown verbatim."
+    }
+   },
+   "required": [
+    "message"
+   ]
+  },
+  "outputSchema": {
+   "type": "object",
+   "properties": {
+    "sentMessage": {
+     "type": "string"
+    },
+    "message": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "sentMessage",
+    "message"
+   ],
+   "additionalProperties": true
+  },
+  "annotations": {
+   "title": "Send a message to the user",
+   "readOnlyHint": true,
+   "destructiveHint": false,
+   "idempotentHint": false,
+   "openWorldHint": false
+  },
+  "_meta": {
+   "anthropic/alwaysLoad": true
   }
  }
 ]

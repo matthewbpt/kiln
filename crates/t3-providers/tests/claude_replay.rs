@@ -848,3 +848,221 @@ async fn a_message_with_attachments_reaches_claude_as_image_blocks_and_saved_pat
     replay.script.finished().await.unwrap();
     session.close().await;
 }
+
+/// A `/compact` turn (captured from `claude` 2.1.333): the CLI reports `status: compacting`, then
+/// a `compact_boundary` with the token counts, a synthetic summary message and an empty result.
+/// The turn shows one compaction item (T3's `compaction`, `ClaudeAdapterV2.ts:12162`) and the
+/// session goes on to the next turn.
+#[tokio::test]
+async fn a_compaction_shows_as_one_item_and_the_session_goes_on() {
+    let replay = replay("claude_compact");
+    let (session, mut events) = open(&replay, RuntimeMode::FullAccess).await;
+    let prompts = replay.prompts();
+
+    session
+        .start_turn(turn("turn-1", "msg-1", &prompts[0]))
+        .await
+        .unwrap();
+    collect_turn(&mut events).await;
+    session
+        .start_turn(turn("turn-2", "msg-2", &prompts[1]))
+        .await
+        .unwrap();
+    let compacted = collect_turn(&mut events).await;
+    let items: Vec<String> = describe_all(&compacted)
+        .into_iter()
+        .filter(|d| d.starts_with("item compaction") || d.starts_with("terminal"))
+        .collect();
+    assert_eq!(
+        items,
+        [
+            "item compaction 2942b456-7ed8-4aea-8ac1-6c202232b4b6 running: Compacting context null→null",
+            "item compaction 2942b456-7ed8-4aea-8ac1-6c202232b4b6 completed: Context compacted 39299→10686",
+            "terminal turn-2 completed",
+        ]
+    );
+    // The summary Claude continues from is not a message of the transcript.
+    assert!(
+        !describe_all(&compacted)
+            .iter()
+            .any(|d| d.contains("being continued"))
+    );
+    // After compacting, the context holds what the boundary says is left.
+    assert_eq!(
+        token_usages(&compacted).last().unwrap()["usedTokens"],
+        10_686
+    );
+
+    session
+        .start_turn(turn("turn-3", "msg-3", &prompts[2]))
+        .await
+        .unwrap();
+    let after = collect_turn(&mut events).await;
+    assert_eq!(
+        describe_all(&after).last().unwrap(),
+        "terminal turn-3 completed"
+    );
+    replay.script.finished().await.unwrap();
+    session.close().await;
+}
+
+/// Waits for the adapter to ask for a turn of its own, and says what it asked with.
+async fn wake_requested(events: &mut t3_providers::provider::EventStream) -> serde_json::Value {
+    let seen = collect_until(events, |e| matches!(e, ProviderEvent::WakeRequested { .. })).await;
+    serde_json::to_value(seen.last().unwrap()).unwrap()
+}
+
+/// T3's `claude_background_task_wake` recording: a background Bash finishes after the turn
+/// that started it, and Claude starts a turn on its own (`task_notification`, then `init`,
+/// assistant, result). The adapter asks for a turn to carry it, which replays what Claude
+/// already said without writing a prompt, and the session then takes the next user turn.
+#[tokio::test]
+async fn a_background_task_finishing_after_the_turn_starts_a_wake_turn() {
+    let replay = replay("claude_background_task_wake");
+    let (session, mut events) = open(&replay, RuntimeMode::FullAccess).await;
+    let prompts = replay.prompts();
+
+    session
+        .start_turn(turn("turn-1", "msg-1", &prompts[0]))
+        .await
+        .unwrap();
+    let first = collect_turn(&mut events).await;
+    assert_eq!(
+        describe_all(&first).last().unwrap(),
+        "terminal turn-1 completed"
+    );
+
+    let wake = wake_requested(&mut events).await;
+    assert_eq!(
+        wake["notice"],
+        json!({
+            "source": {"kind": "command"},
+            "outcome": "completed",
+            "summary": "Command \"Background sleep test\" finished (exit 0)",
+        })
+    );
+    assert_eq!(
+        wake["detail"],
+        "Background command \"Background sleep test\" completed (exit code 0)"
+    );
+
+    session
+        .start_wake_turn(turn("turn-2", "msg-2", ""))
+        .await
+        .unwrap();
+    let woke = collect_turn(&mut events).await;
+    let woke = describe_all(&woke);
+    assert!(woke.contains(&"turn turn-2 running".to_owned()), "{woke:?}");
+    assert!(
+        woke.iter()
+            .any(|d| d.starts_with("item assistant_message") && d.ends_with("completed: WAKE_DONE")),
+        "{woke:?}"
+    );
+    assert!(
+        !woke.iter().any(|d| d.starts_with("item user_message")),
+        "{woke:?}"
+    );
+    assert_eq!(woke.last().unwrap(), "terminal turn-2 completed");
+
+    session
+        .start_turn(turn("turn-3", "msg-3", &prompts[1]))
+        .await
+        .unwrap();
+    let after = describe_all(&collect_turn(&mut events).await);
+    assert!(
+        after.iter().any(|d| d.ends_with("completed: USER_REPLY")),
+        "{after:?}"
+    );
+    replay.script.finished().await.unwrap();
+    session.close().await;
+}
+
+/// T3's `claude_background_monitor_wake`: a Monitor's stream ends after its turn. The wake
+/// names the monitor (told from a background shell by the tool that started it).
+#[tokio::test]
+async fn a_monitor_ending_after_the_turn_starts_a_wake_turn() {
+    let replay = replay("claude_background_monitor_wake");
+    let (session, mut events) = open(&replay, RuntimeMode::FullAccess).await;
+    let prompts = replay.prompts();
+
+    session
+        .start_turn(turn("turn-1", "msg-1", &prompts[0]))
+        .await
+        .unwrap();
+    collect_turn(&mut events).await;
+    let wake = wake_requested(&mut events).await;
+    assert_eq!(
+        wake["notice"],
+        json!({
+            "source": {"kind": "monitor"},
+            "outcome": "completed",
+            "summary": "Monitor \"Background monitor test\" finished",
+        })
+    );
+    // The recording ends with Claude's exit right after the wake.
+    replay.script.finished().await.unwrap();
+    session.close().await;
+}
+
+/// T3's `claude_background_wake_before_queued_prompt`: background subagents report back both
+/// between turns (a wake of its own) and while a prompt waits in Claude's queue, where Claude
+/// runs the wake first. That wake's result is not the prompt turn's end.
+#[tokio::test]
+async fn a_wake_run_ahead_of_a_queued_prompt_does_not_end_the_prompts_turn() {
+    let replay = replay("claude_background_wake_before_queued_prompt");
+    let (session, mut events) = open(&replay, RuntimeMode::FullAccess).await;
+    let prompts = replay.prompts();
+    let last_text = |events: &[ProviderEvent]| {
+        describe_all(events)
+            .into_iter()
+            .rev()
+            .find(|d| d.starts_with("item assistant_message"))
+            .unwrap()
+    };
+
+    session
+        .start_turn(turn("turn-1", "msg-1", &prompts[0]))
+        .await
+        .unwrap();
+    assert!(last_text(&collect_turn(&mut events).await).ends_with("LAUNCHED"));
+    wake_requested(&mut events).await;
+    session
+        .start_wake_turn(turn("wake-1", "msg-w1", ""))
+        .await
+        .unwrap();
+    let woke = collect_turn(&mut events).await;
+    assert!(last_text(&woke).ends_with("A_REPORTED"));
+    assert_eq!(
+        describe_all(&woke).last().unwrap(),
+        "terminal wake-1 completed"
+    );
+
+    session
+        .start_turn(turn("turn-2", "msg-2", &prompts[1]))
+        .await
+        .unwrap();
+    assert!(last_text(&collect_turn(&mut events).await).ends_with("B_STOPPED"));
+
+    session
+        .start_turn(turn("turn-3", "msg-3", &prompts[2]))
+        .await
+        .unwrap();
+    let third = collect_turn(&mut events).await;
+    assert!(
+        last_text(&third).ends_with("RESUMED"),
+        "{:?}",
+        describe_all(&third)
+    );
+    assert_eq!(
+        describe_all(&third).last().unwrap(),
+        "terminal turn-3 completed"
+    );
+
+    session
+        .start_turn(turn("turn-4", "msg-4", &prompts[3]))
+        .await
+        .unwrap();
+    assert!(last_text(&collect_turn(&mut events).await).ends_with("ALL_DONE"));
+    replay.script.finished().await.unwrap();
+    session.close().await;
+}

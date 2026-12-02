@@ -408,6 +408,23 @@ async fn malformed_thread_tool_calls_are_refused_like_the_real_server() {
             "t3_thread_update",
             json!({"action": "regenerate_title", "title": "x"}),
         ),
+        ("send_to_user", json!({})),
+        ("send_to_user", json!({"message": ""})),
+        ("send_to_user", json!({"message": "z".repeat(4001)})),
+        ("request_secret", json!({})),
+        ("request_secret", json!({"label": "Token"})),
+        (
+            "request_secret",
+            json!({"label": "Token", "reason": "r", "delivery": "env"}),
+        ),
+        (
+            "request_secret",
+            json!({"label": "Token", "reason": "r", "fields": []}),
+        ),
+        (
+            "request_secret",
+            json!({"label": "Token", "reason": "r", "timeoutMs": 10}),
+        ),
     ] {
         let params = json!({"name": tool, "arguments": arguments});
         let want = theirs.rpc("tools/call", params.clone()).await;

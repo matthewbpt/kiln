@@ -26,6 +26,9 @@ enum ToolId {
     DelegateTask,
     TaskStatus,
     TaskCancel,
+    BackgroundWait,
+    RequestSecret,
+    SendToUser,
     CreateThreads,
     ThreadUpdate,
     ThreadOrganize,
@@ -92,6 +95,20 @@ const TABLE: &[(&str, ToolId, Access, Visibility, Option<Capability>)] = &[
         Access::ActsAsCaller,
         Visibility::ThreadsOnly,
         Some(Capability::Orchestration),
+    ),
+    (
+        "t3_background_wait",
+        ToolId::BackgroundWait,
+        Access::ReadsAsCaller,
+        Visibility::ThreadsWithBackgroundWait,
+        None,
+    ),
+    (
+        "request_secret",
+        ToolId::RequestSecret,
+        Access::ActsAsCaller,
+        Visibility::ThreadsOnly,
+        None,
     ),
     (
         "create_threads",
@@ -330,6 +347,13 @@ const TABLE: &[(&str, ToolId, Access, Visibility, Option<Capability>)] = &[
         Access::Reads,
         Visibility::Everyone,
         Some(Capability::Issues),
+    ),
+    (
+        "send_to_user",
+        ToolId::SendToUser,
+        Access::ActsAsCaller,
+        Visibility::ThreadsOnly,
+        None,
     ),
 ];
 
@@ -602,6 +626,25 @@ impl Tool {
             }
             ToolId::TaskStatus => api.task_status(caller, parse(arguments)?).await,
             ToolId::TaskCancel => api.task_cancel(caller, parse(arguments)?).await,
+            ToolId::BackgroundWait => {
+                let mut input: BackgroundWaitInput = parse(arguments)?;
+                for id in &mut input.task_ids {
+                    *id = id.trim().to_owned();
+                }
+                if input.task_ids.iter().any(String::is_empty) {
+                    return Err("\"taskIds\" must not hold empty ids".into());
+                }
+                api.background_wait(caller, input).await
+            }
+            ToolId::RequestSecret => api.request_secret(caller, parse(arguments)?).await,
+            ToolId::SendToUser => {
+                let input: SendToUserInput = parse(arguments)?;
+                // The transcript shows the call's input; nothing else is needed.
+                Ok(json!({
+                    "sentMessage": input.message,
+                    "message": "Shown to the user. Don't repeat it.",
+                }))
+            }
             ToolId::CreateThreads => {
                 let wire: CreateThreadsWire = parse(arguments)?;
                 let mut specs = Vec::with_capacity(wire.threads.len());
@@ -814,6 +857,8 @@ mod tests {
                 "delegate_task",
                 "task_status",
                 "task_cancel",
+                "t3_background_wait",
+                "request_secret",
                 "create_threads",
                 "t3_thread_list",
                 "t3_thread_read",
@@ -848,6 +893,7 @@ mod tests {
                 "link_issue",
                 "unlink_issue",
                 "list_thread_issues",
+                "send_to_user",
             ]
         );
         for tool in &registry.tools {

@@ -90,6 +90,8 @@ pub(crate) struct Inner {
     pub providers: ProviderRegistry,
     pub sessions: Sessions,
     pub mcp_tokens: McpTokens,
+    /// Answers to `request_secret` cards, until the asking call takes them.
+    pub secrets: crate::secrets::SecretRequests,
     /// Set once the server knows where it listens.
     pub mcp_endpoint: OnceLock<String>,
     /// Whether this home may hold scratch folders (it must not sit inside a git work tree).
@@ -127,11 +129,12 @@ impl Orchestrator {
                 clock: parts.clock,
                 environment_id: parts.environment_id,
                 worktrees_dir: parts.worktrees_dir,
-                home: parts.home,
                 descriptor: parts.descriptor,
                 providers: parts.providers,
                 sessions: Sessions::default(),
                 mcp_tokens: McpTokens::new(),
+                secrets: crate::secrets::SecretRequests::new(&parts.home),
+                home: parts.home,
                 mcp_endpoint: OnceLock::new(),
                 scratch_available: OnceLock::new(),
                 bus,

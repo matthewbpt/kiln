@@ -17,9 +17,10 @@ use crate::model::{
     ApprovalDecision, ApprovalState, ArchivedSnapshot, BadgeKind, ChangedFile, Command,
     ConnectionState, DefaultWorkspace, DirectoryEntry, DirectoryListing, EntryKind, Environment,
     EnvironmentId, EnvironmentKind, FileBody, FileEntry, GitRef, ItemId, ItemKind, ModelSelection,
-    PendingRequest, PlanStep, PlanStepStatus, Project, ProjectChange, ProjectId, ProjectScript,
-    ProjectSettings, ProviderKind, PullRequestBadge, PullRequestRef, PullRequestState, Question,
-    QuestionOption, QuestionState, RefList, RequestId, RevertPoint, RuntimeMode, SessionStatus,
+    NoticeTone, PendingRequest, PlanStep, PlanStepStatus, Project, ProjectChange, ProjectId,
+    ProjectScript, ProjectSettings, ProviderKind, PullRequestBadge, PullRequestRef,
+    PullRequestState, Question, QuestionOption, QuestionState, RefList, RequestId, RevertPoint,
+    RuntimeMode, SecretAnswer, SecretCard, SecretCardField, SecretCardStatus, SessionStatus,
     ThreadActivity, ThreadCheckpoints, ThreadId, ThreadPullRequests, ThreadShell, ToolStatus,
     TranscriptItem, TurnChanges, WorkspacePlan,
 };
@@ -867,6 +868,17 @@ fn transcript_item(
                 tool("Web search", summary.join(", "), detail),
             )
         }
+        B::DynamicTool(t)
+            if is_send_to_user(t.tool_name.as_deref()) && t.input["message"].is_string() =>
+        {
+            (
+                item.id.as_str(),
+                ItemKind::AssistantMessage {
+                    markdown: t.input["message"].as_str().unwrap_or_default().to_owned(),
+                    streaming: false,
+                },
+            )
+        }
         B::DynamicTool(t) => {
             let name = t.tool_name.as_deref().unwrap_or("Tool");
             let summary = compact_json(&t.input, 120);
@@ -1014,6 +1026,30 @@ fn transcript_item(
                 },
             )
         }
+        B::SecretRequest(card) => (
+            item.id.as_str(),
+            ItemKind::SecretRequest(secret_card(item.id.as_str(), card)),
+        ),
+        B::Compaction(c) => (
+            item.id.as_str(),
+            ItemKind::Notice {
+                text: compaction_label(item.status, c),
+                tone: match item.status {
+                    wire::ItemStatus::Failed => NoticeTone::Error,
+                    _ => NoticeTone::Info,
+                },
+            },
+        ),
+        B::Notification(n) => (
+            item.id.as_str(),
+            ItemKind::Notice {
+                text: n.summary.clone(),
+                tone: match n.outcome {
+                    wire::NotificationOutcome::Failed => NoticeTone::Error,
+                    _ => NoticeTone::Info,
+                },
+            },
+        ),
         B::Error(e) => (
             item.id.as_str(),
             ItemKind::Error {
@@ -1038,6 +1074,121 @@ fn transcript_item(
         created_at,
         kind,
     })
+}
+
+fn secret_card(turn_item_id: &str, card: &wire::SecretRequestItem) -> SecretCard {
+    let fields = match &card.fields {
+        Some(fields) => fields
+            .iter()
+            .map(|field| SecretCardField {
+                name: Some(field.name.clone()),
+                label: field.label.clone(),
+                placeholder: field.placeholder.clone(),
+                secret: field.secret != Some(false),
+            })
+            .collect(),
+        None => vec![SecretCardField {
+            name: None,
+            label: card.label.clone(),
+            placeholder: card.placeholder.clone(),
+            secret: true,
+        }],
+    };
+    SecretCard {
+        turn_item_id: turn_item_id.to_owned(),
+        label: card.label.clone(),
+        reason: card.reason.clone(),
+        url: card.url.clone(),
+        to_file: card.delivery.as_deref() == Some("file"),
+        fields,
+        status: match card.secret_status {
+            wire::SecretRequestStatus::Pending => SecretCardStatus::Pending,
+            wire::SecretRequestStatus::Saved => SecretCardStatus::Saved,
+            wire::SecretRequestStatus::Declined => SecretCardStatus::Declined,
+            wire::SecretRequestStatus::Cancelled => SecretCardStatus::Cancelled,
+        },
+    }
+}
+
+/// `secrets.answerRequest`'s payload (`SecretRequestAnswerInput`).
+pub fn secret_answer_payload(thread_id: &str, turn_item_id: &str, answer: &SecretAnswer) -> Value {
+    let answer = match answer {
+        SecretAnswer::Decline => serde_json::json!({"type": "decline"}),
+        SecretAnswer::Save(values) => match values.as_slice() {
+            [(None, value)] => serde_json::json!({"type": "save", "secret": value}),
+            values => serde_json::json!({"type": "save", "values": values
+                .iter()
+                .map(|(name, value)| (name.clone().unwrap_or_default(), Value::String(value.clone())))
+                .collect::<serde_json::Map<_, _>>()}),
+        },
+    };
+    serde_json::json!({"threadId": thread_id, "turnItemId": turn_item_id, "answer": answer})
+}
+
+/// T3's own `send_to_user` tool, however the provider names it (`resolveT3McpToolId`):
+/// `mcp__t3-code__send_to_user`, `t3-code.send_to_user` or bare.
+fn is_send_to_user(tool_name: Option<&str>) -> bool {
+    let Some(name) = tool_name else {
+        return false;
+    };
+    let server = name
+        .strip_prefix("mcp__")
+        .and_then(|rest| rest.strip_suffix("__send_to_user"))
+        .or_else(|| name.strip_suffix(".send_to_user"));
+    match server {
+        Some(server) => matches!(
+            server.to_ascii_lowercase().as_str(),
+            "t3-code" | "t3_code" | "t3code" | "t3-code-direct" | "t3_code_direct"
+        ),
+        None => name == "send_to_user",
+    }
+}
+
+/// `contextCompactionLabel` (`client-runtime/src/work-log/presentation.ts`).
+fn compaction_label(status: wire::ItemStatus, item: &wire::CompactionItem) -> String {
+    use wire::ItemStatus as S;
+    match status {
+        S::Failed => "Context compaction failed".into(),
+        S::Cancelled | S::Interrupted => "Context compaction stopped".into(),
+        S::Idle | S::Pending | S::Running | S::Waiting => "Compacting context".into(),
+        S::Completed => match (item.before_token_count, item.after_token_count) {
+            (Some(before), Some(after)) => format!(
+                "Context compacted {} → {} tokens",
+                compaction_tokens(before),
+                compaction_tokens(after)
+            ),
+            _ => "Context compacted".into(),
+        },
+    }
+}
+
+/// `formatTokens` (`shared/src/usageFormat.ts`): `950`, `1.25K`, `39.3K`, `120K`, `1.5M`.
+fn compaction_tokens(value: u64) -> String {
+    if value < 1_000 {
+        return value.to_string();
+    }
+    let trim = |x: f64| {
+        let digits = if x >= 100.0 {
+            0
+        } else if x >= 10.0 {
+            1
+        } else {
+            2
+        };
+        let text = format!("{x:.digits$}");
+        match text.split_once('.') {
+            Some((whole, fraction)) if fraction.chars().all(|c| c == '0') => whole.to_owned(),
+            _ => text,
+        }
+    };
+    let mut scaled = value as f64 / 1_000.0;
+    let suffixes = ["K", "M", "B", "T"];
+    let mut unit = 0;
+    while trim(scaled).parse::<f64>().unwrap_or(0.0) >= 1_000.0 && unit < suffixes.len() - 1 {
+        scaled /= 1_000.0;
+        unit += 1;
+    }
+    format!("{}{}", trim(scaled), suffixes[unit])
 }
 
 fn question(q: &wire::UserInputQuestion) -> Question {
@@ -1467,7 +1618,9 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
         | Command::OpenLinkedThread { .. }
         | Command::RetryLinkedThread { .. }
         | Command::LoadEarlierLinked { .. }
-        | Command::LoadDiff { .. } => None,
+        | Command::LoadDiff { .. }
+        | Command::AnswerSecret { .. }
+        | Command::LoadMarkdownImage { .. } => None,
     }
 }
 

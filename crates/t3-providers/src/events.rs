@@ -38,6 +38,23 @@ pub enum ProviderEvent {
     /// to a turn; consumers merge the windows into the instance's usage snapshot by `id`.
     #[serde(rename = "usage_limits.updated")]
     UsageLimitsUpdated { windows: Vec<UsageWindow> },
+    /// The provider began a turn on its own between turns (background work it ran reported
+    /// back). The orchestrator starts a run for it with
+    /// [`ProviderSession::start_wake_turn`](crate::provider::ProviderSession::start_wake_turn),
+    /// which shows what the provider already did. `detail` is the provider's own words, for the
+    /// run's message text.
+    #[serde(rename = "wake.requested")]
+    WakeRequested {
+        notice: crate::background::WakeNotice,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
+    /// The background work the session still runs past its turns (the provider thread's
+    /// `pendingBackgroundTasks`), in full each time it changes.
+    #[serde(rename = "background_tasks.updated")]
+    BackgroundTasksUpdated {
+        tasks: Vec<crate::background::BackgroundTask>,
+    },
 }
 
 /// `ServerProviderUsageWindow` (`providerUsageLimits.ts`), with the reset as epoch seconds.
@@ -240,6 +257,13 @@ pub enum TurnItemKind {
     },
     Error {
         failure: ProviderFailure,
+    },
+    /// The provider compacted the conversation's context (`compaction`).
+    Compaction {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        before_token_count: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        after_token_count: Option<u64>,
     },
 }
 

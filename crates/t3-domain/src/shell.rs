@@ -102,7 +102,14 @@ pub fn thread_shell(projection: &ThreadProjection) -> ThreadShell {
                 t3_protocol::orchestration::PlanBody::ProposedPlan { .. }
             ) && plan.status == t3_protocol::orchestration::PlanStatus::Active
         }),
-        pending_background_tasks: Some(vec![]),
+        pending_background_tasks: Some(
+            projection
+                .provider_threads
+                .iter()
+                .find(|pt| Some(&pt.id) == thread.active_provider_thread_id.as_ref())
+                .and_then(|pt| pt.pending_background_tasks.clone())
+                .unwrap_or_default(),
+        ),
         provider_instance_history: Some(provider_instance_history(projection)),
         goal: Some(
             projection

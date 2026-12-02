@@ -199,6 +199,8 @@ fn kinds(items: &[TranscriptItem]) -> Vec<&'static str> {
             ItemKind::Plan { .. } => "plan",
             ItemKind::Error { .. } => "error",
             ItemKind::TurnChanges(_) => "changes",
+            ItemKind::Notice { .. } => "notice",
+            ItemKind::SecretRequest(_) => "secret",
         })
         .collect()
 }
@@ -264,6 +266,227 @@ fn commands_become_bash_tool_calls_with_output_and_failures_show_as_failed() {
         .filter(|i| matches!(&i.kind, ItemKind::ToolCall { name, .. } if name == "ToolSearch"))
         .count();
     assert!(tools > 0, "dynamic tools keep their tool name");
+}
+
+/// The real fixture with its timeline replaced by one hand-written row: a command item's base
+/// fields with `body` laid over them.
+fn projection_with_row(body: Value) -> wire::ThreadProjection {
+    let mut value = serde_json::to_value(&projections()[0]).unwrap();
+    let mut item = serde_json::to_value(
+        projections()[0]
+            .turn_items
+            .iter()
+            .find_map(|i| {
+                i.known()
+                    .filter(|k| matches!(k.body, wire::TurnItemBody::CommandExecution(_)))
+            })
+            .unwrap(),
+    )
+    .unwrap();
+    let object = item.as_object_mut().unwrap();
+    for key in ["input", "output", "exitCode"] {
+        object.remove(key);
+    }
+    object.insert("id".into(), json!("turn-item:row-1"));
+    object.extend(body.as_object().unwrap().clone());
+    value["visibleTurnItems"] = json!([{
+        "position": 0, "visibility": "local",
+        "sourceThreadId": item["threadId"], "sourceItemId": item["id"], "item": item,
+    }]);
+    serde_json::from_value(value).unwrap()
+}
+
+#[test]
+fn a_compaction_is_a_notice_with_t3s_label() {
+    let notice = |body: Value| match &transcript(&projection_with_row(body))[..] {
+        [
+            TranscriptItem {
+                kind: ItemKind::Notice { text, .. },
+                ..
+            },
+        ] => text.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        notice(
+            json!({"type": "compaction", "driver": "claudeAgent", "status": "completed",
+            "beforeTokenCount": 39_299, "afterTokenCount": 10_686})
+        ),
+        "Context compacted 39.3K → 10.7K tokens"
+    );
+    assert_eq!(
+        notice(json!({"type": "compaction", "driver": "claudeAgent", "status": "running"})),
+        "Compacting context"
+    );
+    assert_eq!(
+        notice(json!({"type": "compaction", "driver": null, "status": "completed"})),
+        "Context compacted"
+    );
+    assert_eq!(
+        notice(json!({"type": "compaction", "driver": null, "status": "failed"})),
+        "Context compaction failed"
+    );
+}
+
+#[test]
+fn a_notification_is_a_notice_with_its_summary() {
+    let items = transcript(&projection_with_row(json!({
+        "type": "notification", "status": "completed",
+        "source": {"kind": "command"}, "outcome": "completed",
+        "summary": "Background command \"Sleep 8 seconds\" completed",
+    })));
+    let [
+        TranscriptItem {
+            kind: ItemKind::Notice { text, tone },
+            ..
+        },
+    ] = &items[..]
+    else {
+        panic!("{items:?}")
+    };
+    assert_eq!(text, "Background command \"Sleep 8 seconds\" completed");
+    assert_eq!(*tone, NoticeTone::Info);
+
+    let failed = transcript(&projection_with_row(json!({
+        "type": "notification", "status": "completed",
+        "source": {"kind": "delegated_task", "taskIds": ["t1"]}, "outcome": "failed",
+        "summary": "Delegated task \"Build\" failed",
+    })));
+    assert!(matches!(
+        &failed[0].kind,
+        ItemKind::Notice {
+            tone: NoticeTone::Error,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn a_send_to_user_call_reads_as_the_agents_own_message() {
+    for tool in [
+        "mcp__t3-code__send_to_user",
+        "t3-code.send_to_user",
+        "send_to_user",
+    ] {
+        let items = transcript(&projection_with_row(json!({
+            "type": "dynamic_tool", "status": "completed", "toolName": tool,
+            "input": {"message": "## Draft\n\nRead this first."},
+            "output": {"sentMessage": "## Draft", "message": "Shown to the user. Don't repeat it."},
+        })));
+        let [
+            TranscriptItem {
+                kind:
+                    ItemKind::AssistantMessage {
+                        markdown,
+                        streaming: false,
+                    },
+                ..
+            },
+        ] = &items[..]
+        else {
+            panic!("{tool}: {items:?}")
+        };
+        assert_eq!(markdown, "## Draft\n\nRead this first.");
+    }
+    // Another server's tool of the same name is just a tool.
+    let other = transcript(&projection_with_row(json!({
+        "type": "dynamic_tool", "status": "completed", "toolName": "mcp__slack__send_to_user",
+        "input": {"message": "hi"},
+    })));
+    assert!(matches!(other[0].kind, ItemKind::ToolCall { .. }));
+}
+
+#[test]
+fn a_secret_request_is_a_card_that_holds_no_value() {
+    let items = transcript(&projection_with_row(json!({
+        "type": "secret_request", "status": "waiting",
+        "label": "Login", "reason": "To sign in", "url": "https://example.com/token",
+        "delivery": "file", "secretStatus": "pending",
+        "fields": [{"name": "email", "label": "Email", "secret": false},
+                   {"name": "password", "label": "Password", "placeholder": "••••"}],
+    })));
+    let [
+        TranscriptItem {
+            kind: ItemKind::SecretRequest(card),
+            ..
+        },
+    ] = &items[..]
+    else {
+        panic!("{items:?}")
+    };
+    assert_eq!(
+        *card,
+        SecretCard {
+            turn_item_id: "turn-item:row-1".into(),
+            label: "Login".into(),
+            reason: "To sign in".into(),
+            url: Some("https://example.com/token".into()),
+            to_file: true,
+            fields: vec![
+                SecretCardField {
+                    name: Some("email".into()),
+                    label: "Email".into(),
+                    placeholder: None,
+                    secret: false,
+                },
+                SecretCardField {
+                    name: Some("password".into()),
+                    label: "Password".into(),
+                    placeholder: Some("••••".into()),
+                    secret: true,
+                },
+            ],
+            status: SecretCardStatus::Pending,
+        }
+    );
+    // A card without fields asks for one secret value, labelled by the card.
+    let single = transcript(&projection_with_row(json!({
+        "type": "secret_request", "status": "completed",
+        "label": "API key", "reason": "r", "placeholder": "sk-…", "secretStatus": "saved",
+    })));
+    let ItemKind::SecretRequest(card) = &single[0].kind else {
+        panic!()
+    };
+    assert_eq!(card.status, SecretCardStatus::Saved);
+    assert_eq!(
+        card.fields,
+        [SecretCardField {
+            name: None,
+            label: "API key".into(),
+            placeholder: Some("sk-…".into()),
+            secret: true
+        }]
+    );
+}
+
+#[test]
+fn answering_a_secret_card_calls_secrets_answer_request() {
+    let save = secret_answer_payload(
+        "thread-1",
+        "card-1",
+        &SecretAnswer::Save(vec![(None, "tok".into())]),
+    );
+    assert_eq!(
+        save,
+        json!({"threadId": "thread-1", "turnItemId": "card-1",
+               "answer": {"type": "save", "secret": "tok"}})
+    );
+    let fields = secret_answer_payload(
+        "thread-1",
+        "card-1",
+        &SecretAnswer::Save(vec![
+            (Some("email".into()), "a@b.c".into()),
+            (Some("password".into()), "pw".into()),
+        ]),
+    );
+    assert_eq!(
+        fields["answer"],
+        json!({"type": "save", "values": {"email": "a@b.c", "password": "pw"}})
+    );
+    assert_eq!(
+        secret_answer_payload("t", "c", &SecretAnswer::Decline)["answer"],
+        json!({"type": "decline"})
+    );
 }
 
 /// A projection with one approval row, built from the real fixture plus a hand-written

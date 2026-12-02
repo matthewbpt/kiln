@@ -431,6 +431,36 @@ Decision to `PermissionResult` (`permissionResultFromDecision`, `:4962-5004`):
 
 ---
 
+### 2.7 Turns Claude starts on its own (wakes) and compaction
+
+Verified live against `claude` 2.1.333 (Haiku) and T3's recordings
+(`claude_background_task_wake`, `_monitor_wake`, `_wake_before_queued_prompt`).
+
+- A background Bash/Monitor/Agent (`task_started` with `is_backgrounded: true`) that ends after
+  its turn makes the CLI emit, unprompted: `background_tasks_changed`, `task_updated`,
+  `task_notification {task_id, tool_use_id, status, summary: "Background command \"…\" completed
+  (exit code 0)"}`, then a whole turn (`system/init`, assistant, `result` with
+  `origin: {kind: "task-notification"}`). No `user` frame. A Monitor wake looks the same.
+- T3 (`ClaudeAdapterV2.ts` `wakeBuffers`, `offerWakeContinuation`; `ProviderContinuationService`):
+  frames arriving while no turn runs are buffered; once a root init/assistant/user/result proves a
+  wake began, a continuation is offered, which dispatches `message.dispatch {createdBy: agent,
+  creationSource: provider, notification, text: <task_notification summary> | "Background task
+  completed.", dispatchMode: queue_after_active}`; that run drains the buffer instead of prompting.
+- Ours: the actor buffers idle frames and emits `ProviderEvent::WakeRequested {notice, detail}`; the
+  server's pump dispatches that message; `turn_start` calls `ProviderSession::start_wake_turn` for a
+  provider-made notification message, which replays the buffer and writes nothing. In a user
+  turn, a `task-notification` result is never the turn's end (Claude can run a wake ahead of a
+  queued prompt; the prompt's own result follows). An empty settle (`num_turns: 0`, empty result)
+  starts nothing.
+- The background roster (`task_started` / `background_tasks_changed` / `task_notification`) is
+  reported as `ProviderEvent::BackgroundTasksUpdated` → the provider thread's
+  `pendingBackgroundTasks`; `t3_background_wait` marks entries `awaited`.
+- Compaction (`/compact` or automatic): `status: compacting`, `status: null, compact_result`,
+  `system/init`, `compact_boundary {compact_metadata: {trigger, pre_tokens, post_tokens, …}}`, a
+  synthetic `user` summary (`isSynthetic: true`, not shown), `<local-command-stdout>`, and an empty
+  `result` (`num_turns: 0`). Mapped to a `compaction` item (`Compacting context` → `Context
+  compacted`, `beforeTokenCount` / `afterTokenCount`, item id = the status frame's uuid).
+
 ## 3. Codex driver
 
 ### 3.1 Spawn

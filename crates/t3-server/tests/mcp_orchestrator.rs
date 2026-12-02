@@ -305,3 +305,71 @@ async fn a_task_delegated_to_another_provider_is_recorded_under_that_providers_d
     );
     fake.release("parent");
 }
+
+/// `t3_background_wait` marks the calling thread's background shells as waited on: the thread
+/// shell carries them as awaited `pendingBackgroundTasks`, which clients show as Working. An
+/// id the session does not run is refused with T3's words.
+#[tokio::test]
+async fn background_wait_marks_the_threads_running_background_work_as_awaited() {
+    let fake = FakeProvider::new();
+    let harness = Harness::start_fake(&fake).await;
+    let repo = init_repo();
+    let mut rpc = harness.rpc().await;
+    rpc.ok(
+        "projects.mutate",
+        json!({"type": "project.create", "commandId": "p", "projectId": "project-1",
+               "title": "Demo", "workspaceRoot": repo.path().display().to_string()}),
+    )
+    .await;
+    fake.set_background(&["bnwpph4sl"]);
+    let launched = rpc
+        .ok(
+            "orchestration.launchThread",
+            json!({"commandId": "l", "projectId": "project-1", "title": "Waits",
+                   "modelSelection": {"instanceId": "claudeAgent", "model": "fake-model"},
+                   "runtimeMode": "full-access", "interactionMode": "default",
+                   "workspaceStrategy": {"type": "root"},
+                   "initialMessage": {"text": "run the tests in the background", "attachments": []}}),
+        )
+        .await;
+    let thread = launched["threadId"].as_str().unwrap().to_owned();
+    until(async || !fake.opened().is_empty()).await;
+    let config = fake.opened()[0].mcp.clone().unwrap();
+    let mut mcp = Mcp::connect(&config.endpoint, &config.authorization_header).await;
+
+    let refused = mcp
+        .tool("t3_background_wait", json!({"taskIds": ["nope"]}))
+        .await
+        .unwrap_err();
+    assert_eq!(refused["code"], "invalid_request");
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("None of these IDs is running background work on this thread"),
+        "{refused}"
+    );
+
+    let waited = mcp
+        .tool(
+            "t3_background_wait",
+            json!({"taskIds": ["bnwpph4sl", "other"]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        waited,
+        json!({"matched": ["bnwpph4sl"], "unmatched": ["other"]})
+    );
+    until(async || {
+        let shell = rpc
+            .ok(
+                "orchestration.getThreadProjection",
+                json!({"threadId": thread}),
+            )
+            .await;
+        shell["providerThreads"][0]["pendingBackgroundTasks"]
+            == json!([{"kind": "command", "taskId": "bnwpph4sl", "awaited": true}])
+    })
+    .await;
+}

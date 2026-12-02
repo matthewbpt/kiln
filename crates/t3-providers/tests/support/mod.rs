@@ -153,6 +153,12 @@ pub fn describe(event: &ProviderEvent) -> Option<String> {
                 "file_change" => format!(": {}", s(&item["fileName"])),
                 "dynamic_tool" => format!(": {}", s(&item["toolName"])),
                 "proposed_plan" => format!(": {}", s(&item["markdown"])),
+                "compaction" => format!(
+                    ": {} {}→{}",
+                    s(&item["title"]),
+                    item["beforeTokenCount"],
+                    item["afterTokenCount"]
+                ),
                 "approval_request" => {
                     format!(": {} {}", s(&item["requestKind"]), s(&item["prompt"]))
                 }

@@ -50,6 +50,16 @@ fn one(schema: &Value, error: &ValidationError<'_>) -> (usize, String) {
         ValidationErrorKind::MaxItems { limit } | ValidationErrorKind::MaxLength { limit } => {
             format!("Expected a value with a length of at most {limit}")
         }
+        // `Schema.Int.check(isBetween(...))`.
+        ValidationErrorKind::Minimum { .. } | ValidationErrorKind::Maximum { .. }
+            if node.is_some_and(|n| n["minimum"].is_number() && n["maximum"].is_number()) =>
+        {
+            let node = node.expect("checked");
+            format!(
+                "Expected a value between {} and {}",
+                node["minimum"], node["maximum"]
+            )
+        }
         ValidationErrorKind::Type { .. } => {
             let expected = match node.and_then(|node| node["type"].as_str()) {
                 Some("integer") => "number",
