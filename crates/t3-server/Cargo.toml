@@ -15,6 +15,7 @@ t3-store = { path = "../t3-store" }
 t3-providers = { path = "../t3-providers" }
 t3-git = { path = "../t3-git" }
 t3-mcp = { path = "../t3-mcp" }
+t3-search = { path = "../t3-search" }
 async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -25,6 +26,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
 chrono.workspace = true
+regex.workspace = true
 url.workspace = true
 sha2.workspace = true
 hex.workspace = true

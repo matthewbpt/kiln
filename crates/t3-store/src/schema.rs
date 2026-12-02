@@ -107,6 +107,12 @@ CREATE INDEX effect_outbox_thread_status_idx ON effect_outbox(thread_id, status)
 CREATE INDEX effect_outbox_status_idx ON effect_outbox(status, available_at);
 ";
 
+/// The first migration, for a test that needs a database one version behind.
+#[cfg(test)]
+pub(crate) fn foundation_for_tests() -> String {
+    format!("{FOUNDATION}\n{}", entity_table_ddl())
+}
+
 fn entity_table_ddl() -> String {
     ENTITY_TABLES
         .iter()
@@ -132,7 +138,10 @@ CREATE INDEX {table}_order_idx ON {table}(thread_id, ord);
 
 /// Applies every migration this database has not seen. Safe to call on every open.
 pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
-    let migrations: Vec<String> = vec![format!("{FOUNDATION}\n{}", entity_table_ddl())];
+    let migrations: Vec<String> = vec![
+        format!("{FOUNDATION}\n{}", entity_table_ddl()),
+        crate::search::migration(),
+    ];
     let applied = conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))? as usize;
     if applied > migrations.len() {
         return Err(StoreError::Corrupt(format!(
