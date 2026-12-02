@@ -96,6 +96,39 @@ Parity gaps found 2026-12-01 by comparing T3's `apps/web/src/components` with ou
 | F10  | Scheduled tasks UI — ticket F10, done (webhook triggers and the schedule MCP tools deferred, see `scheduled-tasks.md` §6) |
 | F11  | File viewer: images and clickable file paths in the transcript — ticket F11, done (see its row for what is deferred) |
 
+**Queued (agreed 2026-12-02, in this order):**
+
+1. **IMP1:** import projects, threads and settings from a T3 installation, local or remote (in progress).
+2. **DOG1, dogfooding:** make Kiln good enough to develop Kiln in, replacing T3 for this project.
+   - Verify with real Claude, and fix what breaks:
+     - provider-started turns: delegated-task completions and background-task notifications arrive as new turns without user input;
+     - long sessions that the CLI compacts and continues. Show the compaction, as T3 does.
+   - Build:
+     - clickable `t3-thread://` links in the transcript, in T3's link format;
+     - `t3_background_wait`;
+     - `send_to_user`;
+     - `request_secret` (a private card);
+     - local images in chat markdown (`![](/abs/path.png)`).
+3. **BR1, rebrand to Kiln:**
+   - Rename:
+     - crates `t3-*` to `kiln-*`;
+     - binaries `t3r` / `t3r-server` to `kiln` / `kiln-server`;
+     - the window title and bundle id;
+     - `~/.t3r` to `~/.kiln`, migrated on first start;
+     - `T3R_HOME` to `KILN_HOME`, keeping the old variable as a fallback;
+     - the README: "inspired by T3 Code, wire-compatible with it".
+   - Keep every wire name T3 depends on: RPC, command and event names, `t3.json`, auth and pairing paths, MCP tool names.
+   - Make the worktree branch prefix a setting, defaulting to `kiln/`.
+   - The user renames the GitHub repo.
+
+**Dogfooding gaps, nice to have:**
+
+- Pull-request MCP tools: `pull_request_create` / `read` / `review` / `respond` / `merge` / `update`, `write_pull_request_guides`, `ci_logs`, `ci_rerun`. Watches that wake the agent are covered under Later.
+- Scheduled-task MCP tools (F10 left them out): `schedule_task`, `list_scheduled_tasks`, `run_scheduled_task_now`, `delete_scheduled_task`; webhook triggers.
+- Project MCP tools: `t3_project_create` / `clone` / `update` / `delete`.
+- More thread and orchestration tools: `t3_thread_configure`, `t3_thread_transfer`, `t3_thread_send_attachments`, `t3_queue`, `t3_pending_request`, `t3_environment_preferences_update`, `t3_workflow_stop`, `t3_attachment_*`, `t3_theme_read` / `t3_theme_set`.
+- Visual tools: `html_preview` / `html_render` (charts in the thread), the browser `preview_*` tools, and `device_*`.
+
 **Later:**
 
 - Pull requests:
