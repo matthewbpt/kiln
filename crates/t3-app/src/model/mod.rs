@@ -27,6 +27,7 @@ pub mod projects;
 pub mod pull_requests;
 pub mod question;
 pub mod queue;
+pub mod search;
 pub mod sidebar;
 pub mod snooze;
 mod tasks;
@@ -233,6 +234,12 @@ pub enum Update {
         query: String,
         result: Result<Vec<FileEntry>, String>,
     },
+    /// One environment's answer to a [`Command::SearchThreads`].
+    ThreadsSearched {
+        query: String,
+        environment_id: EnvironmentId,
+        result: Result<Vec<search::SearchHit>, String>,
+    },
     /// The messages waiting behind a thread's running agent (from its projection).
     QueueLoaded {
         thread_id: ThreadId,
@@ -322,6 +329,14 @@ pub enum Command {
         visited_at: DateTime<Utc>,
         /// The user opened the thread, as opposed to new activity on an open one.
         opened: bool,
+        /// The palette query the thread was picked from (`thread.visit`'s `searchQuery`).
+        search_query: Option<String>,
+    },
+    /// Search every message of the listed environments (`orchestration.searchThreads`); answered
+    /// by one [`Update::ThreadsSearched`] each.
+    SearchThreads {
+        query: String,
+        environment_ids: Vec<EnvironmentId>,
     },
     /// `thread.settle` / `thread.unsettle`.
     SetThreadSettled {
@@ -630,6 +645,11 @@ pub enum ComposerAction {
 
 #[derive(Default)]
 pub struct AppState {
+    thread_search: search::ThreadSearch,
+    /// The message a search hit opened, until the user dismisses it.
+    find_target: Option<search::FindTarget>,
+    /// The search a thread was just opened from: sent with its `thread.visit`.
+    pending_pick: Option<(ThreadId, String)>,
     environments: Vec<Environment>,
     projects: Vec<Project>,
     threads: HashMap<ThreadId, ThreadShell>,
@@ -806,6 +826,11 @@ impl AppState {
                 }
             }
             Update::EntriesSearched { .. } => self.apply_entries(update),
+            Update::ThreadsSearched {
+                query,
+                environment_id,
+                result,
+            } => self.apply_thread_search(query, environment_id, result),
             Update::QueueLoaded { thread_id, queue } => self.set_queue(thread_id, queue),
             Update::ActionFailed { message } => {
                 // A refused delete leaves its thread where it was.

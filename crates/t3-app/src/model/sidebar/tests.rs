@@ -455,7 +455,8 @@ fn opening_a_thread_reads_it_and_the_tag_clears() {
         Some(Command::VisitThread {
             thread_id: ThreadId::new("a"),
             visited_at: t(40),
-            opened: true
+            opened: true,
+            search_query: None,
         })
     );
     assert!(!s.sidebar_list().groups[0].rows[0].done, "cleared at once");
@@ -477,7 +478,8 @@ fn a_run_that_finishes_on_the_open_thread_is_read_right_away() {
         Some(Command::VisitThread {
             thread_id: ThreadId::new("a"),
             visited_at: t(21),
-            opened: false
+            opened: false,
+            search_query: None,
         })
     );
     assert!(!s.sidebar_list().groups[0].rows[0].done);
@@ -494,7 +496,8 @@ fn a_server_clock_ahead_of_ours_cannot_leave_the_thread_unread() {
         Some(Command::VisitThread {
             thread_id: ThreadId::new("a"),
             visited_at: t(50),
-            opened: true
+            opened: true,
+            search_query: None,
         })
     );
     assert!(!s.sidebar_list().groups[0].rows[0].done);

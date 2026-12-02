@@ -91,6 +91,7 @@ fn main() {
     let (mut demo, mut terminal, mut diff) = (false, None::<String>, false);
     let (mut tasks, mut select_thread) = (false, None::<String>);
     let (mut palette, mut settings) = (None::<String>, false);
+    let mut search_open = false;
     let (mut list_mode, mut open_shelves) = (None::<String>, false);
     let mut size_arg = None::<(f32, f32)>;
     let (mut files, mut open_files, mut expand) =
@@ -113,6 +114,10 @@ fn main() {
             "--select-thread" => select_thread = args.next(),
             "--settings" => settings = true,
             "--palette" => palette = Some(args.next().unwrap_or_default()),
+            "--search-open" => {
+                palette = args.next();
+                search_open = true;
+            }
             "--terminal" => terminal = args.next(),
             "--list-mode" => list_mode = args.next(),
             "--open-shelves" => open_shelves = true,
@@ -274,6 +279,15 @@ fn main() {
                     });
                 }
                 cx.background_executor().timer(Duration::from_secs(3)).await;
+                if search_open {
+                    // Open the first message hit, as a click would, and let the list settle on it.
+                    let _ = window.update(cx, |_, window, cx| {
+                        view.update(cx, |ws, cx| {
+                            ws.run_palette_selection_for_screenshot(window, cx)
+                        })
+                    });
+                    cx.background_executor().timer(Duration::from_secs(2)).await;
+                }
                 // Images decode off the main thread after the first draw that asks for them: draw
                 // once to start them, give them a moment, then draw the frame to save.
                 let _ = window.update(cx, |_, window, cx| window.draw(cx).clear(cx));

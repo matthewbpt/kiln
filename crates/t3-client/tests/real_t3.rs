@@ -539,3 +539,39 @@ async fn composer_commands_and_queue_run_against_a_real_t3_server() {
         );
     }
 }
+
+#[tokio::test]
+#[ignore = "needs the local t3 install (~/.t3/bin/t3)"]
+async fn thread_search_answers_as_a_real_t3_server_does() {
+    let Some(cli) = t3_cli() else {
+        eprintln!("skipping: no t3 CLI at ~/.t3/bin/t3 (set T3_CLI)");
+        return;
+    };
+    let server = ReferenceServer::start(cli).await;
+    let registry = registry();
+    let target = PairingTarget::from_host_and_code(
+        &format!("127.0.0.1:{}", server.port),
+        &server.pairing_code(),
+    )
+    .unwrap();
+    let client = registry
+        .pair(&target, &ClientIdentity::default())
+        .await
+        .expect("pairing with the real server");
+    wait_for(client.connection_state(), |s| *s == ConnectionState::Ready).await;
+    support::search::seed(&client).await;
+    let answers = support::search::answers(&client).await;
+    let config = client.call("server.getConfig", json!({})).await.unwrap();
+    println!("CONFIG-FEATURES {}", config["features"]);
+    let opens = support::search::open_from_search(&client, "  Fix  SIDEBAR ").await;
+    println!("OPENS-AFTER-PICK {opens}");
+    let opens = support::search::open_from_search(&client, "cafe").await;
+    println!("OPENS-AFTER-SECOND {opens}");
+    println!(
+        "SEARCH-ANSWERS {}",
+        serde_json::to_string_pretty(&answers).unwrap()
+    );
+    if let Ok(path) = std::env::var("T3_CAPTURE_SEARCH") {
+        std::fs::write(path, serde_json::to_string_pretty(&answers).unwrap()).unwrap();
+    }
+}

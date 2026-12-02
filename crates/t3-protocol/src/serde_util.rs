@@ -46,3 +46,25 @@ pub mod lenient_tags {
         Ok(Some(serde_json::from_value(value).unwrap_or_default()))
     }
 }
+
+/// An optional `Schema.Finite`: JSON has one number type, and JavaScript writes `1` for 1.0, so a
+/// whole value goes out as an integer.
+pub mod finite_option {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(value: &Option<f64>, serializer: S) -> Result<S::Ok, S::Error> {
+        match value {
+            None => serializer.serialize_none(),
+            Some(value) if value.fract() == 0.0 && value.abs() < 9.0e15 => {
+                serializer.serialize_i64(*value as i64)
+            }
+            Some(value) => serializer.serialize_f64(*value),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<f64>, D::Error> {
+        Option::<f64>::deserialize(deserializer)
+    }
+}

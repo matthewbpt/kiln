@@ -208,6 +208,40 @@ impl Workspace {
                     .flex_1()
                     .min_h_0()
                     .child(list)
+                    .children(self.state.find_target().map(|target| {
+                        let query = target.query.clone();
+                        div()
+                            .id("find-pill")
+                            .test_support()
+                            .absolute()
+                            .top_2()
+                            .right_4()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .pl_3()
+                            .pr_1()
+                            .py_1()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(tokens.border)
+                            .bg(tokens.popover)
+                            .shadow_md()
+                            .text_xs()
+                            .text_color(tokens.muted_foreground)
+                            .child(format!("Found “{query}”"))
+                            .child(
+                                Button::new("find-dismiss")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Close)
+                                    .tooltip("Clear the highlight")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.state.clear_find_target();
+                                        cx.notify();
+                                    })),
+                            )
+                    }))
                     .when(self.state.transcript(&thread.id).items().is_empty(), |d| {
                         d.child(
                             div()
@@ -248,6 +282,26 @@ impl Workspace {
         let first = ix == 0;
         let last = ix + 1 == items.len();
         let body = self.render_item_body(&item, &tokens, cx);
+        let found_here = self
+            .state
+            .find_target()
+            .is_some_and(|target| target.message_id.as_deref() == Some(item.id.as_str()));
+        let body = if found_here {
+            // The message a search opened: a soft band, so it stands out where the list landed.
+            div()
+                .id(SharedString::from(format!("found-{}", item.id.as_str())))
+                .test_support()
+                .px_3()
+                .py_2()
+                .rounded_lg()
+                .border_l_2()
+                .border_color(tokens.warning)
+                .bg(tokens.warning.opacity(0.12))
+                .child(body)
+                .into_any_element()
+        } else {
+            body
+        };
         div()
             .w_full()
             .flex()
@@ -266,6 +320,12 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let element_id = SharedString::from(format!("item-{}", item.id.as_str()));
+        // The words to light up when a search opened this message.
+        let find: Option<String> = self
+            .state
+            .find_target()
+            .filter(|target| target.message_id.as_deref() == Some(item.id.as_str()))
+            .map(|target| target.query.clone());
         match &item.kind {
             ItemKind::UserMessage { text, attachments } => {
                 let attachments = self.render_message_attachments(attachments, tokens);
@@ -318,7 +378,7 @@ impl Workspace {
                                         .py_2p5()
                                         .rounded_xl()
                                         .bg(tokens.message_surface)
-                                        .child(message_text(text, tokens)),
+                                        .child(message_text(text, tokens, find.as_deref())),
                                 )
                             }),
                     )
@@ -700,18 +760,44 @@ fn status_pill(status: ThreadStatus, tokens: &Tokens) -> impl IntoElement {
         .into_any_element()
 }
 
-/// A user message's text, with its file mentions shown as marked file names.
-fn message_text(text: &str, tokens: &Tokens) -> AnyElement {
+/// A user message's text, with its file mentions shown as marked file names and, when the
+/// message is the one a search opened, the words searched for lit up.
+fn message_text(text: &str, tokens: &Tokens, find: Option<&str>) -> AnyElement {
     let (shown, marks) = crate::model::composer_menu::mentions_as_names(text);
-    if marks.is_empty() {
+    let found: Vec<std::ops::Range<usize>> = find
+        .map(|query| {
+            t3_search::find_search_token_ranges(&shown, query)
+                .into_iter()
+                .map(|range| range.to_bytes(&shown))
+                .collect()
+        })
+        .unwrap_or_default();
+    if marks.is_empty() && found.is_empty() {
         return text.to_owned().into_any_element();
     }
-    let style = HighlightStyle {
+    let mention = HighlightStyle {
         background_color: Some(tokens.muted),
         font_weight: Some(FontWeight::MEDIUM),
         ..Default::default()
     };
+    let hit = HighlightStyle {
+        background_color: Some(tokens.warning.opacity(0.4)),
+        font_weight: Some(FontWeight::SEMIBOLD),
+        ..Default::default()
+    };
+    // Highlights must not overlap: a found word wins over a mention mark it touches.
+    let mut all: Vec<(std::ops::Range<usize>, HighlightStyle)> = marks
+        .into_iter()
+        .filter(|mark| {
+            !found
+                .iter()
+                .any(|f| f.start < mark.end && mark.start < f.end)
+        })
+        .map(|mark| (mark, mention))
+        .collect();
+    all.extend(found.into_iter().map(|range| (range, hit)));
+    all.sort_by_key(|(range, _)| range.start);
     StyledText::new(shown)
-        .with_highlights(marks.into_iter().map(|range| (range, style)))
+        .with_highlights(all)
         .into_any_element()
 }

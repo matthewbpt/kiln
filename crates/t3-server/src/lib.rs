@@ -37,6 +37,7 @@ mod session;
 mod sessions;
 pub mod settlement;
 pub mod terminal;
+mod thread_search;
 mod vcs_rpc;
 mod workspace;
 
@@ -238,6 +239,7 @@ impl App {
         methods::register(&mut registry, self.state.clone());
         access::register(&mut registry, self.state.clone());
         orchestration_rpc::register(&mut registry, &self.state.orchestrator);
+        thread_search::register(&mut registry, &self.state.orchestrator);
         self.peer.register(&mut registry);
         workspace::register(&mut registry, &self.state.orchestrator);
         vcs_rpc::register(

@@ -1242,6 +1242,7 @@ fn visiting_dispatches_thread_visit_and_flags_only_a_real_open() {
                     thread_id: ThreadId::new("t1"),
                     visited_at: "2026-01-01T10:05:00.123Z".parse().unwrap(),
                     opened,
+                    search_query: opened.then(|| "fix sidebar".to_owned()),
                 },
                 &ThreadFacts::default(),
             )
@@ -1253,7 +1254,10 @@ fn visiting_dispatches_thread_visit_and_flags_only_a_real_open() {
     assert_eq!(opened["threadId"], "t1");
     assert_eq!(opened["visitedAt"], "2026-01-01T10:05:00.123Z");
     assert_eq!(opened["opened"], true);
+    // An open from search carries its query, so the server can remember the pick.
+    assert_eq!(opened["searchQuery"], "fix sidebar");
     assert!(visit(false).get("opened").is_none());
+    assert!(visit(false).get("searchQuery").is_none());
 }
 
 #[test]

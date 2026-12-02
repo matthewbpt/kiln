@@ -14,6 +14,7 @@ mod outbox;
 mod projection;
 mod resume;
 mod schema;
+mod search;
 mod shell;
 
 pub use clock::{Clock, ManualClock, SystemClock};
@@ -28,5 +29,9 @@ pub use outbox::{
 pub use resume::{
     PruneReport, SHELL_REPLAY_MAX_BYTES, SHELL_REPLAY_MAX_EVENTS, ShellResume,
     THREAD_REPLAY_MAX_BYTES, THREAD_REPLAY_MAX_EVENTS, ThreadResume,
+};
+pub use search::{
+    MESSAGE_CANDIDATE_LIMIT, MESSAGE_HIT_LIMIT, MESSAGE_SCAN_LIMIT, MessageHit, MessageSearch,
+    ThreadUse,
 };
 pub use shell::SHELL_SCHEMA_VERSION;
