@@ -11,8 +11,8 @@ use super::sidebar::TITLEBAR_HEIGHT;
 use crate::model::ItemId;
 use crate::model::path_links;
 use crate::model::{
-    ApprovalDecision, ApprovalState, ItemKind, PlanStepStatus, QuestionState, ThreadStatus,
-    ToolStatus, TranscriptItem,
+    ApprovalDecision, ApprovalState, ItemKind, NoticeTone, PlanStepStatus, QuestionState,
+    ThreadStatus, ToolStatus, TranscriptItem,
 };
 use crate::theme::{ActiveTokens as _, Tokens};
 
@@ -747,6 +747,24 @@ impl Workspace {
                 .child(Icon::new(IconName::CircleAlert).small())
                 .child(div().flex_1().child(message.clone()))
                 .into_any_element(),
+            ItemKind::Notice { text, tone } => {
+                let color = match tone {
+                    NoticeTone::Info => tokens.muted_foreground,
+                    NoticeTone::Error => tokens.error_foreground,
+                };
+                let rule = || div().flex_1().h(px(1.)).bg(tokens.border);
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .py_1()
+                    .text_xs()
+                    .text_color(color)
+                    .child(rule())
+                    .child(div().flex_none().child(text.clone()))
+                    .child(rule())
+                    .into_any_element()
+            }
         }
     }
 }

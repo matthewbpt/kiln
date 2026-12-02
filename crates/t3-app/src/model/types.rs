@@ -540,6 +540,19 @@ pub enum ItemKind {
     /// What a turn changed in the workspace (T3's `checkpoint` turn item): the files, and the
     /// way to open that turn's diff.
     TurnChanges(TurnChanges),
+    /// A one-line lifecycle row: a context compaction, or the notification a provider-started
+    /// turn answers (a background task finished, a delegated task reported back).
+    Notice {
+        text: String,
+        tone: NoticeTone,
+    },
+}
+
+/// How a [`ItemKind::Notice`] reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoticeTone {
+    Info,
+    Error,
 }
 
 /// The files one turn changed, from its checkpoint.

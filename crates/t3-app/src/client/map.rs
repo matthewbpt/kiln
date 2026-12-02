@@ -17,11 +17,11 @@ use crate::model::{
     ApprovalDecision, ApprovalState, ArchivedSnapshot, BadgeKind, ChangedFile, Command,
     ConnectionState, DefaultWorkspace, DirectoryEntry, DirectoryListing, EntryKind, Environment,
     EnvironmentId, EnvironmentKind, FileBody, FileEntry, GitRef, ItemId, ItemKind, ModelSelection,
-    PendingRequest, PlanStep, PlanStepStatus, Project, ProjectChange, ProjectId, ProjectScript,
-    ProjectSettings, ProviderKind, PullRequestBadge, PullRequestRef, PullRequestState, Question,
-    QuestionOption, QuestionState, RefList, RequestId, RevertPoint, RuntimeMode, SessionStatus,
-    ThreadActivity, ThreadCheckpoints, ThreadId, ThreadPullRequests, ThreadShell, ToolStatus,
-    TranscriptItem, TurnChanges, WorkspacePlan,
+    NoticeTone, PendingRequest, PlanStep, PlanStepStatus, Project, ProjectChange, ProjectId,
+    ProjectScript, ProjectSettings, ProviderKind, PullRequestBadge, PullRequestRef,
+    PullRequestState, Question, QuestionOption, QuestionState, RefList, RequestId, RevertPoint,
+    RuntimeMode, SessionStatus, ThreadActivity, ThreadCheckpoints, ThreadId, ThreadPullRequests,
+    ThreadShell, ToolStatus, TranscriptItem, TurnChanges, WorkspacePlan,
 };
 use crate::model::{
     DelegatedFrom, Lineage, QueuedMessage, RemoteTask, SendMode, Task, TaskStatus, ThreadQueue,
@@ -1014,6 +1014,26 @@ fn transcript_item(
                 },
             )
         }
+        B::Compaction(c) => (
+            item.id.as_str(),
+            ItemKind::Notice {
+                text: compaction_label(item.status, c),
+                tone: match item.status {
+                    wire::ItemStatus::Failed => NoticeTone::Error,
+                    _ => NoticeTone::Info,
+                },
+            },
+        ),
+        B::Notification(n) => (
+            item.id.as_str(),
+            ItemKind::Notice {
+                text: n.summary.clone(),
+                tone: match n.outcome {
+                    wire::NotificationOutcome::Failed => NoticeTone::Error,
+                    _ => NoticeTone::Info,
+                },
+            },
+        ),
         B::Error(e) => (
             item.id.as_str(),
             ItemKind::Error {
@@ -1038,6 +1058,53 @@ fn transcript_item(
         created_at,
         kind,
     })
+}
+
+/// `contextCompactionLabel` (`client-runtime/src/work-log/presentation.ts`).
+fn compaction_label(status: wire::ItemStatus, item: &wire::CompactionItem) -> String {
+    use wire::ItemStatus as S;
+    match status {
+        S::Failed => "Context compaction failed".into(),
+        S::Cancelled | S::Interrupted => "Context compaction stopped".into(),
+        S::Idle | S::Pending | S::Running | S::Waiting => "Compacting context".into(),
+        S::Completed => match (item.before_token_count, item.after_token_count) {
+            (Some(before), Some(after)) => format!(
+                "Context compacted {} → {} tokens",
+                compaction_tokens(before),
+                compaction_tokens(after)
+            ),
+            _ => "Context compacted".into(),
+        },
+    }
+}
+
+/// `formatTokens` (`shared/src/usageFormat.ts`): `950`, `1.25K`, `39.3K`, `120K`, `1.5M`.
+fn compaction_tokens(value: u64) -> String {
+    if value < 1_000 {
+        return value.to_string();
+    }
+    let trim = |x: f64| {
+        let digits = if x >= 100.0 {
+            0
+        } else if x >= 10.0 {
+            1
+        } else {
+            2
+        };
+        let text = format!("{x:.digits$}");
+        match text.split_once('.') {
+            Some((whole, fraction)) if fraction.chars().all(|c| c == '0') => whole.to_owned(),
+            _ => text,
+        }
+    };
+    let mut scaled = value as f64 / 1_000.0;
+    let suffixes = ["K", "M", "B", "T"];
+    let mut unit = 0;
+    while trim(scaled).parse::<f64>().unwrap_or(0.0) >= 1_000.0 && unit < suffixes.len() - 1 {
+        scaled /= 1_000.0;
+        unit += 1;
+    }
+    format!("{}{}", trim(scaled), suffixes[unit])
 }
 
 fn question(q: &wire::UserInputQuestion) -> Question {

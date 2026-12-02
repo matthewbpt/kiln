@@ -848,3 +848,60 @@ async fn a_message_with_attachments_reaches_claude_as_image_blocks_and_saved_pat
     replay.script.finished().await.unwrap();
     session.close().await;
 }
+
+/// A `/compact` turn (captured from `claude` 2.1.333): the CLI reports `status: compacting`, then
+/// a `compact_boundary` with the token counts, a synthetic summary message and an empty result.
+/// The turn shows one compaction item (T3's `compaction`, `ClaudeAdapterV2.ts:12162`) and the
+/// session goes on to the next turn.
+#[tokio::test]
+async fn a_compaction_shows_as_one_item_and_the_session_goes_on() {
+    let replay = replay("claude_compact");
+    let (session, mut events) = open(&replay, RuntimeMode::FullAccess).await;
+    let prompts = replay.prompts();
+
+    session
+        .start_turn(turn("turn-1", "msg-1", &prompts[0]))
+        .await
+        .unwrap();
+    collect_turn(&mut events).await;
+    session
+        .start_turn(turn("turn-2", "msg-2", &prompts[1]))
+        .await
+        .unwrap();
+    let compacted = collect_turn(&mut events).await;
+    let items: Vec<String> = describe_all(&compacted)
+        .into_iter()
+        .filter(|d| d.starts_with("item compaction") || d.starts_with("terminal"))
+        .collect();
+    assert_eq!(
+        items,
+        [
+            "item compaction 2942b456-7ed8-4aea-8ac1-6c202232b4b6 running: Compacting context null→null",
+            "item compaction 2942b456-7ed8-4aea-8ac1-6c202232b4b6 completed: Context compacted 39299→10686",
+            "terminal turn-2 completed",
+        ]
+    );
+    // The summary Claude continues from is not a message of the transcript.
+    assert!(
+        !describe_all(&compacted)
+            .iter()
+            .any(|d| d.contains("being continued"))
+    );
+    // After compacting, the context holds what the boundary says is left.
+    assert_eq!(
+        token_usages(&compacted).last().unwrap()["usedTokens"],
+        10_686
+    );
+
+    session
+        .start_turn(turn("turn-3", "msg-3", &prompts[2]))
+        .await
+        .unwrap();
+    let after = collect_turn(&mut events).await;
+    assert_eq!(
+        describe_all(&after).last().unwrap(),
+        "terminal turn-3 completed"
+    );
+    replay.script.finished().await.unwrap();
+    session.close().await;
+}

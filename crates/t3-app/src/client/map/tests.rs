@@ -199,6 +199,7 @@ fn kinds(items: &[TranscriptItem]) -> Vec<&'static str> {
             ItemKind::Plan { .. } => "plan",
             ItemKind::Error { .. } => "error",
             ItemKind::TurnChanges(_) => "changes",
+            ItemKind::Notice { .. } => "notice",
         })
         .collect()
 }
@@ -264,6 +265,99 @@ fn commands_become_bash_tool_calls_with_output_and_failures_show_as_failed() {
         .filter(|i| matches!(&i.kind, ItemKind::ToolCall { name, .. } if name == "ToolSearch"))
         .count();
     assert!(tools > 0, "dynamic tools keep their tool name");
+}
+
+/// The real fixture with its timeline replaced by one hand-written row: a command item's base
+/// fields with `body` laid over them.
+fn projection_with_row(body: Value) -> wire::ThreadProjection {
+    let mut value = serde_json::to_value(&projections()[0]).unwrap();
+    let mut item = serde_json::to_value(
+        projections()[0]
+            .turn_items
+            .iter()
+            .find_map(|i| {
+                i.known()
+                    .filter(|k| matches!(k.body, wire::TurnItemBody::CommandExecution(_)))
+            })
+            .unwrap(),
+    )
+    .unwrap();
+    let object = item.as_object_mut().unwrap();
+    for key in ["input", "output", "exitCode"] {
+        object.remove(key);
+    }
+    object.insert("id".into(), json!("turn-item:row-1"));
+    object.extend(body.as_object().unwrap().clone());
+    value["visibleTurnItems"] = json!([{
+        "position": 0, "visibility": "local",
+        "sourceThreadId": item["threadId"], "sourceItemId": item["id"], "item": item,
+    }]);
+    serde_json::from_value(value).unwrap()
+}
+
+#[test]
+fn a_compaction_is_a_notice_with_t3s_label() {
+    let notice = |body: Value| match &transcript(&projection_with_row(body))[..] {
+        [
+            TranscriptItem {
+                kind: ItemKind::Notice { text, .. },
+                ..
+            },
+        ] => text.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        notice(
+            json!({"type": "compaction", "driver": "claudeAgent", "status": "completed",
+            "beforeTokenCount": 39_299, "afterTokenCount": 10_686})
+        ),
+        "Context compacted 39.3K → 10.7K tokens"
+    );
+    assert_eq!(
+        notice(json!({"type": "compaction", "driver": "claudeAgent", "status": "running"})),
+        "Compacting context"
+    );
+    assert_eq!(
+        notice(json!({"type": "compaction", "driver": null, "status": "completed"})),
+        "Context compacted"
+    );
+    assert_eq!(
+        notice(json!({"type": "compaction", "driver": null, "status": "failed"})),
+        "Context compaction failed"
+    );
+}
+
+#[test]
+fn a_notification_is_a_notice_with_its_summary() {
+    let items = transcript(&projection_with_row(json!({
+        "type": "notification", "status": "completed",
+        "source": {"kind": "command"}, "outcome": "completed",
+        "summary": "Background command \"Sleep 8 seconds\" completed",
+    })));
+    let [
+        TranscriptItem {
+            kind: ItemKind::Notice { text, tone },
+            ..
+        },
+    ] = &items[..]
+    else {
+        panic!("{items:?}")
+    };
+    assert_eq!(text, "Background command \"Sleep 8 seconds\" completed");
+    assert_eq!(*tone, NoticeTone::Info);
+
+    let failed = transcript(&projection_with_row(json!({
+        "type": "notification", "status": "completed",
+        "source": {"kind": "delegated_task", "taskIds": ["t1"]}, "outcome": "failed",
+        "summary": "Delegated task \"Build\" failed",
+    })));
+    assert!(matches!(
+        &failed[0].kind,
+        ItemKind::Notice {
+            tone: NoticeTone::Error,
+            ..
+        }
+    ));
 }
 
 /// A projection with one approval row, built from the real fixture plus a hand-written

@@ -241,6 +241,13 @@ pub enum TurnItemKind {
     Error {
         failure: ProviderFailure,
     },
+    /// The provider compacted the conversation's context (`compaction`).
+    Compaction {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        before_token_count: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        after_token_count: Option<u64>,
+    },
 }
 
 /// One file touched by a `file_change` item.
