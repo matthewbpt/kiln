@@ -160,6 +160,21 @@ impl Workspace {
                 input.set_value(query.to_owned(), window, cx)
             });
         }
+        // Setting the value from code is not a keystroke, so ask for the messages here.
+        self.search_messages_for_palette(cx);
+    }
+
+    /// Runs the palette's highlighted row once its answers are in (scripted screenshots).
+    pub fn run_palette_selection_for_screenshot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (items, ranked) = self.palette_results(cx);
+        // The first message row, if any, else the first row.
+        let message = ranked
+            .iter()
+            .position(|r| items[r.index].group == PaletteGroup::Message);
+        if let (Some(palette), Some(ix)) = (&mut self.palette, message) {
+            palette.selected = ix;
+        }
+        self.run_selected_palette_item(window, cx);
     }
 
     pub(super) fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -464,7 +479,10 @@ impl Workspace {
                             .text_xs()
                             .text_color(tokens.muted_foreground)
                             .child(if item.hint.is_empty() && mode == PaletteMode::Commands {
-                                item.group.label().trim_end_matches('s').to_owned()
+                                match item.group {
+                                    PaletteGroup::Message => "Message".to_owned(),
+                                    group => group.label().trim_end_matches('s').to_owned(),
+                                }
                             } else {
                                 item.hint.clone()
                             }),

@@ -375,7 +375,8 @@ background tasks (`isLiveSubagentShell`, `:2519`).
 | `orchestration.getTurnDiff` / `getFullThreadDiff` | turn-count range → diff (`packages/contracts/src/checkpointDiff.ts`) | yes (diff view) |
 | `orchestration.subscribeCommandOutput` | `{threadId,itemId}` → `{kind: replace\|append, text, truncated, running}` (`:4150`), not persisted | nice-to-have |
 | `orchestration.getArchivedShellSnapshot` | `{}` → archived threads and projects | yes |
-| `orchestration.getThreadFamily`, `getThreadTitles`, `getThreadLinkMetadata`, `getWorktreeThreadIds`, `getOlderSettledThreads`, `searchThreads`, `searchThread(Stream)` | reads | later |
+| `orchestration.getThreadFamily`, `getThreadTitles`, `getThreadLinkMetadata`, `getWorktreeThreadIds`, `getOlderSettledThreads`, `searchThread(Stream)` | reads | later |
+| `orchestration.searchThreads` | message search, one best hit per thread (`search.md`) | done (F9) |
 | `orchestration.forceStopThread` | `{threadId, runId?}` → `{outcome: killed\|released\|releasing\|shared, sharedWithThreadIds}` (`:4556`) | later |
 | `orchestration.stopWorkflow`, `getWorkflowScript`, `getNativeChildWork`, `subscribePromptSuggestion` | workflows and native subagents | defer |
 
