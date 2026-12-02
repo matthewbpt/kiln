@@ -99,6 +99,17 @@ impl Drop for LinkedInner {
     }
 }
 
+struct ScheduledInner {
+    state: Observable<crate::scheduled::ScheduledTasksState>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for ScheduledInner {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 /// A live read of a thread in a linked environment, through this environment
 /// (`peerLinks.subscribeThread`). Clones share it; the stream is interrupted when the last one
 /// is dropped.
@@ -160,6 +171,19 @@ impl LinkedThreadSubscription {
     }
 }
 
+/// A live subscription to the environment's scheduled tasks. Clones share it; the stream is
+/// interrupted when the last one is dropped.
+#[derive(Clone)]
+pub struct ScheduledTasksSubscription {
+    inner: Arc<ScheduledInner>,
+}
+
+impl ScheduledTasksSubscription {
+    pub fn state(&self) -> &Observable<crate::scheduled::ScheduledTasksState> {
+        &self.inner.state
+    }
+}
+
 struct AccessInner {
     state: Observable<AccessState>,
     task: JoinHandle<()>,
@@ -188,6 +212,7 @@ pub struct EnvironmentClient {
     record: Mutex<EnvironmentRecord>,
     pub(crate) http: reqwest::Client,
     access: Mutex<Weak<AccessInner>>,
+    scheduled: Mutex<Weak<ScheduledInner>>,
     supervisor: Supervisor,
     shell: Observable<ShellState>,
     shell_task: JoinHandle<()>,
@@ -209,6 +234,7 @@ impl EnvironmentClient {
             record: Mutex::new(record),
             http: reqwest::Client::new(),
             access: Mutex::new(Weak::new()),
+            scheduled: Mutex::new(Weak::new()),
             supervisor,
             shell,
             shell_task,
@@ -292,6 +318,20 @@ impl EnvironmentClient {
         let inner = Arc::new(AccessInner { state, task });
         *slot = Arc::downgrade(&inner);
         AccessSubscription { inner }
+    }
+
+    /// Subscribes to the environment's scheduled tasks (`scheduledTasks.subscribe`). Subscribing
+    /// again while a handle is alive shares it.
+    pub fn subscribe_scheduled_tasks(&self) -> ScheduledTasksSubscription {
+        let mut slot = self.scheduled.lock().unwrap();
+        if let Some(inner) = slot.upgrade() {
+            return ScheduledTasksSubscription { inner };
+        }
+        let state = Observable::new(crate::scheduled::ScheduledTasksState::default());
+        let task = subscription::spawn(state.clone(), self.supervisor.session());
+        let inner = Arc::new(ScheduledInner { state, task });
+        *slot = Arc::downgrade(&inner);
+        ScheduledTasksSubscription { inner }
     }
 
     /// Mints a one-time pairing code (`POST /api/auth/pairing-token`, needs `access:write`).

@@ -50,6 +50,7 @@ pub mod observable;
 pub mod pairing;
 pub mod reducer;
 pub mod registry;
+pub mod scheduled;
 pub mod session;
 pub mod shell;
 mod subscription;

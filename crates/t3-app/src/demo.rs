@@ -34,6 +34,96 @@ struct DemoInner {
     /// How far each thread's pretend repository has come: 0 changes not committed, 1 committed,
     /// 2 pushed, 3 with a pull request.
     git_stage: HashMap<ThreadId, u8>,
+    /// The pretend scheduled tasks of the local environment.
+    scheduled: Vec<crate::model::ScheduledTask>,
+}
+
+/// The tasks a demo machine starts with: one of each kind of trigger and each way a run ends.
+fn demo_scheduled_tasks(now: chrono::DateTime<Utc>) -> Vec<crate::model::ScheduledTask> {
+    use crate::model::{LastRun, ScheduledTask, TaskSchedule, TaskWorkspace, ThreadMode};
+    let model = crate::model::ModelSelection::new(
+        crate::model::ProviderKind::ClaudeAgent,
+        "claude-sonnet-5-5",
+    );
+    let wire = serde_json::json!({"instanceId": "claudeAgent", "model": "claude-sonnet-5-5"});
+    let base = |id: &str, title: &str, prompt: &str, schedule: TaskSchedule| ScheduledTask {
+        id: format!("scheduled-task:{id}"),
+        title: title.into(),
+        prompt: prompt.into(),
+        enabled: true,
+        schedule,
+        project_id: ProjectId::new("p-t3r"),
+        thread_id: None,
+        thread_mode: ThreadMode::NewThread,
+        workspace: TaskWorkspace::Root,
+        model: model.clone(),
+        model_wire: wire.clone(),
+        runtime_mode: "full-access".into(),
+        interaction_mode: "default".into(),
+        last_run: LastRun::Never,
+        last_run_error: None,
+        next_run_at: None,
+        last_run_at: None,
+        run_count: 0,
+        blocked_by_policy: None,
+    };
+    let mut morning = base(
+        "morning",
+        "Morning triage",
+        "Summarise the issues opened overnight and flag anything urgent.",
+        TaskSchedule::FixedTime {
+            time_of_day: "09:00".into(),
+            weekdays: vec![1, 2, 3, 4, 5],
+        },
+    );
+    morning.next_run_at = Some(now + chrono::Duration::hours(14));
+    morning.last_run = LastRun::Succeeded;
+    morning.last_run_at = Some(now - chrono::Duration::hours(10));
+    morning.run_count = 12;
+    let mut deps = base(
+        "deps",
+        "Check dependency updates",
+        "Look for outdated crates and open a PR for any safe upgrade.",
+        TaskSchedule::Interval {
+            every_ms: 6 * 3_600_000,
+        },
+    );
+    deps.thread_mode = ThreadMode::Continue;
+    deps.thread_id = Some(ThreadId::new("t-sidebar"));
+    deps.next_run_at = Some(now + chrono::Duration::minutes(95));
+    deps.last_run = LastRun::Failed;
+    deps.last_run_error = Some("The run failed.".into());
+    deps.last_run_at = Some(now - chrono::Duration::hours(4));
+    deps.run_count = 31;
+    let mut release = base(
+        "release",
+        "Release checklist",
+        "Run the release checklist and report what is left.",
+        TaskSchedule::Once {
+            run_at: now + chrono::Duration::days(3),
+        },
+    );
+    release.next_run_at = Some(now + chrono::Duration::days(3));
+    let mut backups = base(
+        "backups",
+        "Weekly backup audit",
+        "Verify last week's backups restored cleanly.",
+        TaskSchedule::FixedTime {
+            time_of_day: "07:30".into(),
+            weekdays: vec![0],
+        },
+    );
+    backups.enabled = false;
+    let mut hook = base(
+        "hook",
+        "Review new pull requests",
+        "A pull request was opened: {{body.pull_request.title}}. Review it.",
+        TaskSchedule::Webhook,
+    );
+    hook.last_run = LastRun::Succeeded;
+    hook.last_run_at = Some(now - chrono::Duration::minutes(40));
+    hook.run_count = 7;
+    vec![morning, deps, release, backups, hook]
 }
 
 /// The pretend repository of a demo thread, at `stage`.
@@ -77,6 +167,110 @@ fn demo_git_status(stage: u8) -> GitStatus {
 }
 
 impl DemoInner {
+    fn scheduled_update(&self) -> Update {
+        Update::ScheduledTasksChanged {
+            environment_id: EnvironmentId::new("env-local"),
+            tasks: crate::model::EnvironmentTasks {
+                loaded: true,
+                tasks: self.scheduled.clone(),
+                time_zone: Some("Europe/Berlin".into()),
+                error: None,
+            },
+        }
+    }
+
+    fn finish_scheduled(&mut self, action: crate::model::TaskAction, result: Result<(), String>) {
+        let update = self.scheduled_update();
+        self.broadcast(update);
+        self.broadcast(Update::ScheduledTaskActionDone { action, result });
+    }
+
+    /// A save of the form: the same checks the server makes, on the fields the page lists.
+    fn save_scheduled(&mut self, input: &serde_json::Value) -> Result<(), String> {
+        use crate::model::{LastRun, TaskSchedule, TaskWorkspace, ThreadMode};
+        let text = |key: &str| input[key].as_str().unwrap_or_default().to_owned();
+        let schedule = match input["schedule"]["type"].as_str() {
+            Some("interval") => TaskSchedule::Interval {
+                every_ms: input["schedule"]["everyMs"].as_u64().unwrap_or(900_000),
+            },
+            Some("once") => TaskSchedule::Once {
+                run_at: input["schedule"]["runAt"]
+                    .as_str()
+                    .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+                    .map(|t| t.with_timezone(&Utc))
+                    .ok_or("Expected an ISO date and time with an offset.")?,
+            },
+            _ => TaskSchedule::FixedTime {
+                time_of_day: input["schedule"]["timeOfDay"]
+                    .as_str()
+                    .unwrap_or("09:00")
+                    .into(),
+                weekdays: input["schedule"]["weekdays"]
+                    .as_array()
+                    .map(|days| {
+                        days.iter()
+                            .filter_map(|d| d.as_u64().map(|d| d as u8))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            },
+        };
+        let existing = input["id"].as_str().map(str::to_owned);
+        let enabled = input["enabled"].as_bool().unwrap_or(true);
+        let model = &input["modelSelection"];
+        let task = crate::model::ScheduledTask {
+            id: existing
+                .clone()
+                .unwrap_or_else(|| format!("scheduled-task:demo-{}", self.scheduled.len() + 1)),
+            title: text("title"),
+            prompt: text("prompt"),
+            enabled,
+            next_run_at: enabled.then(|| Utc::now() + chrono::Duration::minutes(15)),
+            schedule,
+            project_id: ProjectId::new(text("projectId")),
+            thread_id: None,
+            thread_mode: match input["threadMode"].as_str() {
+                Some("continue") => ThreadMode::Continue,
+                Some("fresh_session") => ThreadMode::FreshSession,
+                _ => ThreadMode::NewThread,
+            },
+            workspace: TaskWorkspace::Root,
+            model: crate::model::ModelSelection {
+                provider: crate::model::ProviderKind::from_instance(
+                    model["instanceId"].as_str().unwrap_or_default(),
+                ),
+                instance_id: model["instanceId"].as_str().unwrap_or_default().into(),
+                model: model["model"].as_str().unwrap_or_default().into(),
+                options: Vec::new(),
+            },
+            model_wire: model.clone(),
+            runtime_mode: text("runtimeMode"),
+            interaction_mode: text("interactionMode"),
+            last_run: LastRun::Never,
+            last_run_error: None,
+            last_run_at: None,
+            run_count: 0,
+            blocked_by_policy: None,
+        };
+        match self
+            .scheduled
+            .iter_mut()
+            .find(|t| Some(&t.id) == existing.as_ref())
+        {
+            Some(slot) => {
+                let (last_run, last_at, count) = (slot.last_run, slot.last_run_at, slot.run_count);
+                *slot = crate::model::ScheduledTask {
+                    last_run,
+                    last_run_at: last_at,
+                    run_count: count,
+                    ..task
+                };
+            }
+            None => self.scheduled.insert(0, task),
+        }
+        Ok(())
+    }
+
     fn broadcast(&mut self, update: Update) {
         self.record(&update);
         self.subscribers
@@ -288,12 +482,55 @@ impl Backend for DemoBackend {
             thread_id: ThreadId::new("t-sidebar"),
             tasks: demo_tasks(),
         });
+        let _ = tx.try_send(Update::ContextLoaded {
+            thread_id: ThreadId::new("t-sidebar"),
+            context: Some(crate::model::usage::ContextWindow {
+                used_tokens: 118_400,
+                max_tokens: Some(200_000),
+                auto_compact_threshold: Some(167_000),
+                updated_at: Some(Utc::now()),
+            }),
+        });
+        if inner.scheduled.is_empty() {
+            inner.scheduled = demo_scheduled_tasks(Utc::now());
+        }
+        let _ = tx.try_send(inner.scheduled_update());
         inner.subscribers.push(tx);
         rx
     }
 
     fn execute(&self, command: Command) {
         match command {
+            Command::SaveScheduledTask { input, .. } => {
+                let result = self.inner.lock().unwrap().save_scheduled(&input);
+                self.inner
+                    .lock()
+                    .unwrap()
+                    .finish_scheduled(crate::model::TaskAction::Save, result);
+            }
+            Command::SetScheduledTaskEnabled { id, enabled, .. } => {
+                let mut inner = self.inner.lock().unwrap();
+                if let Some(task) = inner.scheduled.iter_mut().find(|t| t.id == id) {
+                    task.enabled = enabled;
+                    task.next_run_at = (enabled && !task.is_webhook())
+                        .then(|| Utc::now() + chrono::Duration::minutes(15));
+                }
+                inner.finish_scheduled(crate::model::TaskAction::Toggle, Ok(()));
+            }
+            Command::RunScheduledTask { id, .. } => {
+                let mut inner = self.inner.lock().unwrap();
+                if let Some(task) = inner.scheduled.iter_mut().find(|t| t.id == id) {
+                    task.last_run = crate::model::LastRun::Succeeded;
+                    task.last_run_at = Some(Utc::now());
+                    task.run_count += 1;
+                }
+                inner.finish_scheduled(crate::model::TaskAction::RunNow, Ok(()));
+            }
+            Command::DeleteScheduledTask { id, .. } => {
+                let mut inner = self.inner.lock().unwrap();
+                inner.scheduled.retain(|t| t.id != id);
+                inner.finish_scheduled(crate::model::TaskAction::Delete, Ok(()));
+            }
             Command::SendMessage {
                 thread_id,
                 message_id,
@@ -396,6 +633,64 @@ impl Backend for DemoBackend {
                 };
                 if let Some(text) = started {
                     self.start_turn(thread_id, text, RuntimeMode::FullAccess);
+                }
+            }
+            Command::SearchThreads {
+                query,
+                environment_ids,
+            } => {
+                let mut inner = self.inner.lock().unwrap();
+                let matcher = t3_search::MessageMatcher::new(&query);
+                let mut hits: Vec<crate::model::search::SearchHit> = Vec::new();
+                for (thread_id, items) in &inner.snapshot.transcripts {
+                    let Some(project) = inner
+                        .snapshot
+                        .threads
+                        .iter()
+                        .find(|t| &t.id == thread_id)
+                        .and_then(|t| {
+                            inner
+                                .snapshot
+                                .projects
+                                .iter()
+                                .find(|p| p.id == t.project_id)
+                        })
+                    else {
+                        continue;
+                    };
+                    // The newest matching message of each thread, as the server picks one.
+                    let best = items.iter().rev().find_map(|item| {
+                        let (text, from_user) = match &item.kind {
+                            ItemKind::UserMessage { text, .. } => (text, true),
+                            ItemKind::AssistantMessage { markdown, .. } => (markdown, false),
+                            _ => return None,
+                        };
+                        matcher.grade(text).map(|m| (item, text, from_user, m))
+                    });
+                    if let Some((item, text, from_user, matched)) = best {
+                        hits.push(crate::model::search::SearchHit {
+                            environment_id: project.environment_id.clone(),
+                            thread_id: thread_id.clone(),
+                            message_id: Some(item.id.as_str().to_owned()),
+                            from_user,
+                            snippet: t3_search::build_search_snippet(text, matched.offset),
+                            created_at: Some(item.created_at.to_rfc3339()),
+                            quality: Some(matched.quality),
+                            hits: Some(1),
+                        });
+                    }
+                }
+                for environment_id in environment_ids {
+                    let result = Ok(hits
+                        .iter()
+                        .filter(|h| h.environment_id == environment_id)
+                        .cloned()
+                        .collect());
+                    inner.broadcast(Update::ThreadsSearched {
+                        query: query.clone(),
+                        environment_id,
+                        result,
+                    });
                 }
             }
             Command::SearchEntries { target, query, .. } => {
@@ -1930,7 +2225,23 @@ fn demo_catalog() -> Catalog {
             "instanceId": "claudeAgent", "driver": "claudeAgent", "displayName": "Claude",
             "enabled": true, "installed": true, "status": "ready",
             "supportsConversationRollback": true,
+            "usageLimits": {
+                "checkedAt": (Utc::now() - chrono::Duration::minutes(2)).to_rfc3339(),
+                "windows": [
+                    {"id": "five_hour", "kind": "session", "label": "Session", "usedPercent": 71.0,
+                     "resetsAt": (Utc::now() + chrono::Duration::minutes(143)).to_rfc3339(),
+                     "windowDurationMins": 300},
+                    {"id": "seven_day", "kind": "weekly", "label": "Weekly", "usedPercent": 10.0,
+                     "resetsAt": (Utc::now() + chrono::Duration::days(6)).to_rfc3339(),
+                     "windowDurationMins": 10_080},
+                    {"id": "seven_day_fable_5", "kind": "weekly", "label": "Weekly · Fable 5",
+                     "usedPercent": 92.0,
+                     "resetsAt": (Utc::now() + chrono::Duration::days(3)).to_rfc3339(),
+                     "windowDurationMins": 10_080}
+                ]
+            },
             "slashCommands": [
+                {"name": "usage-limits", "description": "Show this provider's usage limits"},
                 {"name": "compact", "description": "Summarize the conversation and reduce context usage"},
                 {"name": "context", "description": "Show what is using the context window"},
                 {"name": "cost", "description": "Show token usage and cost for this session"},

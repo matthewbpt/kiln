@@ -63,6 +63,39 @@ pub(crate) fn shortcut_label(key: &str) -> String {
     }
 }
 
+/// `You: …snippet` with the searched words in bold, as T3's message rows show a match.
+fn snippet_line(
+    row: &crate::model::search::MessageRow,
+    tokens: &crate::theme::Tokens,
+) -> StyledText {
+    let who = if row.from_user { "You: " } else { "Agent: " };
+    let text = format!("{who}{}", row.snippet);
+    let offset = who.len();
+    let style = HighlightStyle {
+        color: Some(tokens.foreground),
+        font_weight: Some(FontWeight::SEMIBOLD),
+        ..Default::default()
+    };
+    let who_style = HighlightStyle {
+        color: Some(if row.from_user {
+            tokens.info
+        } else {
+            tokens.success
+        }),
+        ..Default::default()
+    };
+    let mut highlights = vec![(0..offset - 1, who_style)];
+    highlights.extend(
+        t3_search::find_search_token_ranges(&row.snippet, &row.query)
+            .into_iter()
+            .map(|range| {
+                let bytes = range.to_bytes(&row.snippet);
+                (bytes.start + offset..bytes.end + offset, style)
+            }),
+    );
+    StyledText::new(text).with_highlights(highlights)
+}
+
 /// Char indices → merged byte ranges of `text`.
 fn byte_ranges(text: &str, chars: &[usize]) -> Vec<Range<usize>> {
     let offsets: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
@@ -108,6 +141,7 @@ impl Workspace {
                     if let Some(palette) = &mut this.palette {
                         palette.selected = 0;
                     }
+                    this.search_messages_for_palette(cx);
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => this.run_selected_palette_item(window, cx),
@@ -133,6 +167,25 @@ impl Workspace {
                 input.set_value(query.to_owned(), window, cx)
             });
         }
+        // Setting the value from code is not a keystroke, so ask for the messages here.
+        self.search_messages_for_palette(cx);
+    }
+
+    /// Runs the palette's highlighted row once its answers are in (scripted screenshots).
+    pub fn run_palette_selection_for_screenshot(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (items, ranked) = self.palette_results(cx);
+        // The first message row, if any, else the first row.
+        let message = ranked
+            .iter()
+            .position(|r| items[r.index].group == PaletteGroup::Message);
+        if let (Some(palette), Some(ix)) = (&mut self.palette, message) {
+            palette.selected = ix;
+        }
+        self.run_selected_palette_item(window, cx);
     }
 
     pub(super) fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -156,6 +209,19 @@ impl Workspace {
         }
     }
 
+    /// Asks every environment which threads' messages match what the palette holds.
+    fn search_messages_for_palette(&mut self, cx: &App) {
+        let Some(palette) = &self.palette else {
+            return;
+        };
+        if palette.mode != PaletteMode::Commands {
+            return;
+        }
+        let query = palette.input.read(cx).value().to_string();
+        let command = self.state.start_thread_search(&query);
+        self.execute(command);
+    }
+
     /// The items and their ranking for the palette's current query.
     fn palette_results(&self, cx: &App) -> (Vec<PaletteItem>, Vec<Ranked>) {
         let query = self
@@ -167,7 +233,27 @@ impl Workspace {
             Some(PaletteMode::NewThread) => self.state.new_thread_palette_items(&shortcut_label),
             _ => self.state.palette_items(&shortcut_label),
         };
-        let ranked = search(&items, &query);
+        let mut items = items;
+        let mut ranked = search(&items, &query);
+        // Threads whose messages match come after everything the titles matched.
+        if self.palette.as_ref().map(|p| p.mode) != Some(PaletteMode::NewThread)
+            && !query.trim().is_empty()
+        {
+            for row in self.state.message_rows(&query, chrono::Utc::now()) {
+                ranked.push(Ranked {
+                    index: items.len(),
+                    score: 0,
+                    title_matches: Vec::new(),
+                });
+                items.push(PaletteItem {
+                    group: PaletteGroup::Message,
+                    title: row.title.clone(),
+                    subtitle: row.subtitle.clone(),
+                    hint: String::new(),
+                    target: PaletteTarget::Message(Box::new(row)),
+                });
+            }
+        }
         (items, ranked)
     }
 
@@ -271,6 +357,10 @@ impl Workspace {
         self.close_palette(window, cx);
         match target {
             PaletteTarget::Thread(id) => self.select_thread(&id, window, cx),
+            PaletteTarget::Message(row) => {
+                self.state.open_message_hit(&row);
+                self.selection_changed(window, cx);
+            }
             PaletteTarget::NewThreadIn(project) => self.new_thread_in(&project, window, cx),
             PaletteTarget::NewThreadWithoutProject(environment) => {
                 self.start_draft_for(DraftTarget::NoProject(environment), window, cx)
@@ -307,6 +397,7 @@ impl Workspace {
                     self.set_theme_preference(next, window, cx);
                 }
                 PaletteAction::OpenSettings => self.open_settings(window, cx),
+                PaletteAction::OpenScheduledTasks => self.open_scheduled_tasks(window, cx),
             },
         }
     }
@@ -344,6 +435,12 @@ impl Workspace {
                     PaletteGroup::Action => IconName::Asterisk,
                     PaletteGroup::Thread => IconName::FileText,
                     PaletteGroup::Project => IconName::Folder,
+                    PaletteGroup::Message => IconName::Search,
+                };
+                // A message row shows who wrote it and the snippet, matches in bold.
+                let snippet = match &item.target {
+                    PaletteTarget::Message(row) => Some(snippet_line(row, &tokens)),
+                    _ => None,
                 };
                 div()
                     .id(SharedString::from(format!("palette-row-{ix}")))
@@ -373,14 +470,20 @@ impl Workspace {
                             .child(div().flex_none().max_w(relative(0.7)).truncate().child(
                                 StyledText::new(item.title.clone()).with_highlights(highlights),
                             ))
-                            .child(
-                                div()
+                            .child(match snippet {
+                                Some(line) => div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(tokens.muted_foreground)
+                                    .child(line),
+                                None => div()
                                     .min_w_0()
                                     .truncate()
                                     .text_xs()
                                     .text_color(tokens.muted_foreground)
                                     .child(item.subtitle.clone()),
-                            ),
+                            }),
                     )
                     .child(
                         div()
@@ -388,7 +491,10 @@ impl Workspace {
                             .text_xs()
                             .text_color(tokens.muted_foreground)
                             .child(if item.hint.is_empty() && mode == PaletteMode::Commands {
-                                item.group.label().trim_end_matches('s').to_owned()
+                                match item.group {
+                                    PaletteGroup::Message => "Message".to_owned(),
+                                    group => group.label().trim_end_matches('s').to_owned(),
+                                }
                             } else {
                                 item.hint.clone()
                             }),

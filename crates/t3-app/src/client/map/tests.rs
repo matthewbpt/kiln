@@ -1242,6 +1242,7 @@ fn visiting_dispatches_thread_visit_and_flags_only_a_real_open() {
                     thread_id: ThreadId::new("t1"),
                     visited_at: "2026-01-01T10:05:00.123Z".parse().unwrap(),
                     opened,
+                    search_query: opened.then(|| "fix sidebar".to_owned()),
                 },
                 &ThreadFacts::default(),
             )
@@ -1253,7 +1254,10 @@ fn visiting_dispatches_thread_visit_and_flags_only_a_real_open() {
     assert_eq!(opened["threadId"], "t1");
     assert_eq!(opened["visitedAt"], "2026-01-01T10:05:00.123Z");
     assert_eq!(opened["opened"], true);
+    // An open from search carries its query, so the server can remember the pick.
+    assert_eq!(opened["searchQuery"], "fix sidebar");
     assert!(visit(false).get("opened").is_none());
+    assert!(visit(false).get("searchQuery").is_none());
 }
 
 #[test]
@@ -2250,4 +2254,46 @@ fn steering_is_refused_by_a_provider_that_cannot_take_it() {
     let projection: wire::ThreadProjection = serde_json::from_value(value).unwrap();
     assert!(!queue(&projection).can_steer);
     assert!(!queue(&projection).can_promote);
+}
+
+// ---- scheduled tasks, from what a real T3 server sent -----------------------------------------
+
+#[test]
+fn a_real_servers_task_list_maps_to_rows_of_every_kind() {
+    let path = format!(
+        "{}/../../docs/reference/fixtures/ws/oracle/scheduled-tasks.json",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let frames: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let list: t3_protocol::scheduled_task::ListResult =
+        serde_json::from_value(frames["subscribe-final"].clone()).expect("the list decodes");
+    let mapped = scheduled_tasks(&{
+        let mut state = t3_client::scheduled::ScheduledTasksState::default();
+        state.apply(list);
+        state
+    });
+    assert!(mapped.loaded);
+    assert_eq!(mapped.time_zone.as_deref(), Some("Europe/Berlin"));
+    assert_eq!(mapped.tasks.len(), 8);
+    let find = |id: &str| mapped.tasks.iter().find(|t| t.id == id).unwrap();
+    assert_eq!(
+        find("t-interval").schedule,
+        TaskSchedule::Interval { every_ms: 900_000 }
+    );
+    assert_eq!(
+        find("t-fixed").schedule,
+        TaskSchedule::FixedTime {
+            time_of_day: "9:05".into(),
+            weekdays: vec![1, 3]
+        }
+    );
+    assert!(matches!(find("t-once").schedule, TaskSchedule::Once { .. }));
+    assert!(find("t-hook").is_webhook());
+    assert_eq!(find("t-hook").next_run_at, None);
+    assert_eq!(find("t-continue").thread_mode, ThreadMode::FreshSession);
+    assert_eq!(find("t-interval").thread_mode, ThreadMode::NewThread);
+    assert_eq!(find("t-interval").runtime_mode, "full-access");
+    assert_eq!(find("t-interval").model.model, "haiku");
+    assert_eq!(find("t-interval").last_run, LastRun::Never);
+    assert!(find("t-interval").next_run_at.is_some());
 }

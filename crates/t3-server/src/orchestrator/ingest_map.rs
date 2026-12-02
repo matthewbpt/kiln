@@ -15,7 +15,8 @@ use t3_protocol::ids::{
 };
 use t3_protocol::orchestration::{
     ConversationMessage, NativeRefStrength, ProviderFailure, ProviderFailureClass, ProviderRef,
-    ProviderSession, ProviderSessionStatus, RuntimeRequest, TurnItem, TurnItemBody,
+    ProviderSession, ProviderSessionStatus, ProviderTurnTokenUsage, RuntimeRequest, TurnItem,
+    TurnItemBody,
 };
 use t3_protocol::time::Timestamp;
 use t3_providers::events::{
@@ -171,9 +172,29 @@ impl EventMapper {
             }
             // Already known when the turn was started, owned by the domain, or not stored.
             ProviderEvent::SessionUpdated { session } => self.session_update(session, now),
-            ProviderEvent::TurnUpdated { .. }
-            | ProviderEvent::SteerUpdated { .. }
-            | ProviderEvent::UsageLimitsUpdated { .. } => vec![],
+            ProviderEvent::TurnUpdated { turn } => {
+                let (Some(usage), Some(run_id)) =
+                    (turn.token_usage, self.runs.get(&turn.id).cloned())
+                else {
+                    return vec![];
+                };
+                vec![ProviderInput::TokenUsage {
+                    run_id,
+                    usage: ProviderTurnTokenUsage {
+                        used_tokens: usage.used_tokens,
+                        max_tokens: Some(usage.max_tokens),
+                        input_tokens: Some(usage.input_tokens),
+                        cached_input_tokens: Some(usage.cached_input_tokens),
+                        output_tokens: Some(usage.output_tokens),
+                        reasoning_output_tokens: Some(usage.reasoning_output_tokens),
+                        prompt_cache_ttl_ms: usage.prompt_cache_ttl_ms,
+                        auto_compact_threshold: None,
+                        prompt_cache_expires_at: None,
+                        updated_at: now.to_string(),
+                    },
+                }]
+            }
+            ProviderEvent::SteerUpdated { .. } | ProviderEvent::UsageLimitsUpdated { .. } => vec![],
         }
     }
 
@@ -537,6 +558,51 @@ mod tests {
                     now()
                 )
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_turn_update_with_a_context_measurement_becomes_token_usage_stamped_now() {
+        use t3_providers::events::{ProviderTurn, TokenUsage};
+        let update = |turn: &str, token_usage| ProviderEvent::TurnUpdated {
+            turn: ProviderTurn {
+                id: turn.into(),
+                native_thread_id: "n".into(),
+                native_turn_id: None,
+                status: TurnStatus::Running,
+                model: None,
+                token_usage,
+            },
+        };
+        let usage = TokenUsage {
+            used_tokens: 12_000,
+            max_tokens: Some(200_000),
+            input_tokens: 11_900,
+            cached_input_tokens: 9000,
+            output_tokens: 100,
+            reasoning_output_tokens: 0,
+            prompt_cache_ttl_ms: Some(3_600_000),
+        };
+        let mut mapper = mapper();
+        // A plain status update and an unknown turn's measurement change nothing.
+        assert!(mapper.map(update("turn-1", None), now()).is_empty());
+        assert!(
+            mapper
+                .map(update("other", Some(usage.clone())), now())
+                .is_empty()
+        );
+        let inputs = mapper.map(update("turn-1", Some(usage)), now());
+        let [ProviderInput::TokenUsage { run_id, usage }] = &inputs[..] else {
+            panic!("{inputs:?}")
+        };
+        assert_eq!(run_id.as_str(), "run-1");
+        assert_eq!(
+            serde_json::to_value(usage).unwrap(),
+            serde_json::json!({
+                "usedTokens": 12_000, "maxTokens": 200_000, "inputTokens": 11_900,
+                "cachedInputTokens": 9000, "outputTokens": 100, "reasoningOutputTokens": 0,
+                "promptCacheTtlMs": 3_600_000, "updatedAt": "2026-11-29T12:00:00.000Z"
+            })
         );
     }
 

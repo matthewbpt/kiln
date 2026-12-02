@@ -12,8 +12,9 @@ use t3_protocol::orchestration::{
     Checkpoint, CheckpointItem, ConversationMessage, ErrorItem, EventBody, ExecutionNode,
     ItemStatus, KnownTurnItem, NativeRefStrength, NodeKind, NodeStatus, ProviderFailure,
     ProviderFailureClass, ProviderRef, ProviderSession, ProviderThread, ProviderThreadStatus,
-    ProviderTurn, ProviderTurnStatus, Run, RunAttemptStatus, RunInterruptResultItem, RunStatus,
-    RuntimeRequest, RuntimeRequestStatus, StartedModes, ThreadProjection, TurnItem, TurnItemBody,
+    ProviderTurn, ProviderTurnStatus, ProviderTurnTokenUsage, Run, RunAttemptStatus,
+    RunInterruptResultItem, RunStatus, RuntimeRequest, RuntimeRequestStatus, StartedModes,
+    ThreadProjection, TurnItem, TurnItemBody,
 };
 use t3_protocol::time::Timestamp;
 
@@ -41,6 +42,12 @@ pub enum ProviderInput {
         run_id: RunId,
         request: RuntimeRequest,
         body: TurnItemBody,
+    },
+    /// The provider measured how full the run's context window is. Lands on the turn that is
+    /// running (`OrchestrationV2ProviderTurn.tokenUsage`); a measurement with no turn is dropped.
+    TokenUsage {
+        run_id: RunId,
+        usage: ProviderTurnTokenUsage,
     },
     /// The turn ended.
     TurnCompleted { run_id: RunId, outcome: TurnOutcome },
@@ -124,6 +131,7 @@ pub fn ingest(
             request,
             body,
         } => request_opened(&mut ctx, run_id, request, body)?,
+        ProviderInput::TokenUsage { run_id, usage } => token_usage(&mut ctx, run_id, usage)?,
         ProviderInput::TurnCompleted { run_id, outcome } => {
             turn_completed(&mut ctx, run_id, outcome)?
         }
@@ -748,6 +756,20 @@ fn rollback_failed(ctx: &mut Ctx, request_id: &CommandId, message: &str) -> Resu
         t3_protocol::orchestration::ThreadChange::MetadataUpdated,
         |thread| thread.rollback_failure = Some(Some(failure)),
     );
+    Ok(())
+}
+
+fn token_usage(
+    ctx: &mut Ctx,
+    run_id: &RunId,
+    usage: &ProviderTurnTokenUsage,
+) -> Result<(), Rejection> {
+    let run = find_run(ctx, run_id)?;
+    let meta = provider_meta(ctx, &run);
+    if let Some(mut turn) = running_turn(&ctx.projection, &run).cloned() {
+        turn.token_usage = Some(usage.clone());
+        ctx.emit(meta, EventBody::ProviderTurnUpdated(Box::new(turn)));
+    }
     Ok(())
 }
 

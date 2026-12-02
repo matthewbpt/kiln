@@ -10,8 +10,8 @@ use crate::error::{ProviderError, Result};
 use crate::events::{
     ApprovalDecision, FailureClass, FileChangeEntry, InputIntent, ItemStatus, PlanStep,
     PlanStepStatus, ProviderEvent, ProviderFailure, ProviderTurn, RequestKind, RuntimeRequest,
-    RuntimeRequestStatus, SteerStatus, ThreadDisposition, TurnItem, TurnItemKind, TurnStatus,
-    TurnTerminal, UserInputOption, UserInputQuestion,
+    RuntimeRequestStatus, SteerStatus, ThreadDisposition, TokenUsage, TurnItem, TurnItemKind,
+    TurnStatus, TurnTerminal, UserInputOption, UserInputQuestion,
 };
 use crate::pending::PendingRequests;
 use crate::provider::{RuntimeRequestResponse, TurnMessage};
@@ -70,6 +70,8 @@ pub(crate) struct ActiveTurn {
     interrupted: bool,
     failure: Option<ProviderFailure>,
     usage: Option<Value>,
+    /// The context fill last reported, so an unchanged one is not sent again.
+    token_usage: Option<TokenUsage>,
 }
 
 impl ActiveTurn {
@@ -93,6 +95,7 @@ impl ActiveTurn {
             interrupted: false,
             failure: None,
             usage: None,
+            token_usage: None,
         };
         out.push(ProviderEvent::TurnUpdated {
             turn: turn.provider_turn(TurnStatus::Running),
@@ -108,6 +111,7 @@ impl ActiveTurn {
             native_turn_id: Some(self.native_turn_id.clone()),
             status,
             model: self.model.clone(),
+            token_usage: self.token_usage.clone(),
         }
     }
 
@@ -231,6 +235,15 @@ impl ActiveTurn {
             "turn/plan/updated" => self.on_plan_updated(params, out),
             "thread/tokenUsage/updated" => {
                 self.usage = params.get("tokenUsage").cloned();
+                // `codexProviderTurnTokenUsage`: the last request is the context in use.
+                if let Some(measured) = self.usage.as_ref().and_then(context_usage)
+                    && self.token_usage.as_ref() != Some(&measured)
+                {
+                    self.token_usage = Some(measured);
+                    out.push(ProviderEvent::TurnUpdated {
+                        turn: self.provider_turn(TurnStatus::Running),
+                    });
+                }
             }
             "model/rerouted" => {
                 if let Some(model) = params["toModel"].as_str() {
@@ -1200,6 +1213,20 @@ fn error_code(info: &Value) -> Option<String> {
         Value::Object(map) => map.keys().next().cloned(),
         _ => None,
     }
+}
+
+/// `codexProviderTurnTokenUsage`: a `thread/tokenUsage/updated` report as a context measurement.
+fn context_usage(report: &Value) -> Option<TokenUsage> {
+    let count = |key: &str| report["last"][key].as_u64().unwrap_or(0);
+    Some(TokenUsage {
+        used_tokens: report["last"]["totalTokens"].as_u64()?,
+        max_tokens: report["modelContextWindow"].as_u64().filter(|w| *w > 0),
+        input_tokens: count("inputTokens"),
+        cached_input_tokens: count("cachedInputTokens"),
+        output_tokens: count("outputTokens"),
+        reasoning_output_tokens: count("reasoningOutputTokens"),
+        prompt_cache_ttl_ms: None,
+    })
 }
 
 /// `codexUsageLimitError` / `codexTerminalFailureClass`.

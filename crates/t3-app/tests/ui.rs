@@ -32,6 +32,8 @@ thread_local! {
     static GIT_READS: RefCell<Vec<Command>> = const { RefCell::new(Vec::new()) };
     /// The linked-issue reads the demo's threads cause when they load.
     static ISSUE_READS: RefCell<Vec<Command>> = const { RefCell::new(Vec::new()) };
+    /// The message searches the palette asks for as the user types.
+    static SEARCHES: RefCell<Vec<Command>> = const { RefCell::new(Vec::new()) };
 }
 
 impl Backend for RecordingBackend {
@@ -54,6 +56,8 @@ impl Backend for RecordingBackend {
             GIT_READS.with(|v| v.borrow_mut().push(command));
         } else if matches!(command, Command::LoadIssue { .. }) {
             ISSUE_READS.with(|v| v.borrow_mut().push(command));
+        } else if matches!(command, Command::SearchThreads { .. }) {
+            SEARCHES.with(|v| v.borrow_mut().push(command));
         } else {
             self.commands.borrow_mut().push(command);
         }
@@ -778,6 +782,64 @@ fn the_palette_selects_threads_with_the_arrow_keys_and_escape_closes_it(cx: &mut
         window.press("escape", cx);
         window.render_frame(cx);
         assert!(!workspace.read(cx).palette_open());
+    });
+}
+
+#[gpui_kit::test]
+fn the_palette_lists_messages_that_match_and_opens_the_thread_on_one(cx: &mut TestAppContext) {
+    use t3_app::model::search::SearchHit;
+    let (window, workspace, _commands, _, pushed) = open_with_hooks(cx);
+    SEARCHES.with(|s| s.borrow_mut().clear());
+    VISITS.with(|v| v.borrow_mut().clear());
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.press("secondary-k", cx);
+        window.render_frame(cx);
+        window.input("pairing zebra", cx);
+    })
+    .unwrap();
+    // Typing asked every connected environment.
+    let asked = SEARCHES.with(|s| s.borrow().clone());
+    let Some(Command::SearchThreads {
+        query,
+        environment_ids,
+    }) = asked.last()
+    else {
+        panic!("expected a search, got {asked:?}");
+    };
+    assert_eq!(query, "pairing zebra");
+    let environment = environment_ids[0].clone();
+    // One environment answers; the thread's title does not match, its message does.
+    let tx = pushed.borrow().clone().unwrap();
+    tx.try_send(Update::ThreadsSearched {
+        query: query.clone(),
+        environment_id: environment.clone(),
+        result: Ok(vec![SearchHit {
+            environment_id: environment,
+            thread_id: ThreadId::new("t-relay"),
+            message_id: Some("m-zebra".into()),
+            from_user: true,
+            snippet: "the pairing zebra is back".into(),
+            created_at: Some("2026-12-01T10:00:00.000Z".into()),
+            quality: Some(1.25),
+            hits: Some(1),
+        }]),
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let titles = workspace.read(cx).palette_titles(cx);
+        assert_eq!(titles, vec!["Explain the relay pairing flow"]);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.update(|cx| {
+        let state = workspace.read(cx).state();
+        assert_eq!(state.selected(), Some(&ThreadId::new("t-relay")));
+        let target = state.find_target().expect("the message is targeted");
+        assert_eq!(target.message_id.as_deref(), Some("m-zebra"));
+        assert_eq!(target.query, "pairing zebra");
     });
 }
 
@@ -4036,6 +4098,139 @@ mod composer_f2 {
             })
             .collect();
         assert_eq!(modes, [SendMode::Steer, SendMode::Queue]);
+    }
+
+    #[gpui_kit::test]
+    fn the_context_chip_shows_and_usage_limits_opens_the_strip_instead_of_sending(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, workspace, commands, tx) = open_composer(cx);
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            // Nothing measured and no limits for this (Codex) thread: no chip.
+            assert!(window.try_find("usage-chip").is_none());
+        });
+        tx.try_send(Update::ContextLoaded {
+            thread_id: ThreadId::new("t-relay"),
+            context: Some(t3_app::model::usage::ContextWindow {
+                used_tokens: 12_400,
+                max_tokens: Some(200_000),
+                auto_compact_threshold: None,
+                updated_at: None,
+            }),
+        })
+        .unwrap();
+        cx.run_until_parked();
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("usage-chip").is_some());
+            // This thread's provider has no limits, so there is no strip to open and the
+            // command is an ordinary prompt.
+            window.click("usage-chip", cx);
+        });
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("usage-strip").is_none());
+        });
+        cx.read(|cx| {
+            assert!(
+                workspace
+                    .read(cx)
+                    .state()
+                    .context_window(&ThreadId::new("t-relay"))
+                    .is_some()
+            )
+        });
+        let _ = commands;
+    }
+
+    #[gpui_kit::test]
+    fn usage_limits_on_a_provider_with_limits_opens_the_strip_instead_of_sending(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, workspace, commands, tx) = open_composer(cx);
+        // The demo's Claude threads run on the provider that reports limits.
+        tx.try_send(Update::ProvidersUpdated {
+            environment_id: EnvironmentId::new("env-local"),
+            catalog: t3_app::model::catalog::Catalog::from_wire(&[serde_json::json!({
+                "instanceId": "claudeAgent", "driver": "claudeAgent", "displayName": "Claude",
+                "enabled": true, "installed": true, "status": "ready",
+                "slashCommands": [{"name": "usage-limits",
+                                   "description": "Show this provider's usage limits"}],
+                "usageLimits": {"checkedAt": "2026-12-02T08:00:00.000Z", "windows": [
+                    {"id": "five_hour", "kind": "session", "label": "Session", "usedPercent": 71.0}]},
+                "models": [{"slug": "claude-opus-5-5", "name": "Claude Opus 5.5", "isCustom": false}]
+            })]),
+        })
+        .unwrap();
+        cx.run_until_parked();
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            window.click("thread-t-sidebar", cx);
+            workspace
+                .read(cx)
+                .composer_focus_handle(cx)
+                .focus(window, cx);
+        });
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("usage-chip").is_some());
+            assert!(window.try_find("usage-strip").is_none());
+            window.click("usage-chip", cx);
+        });
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("usage-strip").is_some());
+            window.click("usage-strip-dismiss", cx);
+        });
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("usage-strip").is_none());
+            workspace
+                .read(cx)
+                .composer_focus_handle(cx)
+                .focus(window, cx);
+            window.input("/usage-limits", cx);
+        });
+        step_in(cx, window, &|window, cx| window.press("enter", cx));
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("usage-strip").is_some());
+            assert_eq!(workspace.read(cx).composer_value(cx), "");
+        });
+        assert!(
+            !commands
+                .borrow()
+                .iter()
+                .any(|c| matches!(c, Command::SendMessage { .. })),
+            "the command is the client's, not a prompt"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_run_that_stopped_on_a_usage_limit_says_so_above_the_composer(cx: &mut TestAppContext) {
+        let (window, workspace, _commands, tx) = open_composer(cx);
+        let mut shell = cx.read(|cx| {
+            workspace
+                .read(cx)
+                .state()
+                .thread(&ThreadId::new("t-relay"))
+                .cloned()
+                .unwrap()
+        });
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("usage-limit-banner").is_none());
+        });
+        shell.activity.usage_limited = true;
+        shell.activity.run_active = false;
+        shell.activity.usage_limit_reset_at = Some(Utc::now() + chrono::Duration::hours(2));
+        tx.try_send(Update::ThreadUpserted(shell)).unwrap();
+        cx.run_until_parked();
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("usage-limit-banner").is_some());
+        });
     }
 
     fn queued(run: &str, text: &str) -> QueuedMessage {

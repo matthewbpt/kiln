@@ -9,6 +9,7 @@
 mod git_actions;
 pub mod map;
 pub mod network;
+mod usage;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -27,8 +28,8 @@ use tokio::task::JoinHandle;
 use crate::backend::{Backend, TerminalRequest};
 use crate::model::{
     Catalog, Command, Environment, EnvironmentId, EnvironmentKind, ItemId, ItemKind, LaunchTarget,
-    LinkAccess, Project, ProjectId, Snapshot, Task, ThreadCheckpoints, ThreadId, ThreadShell,
-    TranscriptItem, Update,
+    LinkAccess, Project, ProjectId, Snapshot, Task, TaskAction, ThreadCheckpoints, ThreadId,
+    ThreadShell, TranscriptItem, Update,
 };
 use crate::terminal::remote::{RemoteCommand, RemoteLink};
 
@@ -475,6 +476,32 @@ impl Shared {
     }
 }
 
+/// Stops its task when dropped.
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Publishes the environment's scheduled tasks each time the server's list changes.
+async fn mirror_scheduled_tasks(shared: Arc<Shared>, client: Arc<EnvironmentClient>) {
+    let environment_id = EnvironmentId::new(client.environment_id().as_str());
+    let subscription = client.subscribe_scheduled_tasks();
+    let mut changes = subscription.state().subscribe();
+    loop {
+        let tasks = map::scheduled_tasks(&subscription.state().read());
+        shared.broadcast(Update::ScheduledTasksChanged {
+            environment_id: environment_id.clone(),
+            tasks,
+        });
+        if !changes.changed().await {
+            return;
+        }
+    }
+}
+
 async fn watch_environment(shared: Arc<Shared>, client: Arc<EnvironmentClient>) {
     let id = client.environment_id();
     let kind = if shared.local_environment_id.as_deref() == Some(id.as_str()) {
@@ -482,6 +509,11 @@ async fn watch_environment(shared: Arc<Shared>, client: Arc<EnvironmentClient>) 
     } else {
         EnvironmentKind::Remote
     };
+    // Mirrors the environment's scheduled tasks for as long as this watcher lives.
+    let _tasks = AbortOnDrop(tokio::spawn(mirror_scheduled_tasks(
+        shared.clone(),
+        client.clone(),
+    )));
     let mut connection = client.connection_state().subscribe();
     let mut shell = client.shell().subscribe();
     let mut config = client.config().subscribe();
@@ -538,6 +570,7 @@ async fn mirror_thread(shared: Arc<Shared>, thread_id: ThreadId, subscription: T
     let mut told_failure: Option<Option<String>> = None;
     let mut tasks: Option<Vec<Task>> = None;
     let mut queue: Option<crate::model::ThreadQueue> = None;
+    let mut context: Option<Option<crate::model::usage::ContextWindow>> = None;
     loop {
         let next_checkpoints = state.read().projection.as_ref().map(map::checkpoints);
         if let Some(next) = next_checkpoints
@@ -573,6 +606,16 @@ async fn mirror_thread(shared: Arc<Shared>, thread_id: ThreadId, subscription: T
             shared.broadcast(Update::TasksLoaded {
                 thread_id: thread_id.clone(),
                 tasks: next_tasks,
+            });
+        }
+        let next_context = state.read().projection.as_ref().map(usage::context_window);
+        if let Some(next_context) = next_context
+            && context.as_ref() != Some(&next_context)
+        {
+            context = Some(next_context.clone());
+            shared.broadcast(Update::ContextLoaded {
+                thread_id: thread_id.clone(),
+                context: next_context,
             });
         }
         let next_queue = state.read().projection.as_ref().map(map::queue);
@@ -878,6 +921,30 @@ impl ClientBackend {
         });
     }
 
+    /// Runs one `scheduledTasks.*` request and reports how it went. The list itself follows
+    /// the subscription, so nothing here sends it back.
+    fn scheduled_call(
+        &self,
+        environment_id: EnvironmentId,
+        action: TaskAction,
+        tag: &'static str,
+        input: serde_json::Value,
+    ) {
+        let shared = self.shared.clone();
+        let client = self.shared.registry.get(environment_id.as_str());
+        self.shared.handle.spawn(async move {
+            let result = match client {
+                None => Err("The environment is not available.".to_owned()),
+                Some(client) => client
+                    .call(tag, input)
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| map::project_error(&error)),
+            };
+            shared.broadcast(Update::ScheduledTaskActionDone { action, result });
+        });
+    }
+
     /// Reads a linked issue's live state (`issues.detail`): the sidebar badge's colour and the
     /// header chip's hover card.
     fn load_issue(&self, environment_id: EnvironmentId, link: crate::model::IssueRef) {
@@ -1103,6 +1170,35 @@ impl ClientBackend {
                 result,
             });
         });
+    }
+
+    /// Searches every message of each environment (`orchestration.searchThreads`); each answers on
+    /// its own, so a slow machine does not hold up the rest.
+    fn search_threads(&self, query: String, environment_ids: Vec<EnvironmentId>) {
+        for environment_id in environment_ids {
+            let shared = self.shared.clone();
+            let client = self.shared.registry.get(environment_id.as_str());
+            let query = query.clone();
+            let environment = environment_id.clone();
+            self.shared.handle.spawn(async move {
+                let result = match client {
+                    None => Err("The environment is not available.".to_owned()),
+                    Some(client) => client
+                        .call(
+                            "orchestration.searchThreads",
+                            map::search_threads_input(&query),
+                        )
+                        .await
+                        .map(|value| map::search_hits(&environment, &value))
+                        .map_err(|error| error.to_string()),
+                };
+                shared.broadcast(Update::ThreadsSearched {
+                    query,
+                    environment_id,
+                    result,
+                });
+            });
+        }
     }
 
     /// Reads a workspace file (the file viewer). A file that is not text is reported with its
@@ -1357,6 +1453,10 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::CreateProject { .. }
         | Command::LaunchThread { .. }
         | Command::LoadIssue { .. }
+        | Command::SaveScheduledTask { .. }
+        | Command::SetScheduledTaskEnabled { .. }
+        | Command::RunScheduledTask { .. }
+        | Command::DeleteScheduledTask { .. }
         | Command::LoadRefs { .. }
         | Command::LoadGitStatus { .. }
         | Command::RunGitAction { .. }
@@ -1364,6 +1464,7 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::ListDirectory { .. }
         | Command::ReadFile { .. }
         | Command::SearchEntries { .. }
+        | Command::SearchThreads { .. }
         | Command::RenameProject { .. }
         | Command::SetProjectArchived { .. }
         | Command::SetProjectPinned { .. }
@@ -1531,6 +1632,37 @@ impl Backend for ClientBackend {
                 environment_id,
                 link,
             } => self.load_issue(environment_id, link),
+            Command::SaveScheduledTask {
+                environment_id,
+                input,
+            } => self.scheduled_call(
+                environment_id,
+                TaskAction::Save,
+                "scheduledTasks.upsert",
+                input,
+            ),
+            Command::SetScheduledTaskEnabled {
+                environment_id,
+                id,
+                enabled,
+            } => self.scheduled_call(
+                environment_id,
+                TaskAction::Toggle,
+                "scheduledTasks.setEnabled",
+                serde_json::json!({"id": id, "enabled": enabled}),
+            ),
+            Command::RunScheduledTask { environment_id, id } => self.scheduled_call(
+                environment_id,
+                TaskAction::RunNow,
+                "scheduledTasks.runNow",
+                serde_json::json!({"id": id}),
+            ),
+            Command::DeleteScheduledTask { environment_id, id } => self.scheduled_call(
+                environment_id,
+                TaskAction::Delete,
+                "scheduledTasks.delete",
+                serde_json::json!({"id": id}),
+            ),
             Command::LoadRefs {
                 environment_id,
                 cwd,
@@ -1565,6 +1697,10 @@ impl Backend for ClientBackend {
                 cwd,
                 query,
             } => self.search_entries(target, environment_id, cwd, query),
+            Command::SearchThreads {
+                query,
+                environment_ids,
+            } => self.search_threads(query, environment_ids),
             launch @ Command::LaunchThread { .. } => self.launch_thread(launch),
             Command::LoadAttachment {
                 thread_id,

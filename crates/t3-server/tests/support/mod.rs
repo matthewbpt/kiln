@@ -158,6 +158,37 @@ impl Harness {
         }
     }
 
+    /// A server whose only provider is the fake and whose scheduler reads `scheduler`: a test
+    /// clock it moves itself and a tick so long that only the test runs due work.
+    pub async fn start_scheduled(
+        fake: &fake_provider::FakeProvider,
+        scheduler: t3_server::scheduled_tasks::SchedulerOptions,
+    ) -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let mut options = options(home.path());
+        options.scheduler = Some(scheduler);
+        options.providers = t3_server::providers::ProviderSetup::Explicit(vec![
+            t3_server::providers::ProviderInstanceSpec {
+                instance_id: "claudeAgent".into(),
+                driver: "claudeAgent".into(),
+                display_name: "Fake".into(),
+                instance: fake.instance("claudeAgent"),
+                models: fake_provider::FakeProvider::models(),
+                version: None,
+            },
+        ]);
+        let app = App::open(options).unwrap();
+        let registry = app.default_registry();
+        let server = app.serve(registry).await.unwrap();
+        let base = format!("http://{}", server.local_addr());
+        Harness {
+            home,
+            server,
+            base,
+            http: reqwest::Client::new(),
+        }
+    }
+
     /// Stops the server and returns its home directory.
     pub async fn stop(self) -> tempfile::TempDir {
         self.server.shutdown().await;

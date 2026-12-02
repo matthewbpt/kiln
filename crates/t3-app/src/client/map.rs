@@ -550,6 +550,11 @@ fn thread_activity(shell: &wire::ThreadShell) -> ThreadActivity {
         .unwrap_or_default();
     let flat = |value: &Option<Option<t3_protocol::time::Timestamp>>| value.flatten().map(at);
     ThreadActivity {
+        opens: shell
+            .opens
+            .clone()
+            .flatten()
+            .and_then(|opens| serde_json::from_value(opens).ok()),
         run_requested_at: flat(&shell.latest_run_requested_at),
         run_started_at: flat(&shell.latest_run_started_at),
         run_completed_at: flat(&shell.latest_run_completed_at),
@@ -601,6 +606,12 @@ fn thread_activity(shell: &wire::ThreadShell) -> ThreadActivity {
                     && !task.task_id.starts_with("pull-request-watch:")
             }),
         usage_limited: shell.last_error_class == Some(Some(wire::ProviderFailureClass::UsageLimit)),
+        usage_limit_reset_at: shell
+            .usage_limit_reset_at
+            .as_ref()
+            .and_then(|at| at.as_deref())
+            .and_then(|at| at.parse::<t3_protocol::time::Timestamp>().ok())
+            .map(|at| at.as_datetime()),
     }
 }
 
@@ -1282,13 +1293,14 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
             thread_id,
             visited_at,
             opened,
+            search_query,
         } => Some(wire::Command::ThreadVisit {
             command_id: command_id(),
             thread_id: wire_ids::ThreadId::new(thread_id.as_str()),
             visited_at: visited_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             // Older servers ignore the flag and only move the read watermark.
             opened: opened.then_some(true),
-            search_query: None,
+            search_query: search_query.clone(),
         }),
         Command::SetThreadSettled {
             thread_id,
@@ -1419,6 +1431,10 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
         | Command::LaunchThread { .. }
         | Command::LoadAttachment { .. }
         | Command::LoadIssue { .. }
+        | Command::SaveScheduledTask { .. }
+        | Command::SetScheduledTaskEnabled { .. }
+        | Command::RunScheduledTask { .. }
+        | Command::DeleteScheduledTask { .. }
         | Command::LoadRefs { .. }
         | Command::LoadGitStatus { .. }
         | Command::RunGitAction { .. }
@@ -1426,6 +1442,7 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
         | Command::ListDirectory { .. }
         | Command::ReadFile { .. }
         | Command::SearchEntries { .. }
+        | Command::SearchThreads { .. }
         | Command::RenameProject { .. }
         | Command::SetProjectArchived { .. }
         | Command::SetProjectPinned { .. }
@@ -2053,4 +2070,116 @@ pub fn rollback_failure(projection: &wire::ThreadProjection) -> Option<String> {
     (failure.get("requestId")?.as_str()? == request.as_str())
         .then(|| failure.get("message")?.as_str().map(str::to_owned))
         .flatten()
+}
+
+/// The `orchestration.searchThreads` input for the palette's query: T3 cuts it to 200 characters.
+pub fn search_threads_input(query: &str) -> Value {
+    let query: String = query.trim().chars().take(200).collect();
+    serde_json::json!({"query": query})
+}
+
+/// The message hits of one environment's answer.
+pub fn search_hits(
+    environment_id: &EnvironmentId,
+    answer: &Value,
+) -> Vec<crate::model::search::SearchHit> {
+    let Ok(result) = serde_json::from_value::<wire::SearchThreadsResult>(answer.clone()) else {
+        return Vec::new();
+    };
+    result
+        .matches
+        .into_iter()
+        .map(|hit| crate::model::search::SearchHit {
+            environment_id: environment_id.clone(),
+            thread_id: ThreadId::new(hit.thread_id.as_str()),
+            message_id: hit.message_id.map(|id| id.to_string()),
+            from_user: hit.source == wire::ThreadSearchSource::User,
+            snippet: hit.snippet,
+            created_at: hit.message_created_at,
+            quality: hit.quality,
+            hits: hit.hits,
+        })
+        .collect()
+}
+
+// ---- scheduled tasks -----------------------------------------------------------------------
+
+/// A scheduled task as the page shows it.
+pub fn scheduled_task(
+    task: &t3_protocol::scheduled_task::ScheduledTask,
+) -> crate::model::ScheduledTask {
+    use crate::model::{LastRun, TaskSchedule, TaskWorkspace, ThreadMode};
+    use t3_protocol::scheduled_task as st;
+    let schedule = match &task.schedule {
+        st::Schedule::Interval { every_ms } => TaskSchedule::Interval {
+            every_ms: *every_ms,
+        },
+        st::Schedule::FixedTime {
+            time_of_day,
+            weekdays,
+        } => TaskSchedule::FixedTime {
+            time_of_day: time_of_day.clone(),
+            weekdays: weekdays.clone().unwrap_or_default(),
+        },
+        st::Schedule::Once { run_at } => TaskSchedule::Once {
+            run_at: DateTime::parse_from_rfc3339(run_at)
+                .map(|at| at.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now()),
+        },
+        st::Schedule::Webhook { .. } => TaskSchedule::Webhook,
+    };
+    let workspace = match &task.workspace_strategy {
+        wire::WorkspaceStrategy::Worktree { base_ref, .. } => TaskWorkspace::Worktree {
+            base_ref: base_ref.clone(),
+        },
+        wire::WorkspaceStrategy::ExistingWorktree { worktree_path, .. } => {
+            TaskWorkspace::Existing {
+                path: worktree_path.clone(),
+            }
+        }
+        wire::WorkspaceStrategy::Root { .. } => TaskWorkspace::Root,
+    };
+    let text = |value: Value| value.as_str().unwrap_or_default().to_owned();
+    crate::model::ScheduledTask {
+        id: task.id.to_string(),
+        title: task.title.clone(),
+        prompt: task.prompt.clone(),
+        enabled: task.enabled,
+        schedule,
+        project_id: ProjectId::new(task.project_id.as_str()),
+        thread_id: task.thread_id.as_ref().map(|t| ThreadId::new(t.as_str())),
+        thread_mode: match task.mode() {
+            st::ThreadMode::NewThread => ThreadMode::NewThread,
+            st::ThreadMode::Continue => ThreadMode::Continue,
+            st::ThreadMode::FreshSession => ThreadMode::FreshSession,
+        },
+        workspace,
+        model: model_selection(&task.model_selection),
+        model_wire: serde_json::to_value(&task.model_selection).unwrap_or(Value::Null),
+        runtime_mode: text(serde_json::to_value(task.runtime_mode).unwrap_or(Value::Null)),
+        interaction_mode: text(serde_json::to_value(task.interaction_mode).unwrap_or(Value::Null)),
+        last_run: match task.last_run_status {
+            st::RunStatus::Never => LastRun::Never,
+            st::RunStatus::Running => LastRun::Running,
+            st::RunStatus::Succeeded => LastRun::Succeeded,
+            st::RunStatus::Failed => LastRun::Failed,
+        },
+        last_run_error: task.last_run_error.clone().filter(|e| !e.is_empty()),
+        next_run_at: task.next_run_at.map(|at| at.as_datetime()),
+        last_run_at: task.last_run_at.map(|at| at.as_datetime()),
+        run_count: task.run_count,
+        blocked_by_policy: task.blocked_by_policy.clone(),
+    }
+}
+
+/// An environment's list for the page.
+pub fn scheduled_tasks(
+    state: &t3_client::scheduled::ScheduledTasksState,
+) -> crate::model::EnvironmentTasks {
+    crate::model::EnvironmentTasks {
+        loaded: state.loaded,
+        tasks: state.tasks.iter().map(scheduled_task).collect(),
+        time_zone: state.time_zone.clone(),
+        error: state.error.clone(),
+    }
 }

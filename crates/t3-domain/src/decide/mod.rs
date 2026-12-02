@@ -85,8 +85,16 @@ pub fn decide(
         Command::ThreadPin { order_key, .. } => thread::pin(&mut ctx, order_key.as_deref())?,
         Command::ThreadUnpin { .. } => thread::unpin(&mut ctx)?,
         Command::ThreadVisit {
-            visited_at, opened, ..
-        } => thread::visit(&mut ctx, visited_at, opened.unwrap_or(false))?,
+            visited_at,
+            opened,
+            search_query,
+            ..
+        } => thread::visit(
+            &mut ctx,
+            visited_at,
+            opened.unwrap_or(false),
+            search_query.as_deref(),
+        )?,
         Command::ThreadMetadataUpdate { .. } => thread::metadata_update(&mut ctx, command)?,
         Command::ThreadPullRequestLink {
             host,

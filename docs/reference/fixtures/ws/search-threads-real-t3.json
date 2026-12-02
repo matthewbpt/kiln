@@ -1,0 +1,351 @@
+[
+  {
+    "input": {
+      "query": "sidebar",
+      "limit": null
+    },
+    "answer": {
+      "matches": [
+        {
+          "threadId": "search-thread-b",
+          "projectId": "4cee74c8-9ca4-491b-be0b-27237e845fec",
+          "source": "user",
+          "snippet": "fix sidebar",
+          "messageCreatedAt": "2026-12-02T07:41:28.658Z",
+          "quality": 1,
+          "hits": 1,
+          "messageId": "search-msg-b1"
+        },
+        {
+          "threadId": "search-thread-a",
+          "projectId": "4cee74c8-9ca4-491b-be0b-27237e845fec",
+          "source": "user",
+          "snippet": "Please fix the sidebar layout, it overflows on small windows.",
+          "messageCreatedAt": "2026-12-02T07:41:27.998Z",
+          "quality": 1,
+          "hits": 1,
+          "messageId": "search-msg-a1"
+        }
+      ]
+    }
+  },
+  {
+    "input": {
+      "query": "fix sidebar",
+      "limit": null
+    },
+    "answer": {
+      "matches": [
+        {
+          "threadId": "search-thread-b",
+          "projectId": "4cee74c8-9ca4-491b-be0b-27237e845fec",
+          "source": "user",
+          "snippet": "fix sidebar",
+          "messageCreatedAt": "2026-12-02T07:41:28.658Z",
+          "quality": 1.25,
+          "hits": 1,
+          "messageId": "search-msg-b1"
+        },
+        {
+          "threadId": "search-thread-a",
+          "projectId": "4cee74c8-9ca4-491b-be0b-27237e845fec",
+          "source": "user",
+          "snippet": "Please fix the sidebar layout, it overflows on small windows.",
+          "messageCreatedAt": "2026-12-02T07:41:27.998Z",
+          "quality": 1.1,
+          "hits": 1,
+          "messageId": "search-msg-a1"
+        }
+      ]
+    }
+  },
+  {
+    "input": {
+      "query": "\"fix sidebar\"",
+      "limit": null
+    },
+    "answer": {
+      "matches": [
+        {
+          "threadId": "search-thread-b",
+          "projectId": "4cee74c8-9ca4-491b-be0b-27237e845fec",
+          "source": "user",
+          "snippet": "fix sidebar",
+          "messageCreatedAt": "2026-12-02T07:41:28.658Z",
+          "quality": 1.25,
+          "hits": 1,
+          "messageId": "search-msg-b1"
+        }
+      ]
+    }
+  },
+  {
+    "input": {
+      "query": "cafe",
+      "limit": null
+    },
+    "answer": {
+      "matches": [
+        {
+          "threadId": "search-thread-a",
+          "projectId": "4cee74c8-9ca4-491b-be0b-27237e845fec",
+          "source": "user",
+          "snippet": "The Café menu is broken too.",
+          "messageCreatedAt": "2026-12-02T07:41:28.421Z",
+          "quality": 1,
+          "hits": 1,
+          "messageId": "search-msg-a2"
+        }
+      ]
+    }
+  },
+  {
+    "input": {
+      "query": "model",
+      "limit": null
+    },
+    "answer": {
+      "matches": [
+        {
+          "threadId": "search-thread-b",
+          "projectId": "4cee74c8-9ca4-491b-be0b-27237e845fec",
+          "source": "user",
+          "snippet": "Deploy the model to production",
+          "messageCreatedAt": "2026-12-02T07:41:29.051Z",
+          "quality": 1,
+          "hits": 1,
+          "messageId": "search-msg-b2"
+        }
+      ]
+    }
+  },
+  {
+    "input": {
+      "query": "models",
+      "limit": null
+    },
+    "answer": {
+      "matches": [
+        {
+          "threadId": "search-thread-b",
+          "projectId": "4cee74c8-9ca4-491b-be0b-27237e845fec",
+          "source": "user",
+          "snippet": "models are heavy and slow",
+          "messageCreatedAt": "2026-12-02T07:41:29.355Z",
+          "quality": 1,
+          "hits": 1,
+          "messageId": "search-msg-b3"
+        }
+      ]
+    }
+  },
+  {
+    "input": {
+      "query": "fts",
+      "limit": null
+    },
+    "answer": {
+      "matches": []
+    }
+  },
+  {
+    "input": {
+      "query": "zzzzz",
+      "limit": null
+    },
+    "answer": {
+      "matches": []
+    }
+  },
+  {
+    "input": {
+      "query": "  sidebar  ",
+      "limit": null
+    },
+    "answer": {
+      "matches": [
+        {
+          "threadId": "search-thread-b",
+          "projectId": "4cee74c8-9ca4-491b-be0b-27237e845fec",
+          "source": "user",
+          "snippet": "fix sidebar",
+          "messageCreatedAt": "2026-12-02T07:41:28.658Z",
+          "quality": 1,
+          "hits": 1,
+          "messageId": "search-msg-b1"
+        },
+        {
+          "threadId": "search-thread-a",
+          "projectId": "4cee74c8-9ca4-491b-be0b-27237e845fec",
+          "source": "user",
+          "snippet": "Please fix the sidebar layout, it overflows on small windows.",
+          "messageCreatedAt": "2026-12-02T07:41:27.998Z",
+          "quality": 1,
+          "hits": 1,
+          "messageId": "search-msg-a1"
+        }
+      ]
+    }
+  },
+  {
+    "input": {
+      "query": "sidebar",
+      "limit": 1
+    },
+    "answer": {
+      "matches": [
+        {
+          "threadId": "search-thread-b",
+          "projectId": "4cee74c8-9ca4-491b-be0b-27237e845fec",
+          "source": "user",
+          "snippet": "fix sidebar",
+          "messageCreatedAt": "2026-12-02T07:41:28.658Z",
+          "quality": 1,
+          "hits": 1,
+          "messageId": "search-msg-b1"
+        }
+      ]
+    }
+  },
+  {
+    "input": {
+      "query": "move along",
+      "limit": null
+    },
+    "answer": {
+      "matches": [
+        {
+          "threadId": "search-thread-c",
+          "projectId": "4cee74c8-9ca4-491b-be0b-27237e845fec",
+          "source": "user",
+          "snippet": "nothing to see here, move along",
+          "messageCreatedAt": "2026-12-02T07:41:29.555Z",
+          "quality": 1.25,
+          "hits": 1,
+          "messageId": "search-msg-c1"
+        }
+      ]
+    }
+  },
+  {
+    "input": {
+      "query": "a"
+    },
+    "answer": {
+      "error": "Defect(String(\"Expected a value with a length of at least 2\\n  at [\\\"query\\\"]\"))"
+    }
+  },
+  {
+    "input": {
+      "query": ""
+    },
+    "answer": {
+      "error": "Defect(String(\"Expected a value with a length of at least 2\\n  at [\\\"query\\\"]\"))"
+    }
+  },
+  {
+    "input": {
+      "query": "   "
+    },
+    "answer": {
+      "error": "Defect(String(\"Expected a value with a length of at least 2\\n  at [\\\"query\\\"]\"))"
+    }
+  },
+  {
+    "input": {
+      "query": "sidebar",
+      "limit": 0
+    },
+    "answer": {
+      "error": "Defect(String(\"Expected a value between 1 and 50\\n  at [\\\"limit\\\"]\"))"
+    }
+  },
+  {
+    "input": {
+      "query": "sidebar",
+      "limit": 51
+    },
+    "answer": {
+      "error": "Defect(String(\"Expected a value between 1 and 50\\n  at [\\\"limit\\\"]\"))"
+    }
+  },
+  {
+    "input": {
+      "query": "xxxxxxxxxxxx"
+    },
+    "answer": {
+      "error": "Defect(String(\"Expected a value with a length of at most 200\\n  at [\\\"query\\\"]\"))"
+    }
+  },
+  {
+    "input": {
+      "query": "sidebar",
+      "projectIds": [
+        "no-such-project"
+      ]
+    },
+    "answer": {
+      "matches": [
+        {
+          "threadId": "search-thread-b",
+          "projectId": "4cee74c8-9ca4-491b-be0b-27237e845fec",
+          "source": "user",
+          "snippet": "fix sidebar",
+          "messageCreatedAt": "2026-12-02T07:41:28.658Z",
+          "quality": 1,
+          "hits": 1,
+          "messageId": "search-msg-b1"
+        },
+        {
+          "threadId": "search-thread-a",
+          "projectId": "4cee74c8-9ca4-491b-be0b-27237e845fec",
+          "source": "user",
+          "snippet": "Please fix the sidebar layout, it overflows on small windows.",
+          "messageCreatedAt": "2026-12-02T07:41:27.998Z",
+          "quality": 1,
+          "hits": 1,
+          "messageId": "search-msg-a1"
+        }
+      ]
+    }
+  },
+  {
+    "input": {
+      "query": "sidebar",
+      "titlesOnly": true
+    },
+    "answer": {
+      "matches": []
+    }
+  },
+  {
+    "input": {
+      "query": "sidebar",
+      "environmentLabel": "Local"
+    },
+    "answer": {
+      "matches": [
+        {
+          "threadId": "search-thread-b",
+          "projectId": "4cee74c8-9ca4-491b-be0b-27237e845fec",
+          "source": "user",
+          "snippet": "fix sidebar",
+          "messageCreatedAt": "2026-12-02T07:41:28.658Z",
+          "quality": 1,
+          "hits": 1,
+          "messageId": "search-msg-b1"
+        },
+        {
+          "threadId": "search-thread-a",
+          "projectId": "4cee74c8-9ca4-491b-be0b-27237e845fec",
+          "source": "user",
+          "snippet": "Please fix the sidebar layout, it overflows on small windows.",
+          "messageCreatedAt": "2026-12-02T07:41:27.998Z",
+          "quality": 1,
+          "hits": 1,
+          "messageId": "search-msg-a1"
+        }
+      ]
+    }
+  }
+]

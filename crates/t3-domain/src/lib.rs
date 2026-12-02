@@ -19,6 +19,7 @@ mod ingest;
 mod projection;
 mod query;
 mod rejection;
+pub mod schedule;
 mod settlement;
 mod shell;
 

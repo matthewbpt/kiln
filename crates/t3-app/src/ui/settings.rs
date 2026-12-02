@@ -623,6 +623,7 @@ impl Workspace {
                         .child(links)
                         .children(link_form),
                 )
+                .child(self.render_scheduled_section(cx))
                 .child(self.render_follow_up_setting(cx))
                 .child(self.render_notification_settings(cx))
                 .child(self.render_confirmation_settings(cx))

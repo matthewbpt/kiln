@@ -17,6 +17,7 @@ pub enum PaletteAction {
     ToggleArchived,
     SwitchTheme,
     OpenSettings,
+    OpenScheduledTasks,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,6 +31,8 @@ pub enum PaletteTarget {
     NewThreadWithoutProject(EnvironmentId),
     /// Add a project on a specific environment (offered per environment when several are connected).
     AddProjectIn(EnvironmentId),
+    /// Open a thread at the message a search found.
+    Message(Box<super::search::MessageRow>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,6 +40,8 @@ pub enum PaletteGroup {
     Action,
     Thread,
     Project,
+    /// Threads whose messages match.
+    Message,
 }
 
 impl PaletteGroup {
@@ -45,6 +50,7 @@ impl PaletteGroup {
             Self::Action => "Actions",
             Self::Thread => "Threads",
             Self::Project => "Projects",
+            Self::Message => "In messages",
         }
     }
 }

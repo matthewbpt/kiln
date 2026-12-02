@@ -50,6 +50,9 @@ pub struct InitialMessage {
     pub context: Option<Value>,
     #[serde(default)]
     pub attachments: Vec<ChatAttachment>,
+    /// The scheduled task that sent this message (`scheduledTaskId`).
+    #[serde(default)]
+    pub scheduled_task_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -283,6 +286,7 @@ impl Orchestrator {
             "text": message.text,
             "context": message.context,
             "attachments": message.attachments,
+            "scheduledTaskId": message.scheduled_task_id,
             "titleSeed": seed,
             "dispatchMode": match defer_into {
                 Some(strategy) => json!({"type": "defer_start", "workspaceStrategy": strategy}),

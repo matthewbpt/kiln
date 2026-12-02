@@ -227,6 +227,10 @@ impl Workspace {
         let value = self.composer.read(cx).value().to_string();
         self.state.set_draft(value);
         self.menu_synced = None;
+        // Picking `/usage-limits` runs it at once, as T3 does, rather than leaving a prompt.
+        if self.state.take_usage_command() {
+            self.set_composer_text("", window, cx);
+        }
         cx.notify();
     }
 
