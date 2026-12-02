@@ -659,7 +659,8 @@ impl IssueService {
                     }));
                 }
                 Err(error) => {
-                    if !paused {
+                    // Only a rate limit is remembered: a listing has no per-issue back-off.
+                    if !paused && matches!(error, SourceError::RateLimited { .. }) {
                         self.record_failure(&project.host, "", &error);
                     }
                     if error.is_unavailable() {

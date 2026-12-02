@@ -110,9 +110,14 @@ pub struct IssueTarget {
 }
 
 impl IssueTarget {
-    /// `host/scope#key`, as a cache and a fake name it.
+    /// `host/scope#key` without case, as a cache and a fake name it.
     pub fn id(&self) -> String {
-        format!("{}/{}#{}", self.host, self.scope, self.key)
+        format!(
+            "{}/{}#{}",
+            self.host.to_lowercase(),
+            self.scope.to_lowercase(),
+            self.key
+        )
     }
 }
 

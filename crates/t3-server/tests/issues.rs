@@ -644,3 +644,15 @@ async fn a_project_without_a_github_remote_has_no_issues() {
     );
     s.harness.stop().await;
 }
+
+#[tokio::test]
+async fn the_case_of_a_scope_does_not_make_a_second_read() {
+    let mut s = agent().await;
+    s.rpc.ok("issues.detail", reference("12")).await;
+    let mut upper = reference("12");
+    upper["scope"] = json!("Acme/App");
+    let detail = s.rpc.ok("issues.detail", upper).await;
+    assert_eq!(detail["writable"], true);
+    assert_eq!(s.source.issue_reads().len(), 1);
+    s.harness.stop().await;
+}
