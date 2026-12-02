@@ -302,7 +302,11 @@ impl Workspace {
 
 /// The key that does the other of queue and steer.
 fn modifier_label() -> &'static str {
-    if cfg!(target_os = "macos") { "⌘" } else { "Ctrl" }
+    if cfg!(target_os = "macos") {
+        "⌘"
+    } else {
+        "Ctrl"
+    }
 }
 
 /// The runtime-mode dropdown ("Full access", …). Inside the composer card for a thread; under it

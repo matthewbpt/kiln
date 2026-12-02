@@ -15,7 +15,11 @@ use crate::models::{ProviderSkill, ProviderSlashCommand, SlashCommandInput};
 /// first one wins, filling in what it lacks).
 pub fn reported_slash_commands(initialize_response: &Value) -> Vec<ProviderSlashCommand> {
     let mut commands: Vec<ProviderSlashCommand> = Vec::new();
-    for entry in initialize_response["commands"].as_array().into_iter().flatten() {
+    for entry in initialize_response["commands"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
         let Some(name) = non_empty(entry["name"].as_str()) else {
             continue;
         };
@@ -42,7 +46,9 @@ pub fn reported_slash_commands(initialize_response: &Value) -> Vec<ProviderSlash
 }
 
 fn non_empty(text: Option<&str>) -> Option<String> {
-    text.map(str::trim).filter(|t| !t.is_empty()).map(str::to_owned)
+    text.map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned)
 }
 
 /// The skills in `<root>/<name>/SKILL.md`, in name order, each scoped `scope`.
@@ -205,7 +211,11 @@ mod tests {
         assert_eq!(review.scope.as_deref(), Some("user"));
         assert!(review.path.ends_with("review/SKILL.md"));
         // No front matter: the folder names it.
-        assert!(skills.iter().any(|s| s.name == "plain" && s.description.is_none()));
+        assert!(
+            skills
+                .iter()
+                .any(|s| s.name == "plain" && s.description.is_none())
+        );
     }
 
     #[test]

@@ -1928,3 +1928,219 @@ fn a_thread_shell_carries_what_desktop_notifications_key_on() {
     shell.latest_run_id = None;
     assert!(!thread_shell(&shell, false).activity.latest_run_ok);
 }
+
+// ---- queueing and steering --------------------------------------------------------------------
+
+/// Validates `value` against a definition of T3's generated `ws-rpc` schema, so a frame is held
+/// to the real contract and not only to our own decoder.
+fn assert_t3_schema(definition: &str, value: &Value) {
+    let path = format!(
+        "{}/../../docs/reference/schemas/ws-rpc.schema.json",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let doc: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let schema = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$defs": doc["definitions"],
+        "$ref": format!("#/$defs/{definition}"),
+    });
+    let validator = jsonschema::validator_for(&schema).unwrap();
+    assert!(validator.is_valid(value), "{definition}: {value}");
+}
+
+fn send(mode: SendMode) -> Command {
+    Command::SendMessage {
+        thread_id: ThreadId::new("t1"),
+        message_id: ItemId::new("m1"),
+        text: "next".into(),
+        model: codex("gpt-5.4"),
+        runtime_mode: RuntimeMode::FullAccess,
+        attachments: Vec::new(),
+        mode,
+    }
+}
+
+#[test]
+fn a_queued_message_waits_its_turn_and_a_steer_names_its_intent() {
+    // As T3's `dispatchThreadMessage`: queue = `queue_after_active` with no intent; steer =
+    // `start_immediately` with `deliveryIntent: "steer"`.
+    let queue =
+        as_json(&dispatch_command(&send(SendMode::Queue), &ThreadFacts::default()).unwrap());
+    assert_eq!(queue["dispatchMode"], json!({"type": "queue_after_active"}));
+    assert!(queue.get("deliveryIntent").is_none());
+    let steer =
+        as_json(&dispatch_command(&send(SendMode::Steer), &ThreadFacts::default()).unwrap());
+    assert_eq!(steer["dispatchMode"], json!({"type": "start_immediately"}));
+    assert_eq!(steer["deliveryIntent"], "steer");
+    let start =
+        as_json(&dispatch_command(&send(SendMode::Start), &ThreadFacts::default()).unwrap());
+    assert_eq!(start["deliveryIntent"], "auto");
+    for frame in [&queue, &steer, &start] {
+        assert_t3_schema("OrchestrationV2Command", frame);
+    }
+}
+
+#[test]
+fn the_queue_commands_match_t3s_contract() {
+    let facts = ThreadFacts {
+        active_run_id: Some(wire_ids::RunId::new("run-active")),
+        ..Default::default()
+    };
+    let thread_id = ThreadId::new("t1");
+    let run_id = "run-2".to_owned();
+    let edit = as_json(
+        &dispatch_command(
+            &Command::EditQueuedRun {
+                thread_id: thread_id.clone(),
+                run_id: run_id.clone(),
+                text: "changed".into(),
+            },
+            &facts,
+        )
+        .unwrap(),
+    );
+    assert_eq!(edit["type"], "queued-run.edit");
+    assert_eq!(edit["runId"], "run-2");
+    assert_eq!(edit["text"], "changed");
+    // Absent attachments keep the message's own.
+    assert!(edit.get("attachments").is_none());
+    let cancel = as_json(
+        &dispatch_command(
+            &Command::CancelQueuedRun {
+                thread_id: thread_id.clone(),
+                run_id: run_id.clone(),
+            },
+            &facts,
+        )
+        .unwrap(),
+    );
+    assert_eq!(cancel["type"], "queued-run.cancel");
+    let start = as_json(
+        &dispatch_command(
+            &Command::StartQueuedRun {
+                thread_id: thread_id.clone(),
+                run_id: run_id.clone(),
+            },
+            &facts,
+        )
+        .unwrap(),
+    );
+    assert_eq!(start["type"], "queued-run.start");
+    let steer_command = Command::SteerQueuedRun { thread_id, run_id };
+    let steer = as_json(&dispatch_command(&steer_command, &facts).unwrap());
+    assert_eq!(steer["type"], "queued-message.promote-to-steer");
+    assert_eq!(steer["queuedRunId"], "run-2");
+    assert_eq!(steer["targetRunId"], "run-active");
+    // Nothing to steer into without a running run.
+    assert!(dispatch_command(&steer_command, &ThreadFacts::default()).is_none());
+    for frame in [&edit, &cancel, &start, &steer] {
+        assert_t3_schema("OrchestrationV2Command", frame);
+    }
+}
+
+#[test]
+fn the_mention_search_matches_t3s_input() {
+    let input = search_entries_input("/work/tree", "  src/ma ");
+    assert_eq!(
+        input,
+        json!({"cwd": "/work/tree", "query": "src/ma", "limit": 80})
+    );
+    assert_t3_schema("ProjectSearchEntriesInput", &input);
+    // A very long query is cut to 256 characters without splitting one.
+    let long = "é".repeat(300);
+    let cut = search_entries_input("/w", &long);
+    assert_eq!(cut["query"].as_str().unwrap().chars().count(), 256);
+}
+
+/// The first real projection with its third run (a message the person typed; most of the
+/// others are automatic wake-ups) queued behind a running seventh.
+fn projection_with_a_queue() -> wire::ThreadProjection {
+    let mut value = serde_json::to_value(&projections()[0]).unwrap();
+    let runs = value["runs"].as_array_mut().unwrap();
+    runs[2]["status"] = json!("queued");
+    runs[2]["queuePosition"] = json!(2);
+    runs[6]["status"] = json!("running");
+    runs[6]["activeAttemptId"] = json!(null);
+    serde_json::from_value(value).unwrap()
+}
+
+#[test]
+fn a_queued_runs_message_is_left_out_of_the_conversation() {
+    // The fixture's one user-message row belongs to its first run.
+    let plain = projections().remove(0);
+    let mut value = serde_json::to_value(&plain).unwrap();
+    value["runs"][0]["status"] = json!("queued");
+    let queued: wire::ThreadProjection = serde_json::from_value(value).unwrap();
+    let message = queued.runs[0].user_message_id.as_str().to_owned();
+    let has = |items: &[TranscriptItem]| items.iter().any(|i| i.id.as_str() == message);
+    assert!(has(&transcript(&plain)), "the fixture shows the message");
+    let items = transcript(&queued);
+    assert!(!has(&items));
+    assert_eq!(items.len(), transcript(&plain).len() - 1);
+}
+
+#[test]
+fn the_queue_lists_waiting_messages_in_order_with_what_can_be_done() {
+    let queue = queue(&projection_with_a_queue());
+    assert_eq!(queue.messages.len(), 1);
+    let message = &queue.messages[0];
+    assert!(message.run_id.ends_with("ordinal:3"));
+    assert_eq!(
+        message.message_id.as_str(),
+        "f265edfc-64d1-4526-9e05-b88342f374d4"
+    );
+    // Redacted in the fixture; whatever the message says is what is shown.
+    assert_eq!(message.text, "redacted");
+    assert!(!queue.held);
+    assert!(!queue.can_send_now, "a run is going");
+}
+
+#[test]
+fn a_stopped_thread_can_send_a_queued_message_now_and_a_failure_holds_the_queue() {
+    let mut value = serde_json::to_value(&projections()[0]).unwrap();
+    let runs = value["runs"].as_array_mut().unwrap();
+    runs[2]["status"] = json!("queued");
+    runs[2]["queueHeld"] = json!(true);
+    let projection: wire::ThreadProjection = serde_json::from_value(value).unwrap();
+    let queue = queue(&projection);
+    assert!(queue.held);
+    assert!(queue.can_send_now);
+    assert!(!queue.can_promote);
+}
+
+#[test]
+fn queued_messages_sort_by_position_then_ordinal() {
+    let mut value = serde_json::to_value(&projections()[0]).unwrap();
+    let runs = value["runs"].as_array_mut().unwrap();
+    runs[0]["status"] = json!("queued");
+    runs[0]["queuePosition"] = json!(9);
+    runs[2]["status"] = json!("queued");
+    runs[2]["queuePosition"] = json!(3);
+    let projection: wire::ThreadProjection = serde_json::from_value(value).unwrap();
+    let order: Vec<String> = queue(&projection)
+        .messages
+        .iter()
+        .map(|m| m.run_id.rsplit(':').next().unwrap().to_owned())
+        .collect();
+    // Position 3 (run 3) comes before position 9 (run 1), though run 1 is older.
+    assert_eq!(order, ["3", "1"]);
+}
+
+#[test]
+fn automatic_wake_ups_are_not_the_persons_queue() {
+    let mut value = serde_json::to_value(&projections()[0]).unwrap();
+    value["runs"][5]["status"] = json!("queued");
+    let projection: wire::ThreadProjection = serde_json::from_value(value).unwrap();
+    assert!(queue(&projection).messages.is_empty());
+}
+
+#[test]
+fn steering_is_refused_by_a_provider_that_cannot_take_it() {
+    let mut value = serde_json::to_value(&projection_with_a_queue()).unwrap();
+    let turns = &mut value["providerSessions"][0]["capabilities"]["turns"];
+    turns["supportsActiveSteering"] = json!(false);
+    turns["supportsSteeringByInterruptRestart"] = json!(false);
+    let projection: wire::ThreadProjection = serde_json::from_value(value).unwrap();
+    assert!(!queue(&projection).can_steer);
+    assert!(!queue(&projection).can_promote);
+}

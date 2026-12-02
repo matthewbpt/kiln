@@ -24,7 +24,7 @@ use crate::model::{
     TranscriptItem, TurnChanges, WorkspacePlan,
 };
 use crate::model::{
-    DelegatedFrom, SendMode, Lineage, QueuedMessage, RemoteTask, Task, TaskStatus, ThreadQueue,
+    DelegatedFrom, Lineage, QueuedMessage, RemoteTask, SendMode, Task, TaskStatus, ThreadQueue,
 };
 
 // ---- environments, projects, threads ---------------------------------------------------
@@ -561,11 +561,14 @@ pub fn queue(projection: &wire::ThreadProjection) -> ThreadQueue {
     let mut queued: Vec<&wire::Run> = projection
         .runs
         .iter()
-        .filter(|run| {
-            run.status == R::Queued && !automatic.contains(run.user_message_id.as_str())
-        })
+        .filter(|run| run.status == R::Queued && !automatic.contains(run.user_message_id.as_str()))
         .collect();
-    queued.sort_by_key(|run| (run.queue_position.flatten().unwrap_or(run.ordinal), run.ordinal));
+    queued.sort_by_key(|run| {
+        (
+            run.queue_position.flatten().unwrap_or(run.ordinal),
+            run.ordinal,
+        )
+    });
     let messages = queued
         .into_iter()
         .map(|run| {
@@ -608,9 +611,9 @@ pub fn queue(projection: &wire::ThreadProjection) -> ThreadQueue {
                     && turn.status == wire::ProviderTurnStatus::Running
             })
     });
-    let can_promote = active.is_some_and(|run| {
-        matches!(run.status, R::Preparing | R::Starting) && can_steer
-    }) || (has_running_turn && can_steer);
+    let can_promote = active
+        .is_some_and(|run| matches!(run.status, R::Preparing | R::Starting) && can_steer)
+        || (has_running_turn && can_steer);
     ThreadQueue {
         messages,
         held: projection

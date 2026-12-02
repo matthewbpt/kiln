@@ -360,6 +360,16 @@ impl Workspace {
         self.composer.read(cx).value().to_string()
     }
 
+    /// The labels of the chips in the composer's text (its file mentions).
+    pub fn composer_chips(&self, cx: &App) -> Vec<String> {
+        self.composer
+            .read(cx)
+            .tokens()
+            .iter()
+            .map(|span| span.token().label().to_string())
+            .collect()
+    }
+
     /// Focus handle of the composer's text field.
     pub fn composer_focus_handle(&self, cx: &App) -> FocusHandle {
         self.composer.focus_handle(cx)
@@ -696,9 +706,7 @@ impl Workspace {
                     cx.notify();
                 }
             }
-            InputEvent::PressEnter { shift: false, .. }
-                if self.composer_menu_takes_enter() =>
-            {
+            InputEvent::PressEnter { shift: false, .. } if self.composer_menu_takes_enter() => {
                 self.accept_menu_item(None, window, cx)
             }
             InputEvent::PressEnter {

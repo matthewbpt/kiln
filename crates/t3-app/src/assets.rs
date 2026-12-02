@@ -1,5 +1,6 @@
 //! The app's asset source: gpui-kit's default icons plus the few Lucide icons the file viewer
-//! draws for kinds of files (the default set only has a plain file and a folder).
+//! draws for kinds of files (the default set only has a plain file and a folder) and the composer's
+//! popup and queue use.
 
 use std::borrow::Cow;
 
@@ -23,6 +24,14 @@ icon_assets!(
         GitPullRequestDraft,
         Layers,
         Paperclip,
+        // The composer's popup rows and queue buttons.
+        CornerDownRight,
+        ListEnd,
+        Pencil,
+        Play,
+        Slash,
+        Sparkles,
+        X,
     ]
 );
 

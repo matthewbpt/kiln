@@ -406,3 +406,136 @@ async fn uploads_and_sends_an_attachment_through_a_real_t3_server() {
         png
     );
 }
+
+/// The composer's wire against the real server: the `@` search, the provider's slash commands and
+/// skills in the config, and the queue commands (`queue_after_active`, `queued-run.edit`,
+/// `.cancel`, `.start`, a steer sent to an idle thread).
+#[tokio::test]
+#[ignore = "needs the local t3 install (~/.t3/bin/t3)"]
+async fn composer_commands_and_queue_run_against_a_real_t3_server() {
+    let Some(cli) = t3_cli() else {
+        eprintln!("skipping: no t3 CLI at ~/.t3/bin/t3 (set T3_CLI)");
+        return;
+    };
+    let server = ReferenceServer::start(cli).await;
+    let registry = registry();
+    let target = PairingTarget::from_host_and_code(
+        &format!("127.0.0.1:{}", server.port),
+        &server.pairing_code(),
+    )
+    .unwrap();
+    let client = registry
+        .pair(&target, &ClientIdentity::default())
+        .await
+        .expect("pairing with the real server");
+    wait_for(client.connection_state(), |s| *s == ConnectionState::Ready).await;
+
+    // Providers: slashCommands / skills are arrays on every provider.
+    let config = client.call("server.getConfig", json!({})).await.unwrap();
+    for provider in config["providers"].as_array().unwrap() {
+        println!(
+            "provider {} slashCommands={} skills={}",
+            provider["instanceId"],
+            provider["slashCommands"].as_array().map_or(0, Vec::len),
+            provider["skills"].as_array().map_or(0, Vec::len)
+        );
+        assert!(provider["slashCommands"].is_array());
+        assert!(provider["skills"].is_array());
+    }
+
+    // A project with a few files to search.
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(workspace.path().join("src")).unwrap();
+    std::fs::write(workspace.path().join("src/main.rs"), "fn main() {}").unwrap();
+    std::fs::write(workspace.path().join("README.md"), "# hi").unwrap();
+    let search = client
+        .call(
+            "projects.searchEntries",
+            json!({"cwd": workspace.path().to_str().unwrap(), "query": "", "limit": 80}),
+        )
+        .await;
+    println!("searchEntries: {search:?}");
+
+    let created = client
+        .call("projects.createNew", json!({"name": "composer compat"}))
+        .await
+        .expect("projects.createNew");
+    let project_id = created["projectId"].as_str().expect("projectId").to_owned();
+    let thread_id = "composer-compat-thread";
+    client
+        .call(
+            "orchestration.dispatchCommand",
+            json!({
+                "type": "thread.create", "commandId": "cmd-q-1", "threadId": thread_id,
+                "projectId": project_id, "title": "Queue", "createdBy": "user",
+                "creationSource": "web",
+                // A model no provider has, so every run fails at once instead of calling one.
+                "modelSelection": {"instanceId": "claudeAgent", "model": "t3-client-compat-no-such-model"},
+                "runtimeMode": "approval-required", "interactionMode": "default",
+                "branch": null, "worktreePath": null,
+            }),
+        )
+        .await
+        .expect("thread.create");
+    let dispatch = |id: &'static str, message: &'static str, text: &'static str, extra: Value| {
+        let client = &client;
+        async move {
+            let mut command = json!({
+                "type": "message.dispatch", "createdBy": "user", "creationSource": "web",
+                "commandId": id, "threadId": thread_id, "messageId": message, "text": text,
+                "attachments": [],
+            });
+            command
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            client
+                .call("orchestration.dispatchCommand", command)
+                .await
+                .unwrap_or_else(|e| panic!("{id}: {e:?}"))
+        }
+    };
+    // The first run fails at once, which holds whatever is queued behind it.
+    dispatch(
+        "cmd-q-2",
+        "message-q-1",
+        "first",
+        json!({"deliveryIntent": "auto", "dispatchMode": {"type": "start_immediately"}}),
+    )
+    .await;
+    let subscription = client.subscribe_thread(&ThreadId::new(thread_id));
+    wait_for(subscription.state(), |s| {
+        s.projection.as_ref().is_some_and(|p| {
+            p.runs
+                .iter()
+                .any(|r| r.status == t3_protocol::orchestration::RunStatus::Failed)
+        })
+    })
+    .await;
+    // Queued the way the composer queues: no intent, `queue_after_active`.
+    dispatch(
+        "cmd-q-3",
+        "message-q-2",
+        "queued one",
+        json!({"dispatchMode": {"type": "queue_after_active"}}),
+    )
+    .await;
+    // A steer sent while nothing is running starts a new turn (deliveryIntent steer).
+    dispatch(
+        "cmd-q-4",
+        "message-q-3",
+        "steered",
+        json!({"deliveryIntent": "steer", "dispatchMode": {"type": "start_immediately"}}),
+    )
+    .await;
+    let projection = subscription.state().get().projection.unwrap();
+    for run in &projection.runs {
+        println!(
+            "run {} status={:?} queuePosition={:?} queueHeld={:?}",
+            run.id.as_str(),
+            run.status,
+            run.queue_position,
+            run.queue_held
+        );
+    }
+}

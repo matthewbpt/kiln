@@ -104,10 +104,7 @@ fn a_slash_at_the_start_lists_the_built_ins_the_providers_commands_and_its_skill
     assert!(typed(&mut s, "/").is_empty());
     // T3's /model replaces the provider's; /clear is not offered; a command with a skill's name
     // shows once, as the skill.
-    assert_eq!(
-        labels(&s),
-        ["/model", "/compact", "/cost", "/skill:review"]
-    );
+    assert_eq!(labels(&s), ["/model", "/compact", "/cost", "/skill:review"]);
     assert_eq!(s.composer_menu().unwrap().kind(), Some(TriggerKind::Slash));
 }
 
@@ -119,7 +116,10 @@ fn typing_narrows_the_commands() {
     assert_eq!(labels(&s), ["/cost", "/compact"]);
     typed(&mut s, "/zzz");
     assert!(s.composer_menu().unwrap().items.is_empty());
-    assert_eq!(s.composer_menu().unwrap().empty_message(), "No matching command.");
+    assert_eq!(
+        s.composer_menu().unwrap().empty_message(),
+        "No matching command."
+    );
 }
 
 #[test]

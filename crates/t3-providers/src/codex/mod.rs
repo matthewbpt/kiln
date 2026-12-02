@@ -117,9 +117,15 @@ impl CodexAdapter {
             .map(|dir| skills::scan_skills(&dir.join("skills"), "user"))
             .unwrap_or_default();
         if let Some(home) = home {
-            found.extend(skills::scan_skills(&home.join(".agents").join("skills"), "user"));
+            found.extend(skills::scan_skills(
+                &home.join(".agents").join("skills"),
+                "user",
+            ));
         }
-        found.extend(skills::scan_skills(&cwd.join(".agents").join("skills"), "repo"));
+        found.extend(skills::scan_skills(
+            &cwd.join(".agents").join("skills"),
+            "repo",
+        ));
         found
     }
 

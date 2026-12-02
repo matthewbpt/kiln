@@ -16,12 +16,10 @@ use gpui_kit::*;
 
 use super::Workspace;
 use super::files::file_icon;
-use super::{
-    ComposerMenuAccept, ComposerMenuDismiss, ComposerMenuNext, ComposerMenuPrevious,
-};
+use super::{ComposerMenuAccept, ComposerMenuDismiss, ComposerMenuNext, ComposerMenuPrevious};
+use crate::model::composer_menu::TriggerKind;
 use crate::model::composer_menu::{MenuItem, basename, find_mentions};
 use crate::model::files::icon_kind;
-use crate::model::composer_menu::TriggerKind;
 use crate::model::{Command, IconKind, MenuAccept};
 use crate::theme::{ActiveTokens as _, Tokens};
 
@@ -37,7 +35,8 @@ pub(super) fn content_with_mentions(text: &str) -> InputContent {
     let mut content = InputContent::new(text.to_owned());
     for mention in find_mentions(text) {
         let source = text[mention.range.clone()].to_owned();
-        let token = InlineToken::new(mention.path.clone(), source).with_label(basename(&mention.path));
+        let token =
+            InlineToken::new(mention.path.clone(), source).with_label(basename(&mention.path));
         if let Ok(next) = content.clone().with_token(mention.range, token) {
             content = next;
         }
@@ -60,7 +59,12 @@ pub(super) fn mention_chip(
 
 impl Workspace {
     /// Replaces the composer's text, drawing its file mentions as chips.
-    pub(super) fn set_composer_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn set_composer_text(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let content = content_with_mentions(text);
         self.composer
             .update(cx, |composer, cx| composer.set_value(content, window, cx));
@@ -86,7 +90,8 @@ impl Workspace {
     /// Sends a `@` search: at once for the first (empty) query, after a short rest for the
     /// rest, so a word typed quickly is searched once.
     fn search_entries(&mut self, command: Command, cx: &mut Context<Self>) {
-        let immediate = matches!(&command, Command::SearchEntries { query, .. } if query.is_empty());
+        let immediate =
+            matches!(&command, Command::SearchEntries { query, .. } if query.is_empty());
         if immediate {
             self.menu_search = None;
             self.backend.execute(command);
@@ -94,7 +99,8 @@ impl Workspace {
         }
         self.menu_search = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SEARCH_DELAY).await;
-            this.update(cx, |this, _| this.backend.execute(command)).ok();
+            this.update(cx, |this, _| this.backend.execute(command))
+                .ok();
         }));
     }
 
@@ -167,9 +173,12 @@ impl Workspace {
                 text: replacement,
                 mention,
             } => self.composer.update(cx, |composer, cx| {
-                match mention
-                    .and_then(|m| find_mentions(&replacement[m.clone()]).into_iter().next().map(|f| (m, f)))
-                {
+                match mention.and_then(|m| {
+                    find_mentions(&replacement[m.clone()])
+                        .into_iter()
+                        .next()
+                        .map(|f| (m, f))
+                }) {
                     Some((mention, found)) => {
                         let token = InlineToken::new(
                             found.path.clone(),
@@ -229,9 +238,7 @@ impl Workspace {
             .items
             .iter()
             .enumerate()
-            .map(|(ix, item)| {
-                menu_row(ix, item, ix == menu.highlighted, &tokens, cx)
-            })
+            .map(|(ix, item)| menu_row(ix, item, ix == menu.highlighted, &tokens, cx))
             .collect();
         let empty = rows.is_empty();
         let heading = match menu.kind() {
@@ -309,15 +316,27 @@ fn menu_row(
 ) -> AnyElement {
     let (icon, color): (Icon, Hsla) = match item {
         MenuItem::Path { path, directory } => {
-            let kind = if *directory { IconKind::Folder } else { icon_kind(path) };
+            let kind = if *directory {
+                IconKind::Folder
+            } else {
+                icon_kind(path)
+            };
             file_icon(kind, false, tokens)
         }
         MenuItem::BuiltIn { .. } | MenuItem::Command { .. } => {
             (Icon::new(FileIcon::Slash).xsmall(), tokens.primary)
         }
-        MenuItem::Skill { .. } => (Icon::new(FileIcon::Sparkles).xsmall(), tokens.warning_foreground),
+        MenuItem::Skill { .. } => (
+            Icon::new(FileIcon::Sparkles).xsmall(),
+            tokens.warning_foreground,
+        ),
         MenuItem::Model { selected, .. } => (
-            Icon::new(if *selected { IconName::Check } else { IconName::Bot }).xsmall(),
+            Icon::new(if *selected {
+                IconName::Check
+            } else {
+                IconName::Bot
+            })
+            .xsmall(),
             tokens.muted_foreground,
         ),
     };
@@ -335,7 +354,13 @@ fn menu_row(
         .text_sm()
         .when(highlighted, |d| d.bg(tokens.accent))
         .child(icon.text_color(color).flex_none())
-        .child(div().flex_none().max_w(px(280.)).truncate().child(item.label()))
+        .child(
+            div()
+                .flex_none()
+                .max_w(px(280.))
+                .truncate()
+                .child(item.label()),
+        )
         .child(
             div()
                 .flex_1()

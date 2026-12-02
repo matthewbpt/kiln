@@ -398,11 +398,7 @@ impl Backend for DemoBackend {
                     self.start_turn(thread_id, text, RuntimeMode::FullAccess);
                 }
             }
-            Command::SearchEntries {
-                target,
-                query,
-                ..
-            } => {
+            Command::SearchEntries { target, query, .. } => {
                 let result = Ok(files::search(&query, PATH_SEARCH_LIMIT));
                 self.inner
                     .lock()
@@ -1747,6 +1743,19 @@ fn demo_catalog() -> Catalog {
             "instanceId": "claudeAgent", "driver": "claudeAgent", "displayName": "Claude",
             "enabled": true, "installed": true, "status": "ready",
             "supportsConversationRollback": true,
+            "slashCommands": [
+                {"name": "compact", "description": "Summarize the conversation and reduce context usage"},
+                {"name": "context", "description": "Show what is using the context window"},
+                {"name": "cost", "description": "Show token usage and cost for this session"},
+                {"name": "init", "description": "Create a CLAUDE.md file for this project"},
+                {"name": "review", "description": "Review a pull request"}
+            ],
+            "skills": [
+                {"name": "tdd", "description": "Test-driven development: red, green, refactor",
+                 "path": "/skills/tdd/SKILL.md", "scope": "user", "enabled": true},
+                {"name": "code-review", "description": "Review the changes since a fixed point",
+                 "path": "/skills/code-review/SKILL.md", "scope": "user", "enabled": true}
+            ],
             "models": [
                 model("claude-opus-5-5", "Claude Opus 5.5", true, &[&effort, &fast]),
                 model("claude-sonnet-5-5", "Claude Sonnet 5.5", false, &[&effort]),

@@ -161,17 +161,21 @@ impl Workspace {
             }))
             .when(can_promote, |d| {
                 d.child(
-                    action_button("steer", FileIcon::CornerDownRight, "Steer into the running turn")
-                        .on_click({
-                            let run_id = run_id.clone();
-                            cx.listener(move |this, _, _, cx| {
-                                this.run_queue_command(
-                                    |thread_id, run_id| Command::SteerQueuedRun { thread_id, run_id },
-                                    &run_id,
-                                    cx,
-                                )
-                            })
-                        }),
+                    action_button(
+                        "steer",
+                        FileIcon::CornerDownRight,
+                        "Steer into the running turn",
+                    )
+                    .on_click({
+                        let run_id = run_id.clone();
+                        cx.listener(move |this, _, _, cx| {
+                            this.run_queue_command(
+                                |thread_id, run_id| Command::SteerQueuedRun { thread_id, run_id },
+                                &run_id,
+                                cx,
+                            )
+                        })
+                    }),
                 )
             })
             .when(can_send_now, |d| {
@@ -192,7 +196,11 @@ impl Workspace {
                 let run_id = run_id.clone();
                 cx.listener(move |this, _, window, cx| {
                     // Removing the message being edited ends the edit.
-                    if this.state.editing_queued().is_some_and(|e| e.run_id == run_id) {
+                    if this
+                        .state
+                        .editing_queued()
+                        .is_some_and(|e| e.run_id == run_id)
+                    {
                         this.cancel_queued_edit(window, cx);
                     }
                     this.run_queue_command(
@@ -218,7 +226,12 @@ impl Workspace {
     }
 
     /// Puts a queued message in the composer to be edited; Enter then saves it.
-    pub(super) fn edit_queued(&mut self, run_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn edit_queued(
+        &mut self,
+        run_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(text) = self.state.begin_edit_queued(run_id) {
             self.set_composer_text(&text, window, cx);
             self.composer.focus_handle(cx).focus(window, cx);
@@ -260,9 +273,9 @@ impl Workspace {
                         .ghost()
                         .xsmall()
                         .label("Cancel")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.cancel_queued_edit(window, cx)
-                        })),
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.cancel_queued_edit(window, cx)),
+                        ),
                 )
                 .into_any_element(),
         )
@@ -297,28 +310,21 @@ impl Workspace {
                             .flex_1()
                             .min_w_0()
                             .child(div().child("Follow-up behavior"))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(tokens.muted_foreground)
-                                    .child(
-                                        "What Enter does while the agent is working. \
+                            .child(div().text_xs().text_color(tokens.muted_foreground).child(
+                                "What Enter does while the agent is working. \
                                          ⌘/Ctrl-Enter does the other.",
-                                    ),
-                            ),
+                            )),
                     )
                     .children(FollowUp::ALL.into_iter().map(|option| {
-                        let button = Button::new(SharedString::from(format!(
-                            "follow-up-{}",
-                            option.wire()
-                        )))
-                        .small()
-                        .label(option.label())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.state.set_follow_up(option);
-                            this.save_preferences(cx);
-                            cx.notify();
-                        }));
+                        let button =
+                            Button::new(SharedString::from(format!("follow-up-{}", option.wire())))
+                                .small()
+                                .label(option.label())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.state.set_follow_up(option);
+                                    this.save_preferences(cx);
+                                    cx.notify();
+                                }));
                         if option == current {
                             button.primary().into_any_element()
                         } else {
@@ -326,5 +332,58 @@ impl Workspace {
                         }
                     })),
             )
+    }
+
+    /// Puts `text` in the composer with the caret at its end and focus there (the screenshot
+    /// example: `--compose`).
+    pub fn compose_for_screenshot(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.set_draft(text);
+        self.set_composer_text(text, window, cx);
+        self.composer.focus_handle(cx).focus(window, cx);
+        let end = text.len();
+        self.composer
+            .update(cx, |composer, cx| composer.set_selected_range(end..end, cx));
+        cx.notify();
+    }
+
+    /// Shows the open thread working with two messages queued behind it (the screenshot
+    /// example: `--queue`).
+    pub fn queue_for_screenshot(&mut self, cx: &mut Context<Self>) {
+        use crate::model::{SessionStatus, ThreadQueue, Update};
+        let Some(thread_id) = self.state.selected().cloned() else {
+            return;
+        };
+        if let Some(mut shell) = self.state.thread(&thread_id).cloned() {
+            shell.session = Some(SessionStatus::Running);
+            self.apply_update(Update::ThreadUpserted(shell), cx);
+        }
+        let message = |run: &str, text: &str| QueuedMessage {
+            run_id: run.to_owned(),
+            message_id: crate::model::ItemId::new(format!("m-{run}")),
+            text: text.to_owned(),
+            attachments: Vec::new(),
+        };
+        self.apply_update(
+            Update::QueueLoaded {
+                thread_id,
+                queue: ThreadQueue {
+                    messages: vec![
+                        message(
+                            "r1",
+                            "Then run the whole workspace test suite and report failures",
+                        ),
+                        message("r2", "Update docs/PLAN.md with what changed"),
+                    ],
+                    can_promote: true,
+                    ..ThreadQueue::default()
+                },
+            },
+            cx,
+        );
     }
 }

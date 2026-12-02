@@ -177,10 +177,7 @@ impl AppState {
     fn mention_root(&self) -> Option<(EnvironmentId, String)> {
         if let Some(draft) = &self.new_draft {
             let project = self.project(draft.project_id.as_ref()?)?;
-            return Some((
-                draft.environment_id.clone(),
-                project.workspace_root.clone(),
-            ));
+            return Some((draft.environment_id.clone(), project.workspace_root.clone()));
         }
         let root = self.selected_file_root()?;
         Some((root.environment_id, root.cwd))
@@ -267,10 +264,8 @@ impl AppState {
         };
         match trigger.kind {
             TriggerKind::Slash => {
-                let items = rules::slash_items_for_position(
-                    self.slash_items(),
-                    trigger.range.start == 0,
-                );
+                let items =
+                    rules::slash_items_for_position(self.slash_items(), trigger.range.start == 0);
                 menu.items = rules::search_slash(&items, &trigger.query);
             }
             TriggerKind::Skill => {
@@ -303,7 +298,9 @@ impl AppState {
     }
 
     fn new_draft_is_launching(&self) -> bool {
-        self.new_draft.as_ref().is_some_and(|d| d.launching.is_some())
+        self.new_draft
+            .as_ref()
+            .is_some_and(|d| d.launching.is_some())
     }
 
     /// The server answered a `@` search.

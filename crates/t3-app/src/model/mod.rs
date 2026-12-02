@@ -9,9 +9,9 @@
 pub mod archived;
 pub mod attachments;
 pub mod catalog;
+pub mod checkpoints;
 pub mod composer_menu;
 mod composer_state;
-pub mod checkpoints;
 pub mod diff;
 pub mod draft;
 pub mod files;
@@ -23,9 +23,9 @@ pub mod notifications;
 pub mod palette;
 pub mod prefs;
 pub mod projects;
-pub mod queue;
 pub mod pull_requests;
 pub mod question;
+pub mod queue;
 pub mod sidebar;
 pub mod snooze;
 mod tasks;
@@ -42,8 +42,8 @@ use chrono::{DateTime, Utc};
 pub use archived::{ArchivedSnapshot, ArchivedView};
 pub use attachments::{ComposerAttachment, ComposerAttachments, ComposerTarget, Preview};
 pub use catalog::Catalog;
-pub use composer_state::{ComposerMenu, MenuAccept, PATH_SEARCH_LIMIT};
 pub use checkpoints::{PendingRevert, RevertPoint, ThreadCheckpoints};
+pub use composer_state::{ComposerMenu, MenuAccept, PATH_SEARCH_LIMIT};
 pub use draft::{
     BranchChoice, BranchPicker, BranchSearch, DraftTarget, GitRef, LaunchTarget, MachineChoice,
     NewThreadChoice, NewThreadDraft, REFS_PAGE_SIZE, RefList, WorkspaceMode, WorkspaceOption,
@@ -63,10 +63,10 @@ pub use network::{CreatedPairing, NetworkAccess};
 pub use notifications::{Alert, NotificationMode, NotificationSettings};
 pub use prefs::{Confirmations, Preferences, SidebarListMode, ThemePreference};
 pub use projects::AddProject;
-pub use queue::{SendMode, EditingQueued, FollowUp, QueuedMessage, ThreadQueue};
 pub use pull_requests::{
     BadgeKind, PullRequestBadge, PullRequestRef, PullRequestState, ThreadPullRequests,
 };
+pub use queue::{EditingQueued, FollowUp, QueuedMessage, SendMode, ThreadQueue};
 pub use sidebar::{GroupKey, SidebarGroup, SidebarList, SidebarRow, SidebarShelf};
 pub use tasks::{RemoteTask, Task, TaskStatus};
 pub use transcript::{Transcript, TranscriptChange};
@@ -1461,7 +1461,8 @@ impl AppState {
                 enabled: self.draft_can_send(),
             };
         }
-        let has_content = !self.draft().trim().is_empty() || !self.composer_attachments().is_empty();
+        let has_content =
+            !self.draft().trim().is_empty() || !self.composer_attachments().is_empty();
         // A running agent shows Stop until there is something to send it (a follow-up).
         if self.composer_running() && !has_content && self.editing_queued().is_none() {
             ComposerAction::Stop

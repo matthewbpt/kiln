@@ -78,7 +78,10 @@ impl ClaudeAdapter {
             .config_dir()
             .map(|dir| skills::scan_skills(&dir.join("skills"), "user"))
             .unwrap_or_default();
-        found.extend(skills::scan_skills(&cwd.join(".claude").join("skills"), "project"));
+        found.extend(skills::scan_skills(
+            &cwd.join(".claude").join("skills"),
+            "project",
+        ));
         found
     }
 

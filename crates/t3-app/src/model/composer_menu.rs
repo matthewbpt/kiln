@@ -116,7 +116,10 @@ fn is_currency_amount(query: &str) -> bool {
     if !chars.next().is_some_and(|c| c.is_ascii_digit()) {
         return false;
     }
-    while chars.next_if(|c| c.is_ascii_digit() || matches!(c, ',' | '.' | '_')).is_some() {}
+    while chars
+        .next_if(|c| c.is_ascii_digit() || matches!(c, ',' | '.' | '_'))
+        .is_some()
+    {}
     match chars.peek() {
         Some('k' | 'K' | 'm' | 'M' | 'b' | 'B' | 't' | 'T') => {
             chars.next();
@@ -145,7 +148,11 @@ pub fn replace_range(text: &str, range: Range<usize>, replacement: &str) -> (Str
 
 /// A replacement that ends in a space swallows one space already after the range, so inserting
 /// `@file ` before existing text does not leave two (`extendReplacementRangeForTrailingSpace`).
-pub fn extend_for_trailing_space(text: &str, range: Range<usize>, replacement: &str) -> Range<usize> {
+pub fn extend_for_trailing_space(
+    text: &str,
+    range: Range<usize>,
+    replacement: &str,
+) -> Range<usize> {
     if replacement.ends_with(' ') && text[range.end..].starts_with(' ') {
         range.start..range.end + 1
     } else {
@@ -224,7 +231,11 @@ fn needs_dot_slash(path: &str) -> bool {
         return false;
     }
     let bytes = path.as_bytes();
-    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'\\' | b'/') {
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+    {
         return false; // a drive path
     }
     if has_uri_scheme(path) {
@@ -232,10 +243,33 @@ fn needs_dot_slash(path: &str) -> bool {
     }
     if !path.contains('/') {
         const EXTENSIONLESS: &[&str] = &[
-            "Makefile", "makefile", "GNUmakefile", "Dockerfile", "Containerfile", "Justfile",
-            "justfile", "Rakefile", "Gemfile", "Procfile", "Brewfile", "Caddyfile", "Vagrantfile",
-            "Jenkinsfile", "Podfile", "Fastfile", "BUILD", "WORKSPACE", "LICENSE", "LICENCE",
-            "COPYING", "NOTICE", "AUTHORS", "CONTRIBUTORS", "CHANGELOG", "README", "CODEOWNERS",
+            "Makefile",
+            "makefile",
+            "GNUmakefile",
+            "Dockerfile",
+            "Containerfile",
+            "Justfile",
+            "justfile",
+            "Rakefile",
+            "Gemfile",
+            "Procfile",
+            "Brewfile",
+            "Caddyfile",
+            "Vagrantfile",
+            "Jenkinsfile",
+            "Podfile",
+            "Fastfile",
+            "BUILD",
+            "WORKSPACE",
+            "LICENSE",
+            "LICENCE",
+            "COPYING",
+            "NOTICE",
+            "AUTHORS",
+            "CONTRIBUTORS",
+            "CHANGELOG",
+            "README",
+            "CODEOWNERS",
         ];
         let has_extension = path
             .rsplit_once('.')
@@ -288,6 +322,23 @@ pub fn find_mentions(text: &str) -> Vec<Mention> {
         i += 1;
     }
     found
+}
+
+/// A sent message as the transcript shows it: each file mention reduced to the file's name
+/// (T3's `composerFileLinksToPlainText`), with where the names are, so they can be marked.
+pub fn mentions_as_names(text: &str) -> (String, Vec<Range<usize>>) {
+    let mut out = String::with_capacity(text.len());
+    let mut marks = Vec::new();
+    let mut cursor = 0;
+    for mention in find_mentions(text) {
+        out.push_str(&text[cursor..mention.range.start]);
+        let name = basename(&mention.path);
+        marks.push(out.len()..out.len() + name.len());
+        out.push_str(name);
+        cursor = mention.range.end;
+    }
+    out.push_str(&text[cursor..]);
+    (out, marks)
 }
 
 fn parse_link_at(text: &str, start: usize) -> Option<Mention> {
@@ -574,12 +625,21 @@ pub fn search_slash(items: &[MenuItem], query: &str) -> Vec<MenuItem> {
                         (Some(0), format!("2\0{name}"))
                     } else {
                         let skill_query = query.strip_prefix("skill:").unwrap_or(&query);
-                        let score = skill_score(name, description.as_deref(), scope.as_deref(), skill_query);
-                        let score = score.or_else(|| "skill".starts_with(&query).then_some(i64::MAX));
+                        let score = skill_score(
+                            name,
+                            description.as_deref(),
+                            scope.as_deref(),
+                            skill_query,
+                        );
+                        let score =
+                            score.or_else(|| "skill".starts_with(&query).then_some(i64::MAX));
                         (score, format!("2\0{name}"))
                     }
                 }
-                MenuItem::BuiltIn { command, description } => (
+                MenuItem::BuiltIn {
+                    command,
+                    description,
+                } => (
                     best([
                         score_match(command.name(), &query, &name_bases),
                         score_match(&description.to_lowercase(), &query, &description_bases),
@@ -587,9 +647,15 @@ pub fn search_slash(items: &[MenuItem], query: &str) -> Vec<MenuItem> {
                     format!("0\0{}", command.name()),
                 ),
                 MenuItem::Command {
-                    name, description, hint, ..
+                    name,
+                    description,
+                    hint,
+                    ..
                 } => {
-                    let text = description.as_deref().or(hint.as_deref()).unwrap_or("Run provider command");
+                    let text = description
+                        .as_deref()
+                        .or(hint.as_deref())
+                        .unwrap_or("Run provider command");
                     (
                         best([
                             score_match(&name.to_lowercase(), &query, &name_bases),
@@ -604,7 +670,10 @@ pub fn search_slash(items: &[MenuItem], query: &str) -> Vec<MenuItem> {
         })
         .collect();
     ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    ranked.into_iter().map(|(_, _, item)| item.clone()).collect()
+    ranked
+        .into_iter()
+        .map(|(_, _, item)| item.clone())
+        .collect()
 }
 
 fn best<const N: usize>(scores: [Option<i64>; N]) -> Option<i64> {

@@ -72,7 +72,11 @@ fn a_dollar_word_asks_for_a_skill() {
         );
     }
     for text in ["$", "$1password", "$2fa"] {
-        assert_eq!(trigger(text).map(|t| t.kind), Some(TriggerKind::Skill), "{text}");
+        assert_eq!(
+            trigger(text).map(|t| t.kind),
+            Some(TriggerKind::Skill),
+            "{text}"
+        );
     }
 }
 
@@ -282,7 +286,10 @@ fn names(items: &[MenuItem]) -> Vec<String> {
 
 #[test]
 fn an_empty_query_lists_everything_in_order() {
-    let items = vec![command("compact", "Summarize"), skill("review", "Review code")];
+    let items = vec![
+        command("compact", "Summarize"),
+        skill("review", "Review code"),
+    ];
     assert_eq!(search_slash(&items, ""), items);
     assert_eq!(search_slash(&items, "  "), items);
 }
@@ -336,7 +343,26 @@ fn away_from_the_message_start_only_skills_and_built_ins_remain() {
 
 #[test]
 fn dollar_search_lists_skills_only() {
-    let items = vec![command("compact", "Summarize"), skill("review", "Review code")];
+    let items = vec![
+        command("compact", "Summarize"),
+        skill("review", "Review code"),
+    ];
     assert_eq!(names(&search_skills(&items, "$rev")), ["/skill:review"]);
     assert_eq!(names(&search_skills(&items, "")), ["/skill:review"]);
+}
+
+#[test]
+fn a_sent_message_shows_its_mentions_by_name() {
+    let text = format!(
+        "look at {} and {} ok",
+        serialize_file_link("src/a.rs"),
+        serialize_file_link("b.md")
+    );
+    let (shown, marks) = mentions_as_names(&text);
+    assert_eq!(shown, "look at a.rs and b.md ok");
+    assert_eq!(
+        marks.iter().map(|m| &shown[m.clone()]).collect::<Vec<_>>(),
+        ["a.rs", "b.md"]
+    );
+    assert_eq!(mentions_as_names("plain"), ("plain".to_owned(), vec![]));
 }
