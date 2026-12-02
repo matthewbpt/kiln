@@ -167,15 +167,35 @@ pub(crate) fn register(registry: &mut Registry, orchestrator: &Orchestrator) {
                 let o = o.clone();
                 async move {
                     let from = if full { 0 } else { input.from_turn_count };
+                    // T3 ignores whitespace unless told not to.
+                    let ignore_whitespace = input.ignore_whitespace.unwrap_or(true);
                     let diff = o
-                        .turn_diff(&input.thread_id, from, input.to_turn_count)
+                        .turn_diff(
+                            &input.thread_id,
+                            from,
+                            input.to_turn_count,
+                            ignore_whitespace,
+                        )
                         .await
-                        .map_err(|m| projection_error(&input.thread_id, &m))?;
-                    let _ = input.ignore_whitespace;
+                        .map_err(|error| {
+                            RpcError::Fail(json!({
+                                "_tag": if full {
+                                    "OrchestrationGetFullThreadDiffError"
+                                } else {
+                                    "OrchestrationGetTurnDiffError"
+                                },
+                                "message": if full {
+                                    "Failed to load full thread diff"
+                                } else {
+                                    "Failed to load turn diff"
+                                },
+                                "cause": {"name": error.name, "message": error.message},
+                            }))
+                        })?;
                     Ok(json!({
+                        "threadId": input.thread_id,
                         "fromTurnCount": from,
                         "toTurnCount": input.to_turn_count,
-                        "threadId": input.thread_id,
                         "diff": diff,
                     }))
                 }

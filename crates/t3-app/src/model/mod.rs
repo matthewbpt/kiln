@@ -11,9 +11,11 @@ pub mod attachments;
 pub mod catalog;
 pub mod composer_menu;
 mod composer_state;
+pub mod checkpoints;
 pub mod diff;
 pub mod draft;
 pub mod files;
+pub mod git_actions;
 pub mod links;
 pub mod manage;
 pub mod network;
@@ -41,6 +43,7 @@ pub use archived::{ArchivedSnapshot, ArchivedView};
 pub use attachments::{ComposerAttachment, ComposerAttachments, ComposerTarget, Preview};
 pub use catalog::Catalog;
 pub use composer_state::{ComposerMenu, MenuAccept, PATH_SEARCH_LIMIT};
+pub use checkpoints::{PendingRevert, RevertPoint, ThreadCheckpoints};
 pub use draft::{
     BranchChoice, BranchPicker, BranchSearch, DraftTarget, GitRef, LaunchTarget, MachineChoice,
     NewThreadChoice, NewThreadDraft, REFS_PAGE_SIZE, RefList, WorkspaceMode, WorkspaceOption,
@@ -49,6 +52,10 @@ pub use draft::{
 pub use files::{
     EntryKind, FileBody, FileDoc, FileEntry, FileRef, FileTree, FilesState, IconKind, PanelView,
     RightPanel, RowKind, TabId, TabInfo, TreeRow, ViewMode, WorkspaceRoot,
+};
+pub use git_actions::{
+    Cta, DefaultBranchCopy, GitAction, GitActionResult, GitFile, GitNotice, GitPullRequest,
+    GitStatus, MenuItem, MenuKind, Quick, RunRequest, ThreadGit,
 };
 pub use links::{LinkAccess, LinkStatus, LinkedEnvironment};
 pub use manage::{Confirmation, ConfirmedAction};
@@ -73,6 +80,7 @@ pub struct Snapshot {
     pub threads: Vec<ThreadShell>,
     pub transcripts: Vec<(ThreadId, Vec<TranscriptItem>)>,
     pub catalogs: Vec<(EnvironmentId, Catalog)>,
+    pub checkpoints: Vec<(ThreadId, ThreadCheckpoints)>,
 }
 
 /// A change pushed by the backend.
@@ -109,10 +117,10 @@ pub enum Update {
         environment_id: EnvironmentId,
         catalog: Catalog,
     },
-    /// How many turns (checkpoints) a thread has: the range diffs can cover.
-    TurnCount {
+    /// A thread's checkpoints: the turns that have diffs and where it can be rewound to.
+    Checkpoints {
         thread_id: ThreadId,
-        count: u64,
+        checkpoints: ThreadCheckpoints,
     },
     /// The server's answer to a [`Command::LoadDiff`]: the diff text, or why it failed.
     DiffLoaded {
@@ -184,6 +192,25 @@ pub enum Update {
     ArchivedLoaded {
         environment_id: EnvironmentId,
         result: Result<ArchivedSnapshot, String>,
+    },
+    /// A thread folder's git status (`vcs.refreshStatus`), answering a
+    /// [`Command::LoadGitStatus`].
+    GitStatusLoaded {
+        thread_id: ThreadId,
+        result: Result<GitStatus, String>,
+    },
+    /// A running git action moved to a new phase, or a commit hook printed a line.
+    GitActionProgress {
+        thread_id: ThreadId,
+        action_id: String,
+        label: Option<String>,
+        output: Option<String>,
+    },
+    /// A git action ended: its toast, or why it failed.
+    GitActionFinished {
+        thread_id: ThreadId,
+        action_id: String,
+        result: Result<GitActionResult, String>,
     },
     /// An image's bytes (`assets.createUrl` then the signed GET), answering a
     /// [`Command::LoadAttachment`].
@@ -382,6 +409,14 @@ pub enum Command {
         request_id: RequestId,
         decision: ApprovalDecision,
     },
+    /// `checkpoint.rollback`: rewind the thread to a checkpoint, restoring its files too when
+    /// asked. The later runs leave the transcript once the server has rewound.
+    RevertToTurn {
+        thread_id: ThreadId,
+        checkpoint_id: String,
+        scope_id: String,
+        restore_files: bool,
+    },
     /// The first send of a new-thread draft (`orchestration.launchThread`): creates the thread
     /// in the chosen workspace with its first message. A new worktree is prepared by the server.
     LaunchThread {
@@ -396,6 +431,43 @@ pub enum Command {
         runtime_mode: RuntimeMode,
         workspace: WorkspacePlan,
         attachments: Vec<t3_client::attachments::OutgoingAttachment>,
+    },
+    /// Read a thread folder's git status (`vcs.refreshStatus`); answered by
+    /// [`Update::GitStatusLoaded`].
+    LoadGitStatus {
+        thread_id: ThreadId,
+        environment_id: EnvironmentId,
+        cwd: String,
+    },
+    /// Commit, push and/or open a pull request (`git.runStackedAction`); progress and the end
+    /// come back as [`Update::GitActionProgress`] and [`Update::GitActionFinished`].
+    RunGitAction {
+        thread_id: ThreadId,
+        environment_id: EnvironmentId,
+        cwd: String,
+        project_id: ProjectId,
+        /// Client-chosen, to match progress to the action.
+        action_id: String,
+        action: GitAction,
+        commit_message: Option<String>,
+        /// Check out a new branch named from the commit first.
+        feature_branch: bool,
+        /// Only these files (`None`: all changes).
+        file_paths: Option<Vec<String>>,
+    },
+    /// Fast-forward the branch (`vcs.pull`); ends as an [`Update::GitActionFinished`].
+    PullGitBranch {
+        thread_id: ThreadId,
+        environment_id: EnvironmentId,
+        cwd: String,
+        action_id: String,
+    },
+    /// `thread.metadata.update` with a new branch: the thread follows the branch an action made.
+    SetThreadBranch {
+        thread_id: ThreadId,
+        branch: String,
+        /// The branch the thread has now, so a thread that moved meanwhile is left alone.
+        expected: Option<String>,
     },
     /// List a project's git refs (`vcs.listRefs`); answered by [`Update::RefsLoaded`].
     LoadRefs {
@@ -511,6 +583,10 @@ pub struct ApplyOutcome {
     pub directory_listing: Option<(EnvironmentId, String, Result<DirectoryListing, String>)>,
     /// The thread a new-thread draft launched has arrived and is now the open thread.
     pub launched: Option<ThreadId>,
+    /// Threads whose git status is out of date (an action just ran): read it again.
+    pub git_refresh: Vec<ThreadId>,
+    /// A git action checked out a new branch for this thread.
+    pub git_branch_created: Option<(ThreadId, String)>,
 }
 
 /// Where a terminal for a thread can run.
@@ -585,6 +661,10 @@ pub struct AppState {
     empty_transcript: Transcript,
     catalogs: HashMap<EnvironmentId, Catalog>,
     diffs: diff::DiffPanelState,
+    /// Where each thread can be rewound to, and which turns have diffs.
+    checkpoints: HashMap<ThreadId, ThreadCheckpoints>,
+    /// The "Edit from here?" question being asked.
+    pending_revert: Option<PendingRevert>,
     /// The sidebar's file tree and each thread's open file tabs.
     files: FilesState,
     question_drafts: HashMap<RequestId, HashMap<String, question::DraftAnswer>>,
@@ -610,6 +690,8 @@ pub struct AppState {
     last_workspace: HashMap<String, WorkspaceMode>,
     /// The base branch last picked for each repository (or project).
     last_base_branch: HashMap<String, String>,
+    /// Each thread folder's git status and the action running in it.
+    git: HashMap<ThreadId, ThreadGit>,
 }
 
 fn fallback_catalog() -> &'static Catalog {
@@ -637,6 +719,7 @@ impl AppState {
                     .map(|(id, items)| (id, Transcript::new(items)))
                     .collect();
                 self.catalogs = snapshot.catalogs.into_iter().collect();
+                self.checkpoints = snapshot.checkpoints.into_iter().collect();
                 let threads = &self.threads;
                 self.tasks.retain(|id, _| threads.contains_key(id));
                 self.pending_send.clear();
@@ -719,6 +802,35 @@ impl AppState {
                 cursor,
                 result,
             } => self.apply_refs(&environment_id, &cwd, &query, cursor, result),
+            Update::GitStatusLoaded { thread_id, result } => {
+                // A folder that cannot be read keeps what it showed: the next read may work.
+                if let Ok(status) = result {
+                    self.git.entry(thread_id).or_default().status = Some(status);
+                }
+            }
+            Update::GitActionProgress {
+                thread_id,
+                action_id,
+                label,
+                output,
+            } => {
+                if let Some(running) = self
+                    .git
+                    .get_mut(&thread_id)
+                    .and_then(|g| g.running.as_mut())
+                    .filter(|r| r.action_id == action_id)
+                {
+                    running.label = label.unwrap_or_else(|| running.label.clone());
+                    if output.is_some() {
+                        running.output = output;
+                    }
+                }
+            }
+            Update::GitActionFinished {
+                thread_id,
+                action_id,
+                result,
+            } => self.finish_git_action(thread_id, &action_id, result, &mut out),
             Update::LaunchFailed { thread_id, message } => self.fail_launch(&thread_id, message),
             Update::ArchivedLoaded {
                 environment_id,
@@ -774,10 +886,14 @@ impl AppState {
             } => {
                 self.catalogs.insert(environment_id, catalog);
             }
-            Update::TurnCount { thread_id, count } => {
-                if self.diffs.set_turn_count(&thread_id, count) {
-                    out.turns_changed.push(thread_id);
+            Update::Checkpoints {
+                thread_id,
+                checkpoints,
+            } => {
+                if self.diffs.set_turns(&thread_id, checkpoints.turns.clone()) {
+                    out.turns_changed.push(thread_id.clone());
                 }
+                self.checkpoints.insert(thread_id, checkpoints);
             }
             Update::DiffLoaded {
                 thread_id,
@@ -854,6 +970,7 @@ impl AppState {
     fn remove_thread(&mut self, id: &ThreadId) {
         self.threads.remove(id);
         self.diffs.forget(id);
+        self.checkpoints.remove(id);
         self.files.forget_thread(id);
         self.transcripts.remove(id);
         self.tasks.remove(id);
@@ -1613,6 +1730,87 @@ impl AppState {
 
     pub fn diffs_mut(&mut self) -> &mut diff::DiffPanelState {
         &mut self.diffs
+    }
+
+    // ---- checkpoints -------------------------------------------------------------------
+
+    /// Where "Edit from here" on this user message would rewind to, if it can: the provider
+    /// rewinds conversations, nothing is running, and the thread kept a checkpoint for it.
+    pub fn revert_point(&self, thread: &ThreadId, message: &ItemId) -> Option<&RevertPoint> {
+        if !self.can_rewind(thread) {
+            return None;
+        }
+        self.checkpoints.get(thread)?.reverts.get(message)
+    }
+
+    /// The thread's provider can rewind its conversation and no turn is running.
+    fn can_rewind(&self, thread: &ThreadId) -> bool {
+        let Some(shell) = self.threads.get(thread) else {
+            return false;
+        };
+        if shell.activity.run_active || shell.has_pending_approval {
+            return false;
+        }
+        self.project(&shell.project_id)
+            .map(|p| self.catalog_of_environment(&p.environment_id))
+            .and_then(|catalog| catalog.instance(&shell.model.instance_id))
+            .is_some_and(|instance| instance.supports_rollback)
+    }
+
+    /// The user chose "Edit from here" on a message: asks what to do with the files.
+    pub fn begin_revert(&mut self, thread: &ThreadId, message: &ItemId) {
+        let Some(point) = self.revert_point(thread, message).cloned() else {
+            return;
+        };
+        let text = match self.transcript(thread).get(message).map(|i| &i.kind) {
+            Some(ItemKind::UserMessage { text, .. }) => text.clone(),
+            _ => return,
+        };
+        let can_restore_files = self
+            .threads
+            .get(thread)
+            .is_some_and(|t| t.worktree_path.is_some());
+        self.pending_revert = Some(PendingRevert {
+            thread_id: thread.clone(),
+            message_id: message.clone(),
+            text,
+            point,
+            can_restore_files,
+        });
+    }
+
+    pub fn pending_revert(&self) -> Option<&PendingRevert> {
+        self.pending_revert.as_ref()
+    }
+
+    pub fn cancel_revert(&mut self) {
+        self.pending_revert = None;
+    }
+
+    /// Confirms the question: the command that rewinds the thread, and the message goes back to
+    /// the composer (after what is already typed there, as in T3).
+    pub fn confirm_revert(&mut self, restore_files: bool) -> Option<Command> {
+        let pending = self.pending_revert.take()?;
+        if restore_files && !pending.files_enabled() {
+            return None;
+        }
+        let current = self
+            .drafts
+            .get(&pending.thread_id)
+            .cloned()
+            .unwrap_or_default();
+        let restored = match (current.is_empty(), pending.text.is_empty()) {
+            (_, true) => current,
+            (true, false) => pending.text.clone(),
+            (false, false) => format!("{current}\n\n{}", pending.text),
+        };
+        self.drafts.insert(pending.thread_id.clone(), restored);
+        Some(Command::RevertToTurn {
+            thread_id: pending.thread_id,
+            checkpoint_id: pending.point.checkpoint_id,
+            scope_id: pending.point.scope_id,
+            restore_files,
+        })
     }
 
     // ---- questions ------------------------------------------------------------------

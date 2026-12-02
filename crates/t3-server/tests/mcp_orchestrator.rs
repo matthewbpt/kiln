@@ -10,6 +10,16 @@ use support::fake_provider::*;
 use support::mcp::Mcp;
 use support::{Harness, init_repo};
 
+async fn until(mut ready: impl AsyncFnMut() -> bool) {
+    for _ in 0..200 {
+        if ready().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("timed out");
+}
+
 #[tokio::test]
 async fn an_agent_launches_reads_and_messages_threads_through_mcp() {
     let fake = FakeProvider::new();
@@ -35,13 +45,10 @@ async fn an_agent_launches_reads_and_messages_threads_through_mcp() {
         .await;
     let parent = launched["threadId"].as_str().unwrap().to_owned();
 
-    // The session the orchestrator opened carries the thread's own MCP credential.
-    for _ in 0..100 {
-        if !fake.opened().is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    // The session the orchestrator opened carries the thread's own MCP credential. Wait for the
+    // parent's turn to have *started* too: scripts are popped in turn-start order, so launching
+    // the child earlier could let its turn take the parent's script (and the parent the child's).
+    until(async || !fake.opened().is_empty() && !fake.turns().is_empty()).await;
     let opened = fake.opened();
     let config = opened[0]
         .mcp
@@ -142,16 +149,6 @@ async fn an_agent_launches_reads_and_messages_threads_through_mcp() {
     assert_eq!(bad.status(), 401);
 }
 
-async fn until(mut ready: impl AsyncFnMut() -> bool) {
-    for _ in 0..200 {
-        if ready().await {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    panic!("timed out");
-}
-
 #[tokio::test]
 async fn a_delegated_task_runs_in_a_child_thread_and_wakes_the_parent_with_its_result() {
     let fake = FakeProvider::new();
@@ -176,7 +173,7 @@ async fn a_delegated_task_runs_in_a_child_thread_and_wakes_the_parent_with_its_r
         )
         .await;
     let parent = launched["threadId"].as_str().unwrap().to_owned();
-    until(async || !fake.opened().is_empty()).await;
+    until(async || !fake.opened().is_empty() && !fake.turns().is_empty()).await;
     let config = fake.opened()[0].mcp.clone().unwrap();
     let mut mcp = Mcp::connect(&config.endpoint, &config.authorization_header).await;
     until(async || {
@@ -268,7 +265,7 @@ async fn a_task_delegated_to_another_provider_is_recorded_under_that_providers_d
         )
         .await;
     let parent = launched["threadId"].as_str().unwrap().to_owned();
-    until(async || !fake.opened().is_empty()).await;
+    until(async || !fake.opened().is_empty() && !fake.turns().is_empty()).await;
     let config = fake.opened()[0].mcp.clone().unwrap();
     let mut mcp = Mcp::connect(&config.endpoint, &config.authorization_header).await;
     until(async || {

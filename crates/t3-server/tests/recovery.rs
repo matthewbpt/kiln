@@ -222,6 +222,7 @@ fn commit_as_crashed_process(store: &Store, thread: &str, input: ProviderInput) 
         provider_session_id: "provider-session:test".into(),
         workspace_root: String::new(),
         turns: Default::default(),
+        can_rollback_thread: false,
     };
     struct Ids;
     impl t3_domain::IdSource for Ids {

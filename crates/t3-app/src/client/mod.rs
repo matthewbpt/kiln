@@ -6,6 +6,7 @@
 //! *selected* thread's projection into transcript updates. Commands are mapped to protocol
 //! commands and dispatched on the tokio runtime.
 
+mod git_actions;
 pub mod map;
 pub mod network;
 
@@ -26,7 +27,8 @@ use tokio::task::JoinHandle;
 use crate::backend::{Backend, TerminalRequest};
 use crate::model::{
     Catalog, Command, Environment, EnvironmentId, EnvironmentKind, ItemId, ItemKind, LaunchTarget,
-    LinkAccess, Project, ProjectId, Snapshot, Task, ThreadId, ThreadShell, TranscriptItem, Update,
+    LinkAccess, Project, ProjectId, Snapshot, Task, ThreadCheckpoints, ThreadId, ThreadShell,
+    TranscriptItem, Update,
 };
 use crate::terminal::remote::{RemoteCommand, RemoteLink};
 
@@ -484,19 +486,37 @@ async fn mirror_thread(shared: Arc<Shared>, thread_id: ThreadId, subscription: T
     let state = subscription.state().clone();
     let mut changes = state.subscribe();
     let mut prev: Option<Vec<TranscriptItem>> = None;
-    let mut turns: Option<u64> = None;
+    let mut checkpoints: Option<ThreadCheckpoints> = None;
+    // A failure that was already there when the thread opened is old news.
+    let mut told_failure: Option<Option<String>> = None;
     let mut tasks: Option<Vec<Task>> = None;
     let mut queue: Option<crate::model::ThreadQueue> = None;
     loop {
-        let count = state.read().projection.as_ref().map(map::turn_count);
-        if let Some(count) = count
-            && turns != Some(count)
+        let next_checkpoints = state.read().projection.as_ref().map(map::checkpoints);
+        if let Some(next) = next_checkpoints
+            && checkpoints.as_ref() != Some(&next)
         {
-            turns = Some(count);
-            shared.broadcast(Update::TurnCount {
+            checkpoints = Some(next.clone());
+            shared.broadcast(Update::Checkpoints {
                 thread_id: thread_id.clone(),
-                count,
+                checkpoints: next,
             });
+        }
+        // A rewind the server could not do: the message stays in the composer, so say why.
+        let failure = state
+            .read()
+            .projection
+            .as_ref()
+            .and_then(map::rollback_failure);
+        if let (Some(known), Some(message)) = (&told_failure, &failure)
+            && &failure != known
+        {
+            shared.broadcast(Update::ActionFailed {
+                message: format!("Failed to rewind thread: {message}"),
+            });
+        }
+        if state.read().projection.is_some() {
+            told_failure = Some(failure);
         }
         let next_tasks = state.read().projection.as_ref().map(map::tasks);
         if let Some(next_tasks) = next_tasks
@@ -800,6 +820,134 @@ impl ClientBackend {
         });
     }
 
+    /// Reads a thread folder's git status (the header's Git actions).
+    fn load_git_status(&self, thread_id: ThreadId, environment_id: EnvironmentId, cwd: String) {
+        let shared = self.shared.clone();
+        let client = self.shared.registry.get(environment_id.as_str());
+        self.shared.handle.spawn(async move {
+            let result = match client {
+                None => Err("The environment is not available.".to_owned()),
+                Some(client) => client
+                    .call("vcs.refreshStatus", serde_json::json!({"cwd": cwd}))
+                    .await
+                    .map(|value| git_actions::status(&value))
+                    .map_err(|error| map::project_error(&error)),
+            };
+            shared.broadcast(Update::GitStatusLoaded { thread_id, result });
+        });
+    }
+
+    /// Runs a stacked git action and reports each step it takes.
+    fn run_git_action(&self, command: Command) {
+        let Command::RunGitAction {
+            thread_id,
+            environment_id,
+            cwd,
+            project_id,
+            action_id,
+            action,
+            commit_message,
+            feature_branch,
+            file_paths,
+        } = command
+        else {
+            return;
+        };
+        let shared = self.shared.clone();
+        let client = self.shared.registry.get(environment_id.as_str());
+        self.shared.handle.spawn(async move {
+            let finish = |result| {
+                shared.broadcast(Update::GitActionFinished {
+                    thread_id: thread_id.clone(),
+                    action_id: action_id.clone(),
+                    result,
+                });
+            };
+            let Some(session) = client.as_ref().and_then(|c| c.session()) else {
+                return finish(Err("Not connected to the server.".to_owned()));
+            };
+            let request = crate::model::RunRequest {
+                action,
+                commit_message,
+                feature_branch,
+                file_paths,
+            };
+            let input = git_actions::run_input(
+                &action_id,
+                &cwd,
+                &request,
+                thread_id.as_str(),
+                project_id.as_str(),
+            );
+            let mut stream = session.stream("git.runStackedAction", input);
+            let mut failed = None;
+            let mut done = None;
+            while let Some(item) = stream.next().await {
+                match item {
+                    Ok(event) => match git_actions::progress(&event) {
+                        git_actions::Progress::Step { label, output } => {
+                            shared.broadcast(Update::GitActionProgress {
+                                thread_id: thread_id.clone(),
+                                action_id: action_id.clone(),
+                                label,
+                                output,
+                            });
+                        }
+                        git_actions::Progress::Finished(result) => done = Some(result),
+                        git_actions::Progress::Failed(message) => failed = Some(message),
+                        git_actions::Progress::Ignored => {}
+                    },
+                    // The stream's own failure repeats `action_failed`, which said more.
+                    Err(error) => {
+                        failed.get_or_insert_with(|| git_actions::failure_message(&error));
+                        break;
+                    }
+                }
+            }
+            finish(match (done, failed) {
+                (Some(result), _) => Ok(result),
+                (None, Some(message)) => Err(message),
+                (None, None) => Err("The action ended without a result.".to_owned()),
+            });
+        });
+    }
+
+    /// Fast-forwards a thread folder's branch (`vcs.pull`).
+    fn pull_git_branch(
+        &self,
+        thread_id: ThreadId,
+        environment_id: EnvironmentId,
+        cwd: String,
+        action_id: String,
+    ) {
+        let shared = self.shared.clone();
+        let client = self.shared.registry.get(environment_id.as_str());
+        self.shared.handle.spawn(async move {
+            let result = match client {
+                None => Err("The environment is not available.".to_owned()),
+                Some(client) => client
+                    .call("vcs.pull", serde_json::json!({"cwd": cwd}))
+                    .await
+                    .map(|value| git_actions::pulled(&value))
+                    .map_err(|error| {
+                        match &error {
+                            t3_client::environment::MutationError::Rejected {
+                                error: value,
+                                ..
+                            } => value["detail"].as_str().map(str::to_owned),
+                            _ => None,
+                        }
+                        .unwrap_or_else(|| map::project_error(&error))
+                    }),
+            };
+            shared.broadcast(Update::GitActionFinished {
+                thread_id,
+                action_id,
+                result,
+            });
+        });
+    }
+
     /// Lists one folder of a workspace (the file tree).
     fn list_directory(&self, environment_id: EnvironmentId, cwd: String, directory: String) {
         let shared = self.shared.clone();
@@ -1087,6 +1235,7 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::RespondToQuestion { thread_id, .. }
         | Command::DismissQuestion { thread_id, .. }
         | Command::LoadDiff { thread_id, .. }
+        | Command::RevertToTurn { thread_id, .. }
         | Command::ArchiveThread { thread_id }
         | Command::UnarchiveThread { thread_id }
         | Command::VisitThread { thread_id, .. }
@@ -1099,11 +1248,15 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::SetThreadAutoSettle { thread_id, .. }
         | Command::UnlinkPullRequest { thread_id, .. }
         | Command::DeleteThread { thread_id }
+        | Command::SetThreadBranch { thread_id, .. }
         | Command::RenameThread { thread_id, .. } => thread_id.clone(),
         Command::AddEnvironment { .. }
         | Command::CreateProject { .. }
         | Command::LaunchThread { .. }
         | Command::LoadRefs { .. }
+        | Command::LoadGitStatus { .. }
+        | Command::RunGitAction { .. }
+        | Command::PullGitBranch { .. }
         | Command::ListDirectory { .. }
         | Command::ReadFile { .. }
         | Command::SearchEntries { .. }
@@ -1246,6 +1399,18 @@ impl Backend for ClientBackend {
                 query,
                 cursor,
             } => self.load_refs(environment_id, cwd, query, cursor),
+            Command::LoadGitStatus {
+                thread_id,
+                environment_id,
+                cwd,
+            } => self.load_git_status(thread_id, environment_id, cwd),
+            run @ Command::RunGitAction { .. } => self.run_git_action(run),
+            Command::PullGitBranch {
+                thread_id,
+                environment_id,
+                cwd,
+                action_id,
+            } => self.pull_git_branch(thread_id, environment_id, cwd, action_id),
             Command::ListDirectory {
                 environment_id,
                 cwd,

@@ -909,6 +909,153 @@ async fn a_workspaces_files_are_listed_folder_by_folder_and_read_through_the_ser
     launched.shutdown().await;
 }
 
+/// A repository with `main` pushed to a local bare `origin`: nothing here reaches a network.
+fn repository_with_origin() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let git = |cwd: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    };
+    let (remote, repo) = (root.join("remote.git"), root.join("repo"));
+    std::fs::create_dir_all(&remote).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&remote, &["init", "-q", "--bare", "-b", "main"]);
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "user.email", "t@e.c"]);
+    git(&repo, &["config", "user.name", "T"]);
+    std::fs::write(repo.join("a.txt"), "hi\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "init"]);
+    git(
+        &repo,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    git(&repo, &["push", "-q", "-u", "origin", "main"]);
+    (dir, repo)
+}
+
+#[tokio::test]
+async fn a_git_action_runs_on_the_embedded_server_and_reports_each_step() {
+    let home = tempfile::tempdir().unwrap();
+    let launched = launch(
+        tokio::runtime::Handle::current(),
+        local_options(home.path()),
+    )
+    .await
+    .unwrap();
+    let rx = launched.backend.subscribe();
+    let local = next(&rx, |u| connected(u, "Local")).await;
+    let (_dir, repo) = repository_with_origin();
+    let cwd = repo.display().to_string();
+    let thread_id = ThreadId::new("t-git");
+    std::fs::write(repo.join("b.txt"), "b\n").unwrap();
+
+    launched.backend.execute(Command::LoadGitStatus {
+        thread_id: thread_id.clone(),
+        environment_id: local.id.clone(),
+        cwd: cwd.clone(),
+    });
+    let before = next(&rx, |u| match u {
+        Update::GitStatusLoaded { result: Ok(s), .. } => Some(s.clone()),
+        _ => None,
+    })
+    .await;
+    assert!(before.is_repo && before.is_default_ref);
+    assert_eq!(before.files.len(), 1);
+    assert_eq!(before.files[0].path, "b.txt");
+
+    // Commit on a new branch and push it (a message is given, so no model is asked; no pull
+    // request, so no host is).
+    launched.backend.execute(Command::RunGitAction {
+        thread_id: thread_id.clone(),
+        environment_id: local.id.clone(),
+        cwd: cwd.clone(),
+        project_id: ProjectId::new("p-git"),
+        action_id: "a-1".into(),
+        action: GitAction::CommitPush,
+        commit_message: Some("Add b".into()),
+        feature_branch: true,
+        file_paths: None,
+    });
+    let mut labels = vec![];
+    let finished = next(&rx, |u| match u {
+        Update::GitActionProgress {
+            label: Some(label), ..
+        } => {
+            labels.push(label.clone());
+            None
+        }
+        Update::GitActionFinished { result, .. } => Some(result.clone()),
+        _ => None,
+    })
+    .await
+    .expect("the action succeeds");
+    assert_eq!(
+        labels,
+        ["Preparing feature branch...", "Committing...", "Pushing..."]
+    );
+    assert_eq!(finished.created_branch.as_deref(), Some("feature/add-b"));
+    assert!(
+        finished.notice.title.starts_with("Pushed ")
+            && finished.notice.title.ends_with("origin/feature/add-b"),
+        "{:?}",
+        finished.notice
+    );
+    // A push with no pull request offers to make one.
+    assert_eq!(
+        finished.notice.cta,
+        Cta::Run {
+            label: "Create change request".into(),
+            action: GitAction::CreatePr
+        }
+    );
+
+    launched.backend.execute(Command::LoadGitStatus {
+        thread_id,
+        environment_id: local.id.clone(),
+        cwd,
+    });
+    let after = next(&rx, |u| match u {
+        Update::GitStatusLoaded { result: Ok(s), .. } => Some(s.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(after.branch.as_deref(), Some("feature/add-b"));
+    assert!(after.has_upstream && after.files.is_empty());
+    assert_eq!((after.ahead, after.behind), (0, 0));
+    assert!(!after.is_default_ref);
+
+    // A refusal is a message, not a hang.
+    launched.backend.execute(Command::RunGitAction {
+        thread_id: ThreadId::new("t-git"),
+        environment_id: local.id.clone(),
+        cwd: repo.display().to_string(),
+        project_id: ProjectId::new("p-git"),
+        action_id: "a-2".into(),
+        action: GitAction::Push,
+        commit_message: None,
+        feature_branch: true,
+        file_paths: None,
+    });
+    let refused = next(&rx, |u| match u {
+        Update::GitActionFinished {
+            action_id, result, ..
+        } if action_id == "a-2" => Some(result.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        refused.unwrap_err(),
+        "Git manager failed in runStackedAction: Feature-branch checkout is only supported for commit actions."
+    );
+}
+
 const PNG: &[u8] =
     b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89";
 

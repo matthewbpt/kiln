@@ -331,6 +331,7 @@ impl ProviderInstance for AntigravityInstance {
             additional_directories: Vec::new(),
             append_system_prompt: None,
             title: None,
+            resume_session_at: None,
         };
         let (session, _events): (Box<dyn ProviderSession>, EventStream) =
             self.adapter.open_session(input).await?;

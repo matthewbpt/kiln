@@ -615,6 +615,7 @@ impl ActiveTurn {
             failure,
             thread_disposition,
             usage,
+            native_turn_id: None,
         }
     }
 

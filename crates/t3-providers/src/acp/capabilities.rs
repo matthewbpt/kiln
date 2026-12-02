@@ -14,7 +14,9 @@ pub const ACP_BASE: ProviderCapabilities = ProviderCapabilities {
     threads: ThreadCapabilities {
         can_create_empty_thread: true,
         can_read_thread_snapshot: false,
-        can_rollback_thread: true,
+        // Off until the server can replay the kept history into a fresh session (T3 does: the
+        // next turn after a rollback carries a handoff).
+        can_rollback_thread: false,
         can_fork_thread: false,
         can_fork_from_turn: false,
         can_fork_from_subagent_thread: false,

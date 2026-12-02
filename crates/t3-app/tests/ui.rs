@@ -28,6 +28,8 @@ thread_local! {
     /// The `thread.visit`s a test's backend was asked for. They are bookkeeping that every
     /// click on a thread causes, so they stay out of the command list tests compare.
     static VISITS: RefCell<Vec<Command>> = const { RefCell::new(Vec::new()) };
+    /// The git status reads: every thread that is opened or finishes an action causes one.
+    static GIT_READS: RefCell<Vec<Command>> = const { RefCell::new(Vec::new()) };
 }
 
 impl Backend for RecordingBackend {
@@ -46,6 +48,8 @@ impl Backend for RecordingBackend {
     fn execute(&self, command: Command) {
         if matches!(command, Command::VisitThread { .. }) {
             VISITS.with(|v| v.borrow_mut().push(command));
+        } else if matches!(command, Command::LoadGitStatus { .. }) {
+            GIT_READS.with(|v| v.borrow_mut().push(command));
         } else {
             self.commands.borrow_mut().push(command);
         }
@@ -2937,6 +2941,441 @@ fn the_diff_shortcut_opens_changes_even_after_the_panel_was_left_on_tasks(cx: &m
             .iter()
             .any(|c| matches!(c, Command::LoadDiff { .. }))
     );
+}
+
+// ---- git actions in the thread header -----------------------------------------------------
+
+mod git_header {
+    use super::*;
+    use t3_app::model::{
+        Cta, GitAction, GitActionResult, GitFile, GitNotice, GitPullRequest, GitStatus,
+    };
+
+    fn dirty_feature() -> GitStatus {
+        GitStatus {
+            is_repo: true,
+            has_primary_remote: true,
+            github: true,
+            branch: Some("feature/x".into()),
+            files: vec![
+                GitFile {
+                    path: "a.rs".into(),
+                    insertions: 3,
+                    deletions: 1,
+                },
+                GitFile {
+                    path: "b.rs".into(),
+                    insertions: 5,
+                    deletions: 0,
+                },
+            ],
+            has_upstream: true,
+            ..GitStatus::default()
+        }
+    }
+
+    fn load(cx: &mut TestAppContext, tx: &async_channel::Sender<Update>, status: GitStatus) {
+        tx.try_send(Update::GitStatusLoaded {
+            thread_id: ThreadId::new("t-sidebar"),
+            result: Ok(status),
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    fn run_actions(commands: &Rc<RefCell<Vec<Command>>>) -> Vec<Command> {
+        commands
+            .borrow()
+            .iter()
+            .filter(|c| matches!(c, Command::RunGitAction { .. }))
+            .cloned()
+            .collect()
+    }
+
+    #[gpui_kit::test]
+    fn opening_a_thread_reads_its_git_status(cx: &mut TestAppContext) {
+        let (window, _workspace, _commands) = open(cx);
+        cx.update_window(window.into(), |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        cx.run_until_parked();
+        GIT_READS.with(|reads| {
+            assert!(
+                reads.borrow().iter().any(|c| matches!(
+                    c,
+                    Command::LoadGitStatus { thread_id, .. } if thread_id.as_str() == "t-sidebar"
+                )),
+                "{:?}",
+                reads.borrow()
+            )
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_header_has_no_git_control_until_the_folder_is_a_repository(cx: &mut TestAppContext) {
+        let (window, _workspace, _commands, _, pushed) = open_with_hooks(cx);
+        let tx = pushed.borrow().clone().unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("git-actions").is_none());
+        })
+        .unwrap();
+        load(cx, &tx, GitStatus::default());
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("git-actions").is_none());
+        })
+        .unwrap();
+        load(cx, &tx, dirty_feature());
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("git-actions").is_some());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_main_button_runs_the_whole_stack_for_changes_on_a_feature_branch(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, _workspace, commands, _, pushed) = open_with_hooks(cx);
+        let tx = pushed.borrow().clone().unwrap();
+        load(cx, &tx, dirty_feature());
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("git-quick-action", cx);
+        })
+        .unwrap();
+        let runs = run_actions(&commands);
+        assert_eq!(runs.len(), 1, "{:?}", commands.borrow());
+        let Command::RunGitAction {
+            action,
+            feature_branch,
+            file_paths,
+            commit_message,
+            cwd,
+            ..
+        } = &runs[0]
+        else {
+            unreachable!()
+        };
+        assert_eq!(*action, GitAction::CommitPushPr);
+        assert!(!feature_branch);
+        assert_eq!(file_paths, &None);
+        assert_eq!(commit_message, &None);
+        assert!(!cwd.is_empty());
+        // While it runs, a second one is not started.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("git-notice").is_some(), "a running strip");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn pushing_from_the_default_branch_asks_first_and_can_use_a_feature_branch(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, _workspace, commands, _, pushed) = open_with_hooks(cx);
+        let tx = pushed.borrow().clone().unwrap();
+        let on_main = GitStatus {
+            branch: Some("main".into()),
+            is_default_ref: true,
+            ..dirty_feature()
+        };
+        load(cx, &tx, on_main);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("git-quick-action", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("git-default-branch-dialog").is_some());
+        })
+        .unwrap();
+        assert!(run_actions(&commands).is_empty(), "nothing ran yet");
+
+        // Cancel runs nothing.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.click("git-confirm-cancel", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("git-default-branch-dialog").is_none());
+        })
+        .unwrap();
+        assert!(run_actions(&commands).is_empty());
+
+        // On a feature branch instead: the same action, with the flag.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.click("git-quick-action", cx);
+            window.render_frame(cx);
+            window.click("git-confirm-branch", cx);
+        })
+        .unwrap();
+        let runs = run_actions(&commands);
+        assert_eq!(runs.len(), 1);
+        assert!(matches!(
+            &runs[0],
+            Command::RunGitAction {
+                action: GitAction::CommitPush,
+                feature_branch: true,
+                ..
+            }
+        ));
+    }
+
+    #[gpui_kit::test]
+    fn continuing_on_the_default_branch_runs_the_action_there(cx: &mut TestAppContext) {
+        let (window, _workspace, commands, _, pushed) = open_with_hooks(cx);
+        let tx = pushed.borrow().clone().unwrap();
+        load(
+            cx,
+            &tx,
+            GitStatus {
+                branch: Some("main".into()),
+                is_default_ref: true,
+                ..dirty_feature()
+            },
+        );
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("git-quick-action", cx);
+            window.render_frame(cx);
+            window.click("git-confirm-continue", cx);
+        })
+        .unwrap();
+        assert!(matches!(
+            run_actions(&commands).as_slice(),
+            [Command::RunGitAction {
+                action: GitAction::CommitPush,
+                feature_branch: false,
+                ..
+            }]
+        ));
+    }
+
+    #[gpui_kit::test]
+    fn the_commit_dialog_commits_the_files_left_checked(cx: &mut TestAppContext) {
+        let (window, _workspace, commands, _, pushed) = open_with_hooks(cx);
+        let tx = pushed.borrow().clone().unwrap();
+        // A lone commit: behind its upstream, so the button is Commit.
+        load(
+            cx,
+            &tx,
+            GitStatus {
+                behind: 1,
+                ..dirty_feature()
+            },
+        );
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("git-quick-action", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("git-commit-dialog").is_some());
+            // The second file is left out.
+            window.click(("git-commit-file", 1usize), cx);
+            window.render_frame(cx);
+            window.click("git-commit-submit", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("git-commit-dialog").is_none());
+        })
+        .unwrap();
+        let runs = run_actions(&commands);
+        assert_eq!(runs.len(), 1, "{:?}", commands.borrow());
+        let Command::RunGitAction {
+            action,
+            file_paths,
+            feature_branch,
+            ..
+        } = &runs[0]
+        else {
+            unreachable!()
+        };
+        assert_eq!(*action, GitAction::Commit);
+        assert_eq!(file_paths, &Some(vec!["a.rs".to_owned()]));
+        assert!(!feature_branch);
+    }
+
+    #[gpui_kit::test]
+    fn committing_every_file_names_none_and_a_new_branch_sets_the_flag(cx: &mut TestAppContext) {
+        let (window, _workspace, commands, _, pushed) = open_with_hooks(cx);
+        let tx = pushed.borrow().clone().unwrap();
+        load(
+            cx,
+            &tx,
+            GitStatus {
+                behind: 1,
+                is_default_ref: true,
+                branch: Some("main".into()),
+                ..dirty_feature()
+            },
+        );
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("git-quick-action", cx);
+            window.render_frame(cx);
+            window.click("git-commit-branch", cx);
+        })
+        .unwrap();
+        // "Commit on new branch" needs no default-branch question.
+        let runs = run_actions(&commands);
+        assert!(
+            matches!(
+                runs.as_slice(),
+                [Command::RunGitAction {
+                    action: GitAction::Commit,
+                    feature_branch: true,
+                    file_paths: None,
+                    ..
+                }]
+            ),
+            "{runs:?}"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn an_outcome_shows_with_its_button_and_a_failure_says_why(cx: &mut TestAppContext) {
+        let (window, workspace, commands, _, pushed) = open_with_hooks(cx);
+        let tx = pushed.borrow().clone().unwrap();
+        load(
+            cx,
+            &tx,
+            GitStatus {
+                ahead: 1,
+                ahead_of_default: 1,
+                ..dirty_feature()
+            }
+            .tap(|s| s.files.clear()),
+        );
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("git-quick-action", cx);
+        })
+        .unwrap();
+        let action_id = match &run_actions(&commands)[0] {
+            Command::RunGitAction { action_id, .. } => action_id.clone(),
+            _ => unreachable!(),
+        };
+        tx.try_send(Update::GitActionFinished {
+            thread_id: ThreadId::new("t-sidebar"),
+            action_id: action_id.clone(),
+            result: Ok(GitActionResult {
+                notice: GitNotice {
+                    title: "Created PR #7".into(),
+                    description: Some("Add things".into()),
+                    cta: Cta::OpenPullRequest {
+                        label: "View PR".into(),
+                        url: "https://github.com/a/b/pull/7".into(),
+                    },
+                    failed: false,
+                },
+                created_branch: None,
+            }),
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("git-notice").is_some());
+            assert!(window.try_find("git-notice-cta").is_some());
+            let git = workspace
+                .read(cx)
+                .state()
+                .git(&ThreadId::new("t-sidebar"))
+                .unwrap();
+            assert!(!git.busy());
+            assert_eq!(git.notice.as_ref().unwrap().title, "Created PR #7");
+            // Dismissing it clears the strip.
+            window.click("git-notice-dismiss", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("git-notice").is_none());
+        })
+        .unwrap();
+        // The status is read again after an action.
+        GIT_READS.with(|reads| assert!(reads.borrow().len() >= 2, "{:?}", reads.borrow()));
+
+        // A failure stays and names what went wrong.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("git-quick-action", cx);
+        })
+        .unwrap();
+        let second = match run_actions(&commands).last().unwrap() {
+            Command::RunGitAction { action_id, .. } => action_id.clone(),
+            _ => unreachable!(),
+        };
+        tx.try_send(Update::GitActionFinished {
+            thread_id: ThreadId::new("t-sidebar"),
+            action_id: second,
+            result: Err("Git command failed: push rejected".into()),
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, _, cx| {
+            let git = workspace
+                .read(cx)
+                .state()
+                .git(&ThreadId::new("t-sidebar"))
+                .unwrap();
+            let notice = git.notice.as_ref().unwrap();
+            assert!(notice.failed);
+            assert_eq!(notice.title, "Action failed");
+            assert_eq!(
+                notice.description.as_deref(),
+                Some("Git command failed: push rejected")
+            );
+        })
+        .unwrap();
+        let _ = (GitPullRequest {
+            number: 1,
+            title: String::new(),
+            url: String::new(),
+            open: true,
+        },);
+    }
+
+    #[gpui_kit::test]
+    fn a_feature_branch_the_action_made_becomes_the_threads_branch(cx: &mut TestAppContext) {
+        let (window, _workspace, commands, _, pushed) = open_with_hooks(cx);
+        let tx = pushed.borrow().clone().unwrap();
+        load(cx, &tx, dirty_feature());
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("git-quick-action", cx);
+        })
+        .unwrap();
+        let action_id = match &run_actions(&commands)[0] {
+            Command::RunGitAction { action_id, .. } => action_id.clone(),
+            _ => unreachable!(),
+        };
+        tx.try_send(Update::GitActionFinished {
+            thread_id: ThreadId::new("t-sidebar"),
+            action_id,
+            result: Ok(GitActionResult {
+                notice: GitNotice {
+                    title: "Committed abc1234".into(),
+                    description: None,
+                    cta: Cta::None,
+                    failed: false,
+                },
+                created_branch: Some("feature/new-one".into()),
+            }),
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(
+            commands.borrow().iter().any(|c| matches!(
+                c,
+                Command::SetThreadBranch { branch, .. } if branch == "feature/new-one"
+            )),
+            "{:?}",
+            commands.borrow()
+        );
+    }
+
+    trait Tap: Sized {
+        fn tap(mut self, f: impl FnOnce(&mut Self)) -> Self {
+            f(&mut self);
+            self
+        }
+    }
+    impl Tap for GitStatus {}
 }
 
 // ---- desktop notifications ------------------------------------------------------------------

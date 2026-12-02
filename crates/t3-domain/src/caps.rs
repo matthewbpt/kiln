@@ -10,6 +10,9 @@ pub struct Caps {
     /// Where runs execute when the thread has no worktree: the project's workspace root.
     pub workspace_root: String,
     pub turns: TurnCaps,
+    /// The provider can rewind its own conversation (`threads.canRollbackThread`); a
+    /// `checkpoint.rollback` is refused without it.
+    pub can_rollback_thread: bool,
 }
 
 /// The `turns` flags of `OrchestrationV2ProviderCapabilities` that command policy branches on.

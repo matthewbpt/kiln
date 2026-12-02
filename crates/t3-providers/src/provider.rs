@@ -116,6 +116,9 @@ pub struct OpenSessionInput {
     /// Text appended to the provider's system prompt (T3 runtime/orchestration instructions).
     pub append_system_prompt: Option<String>,
     pub title: Option<String>,
+    /// Claude only: resume the native thread as it stood at this message (the rewind point of
+    /// a checkpoint rollback), not at its latest message.
+    pub resume_session_at: Option<String>,
 }
 
 /// Which native thread a session binds to.

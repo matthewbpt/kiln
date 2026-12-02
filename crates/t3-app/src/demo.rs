@@ -31,6 +31,49 @@ struct DemoInner {
     /// Messages waiting behind each thread's running turn.
     queues: HashMap<ThreadId, Vec<QueuedMessage>>,
     next_id: u64,
+    /// How far each thread's pretend repository has come: 0 changes not committed, 1 committed,
+    /// 2 pushed, 3 with a pull request.
+    git_stage: HashMap<ThreadId, u8>,
+}
+
+/// The pretend repository of a demo thread, at `stage`.
+fn demo_git_status(stage: u8) -> GitStatus {
+    let file = |path: &str, insertions, deletions| GitFile {
+        path: path.to_owned(),
+        insertions,
+        deletions,
+    };
+    GitStatus {
+        is_repo: true,
+        has_primary_remote: true,
+        github: true,
+        branch: Some("feature/git-actions".into()),
+        files: if stage == 0 {
+            vec![
+                file("crates/t3-app/src/ui/git_actions.rs", 214, 0),
+                file("crates/t3-server/src/git_actions/mod.rs", 96, 12),
+                file("docs/reference/git-actions.md", 41, 0),
+            ]
+        } else {
+            vec![]
+        },
+        insertions: if stage == 0 { 351 } else { 0 },
+        deletions: if stage == 0 { 12 } else { 0 },
+        has_upstream: stage >= 2,
+        ahead: u64::from(stage == 1),
+        behind: 0,
+        ahead_of_default: u64::from(stage >= 1),
+        pr: (stage >= 3).then(|| GitPullRequest {
+            number: 42,
+            title: "Git actions in the thread header".into(),
+            url: "https://github.com/acme/app/pull/42".into(),
+            open: true,
+        }),
+        changes_base: Some("origin/main".into()),
+        changes_insertions: 351,
+        changes_deletions: 12,
+        ..GitStatus::default()
+    }
 }
 
 impl DemoInner {
@@ -789,9 +832,125 @@ impl Backend for DemoBackend {
                     .unwrap()
                     .broadcast(Update::ProjectRemoved(project_id));
             }
+            Command::LoadGitStatus { thread_id, .. } => {
+                let mut inner = self.inner.lock().unwrap();
+                let stage = inner.git_stage.get(&thread_id).copied().unwrap_or(0);
+                inner.broadcast(Update::GitStatusLoaded {
+                    thread_id,
+                    result: Ok(demo_git_status(stage)),
+                });
+            }
+            Command::RunGitAction {
+                thread_id,
+                action_id,
+                action,
+                feature_branch,
+                ..
+            } => {
+                let inner = self.inner.clone();
+                self.handle.spawn(async move {
+                    let say = |label: &str| {
+                        inner.lock().unwrap().broadcast(Update::GitActionProgress {
+                            thread_id: thread_id.clone(),
+                            action_id: action_id.clone(),
+                            label: Some(label.to_owned()),
+                            output: None,
+                        });
+                    };
+                    let mut stage = inner
+                        .lock()
+                        .unwrap()
+                        .git_stage
+                        .get(&thread_id)
+                        .copied()
+                        .unwrap_or(0);
+                    if action.commits() {
+                        if feature_branch {
+                            say("Preparing feature branch...");
+                            git_pause(300).await;
+                        }
+                        say("Committing...");
+                        git_pause(400).await;
+                        stage = stage.max(1);
+                    }
+                    if matches!(
+                        action,
+                        GitAction::Push
+                            | GitAction::CommitPush
+                            | GitAction::CommitPushPr
+                            | GitAction::CreatePr
+                    ) {
+                        say("Pushing...");
+                        git_pause(400).await;
+                        stage = stage.max(2);
+                    }
+                    let mut notice = GitNotice {
+                        title: "Committed 1a2b3c4".into(),
+                        description: Some("Add git actions to the thread header".into()),
+                        cta: Cta::Run {
+                            label: "Push".into(),
+                            action: GitAction::Push,
+                        },
+                        failed: false,
+                    };
+                    if stage == 2 {
+                        notice.title = "Pushed 1a2b3c4 to origin/feature/git-actions".into();
+                        notice.cta = Cta::Run {
+                            label: "Create PR".into(),
+                            action: GitAction::CreatePr,
+                        };
+                    }
+                    if matches!(action, GitAction::CreatePr | GitAction::CommitPushPr) {
+                        say("Creating PR...");
+                        git_pause(400).await;
+                        stage = 3;
+                        notice.title = "Created PR #42".into();
+                        notice.description = Some("Git actions in the thread header".into());
+                        notice.cta = Cta::OpenPullRequest {
+                            label: "View PR".into(),
+                            url: "https://github.com/acme/app/pull/42".into(),
+                        };
+                    }
+                    let mut inner = inner.lock().unwrap();
+                    inner.git_stage.insert(thread_id.clone(), stage);
+                    inner.broadcast(Update::GitActionFinished {
+                        thread_id,
+                        action_id,
+                        result: Ok(GitActionResult {
+                            notice,
+                            created_branch: None,
+                        }),
+                    });
+                });
+            }
+            Command::PullGitBranch {
+                thread_id,
+                action_id,
+                ..
+            } => {
+                self.inner
+                    .lock()
+                    .unwrap()
+                    .broadcast(Update::GitActionFinished {
+                        thread_id,
+                        action_id,
+                        result: Ok(GitActionResult {
+                            notice: GitNotice {
+                                title: "Already up to date".into(),
+                                description: None,
+                                cta: Cta::None,
+                                failed: false,
+                            },
+                            created_branch: None,
+                        }),
+                    });
+            }
+            Command::SetThreadBranch { .. } => {}
             // Answers are applied optimistically by the view-model; the scripted agent moves on
             // without them.
             Command::RespondToQuestion { .. } | Command::DismissQuestion { .. } => {}
+            // The scripted threads have no checkpoints to rewind.
+            Command::RevertToTurn { .. } => {}
             Command::LoadDiff {
                 thread_id, scope, ..
             } => {
@@ -844,6 +1003,15 @@ fn title_from_prompt(text: &str) -> String {
         title.push('…');
     }
     title
+}
+
+/// A pretend git step's time: `T3R_DEMO_GIT_MS` stretches it, to catch a screenshot mid-action.
+async fn git_pause(ms: u64) {
+    let ms = std::env::var("T3R_DEMO_GIT_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(ms);
+    sleep_ms(ms).await;
 }
 
 async fn sleep_ms(ms: u64) {
@@ -1101,6 +1269,10 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
     );
     put_away.activity.settled = true;
     put_away.activity.settled_at = Some(mins(60 * 29));
+    // A thread in a worktree of its own with two finished turns, each with its changed files:
+    // what "edit from here" and "view diff" are for.
+    review.worktree_path = Some("~/.t3/worktrees/t3-rust/migration".into());
+    review.branch = Some("t3/migration-plan".into());
     let long = shell(
         "t-long",
         "p-t3code",
@@ -1328,6 +1500,86 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
         ),
     ];
 
+    let changes = |id: &str, turn: u64, files: &[(&str, u64, u64)]| {
+        item(
+            id,
+            ItemKind::TurnChanges(TurnChanges {
+                turn,
+                total_files: files.len() as u64,
+                additions: files.iter().map(|f| f.1).sum(),
+                deletions: files.iter().map(|f| f.2).sum(),
+                files: files
+                    .iter()
+                    .map(|(path, additions, deletions)| ChangedFile {
+                        path: (*path).into(),
+                        additions: *additions,
+                        deletions: *deletions,
+                    })
+                    .collect(),
+            }),
+        )
+    };
+    let review_items = vec![
+        item(
+            "r1",
+            ItemKind::UserMessage {
+                text: "Draft the migration plan for the orchestration tables.".into(),
+                attachments: Vec::new(),
+            },
+        ),
+        item(
+            "r2",
+            ItemKind::AssistantMessage {
+                markdown: "I wrote the plan to `docs/migration.md`: four steps, each reversible."
+                    .into(),
+                streaming: false,
+            },
+        ),
+        changes("r3", 1, &[("docs/migration.md", 48, 0)]),
+        item(
+            "r4",
+            ItemKind::UserMessage {
+                text: "Add a rollback section and link it from the README.".into(),
+                attachments: Vec::new(),
+            },
+        ),
+        item(
+            "r5",
+            ItemKind::AssistantMessage {
+                markdown: "Added **Rollback** to the plan and a link from the README.".into(),
+                streaming: false,
+            },
+        ),
+        changes(
+            "r6",
+            2,
+            &[("docs/migration.md", 17, 2), ("README.md", 1, 0)],
+        ),
+    ];
+    let review_checkpoints = ThreadCheckpoints {
+        turns: vec![1, 2],
+        reverts: [
+            (
+                ItemId::new("r1"),
+                RevertPoint {
+                    turn: 0,
+                    checkpoint_id: "demo:0".into(),
+                    scope_id: "demo".into(),
+                    files_restorable: true,
+                },
+            ),
+            (
+                ItemId::new("r4"),
+                RevertPoint {
+                    turn: 1,
+                    checkpoint_id: "demo:1".into(),
+                    scope_id: "demo".into(),
+                    files_restorable: true,
+                },
+            ),
+        ]
+        .into(),
+    };
     let mut long_items = Vec::new();
     for i in 0..150 {
         long_items.push(item(
@@ -1432,7 +1684,9 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
             (ThreadId::new("t-flaky"), flaky_items),
             (ThreadId::new("t-diff"), diff_items),
             (ThreadId::new("t-long"), long_items),
+            (ThreadId::new("t-review"), review_items),
         ],
+        checkpoints: vec![(ThreadId::new("t-review"), review_checkpoints)],
         catalogs: vec![(EnvironmentId::new("env-local"), demo_catalog())],
     }
 }
@@ -1492,6 +1746,7 @@ fn demo_catalog() -> Catalog {
         serde_json::json!({
             "instanceId": "claudeAgent", "driver": "claudeAgent", "displayName": "Claude",
             "enabled": true, "installed": true, "status": "ready",
+            "supportsConversationRollback": true,
             "models": [
                 model("claude-opus-5-5", "Claude Opus 5.5", true, &[&effort, &fast]),
                 model("claude-sonnet-5-5", "Claude Sonnet 5.5", false, &[&effort]),

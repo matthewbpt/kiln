@@ -68,6 +68,9 @@ pub struct ProviderInstance {
     pub slash_commands: Vec<SlashCommandEntry>,
     /// The skills it found that a person may invoke.
     pub skills: Vec<SkillEntry>,
+    /// The provider can rewind a conversation (`supportsConversationRollback`), which "edit from
+    /// here" needs.
+    pub supports_rollback: bool,
 }
 
 /// `ServerProviderSlashCommand`.
@@ -230,6 +233,7 @@ fn instance(v: &Value) -> Option<ProviderInstance> {
             .map(|a| a.iter().filter_map(slash_command).collect())
             .unwrap_or_default(),
         skills: skills(v),
+        supports_rollback: flag("supportsConversationRollback", false),
         instance_id,
         kind,
         usable,
@@ -255,6 +259,7 @@ impl Catalog {
                     kind,
                     name: kind.label().to_owned(),
                     usable: true,
+                    supports_rollback: false,
                     note: None,
                     models: kind
                         .models()
