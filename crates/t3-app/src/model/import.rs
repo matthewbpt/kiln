@@ -359,7 +359,7 @@ impl ImportWizard {
     }
 
     /// "Continue": the next step, and the request that starts the import on the last one.
-    pub fn next(&mut self) -> Option<ImportRequest> {
+    pub fn advance(&mut self) -> Option<ImportRequest> {
         if self.blocked().is_some() {
             return None;
         }
@@ -659,14 +659,14 @@ mod tests {
             Some(&ProjectTarget::Existing(WireProjectId::new("mine")))
         );
 
-        wizard.next();
+        wizard.advance();
         assert_eq!(wizard.step, Step::Map);
         // The other one has no folder here yet.
         assert!(wizard.blocked().unwrap().contains("App"));
-        assert!(wizard.next().is_none());
+        assert!(wizard.advance().is_none());
         wizard.toggle_project(&p1);
         assert!(wizard.blocked().is_none());
-        wizard.next();
+        wizard.advance();
         assert_eq!(wizard.step, Step::Review);
 
         let summary = wizard.summary(&Preferences::default());
@@ -679,7 +679,7 @@ mod tests {
             .unwrap();
         assert!(skipped.detail.contains("fontSizeCode"));
 
-        let Some(ImportRequest::Run { plan, settings }) = wizard.next() else {
+        let Some(ImportRequest::Run { plan, settings }) = wizard.advance() else {
             panic!("the last step starts the import");
         };
         assert!(settings);

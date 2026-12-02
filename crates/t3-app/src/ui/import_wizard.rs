@@ -131,7 +131,7 @@ impl Workspace {
                 cx.notify();
                 return;
             }
-            _ => view.model.next(),
+            _ => view.model.advance(),
         };
         self.import_send(request);
         cx.notify();
