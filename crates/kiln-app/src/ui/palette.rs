@@ -7,6 +7,7 @@ use gpui_kit::component::{Icon, IconName, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::backdrop::backdrop;
 use super::{
     NewThread, PaletteNext, PalettePrevious, ToggleDiff, ToggleFiles, ToggleTerminal, Workspace,
 };
@@ -541,20 +542,12 @@ impl Workspace {
                     }),
             );
 
-        div()
-            .id("palette-backdrop")
-            .absolute()
-            .inset_0()
-            .flex()
-            .items_start()
-            .justify_center()
-            .pt(px(96.))
-            .bg(black().opacity(0.25))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| this.close_palette(window, cx)),
-            )
-            .child(card)
+        backdrop(
+            "palette-backdrop",
+            px(96.),
+            card,
+            cx.listener(|this, _, window, cx| this.close_palette(window, cx)),
+        )
     }
 }
 

@@ -12,6 +12,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::Workspace;
+use super::backdrop::backdrop;
 use crate::model::{DefaultWorkspace, ModelSelection, ProjectChange, ProjectId, ProjectScript};
 use crate::theme::ActiveTokens as _;
 
@@ -580,32 +581,14 @@ impl Workspace {
                     .child(scripts)
                     .child(script_form),
             );
-        backdrop_card(
+        backdrop(
             "project-settings-backdrop",
+            px(72.),
             card,
             cx.listener(|this, _, window, cx| this.close_project_settings(window, cx)),
         )
         .into_any_element()
     }
-}
-
-/// A dimmed full-window backdrop with `card` near the top; clicking the backdrop closes it.
-fn backdrop_card(
-    id: &'static str,
-    card: impl IntoElement,
-    close: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .absolute()
-        .inset_0()
-        .flex()
-        .items_start()
-        .justify_center()
-        .pt(px(72.))
-        .bg(black().opacity(0.25))
-        .on_mouse_down(MouseButton::Left, close)
-        .child(card)
 }
 
 #[cfg(test)]

@@ -14,7 +14,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::Workspace;
-use super::manage::backdrop;
+use super::backdrop::backdrop;
 use crate::model::git_actions as rules;
 use crate::model::{Cta, GitAction, Quick, RunRequest, ThreadId};
 use crate::theme::{ActiveTokens as _, Tokens};
@@ -570,6 +570,7 @@ impl Workspace {
             );
         backdrop(
             "git-commit-backdrop",
+            px(120.),
             card,
             cx.listener(|this, _, window, cx| this.close_commit_dialog(window, cx)),
         )
@@ -687,6 +688,7 @@ impl Workspace {
             );
         backdrop(
             "git-confirm-backdrop",
+            px(120.),
             card,
             cx.listener(|this, _, _, cx| this.close_git_confirm(cx)),
         )

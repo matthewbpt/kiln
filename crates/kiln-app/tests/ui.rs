@@ -4552,3 +4552,125 @@ fn buttons_in_our_title_bar_take_their_clicks_without_zooming_the_window(cx: &mu
     })
     .unwrap();
 }
+
+/// A long conversation in the selected thread, scrolled up from its end so the wheel can move
+/// it either way.
+fn long_conversation_scrolled_mid_way(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    pushed: &Pushed,
+) {
+    use kiln_app::model::{ItemId, ItemKind, TranscriptItem};
+    let tx = pushed.borrow().clone().unwrap();
+    let items = (0..80)
+        .map(|i| TranscriptItem {
+            id: ItemId::new(format!("long-{i}")),
+            created_at: Utc::now(),
+            kind: ItemKind::AssistantMessage {
+                markdown: format!("Message {i}: a paragraph that takes up a line or so."),
+                streaming: false,
+            },
+        })
+        .collect();
+    tx.try_send(Update::TranscriptLoaded {
+        thread_id: ThreadId::new("t-sidebar"),
+        items,
+    })
+    .unwrap();
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.scroll("transcript", wheel(600.), cx);
+        window.render_frame(cx);
+    });
+}
+
+fn wheel(y: f32) -> gpui_kit::ScrollDelta {
+    gpui_kit::ScrollDelta::Pixels(Point {
+        x: px(0.),
+        y: px(y),
+    })
+}
+
+fn top_of(window: &gpui_kit::Window, id: &'static str) -> f32 {
+    f32::from(window.find(id).bounds().origin.y)
+}
+
+#[gpui_kit::test]
+fn a_dialog_takes_the_scroll_wheel_and_the_conversation_behind_stays_put(cx: &mut TestAppContext) {
+    // Short enough that the settings card scrolls.
+    let (window, workspace, _, _, pushed) = open_sized(cx, size(px(1200.), px(600.)));
+    long_conversation_scrolled_mid_way(cx, window, &pushed);
+    let before = cx.read(|cx| workspace.read(cx).transcript_scroll_top());
+    assert_ne!(
+        before,
+        (0, px(0.)),
+        "the transcript is scrolled away from its top"
+    );
+
+    step_in(cx, window, &|window, cx| {
+        window.click("open-settings", cx);
+        window.render_frame(cx);
+        let theme_top = top_of(window, "theme-dark");
+        window.scroll("settings", wheel(-200.), cx);
+        window.render_frame(cx);
+        assert!(
+            top_of(window, "theme-dark") < theme_top,
+            "the settings card scrolls"
+        );
+    });
+    assert_eq!(
+        cx.read(|cx| workspace.read(cx).transcript_scroll_top()),
+        before,
+        "the conversation behind the dialog does not scroll"
+    );
+
+    // Clicking the dimmed backdrop (outside the card) still closes it.
+    step_in(cx, window, &|window, cx| {
+        window.click_at(
+            "settings-backdrop",
+            Point {
+                x: px(10.),
+                y: px(10.),
+            },
+            cx,
+        );
+        window.render_frame(cx);
+    });
+    assert!(!cx.read(|cx| workspace.read(cx).settings_open()));
+}
+
+#[gpui_kit::test]
+fn the_add_environment_dialog_keeps_the_scroll_wheel_from_the_conversation(
+    cx: &mut TestAppContext,
+) {
+    let (window, workspace, _, _, pushed) = open_with_hooks(cx);
+    long_conversation_scrolled_mid_way(cx, window, &pushed);
+    let before = cx.read(|cx| workspace.read(cx).transcript_scroll_top());
+
+    step_in(cx, window, &|window, cx| {
+        window.click("add-environment-button", cx);
+        window.render_frame(cx);
+        window.scroll("add-environment", wheel(-200.), cx);
+        window.render_frame(cx);
+        assert!(window.try_find("add-environment").is_some());
+    });
+    assert_eq!(
+        cx.read(|cx| workspace.read(cx).transcript_scroll_top()),
+        before,
+        "the conversation behind the dialog does not scroll"
+    );
+
+    step_in(cx, window, &|window, cx| {
+        window.click_at(
+            "add-environment-backdrop",
+            Point {
+                x: px(10.),
+                y: px(10.),
+            },
+            cx,
+        );
+        window.render_frame(cx);
+        assert!(window.try_find("add-environment").is_none());
+    });
+}

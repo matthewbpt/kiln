@@ -12,6 +12,7 @@ use kiln_client::import::plan::ProjectTarget;
 use kiln_protocol::ids::ProjectId as WireProjectId;
 
 use super::Workspace;
+use super::backdrop::modal_backdrop;
 use crate::model::Command;
 use crate::model::import::{ImportEvent, ImportWizard, Step, SummaryLine, client_settings};
 use crate::theme::ActiveTokens as _;
@@ -351,16 +352,7 @@ impl Workspace {
                         )
                     }),
             );
-        div()
-            .id("import-wizard-backdrop")
-            .absolute()
-            .inset_0()
-            .flex()
-            .items_start()
-            .justify_center()
-            .pt(px(80.))
-            .bg(black().opacity(0.25))
-            .child(card)
+        modal_backdrop("import-wizard-backdrop", px(80.), card)
     }
 
     fn render_import_source(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {

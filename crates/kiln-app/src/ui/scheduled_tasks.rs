@@ -12,6 +12,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::Workspace;
+use super::backdrop::backdrop;
 use crate::model::scheduled::status_line;
 use crate::model::{
     Command, EnvironmentId, LastRun, ProjectId, ScheduleKind, ScheduledTask, TaskAction, TaskDraft,
@@ -317,20 +318,12 @@ impl Workspace {
             .shadow_lg()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(body);
-        div()
-            .id("scheduled-tasks-backdrop")
-            .absolute()
-            .inset_0()
-            .flex()
-            .items_start()
-            .justify_center()
-            .pt(px(56.))
-            .bg(black().opacity(0.25))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| this.close_scheduled_tasks(window, cx)),
-            )
-            .child(card)
+        backdrop(
+            "scheduled-tasks-backdrop",
+            px(56.),
+            card,
+            cx.listener(|this, _, window, cx| this.close_scheduled_tasks(window, cx)),
+        )
     }
 
     fn render_task_list(&mut self, cx: &mut Context<Self>) -> impl IntoElement {

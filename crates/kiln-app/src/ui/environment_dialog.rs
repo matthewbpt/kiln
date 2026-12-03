@@ -7,6 +7,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::Workspace;
+use super::backdrop::backdrop;
 use crate::model::{Command, EnvironmentId};
 use crate::theme::ActiveTokens as _;
 
@@ -165,22 +166,14 @@ impl Workspace {
                     ),
             );
 
-        div()
-            .id("add-environment-backdrop")
-            .absolute()
-            .inset_0()
-            .flex()
-            .items_start()
-            .justify_center()
-            .pt(px(120.))
-            .bg(black().opacity(0.25))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.add_environment = None;
-                    cx.notify();
-                }),
-            )
-            .child(card)
+        backdrop(
+            "add-environment-backdrop",
+            px(120.),
+            card,
+            cx.listener(|this, _, _, cx| {
+                this.add_environment = None;
+                cx.notify();
+            }),
+        )
     }
 }

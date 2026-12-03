@@ -4,6 +4,7 @@
 
 mod archived;
 mod attachments;
+mod backdrop;
 mod branch_picker;
 mod composer;
 mod composer_menu;
@@ -395,6 +396,12 @@ impl Workspace {
     /// The message the window is showing as a notice, if any.
     pub fn notice(&self) -> Option<&str> {
         self.notice.as_deref()
+    }
+
+    /// Where the transcript is scrolled to: the first visible item and the pixels into it.
+    pub fn transcript_scroll_top(&self) -> (usize, Pixels) {
+        let top = self.transcript.logical_scroll_top();
+        (top.item_ix, top.offset_in_item)
     }
 
     pub fn composer_value(&self, cx: &App) -> String {

@@ -254,6 +254,7 @@ impl Workspace {
         let card = div()
             .id("composer-menu")
             .test_support()
+            .occlude()
             .flex()
             .flex_col()
             .w_full()
