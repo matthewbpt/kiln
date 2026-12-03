@@ -1,0 +1,20 @@
+[package]
+name = "kiln-icons"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Generates the committed app icon assets from assets/icon.svg (dev tool, not linked into the app)."
+
+[[bin]]
+name = "kiln-icons"
+path = "src/main.rs"
+
+[dependencies]
+# The same resvg as gpui's, so the generator adds nothing new to the lockfile. Fonts and raster
+# images are off: the icon is plain shapes.
+resvg = { version = "0.46", default-features = false }
+anyhow.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

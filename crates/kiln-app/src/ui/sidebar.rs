@@ -250,6 +250,12 @@ impl Workspace {
                     .pr_2()
                     .map(|strip| self.title_strip(strip, cx))
                     .child(
+                        img(crate::icon::SIDEBAR_ICON)
+                            .flex_none()
+                            .size(px(16.))
+                            .mr(px(6.)),
+                    )
+                    .child(
                         div()
                             .flex_1()
                             .font_weight(FontWeight::SEMIBOLD)

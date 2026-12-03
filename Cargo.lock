@@ -4440,6 +4440,9 @@ dependencies = [
  "kiln-server",
  "kiln-terminal",
  "notify-rust",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "qrcode",
  "reqwest",
  "serde",
@@ -4504,6 +4507,15 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "kiln-icons"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "resvg 0.46.0",
+ "tempfile",
 ]
 
 [[package]]

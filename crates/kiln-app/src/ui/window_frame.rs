@@ -49,6 +49,8 @@ pub fn main_window_options(bounds: Bounds<Pixels>) -> WindowOptions {
             traffic_light_position: Some(point(px(16.), px(18.))),
         }),
         window_min_size: Some(size(px(720.), px(480.))),
+        // Ties the window to `kiln.desktop` and its icon on Linux (ignored on macOS).
+        app_id: Some(crate::icon::APP_ID.into()),
         window_decorations: decorations,
         // The shadow and rounded corners of our own frame are see-through.
         window_background: if decorations == Some(WindowDecorations::Client) {
@@ -245,9 +247,21 @@ fn control(
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::{Decorations, Tiling};
+    use gpui_kit::{Bounds, Decorations, Tiling, point, px, size};
 
-    use super::{Chrome, Platform};
+    use super::{Chrome, Platform, main_window_options};
+
+    #[test]
+    fn the_main_window_carries_the_desktop_entry_app_id() {
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(800.), px(600.)));
+        let options = main_window_options(bounds);
+        assert_eq!(options.app_id.as_deref(), Some("kiln"));
+        assert!(
+            crate::icon::DESKTOP_ENTRY
+                .lines()
+                .any(|line| line == "StartupWMClass=kiln")
+        );
+    }
 
     #[test]
     fn linux_draws_controls_only_when_the_window_is_client_decorated() {

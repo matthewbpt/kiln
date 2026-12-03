@@ -6,6 +6,7 @@ pub mod backend;
 pub mod client;
 pub mod demo;
 pub mod host;
+pub mod icon;
 pub mod launch;
 pub mod model;
 pub mod network;

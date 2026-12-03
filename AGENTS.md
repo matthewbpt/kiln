@@ -50,6 +50,7 @@ Capturing real frames from it beats guessing.
 | `kiln-client`    | Connection runtime + client state (UI-agnostic), talks to any T3 server.                |
 | `kiln-terminal`  | PTY + libghostty VT state, UI-agnostic grid model.                                      |
 | `kiln-app`       | GPUI desktop app. Bin `kiln`. Embeds the server.                                        |
+| `kiln-icons`     | Dev tool: `cargo run -p kiln-icons` regenerates the committed icon assets from `assets/icon.svg`. Not linked into the app. |
 
 Shared dependency versions go in the root `[workspace.dependencies]`.
 

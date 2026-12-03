@@ -38,6 +38,12 @@ gpui_platform = { workspace = true, features = ["wayland", "x11"] }
 # Desktop notifications over D-Bus (macOS shells out to osascript instead).
 notify-rust.workspace = true
 
+# The dock icon when run outside an app bundle (`icon::set_dock_icon`); gpui already uses these.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSImage", "NSResponder"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSData"] }
+
 [dev-dependencies]
 tempfile.workspace = true
 jsonschema.workspace = true

@@ -11,6 +11,8 @@
 //!   --remote-access            allow network access for this run (not saved)
 //!   --local-only               loopback only for this run (not saved)
 //!   --pair <link>              pair with a server on startup (pairing link)
+//!   --install-desktop-entry    (Linux) install `kiln.desktop`, launching this binary, and the
+//!                              icons under $XDG_DATA_HOME (default ~/.local/share), then exit
 //! Env (the old `T3R_*` names still work for HOME, PORT, DEMO, APPEARANCE and
 //! WINDOW_DECORATIONS, with a deprecation warning):
 //!   KILN_HOME=dir              state directory (default ~/.kiln; moved from ~/.t3r on first start)
@@ -54,7 +56,29 @@ fn launch_options() -> Option<LaunchOptions> {
     Some(options)
 }
 
+/// `--install-desktop-entry`: puts Kiln in the desktop's launcher with its icon.
+fn install_desktop_entry() -> anyhow::Result<()> {
+    let data_home =
+        kiln_app::icon::data_home(std::env::var_os("XDG_DATA_HOME"), std::env::home_dir())
+            .ok_or_else(|| anyhow::anyhow!("no home directory"))?;
+    let exe = std::env::current_exe()?;
+    for path in kiln_app::icon::install_desktop_entry(&data_home, &exe)? {
+        println!("{}", path.display());
+    }
+    Ok(())
+}
+
 fn main() {
+    if std::env::args()
+        .skip(1)
+        .any(|arg| arg == "--install-desktop-entry")
+    {
+        if let Err(error) = install_desktop_entry() {
+            eprintln!("kiln: could not install the desktop entry: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()),
@@ -91,6 +115,8 @@ fn main() {
     gpui_kit::application()
         .with_assets(kiln_app::assets::AppAssets)
         .run(move |cx: &mut App| {
+            #[cfg(target_os = "macos")]
+            kiln_app::icon::set_dock_icon();
             kiln_app::init(cx);
 
             let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
