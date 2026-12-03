@@ -35,6 +35,26 @@ cargo build --release -p kiln-app && target/release/kiln --install-desktop-entry
 It writes `kiln.desktop`, launching that binary, to `~/.local/share/applications/` and the icons to
 `~/.local/share/icons/hicolor/` (or under `$XDG_DATA_HOME`).
 
+## Install on macOS
+
+```sh
+scripts/bundle-macos.sh            # builds target/release/Kiln.app (release, ad-hoc signed)
+scripts/bundle-macos.sh --install  # …and copies it to /Applications
+```
+
+Then launch Kiln from the Dock, Spotlight or Finder. To update, quit Kiln, pull, and run
+`scripts/bundle-macos.sh --install` again: it rebuilds and replaces `/Applications/Kiln.app`.
+`--install-dir DIR` installs somewhere else; `--skip-build` reuses `target/release/kiln`. The bundle
+is signed ad hoc, not notarised, so it is meant for the Mac it was built on.
+
+An app started from Finder, the Dock or a Linux launcher gets a minimal `PATH`. Like T3 Code, Kiln
+(and `kiln-server`) asks your login shell at startup (`$SHELL -ilc`, 5 s, one 20 s retry, then
+`launchctl getenv PATH` on macOS) and puts its `PATH` first, plus a few variables such as
+`SSH_AUTH_SOCK`, `JAVA_HOME` and Homebrew's, so `claude`, `codex` and `agy` are found as they are in
+a terminal. Started from Finder the app also moves from `/` to your home directory, and when stderr
+isn't a terminal it logs to `~/.kiln/logs/kiln.log` too (the previous run's in `kiln.previous.log`;
+`RUST_LOG=info` for more).
+
 ## Running the server and pairing a phone
 
 ```sh

@@ -137,9 +137,13 @@ const MACOS_ICON: &[u8] = include_bytes!("../../../assets/macos/kiln-1024.png");
 
 /// Shows the Kiln icon in the dock and app switcher. A bare binary (`cargo run`) has no bundle
 /// to take an icon from, so without this macOS shows a generic executable. Call on the main thread
-/// once the application is running.
+/// once the application is running. Inside `Kiln.app` the bundle's `AppIcon.icns` already does
+/// this (with every size macOS wants), so it is left alone there.
 #[cfg(target_os = "macos")]
 pub fn set_dock_icon() {
+    if std::env::current_exe().is_ok_and(|exe| in_app_bundle(&exe)) {
+        return;
+    }
     use objc2::{AllocAnyThread, MainThreadMarker};
     use objc2_app_kit::{NSApplication, NSImage};
     use objc2_foundation::NSData;
@@ -158,9 +162,32 @@ pub fn set_dock_icon() {
     unsafe { app.setApplicationIconImage(Some(&image)) };
 }
 
+/// `…/Name.app/Contents/MacOS/<exe>`.
+pub fn in_app_bundle(exe: &Path) -> bool {
+    let mut dirs = exe.ancestors().skip(1);
+    let (macos, contents, bundle) = (dirs.next(), dirs.next(), dirs.next());
+    macos.and_then(Path::file_name) == Some("MacOS".as_ref())
+        && contents.and_then(Path::file_name) == Some("Contents".as_ref())
+        && bundle
+            .and_then(Path::extension)
+            .is_some_and(|ext| ext == "app")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_executable_in_contents_macos_of_a_dot_app_is_in_a_bundle() {
+        assert!(in_app_bundle(Path::new(
+            "/Applications/Kiln.app/Contents/MacOS/kiln"
+        )));
+        assert!(!in_app_bundle(Path::new("/repo/target/release/kiln")));
+        assert!(!in_app_bundle(Path::new(
+            "/x/Kiln.app/Contents/Resources/kiln"
+        )));
+        assert!(!in_app_bundle(Path::new("/kiln")));
+    }
 
     #[test]
     fn the_desktop_entry_names_the_app_id_for_its_icon_and_window_class() {
