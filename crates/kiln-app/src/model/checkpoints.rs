@@ -129,6 +129,7 @@ mod tests {
             transcripts: vec![(
                 ThreadId::new("t1"),
                 vec![TranscriptItem {
+                    turn: Default::default(),
                     id: ItemId::new("m1"),
                     created_at: Utc.timestamp_opt(1_790_000_000, 0).unwrap(),
                     kind: ItemKind::UserMessage {

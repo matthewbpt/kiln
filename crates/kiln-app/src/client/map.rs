@@ -21,8 +21,8 @@ use crate::model::{
     ProjectScript, ProjectSettings, ProviderKind, PullRequestBadge, PullRequestRef,
     PullRequestState, Question, QuestionOption, QuestionState, RefList, RequestId, RevertPoint,
     RuntimeMode, SecretAnswer, SecretCard, SecretCardField, SecretCardStatus, SessionStatus,
-    ThreadActivity, ThreadCheckpoints, ThreadId, ThreadPullRequests, ThreadShell, ToolStatus,
-    TranscriptItem, TurnChanges, WorkspacePlan,
+    SubagentStatus, TaskCard, ThreadActivity, ThreadCheckpoints, ThreadId, ThreadPullRequests,
+    ThreadShell, ToolCallKind, ToolStatus, TranscriptItem, TurnChanges, TurnRef, WorkspacePlan,
 };
 use crate::model::{
     DelegatedFrom, Lineage, QueuedMessage, RemoteTask, SendMode, Task, TaskStatus, ThreadQueue,
@@ -754,12 +754,16 @@ fn transcript_item(
     use wire::TurnItemBody as B;
     let created_at = at(item.started_at.unwrap_or(item.updated_at));
     let status = tool_status(item.status);
-    let tool = |name: &str, summary: String, detail: String| ItemKind::ToolCall {
-        name: name.to_owned(),
-        summary,
-        status,
-        detail,
-    };
+    let tool =
+        |name: &str, summary: String, detail: String, call: ToolCallKind| ItemKind::ToolCall {
+            name: name.to_owned(),
+            summary,
+            status,
+            detail,
+            call,
+        };
+    // A system notice stands outside the turn it came in (T3 never folds or fails a run by it).
+    let mut run_id = item.run_id.as_ref().map(|run| run.as_str().to_owned());
     let (id, kind) = match &item.body {
         B::UserMessage(m) => (
             m.message_id.as_str(),
@@ -782,7 +786,7 @@ fn transcript_item(
         }
         B::ProposedPlan(p) => (
             item.id.as_str(),
-            ItemKind::AssistantMessage {
+            ItemKind::ProposedPlan {
                 markdown: format!("**Proposed plan**\n\n{}", p.markdown),
                 streaming: p.streaming,
             },
@@ -806,7 +810,14 @@ fn transcript_item(
             if let Some(code) = c.exit_code.filter(|code| *code != 0) {
                 detail.push_str(&format!("\n\nexit code {code}"));
             }
-            let mut kind = tool("Bash", summary, detail);
+            let mut kind = tool(
+                "Bash",
+                summary,
+                detail,
+                ToolCallKind::Command {
+                    command: c.input.clone(),
+                },
+            );
             if c.output_indicates_failure == Some(true)
                 && let ItemKind::ToolCall { status, .. } = &mut kind
                 && *status == ToolStatus::Completed
@@ -830,7 +841,10 @@ fn transcript_item(
                 ));
             }
             let detail = f.diff_str.clone().unwrap_or_else(|| f.file_name.clone());
-            (item.id.as_str(), tool("Edit", summary, detail))
+            let call = ToolCallKind::FileChange {
+                path: f.file_name.clone(),
+            };
+            (item.id.as_str(), tool("Edit", summary, detail, call))
         }
         B::FileSearch(s) => {
             let summary = s.pattern.clone().unwrap_or_default();
@@ -844,7 +858,10 @@ fn transcript_item(
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
-            (item.id.as_str(), tool("Search", summary, detail))
+            let call = ToolCallKind::FileSearch {
+                pattern: summary.clone(),
+            };
+            (item.id.as_str(), tool("Search", summary, detail, call))
         }
         B::WebSearch(s) => {
             let summary = s.patterns.iter().flatten().cloned().collect::<Vec<_>>();
@@ -863,10 +880,11 @@ fn transcript_item(
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
-            (
-                item.id.as_str(),
-                tool("Web search", summary.join(", "), detail),
-            )
+            let query = summary.join(", ");
+            let call = ToolCallKind::WebSearch {
+                query: query.clone(),
+            };
+            (item.id.as_str(), tool("Web search", query, detail, call))
         }
         B::DynamicTool(t)
             if is_send_to_user(t.tool_name.as_deref()) && t.input["message"].is_string() =>
@@ -887,19 +905,17 @@ fn transcript_item(
                 .as_ref()
                 .map(|o| serde_json::to_string_pretty(o).unwrap_or_default())
                 .unwrap_or_default();
-            (item.id.as_str(), tool(name, summary, detail))
+            let call = ToolCallKind::Dynamic {
+                tool_name: name.to_owned(),
+                input: t.input.clone(),
+                output: t.output.clone(),
+            };
+            (item.id.as_str(), tool(name, summary, detail, call))
         }
-        B::Subagent(s) => (
-            item.id.as_str(),
-            tool(
-                "Subagent",
-                first_line(&s.prompt).to_owned(),
-                s.result
-                    .clone()
-                    .or_else(|| s.progress.clone())
-                    .unwrap_or_default(),
-            ),
-        ),
+        B::Subagent(s) => (item.id.as_str(), ItemKind::Task(task_card(item, s))),
+        B::RunInterruptRequest(_) | B::RunInterruptResult(_) => {
+            (item.id.as_str(), ItemKind::Interrupted)
+        }
         B::Checkpoint(c) => {
             if c.files.is_empty() {
                 return None;
@@ -1038,6 +1054,7 @@ fn transcript_item(
                     wire::ItemStatus::Failed => NoticeTone::Error,
                     _ => NoticeTone::Info,
                 },
+                notification: false,
             },
         ),
         B::Notification(n) => (
@@ -1048,6 +1065,7 @@ fn transcript_item(
                     wire::NotificationOutcome::Failed => NoticeTone::Error,
                     _ => NoticeTone::Info,
                 },
+                notification: true,
             },
         ),
         B::Error(e) => (
@@ -1060,6 +1078,7 @@ fn transcript_item(
             if n.level == Some(wire::NoticeLevel::Info) {
                 return None;
             }
+            run_id = None;
             (
                 item.id.as_str(),
                 ItemKind::Error {
@@ -1070,10 +1089,58 @@ fn transcript_item(
         _ => return None,
     };
     Some(TranscriptItem {
+        turn: TurnRef {
+            run_id,
+            updated_at: Some(at(item.updated_at)),
+        },
         id: ItemId::new(id),
         created_at,
         kind,
     })
+}
+
+/// T3's inline task card for a `subagent` item (`SubagentTimelineLink`).
+fn task_card(item: &wire::KnownTurnItem, s: &wire::SubagentItem) -> TaskCard {
+    use wire::ItemStatus as S;
+    let status = match item.status {
+        S::Pending => SubagentStatus::Queued,
+        S::Running => SubagentStatus::Running,
+        S::Waiting => SubagentStatus::Waiting,
+        S::Idle => SubagentStatus::Idle,
+        S::Completed => SubagentStatus::Completed,
+        S::Failed => SubagentStatus::Failed,
+        S::Cancelled | S::Interrupted => SubagentStatus::Stopped,
+    };
+    let title = [item.title.as_deref(), Some(s.prompt.as_str())]
+        .into_iter()
+        .flatten()
+        .map(|text| first_line(text.trim()))
+        .find(|line| !line.is_empty())
+        .unwrap_or("Task");
+    // A settled task shows what it reported; a running one its progress.
+    let (first, second) = if status.is_active() {
+        (&s.progress, &s.result)
+    } else {
+        (&s.result, &s.progress)
+    };
+    let detail = [first, second]
+        .into_iter()
+        .flatten()
+        .map(|text| first_line(text.trim()).to_owned())
+        .find(|line| !line.is_empty());
+    TaskCard {
+        subagent_id: s.subagent_id.as_str().to_owned(),
+        title: crate::model::display_title(title),
+        status,
+        child: s
+            .child_thread_id
+            .as_ref()
+            .map(|id| ThreadId::new(id.as_str())),
+        app_owned: s.origin == wire::SubagentOrigin::AppOwned,
+        started_at: item.started_at.map(at),
+        completed_at: item.completed_at.map(at),
+        detail,
+    }
 }
 
 fn secret_card(turn_item_id: &str, card: &wire::SecretRequestItem) -> SecretCard {

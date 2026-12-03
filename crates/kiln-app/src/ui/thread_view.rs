@@ -9,12 +9,13 @@ use gpui_kit::*;
 use super::Workspace;
 use super::sidebar::TITLEBAR_HEIGHT;
 use super::window_frame::claim_press;
-use crate::model::ItemId;
 use crate::model::path_links;
+use crate::model::timeline::{self, TimelineRow};
 use crate::model::{
     ApprovalDecision, ApprovalState, ItemKind, NoticeTone, PlanStepStatus, QuestionState,
     SecretCardStatus, ThreadStatus, ToolStatus, TranscriptItem,
 };
+use crate::model::{ItemId, SubagentStatus, TaskCard, ThreadId};
 use crate::theme::{ActiveTokens as _, Tokens};
 
 /// Max width of transcript and composer content (T3's `--chat-content-max-width`).
@@ -290,6 +291,7 @@ impl Workspace {
         self.main_title_strip(header, cx)
     }
 
+    /// One row of the conversation (see [`TimelineRow`]).
     pub(super) fn render_item(
         &mut self,
         ix: usize,
@@ -300,12 +302,58 @@ impl Workspace {
         let Some(thread) = self.list_thread.clone() else {
             return div().into_any_element();
         };
-        let items = self.state.transcript(&thread).items();
-        let Some(item) = items.get(ix).cloned() else {
+        let Some(row) = self.rows.get(ix).cloned() else {
             return div().into_any_element();
         };
         let first = ix == 0;
-        let last = ix + 1 == items.len();
+        let last = ix + 1 == self.rows.len();
+        let pad = |body: AnyElement| {
+            div()
+                .w_full()
+                .flex()
+                .justify_center()
+                .px_6()
+                .pt(px(if first { 24. } else { 4. }))
+                .pb(px(if last { 24. } else { 4. }))
+                .child(div().w_full().max_w(px(CONTENT_MAX_WIDTH)).child(body))
+                .into_any_element()
+        };
+        let items = self.state.transcript(&thread).items();
+        let item = match &row {
+            TimelineRow::Item(item) => items.get(*item).cloned(),
+            TimelineRow::TurnFold {
+                key,
+                label,
+                expanded,
+            } => {
+                return pad(self.render_turn_fold(&thread, key, label, *expanded, &tokens, cx));
+            }
+            TimelineRow::Tool(line) => {
+                let Some(item) = items.get(line.ix).cloned() else {
+                    return div().into_any_element();
+                };
+                return pad(self.render_tool_line(&item, &line.label, ix, &tokens, cx));
+            }
+            TimelineRow::WorkGroup {
+                anchor,
+                summary,
+                lines,
+                expanded,
+                live,
+                failed,
+            } => {
+                let lines: Vec<(TranscriptItem, String)> = lines
+                    .iter()
+                    .filter_map(|line| Some((items.get(line.ix)?.clone(), line.label.clone())))
+                    .collect();
+                return pad(self.render_work_group(
+                    anchor, summary, &lines, *expanded, *live, *failed, ix, &tokens, cx,
+                ));
+            }
+        };
+        let Some(item) = item else {
+            return div().into_any_element();
+        };
         let body = self.render_item_body(&item, &tokens, cx);
         let found_here = self
             .state
@@ -327,14 +375,380 @@ impl Workspace {
         } else {
             body
         };
+        pad(body)
+    }
+
+    /// "Worked for 23s ›": a finished turn's folded work; a click opens or closes it.
+    fn render_turn_fold(
+        &self,
+        thread: &ThreadId,
+        key: &str,
+        label: &str,
+        expanded: bool,
+        tokens: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (thread, key_owned) = (thread.clone(), key.to_owned());
         div()
-            .w_full()
             .flex()
-            .justify_center()
-            .px_6()
-            .pt(px(if first { 24. } else { 6. }))
-            .pb(px(if last { 24. } else { 6. }))
-            .child(div().w_full().max_w(px(CONTENT_MAX_WIDTH)).child(body))
+            .child(
+                div()
+                    .id(SharedString::from(format!("turn-fold-{key}")))
+                    .test_support()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py_0p5()
+                    .mx(px(-8.))
+                    .rounded_md()
+                    .text_sm()
+                    .text_color(tokens.muted_foreground)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(tokens.accent).text_color(tokens.foreground))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.toggle_turn_expanded(&thread, &key_owned);
+                        this.refresh_rows(&[]);
+                        cx.notify();
+                    }))
+                    .child(label.to_owned())
+                    .child(
+                        Icon::new(if expanded {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .xsmall(),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// The icon a tool call's line leads with, by what it did (T3's `workEntryIconName`).
+    fn tool_icon(item: &TranscriptItem, tokens: &Tokens) -> AnyElement {
+        let ItemKind::ToolCall { call, status, .. } = &item.kind else {
+            return div().into_any_element();
+        };
+        let entry = timeline::tools::ToolEntry {
+            call,
+            status: *status,
+        };
+        if *status == ToolStatus::Running {
+            return Spinner::new()
+                .xsmall()
+                .color(tokens.muted_foreground)
+                .into_any_element();
+        }
+        if timeline::tools::failed(&entry) {
+            return Icon::new(IconName::CircleX)
+                .xsmall()
+                .text_color(tokens.error)
+                .into_any_element();
+        }
+        use timeline::tools::Action;
+        let icon = match timeline::tools::action(call) {
+            Action::Command => IconName::SquareTerminal,
+            Action::Read => IconName::Eye,
+            Action::Edit => IconName::FileText,
+            Action::CodeSearch => IconName::Search,
+            Action::Search => IconName::Globe,
+            Action::T3("delegate" | "task-status" | "task-cancel") => IconName::Bot,
+            Action::T3(_) => IconName::Asterisk,
+            Action::Other => IconName::Settings,
+        };
+        Icon::new(icon)
+            .xsmall()
+            .text_color(tokens.muted_foreground)
+            .into_any_element()
+    }
+
+    /// One tool call's line: what it did; a click shows its output.
+    fn render_tool_line(
+        &self,
+        item: &TranscriptItem,
+        label: &str,
+        row: usize,
+        tokens: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let ItemKind::ToolCall { detail, call, .. } = &item.kind else {
+            return div().into_any_element();
+        };
+        let root = self
+            .list_thread
+            .as_ref()
+            .and_then(|t| self.state.file_root_of(t))
+            .map(|r| r.cwd);
+        let expanded = self.state.is_expanded(&item.id);
+        let id = item.id.clone();
+        // Output that only repeats the line (an edit's path) is not worth opening
+        // (`buildToolCallExpandedBody`).
+        let repeats = |text: &str| {
+            text == label.trim()
+                || matches!(call, crate::model::ToolCallKind::FileChange { path } if path.trim() == text)
+        };
+        let has_detail = !detail.trim().is_empty() && !repeats(detail.trim());
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .id(SharedString::from(format!("item-{}", item.id.as_str())))
+                    .test_support()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_0p5()
+                    .mx(px(-8.))
+                    .rounded_md()
+                    .text_sm()
+                    .text_color(tokens.muted_foreground)
+                    .when(has_detail, |d| {
+                        d.cursor_pointer()
+                            .hover(|s| s.bg(tokens.accent))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.state.toggle_item_expanded(&id);
+                                this.transcript.remeasure_items(row..row + 1);
+                                cx.notify();
+                            }))
+                    })
+                    .child(div().flex_none().child(Self::tool_icon(item, tokens)))
+                    .child(div().flex_1().min_w_0().truncate().child(label.to_owned())),
+            )
+            .when(expanded && has_detail, |d| {
+                d.child(linked_code_block(
+                    &item.id,
+                    detail,
+                    root.as_deref(),
+                    tokens,
+                    cx.entity().downgrade(),
+                ))
+            })
+            .into_any_element()
+    }
+
+    /// Consecutive tool calls under one summary ("Ran 2 commands and read 1 thread"); open, a
+    /// line per call.
+    #[allow(clippy::too_many_arguments)]
+    fn render_work_group(
+        &self,
+        anchor: &ItemId,
+        summary: &str,
+        lines: &[(TranscriptItem, String)],
+        expanded: bool,
+        live: bool,
+        failed: bool,
+        row: usize,
+        tokens: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let toggle = anchor.clone();
+        let icon: AnyElement = if live {
+            Spinner::new()
+                .xsmall()
+                .color(tokens.muted_foreground)
+                .into_any_element()
+        } else if failed {
+            Icon::new(IconName::CircleX)
+                .xsmall()
+                .text_color(tokens.error)
+                .into_any_element()
+        } else {
+            lines
+                .last()
+                .map(|(item, _)| Self::tool_icon(item, tokens))
+                .unwrap_or_else(|| div().into_any_element())
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .child(
+                div()
+                    .id(SharedString::from(format!(
+                        "work-group-{}",
+                        anchor.as_str()
+                    )))
+                    .test_support()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_0p5()
+                    .mx(px(-8.))
+                    .rounded_md()
+                    .text_sm()
+                    .text_color(tokens.muted_foreground)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(tokens.accent).text_color(tokens.foreground))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.toggle_group_expanded(&toggle);
+                        this.refresh_rows(&[]);
+                        cx.notify();
+                    }))
+                    .child(div().flex_none().child(icon))
+                    .child(div().min_w_0().truncate().child(summary.to_owned()))
+                    .child(
+                        Icon::new(if expanded {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .xsmall(),
+                    ),
+            )
+            .when(expanded, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .ml(px(7.))
+                        .pl_3()
+                        .border_l_1()
+                        .border_color(tokens.border)
+                        .children(
+                            lines
+                                .iter()
+                                .map(|(item, label)| {
+                                    self.render_tool_line(item, label, row, tokens, cx)
+                                })
+                                .collect::<Vec<_>>(),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// T3's inline task card: the task, its status dot and label, how long it ran; a click opens
+    /// its thread.
+    fn render_task_card(
+        &self,
+        card: &TaskCard,
+        tokens: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let dot = match card.status {
+            SubagentStatus::Queued | SubagentStatus::Running | SubagentStatus::Waiting => {
+                tokens.info
+            }
+            SubagentStatus::Completed => tokens.success,
+            SubagentStatus::Failed => tokens.error,
+            SubagentStatus::Idle | SubagentStatus::Stopped => tokens.muted_foreground,
+        };
+        let failed = card.status == SubagentStatus::Failed;
+        let status = card.status.label();
+        let elapsed = card.started_at.map(|start| {
+            let end = if card.status.is_active() {
+                chrono::Utc::now()
+            } else {
+                card.completed_at.unwrap_or(start)
+            };
+            timeline::format_elapsed((end - start).num_milliseconds())
+        });
+        let detail_color = if failed {
+            tokens.error_foreground
+        } else {
+            tokens.muted_foreground
+        };
+        let child = card.child.clone();
+        div()
+            .id(SharedString::from(format!(
+                "task-card-{}",
+                card.subagent_id
+            )))
+            .test_support()
+            .flex()
+            .items_center()
+            .gap_2p5()
+            .px_2()
+            .py_1p5()
+            .mx(px(-8.))
+            .rounded_md()
+            .when_some(child, |d, child| {
+                d.cursor_pointer().hover(|s| s.bg(tokens.accent)).on_click(
+                    cx.listener(move |this, _, window, cx| this.select_thread(&child, window, cx)),
+                )
+            })
+            .child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(24.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(tokens.border)
+                    .bg(tokens.muted)
+                    .child(
+                        Icon::new(IconName::Bot)
+                            .xsmall()
+                            .text_color(tokens.muted_foreground),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .right(px(-1.))
+                            .bottom(px(-1.))
+                            .size(px(8.))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(tokens.background)
+                            .bg(dot),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(tokens.foreground)
+                            .child(card.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .text_color(detail_color)
+                            .child(card.detail.clone().unwrap_or_else(|| status.to_owned())),
+                    ),
+            )
+            .when(
+                card.detail.is_some() && card.status != SubagentStatus::Completed,
+                |d| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(detail_color)
+                            .child(status),
+                    )
+                },
+            )
+            .children(elapsed.map(|elapsed| {
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(tokens.muted_foreground)
+                    .child(elapsed)
+            }))
+            .when(card.child.is_some(), |d| {
+                d.child(
+                    Icon::new(IconName::ChevronRight)
+                        .xsmall()
+                        .text_color(tokens.muted_foreground),
+                )
+            })
             .into_any_element()
     }
 
@@ -413,6 +827,10 @@ impl Workspace {
             ItemKind::AssistantMessage {
                 markdown,
                 streaming,
+            }
+            | ItemKind::ProposedPlan {
+                markdown,
+                streaming,
             } => {
                 let root = self
                     .list_thread
@@ -442,6 +860,8 @@ impl Workspace {
                     };
                 let entity = cx.entity().downgrade();
                 div()
+                    .id(SharedString::from(format!("message-{}", item.id.as_str())))
+                    .test_support()
                     .flex()
                     .flex_col()
                     .gap_1()
@@ -469,106 +889,9 @@ impl Workspace {
                     })
                     .into_any_element()
             }
-            ItemKind::ToolCall {
-                name,
-                summary,
-                status,
-                detail,
-            } => {
-                let root = self
-                    .list_thread
-                    .as_ref()
-                    .and_then(|t| self.state.file_root_of(t))
-                    .map(|r| r.cwd);
-                let expanded = self.state.is_expanded(&item.id);
-                let id = item.id.clone();
-                let (icon, color): (AnyElement, Hsla) = match status {
-                    ToolStatus::Running => (
-                        Spinner::new()
-                            .xsmall()
-                            .color(tokens.info)
-                            .into_any_element(),
-                        tokens.info,
-                    ),
-                    ToolStatus::Completed => (
-                        Icon::new(IconName::Check).xsmall().into_any_element(),
-                        tokens.success,
-                    ),
-                    ToolStatus::Failed => (
-                        Icon::new(IconName::CircleX).xsmall().into_any_element(),
-                        tokens.error,
-                    ),
-                };
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .id(element_id)
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .px_2()
-                            .py_1()
-                            .mx(px(-8.))
-                            .rounded_md()
-                            .text_sm()
-                            .text_color(tokens.muted_foreground)
-                            .cursor_pointer()
-                            .hover(|s| s.bg(tokens.accent))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.state.toggle_item_expanded(&id);
-                                if let Some(ix) = this.list_thread.as_ref().and_then(|t| {
-                                    this.state
-                                        .transcript(t)
-                                        .items()
-                                        .iter()
-                                        .position(|i| i.id == id)
-                                }) {
-                                    this.transcript.remeasure_items(ix..ix + 1);
-                                }
-                                cx.notify();
-                            }))
-                            .child(div().flex_none().text_color(color).child(icon))
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(tokens.foreground)
-                                    .child(name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .font_family(mono_font())
-                                    .text_xs()
-                                    .child(summary.clone()),
-                            )
-                            .when(!detail.is_empty(), |d| {
-                                d.child(
-                                    Icon::new(if expanded {
-                                        IconName::ChevronDown
-                                    } else {
-                                        IconName::ChevronRight
-                                    })
-                                    .xsmall(),
-                                )
-                            }),
-                    )
-                    .when(expanded && !detail.is_empty(), |d| {
-                        d.child(linked_code_block(
-                            &item.id,
-                            detail,
-                            root.as_deref(),
-                            tokens,
-                            cx.entity().downgrade(),
-                        ))
-                    })
-                    .into_any_element()
-            }
+            // Tool calls show as timeline rows (`render_tool_line`), never as bare items.
+            ItemKind::ToolCall { .. } | ItemKind::Interrupted => div().into_any_element(),
+            ItemKind::Task(card) => self.render_task_card(card, tokens, cx),
             ItemKind::Approval { summary, state, .. } => {
                 let (label, color) = match state {
                     ApprovalState::Pending => ("Waiting for approval", tokens.warning_foreground),
@@ -808,7 +1131,7 @@ impl Workspace {
                     .child(div().text_xs().text_color(color).child(status))
                     .into_any_element()
             }
-            ItemKind::Notice { text, tone } => {
+            ItemKind::Notice { text, tone, .. } => {
                 let color = match tone {
                     NoticeTone::Info => tokens.muted_foreground,
                     NoticeTone::Error => tokens.error_foreground,

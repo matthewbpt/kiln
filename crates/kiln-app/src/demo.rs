@@ -357,6 +357,7 @@ impl DemoInner {
         self.broadcast(Update::ItemUpserted {
             thread_id: thread_id.clone(),
             item: TranscriptItem {
+                turn: Default::default(),
                 id: queued.message_id,
                 created_at: Utc::now(),
                 kind: ItemKind::UserMessage {
@@ -575,6 +576,7 @@ impl Backend for DemoBackend {
                     inner.broadcast(Update::ItemUpserted {
                         thread_id: thread_id.clone(),
                         item: TranscriptItem {
+                            turn: Default::default(),
                             id: message_id,
                             created_at: Utc::now(),
                             kind: ItemKind::UserMessage {
@@ -713,6 +715,7 @@ impl Backend for DemoBackend {
                 inner.broadcast(Update::ItemUpserted {
                     thread_id: thread_id.clone(),
                     item: TranscriptItem {
+                        turn: Default::default(),
                         id: ItemId::new(id),
                         created_at: Utc::now(),
                         kind: ItemKind::Error {
@@ -744,6 +747,7 @@ impl Backend for DemoBackend {
                             g.broadcast(Update::ItemUpserted {
                                 thread_id: tid.clone(),
                                 item: TranscriptItem {
+                                    turn: Default::default(),
                                     id: ItemId::new(id),
                                     created_at: Utc::now(),
                                     kind: ItemKind::AssistantMessage {
@@ -1446,6 +1450,7 @@ async fn fake_turn(
         g.broadcast(Update::ItemUpserted {
             thread_id: thread_id.clone(),
             item: TranscriptItem {
+                turn: Default::default(),
                 id: ItemId::new(id),
                 created_at: Utc::now(),
                 kind: ItemKind::Approval {
@@ -1485,6 +1490,7 @@ async fn finish_turn(inner: &Arc<Mutex<DemoInner>>, thread_id: &ThreadId, prompt
         g.broadcast(Update::ItemUpserted {
             thread_id: thread_id.clone(),
             item: TranscriptItem {
+                turn: Default::default(),
                 id: id.clone(),
                 created_at: Utc::now(),
                 kind: ItemKind::AssistantMessage {
@@ -1537,9 +1543,11 @@ async fn finish_turn(inner: &Arc<Mutex<DemoInner>>, thread_id: &ThreadId, prompt
 
 fn tool_item(id: &str, status: ToolStatus, detail: &str) -> TranscriptItem {
     TranscriptItem {
+        turn: Default::default(),
         id: ItemId::new(id),
         created_at: Utc::now(),
         kind: ItemKind::ToolCall {
+            call: Default::default(),
             name: "Bash".into(),
             summary: "ls".into(),
             status,
@@ -1785,6 +1793,7 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
     task_nested.session = Some(SessionStatus::Running);
 
     let item = |id: &str, kind: ItemKind| TranscriptItem {
+        turn: Default::default(),
         id: ItemId::new(id),
         created_at: now,
         kind,
@@ -1822,6 +1831,11 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
         item(
             "s3",
             ItemKind::ToolCall {
+                call: ToolCallKind::Dynamic {
+                    tool_name: "Read".into(),
+                    input: serde_json::json!({"file_path": "crates/kiln-app/src/model/mod.rs"}),
+                    output: None,
+                },
                 name: "Read".into(),
                 summary: "crates/kiln-app/src/model/mod.rs".into(),
                 status: ToolStatus::Completed,
@@ -1849,6 +1863,9 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
         item(
             "s5",
             ItemKind::ToolCall {
+                call: ToolCallKind::Command {
+                    command: "cargo clippy -p kiln-app -- -D warnings".into(),
+                },
                 name: "Bash".into(),
                 summary: "cargo clippy -p kiln-app -- -D warnings".into(),
                 status: ToolStatus::Failed,
@@ -1878,6 +1895,7 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
         item(
             "f2",
             ItemKind::ToolCall {
+                call: Default::default(),
                 name: "Bash".into(),
                 summary: "for i in $(seq 50); do cargo test -p kiln-git restore; done".into(),
                 status: ToolStatus::Completed,
@@ -2001,6 +2019,7 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
             ItemKind::Notice {
                 text: "Command \"cargo test --workspace\" finished (exit 0)".into(),
                 tone: NoticeTone::Info,
+                notification: true,
             },
         ),
         item(
@@ -2019,6 +2038,7 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
             ItemKind::Notice {
                 text: "Context compacted 39.3K → 10.7K tokens".into(),
                 tone: NoticeTone::Info,
+                notification: false,
             },
         ),
         item(
@@ -2047,16 +2067,121 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
         ),
     ];
 
+    // A settled thread whose turns fold as T3's do: each shows its prompt, "Worked for …" and its
+    // final answer; inside, tool calls grouped under a summary and a delegated task's card.
+    let at_secs = |run_start: i64, s: i64| mins(run_start) + chrono::Duration::seconds(s);
+    let turn_item = |id: &str, run: &str, at: DateTime<Utc>, kind: ItemKind| TranscriptItem {
+        id: ItemId::new(id),
+        created_at: at,
+        turn: TurnRef {
+            run_id: Some(run.into()),
+            updated_at: Some(at),
+        },
+        kind,
+    };
+    let bash = |command: &str, output: &str| ItemKind::ToolCall {
+        name: "Bash".into(),
+        summary: command.into(),
+        status: ToolStatus::Completed,
+        detail: format!("$ {command}\n\n{output}"),
+        call: ToolCallKind::Command {
+            command: command.into(),
+        },
+    };
+    let dynamic =
+        |name: &str, input: serde_json::Value, output: serde_json::Value| ItemKind::ToolCall {
+            name: name.into(),
+            summary: input.to_string(),
+            status: ToolStatus::Completed,
+            detail: serde_json::to_string_pretty(&output).unwrap_or_default(),
+            call: ToolCallKind::Dynamic {
+                tool_name: name.into(),
+                input,
+                output: Some(output),
+            },
+        };
+    let edit = |path: &str| ItemKind::ToolCall {
+        name: "Edit".into(),
+        summary: path.into(),
+        status: ToolStatus::Completed,
+        detail: path.into(),
+        call: ToolCallKind::FileChange { path: path.into() },
+    };
     let review_items = vec![
-        item(
+        turn_item(
             "r1",
+            "run-r1",
+            at_secs(40, 0),
             ItemKind::UserMessage {
                 text: "Draft the migration plan for the orchestration tables.".into(),
                 attachments: Vec::new(),
             },
         ),
-        item(
+        turn_item(
+            "r1a",
+            "run-r1",
+            at_secs(40, 4),
+            ItemKind::AssistantMessage {
+                markdown: "Reading the current schema and the earlier orchestration notes first."
+                    .into(),
+                streaming: false,
+            },
+        ),
+        turn_item(
+            "r1b",
+            "run-r1",
+            at_secs(40, 6),
+            bash(
+                "rg -n \"CREATE TABLE\" crates/kiln-store/src",
+                "crates/kiln-store/src/schema.rs:12:CREATE TABLE events (",
+            ),
+        ),
+        turn_item(
+            "r1c",
+            "run-r1",
+            at_secs(40, 9),
+            bash("sqlite3 .kiln/state.db .schema", "CREATE TABLE events (…);"),
+        ),
+        turn_item(
+            "r1d",
+            "run-r1",
+            at_secs(40, 15),
+            dynamic(
+                "mcp__t3-code__t3_thread_read",
+                serde_json::json!({"threadId": "t-flaky"}),
+                serde_json::json!({"threadId": "t-flaky", "messages": []}),
+            ),
+        ),
+        turn_item(
+            "r1e",
+            "run-r1",
+            at_secs(40, 20),
+            dynamic(
+                "mcp__t3-code__delegate_task",
+                serde_json::json!({"title": "Measure row heights at 3 widths", "prompt": "…"}),
+                serde_json::json!({"taskId": "task-layout"}),
+            ),
+        ),
+        turn_item(
+            "r1f",
+            "run-r1",
+            at_secs(40, 21),
+            ItemKind::Task(TaskCard {
+                subagent_id: "task-layout".into(),
+                title: "Measure row heights at 3 widths".into(),
+                status: SubagentStatus::Completed,
+                child: Some(ThreadId::new("t-task-layout")),
+                app_owned: true,
+                started_at: Some(at_secs(40, 21)),
+                completed_at: Some(at_secs(40, 21) + chrono::Duration::seconds(134)),
+                detail: Some("Rows measure 38, 44 and 52px; no wrapping below 600px.".into()),
+            }),
+        ),
+        turn_item("r1g", "run-r1", at_secs(40, 160), edit("docs/migration.md")),
+        turn_item(
             "r2",
+            "run-r1",
+            at_secs(33, 0),
             ItemKind::AssistantMessage {
                 markdown: "I wrote the plan to `docs/migration.md`: four steps, each reversible."
                     .into(),
@@ -2064,15 +2189,30 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
             },
         ),
         changes("r3", 1, &[("docs/migration.md", 48, 0)]),
-        item(
+        turn_item(
             "r4",
+            "run-r2",
+            at_secs(20, 0),
             ItemKind::UserMessage {
                 text: "Add a rollback section and link it from the README.".into(),
                 attachments: Vec::new(),
             },
         ),
-        item(
+        turn_item("r4a", "run-r2", at_secs(20, 3), edit("docs/migration.md")),
+        turn_item("r4b", "run-r2", at_secs(20, 5), edit("README.md")),
+        turn_item(
+            "r4c",
+            "run-r2",
+            at_secs(20, 8),
+            bash(
+                "cargo test -p kiln-store migration",
+                "test result: ok. 12 passed",
+            ),
+        ),
+        turn_item(
             "r5",
+            "run-r2",
+            at_secs(20, 23),
             ItemKind::AssistantMessage {
                 markdown: "Added **Rollback** to the plan and a link from the README.".into(),
                 streaming: false,
@@ -2234,6 +2374,7 @@ pub fn demo_linked_transcript(with_earlier: bool) -> Vec<TranscriptItem> {
     let mut items = Vec::new();
     if with_earlier {
         items.push(TranscriptItem {
+            turn: Default::default(),
             id: ItemId::new("linked-0"),
             created_at: at(9),
             kind: ItemKind::UserMessage {
@@ -2242,6 +2383,7 @@ pub fn demo_linked_transcript(with_earlier: bool) -> Vec<TranscriptItem> {
             },
         });
         items.push(TranscriptItem {
+            turn: Default::default(),
             id: ItemId::new("linked-0b"),
             created_at: at(8),
             kind: ItemKind::AssistantMessage {
@@ -2251,6 +2393,7 @@ pub fn demo_linked_transcript(with_earlier: bool) -> Vec<TranscriptItem> {
         });
     }
     items.push(TranscriptItem {
+        turn: Default::default(),
         id: ItemId::new("linked-1"),
         created_at: at(6),
         kind: ItemKind::UserMessage {
@@ -2259,9 +2402,11 @@ pub fn demo_linked_transcript(with_earlier: bool) -> Vec<TranscriptItem> {
         },
     });
     items.push(TranscriptItem {
+        turn: Default::default(),
         id: ItemId::new("linked-2"),
         created_at: at(5),
         kind: ItemKind::ToolCall {
+            call: Default::default(),
             name: "Bash".into(),
             summary: "cargo bench --workspace".into(),
             status: ToolStatus::Running,
@@ -2269,6 +2414,7 @@ pub fn demo_linked_transcript(with_earlier: bool) -> Vec<TranscriptItem> {
         },
     });
     items.push(TranscriptItem {
+        turn: Default::default(),
         id: ItemId::new("linked-3"),
         created_at: at(2),
         kind: ItemKind::AssistantMessage {

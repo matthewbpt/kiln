@@ -36,6 +36,7 @@ pub mod search;
 pub mod sidebar;
 pub mod snooze;
 mod tasks;
+pub mod timeline;
 mod transcript;
 mod types;
 pub mod usage;
@@ -791,6 +792,10 @@ pub struct AppState {
     /// The thread whose opening the server has been told about.
     visit_opened: Option<ThreadId>,
     expanded_items: HashSet<ItemId>,
+    /// The finished turns the user opened, per thread, for the session (T3's `expandedRunIds`).
+    expanded_turns: HashMap<ThreadId, HashSet<String>>,
+    /// The tool groups the user opened, by their first call.
+    expanded_groups: HashSet<ItemId>,
     drafts: HashMap<ThreadId, String>,
     /// The files waiting in each thread's composer.
     composer_attachments: HashMap<ThreadId, ComposerAttachments>,
@@ -1403,6 +1408,46 @@ impl AppState {
         self.show_archived = !self.show_archived;
     }
 
+    /// The conversation's rows: finished turns folded, tool calls grouped (see [`timeline`]).
+    pub fn timeline_rows(&self, id: &ThreadId) -> Vec<timeline::TimelineRow> {
+        let no_turns = HashSet::new();
+        let working = matches!(
+            self.thread_status(id),
+            Some(ThreadStatus::Running | ThreadStatus::Waiting)
+        ) || self.threads.get(id).is_some_and(|t| t.activity.run_active);
+        let root = self.file_root_of(id).map(|root| root.cwd);
+        let title = |thread: &str| {
+            self.threads
+                .get(&ThreadId::new(thread))
+                .filter(|t| !t.archived)
+                .map(|t| t.title.trim().to_owned())
+                .filter(|title| !title.is_empty())
+        };
+        timeline::timeline_rows(&timeline::TimelineInput {
+            items: self.transcript(id).items(),
+            working,
+            expanded_turns: self.expanded_turns.get(id).unwrap_or(&no_turns),
+            expanded_groups: &self.expanded_groups,
+            root: root.as_deref(),
+            thread_title: &title,
+        })
+    }
+
+    /// Opens or closes a finished turn's folded work.
+    pub fn toggle_turn_expanded(&mut self, thread: &ThreadId, key: &str) {
+        let open = self.expanded_turns.entry(thread.clone()).or_default();
+        if !open.remove(key) {
+            open.insert(key.to_owned());
+        }
+    }
+
+    /// Opens or closes a group of tool calls.
+    pub fn toggle_group_expanded(&mut self, anchor: &ItemId) {
+        if !self.expanded_groups.remove(anchor) {
+            self.expanded_groups.insert(anchor.clone());
+        }
+    }
+
     pub fn toggle_item_expanded(&mut self, id: &ItemId) {
         if !self.expanded_items.remove(id) {
             self.expanded_items.insert(id.clone());
@@ -1848,6 +1893,7 @@ impl AppState {
                 .entry(thread_id.clone())
                 .or_default()
                 .upsert(TranscriptItem {
+                    turn: Default::default(),
                     id: message_id.clone(),
                     created_at: now,
                     kind: ItemKind::UserMessage {

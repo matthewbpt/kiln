@@ -129,6 +129,8 @@ pub struct Workspace {
     transcript: ListState,
     /// Thread whose transcript `transcript` currently mirrors.
     list_thread: Option<ThreadId>,
+    /// The rows `transcript` lists: that thread's conversation, turns folded and tools grouped.
+    rows: Vec<crate::model::timeline::TimelineRow>,
     /// The search hit the list has already scrolled to, so a later update does not scroll again.
     jumped_to: Option<(ThreadId, String)>,
     /// Decoded images for the composer's thumbnails and the transcript's, by attachment key.
@@ -323,6 +325,7 @@ impl Workspace {
             queue_expanded: false,
             transcript,
             list_thread: None,
+            rows: Vec::new(),
             jumped_to: None,
             images: HashMap::new(),
             pasted_images: 0,
@@ -445,13 +448,16 @@ impl Workspace {
         {
             return;
         }
-        let Some(ix) = self
+        let Some(item) = self
             .state
             .transcript(&target.thread_id)
             .items()
             .iter()
             .position(|item| item.id.as_str() == message)
         else {
+            return;
+        };
+        let Some(ix) = self.reveal_item(item) else {
             return;
         };
         // Not the tail: the list should stay where the match is.
@@ -522,16 +528,85 @@ impl Workspace {
             self.sync_transcript_list();
             return;
         }
+        let mut updated = Vec::new();
         for (thread, change) in outcome.transcript_changes {
             if Some(&thread) != selected.as_ref() {
                 continue;
             }
             match change {
-                TranscriptChange::Reset => self.sync_transcript_list(),
-                TranscriptChange::Inserted(ix) => self.transcript.splice(ix..ix, 1),
-                TranscriptChange::Updated(ix) => self.transcript.remeasure_items(ix..ix + 1),
+                TranscriptChange::Reset => {
+                    self.sync_transcript_list();
+                    return;
+                }
+                TranscriptChange::Inserted(_) => {}
+                TranscriptChange::Updated(ix) => updated.push(ix),
             }
         }
+        // A turn that finished folds even when no item changed: always rebuild.
+        self.refresh_rows(&updated);
+    }
+
+    /// Rebuilds the conversation's rows and tells the list which ones changed. `updated` are the
+    /// items that changed in place, whose rows are measured again.
+    pub(super) fn refresh_rows(&mut self, updated: &[usize]) {
+        let rows = self
+            .list_thread
+            .as_ref()
+            .map(|thread| self.state.timeline_rows(thread))
+            .unwrap_or_default();
+        let old = std::mem::replace(&mut self.rows, rows);
+        let new = &self.rows;
+        let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+        let room = old.len().min(new.len()) - prefix;
+        let suffix = old
+            .iter()
+            .rev()
+            .zip(new.iter().rev())
+            .take(room)
+            .take_while(|(a, b)| a == b)
+            .count();
+        if prefix + suffix != old.len() || old.len() != new.len() {
+            self.transcript
+                .splice(prefix..old.len() - suffix, new.len() - prefix - suffix);
+        }
+        for (ix, row) in self.rows.iter().enumerate() {
+            if row.item_indices().iter().any(|item| updated.contains(item)) {
+                self.transcript.remeasure_items(ix..ix + 1);
+            }
+        }
+    }
+
+    /// The row showing transcript item `item`, opening the folded turn it is hidden in.
+    fn reveal_item(&mut self, item: usize) -> Option<usize> {
+        let find = |rows: &[crate::model::timeline::TimelineRow]| {
+            rows.iter()
+                .position(|row| row.item_indices().contains(&item))
+        };
+        if let Some(ix) = find(&self.rows) {
+            return Some(ix);
+        }
+        let thread = self.list_thread.clone()?;
+        let folds: Vec<String> = self
+            .rows
+            .iter()
+            .filter_map(|row| match row {
+                crate::model::timeline::TimelineRow::TurnFold {
+                    key,
+                    expanded: false,
+                    ..
+                } => Some(key.clone()),
+                _ => None,
+            })
+            .collect();
+        for key in folds {
+            self.state.toggle_turn_expanded(&thread, &key);
+            if find(&self.state.timeline_rows(&thread)).is_some() {
+                self.refresh_rows(&[]);
+                return find(&self.rows);
+            }
+            self.state.toggle_turn_expanded(&thread, &key);
+        }
+        None
     }
 
     /// Tells the backend which thread is shown, so it streams that one only.
@@ -549,25 +624,19 @@ impl Workspace {
     fn sync_transcript_list(&mut self) {
         self.list_thread = self.state.selected().cloned();
         self.jumped_to = None;
-        let count = self
+        self.rows = self
             .list_thread
             .as_ref()
-            .map_or(0, |id| self.state.transcript(id).items().len());
-        self.transcript.reset(count);
+            .map(|id| self.state.timeline_rows(id))
+            .unwrap_or_default();
+        self.transcript.reset(self.rows.len());
         self.transcript.set_follow_mode(FollowMode::Tail);
     }
 
     /// After an optimistic local edit (send, approval response): grow the
     /// list to the transcript and re-measure.
     fn after_local_transcript_edit(&mut self) {
-        let Some(thread) = &self.list_thread else {
-            return;
-        };
-        let len = self.state.transcript(thread).items().len();
-        let have = self.transcript.item_count();
-        if len > have {
-            self.transcript.splice(have..have, len - have);
-        }
+        self.refresh_rows(&[]);
         self.transcript.remeasure();
     }
 
