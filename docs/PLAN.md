@@ -84,11 +84,13 @@ Updated 2026-12-03. Done and merged (see the ticket rows above): the 2026-12-01 
 IMP1 (import from T3), DOG1 (dogfooding), BR1 (rebrand to Kiln), LNX1 (Linux window controls),
 ICON1 (app icon), MAC1 (`Kiln.app` and the login-shell environment). Kiln is now developed in Kiln.
 
-**Next, in this order** (bugs found while dogfooding):
+**Next, in this order** (found while dogfooding; ORC1 and ORC2 are done, see their ticket rows):
 
 | Id   | Item |
 | ---- | ---- |
 | UI15 | Dialogs let the mouse through: with Settings, Add environment etc. open, scrolling and hover reach the conversation behind. The backdrops (`manage::backdrop` and ~7 copies) need `.occlude()`; use one shared backdrop. |
+| UI16 | Tidy finished turns as T3 does: a completed turn shows only its final message under a "Worked for 23s ›" line that expands the turn's work; the running turn stays expanded. Group consecutive tool calls into one summary row ("Ran 1 command and read 1 thread") with readable lines (the command, `Read thread "…"`), never raw `mcp__t3-code__… {json}`. Delegated tasks get T3's inline task card (title, status, elapsed, opens the child). Port from T3's `MessagesTimeline`, `TimelineWorkEntryRow`, `session-logic.ts`. |
+| ORC3 | Delegate worktrees ignore `worktreeBranchPrefix`: ORC2's branch was `ticket-orc2-for-the-kiln`, T3 would make `t3/…`, so ours should be `kiln/…`. |
 | NET1 | Turning on remote connections restarts the server and interrupts every running turn. Rebind the listener without a restart, or at least warn "N agents are running and will be interrupted" first. |
 
 **To verify by hand:**
