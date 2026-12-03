@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use kiln_domain::{
     Caps, Plan, ProviderInput, Rejection, SequentialIds, TurnOutcome, WorkState, apply,
-    child_settled, decide, empty_projection, ingest, wake_settled, work_state,
+    child_settled, decide, empty_projection, ingest, subagent_follow_up, wake_settled, work_state,
 };
 use kiln_protocol::ids::{self, CommandId, NodeId, ThreadId};
 use kiln_protocol::orchestration::{
@@ -823,4 +823,367 @@ fn an_ordinary_run_ending_settles_nothing() {
     let mut world = World::with_running_parent();
     world.ingest_parent_done();
     assert!(world.wake_settled(1).events.is_empty());
+}
+
+// --- slice 6: follow-ups to a finished child (ORC2) --------------------------------------------
+
+impl World {
+    /// Decides a `message.dispatch` on the child, then the follow-up step the server runs in the
+    /// same commit (`recordSubagentFollowup`).
+    fn send_to_child(&mut self, command: Value) -> Plan {
+        let command: Command = serde_json::from_value(command).expect("command decodes");
+        self.clock_ms += 1000;
+        let now = self.now();
+        let mut plan = decide(
+            &command,
+            Some(&self.threads[&child_id()]),
+            &self.caps,
+            now,
+            &mut self.ids,
+        )
+        .expect("child dispatch");
+        let follow_up = subagent_follow_up(
+            &command,
+            &plan,
+            &self.threads[&child_id()],
+            &self.threads[&ThreadId::from(PARENT)],
+            &self.caps,
+            now,
+            &mut self.ids,
+        )
+        .expect("follow-up");
+        plan.events.extend(follow_up.events);
+        plan.effects.extend(follow_up.effects);
+        self.commit(&plan);
+        plan
+    }
+}
+
+fn child_turn_started(world: &mut World, ordinal: u64) {
+    let child = child_id();
+    let driver = world.caps.driver.clone();
+    world.ingest_child(ProviderInput::TurnStarted(kiln_domain::TurnStarted {
+        run_id: ids::run(&child, ordinal),
+        provider_turn_id: ids::provider_turn(&driver, &format!("child-turn-{ordinal}")),
+        native_turn_ref: None,
+        native_thread_ref: None,
+        provider_session: None,
+    }));
+}
+
+fn child_turn_says(world: &mut World, ordinal: u64, text: &str) {
+    let child = child_id();
+    let driver = world.caps.driver.clone();
+    let run = ids::run(&child, ordinal);
+    let native = format!("child-answer-{ordinal}");
+    let item = serde_json::from_value(json!({
+        "id": ids::turn_item_from_provider_item(&driver, &native),
+        "threadId": child, "runId": run, "nodeId": ids::root_node(&run),
+        "providerThreadId": null,
+        "providerTurnId": ids::provider_turn(&driver, &format!("child-turn-{ordinal}")),
+        "nativeItemRef": null, "parentItemId": null, "ordinal": 0, "status": "completed",
+        "title": null, "startedAt": "2026-11-27T21:42:06.000Z", "completedAt": null,
+        "updatedAt": "2026-11-27T21:42:06.000Z",
+        "type": "assistant_message",
+        "messageId": ids::message_from_provider_item(&driver, &native),
+        "text": text, "streaming": false,
+    }))
+    .unwrap();
+    world.ingest_child(ProviderInput::ItemUpdated {
+        run_id: run,
+        item,
+        message: None,
+    });
+}
+
+fn child_turn_ends(world: &mut World, ordinal: u64, outcome: TurnOutcome) {
+    let run_id = ids::run(&child_id(), ordinal);
+    world.ingest_child(ProviderInput::TurnCompleted { run_id, outcome });
+}
+
+const FOLLOW_UP_COMMAND: &str = "c-follow-up";
+
+fn follow_up_id() -> NodeId {
+    ids::delegated_task_node(&CommandId::from(FOLLOW_UP_COMMAND))
+}
+
+/// `t3_thread_send` from the parent to the child.
+fn parent_sends(command_id: &str, text: &str, mode: &str) -> Value {
+    json!({
+        "type": "message.dispatch", "createdBy": "agent", "creationSource": "mcp",
+        "commandId": command_id, "threadId": child_id(),
+        "messageId": format!("message:{command_id}"), "text": text, "attachments": [],
+        "senderThreadId": PARENT, "dispatchMode": {"type": mode},
+    })
+}
+
+/// The bug: the child's run was interrupted (a server restart) and its task reported so.
+fn interrupted_child() -> World {
+    let mut world = World::with_running_parent();
+    world.dispatch(delegate_command(Some("always"))).unwrap();
+    child_started(&mut world);
+    child_finishes(&mut world, TurnOutcome::Interrupted);
+    world.settle_child().unwrap();
+    assert_eq!(world.parent().subagents[0].status, ItemStatus::Interrupted);
+    world
+}
+
+fn child_run(world: &World, ordinal: u64) -> &kiln_protocol::orchestration::Run {
+    world
+        .child()
+        .runs
+        .iter()
+        .find(|run| run.ordinal == ordinal)
+        .expect("child run")
+}
+
+fn subagent<'a>(world: &'a World, id: &NodeId) -> &'a kiln_protocol::orchestration::Subagent {
+    world
+        .parent()
+        .subagents
+        .iter()
+        .find(|task| &task.id == id)
+        .expect("task")
+}
+
+#[test]
+fn a_send_to_a_finished_child_creates_a_follow_up_task_on_the_parent() {
+    let mut world = interrupted_child();
+
+    world.send_to_child(parent_sends(
+        FOLLOW_UP_COMMAND,
+        "carry on",
+        "start_immediately",
+    ));
+
+    // The child's new run belongs to a new task.
+    let run = child_run(&world, 2);
+    assert_eq!(run.delegated_task_id.as_ref(), Some(&follow_up_id()));
+    // The parent records it on its live run, as `delegate_task` would, and always wakes for it.
+    let task = subagent(&world, &follow_up_id());
+    assert_eq!(task.run_id.as_ref(), Some(&parent_run()));
+    assert_eq!(task.parent_node_id, ids::root_node(&parent_run()));
+    assert_eq!(task.child_thread_id.as_ref(), Some(&child_id()));
+    assert_eq!(task.prompt, "carry on");
+    assert_eq!(task.title.as_deref(), Some("Bug hunt"));
+    assert_eq!(task.completion_wake, Some(CompletionWake::Always));
+    assert_eq!(
+        task.completion_delivery.as_ref().unwrap().state,
+        CompletionDeliveryState::Pending
+    );
+    assert_eq!(task.status, ItemStatus::Running);
+    assert!(task.result.is_none());
+    let parent = world.parent();
+    assert!(parent.nodes.iter().any(|node| node.id == follow_up_id()
+        && node.kind == kiln_protocol::orchestration::NodeKind::Subagent));
+    assert!(
+        parent
+            .turn_items
+            .iter()
+            .filter_map(|item| item.known())
+            .any(|item| {
+                matches!(&item.body, TurnItemBody::Subagent(s) if s.subagent_id == follow_up_id())
+            })
+    );
+    // The original task keeps its result.
+    assert_eq!(subagent(&world, &task_id()).status, ItemStatus::Interrupted);
+
+    // The task reports the follow-up's run, not the child's first one.
+    let snapshot =
+        kiln_domain::task_snapshot(world.parent(), world.child(), &follow_up_id()).unwrap();
+    assert_eq!(snapshot.child_run_id.as_ref(), Some(&run.id));
+    assert_eq!(snapshot.work_state, WorkState::Working);
+}
+
+#[test]
+fn a_finished_follow_up_records_its_result_and_wakes_the_parent() {
+    let mut world = interrupted_child();
+    world.send_to_child(parent_sends(
+        FOLLOW_UP_COMMAND,
+        "carry on",
+        "start_immediately",
+    ));
+    child_turn_started(&mut world, 2);
+    child_turn_says(&mut world, 2, "fixed it");
+    child_turn_ends(&mut world, 2, TurnOutcome::Completed);
+
+    world.settle_child().unwrap();
+
+    let task = subagent(&world, &follow_up_id());
+    assert_eq!(task.status, ItemStatus::Completed);
+    assert_eq!(task.result.as_deref(), Some("fixed it"));
+    // The wake carries it: the first result's wake is still queued, so it joins that one.
+    let wake = wake_run(&world);
+    assert_eq!(wake.status, RunStatus::Queued);
+    let message = world
+        .parent()
+        .messages
+        .iter()
+        .find(|m| m.id == wake.user_message_id)
+        .unwrap();
+    assert!(
+        message
+            .delegated_completion
+            .as_ref()
+            .unwrap()
+            .task_ids
+            .contains(&follow_up_id())
+    );
+    assert!(message.text.contains("fixed it"), "{}", message.text);
+    let snapshot =
+        kiln_domain::task_snapshot(world.parent(), world.child(), &follow_up_id()).unwrap();
+    assert_eq!(snapshot.work_state, WorkState::ResultAvailable);
+    assert_eq!(snapshot.summary.as_deref(), Some("fixed it"));
+    // Settling again changes nothing.
+    assert!(world.settle_child().unwrap().events.is_empty());
+}
+
+#[test]
+fn a_follow_up_after_the_wake_was_delivered_wakes_the_parent_again() {
+    let mut world = interrupted_child();
+    // The first wake runs and completes; the parent's spawning run is over.
+    world.wake_starts();
+    world.ingest_parent(support::turn_ended(2, TurnOutcome::Completed));
+    world.ingest_parent(support::capture_landed(2));
+    world.wake_settled(2);
+    // A later parent turn (3) sends the follow-up.
+    let now = world.now();
+    let plan = decide(
+        &serde_json::from_value(dispatch_message(
+            "m3",
+            "resume it",
+            json!({"type": "start_immediately"}),
+        ))
+        .unwrap(),
+        world.threads.get(&ThreadId::from(PARENT)),
+        &world.caps,
+        now,
+        &mut world.ids,
+    )
+    .unwrap();
+    world.commit(&plan);
+    world.ingest_parent(support::turn_started(3));
+
+    world.send_to_child(parent_sends(
+        FOLLOW_UP_COMMAND,
+        "carry on",
+        "start_immediately",
+    ));
+    let owner = ids::run(&ThreadId::from(PARENT), 3);
+    assert_eq!(
+        subagent(&world, &follow_up_id()).run_id.as_ref(),
+        Some(&owner)
+    );
+    child_turn_started(&mut world, 2);
+    child_turn_says(&mut world, 2, "fixed it");
+    child_turn_ends(&mut world, 2, TurnOutcome::Completed);
+    world.ingest_parent(support::turn_ended(3, TurnOutcome::Completed));
+
+    world.settle_child().unwrap();
+
+    let wake = world
+        .parent()
+        .runs
+        .iter()
+        .find(|run| run.ordinal == 4)
+        .expect("a wake for the follow-up");
+    let message = world
+        .parent()
+        .messages
+        .iter()
+        .find(|m| m.id == wake.user_message_id)
+        .unwrap();
+    assert_eq!(
+        message.delegated_completion.as_ref().unwrap().task_ids,
+        vec![follow_up_id()]
+    );
+}
+
+#[test]
+fn a_wake_into_the_child_adopts_its_open_follow_up() {
+    let mut world = interrupted_child();
+    world.send_to_child(parent_sends(
+        FOLLOW_UP_COMMAND,
+        "carry on",
+        "start_immediately",
+    ));
+    child_turn_started(&mut world, 2);
+
+    // A provider notification queues a run behind the follow-up's.
+    world.send_to_child(json!({
+        "type": "message.dispatch", "createdBy": "agent", "creationSource": "server",
+        "commandId": "c-notify", "threadId": child_id(), "messageId": "message:notify",
+        "text": "background job done", "attachments": [],
+        "notification": {"source": {"kind": "background_task"}, "outcome": "completed",
+                         "summary": "background job done"},
+        "dispatchMode": {"type": "queue_after_active"},
+    }));
+
+    assert_eq!(
+        child_run(&world, 3).delegated_task_id.as_ref(),
+        Some(&follow_up_id())
+    );
+    assert_eq!(world.parent().subagents.len(), 2, "no new task");
+}
+
+#[test]
+fn a_run_the_child_queues_for_itself_continues_its_task() {
+    let mut world = interrupted_child();
+    world.send_to_child(parent_sends(
+        FOLLOW_UP_COMMAND,
+        "carry on",
+        "start_immediately",
+    ));
+    child_turn_started(&mut world, 2);
+
+    let plan = world.send_to_child(json!({
+        "type": "message.dispatch", "createdBy": "agent", "creationSource": "mcp",
+        "commandId": "c-self", "threadId": child_id(), "messageId": "message:self",
+        "text": "next step", "attachments": [], "senderThreadId": child_id(),
+        "dispatchMode": {"type": "queue_after_active"},
+    }));
+
+    assert_eq!(
+        child_run(&world, 3).delegated_task_id.as_ref(),
+        Some(&follow_up_id())
+    );
+    assert!(
+        plan.events
+            .iter()
+            .all(|event| event.thread_id == child_id())
+    );
+    assert_eq!(world.parent().subagents.len(), 2);
+}
+
+#[test]
+fn a_send_while_the_original_task_is_open_makes_no_follow_up() {
+    let mut world = World::with_running_parent();
+    world.dispatch(delegate_command(Some("always"))).unwrap();
+    child_started(&mut world);
+
+    let plan = world.send_to_child(parent_sends("c-more", "also this", "queue_after_active"));
+
+    assert!(
+        plan.events
+            .iter()
+            .all(|event| event.thread_id == child_id())
+    );
+    assert_eq!(child_run(&world, 2).delegated_task_id, None);
+    assert_eq!(world.parent().subagents.len(), 1);
+}
+
+#[test]
+fn a_send_from_another_thread_makes_no_follow_up() {
+    let mut world = interrupted_child();
+    let mut command = parent_sends("c-other", "hi", "start_immediately");
+    command["senderThreadId"] = json!("thread-other");
+
+    let plan = world.send_to_child(command);
+
+    assert!(
+        plan.events
+            .iter()
+            .all(|event| event.thread_id == child_id())
+    );
+    assert_eq!(child_run(&world, 2).delegated_task_id, None);
 }
