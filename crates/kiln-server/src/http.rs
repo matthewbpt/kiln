@@ -174,7 +174,7 @@ async fn environment_descriptor(State(state): State<AppState>) -> Response {
 }
 
 async fn auth_session(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let auth = state.server.auth.clone();
+    let auth = state.server.auth.read().unwrap().clone();
     let body = match authenticate(&state, &headers) {
         Ok(session) => {
             let scopes = scope_response(&session.scopes);

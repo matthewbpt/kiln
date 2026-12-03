@@ -3,12 +3,12 @@
 //! used as it is.
 //!
 //! Like T3's desktop app it listens on loopback only until network access is switched on (saved in
-//! `desktop-settings.json`); switching restarts the server on the same port.
+//! `desktop-settings.json`); switching moves the listener on the same port without restarting
+//! anything else.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::Context as _;
 use kiln_server::{App, RunningServer, ServerOptions, environment, runtime_state};
@@ -37,8 +37,8 @@ pub struct HostStatus {
     /// Why the server is not where it was expected, or not running.
     pub notice: Option<String>,
     pub endpoints: Vec<Endpoint>,
-    /// A restart (switching network access) is under way.
-    pub restarting: bool,
+    /// Network access is being switched.
+    pub switching: bool,
 }
 
 impl HostStatus {
@@ -61,7 +61,7 @@ pub struct HostOptions {
 pub struct ServerControl {
     home: PathBuf,
     status: watch::Sender<HostStatus>,
-    /// Serializes restarts and holds the in-process server.
+    /// Serializes switches and holds the in-process server.
     running: tokio::sync::Mutex<Option<RunningServer>>,
     tailscale: std::sync::Mutex<Vec<std::net::Ipv4Addr>>,
 }
@@ -97,7 +97,7 @@ impl ServerControl {
                              by how that server was started (`--host`)."
                         )),
                         endpoints: Vec::new(),
-                        restarting: false,
+                        switching: false,
                     };
                     return Ok(Self::finish(options.home, status, None, tailscale));
                 }
@@ -118,7 +118,7 @@ impl ServerControl {
             exposure,
             notice,
             endpoints: Vec::new(),
-            restarting: false,
+            switching: false,
         };
         let mut server = None;
         match start_embedded(&options.home, exposure, port).await {
@@ -174,7 +174,7 @@ impl ServerControl {
         self.status.borrow().clone()
     }
 
-    /// Changes when the status does (a restart, new addresses).
+    /// Changes when the status does (network access switched, new addresses).
     pub fn watch(&self) -> watch::Receiver<HostStatus> {
         self.status.subscribe()
     }
@@ -202,68 +202,42 @@ impl ServerControl {
         });
     }
 
-    /// Saves the choice and restarts the in-process server on the same port, listening on loopback
-    /// only or on every interface. Running turns end with the restart. Refused when another
-    /// process runs the server.
+    /// Saves the choice and moves the in-process server's listener to loopback only or every
+    /// interface, on the same port. Nothing else restarts: running turns, provider sessions and
+    /// connected clients carry on. Refused when another process runs the server.
     pub async fn set_remote_access(&self, enabled: bool) -> Result<(), String> {
         let exposure = Exposure::from_remote_access(enabled);
-        let mut running = self.running.lock().await;
+        let running = self.running.lock().await;
         let before = self.status();
-        if before.hosting != Hosting::Embedded {
-            return Err(match before.hosting {
-                Hosting::Attached => {
+        let server = match (&before.hosting, running.as_ref()) {
+            (Hosting::Embedded, Some(server)) => server,
+            (Hosting::Attached, _) => {
+                return Err(
                     "This server is run by kiln-server, not by the app: restart it with `--host 0.0.0.0` \
                      (or `--host 127.0.0.1`) to change who can connect."
-                        .to_owned()
-                }
-                _ => "The server is not running.".to_owned(),
-            });
-        }
+                        .to_owned(),
+                );
+            }
+            _ => return Err("The server is not running.".to_owned()),
+        };
         if before.exposure == exposure {
             return Ok(());
         }
-        DesktopSettings {
-            server_exposure_mode: exposure,
-        }
-        .save(&self.home)
-        .map_err(|error| format!("Could not save the setting: {error}"))?;
-        self.status.send_modify(|status| status.restarting = true);
-        if let Some(server) = running.take() {
-            server.shutdown().await;
-        }
-        let started = start_with_retries(&self.home, exposure, before.port).await;
-        let (restored, result) = match started {
-            Ok(server) => (Some(server), Ok(())),
-            Err(error) => {
-                // Back to what worked.
-                let _ = DesktopSettings {
-                    server_exposure_mode: before.exposure,
-                }
-                .save(&self.home);
-                let message = format!("Could not restart the server: {error:#}");
-                (
-                    start_with_retries(&self.home, before.exposure, before.port)
-                        .await
-                        .ok(),
-                    Err(message),
-                )
+        self.status.send_modify(|status| status.switching = true);
+        let result = match server.rebind(exposure.bind_host()).await {
+            Ok(_) => DesktopSettings {
+                server_exposure_mode: exposure,
             }
+            .save(&self.home)
+            .map_err(|error| format!("Could not save the setting: {error}")),
+            Err(error) => Err(format!("Could not change who can connect: {error:#}")),
         };
+        // The listener moved even if saving failed; show what the server does now.
+        let applied = Exposure::from_remote_access(!server.local_addr().ip().is_loopback());
         let tailscale = self.tailscale.lock().unwrap().clone();
-        let applied = if result.is_ok() {
-            exposure
-        } else {
-            before.exposure
-        };
-        let stopped = restored.is_none();
-        *running = restored;
         self.status.send_modify(|status| {
-            status.restarting = false;
+            status.switching = false;
             status.exposure = applied;
-            if stopped {
-                status.hosting = Hosting::Stopped;
-                status.notice = Some("The server stopped and could not be restarted.".into());
-            }
             status.endpoints = network::endpoints(
                 status.port,
                 status.exposure,
@@ -316,22 +290,4 @@ async fn start_embedded(
     let app = App::open(options)?;
     let registry = app.default_registry();
     app.serve(registry).await
-}
-
-/// The port of a server that just stopped may take a moment to be free again.
-async fn start_with_retries(
-    home: &std::path::Path,
-    exposure: Exposure,
-    port: u16,
-) -> anyhow::Result<RunningServer> {
-    let mut attempt = 0;
-    loop {
-        match start_embedded(home, exposure, port).await {
-            Err(error) if attempt < 20 && is_address_in_use(&error) => {
-                attempt += 1;
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-            other => return other,
-        }
-    }
 }
