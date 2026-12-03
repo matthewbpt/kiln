@@ -36,6 +36,8 @@ struct DemoInner {
     git_stage: HashMap<ThreadId, u8>,
     /// The pretend scheduled tasks of the local environment.
     scheduled: Vec<crate::model::ScheduledTask>,
+    /// The pretend server's `linkedEnvironmentsEnabled` (Settings → Labs).
+    linked_environments: bool,
 }
 
 /// The tasks a demo machine starts with: one of each kind of trigger and each way a run ends.
@@ -496,12 +498,18 @@ impl Backend for DemoBackend {
             inner.scheduled = demo_scheduled_tasks(Utc::now());
         }
         let _ = tx.try_send(inner.scheduled_update());
+        let _ = tx.try_send(Update::LinkedEnvironmentsSetting(inner.linked_environments));
         inner.subscribers.push(tx);
         rx
     }
 
     fn execute(&self, command: Command) {
         match command {
+            Command::SetLinkedEnvironments { enabled } => {
+                let mut inner = self.inner.lock().unwrap();
+                inner.linked_environments = enabled;
+                inner.broadcast(Update::LinkedEnvironmentsSetting(enabled));
+            }
             Command::SaveScheduledTask { input, .. } => {
                 let result = self.inner.lock().unwrap().save_scheduled(&input);
                 self.inner

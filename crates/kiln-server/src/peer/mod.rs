@@ -77,8 +77,7 @@ pub struct PeerSupport {
 }
 
 impl PeerSupport {
-    pub(crate) fn new(state: Arc<ServerState>, enabled: bool) -> anyhow::Result<PeerSupport> {
-        let enabled = LinksFlag::new(enabled);
+    pub(crate) fn new(state: Arc<ServerState>, enabled: LinksFlag) -> anyhow::Result<PeerSupport> {
         let store = LinkStore::open(&state.home).map_err(|e| anyhow::anyhow!(e.message))?;
         let links = Arc::new(PeerLinks::new(
             store,
@@ -125,8 +124,9 @@ impl PeerSupport {
         &self.links
     }
 
-    /// Turns Linked environments on or off. Upstream ships it off; `ServerOptions::linked_environments`
-    /// turns it on from the start here, since this server has no settings screen for it yet.
+    /// Turns Linked environments on or off for this run (`server.updateSettings` also saves it).
+    /// Upstream ships it off; `ServerOptions::linked_environments` turns it on from the start
+    /// here unless `<home>/settings.json` says otherwise.
     pub fn set_enabled(&self, on: bool) {
         self.enabled.set(on);
     }

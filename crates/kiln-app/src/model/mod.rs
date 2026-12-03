@@ -33,6 +33,7 @@ pub mod question;
 pub mod queue;
 pub mod scheduled;
 pub mod search;
+pub mod settings_nav;
 pub mod sidebar;
 pub mod snooze;
 mod tasks;
@@ -189,6 +190,9 @@ pub enum Update {
     LinksLoaded(Vec<LinkedEnvironment>),
     /// This computer's server as Settings shows it: addresses, paired devices.
     NetworkAccessChanged(Box<NetworkAccess>),
+    /// This computer's server's `linkedEnvironmentsEnabled` (Settings → Labs), as its config
+    /// reports it.
+    LinkedEnvironmentsSetting(bool),
     /// The answer to a [`Command::CreatePairingLink`].
     PairingLinkCreated(Result<CreatedPairing, String>),
     /// The outcome of a [`Command::LinkEnvironment`]: `None` on success.
@@ -661,6 +665,12 @@ pub enum Command {
     SetRemoteAccess {
         enabled: bool,
     },
+    /// Turn Linked environments on or off on this computer's server (`server.updateSettings`).
+    /// Its config confirms with [`Update::LinkedEnvironmentsSetting`]; a failure comes back as
+    /// [`Update::ActionFailed`] and the setting it still holds.
+    SetLinkedEnvironments {
+        enabled: bool,
+    },
     /// Make a one-time pairing link for `base_url` (one of the server's addresses); answered by
     /// [`Update::PairingLinkCreated`].
     CreatePairingLink {
@@ -837,6 +847,8 @@ pub struct AppState {
     /// The machines this computer's server is linked to, in the order it lists them.
     linked_environments: Vec<LinkedEnvironment>,
     network: Option<NetworkAccess>,
+    /// The local server's `linkedEnvironmentsEnabled`; `None` until it reports.
+    linked_environments_enabled: Option<bool>,
     scheduled: ScheduledTasks,
     created_pairing: Option<Result<CreatedPairing, String>>,
     /// Threads the user confirmed deleting, until the server reports them gone.
@@ -1141,6 +1153,7 @@ impl AppState {
             }
             Update::LinksLoaded(links) => self.linked_environments = links,
             Update::NetworkAccessChanged(network) => self.network = Some(*network),
+            Update::LinkedEnvironmentsSetting(on) => self.linked_environments_enabled = Some(on),
             Update::PairingLinkCreated(result) => self.created_pairing = Some(result),
             Update::LinkEnvironmentFinished { error } => {
                 out.link_environment = Some(error.map_or(Ok(()), Err));
@@ -1274,6 +1287,17 @@ impl AppState {
     }
 
     /// Forgets a link: gone from the list at once, and the command ends it on the server.
+    /// Settings → Labs → Linked environments: `None` until this computer's server reports.
+    pub fn linked_environments_enabled(&self) -> Option<bool> {
+        self.linked_environments_enabled
+    }
+
+    /// Flips the switch at once and asks the server to change the setting.
+    pub fn set_linked_environments(&mut self, enabled: bool) -> Command {
+        self.linked_environments_enabled = Some(enabled);
+        Command::SetLinkedEnvironments { enabled }
+    }
+
     pub fn unlink_environment(&mut self, linked_environment_id: &str) -> Command {
         self.linked_environments
             .retain(|link| link.environment_id != linked_environment_id);

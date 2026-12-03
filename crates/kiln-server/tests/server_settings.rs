@@ -1,0 +1,128 @@
+//! `server.updateSettings`: what T3's Settings → Labs switches call. The change reaches every
+//! connected client's server config live (`settingsUpdated` on `subscribeServerConfig`), so a T3
+//! client deciding whether this machine offers Linked environments
+//! (`config.settings.linkedEnvironmentsEnabled`) sees it without a restart.
+
+mod support;
+
+use serde_json::json;
+use support::{Harness, ws_schema_validator};
+
+#[tokio::test]
+async fn the_config_reports_whether_linked_environments_is_on() {
+    // On by default here (`ServerOptions::linked_environments`), and the config says so: T3
+    // clients read it to offer linking.
+    let harness = Harness::start().await;
+    let mut rpc = harness.rpc().await;
+    let config = rpc.ok("server.getConfig", json!({})).await;
+    assert_eq!(config["settings"]["linkedEnvironmentsEnabled"], true);
+    assert_eq!(config["environment"]["capabilities"]["peerLinks"], true);
+}
+
+#[tokio::test]
+async fn updating_a_setting_reaches_subscribers_live_and_is_kept() {
+    let harness = Harness::start().await;
+    let mut watcher = harness.rpc().await;
+    let stream = watcher.subscribe("subscribeServerConfig", json!({})).await;
+    let snapshot = watcher.next(stream).await;
+    assert_eq!(snapshot["type"], "snapshot");
+
+    let mut rpc = harness.rpc().await;
+    let off = rpc
+        .ok(
+            "server.updateSettings",
+            json!({"patch": {"linkedEnvironmentsEnabled": false}}),
+        )
+        .await;
+    // The answer is the whole settings, as T3's.
+    assert_eq!(off["linkedEnvironmentsEnabled"], false);
+    assert!(
+        ws_schema_validator("ServerSettings").is_valid(&off),
+        "{off}"
+    );
+    let event = watcher
+        .next_matching(stream, |item| item["type"] == "settingsUpdated")
+        .await;
+    assert_eq!(
+        event["payload"]["settings"]["linkedEnvironmentsEnabled"],
+        false
+    );
+    assert!(
+        ws_schema_validator("ServerConfigStreamEvent").is_valid(&event),
+        "{event}"
+    );
+
+    rpc.ok(
+        "server.updateSettings",
+        json!({"patch": {"linkedEnvironmentsEnabled": true}}),
+    )
+    .await;
+    let event = watcher
+        .next_matching(stream, |item| item["type"] == "settingsUpdated")
+        .await;
+    assert_eq!(
+        event["payload"]["settings"]["linkedEnvironmentsEnabled"],
+        true
+    );
+    // A fresh read agrees, and so does a new subscriber's snapshot.
+    let config = rpc.ok("server.getConfig", json!({})).await;
+    assert_eq!(config["settings"]["linkedEnvironmentsEnabled"], true);
+
+    // Turned off, it stays off across a restart (`<home>/settings.json`, as T3's userdata).
+    rpc.ok(
+        "server.updateSettings",
+        json!({"patch": {"linkedEnvironmentsEnabled": false}}),
+    )
+    .await;
+    let home = harness.stop().await;
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(home.path().join("settings.json")).unwrap())
+            .unwrap();
+    assert_eq!(saved["linkedEnvironmentsEnabled"], false);
+    let restarted = Harness::start_in(home).await;
+    let mut rpc = restarted.rpc().await;
+    let config = rpc.ok("server.getConfig", json!({})).await;
+    assert_eq!(config["settings"]["linkedEnvironmentsEnabled"], false);
+}
+
+#[tokio::test]
+async fn a_patch_keeps_the_other_settings_in_the_file() {
+    let harness = Harness::start().await;
+    std::fs::write(
+        harness.home.path().join("settings.json"),
+        r#"{"sidebarAutoSettleAfterDays": 3}"#,
+    )
+    .unwrap();
+    let mut rpc = harness.rpc().await;
+    let settings = rpc
+        .ok(
+            "server.updateSettings",
+            json!({"patch": {"linkedEnvironmentsEnabled": false}}),
+        )
+        .await;
+    assert_eq!(settings["sidebarAutoSettleAfterDays"], 3);
+    let saved: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(harness.home.path().join("settings.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        saved,
+        json!({"sidebarAutoSettleAfterDays": 3, "linkedEnvironmentsEnabled": false})
+    );
+}
+
+#[tokio::test]
+async fn a_patch_that_is_not_settings_fails_as_t3s_does() {
+    let harness = Harness::start().await;
+    let mut rpc = harness.rpc().await;
+    let error = rpc
+        .call(
+            "server.updateSettings",
+            json!({"patch": {"linkedEnvironmentsEnabled": "yes"}}),
+        )
+        .await
+        .unwrap_err();
+    let error = &error["cause"][0]["error"];
+    assert_eq!(error["_tag"], "ServerSettingsError", "{error}");
+    assert_eq!(error["operation"], "normalize");
+}

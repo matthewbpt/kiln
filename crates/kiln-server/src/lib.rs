@@ -43,6 +43,7 @@ mod secrets;
 pub mod server_settings;
 mod session;
 mod sessions;
+pub mod settings_store;
 pub mod settlement;
 pub mod terminal;
 mod thread_search;
@@ -136,6 +137,8 @@ pub(crate) struct ServerState {
     pub terminals: terminal::TerminalManager,
     pub connections: Arc<access::Connections>,
     pub attachments: attachments::AttachmentStore,
+    /// `ServerSettings` and `server.updateSettings`.
+    pub settings: settings_store::ServerSettings,
 }
 
 /// A server that has loaded its home directory but is not listening yet.
@@ -184,6 +187,7 @@ impl App {
             descriptor: environment::descriptor(&environment_id, &label, &options.version),
             providers: ProviderRegistry::new(&options.providers, &options.home),
         });
+        let links = peer::LinksFlag::new(options.linked_environments);
         let state = ServerState {
             descriptor: environment::descriptor(&environment_id, &label, &options.version),
             auth: std::sync::RwLock::new(environment::auth_descriptor(is_loopback_host(
@@ -201,11 +205,15 @@ impl App {
             terminals: terminal::TerminalManager::new(terminal::ManagerOptions::default()),
             connections: Arc::new(access::Connections::new()),
             attachments,
+            settings: settings_store::ServerSettings::open(
+                &options.home,
+                links.clone(),
+                options.linked_environments,
+            ),
         };
         let state = Arc::new(state);
         let peer = Arc::new(
-            peer::PeerSupport::new(state.clone(), options.linked_environments)
-                .context("setting up peer links")?,
+            peer::PeerSupport::new(state.clone(), links).context("setting up peer links")?,
         );
         let source: Arc<dyn pull_requests::SourceControl> = options
             .source_control

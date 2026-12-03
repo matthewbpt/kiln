@@ -1034,6 +1034,25 @@ fn the_outcome_of_linking_reaches_the_view() {
     );
 }
 
+#[test]
+fn the_linked_environments_switch_shows_the_local_servers_setting_and_changes_it() {
+    let mut state = AppState::default();
+    assert_eq!(
+        state.linked_environments_enabled(),
+        None,
+        "unknown until the server reports"
+    );
+    state.apply(Update::LinkedEnvironmentsSetting(false));
+    assert_eq!(state.linked_environments_enabled(), Some(false));
+    // The switch shows the change at once; the server's `settingsUpdated` confirms it.
+    let command = state.set_linked_environments(true);
+    assert_eq!(command, Command::SetLinkedEnvironments { enabled: true });
+    assert_eq!(state.linked_environments_enabled(), Some(true));
+    // A refusal sends back what the server holds.
+    state.apply(Update::LinkedEnvironmentsSetting(false));
+    assert_eq!(state.linked_environments_enabled(), Some(false));
+}
+
 // ---- add project ---------------------------------------------------------------------------
 
 /// A connected local environment with nothing in it: a fresh install.
