@@ -89,6 +89,7 @@ ICON1 (app icon), MAC1 (`Kiln.app` and the login-shell environment). Kiln is now
 
 | Id   | Item |
 | ---- | ---- |
+| ORC4 | Wire bug: a delegated-completion wake is stored as a visible user message holding the full "Delegated task … [completed]: <report>" text, so Kiln and T3 clients both show the whole report as a bubble. T3 stores a `notification` item (summary `Delegated task "X" finished`) and sends the full detail (`delegatedCompletionWakeDetail`) only to the provider as input. Match T3's items and summary text; check against a real T3 server. |
 | UI16 | Tidy finished turns as T3 does: a completed turn shows only its final message under a "Worked for 23s ›" line that expands the turn's work; the running turn stays expanded. Group consecutive tool calls into one summary row ("Ran 1 command and read 1 thread") with readable lines (the command, `Read thread "…"`), never raw `mcp__t3-code__… {json}`. Delegated tasks get T3's inline task card (title, status, elapsed, opens the child). Port from T3's `MessagesTimeline`, `TimelineWorkEntryRow`, `session-logic.ts`. |
 | ORC3 | Delegate worktrees ignore `worktreeBranchPrefix`: ORC2's branch was `ticket-orc2-for-the-kiln`, T3 would make `t3/…`, so ours should be `kiln/…`. |
 | NET1 | Turning on remote connections restarts the server and interrupts every running turn. Rebind the listener without a restart, or at least warn "N agents are running and will be interrupted" first. |
