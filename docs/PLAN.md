@@ -78,67 +78,45 @@ Status: `todo` / `wip` / `done` (merged to main).
 
 ## Backlog
 
-Parity gaps found 2026-12-01 by comparing T3's `apps/web/src/components` with ours.
+Updated 2026-12-03. Done and merged (see the ticket rows above): the 2026-12-01 parity gaps F1–F11,
+IMP1 (import from T3), DOG1 (dogfooding), BR1 (rebrand to Kiln), LNX1 (Linux window controls),
+ICON1 (app icon), MAC1 (`Kiln.app` and the login-shell environment). Kiln is now developed in Kiln.
 
-**Now** (each gets a ticket row above when started):
-
-| Id   | Item |
-| ---- | ---- |
-| F1   | Composer attachments: paste and drag images and files into a message (`t3_attachment_*`, image parts) — ticket F1, done |
-| F2   | Composer: `@` file mentions, `/` slash commands, queueing and steering while a run is going, editing a queued message — ticket F2, done |
-| F3   | Git actions in the thread header: commit, push, create a pull request; the worktree base-branch picker |
-| F4   | Checkpoints: a diff for each turn, and reverting to an earlier turn (done; Codex/ACP rewind and shared-worktree safety checks deferred, see `orchestration.md` §5.3a) |
-| F5   | Desktop notifications when a background thread finishes or needs approval or an answer |
-| F6   | Issue tracking: link GitHub issues to threads, with a chip and a hover card (`link_issue` etc.) — ticket F6, done |
-
-**Next:**
+**Next, in this order** (bugs found while dogfooding):
 
 | Id   | Item |
 | ---- | ---- |
-| F7   | Usage and limits display — ticket F7, done (Settings → Usage page deferred) |
-| F8   | Tasks tab: open tasks running on linked machines (relay read); native subagents that have no child thread — ticket F8, done |
-| F9   | Full-text thread search with highlighted matches — ticket F9, done |
-| F10  | Scheduled tasks UI — ticket F10, done (webhook triggers and the schedule MCP tools deferred, see `scheduled-tasks.md` §6) |
-| F11  | File viewer: images and clickable file paths in the transcript — ticket F11, done (see its row for what is deferred) |
+| ORC1 | `delegate_task` with `isolation:"worktree"` does not make a worktree: Kiln created the branch but checked it out in the project's root checkout, so the child edited the user's checkout. Match T3: a new `git worktree` under the worktrees dir, bound to the child thread (`worktreePath`), the parent's checkout untouched. |
+| ORC2 | A delegated task resumed with `t3_thread_send` after an interruption (the send returned `taskId: null`) never woke the parent when it finished. Check T3: a send to an interrupted/finished child should start a fresh task (returning its `taskId`) whose completion wakes the parent. |
+| UI15 | Dialogs let the mouse through: with Settings, Add environment etc. open, scrolling and hover reach the conversation behind. The backdrops (`manage::backdrop` and ~7 copies) need `.occlude()`; use one shared backdrop. |
+| NET1 | Turning on remote connections restarts the server and interrupts every running turn. Rebind the listener without a restart, or at least warn "N agents are running and will be interrupted" first. |
 
-**Queued (agreed 2026-12-02, in this order):**
+**To verify by hand:**
 
-1. **IMP1:** import projects, threads and settings from a T3 installation, local or remote — ticket IMP1, done.
-2. **DOG1, dogfooding:** make Kiln good enough to develop Kiln in, replacing T3 for this project — ticket DOG1, done.
-   - Verify with real Claude, and fix what breaks:
-     - provider-started turns: delegated-task completions and background-task notifications arrive as new turns without user input;
-     - long sessions that the CLI compacts and continues. Show the compaction, as T3 does.
-   - Build:
-     - clickable `t3-thread://` links in the transcript, in T3's link format;
-     - `t3_background_wait`;
-     - `send_to_user`;
-     - `request_secret` (a private card);
-     - local images in chat markdown (`![](/abs/path.png)`).
-3. **BR1, rebrand to Kiln:**
-   - Rename:
-     - crates `t3-*` to `kiln-*`;
-     - binaries `t3r` / `t3r-server` to `kiln` / `kiln-server`;
-     - the window title and bundle id;
-     - `~/.t3r` to `~/.kiln`, migrated on first start;
-     - `T3R_HOME` to `KILN_HOME`, keeping the old variable as a fallback;
-     - the README: "inspired by T3 Code, wire-compatible with it".
-   - Keep every wire name T3 depends on: RPC, command and event names, `t3.json`, auth and pairing paths, MCP tool names.
-   - Make the worktree branch prefix a setting, defaulting to `kiln/`.
-   - The user renames the GitHub repo.
+- ICON1 on Linux: the dock and Alt-Tab icon (yoga's screen was locked); re-run `kiln --install-desktop-entry` from a lasting build.
+- ICON1/MAC1 on macOS: the Dock icon of `cargo install` builds and of `Kiln.app`.
+- LNX1: drag, maximise and resize with the client-side title bar.
 
-**Dogfooding gaps, nice to have:**
+**Dogfooding gaps, nice to have** (MCP tools T3 has and Kiln lacks; checked 2026-12-03):
 
-- Pull-request MCP tools: `pull_request_create` / `read` / `review` / `respond` / `merge` / `update`, `write_pull_request_guides`, `ci_logs`, `ci_rerun`. Watches that wake the agent are covered under Later.
-- Scheduled-task MCP tools (F10 left them out): `schedule_task`, `list_scheduled_tasks`, `run_scheduled_task_now`, `delete_scheduled_task`; webhook triggers.
-- Project MCP tools: `t3_project_create` / `clone` / `update` / `delete`.
+- Pull-request tools: `pull_request_create` / `read` / `review` / `respond` / `merge` / `update`, `write_pull_request_guides`, `ci_logs`, `ci_rerun`. Watches that wake the agent are under Later.
+- Scheduled-task tools (F10 left them out): `schedule_task`, `list_scheduled_tasks`, `run_scheduled_task_now`, `delete_scheduled_task`; webhook triggers.
+- Project tools: `t3_project_create` / `clone` / `update` / `delete`.
 - More thread and orchestration tools: `t3_thread_configure`, `t3_thread_transfer`, `t3_thread_send_attachments`, `t3_queue`, `t3_pending_request`, `t3_environment_preferences_update`, `t3_workflow_stop`, `t3_attachment_*`, `t3_theme_read` / `t3_theme_set`.
 - Visual tools: `html_preview` / `html_render` (charts in the thread), the browser `preview_*` tools, and `device_*`.
+
+**Deferred from finished tickets** (details in their rows):
+
+- F4: Codex/ACP rewind and shared-worktree safety checks (`orchestration.md` §5.3a).
+- F7: the Settings → Usage page.
+- F10: webhook triggers and the schedule MCP tools (`scheduled-tasks.md` §6).
+- MAC1: T3's cached shell environment and background re-probes, Nushell, the Linux D-Bus fallback; no notarisation.
+- ICON1: `gtk-update-icon-cache` / `update-desktop-database` are not run by the installer.
 
 **Later:**
 
 - Pull requests:
   - watches that wake the agent;
-  - CI and review MCP tools (`ci_logs`, `ci_rerun`, reviews);
   - a dialog to link a pull request by URL;
   - auto-settling threads whose pull request was found only from the branch;
   - providers other than GitHub.
@@ -153,3 +131,4 @@ Parity gaps found 2026-12-01 by comparing T3's `apps/web/src/components` with ou
 - Save drafts and the new-thread machine/workspace choice across restarts.
 - Peer links: `peerLinks.answerRequest` and the `environment_link` card.
 - Auth scope checks for `projects.mutate` scripts and logout.
+- A Linux package (AppImage/.deb) and a signed, notarised macOS release.
