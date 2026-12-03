@@ -350,3 +350,31 @@ async fn run_setup_script(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::generated_branch_name;
+
+    #[test]
+    fn a_generated_name_is_the_prefix_then_a_slug_of_the_message() {
+        // T3: `formatGeneratedBranchName(<slug of the first message>, {mode: "static", prefix})`.
+        assert_eq!(
+            generated_branch_name("kiln", "Ticket ORC2 for the Kiln repo: resumed delegate"),
+            "kiln/ticket-orc2-for-the-kiln"
+        );
+        assert_eq!(
+            generated_branch_name("team", "Fix the login bug"),
+            "team/fix-the-login-bug"
+        );
+    }
+
+    #[test]
+    fn a_generated_name_falls_back_to_update_and_stays_short() {
+        assert_eq!(generated_branch_name("kiln", "!!! ???"), "kiln/update");
+        let long = "a".repeat(200);
+        let name = generated_branch_name("kiln", &long);
+        assert!(name.starts_with("kiln/a"), "{name}");
+        // `sanitizeBranchFragment` keeps at most 64 characters after the prefix.
+        assert!(name.len() <= "kiln/".len() + 64, "{name}");
+    }
+}
