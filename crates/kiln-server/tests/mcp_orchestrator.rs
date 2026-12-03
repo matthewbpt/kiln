@@ -373,3 +373,150 @@ async fn background_wait_marks_the_threads_running_background_work_as_awaited() 
     })
     .await;
 }
+
+fn git_out(dir: &std::path::Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+/// Starts a parent thread in the project's root checkout, mid-run, with its MCP client.
+async fn delegating_parent(
+    fake: &FakeProvider,
+    harness: &Harness,
+    repo: &std::path::Path,
+) -> (support::Rpc, Mcp) {
+    let mut rpc = harness.rpc().await;
+    rpc.ok(
+        "projects.mutate",
+        json!({"type": "project.create", "commandId": "p", "projectId": "project-1",
+               "title": "Demo", "workspaceRoot": repo.display().to_string()}),
+    )
+    .await;
+    fake.script(|ctx| hold_at(ctx, "parent", "parent done"));
+    let launched = rpc
+        .ok(
+            "orchestration.launchThread",
+            json!({"commandId": "l", "projectId": "project-1", "title": "Parent",
+                   "modelSelection": {"instanceId": "claudeAgent", "model": "fake-model"},
+                   "runtimeMode": "full-access", "interactionMode": "default",
+                   "workspaceStrategy": {"type": "root"},
+                   "initialMessage": {"text": "parent task", "attachments": []}}),
+        )
+        .await;
+    let parent = launched["threadId"].as_str().unwrap().to_owned();
+    until(async || !fake.opened().is_empty() && !fake.turns().is_empty()).await;
+    let config = fake.opened()[0].mcp.clone().unwrap();
+    let mcp = Mcp::connect(&config.endpoint, &config.authorization_header).await;
+    until(async || {
+        rpc.ok(
+            "orchestration.getThreadProjection",
+            json!({"threadId": parent}),
+        )
+        .await["runs"][0]["status"]
+            == "running"
+    })
+    .await;
+    (rpc, mcp)
+}
+
+async fn child_finished(rpc: &mut support::Rpc, child: &str) -> Value {
+    until(async || {
+        rpc.ok(
+            "orchestration.getThreadProjection",
+            json!({"threadId": child}),
+        )
+        .await["runs"][0]["checkpointId"]
+            .is_string()
+    })
+    .await;
+    rpc.ok(
+        "orchestration.getThreadProjection",
+        json!({"threadId": child}),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_worktree_delegate_gets_its_own_worktree_and_never_touches_the_parents_checkout() {
+    let fake = FakeProvider::new();
+    let harness = Harness::start_fake(&fake).await;
+    let repo = init_repo();
+    let (mut rpc, mut mcp) = delegating_parent(&fake, &harness, repo.path()).await;
+    let head = git_out(repo.path(), &["rev-parse", "HEAD"]);
+
+    fake.script(|ctx| reply(ctx, "child result"));
+    let task = mcp
+        .tool(
+            "delegate_task",
+            json!({"task": "isolated work", "mode": "async", "isolation": "worktree"}),
+        )
+        .await
+        .expect("delegate");
+    let child = task["childThreadId"].as_str().unwrap().to_owned();
+    let projection = child_finished(&mut rpc, &child).await;
+
+    let worktree = projection["thread"]["worktreePath"]
+        .as_str()
+        .expect("the child is bound to a worktree")
+        .to_owned();
+    let branch = projection["thread"]["branch"].as_str().unwrap().to_owned();
+    assert_ne!(branch, "main");
+    let worktree_path = std::path::Path::new(&worktree);
+    assert_ne!(
+        worktree_path.canonicalize().unwrap(),
+        repo.path().canonicalize().unwrap()
+    );
+    assert_eq!(git_out(worktree_path, &["rev-parse", "HEAD"]), head);
+    assert_eq!(
+        git_out(worktree_path, &["branch", "--show-current"]),
+        branch
+    );
+    // The child's turn ran in the worktree.
+    let child_turn = fake.turns().into_iter().last().unwrap();
+    assert_eq!(child_turn.text, "isolated work");
+    assert_eq!(
+        child_turn.cwd.canonicalize().unwrap(),
+        worktree_path.canonicalize().unwrap()
+    );
+    // The parent's checkout is exactly as it was.
+    assert_eq!(git_out(repo.path(), &["branch", "--show-current"]), "main");
+    assert_eq!(git_out(repo.path(), &["rev-parse", "HEAD"]), head);
+    assert_eq!(git_out(repo.path(), &["status", "--porcelain"]), "");
+    let listed = git_out(repo.path(), &["worktree", "list", "--porcelain"]);
+    assert_eq!(listed.matches("worktree ").count(), 2, "{listed}");
+    fake.release("parent");
+}
+
+#[tokio::test]
+async fn a_shared_delegate_runs_in_the_parents_checkout() {
+    let fake = FakeProvider::new();
+    let harness = Harness::start_fake(&fake).await;
+    let repo = init_repo();
+    let (mut rpc, mut mcp) = delegating_parent(&fake, &harness, repo.path()).await;
+
+    fake.script(|ctx| reply(ctx, "child result"));
+    let task = mcp
+        .tool(
+            "delegate_task",
+            json!({"task": "shared work", "mode": "async", "isolation": "shared"}),
+        )
+        .await
+        .expect("delegate");
+    let child = task["childThreadId"].as_str().unwrap().to_owned();
+    let projection = child_finished(&mut rpc, &child).await;
+    assert!(projection["thread"]["worktreePath"].is_null());
+    let child_turn = fake.turns().into_iter().last().unwrap();
+    assert_eq!(child_turn.text, "shared work");
+    assert_eq!(
+        child_turn.cwd.canonicalize().unwrap(),
+        repo.path().canonicalize().unwrap()
+    );
+    let listed = git_out(repo.path(), &["worktree", "list", "--porcelain"]);
+    assert_eq!(listed.matches("worktree ").count(), 1, "{listed}");
+    fake.release("parent");
+}

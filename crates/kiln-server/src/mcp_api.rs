@@ -151,6 +151,62 @@ impl OrchestratorApi {
 }
 
 impl OrchestratorApi {
+    /// `isolation: "worktree"`: a new worktree starting from the parent checkout's `HEAD`
+    /// (`OrchestratorMcpService.delegateTask`). The base is the parent's branch while it still
+    /// points at that commit, else the commit; a checkout with no commit gets `HEAD`.
+    /// Uncommitted edits are not copied, and the parent's checkout is only read.
+    async fn delegate_worktree_strategy(
+        &self,
+        parent: &ThreadProjection,
+    ) -> Result<WorkspaceStrategy, McpFailure> {
+        let cwd = match &parent.thread.worktree_path {
+            Some(path) => path.clone(),
+            None => self
+                .orchestrator
+                .workspace_root_of(parent.thread.project_id.as_str())
+                .await
+                .map_err(failure)?,
+        };
+        let cwd = std::path::Path::new(&cwd);
+        let commit = kiln_git::repo::run_git(cwd, &["rev-parse", "--verify", "HEAD^{commit}"])
+            .await
+            .ok()
+            .filter(|out| out.code == Some(0))
+            .map(|out| out.stdout.trim().to_owned())
+            .filter(|sha| !sha.is_empty());
+        let base_ref = match commit {
+            None => "HEAD".to_owned(),
+            Some(sha) => {
+                let branch = parent.thread.branch.clone();
+                let branch = match branch {
+                    Some(branch) => Some(branch),
+                    None => kiln_git::repo::current_branch(cwd).await,
+                };
+                let mut base = sha.clone();
+                if let Some(branch) = branch {
+                    let tip = kiln_git::repo::run_git(
+                        cwd,
+                        &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
+                    )
+                    .await
+                    .ok()
+                    .filter(|out| out.code == Some(0))
+                    .map(|out| out.stdout.trim().to_owned());
+                    if tip.as_deref() == Some(sha.as_str()) {
+                        base = branch;
+                    }
+                }
+                base
+            }
+        };
+        Ok(WorkspaceStrategy::Worktree {
+            base_ref,
+            branch: None,
+            start_from_origin: Some(false),
+            repositories: None,
+        })
+    }
+
     /// A task as `delegate_task` and `task_status` report it.
     async fn read_task(
         &self,
@@ -1147,6 +1203,10 @@ impl T3Api for OrchestratorApi {
                     .unwrap_or_default()
             }
         });
+        let workspace_strategy = match request.isolation {
+            Isolation::Shared => None,
+            Isolation::Worktree => Some(self.delegate_worktree_strategy(&parent).await?),
+        };
         let command_id = match &request.client_request_id {
             Some(id) => format!("mcp:{}:delegate:{}", caller.request_namespace, id),
             None => format!("mcp:delegate:{}", uuid::Uuid::new_v4()),
@@ -1164,6 +1224,7 @@ impl T3Api for OrchestratorApi {
             "modelSelection": {"instanceId": instance, "model": model, "options": target.options},
             "runtimeMode": request.modes.runtime_mode,
             "interactionMode": request.modes.interaction_mode,
+            "workspaceStrategy": workspace_strategy,
             "completionWake": request.completion_wake,
         }))
         .map_err(failure)?;
