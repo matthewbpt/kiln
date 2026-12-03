@@ -615,6 +615,9 @@ impl Actor {
             "keep_alive" => {}
             "rate_limit_event" => {
                 let windows = usage::rate_limit_windows(&frame["rate_limit_info"]);
+                if let Some(turn) = self.turn.as_mut() {
+                    turn.on_rate_limit(&frame["rate_limit_info"]);
+                }
                 if !windows.is_empty() {
                     self.emit(vec![ProviderEvent::UsageLimitsUpdated { windows }]);
                 }

@@ -1,7 +1,7 @@
 //! One active Claude turn: maps CLI frames to provider events (providers.md §2.6) and holds
 //! the turn's pending approvals/questions. Pure: callers feed frames and get events back.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde_json::{Map, Value, json};
 
@@ -81,6 +81,12 @@ pub(crate) struct ActiveTurn {
     compaction: Option<String>,
     /// A turn Claude started on its own (a wake); its `task-notification` result ends it.
     wake: bool,
+    /// Usage-limit windows a `rate_limit_event` rejected during the turn, with their reset
+    /// (`rejectedRateLimitTypes`, `rateLimitResetTimes`).
+    rejected_limits: BTreeMap<String, Option<String>>,
+    /// The last root assistant message was the CLI's rate-limit notice: its window and reset,
+    /// when its `api_error_params` name them (`latestAssistantRateLimit`).
+    assistant_limit: Option<(Option<String>, Option<String>)>,
 }
 
 impl ActiveTurn {
@@ -109,6 +115,8 @@ impl ActiveTurn {
             token_usage: None,
             compaction: None,
             wake: false,
+            rejected_limits: BTreeMap::new(),
+            assistant_limit: None,
         };
         out.push(ProviderEvent::TurnUpdated {
             turn: turn.provider_turn(TurnStatus::Running),
@@ -230,10 +238,11 @@ impl ActiveTurn {
             // Subagent token streams are not surfaced; their snapshots are.
             "stream_event" if parent.is_none() => self.on_stream_event(&frame["event"], out),
             "assistant" => {
-                if parent.is_none()
-                    && let Some(uuid) = frame["uuid"].as_str()
-                {
-                    self.cursor = Some(uuid.to_owned());
+                if parent.is_none() {
+                    if let Some(uuid) = frame["uuid"].as_str() {
+                        self.cursor = Some(uuid.to_owned());
+                    }
+                    self.assistant_limit = assistant_rate_limit(frame);
                 }
                 self.on_assistant(&frame["message"], parent, out)
             }
@@ -556,6 +565,51 @@ impl ActiveTurn {
         }
     }
 
+    /// A `rate_limit_event` during the turn: a rejected window (with no overage to fall back on)
+    /// marks the turn limited; an allowed one clears it (`ClaudeAdapterV2.ts:11604-11645`).
+    pub fn on_rate_limit(&mut self, info: &Value) {
+        let kind = info["rateLimitType"]
+            .as_str()
+            .unwrap_or("unknown")
+            .to_owned();
+        let overage = overage_allowed(info);
+        if info["status"] == "rejected" && !overage {
+            self.rejected_limits
+                .insert(kind, reset_at_from_epoch(&info["resetsAt"]));
+        } else if matches!(info["status"].as_str(), Some("allowed" | "allowed_warning")) || overage
+        {
+            self.rejected_limits.remove(&kind);
+        }
+    }
+
+    /// `usageLimited` (`ClaudeAdapterV2.ts:13098-13107`): the turn saw rate-limit evidence and
+    /// its result is an API error that a limit explains.
+    fn usage_limited(&self, result: &Value) -> bool {
+        let api_status = result["api_error_status"].as_u64();
+        (!self.rejected_limits.is_empty() || self.assistant_limit.is_some())
+            && (result["subtype"] != "success" || api_status.is_none() || api_status == Some(429))
+            && matches!(
+                result["terminal_reason"].as_str(),
+                None | Some("api_error" | "blocking_limit")
+            )
+    }
+
+    /// When the limit lifts: the latest reset of every rejected window, unknown if any window's
+    /// reset is (`ClaudeAdapterV2.ts:13155-13172`).
+    fn limit_reset_at(&self) -> Option<String> {
+        let mut resets: Vec<&Option<String>> = self.rejected_limits.values().collect();
+        if let Some((Some(kind), reset)) = &self.assistant_limit
+            && !self.rejected_limits.contains_key(kind)
+        {
+            resets.push(reset);
+        }
+        if resets.is_empty() || resets.iter().any(|reset| reset.is_none()) {
+            return None;
+        }
+        // Same format throughout, so the latest sorts last.
+        resets.into_iter().flatten().max().cloned()
+    }
+
     fn on_result(&mut self, result: &Value, out: &mut Events) -> Option<TurnTerminal> {
         // A wake's result in a user turn (one replayed into it, or one Claude ran before the
         // queued prompt) is not that turn's end: the prompt's own result follows.
@@ -587,7 +641,12 @@ impl ActiveTurn {
             self.settle_open_items(ItemStatus::Interrupted, out);
             return None;
         }
-        let failure = failure_from_result(result);
+        let failure = failure_from_result(result, self.usage_limited(result)).map(|mut failure| {
+            if failure.class == FailureClass::UsageLimit {
+                failure.reset_at = self.limit_reset_at();
+            }
+            failure
+        });
         let status = if self.interrupted || aborted {
             TurnStatus::Interrupted
         } else if result["subtype"] == "success" {
@@ -618,6 +677,7 @@ impl ActiveTurn {
                 message: "Claude ended the turn with an error.".into(),
                 code: result["subtype"].as_str().map(String::from),
                 retryable: None,
+                reset_at: None,
             })
         });
         let usage = result.get("usage").cloned();
@@ -667,6 +727,7 @@ impl ActiveTurn {
             message,
             code: Some("process_exit".into()),
             retryable: Some(true),
+            reset_at: None,
         };
         self.finish(
             TurnStatus::Failed,
@@ -1213,10 +1274,52 @@ fn result_errors(result: &Value) -> Vec<&str> {
 
 const CONTEXT_WINDOW_FULL_ERROR: &str = "Claude stopped: the prompt exceeds the model's context window. Run /compact or start a new thread.";
 
+/// The failure message a limited turn gets when no API status explains it (`failureHint`).
+const USAGE_LIMIT_HINT: &str =
+    "Claude usage limit reached. Send the message again once the limit resets.";
+
+/// Overage lets the account keep going past a rejected window.
+fn overage_allowed(info: &Value) -> bool {
+    matches!(
+        info["overageStatus"].as_str(),
+        Some("allowed" | "allowed_warning")
+    ) || info["isUsingOverage"] == true
+        || info["overageInUse"] == true
+}
+
+/// `claudeUsageLimitResetAt`: epoch seconds as an ISO time.
+fn reset_at_from_epoch(value: &Value) -> Option<String> {
+    let millis = value.as_f64()? * 1000.0;
+    if !millis.is_finite() || millis <= 0.0 || millis >= 8.64e15 {
+        return None;
+    }
+    chrono::DateTime::from_timestamp_millis(millis as i64)
+        .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+}
+
+/// A root assistant message that is the CLI's rate-limit notice (`error: "rate_limit"`): its
+/// window and reset when `api_error_params` show a rejection without overage
+/// (`isClaudeBlockedAssistantRateLimit`, `ClaudeAdapterV2.ts:12080-12095`).
+fn assistant_rate_limit(frame: &Value) -> Option<(Option<String>, Option<String>)> {
+    if frame["error"] != "rate_limit" {
+        return None;
+    }
+    let info = &frame["api_error_params"]["rate_limit_info"];
+    if info["status"] != "rejected" || overage_allowed(info) {
+        return Some((None, None));
+    }
+    let kind = info["rateLimitType"]
+        .as_str()
+        .unwrap_or("unknown")
+        .to_owned();
+    Some((Some(kind), reset_at_from_epoch(&info["resetsAt"])))
+}
+
 /// `terminalResultError`: terminal reasons that fail a turn even under a `success` envelope.
-fn terminal_reason_error(reason: Option<&str>) -> Option<&'static str> {
+/// A usage-limit `hint` names what `api_error` and `blocking_limit` meant.
+fn terminal_reason_error(reason: Option<&str>, hint: Option<&'static str>) -> Option<&'static str> {
     Some(match reason? {
-        "api_error" => "Claude gave up after repeated API errors.",
+        "api_error" => hint.unwrap_or("Claude gave up after repeated API errors."),
         "malformed_tool_use_exhausted" => "Claude gave up after repeated malformed tool calls.",
         "budget_exhausted" => "Claude stopped: the turn's token budget was exhausted.",
         "structured_output_retry_exhausted" => {
@@ -1226,7 +1329,9 @@ fn terminal_reason_error(reason: Option<&str>) -> Option<&'static str> {
             "Claude could not resume a deferred tool call: the tool is no longer available."
         }
         "turn_setup_failed" => "Claude could not start the turn.",
-        "blocking_limit" | "prompt_too_long" => CONTEXT_WINDOW_FULL_ERROR,
+        // blocking_limit also means context exhaustion; only rate-limit evidence sets the hint.
+        "blocking_limit" => hint.unwrap_or(CONTEXT_WINDOW_FULL_ERROR),
+        "prompt_too_long" => CONTEXT_WINDOW_FULL_ERROR,
         "rapid_refill_breaker" => {
             "Claude stopped: the context refilled too quickly after compaction."
         }
@@ -1238,11 +1343,16 @@ fn terminal_reason_error(reason: Option<&str>) -> Option<&'static str> {
 
 /// The turn's failure, if the result reports one (`ClaudeAdapterV2.ts:5380-5452`, without
 /// gateway reset times). As in TS, a `success` result with `is_error` but neither an API
-/// status nor a failing terminal reason is not a failure.
-fn failure_from_result(result: &Value) -> Option<ProviderFailure> {
+/// status, a failing terminal reason nor usage-limit evidence (`usage_limited`) is not a failure.
+fn failure_from_result(result: &Value, usage_limited: bool) -> Option<ProviderFailure> {
+    // `failureHint`: what a limited turn's `api_error` / `blocking_limit` meant.
+    let hint = usage_limited.then_some(USAGE_LIMIT_HINT);
     let api_status = result["api_error_status"].as_u64();
     let terminal_reason = result["terminal_reason"].as_str();
-    let class = if api_status == Some(429) || result["api_error_type"] == "rate_limit_error" {
+    let class = if api_status == Some(429)
+        || usage_limited
+        || result["api_error_type"] == "rate_limit_error"
+    {
         FailureClass::UsageLimit
     } else {
         FailureClass::ProviderError
@@ -1253,6 +1363,7 @@ fn failure_from_result(result: &Value) -> Option<ProviderFailure> {
             message,
             code: Some(code),
             retryable,
+            reset_at: None,
         })
     };
     if result["subtype"] != "success" {
@@ -1261,7 +1372,7 @@ fn failure_from_result(result: &Value) -> Option<ProviderFailure> {
             .iter()
             .find(|e| !e.starts_with("[ede_diagnostic]"))
             .map(|e| e.to_string())
-            .or_else(|| terminal_reason_error(terminal_reason).map(String::from))
+            .or_else(|| terminal_reason_error(terminal_reason, hint).map(String::from))
             .unwrap_or_else(|| errors.join("\n"));
         let code = result["subtype"].as_str().unwrap_or("error").to_string();
         return failure(message, code, None);
@@ -1284,17 +1395,104 @@ fn failure_from_result(result: &Value) -> Option<ProviderFailure> {
         Some(401 | 403) if is_error => return failure(AUTH_FAILURE_MESSAGE.into(), code, None),
         _ => {}
     }
-    if let Some(message) = terminal_reason_error(terminal_reason) {
-        let message =
-            if terminal_reason == Some("api_error") && result_text.starts_with("API Error:") {
-                result_text.chars().take(500).collect()
-            } else {
-                message.to_string()
-            };
+    if let Some(message) = terminal_reason_error(terminal_reason, hint) {
+        let message = if hint.is_none()
+            && terminal_reason == Some("api_error")
+            && result_text.starts_with("API Error:")
+        {
+            result_text.chars().take(500).collect()
+        } else {
+            message.to_string()
+        };
         return failure(message, code, None);
     }
     if is_error && api_status.is_some() {
         return failure(result_text.to_string(), code, None);
     }
+    if let (true, Some(hint)) = (is_error, hint) {
+        return failure(hint.to_string(), code, None);
+    }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn turn() -> ActiveTurn {
+        ActiveTurn::start("turn-1", "native-1", None, None, None, &mut Vec::new())
+    }
+
+    fn limit_notice(reset: Option<i64>) -> Value {
+        json!({
+            "type": "assistant", "parent_tool_use_id": null, "uuid": "u-limit", "error": "rate_limit",
+            "message": {"id": "m-limit", "model": "<synthetic>", "role": "assistant",
+                        "content": [{"type": "text", "text": "You've hit your session limit"}]},
+            "api_error_params": {"rate_limit_info": {
+                "status": "rejected", "rateLimitType": "five_hour", "resetsAt": reset}},
+        })
+    }
+
+    fn blocking_limit_result() -> Value {
+        json!({"type": "result", "subtype": "success", "is_error": true,
+               "api_error_status": null, "terminal_reason": "blocking_limit",
+               "result": "You've hit your session limit · resets 11:10am (Australia/Sydney)"})
+    }
+
+    fn failure_of(turn: &mut ActiveTurn, result: &Value) -> ProviderFailure {
+        let terminal = turn.on_message(result, &mut Vec::new()).expect("terminal");
+        assert_eq!(terminal.status, TurnStatus::Failed);
+        terminal.failure.expect("failure")
+    }
+
+    /// Without an API status, only the rate-limit notice tells a usage limit from a full context.
+    #[test]
+    fn a_limit_notice_makes_a_blocking_limit_a_usage_limit_with_its_reset() {
+        let mut limited = turn();
+        limited.on_message(&limit_notice(Some(1_796_316_000)), &mut Vec::new());
+        let failure = failure_of(&mut limited, &blocking_limit_result());
+        assert_eq!(failure.class, FailureClass::UsageLimit);
+        assert_eq!(failure.message, USAGE_LIMIT_HINT);
+        assert_eq!(
+            failure.reset_at.as_deref(),
+            Some("2026-12-03T16:40:00.000Z")
+        );
+
+        let failure = failure_of(&mut turn(), &blocking_limit_result());
+        assert_eq!(failure.class, FailureClass::ProviderError);
+        assert_eq!(failure.message, CONTEXT_WINDOW_FULL_ERROR);
+    }
+
+    #[test]
+    fn the_reset_is_unknown_when_a_rejected_window_does_not_name_one() {
+        let mut limited = turn();
+        limited.on_rate_limit(&json!({"status": "rejected", "rateLimitType": "seven_day"}));
+        limited.on_message(&limit_notice(Some(1_796_316_000)), &mut Vec::new());
+        let failure = failure_of(&mut limited, &blocking_limit_result());
+        assert_eq!(failure.class, FailureClass::UsageLimit);
+        assert_eq!(failure.reset_at, None);
+    }
+
+    #[test]
+    fn an_allowed_window_or_overage_is_no_limit() {
+        let mut cleared = turn();
+        cleared.on_rate_limit(
+            &json!({"status": "rejected", "rateLimitType": "five_hour", "resetsAt": 1}),
+        );
+        cleared.on_rate_limit(&json!({"status": "allowed", "rateLimitType": "five_hour"}));
+        assert_eq!(
+            failure_of(&mut cleared, &blocking_limit_result()).class,
+            FailureClass::ProviderError
+        );
+
+        let mut overage = turn();
+        overage.on_rate_limit(&json!({"status": "rejected", "rateLimitType": "five_hour",
+                                      "overageStatus": "allowed"}));
+        assert_eq!(
+            failure_of(&mut overage, &blocking_limit_result()).class,
+            FailureClass::ProviderError
+        );
+    }
 }

@@ -15,10 +15,13 @@ use crate::{Caps, IdSource, Plan, Rejection};
 
 /// Call after committing events that ended a run of the parent thread.
 ///
-/// When that run was a delegated-completion wake and it completed, the tasks it carried become
-/// `delivered`. When it did not complete (an interrupted wake), they go back to `pending`. Either
-/// way the delivery is cleared, and results that arrived while the wake ran (still `pending`)
-/// are offered in a new wake. Any other run, and a wake already settled, yield an empty plan.
+/// When that run was a delegated-completion wake that completed or failed, the tasks it carried
+/// become `delivered`: the provider was given the message, and a failed wake (a usage limit) is
+/// not offered again, or it would start a run that fails the same way, again and again (T3's
+/// `finalizeDelegatedCompletionDelivery`). When it was interrupted or cancelled, they go back to
+/// `pending`. Either way the delivery is cleared, and results that arrived while the wake ran
+/// (still `pending`) are offered in a new wake. Any other run, and a wake already settled, yield
+/// an empty plan.
 pub fn wake_settled(
     parent: &ThreadProjection,
     run_id: &kiln_protocol::ids::RunId,
@@ -29,9 +32,9 @@ pub fn wake_settled(
     let Some(run) = parent.runs.iter().find(|run| &run.id == run_id) else {
         return Ok(Plan::default());
     };
-    let completed = match run.status {
-        RunStatus::Completed => true,
-        RunStatus::Failed | RunStatus::Cancelled | RunStatus::Interrupted => false,
+    let delivered = match run.status {
+        RunStatus::Completed | RunStatus::Failed => true,
+        RunStatus::Cancelled | RunStatus::Interrupted => false,
         _ => return Ok(Plan::default()),
     };
     let Some(reference) = parent
@@ -80,7 +83,7 @@ pub fn wake_settled(
         {
             continue;
         }
-        let (state, observed_by_run_id) = if completed {
+        let (state, observed_by_run_id) = if delivered {
             (CompletionDeliveryState::Delivered, Some(run.id.clone()))
         } else {
             (CompletionDeliveryState::Pending, None)

@@ -413,6 +413,9 @@ pub struct ProviderFailure {
     pub message: String,
     pub code: Option<String>,
     pub retryable: Option<bool>,
+    /// When a usage limit lifts (ISO 8601), if the provider said.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reset_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

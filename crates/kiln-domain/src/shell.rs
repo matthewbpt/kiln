@@ -239,6 +239,48 @@ fn latest_root_provider_failure<'a>(
         .map(|(_, failure)| failure)
 }
 
+/// `usageLimitHoldsQueue`: the latest run on this provider instance failed on its usage limit, so
+/// a queued run there would fail too and consume the message. It holds while that run is still
+/// the thread's latest; with `now` (automatic starts) also while its reported reset is in the
+/// future, even after a run on another provider. An unknown reset is then lifted.
+pub(crate) fn usage_limit_holds_queue(
+    projection: &ThreadProjection,
+    provider_instance_id: &kiln_protocol::ids::ProviderInstanceId,
+    now: Option<kiln_protocol::time::Timestamp>,
+) -> bool {
+    let session_error = projection
+        .provider_sessions
+        .iter()
+        .filter(|session| &session.provider_instance_id == provider_instance_id)
+        .max_by_key(|session| session.updated_at)
+        .and_then(|session| session.last_error.as_deref());
+    let runs: Vec<Run> = projection
+        .runs
+        .iter()
+        .filter(|run| &run.provider_instance_id == provider_instance_id)
+        .cloned()
+        .collect();
+    let Some(limited) = latest_executed_run(&runs).filter(|run| run.status == RunStatus::Failed)
+    else {
+        return false;
+    };
+    let failure = latest_root_provider_failure(projection, Some(limited));
+    let (_, class, _, _) = error_summary(failure, session_error);
+    if class != Some(ProviderFailureClass::UsageLimit) {
+        return false;
+    }
+    if latest_executed_run(&projection.runs).is_some_and(|run| run.id == limited.id) {
+        return true;
+    }
+    let Some(now) = now else {
+        return false;
+    };
+    failure
+        .and_then(|failure| failure.reset_at.clone().flatten())
+        .and_then(|reset| reset.parse::<kiln_protocol::time::Timestamp>().ok())
+        .is_some_and(|reset| reset > now)
+}
+
 /// `usageLimitRunPresentedAsLatest`: a usage-limited run stays the thread's face while the
 /// runs after it never started.
 fn usage_limit_run_presented_as_latest<'a>(

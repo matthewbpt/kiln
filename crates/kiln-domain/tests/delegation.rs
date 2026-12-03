@@ -818,6 +818,85 @@ fn an_interrupted_wake_offers_its_results_again() {
     assert_eq!(cohort.next_generation, 3);
 }
 
+fn usage_limit_failure() -> kiln_protocol::orchestration::ProviderFailure {
+    serde_json::from_value(json!({
+        "class": "usage_limit", "message": "Claude API rate limit reached. Try again later.",
+        "code": "api_error_429", "retryable": true, "resetAt": "2026-12-03T16:40:00.000Z"
+    }))
+    .unwrap()
+}
+
+fn wakes_carrying_the_task(world: &World) -> usize {
+    world
+        .parent()
+        .messages
+        .iter()
+        .filter(|message| {
+            message
+                .delegated_completion
+                .as_ref()
+                .is_some_and(|wake| wake.task_ids.contains(&task_id()))
+        })
+        .count()
+}
+
+/// ORC5: a wake that fails (a usage limit) still delivered its message, as T3's
+/// `finalizeDelegatedCompletionDelivery` reads it: only a cancelled wake is offered again.
+/// Offering it again started a run that failed on the same limit, in a loop.
+#[test]
+fn a_wake_that_fails_on_the_usage_limit_delivers_its_tasks_and_offers_no_new_wake() {
+    let mut world = finished_child("always", "answer");
+    world.settle_child().unwrap();
+    world.wake_starts();
+
+    world.ingest_parent(support::turn_ended(
+        2,
+        TurnOutcome::Failed(usage_limit_failure()),
+    ));
+    world.wake_settled(2);
+
+    assert_eq!(delivery_state(&world), CompletionDeliveryState::Delivered);
+    assert!(
+        !world.parent().runs.iter().any(|run| run.ordinal == 3),
+        "no second wake run: {:?}",
+        world
+            .parent()
+            .runs
+            .iter()
+            .map(|r| r.status)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        world.parent().runs[0]
+            .delegated_completion
+            .as_ref()
+            .unwrap()
+            .delivery
+            .is_none()
+    );
+    assert_eq!(wakes_carrying_the_task(&world), 1);
+}
+
+/// Settling is replayed after a restart; a result already delivered is never woken again.
+#[test]
+fn replaying_settlement_after_a_failed_wake_delivers_the_result_only_once() {
+    let mut world = finished_child("always", "answer");
+    world.settle_child().unwrap();
+    world.wake_starts();
+    world.ingest_parent(support::turn_ended(
+        2,
+        TurnOutcome::Failed(usage_limit_failure()),
+    ));
+    world.wake_settled(2);
+
+    for _ in 0..3 {
+        assert!(world.settle_child().unwrap().events.is_empty());
+        assert!(world.wake_settled(2).events.is_empty());
+    }
+    assert_eq!(wakes_carrying_the_task(&world), 1);
+    assert_eq!(world.parent().runs.len(), 2);
+}
+
 #[test]
 fn an_ordinary_run_ending_settles_nothing() {
     let mut world = World::with_running_parent();

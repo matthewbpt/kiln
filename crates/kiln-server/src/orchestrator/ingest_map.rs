@@ -817,6 +817,7 @@ mod tests {
                     message: "boom".into(),
                     code: None,
                     retryable: None,
+                    reset_at: None,
                 },
             },
         ]
