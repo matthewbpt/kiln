@@ -126,6 +126,7 @@ fn start_queued_run(ctx: &mut Ctx, queued: Run) {
     let item_ordinal = next_turn_item_ordinal(&ctx.projection, &starting);
     let item = user_turn_item(
         &message,
+        &ctx.projection.subagents,
         &starting,
         Some(bound_thread.id.clone()),
         InputIntent::QueuedTurn,

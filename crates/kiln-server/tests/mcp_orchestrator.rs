@@ -231,6 +231,37 @@ async fn a_delegated_task_runs_in_a_child_thread_and_wakes_the_parent_with_its_r
     assert!(wake.text.contains("child result"), "{}", wake.text);
     assert!(wake.text.contains("Delegated task"), "{}", wake.text);
 
+    // The parent's transcript shows the wake as a one-line notification, not the report.
+    let projection = rpc
+        .ok(
+            "orchestration.getThreadProjection",
+            json!({"threadId": parent}),
+        )
+        .await;
+    let wake_run = projection["runs"][1]["id"].clone();
+    let wake_items: Vec<&Value> = projection["turnItems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["runId"] == wake_run)
+        .collect();
+    let notice = wake_items
+        .iter()
+        .find(|item| item["type"] == "notification")
+        .expect("a notification item");
+    assert_eq!(notice["outcome"], "completed");
+    assert_eq!(notice["source"]["kind"], "delegated_task");
+    assert_eq!(notice["source"]["childThreadId"], child.as_str());
+    let summary = notice["summary"].as_str().unwrap();
+    assert!(
+        summary.starts_with("Delegated task \"") && summary.ends_with("\" finished"),
+        "{summary}"
+    );
+    assert!(
+        !wake_items.iter().any(|item| item["type"] == "user_message"),
+        "{wake_items:?}"
+    );
+
     // The task reads as completed, with the child's reply as its result.
     let status = mcp
         .tool("task_status", json!({"taskId": task["taskId"]}))

@@ -8,8 +8,8 @@ use kiln_protocol::ids::{
 use kiln_protocol::orchestration::{
     ConversationMessage, ExecutionNode, InputIntent, ItemStatus, KnownTurnItem, MessageDispatch,
     MessageRole, ModelSelection, NodeKind, NodeStatus, ProviderThread, ProviderThreadStatus, Run,
-    RunAttempt, RunAttemptReason, RunAttemptStatus, RunStatus, ThreadProjection, TurnItem,
-    TurnItemBody, UserMessageItem,
+    RunAttempt, RunAttemptReason, RunAttemptStatus, RunStatus, Subagent, ThreadProjection,
+    TurnItem, TurnItemBody, UserMessageItem,
 };
 use kiln_protocol::time::Timestamp;
 
@@ -214,9 +214,11 @@ pub(crate) fn run_item(
     }
 }
 
-/// The transcript row of a user message in `run`.
+/// The transcript row of a user message in `run`. `tasks` are the thread's delegated tasks, which
+/// name a delegated-completion wake's notification.
 pub(crate) fn user_turn_item(
     message: &ConversationMessage,
+    tasks: &[Subagent],
     run: &Run,
     provider_thread_id: Option<ProviderThreadId>,
     intent: InputIntent,
@@ -248,9 +250,13 @@ pub(crate) fn user_turn_item(
         }),
     );
     item.provider_thread_id = provider_thread_id;
-    // A message that carries a notification (a provider-started turn) shows as it
-    // (`notificationTurnItem`).
-    if let Some(notification) = &message.notification {
+    // A delegated-completion wake or a message that carries a notification (a provider-started
+    // turn) shows as a notification; the provider still gets the text (`notificationTurnItem`).
+    if let Some(completion) = &message.delegated_completion {
+        item.body = TurnItemBody::Notification(crate::delegation::completion_notification(
+            completion, tasks,
+        ));
+    } else if let Some(notification) = &message.notification {
         item.body = TurnItemBody::Notification(notification.clone());
     }
     item.into()

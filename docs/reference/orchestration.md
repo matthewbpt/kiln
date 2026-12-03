@@ -297,7 +297,7 @@ with; changing a mode only affects the next turn).
   | `subagent` | `subagentId`, `origin`, `driver`, `providerInstanceId`, `childThreadId`, `remoteChild?`, `prompt`, `progress?`, `result` |
   | `checkpoint` | `checkpointId`, `scopeId`, `files[]`, `filesTotal?` |
   | `run_interrupt_request` / `run_interrupt_result` | `message`, `unresponsiveAt?` (the client offers Force stop once this is set) |
-  | `notification` | the `Notification` fields: `source`, `outcome`, `summary`, `detail?` |
+  | `notification` | the `Notification` fields: `source`, `outcome`, `summary`, `detail?`. It stands in for the `user_message` item of a message that carries a `notification` or `delegatedCompletion` (`notificationTurnItem`; the message keeps the provider's text, see mcp-and-peers.md) |
   | `system_notice` | `message`, `level?`, `mcpSignIn?` |
   | `error` | `failure: {class, message, code, retryable, resetAt?}`, `retry?` |
   | `compaction`, `handoff`, `fork`, `thread_created` | context-management markers |
