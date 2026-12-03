@@ -165,7 +165,7 @@ fn server_config(state: &ServerState) -> ServerConfig {
     settings["sidebarAutoSettleKeepPullRequests"] = serde_json::json!(settle.keep_pull_requests);
     ServerConfig {
         environment: state.descriptor.clone(),
-        auth: state.auth.clone(),
+        auth: state.auth.read().unwrap().clone(),
         cwd: state.cwd.clone(),
         keybindings_config_path: format!("{home}/keybindings.json"),
         keybindings: Vec::new(),

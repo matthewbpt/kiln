@@ -21,6 +21,7 @@ pub mod home;
 mod http;
 pub mod import;
 pub mod issues;
+mod listener;
 pub mod login_shell;
 mod mcp_api;
 mod mcp_issues;
@@ -123,7 +124,8 @@ impl ServerOptions {
 /// State shared by every route and RPC handler.
 pub(crate) struct ServerState {
     pub descriptor: ExecutionEnvironmentDescriptor,
-    pub auth: ServerAuthDescriptor,
+    /// Follows the bind host: the policy says whether other machines can reach the server.
+    pub auth: std::sync::RwLock<ServerAuthDescriptor>,
     pub auth_store: AuthStore,
     pub home: PathBuf,
     pub cwd: String,
@@ -157,11 +159,6 @@ impl App {
             .label
             .clone()
             .unwrap_or_else(environment::default_label);
-        let loopback_only = options
-            .host
-            .parse::<IpAddr>()
-            .map(|ip| ip.is_loopback())
-            .unwrap_or(options.host == "localhost");
         let (shutdown, shutdown_rx) = watch::channel(false);
         let store = kiln_store::Store::open_with_clock(
             options.home.join("state.sqlite"),
@@ -189,7 +186,9 @@ impl App {
         });
         let state = ServerState {
             descriptor: environment::descriptor(&environment_id, &label, &options.version),
-            auth: environment::auth_descriptor(loopback_only),
+            auth: std::sync::RwLock::new(environment::auth_descriptor(is_loopback_host(
+                &options.host,
+            ))),
             auth_store,
             home: options.home.clone(),
             cwd: std::env::current_dir()
@@ -338,6 +337,7 @@ impl App {
         if let Some(extra) = self.extra_routes {
             router = router.merge(extra);
         }
+        let (listener, rebinder) = listener::switchable(listener);
         let mut stopping = self.state.shutdown.clone();
         let task = tokio::spawn(async move {
             let served = axum::serve(listener, router)
@@ -378,7 +378,9 @@ impl App {
         let cwd = PathBuf::from(&self.state.cwd);
         tokio::spawn(async move { probe.inner.providers.probe_models(cwd).await });
         Ok(RunningServer {
-            addr,
+            addr: std::sync::Mutex::new(addr),
+            rebinder,
+            state: self.state.clone(),
             shutdown: self.shutdown,
             task,
             workers,
@@ -392,7 +394,9 @@ impl App {
 }
 
 pub struct RunningServer {
-    addr: SocketAddr,
+    addr: std::sync::Mutex<SocketAddr>,
+    rebinder: listener::RebindHandle,
+    state: Arc<ServerState>,
     shutdown: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
     workers: Vec<tokio::task::JoinHandle<()>>,
@@ -405,7 +409,31 @@ pub struct RunningServer {
 
 impl RunningServer {
     pub fn local_addr(&self) -> SocketAddr {
-        self.addr
+        *self.addr.lock().unwrap()
+    }
+
+    /// Listens on `host` instead, on the same port, without stopping anything else: running
+    /// turns, provider sessions and open sockets carry on. The advertised auth policy follows
+    /// the host (remote clients need pairing either way). On failure the old address keeps
+    /// serving.
+    pub async fn rebind(&self, host: &str) -> anyhow::Result<SocketAddr> {
+        let addr = self
+            .rebinder
+            .rebind(host)
+            .await
+            .with_context(|| format!("listening on {host}:{}", self.local_addr().port()))?;
+        *self.addr.lock().unwrap() = addr;
+        *self.state.auth.write().unwrap() = environment::auth_descriptor(is_loopback_host(host));
+        runtime_state::write(
+            &self.state.home,
+            &runtime_state::RuntimeState {
+                host: host.to_owned(),
+                port: addr.port(),
+                pid: std::process::id(),
+            },
+        )
+        .context("writing runtime state")?;
+        Ok(addr)
     }
 
     /// Closes every RPC socket and stops listening.
@@ -451,6 +479,12 @@ impl RunningServer {
     pub async fn wait(self) {
         let _ = self.task.await;
     }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    host.parse::<IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(host == "localhost")
 }
 
 /// The home directory whose agent transcripts the usage summary reads.

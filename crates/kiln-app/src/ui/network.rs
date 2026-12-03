@@ -123,9 +123,9 @@ impl Workspace {
             Hosting::Stopped => "The server is not running.".to_owned(),
         };
 
-        let toggle_hint = if network.can_toggle() || network.restarting {
+        let toggle_hint = if network.can_toggle() || network.switching {
             "Lets the T3 mobile app and other machines pair with this computer over your network or \
-             Tailscale. Switching restarts the server, which ends running turns."
+             Tailscale. Switching keeps running turns and connected devices."
                 .to_owned()
         } else {
             match network.hosting {
@@ -146,8 +146,8 @@ impl Workspace {
                     .flex_col()
                     .flex_1()
                     .min_w_0()
-                    .child(div().child(if network.restarting {
-                        "Restarting the server…"
+                    .child(div().child(if network.switching {
+                        "Switching…"
                     } else {
                         "Allow other devices to connect"
                     }))

@@ -71,7 +71,7 @@ pub fn view(status: &HostStatus, access: Option<&AccessState>) -> NetworkAccess 
         },
         port: status.port,
         remote_access: status.exposure.is_remote(),
-        restarting: status.restarting,
+        switching: status.switching,
         notice: status.notice.clone(),
         addresses: status.endpoints.iter().map(address).collect(),
         devices: snapshot

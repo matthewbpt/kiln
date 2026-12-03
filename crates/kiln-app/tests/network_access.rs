@@ -21,6 +21,20 @@ use kiln_protocol::peer::{McpClientAccess, PairingPurpose};
 use kiln_server::auth::{PairingOptions, issue_pairing_credential};
 use kiln_server::{App, ServerOptions};
 
+/// One HTTP/1.1 request on a connection that stays open; the response head and body.
+async fn keep_alive_get(stream: &mut tokio::net::TcpStream) -> String {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    stream
+        .write_all(b"GET /.well-known/t3/environment HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    let mut buffer = vec![0; 64 * 1024];
+    let read = within("a response", stream.read(&mut buffer))
+        .await
+        .unwrap();
+    String::from_utf8_lossy(&buffer[..read]).into_owned()
+}
+
 async fn within<T>(what: &str, wait: impl std::future::Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(20), wait)
         .await
@@ -324,7 +338,7 @@ async fn local_only_does_not_answer_on_the_network_address() {
 }
 
 #[tokio::test]
-async fn switching_network_access_restarts_the_server_on_the_same_port_and_remembers_it() {
+async fn switching_network_access_moves_the_listener_without_a_restart_and_remembers_it() {
     let home = tempfile::tempdir().unwrap();
     let host = ServerControl::start(HostOptions {
         home: home.path().to_path_buf(),
@@ -336,12 +350,33 @@ async fn switching_network_access_restarts_the_server_on_the_same_port_and_remem
     let before = host.status();
     assert_eq!(before.exposure, Exposure::LocalOnly, "off until asked for");
     assert_eq!(before.hosting, Hosting::Embedded);
+    // A connection open across the switch: a restart would close it.
+    let mut kept = tokio::net::TcpStream::connect(("127.0.0.1", before.port))
+        .await
+        .unwrap();
+    assert!(keep_alive_get(&mut kept).await.starts_with("HTTP/1.1 200"));
 
     host.set_remote_access(true).await.unwrap();
     let after = host.status();
     assert_eq!(after.exposure, Exposure::NetworkAccessible);
     assert_eq!(after.port, before.port);
-    assert!(!after.restarting);
+    assert!(!after.switching);
+    assert!(keep_alive_get(&mut kept).await.starts_with("HTTP/1.1 200"));
+    let lan = kiln_app::network::interfaces()
+        .into_iter()
+        .find(|i| !i.loopback && i.ip.is_ipv4());
+    if let Some(lan) = lan {
+        let answer = reqwest::Client::new()
+            .get(format!(
+                "http://{}:{}/.well-known/t3/environment",
+                lan.ip, after.port
+            ))
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(answer.status(), 200);
+    }
     let saved = std::fs::read_to_string(home.path().join(DESKTOP_SETTINGS_FILE)).unwrap();
     assert!(saved.contains("network-accessible"), "{saved}");
     // Still answers.
@@ -355,6 +390,7 @@ async fn switching_network_access_restarts_the_server_on_the_same_port_and_remem
 
     host.set_remote_access(false).await.unwrap();
     assert_eq!(host.status().exposure, Exposure::LocalOnly);
+    assert!(keep_alive_get(&mut kept).await.starts_with("HTTP/1.1 200"));
     host.set_remote_access(true).await.unwrap();
     host.shutdown().await;
 

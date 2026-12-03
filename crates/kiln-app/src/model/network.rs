@@ -63,8 +63,8 @@ pub struct NetworkAccess {
     pub port: u16,
     /// Whether devices on the network (not just this computer) can connect now.
     pub remote_access: bool,
-    /// A restart (switching network access) is under way.
-    pub restarting: bool,
+    /// Network access is being switched.
+    pub switching: bool,
     /// Why the server is not where it was expected, or not running.
     pub notice: Option<String>,
     pub addresses: Vec<Address>,
@@ -78,7 +78,7 @@ pub struct NetworkAccess {
 impl NetworkAccess {
     /// Network access can be switched here only when this app runs the server.
     pub fn can_toggle(&self) -> bool {
-        self.hosting == Hosting::Embedded && !self.restarting
+        self.hosting == Hosting::Embedded && !self.switching
     }
 
     /// The address a pairing link is made for when none is picked: the first beyond this

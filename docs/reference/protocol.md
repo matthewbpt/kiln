@@ -635,6 +635,9 @@ in `ServerConfig.auth` and in `/api/auth/session`:
 - `policy`: `desktop-managed-local`, `loopback-browser`, `remote-reachable` or `unsafe-no-auth`.
   `remote-reachable` applies whenever the bind host is not loopback
   (`apps/server/src/auth/EnvironmentAuthPolicy.ts:22-27`).
+  T3's desktop app changes the bind host by relaunching (confirm dialog "T3 Code will restart");
+  Kiln moves the listener in place (`RunningServer::rebind`) and the policy follows the new host.
+  Clients learn the new policy when they next read `ServerConfig` or `/api/auth/session`.
 - `bootstrapMethods`: `desktop-bootstrap` and/or `one-time-token`.
 - `sessionMethods`: `browser-session-cookie`, `bearer-access-token`, `dpop-access-token`.
 - `sessionCookieName`.

@@ -1010,7 +1010,7 @@ fn settings_show_network_access_make_a_pairing_link_and_revoke_a_device(cx: &mut
         hosting: Hosting::Embedded,
         port: 3774,
         remote_access,
-        restarting: false,
+        switching: false,
         notice: None,
         addresses: vec![
             Address {
