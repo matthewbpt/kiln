@@ -145,6 +145,55 @@ fn start_sends_one_queued_message_now_while_the_thread_is_stopped() {
     assert_eq!(h.run(2).queue_held, Some(false));
 }
 
+/// ORC5, as T3's `usageLimitHoldsQueue`: a limited provider would fail and consume every waiting
+/// message, so only the user's own next message goes ahead; the queue follows once it ran.
+#[test]
+fn a_usage_limit_holds_the_queue_until_the_user_sends_a_message() {
+    let mut h = two_queued();
+    let limit: kiln_protocol::orchestration::ProviderFailure = serde_json::from_value(json!({
+        "class": "usage_limit", "message": "Claude API rate limit reached. Try again later.",
+        "code": "api_error_429", "retryable": true, "resetAt": "2026-12-03T16:40:00.000Z"
+    }))
+    .unwrap();
+    h.ingest(turn_ended(1, TurnOutcome::Failed(limit))).unwrap();
+    assert_eq!(h.run_status(2), RunStatus::Queued);
+    assert_eq!(h.run(2).queue_held, Some(true));
+
+    for command in [
+        cmd("queue.resume", json!({})),
+        cmd("queued-run.start", json!({"runId": run_id(3)})),
+    ] {
+        let error = h.dispatch(command).unwrap_err();
+        assert!(
+            matches!(&error, Rejection::Invalid(message) if message == "Continue the limited thread before resuming its queue."),
+            "{error:?}"
+        );
+    }
+    assert_eq!(h.run_status(2), RunStatus::Queued);
+    assert_eq!(h.run_status(3), RunStatus::Queued);
+
+    // The user's message runs first; the released queue follows it.
+    h.dispatch(dispatch_message(
+        "m4",
+        "continue",
+        json!({"type": "start_immediately"}),
+    ))
+    .unwrap();
+    assert_eq!(h.run_status(4), RunStatus::Starting);
+    assert_eq!(h.run_status(2), RunStatus::Queued);
+    h.ingest(turn_started(4)).unwrap();
+    h.ingest(turn_ended(4, TurnOutcome::Completed)).unwrap();
+    h.ingest(capture_landed(4)).unwrap();
+    // It starts renumbered after the run that went ahead of it.
+    let second = h
+        .projection()
+        .runs
+        .iter()
+        .find(|run| run.id == run_id(2))
+        .unwrap();
+    assert_eq!(second.status, RunStatus::Starting);
+}
+
 #[test]
 fn queue_commands_on_an_archived_thread_are_rejected() {
     let mut h = two_queued();

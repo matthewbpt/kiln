@@ -29,7 +29,45 @@ pub(crate) fn start_next_queued(ctx: &mut Ctx) {
     let Some(run) = next_queued_run(&ctx.projection).cloned() else {
         return;
     };
+    // A limited provider would fail and consume every waiting message.
+    let instance = queued_instance(&ctx.projection, &run);
+    if crate::shell::usage_limit_holds_queue(&ctx.projection, &instance, Some(ctx.now)) {
+        return;
+    }
     start_queued_run(ctx, run);
+}
+
+/// The provider instance a queued run starts on (`queuedRunModelSelection`): the thread's pick
+/// for a message that named no model, else its own.
+fn queued_instance(
+    projection: &ThreadProjection,
+    run: &Run,
+) -> kiln_protocol::ids::ProviderInstanceId {
+    let follows_thread = projection
+        .messages
+        .iter()
+        .find(|message| message.id == run.user_message_id)
+        .is_some_and(|message| message.follows_thread_selection == Some(true));
+    if follows_thread {
+        projection.thread.model_selection.instance_id.clone()
+    } else {
+        run.model_selection.instance_id.clone()
+    }
+}
+
+/// `queue.resume` and `queued-run.start` while the provider is limited: the user continues the
+/// thread first (T3: "Continue the limited thread before resuming its queue.").
+fn refuse_while_limited(ctx: &Ctx, next: Option<&Run>) -> Result<(), Rejection> {
+    let instance = next.map_or_else(
+        || ctx.projection.thread.provider_instance_id.clone(),
+        |run| queued_instance(&ctx.projection, run),
+    );
+    if crate::shell::usage_limit_holds_queue(&ctx.projection, &instance, None) {
+        return Err(Rejection::Invalid(
+            "Continue the limited thread before resuming its queue.".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Holds every queued run: a failure or a stop leaves waiting work for a person to release.
@@ -260,6 +298,7 @@ pub(super) fn start(ctx: &mut Ctx, run_id: &RunId) -> Result<(), Rejection> {
             "A queued user message can only be sent now while the thread is stopped.".into(),
         ));
     }
+    refuse_while_limited(ctx, selected.as_ref())?;
     release_queue(ctx);
     let selected = queued_run(ctx, run_id)?;
     start_queued_run(ctx, selected);
@@ -274,6 +313,10 @@ pub(super) fn resume(ctx: &mut Ctx) -> Result<(), Rejection> {
         .runs
         .iter()
         .any(|run| run.status == RunStatus::Queued);
+    let next = queued_in_delivery_order(&ctx.projection)
+        .first()
+        .map(|run| (*run).clone());
+    refuse_while_limited(ctx, next.as_ref())?;
     if any_queued {
         release_queue(ctx);
     } else {

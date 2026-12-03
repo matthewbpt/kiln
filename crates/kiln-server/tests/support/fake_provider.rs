@@ -39,6 +39,8 @@ pub type Script = Box<dyn Fn(&TurnCtx) -> Vec<Step> + Send + Sync>;
 #[derive(Default)]
 struct State {
     scripts: VecDeque<Script>,
+    /// What a turn with no queued script plays (a plain reply when unset).
+    fallback: Option<Arc<Script>>,
     opened: Vec<OpenSessionInput>,
     turns: Vec<TurnCtx>,
     steers: Vec<(String, String)>,
@@ -76,6 +78,15 @@ impl FakeProvider {
             .unwrap()
             .scripts
             .push_back(Box::new(script));
+    }
+
+    /// Every turn with no queued script plays this from now on (`None`: a plain reply again).
+    pub fn set_fallback(
+        &self,
+        script: Option<impl Fn(&TurnCtx) -> Vec<Step> + Send + Sync + 'static>,
+    ) {
+        self.inner.state.lock().unwrap().fallback =
+            script.map(|script| Arc::new(Box::new(script) as Script));
     }
 
     pub fn release(&self, gate: &str) {
@@ -287,11 +298,12 @@ impl ProviderSession for FakeSession {
         let script = {
             let mut state = self.provider.inner.state.lock().unwrap();
             state.turns.push(ctx.clone());
-            state.scripts.pop_front()
+            (state.scripts.pop_front(), state.fallback.clone())
         };
         let steps = match script {
-            Some(script) => script(&ctx),
-            None => reply(&ctx, "ok"),
+            (Some(script), _) => script(&ctx),
+            (None, Some(fallback)) => fallback(&ctx),
+            (None, None) => reply(&ctx, "ok"),
         };
         let events = self.events.clone();
         let provider = self.provider.clone();
@@ -474,6 +486,35 @@ pub fn terminal(ctx: &TurnCtx, status: TurnStatus) -> Step {
         native_turn_id: (status == TurnStatus::Completed)
             .then(|| format!("cursor:{}", ctx.provider_turn_id)),
     }))
+}
+
+/// A turn Claude ends on the account's usage limit: the CLI's notice, then a failed terminal
+/// carrying the limit and when it lifts (as the Claude adapter reports it).
+pub fn usage_limited(ctx: &TurnCtx, reset_at: &str) -> Vec<Step> {
+    vec![
+        turn_running(ctx),
+        assistant(
+            ctx,
+            &format!("{}:limit", ctx.provider_turn_id),
+            "You've hit your 5-hour limit · resets 5:40pm (Europe/Berlin)",
+            false,
+        ),
+        Step::Emit(ProviderEvent::TurnTerminal(TurnTerminal {
+            provider_turn_id: ctx.provider_turn_id.clone(),
+            native_thread_id: ctx.native_thread_id.clone(),
+            status: TurnStatus::Failed,
+            failure: Some(ProviderFailure {
+                class: FailureClass::UsageLimit,
+                message: "Claude API rate limit reached. Try again later.".into(),
+                code: Some("api_error_429".into()),
+                retryable: Some(true),
+                reset_at: Some(reset_at.to_owned()),
+            }),
+            thread_disposition: ThreadDisposition::Reusable,
+            usage: None,
+            native_turn_id: None,
+        })),
+    ]
 }
 
 /// A turn that streams `text` and completes.

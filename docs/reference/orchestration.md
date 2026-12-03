@@ -579,6 +579,15 @@ Code anchors:
   or deleted, or if any run is active. Otherwise it takes the head of `queuedRunsInDeliveryOrder`
   (`apps/server/src/orchestration-v2/QueuedRunOrder.ts:13`): sort by `queuePosition ?? ordinal`,
   then interleave delegated-completion wakes and user messages by `requestedAt`.
+- **Usage limits hold the queue** (`usageLimitHoldsQueue`, `Orchestrator.ts:1108-1132`, called at
+  `:2648`). If the latest executed run on the head's provider instance failed with class
+  `usage_limit`, nothing starts on its own while that run is still the thread's latest (and, for
+  automatic starts, while its `resetAt` is in the future even after a run on another provider; an
+  unknown reset is lifted). `queue.resume` / `queued-run.start` are refused with "Continue the
+  limited thread before resuming its queue." (`:16520`). A failed run also holds every queued run
+  (`queueHeld`), and only a user's own message from a client releases them; that message starts
+  at once and the queue follows it. Kiln: `shell::usage_limit_holds_queue`, used by
+  `decide::queue::start_next_queued`, `resume` and `start` (ORC5).
 - Running (`ProviderTurnStartService.ts:2273-2315`). When the provider turn starts, the run
   becomes `running`, the attempt `running` (stamping `startedModes`), the root node `running`, the
   provider thread `active` and the provider session `updated`.
@@ -1370,7 +1379,11 @@ What runs today, and where it differs from upstream.
 - **Thread locks** (`orchestrator/locks.rs`) are dropped when idle.
 
 **Deferred**: `prepared-run.retry`, steer-restart, `provider.switch`, forks, rollback,
-usage-limit recovery (`limitRecovery`), `projects.listIgnoredFiles`, `workspace.*` task folders,
+usage-limit recovery (`limitRecovery`: the opt-in `autoResumeLimitedThreads` /
+`snoozeLimitedThreads` settings, off by default in T3, and `UsageLimitRecoveryWorker`, which
+sends "Continue where you left off." as `usageLimitContinuationOfRunId` once the reset passes;
+without it, as in T3 by default, a limited thread waits for the user's next message),
+`projects.listIgnoredFiles`, `workspace.*` task folders,
 `subscribeWorktreeSetup`, settled-row pruning of the outbox, the separate `thread-title.generate`
 lane, and re-running a `preparing` run's workspace preparation after a restart (recovery interrupts
 it).

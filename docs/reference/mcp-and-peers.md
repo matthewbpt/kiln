@@ -925,8 +925,13 @@ children:
    function.
 5. **Acknowledgement.** When the parent reads the result via `task_status` or `t3_thread_read`
    on the child, `delegated_task.completion-delivery.acknowledge` stops redelivery. When the wake
-   run itself completes, the cohort's tasks become `delivered` (`Orchestrator.ts:2255-2340`).
-   An interrupted wake leaves the tasks pending for the next wake.
+   run ends, the cohort's tasks become `delivered` (`finalizeDelegatedCompletionDelivery`,
+   `Orchestrator.ts:15975-16040`: `pending` only for a `cancelled` wake). A wake that **failed**
+   (e.g. on a usage limit) was still handed to the provider and is never offered again;
+   re-offering it starts a run that fails the same way, in a loop (ORC5). Kiln
+   (`kiln_domain::wake_settled`): completed or failed → `delivered`; interrupted or cancelled →
+   `pending` and offered in a fresh wake (T3 disposes an interrupted wake's tasks on the stop path
+   instead). Settling is idempotent, so a restart's replay never wakes a delivered result twice.
 6. **Stopping the parent** stops its delegated children. Archiving requires them to be finished
    or cancelled (`docs/user/subagents.md:16-18`).
 

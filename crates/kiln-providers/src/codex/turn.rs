@@ -540,6 +540,7 @@ impl ActiveTurn {
                             message: "Codex ended the turn with an error.".into(),
                             code: None,
                             retryable: None,
+                            reset_at: None,
                         }),
                 ),
             ),
@@ -582,6 +583,7 @@ impl ActiveTurn {
             message,
             code: Some("process_exit".into()),
             retryable: Some(true),
+            reset_at: None,
         };
         self.finish(
             TurnStatus::Failed,
@@ -1266,6 +1268,7 @@ pub(crate) fn failure_from_error(error: &Value) -> ProviderFailure {
         message,
         code,
         retryable: None,
+        reset_at: None,
     }
 }
 

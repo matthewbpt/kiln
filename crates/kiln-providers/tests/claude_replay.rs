@@ -568,6 +568,38 @@ async fn rate_limited_result_is_a_usage_limit_failure() {
     session.close().await;
 }
 
+/// ORC5: the subscription's 5-hour limit. The rejected `rate_limit_event` (and the synthetic
+/// assistant's `api_error_params`) name the reset; the failure carries it as T3's does
+/// (`ClaudeAdapterV2.ts:13098-13180`), so the thread can show when the limit lifts.
+#[tokio::test]
+async fn a_session_limit_fails_the_turn_with_its_reset_time() {
+    let replay = replay("claude_session_limit");
+    let (session, mut events) = open(&replay, RuntimeMode::FullAccess).await;
+
+    session
+        .start_turn(turn("turn-1", "msg-1", &replay.prompts()[0]))
+        .await
+        .unwrap();
+    let seen = collect_turn(&mut events).await;
+    replay.script.finished().await.unwrap();
+
+    let Some(ProviderEvent::TurnTerminal(terminal)) = seen.last() else {
+        panic!("{seen:#?}");
+    };
+    let failure = terminal.failure.as_ref().expect("a failure");
+    assert_eq!(
+        serde_json::to_value(failure).unwrap(),
+        json!({
+            "class": "usage_limit",
+            "message": "Claude API rate limit reached. Try again later.",
+            "code": "api_error_429",
+            "retryable": true,
+            "resetAt": "2026-12-03T16:40:00.000Z",
+        })
+    );
+    session.close().await;
+}
+
 #[tokio::test]
 async fn web_search_and_tool_search_become_typed_tool_items() {
     let replay = replay("web_search");

@@ -702,6 +702,7 @@ impl ActiveTurn {
             message,
             code: Some("process_exit".into()),
             retryable: Some(true),
+            reset_at: None,
         };
         self.conclude(
             TurnStatus::Failed,
@@ -773,6 +774,7 @@ fn unfinished(stop: &str, message: &str) -> (TurnStatus, Option<ProviderFailure>
             message: message.to_string(),
             code: Some(stop.to_string()),
             retryable: None,
+            reset_at: None,
         }),
     )
 }
@@ -783,6 +785,7 @@ fn failure(message: &str, code: Option<String>) -> ProviderFailure {
         message: message.to_string(),
         code,
         retryable: None,
+        reset_at: None,
     }
 }
 
