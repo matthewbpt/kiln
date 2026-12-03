@@ -3,7 +3,7 @@
 //!
 //!   cargo run -p kiln-app --example screenshot -- out.png [--pair LINK] [--select TITLE]
 //!       [--dialog] [--wait SECS] [--dark] [--no-embedded-server] [--demo]
-//!       [--terminal SCRIPT] [--palette [QUERY]] [--settings] [--scheduled [form]] [--diff]
+//!       [--terminal SCRIPT] [--palette [QUERY]] [--settings] [--settings-section SLUG] [--scheduled [form]] [--diff]
 //!       [--list-mode merged|byMachine|byProject] [--open-shelves]
 //!       [--revert N] [--turn-diff N]
 //!       [--files] [--open PATH]... [--expand DIR]... [--source] [--tab N] [--size WxH]
@@ -99,6 +99,7 @@ fn main() {
     let (mut tasks, mut select_thread) = (false, None::<String>);
     let mut open_task = None::<String>;
     let (mut palette, mut settings) = (None::<String>, false);
+    let mut settings_section: Option<String> = None;
     let mut scheduled = None::<bool>;
     let (mut import, mut import_steps) = (None::<String>, 0usize);
     let mut search_open = false;
@@ -126,6 +127,10 @@ fn main() {
             "--open-task" => open_task = args.next(),
             "--select-thread" => select_thread = args.next(),
             "--settings" => settings = true,
+            "--settings-section" => {
+                settings = true;
+                settings_section = args.next();
+            }
             "--import" => import = Some(args.next().unwrap_or_default()),
             "--import-steps" => {
                 import_steps = args.next().and_then(|s| s.parse().ok()).unwrap_or(0)
@@ -310,7 +315,13 @@ fn main() {
                                 ws.scheduled_for_screenshot(form, window, cx);
                             }
                             if settings {
-                                ws.open_settings(window, cx);
+                                use kiln_app::model::settings_nav::SettingsSection;
+                                match settings_section.as_deref().and_then(|slug| {
+                                    SettingsSection::ALL.into_iter().find(|s| s.slug() == slug)
+                                }) {
+                                    Some(section) => ws.open_settings_at(section, window, cx),
+                                    None => ws.open_settings(window, cx),
+                                }
                             }
                             if let Some(path) = &import {
                                 ws.import_for_screenshot(path, window, cx);

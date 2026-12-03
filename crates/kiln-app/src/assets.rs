@@ -34,6 +34,14 @@ icon_assets!(
         Slash,
         Sparkles,
         X,
+        // Settings' nav (T3's section icons).
+        MessageSquareText,
+        MessagesSquare,
+        CalendarClock,
+        Server,
+        ShieldCheck,
+        FlaskConical,
+        Archive,
     ]
 );
 

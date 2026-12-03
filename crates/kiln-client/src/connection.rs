@@ -244,6 +244,12 @@ pub async fn establish(
                 }) => {
                     sink.update(|config| (apply_provider_statuses(config.as_mut(), &payload), ()))
                 }
+                // A setting changed (Settings → Labs, …): the whole settings, as T3's client
+                // replaces them.
+                Ok(ServerConfigStreamEvent {
+                    event: ServerConfigEvent::SettingsUpdated { payload },
+                    ..
+                }) => sink.update(|config| (apply_settings_updated(config.as_mut(), &payload), ())),
                 Ok(_) => {}
                 Err(error) => {
                     // The TS client drops the session on an undecodable update and reconnects.
@@ -272,6 +278,18 @@ fn apply_provider_statuses(config: Option<&mut ServerConfig>, payload: &Value) -
         return false;
     }
     config.providers = providers.clone();
+    true
+}
+
+/// `settingsUpdated`: replaces the settings. Whether anything changed.
+fn apply_settings_updated(config: Option<&mut ServerConfig>, payload: &Value) -> bool {
+    let (Some(config), Some(settings)) = (config, payload.get("settings")) else {
+        return false;
+    };
+    if &config.settings == settings {
+        return false;
+    }
+    config.settings = settings.clone();
     true
 }
 
@@ -309,6 +327,29 @@ mod tests {
         assert!(!super::apply_provider_statuses(Some(&mut config), &update));
         assert!(!super::apply_provider_statuses(None, &update));
         assert!(!super::apply_provider_statuses(
+            Some(&mut config),
+            &json!({})
+        ));
+    }
+
+    #[test]
+    fn settings_updated_replaces_the_settings() {
+        let ServerConfigStreamEvent {
+            event: ServerConfigEvent::Snapshot { config },
+            ..
+        } = serde_json::from_value(config_snapshot("env-1")).unwrap()
+        else {
+            panic!("a snapshot")
+        };
+        let mut config = *config;
+        assert_eq!(config.settings["linkedEnvironmentsEnabled"], false);
+        let mut settings = default_server_settings();
+        settings["linkedEnvironmentsEnabled"] = json!(true);
+        let update = json!({ "settings": settings });
+        assert!(super::apply_settings_updated(Some(&mut config), &update));
+        assert_eq!(config.settings["linkedEnvironmentsEnabled"], true);
+        assert!(!super::apply_settings_updated(Some(&mut config), &update));
+        assert!(!super::apply_settings_updated(
             Some(&mut config),
             &json!({})
         ));

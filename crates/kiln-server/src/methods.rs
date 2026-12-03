@@ -8,7 +8,7 @@ use kiln_protocol::auth::AuthScope;
 use kiln_protocol::server_config::{
     ServerConfig, ServerConfigEvent, ServerConfigStreamEvent, ServerLifecycleEvent,
     ServerLifecycleReady, ServerLifecycleStreamEvent, ServerLifecycleWelcome, ServerObservability,
-    ServerProbeResult, SubscribeServerConfigInput, default_server_settings,
+    ServerProbeResult, SubscribeServerConfigInput,
 };
 use kiln_protocol::time::Timestamp;
 use serde::Deserialize;
@@ -16,6 +16,12 @@ use serde_json::Value;
 
 use crate::ServerState;
 use crate::rpc::{Registry, RpcResult};
+
+/// `server.updateSettings` (`providerInstanceMutation` is not supported: no provider settings).
+#[derive(Deserialize)]
+struct UpdateSettingsInput {
+    patch: Value,
+}
 
 /// Payload for methods that take "any non-null" (clients send `{}`).
 #[derive(Deserialize)]
@@ -70,6 +76,21 @@ pub(crate) fn register(registry: &mut Registry, state: Arc<ServerState>) {
         },
     );
 
+    // T3's Settings switches (Labs → Linked environments, …): patch, save, tell subscribers.
+    let settings_state = state.clone();
+    registry.register_unary(
+        "server.updateSettings",
+        AuthScope::SettingsWrite,
+        move |_, input: UpdateSettingsInput| {
+            let state = settings_state.clone();
+            async move {
+                state.settings.update(&input.patch).map_err(|error| {
+                    crate::rpc::RpcError::Fail(error.to_wire(state.settings.path()))
+                })
+            }
+        },
+    );
+
     // No instance narrows the runtime modes a provider offers.
     registry.register_unary(
         "server.getProviderRuntimeModeLimits",
@@ -85,12 +106,29 @@ pub(crate) fn register(registry: &mut Registry, state: Arc<ServerState>) {
             // Opt-ins only enable extra event kinds; provider statuses are sent to everyone.
             // `usageLimitsCommand` adds `/usage-limits` to providers that have limits to show.
             let usage_command = input.usage_limits_command == Some(true);
+            // Settings changed after this point arrive as `settingsUpdated` (subscribed before
+            // the snapshot is read, so no change falls between them).
+            let mut settings = config_state.settings.subscribe();
+            settings.mark_unchanged();
             let mut config = server_config(&config_state);
             if usage_command {
                 crate::providers::with_usage_limits_command(&mut config.providers);
             }
             let snapshot = ServerConfigStreamEvent::snapshot(config);
             let state = config_state.clone();
+            let settings_updates = stream::unfold(settings, |mut settings| async move {
+                settings.changed().await.ok()?;
+                let current = settings.borrow_and_update().clone();
+                Some((current, settings))
+            })
+            .map(|settings| {
+                RpcResult::Ok(ServerConfigStreamEvent {
+                    version: 1,
+                    event: ServerConfigEvent::SettingsUpdated {
+                        payload: serde_json::json!({ "settings": settings }),
+                    },
+                })
+            });
             let changes = state.orchestrator.inner.providers.changes();
             let updates = stream::unfold(changes, |mut changes| async move {
                 changes.changed().await.ok().map(|()| ((), changes))
@@ -112,7 +150,7 @@ pub(crate) fn register(registry: &mut Registry, state: Arc<ServerState>) {
                 })
             });
             stream::iter([RpcResult::Ok(snapshot)])
-                .chain(updates)
+                .chain(stream::select(updates, settings_updates))
                 .chain(stream::pending())
         },
     );
@@ -158,7 +196,7 @@ fn now() -> String {
 
 fn server_config(state: &ServerState) -> ServerConfig {
     let home = state.home.display();
-    let mut settings = default_server_settings();
+    let mut settings = state.settings.current();
     let settle = crate::settlement::SettleSettings::load(&state.home);
     settings["sidebarAutoSettleAfterDays"] = serde_json::json!(settle.after_days);
     settings["sidebarAutoSettleOnMerge"] = serde_json::json!(settle.on_merge);

@@ -1,16 +1,24 @@
-//! Settings: theme, default model, and the environments list (rename / reconnect / remove).
+//! Settings: a large dialog as T3's (`AppRouteModal` with `SettingsSidebarNav`), a nav of
+//! sections on the left and the selected section on the right, scrolling on its own. The
+//! sections, their names and order are T3's (see [`crate::model::settings_nav`]).
 
 use std::path::PathBuf;
 
+use gpui_kit::assets::IconName as Glyph;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::{Icon, IconName, Sizable as _};
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{Disableable as _, Icon, IconName, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::Workspace;
 use super::backdrop::backdrop;
+use super::{
+    SettingsSectionFirst, SettingsSectionLast, SettingsSectionNext, SettingsSectionPrevious,
+    Workspace,
+};
+use crate::model::settings_nav::{NAV_GROUPS, NavKey, SettingsSection};
 use crate::model::{
     Command, ConnectionState, EnvironmentId, EnvironmentKind, LinkAccess, LinkStatus,
     LinkedEnvironment, ModelSelection, Preferences, SidebarListMode, ThemePreference,
@@ -132,8 +140,36 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Opens Settings at the section it was left on.
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings_with(None, window, cx);
+    }
+
+    /// Opens Settings at `section` (an entry point that names where it leads).
+    pub fn open_settings_at(
+        &mut self,
+        section: SettingsSection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_settings_with(Some(section), window, cx);
+    }
+
+    /// The section Settings shows (or will show when opened).
+    pub fn settings_section(&self) -> SettingsSection {
+        self.settings_nav.selected()
+    }
+
+    fn open_settings_with(
+        &mut self,
+        section: Option<SettingsSection>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings_nav.open(section);
         self.settings_open = true;
+        // The nav takes the arrow keys.
+        self.settings_focus.focus(window, cx);
         if self.settings_link.is_none() {
             self.settings_link = Some(self.new_link_form(window, cx));
         }
@@ -141,6 +177,24 @@ impl Workspace {
         self.backend.execute(Command::RefreshLinks);
         self.backend.execute(Command::RefreshNetworkAccess);
         self.refresh_archived();
+        cx.notify();
+    }
+
+    fn select_settings_section(
+        &mut self,
+        section: SettingsSection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings_nav.select(section);
+        self.settings_rename = None;
+        self.settings_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn settings_nav_key(&mut self, key: NavKey, _: &mut Window, cx: &mut Context<Self>) {
+        self.settings_nav.key(key);
+        self.settings_rename = None;
         cx.notify();
     }
 
@@ -270,35 +324,201 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let tokens = *cx.tokens();
-        let theme_pref = theme::preference(cx);
-        let section = |title: &'static str| {
-            div()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(tokens.muted_foreground)
-                .child(title.to_uppercase())
+        let selected = self.settings_nav.selected();
+        let content = match selected {
+            SettingsSection::General => self.settings_general(cx),
+            SettingsSection::Appearance => self.settings_appearance(cx),
+            SettingsSection::Chat => self.render_follow_up_setting(cx).into_any_element(),
+            SettingsSection::Threads => self.settings_threads(cx),
+            SettingsSection::ScheduledTasks => self.render_scheduled_section(cx).into_any_element(),
+            SettingsSection::Environments => self.settings_environments(cx),
+            SettingsSection::Access => self.settings_access(cx),
+            SettingsSection::Labs => self.settings_labs(cx),
+            SettingsSection::Archive => self.render_archived_threads(cx).into_any_element(),
         };
 
-        // Theme: a segmented choice.
-        let theme_row = div()
+        // The left nav: T3's settings sidebar, its groups set apart by space or a heading.
+        let mut nav = div()
+            .id("settings-nav")
+            .test_support()
+            .flex_none()
+            .w(px(240.))
+            .h_full()
             .flex()
-            .gap_1()
-            .children(ThemePreference::ALL.into_iter().map(|option| {
-                let selected = option == theme_pref;
-                let button = Button::new(SharedString::from(format!("theme-{}", option.wire())))
-                    .small()
-                    .label(option.label())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.set_theme_preference(option, window, cx)
-                    }));
-                if selected {
-                    button.primary()
-                } else {
-                    button.outline()
-                }
-            }));
+            .flex_col()
+            .gap_4()
+            .p_2()
+            .pt_3()
+            .border_r_1()
+            .border_color(tokens.border)
+            .bg(tokens.sidebar)
+            .text_color(tokens.sidebar_foreground)
+            .overflow_y_scroll();
+        for group in NAV_GROUPS {
+            let mut items = div().flex().flex_col().gap(px(2.));
+            if !group.heading_hidden {
+                items = items.child(
+                    div()
+                        .px_2()
+                        .pb_1()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(tokens.sidebar_muted_foreground)
+                        .child(group.heading),
+                );
+            }
+            for &section in group.sections {
+                let active = section == selected;
+                items = items.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "settings-nav-{}",
+                            section.slug()
+                        )))
+                        .test_support()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .h(px(32.))
+                        .px_2()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .text_sm()
+                        .when(active, |d| {
+                            d.bg(tokens.sidebar_row_selected)
+                                .font_weight(FontWeight::MEDIUM)
+                        })
+                        .when(!active, |d| d.hover(|s| s.bg(tokens.sidebar_row_hover)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.select_settings_section(section, window, cx)
+                        }))
+                        .child(
+                            Icon::new(section_icon(section))
+                                .small()
+                                .text_color(tokens.sidebar_muted_foreground),
+                        )
+                        .child(div().truncate().child(section.label())),
+                );
+            }
+            nav = nav.child(items);
+        }
 
-        // Sidebar layout: a segmented choice too.
+        // The header: where this is (T3's breadcrumb) and the way out.
+        let header = div()
+            .flex_none()
+            .h(px(48.))
+            .flex()
+            .items_center()
+            .gap_2()
+            .pl_5()
+            .pr_2()
+            .border_b_1()
+            .border_color(tokens.border)
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(tokens.muted_foreground)
+                    .child("Settings"),
+            )
+            .child(
+                Icon::new(IconName::ChevronRight)
+                    .small()
+                    .text_color(tokens.muted_foreground),
+            )
+            .child(
+                div()
+                    .id("settings-title")
+                    .test_support()
+                    .flex_1()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(selected.label()),
+            )
+            .child(
+                div()
+                    .id("settings-close")
+                    .cursor_pointer()
+                    .p_1()
+                    .rounded_md()
+                    .hover(|s| s.bg(tokens.accent))
+                    .on_click(cx.listener(|this, _, window, cx| this.close_settings(window, cx)))
+                    .child(Icon::new(IconName::Close).small()),
+            );
+
+        let pane = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .child(header)
+            .child(
+                div()
+                    .id("settings-content")
+                    .test_support()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_6()
+                            .w_full()
+                            .max_w(px(768.))
+                            .mx_auto()
+                            .px_6()
+                            .py_6()
+                            .child(content),
+                    ),
+            );
+
+        let card = div()
+            .id("settings")
+            .test_support()
+            .key_context("Settings")
+            .track_focus(&self.settings_focus)
+            .on_action(cx.listener(|this, _: &SettingsSectionNext, window, cx| {
+                this.settings_nav_key(NavKey::Down, window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &SettingsSectionPrevious, window, cx| {
+                    this.settings_nav_key(NavKey::Up, window, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &SettingsSectionFirst, window, cx| {
+                this.settings_nav_key(NavKey::Home, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SettingsSectionLast, window, cx| {
+                this.settings_nav_key(NavKey::End, window, cx)
+            }))
+            .flex()
+            .w(relative(0.92))
+            .max_w(px(1280.))
+            .h(relative(0.9))
+            .max_h(px(960.))
+            .overflow_hidden()
+            .rounded_2xl()
+            .border_1()
+            .border_color(tokens.border)
+            .bg(tokens.background)
+            .text_color(tokens.foreground)
+            .shadow_2xl()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(nav)
+            .child(pane);
+
+        backdrop(
+            "settings-backdrop",
+            px(40.),
+            card,
+            cx.listener(|this, _, window, cx| this.close_settings(window, cx)),
+        )
+    }
+
+    /// General: the thread list, notifications, and which actions ask first (T3's General).
+    fn settings_general(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let tokens = *cx.tokens();
         let list_mode = self.state.list_mode();
         let list_mode_row = div()
             .flex()
@@ -317,8 +537,59 @@ impl Workspace {
                     button.outline()
                 }
             }));
+        div()
+            .flex()
+            .flex_col()
+            .gap_6()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(heading("Thread list", &tokens))
+                    .child(hint(
+                        "Merged shows every thread in one list; the others group it by machine or by project.",
+                        &tokens,
+                    ))
+                    .child(list_mode_row),
+            )
+            .child(self.render_notification_settings(cx))
+            .child(self.render_confirmation_settings(cx))
+            .into_any_element()
+    }
 
-        // Default model: pick from the local server's catalog.
+    /// Appearance: the theme, a segmented choice.
+    fn settings_appearance(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let tokens = *cx.tokens();
+        let theme_pref = theme::preference(cx);
+        let theme_row = div()
+            .flex()
+            .gap_1()
+            .children(ThemePreference::ALL.into_iter().map(|option| {
+                let button = Button::new(SharedString::from(format!("theme-{}", option.wire())))
+                    .small()
+                    .label(option.label())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.set_theme_preference(option, window, cx)
+                    }));
+                if option == theme_pref {
+                    button.primary()
+                } else {
+                    button.outline()
+                }
+            }));
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(heading("Theme", &tokens))
+            .child(theme_row)
+            .into_any_element()
+    }
+
+    /// Threads: the model new threads start with (T3's Threads → Default model).
+    fn settings_threads(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let tokens = *cx.tokens();
         let catalog = self.state.settings_catalog().clone();
         let default_model = self.state.default_model().cloned();
         let default_label = default_model.as_ref().map_or_else(
@@ -365,107 +636,65 @@ impl Workspace {
                 }
                 menu
             });
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(heading("Default model", &tokens))
+            .child(hint(
+                "New threads start with this unless the project has a last pick.",
+                &tokens,
+            ))
+            .child(div().flex().child(default_picker))
+            .into_any_element()
+    }
 
-        // Environments.
+    /// Environments (T3's Connections page): the machines this app connects to, adding and
+    /// importing them, and the links this computer's server holds to others.
+    fn settings_environments(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let tokens = *cx.tokens();
         let mut environments = div().flex().flex_col().gap_1();
         for env in self.state.environments().to_vec() {
-            let local = env.kind == EnvironmentKind::Local;
-            let dot = match env.connection {
-                ConnectionState::Connected => tokens.success,
-                ConnectionState::Connecting | ConnectionState::Backoff => tokens.warning,
-                ConnectionState::AuthFailed => tokens.error,
-                ConnectionState::Disconnected => tokens.muted_foreground,
-            };
-            let renaming = self
-                .settings_rename
-                .as_ref()
-                .filter(|r| r.environment == env.id)
-                .map(|r| r.input.clone());
-            let (rename_id, reconnect_id, remove_id) =
-                (env.id.clone(), env.id.clone(), env.id.clone());
-            let label = env.label.clone();
-            let key = env.id.as_str().to_owned();
-            environments = environments.child(
-                div()
-                    .id(SharedString::from(format!("settings-env-{key}")))
-                    .test_support()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_3()
-                    .py_2()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(tokens.border)
-                    .child(div().flex_none().size(px(8.)).rounded_full().bg(dot))
-                    .child(match renaming {
-                        Some(input) => div().flex_1().child(Input::new(&input)).into_any_element(),
-                        None => div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .child(div().truncate().child(env.label.clone()))
-                            .child(div().text_xs().text_color(tokens.muted_foreground).child(
-                                format!(
-                                    "{} · {}",
-                                    if local { "This computer" } else { "Remote" },
-                                    env.connection.label()
-                                ),
-                            ))
-                            .into_any_element(),
-                    })
-                    .when(!local, |d| {
-                        d.child(
-                            Button::new(SharedString::from(format!("rename-{key}")))
-                                .ghost()
-                                .small()
-                                .label("Rename")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.start_rename(&rename_id, &label, window, cx)
-                                })),
-                        )
-                    })
-                    .when(!local, |d| {
-                        d.child(
-                            Button::new(SharedString::from(format!("reconnect-{key}")))
-                                .ghost()
-                                .small()
-                                .label("Reconnect")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.execute(Some(Command::ReconnectEnvironment {
-                                        environment_id: reconnect_id.clone(),
-                                    }));
-                                    cx.notify();
-                                })),
-                        )
-                    })
-                    .when(!local, |d| {
-                        d.child(
-                            Button::new(SharedString::from(format!("remove-{key}")))
-                                .ghost()
-                                .small()
-                                .danger()
-                                .label("Remove")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.remove_environment(&remove_id, cx);
-                                })),
-                        )
-                    }),
-            );
+            environments = environments.child(self.render_environment_row(&env, cx));
         }
 
-        // Linked environments: the machines this computer's server may reach, and their agents'
-        // access here.
         let mut links = div().flex().flex_col().gap_1();
         for link in self.state.linked_environments().to_vec() {
             links = links.child(self.render_link_row(&link, cx));
         }
         if self.state.linked_environments().is_empty() {
-            links = links.child(div().text_xs().text_color(tokens.muted_foreground).child(
+            links = links.child(hint(
                 "No linked environments. Link one so agents here can work on another machine.",
+                &tokens,
             ));
         }
+        // Off, nothing links: say where it is turned on.
+        let off_notice = (self.state.linked_environments_enabled() == Some(false)).then(|| {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_x(px(3.5))
+                .p_2()
+                .rounded_md()
+                .text_xs()
+                .bg(tokens.warning_surface)
+                .text_color(tokens.warning_foreground)
+                .child("Linked environments is off on this computer. Turn it on in")
+                .child(
+                    div()
+                        .flex()
+                        .child(link_text(
+                            "linked-environments-off-open-labs",
+                            "Labs",
+                            &tokens,
+                            cx.listener(|this, _, window, cx| {
+                                this.select_settings_section(SettingsSection::Labs, window, cx)
+                            }),
+                        ))
+                        .child("."),
+                )
+        });
         let link_form = self.settings_link.as_ref().map(|form| {
             let access_row = div()
                 .flex()
@@ -492,8 +721,9 @@ impl Workspace {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child(div().text_xs().text_color(tokens.muted_foreground).child(
+                .child(hint(
                     "Link another machine: paste the link code from its Sharing & access (or `kiln-server environment link-code`), and choose what its agents may do here.",
+                    &tokens,
                 ))
                 .child(Input::new(&form.target))
                 .child(Input::new(&form.code))
@@ -523,87 +753,22 @@ impl Workspace {
                 )
         });
 
-        let card =
-            div()
-                .id("settings")
-                .test_support()
-                .key_context("Settings")
-                .flex()
-                .flex_col()
-                .gap_4()
-                .w(px(640.))
-                .max_h(relative(0.85))
-                .overflow_y_scroll()
-                .p_5()
-                .rounded_xl()
-                .border_1()
-                .border_color(tokens.border)
-                .bg(tokens.popover)
-                .shadow_lg()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_base()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child("Settings"),
-                        )
-                        .child(
-                            div()
-                                .id("settings-close")
-                                .cursor_pointer()
-                                .p_1()
-                                .rounded_md()
-                                .hover(|s| s.bg(tokens.accent))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.close_settings(window, cx)
-                                }))
-                                .child(Icon::new(IconName::Close).small()),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(section("Appearance"))
-                        .child(theme_row),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(section("Thread list"))
-                        .child(div().text_xs().text_color(tokens.muted_foreground).child(
-                            "Merged shows every thread in one list; the others group it by machine or by project.",
-                        ))
-                        .child(list_mode_row),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(section("Default model"))
-                        .child(div().text_xs().text_color(tokens.muted_foreground).child(
-                            "New threads start with this unless the project has a last pick.",
-                        ))
-                        .child(div().flex().child(default_picker)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(section("Environments"))
-                        .child(environments)
-                        .child(
-                            div().flex().gap_2().child(
+        div()
+            .flex()
+            .flex_col()
+            .gap_6()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(heading("Environments", &tokens))
+                    .child(environments)
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
                                 Button::new("settings-add-environment")
                                     .outline()
                                     .small()
@@ -625,32 +790,270 @@ impl Workspace {
                                         this.open_import_wizard(window, cx);
                                     })),
                             ),
-                        ),
-                )
-                .children(self.render_network_section(cx))
-                .child(
-                    div()
-                        .id("settings-linked-environments")
-                        .test_support()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(section("Linked environments"))
-                        .child(links)
-                        .children(link_form),
-                )
-                .child(self.render_scheduled_section(cx))
-                .child(self.render_follow_up_setting(cx))
-                .child(self.render_notification_settings(cx))
-                .child(self.render_confirmation_settings(cx))
-                .child(self.render_archived_threads(cx));
+                    ),
+            )
+            .child(
+                div()
+                    .id("settings-linked-environments")
+                    .test_support()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(heading("Linked environments", &tokens))
+                    .children(off_notice)
+                    .child(links)
+                    .children(link_form),
+            )
+            .into_any_element()
+    }
 
-        backdrop(
-            "settings-backdrop",
-            px(72.),
-            card,
-            cx.listener(|this, _, window, cx| this.close_settings(window, cx)),
+    /// Sharing & access: this computer's server on the network, pairing and paired devices.
+    fn settings_access(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let tokens = *cx.tokens();
+        self.render_network_section(cx).unwrap_or_else(|| {
+            hint("Waiting for this computer's server…", &tokens).into_any_element()
+        })
+    }
+
+    /// Labs: T3's Beta switches that Kiln has the feature for.
+    fn settings_labs(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let tokens = *cx.tokens();
+        let enabled = self.state.linked_environments_enabled();
+        let description = paragraph_with_link(
+            "Let agents here work on your other machines, and theirs here. Turn it on for each machine, then link them in",
+            link_text(
+                "labs-open-connections",
+                "Connections",
+                &tokens,
+                cx.listener(|this, _, window, cx| {
+                    this.select_settings_section(SettingsSection::Environments, window, cx)
+                }),
+            ),
+            ". While off, nothing new starts over a link; running tasks finish.",
+            &tokens,
+        );
+        let row = div()
+            .id("labs-linked-environments")
+            .test_support()
+            .flex()
+            .items_start()
+            .gap_4()
+            .px_4()
+            .py_3()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("Linked environments"),
+                    )
+                    .child(description)
+                    .when(enabled.is_none(), |d| {
+                        d.child(hint("Waiting for this computer's server…", &tokens))
+                    }),
+            )
+            .child(
+                Switch::new("labs-linked-environments-switch")
+                    .checked(enabled.unwrap_or(false))
+                    .disabled(enabled.is_none())
+                    .on_click(cx.listener(|this, on: &bool, _, cx| {
+                        let command = this.state.set_linked_environments(*on);
+                        this.backend.execute(command);
+                        cx.notify();
+                    })),
+            );
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .text_base()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Beta"),
+            )
+            .child(
+                div()
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(tokens.border)
+                    .bg(tokens.card)
+                    .child(row),
+            )
+            .into_any_element()
+    }
+
+    /// One environment: its status dot, name, and (when remote) rename / reconnect / remove.
+    fn render_environment_row(
+        &self,
+        env: &crate::model::Environment,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let tokens = *cx.tokens();
+        let local = env.kind == EnvironmentKind::Local;
+        let dot = match env.connection {
+            ConnectionState::Connected => tokens.success,
+            ConnectionState::Connecting | ConnectionState::Backoff => tokens.warning,
+            ConnectionState::AuthFailed => tokens.error,
+            ConnectionState::Disconnected => tokens.muted_foreground,
+        };
+        let renaming = self
+            .settings_rename
+            .as_ref()
+            .filter(|r| r.environment == env.id)
+            .map(|r| r.input.clone());
+        let (rename_id, reconnect_id, remove_id) = (env.id.clone(), env.id.clone(), env.id.clone());
+        let label = env.label.clone();
+        let key = env.id.as_str().to_owned();
+        div()
+            .id(SharedString::from(format!("settings-env-{key}")))
+            .test_support()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .rounded_lg()
+            .border_1()
+            .border_color(tokens.border)
+            .child(div().flex_none().size(px(8.)).rounded_full().bg(dot))
+            .child(match renaming {
+                Some(input) => div().flex_1().child(Input::new(&input)).into_any_element(),
+                None => div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().truncate().child(env.label.clone()))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(tokens.muted_foreground)
+                            .child(format!(
+                                "{} · {}",
+                                if local { "This computer" } else { "Remote" },
+                                env.connection.label()
+                            )),
+                    )
+                    .into_any_element(),
+            })
+            .when(!local, |d| {
+                d.child(
+                    Button::new(SharedString::from(format!("rename-{key}")))
+                        .ghost()
+                        .small()
+                        .label("Rename")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.start_rename(&rename_id, &label, window, cx)
+                        })),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("reconnect-{key}")))
+                        .ghost()
+                        .small()
+                        .label("Reconnect")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.execute(Some(Command::ReconnectEnvironment {
+                                environment_id: reconnect_id.clone(),
+                            }));
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("remove-{key}")))
+                        .ghost()
+                        .small()
+                        .danger()
+                        .label("Remove")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.remove_environment(&remove_id, cx);
+                        })),
+                )
+            })
+    }
+}
+
+/// A section's small uppercase heading.
+fn heading(title: &'static str, tokens: &theme::Tokens) -> Div {
+    div()
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(tokens.muted_foreground)
+        .child(title.to_uppercase())
+}
+
+fn hint(text: &'static str, tokens: &theme::Tokens) -> Div {
+    div()
+        .text_xs()
+        .text_color(tokens.muted_foreground)
+        .child(text)
+}
+
+/// An underlined word that does something, set in running text.
+fn link_text(
+    id: &'static str,
+    label: &'static str,
+    tokens: &theme::Tokens,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .test_support()
+        .cursor_pointer()
+        .underline()
+        .text_color(tokens.foreground)
+        .on_click(on_click)
+        .child(label)
+}
+
+/// `before`, `link`, `after` as one wrapping paragraph: each word is laid out on its own so the
+/// link sits inline, as T3's description with its `<Link>`.
+fn paragraph_with_link(
+    before: &'static str,
+    link: impl IntoElement,
+    after: &'static str,
+    tokens: &theme::Tokens,
+) -> Div {
+    let words = |text: &'static str| text.split_whitespace().map(|w| div().child(w));
+    let mut after_words = after.split_whitespace();
+    // The punctuation right after the link stays with it.
+    let first_after = after
+        .starts_with(|c: char| !c.is_whitespace())
+        .then(|| after_words.next())
+        .flatten();
+    div()
+        .flex()
+        .flex_wrap()
+        .gap_x(px(3.5))
+        .text_xs()
+        .text_color(tokens.muted_foreground)
+        .children(words(before))
+        .child(
+            div()
+                .flex()
+                .child(link)
+                .children(first_after.map(|p| div().child(p))),
         )
+        .children(after_words.map(|w| div().child(w)))
+}
+
+fn section_icon(section: SettingsSection) -> Glyph {
+    match section {
+        SettingsSection::General => Glyph::Settings2,
+        SettingsSection::Appearance => Glyph::Palette,
+        SettingsSection::Chat => Glyph::MessageSquareText,
+        SettingsSection::Threads => Glyph::MessagesSquare,
+        SettingsSection::ScheduledTasks => Glyph::CalendarClock,
+        SettingsSection::Environments => Glyph::Server,
+        SettingsSection::Access => Glyph::ShieldCheck,
+        SettingsSection::Labs => Glyph::FlaskConical,
+        SettingsSection::Archive => Glyph::Archive,
     }
 }
 

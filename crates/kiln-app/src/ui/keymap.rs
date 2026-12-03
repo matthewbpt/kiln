@@ -17,7 +17,8 @@ use super::{
     CloseFileTab, CloseOverlay, ComposerMenuAccept, ComposerMenuDismiss, ComposerMenuNext,
     ComposerMenuPrevious, FindInFile, NewTerminal, NewThread, NewThreadInCurrentProject,
     NewThreadWithoutProject, NextFileTab, OpenSettings, PaletteNext, PalettePrevious,
-    PreviousFileTab, Quit, SelectNextThread, SelectPreviousThread, ToggleCommandPalette,
+    PreviousFileTab, Quit, SelectNextThread, SelectPreviousThread, SettingsSectionFirst,
+    SettingsSectionLast, SettingsSectionNext, SettingsSectionPrevious, ToggleCommandPalette,
     ToggleDiff, ToggleFiles, ToggleTerminal,
 };
 
@@ -113,6 +114,11 @@ fn table() -> Vec<Spec> {
         spec("escape", ComposerMenuDismiss, Some("ComposerMenu > Input")),
         spec("escape", CloseOverlay, Some("Palette > Input")),
         spec("escape", CloseOverlay, Some("Settings > Input")),
+        // Settings' nav: the arrow keys step through its sections (a text field keeps them).
+        spec("down", SettingsSectionNext, Some("Settings && !Input")),
+        spec("up", SettingsSectionPrevious, Some("Settings && !Input")),
+        spec("home", SettingsSectionFirst, Some("Settings && !Input")),
+        spec("end", SettingsSectionLast, Some("Settings && !Input")),
         spec("escape", CloseOverlay, Some("RenameDialog > Input")),
         spec("escape", CloseOverlay, Some("InlineRename > Input")),
         spec("escape", CloseOverlay, Some("CustomSnooze > Input")),

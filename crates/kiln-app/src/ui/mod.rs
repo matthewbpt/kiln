@@ -88,6 +88,10 @@ actions!(
         ComposerMenuPrevious,
         ComposerMenuAccept,
         ComposerMenuDismiss,
+        SettingsSectionNext,
+        SettingsSectionPrevious,
+        SettingsSectionFirst,
+        SettingsSectionLast,
         Quit
     ]
 );
@@ -174,6 +178,10 @@ pub struct Workspace {
     palette: Option<palette::PaletteState>,
     branch_picker: Option<branch_picker::BranchPickerState>,
     settings_open: bool,
+    /// Which section Settings shows; kept while closed, for the session.
+    settings_nav: crate::model::settings_nav::SettingsNav,
+    /// Settings' own focus, so its nav takes the arrow keys.
+    settings_focus: FocusHandle,
     /// The Scheduled tasks page, when open.
     scheduled: Option<scheduled_tasks::ScheduledUi>,
     settings_rename: Option<settings::RenameState>,
@@ -354,6 +362,8 @@ impl Workspace {
             palette: None,
             branch_picker: None,
             settings_open: false,
+            settings_nav: Default::default(),
+            settings_focus: cx.focus_handle(),
             scheduled: None,
             settings_rename: None,
             settings_link: None,

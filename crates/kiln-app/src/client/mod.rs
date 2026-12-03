@@ -149,6 +149,8 @@ struct Hub {
     dropped: HashMap<ThreadId, ThreadShell>,
     /// The last network-access view, for late subscribers.
     network: Option<crate::model::NetworkAccess>,
+    /// The local server's `linkedEnvironmentsEnabled`, for late subscribers.
+    linked_environments: Option<bool>,
 }
 
 impl Hub {
@@ -183,6 +185,7 @@ impl Hub {
                 upsert(&mut s.projects, project.clone(), |p| &p.id);
             }
             Update::NetworkAccessChanged(network) => self.network = Some((**network).clone()),
+            Update::LinkedEnvironmentsSetting(on) => self.linked_environments = Some(*on),
             Update::ProjectRemoved(id) => self.forget_project(id),
             Update::ThreadUpserted(shell) => {
                 if let Some(env) = self.project_env.get(&shell.project_id) {
@@ -530,6 +533,7 @@ async fn watch_environment(shared: Arc<Shared>, client: Arc<EnvironmentClient>) 
     let mut config = client.config().subscribe();
     let mut mirror = EnvMirror::default();
     let mut catalog: Option<Catalog> = None;
+    let mut linked_setting: Option<bool> = None;
     loop {
         let label = match kind {
             EnvironmentKind::Local => LOCAL_LABEL.to_owned(),
@@ -563,6 +567,14 @@ async fn watch_environment(shared: Arc<Shared>, client: Arc<EnvironmentClient>) 
                 catalog: next,
             });
         }
+        // Settings → Labs shows this computer's server's Linked environments setting.
+        if kind == EnvironmentKind::Local
+            && let Some(on) = linked_environments_setting(&client)
+            && linked_setting != Some(on)
+        {
+            linked_setting = Some(on);
+            shared.broadcast(Update::LinkedEnvironmentsSetting(on));
+        }
         shared.ensure_subscription();
         tokio::select! {
             more = connection.changed() => if !more { break },
@@ -570,6 +582,17 @@ async fn watch_environment(shared: Arc<Shared>, client: Arc<EnvironmentClient>) 
             more = config.changed() => if !more { break },
         }
     }
+}
+
+/// `config.settings.linkedEnvironmentsEnabled` of an environment, once its config is known.
+fn linked_environments_setting(client: &EnvironmentClient) -> Option<bool> {
+    client
+        .config()
+        .read()
+        .as_ref()?
+        .settings
+        .get("linkedEnvironmentsEnabled")?
+        .as_bool()
 }
 
 async fn mirror_thread(shared: Arc<Shared>, thread_id: ThreadId, subscription: ThreadSubscription) {
@@ -791,6 +814,31 @@ impl ClientBackend {
         self.shared
             .registry
             .get(self.shared.local_environment_id.as_deref()?)
+    }
+
+    /// Settings → Labs → Linked environments: `server.updateSettings` on this computer's server,
+    /// as T3's switch does. Its config stream brings the change back; a failure puts back what
+    /// the server still holds.
+    fn set_linked_environments(&self, enabled: bool) {
+        let shared = self.shared.clone();
+        let client = self.local_client();
+        self.shared.handle.spawn(async move {
+            let Some(client) = client else {
+                shared.broadcast(Update::ActionFailed {
+                    message: "Could not change Linked environments: this computer's server is not connected".into(),
+                });
+                return;
+            };
+            let patch = serde_json::json!({"patch": {"linkedEnvironmentsEnabled": enabled}});
+            if let Err(error) = client.call("server.updateSettings", patch).await {
+                shared.broadcast(Update::ActionFailed {
+                    message: format!("Could not change Linked environments: {error}"),
+                });
+                if let Some(held) = linked_environments_setting(&client) {
+                    shared.broadcast(Update::LinkedEnvironmentsSetting(held));
+                }
+            }
+        });
     }
 
     /// Reads the links of this computer's server into the view.
@@ -1582,6 +1630,7 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::RefreshLinks
         | Command::RefreshNetworkAccess
         | Command::SetRemoteAccess { .. }
+        | Command::SetLinkedEnvironments { .. }
         | Command::CreatePairingLink { .. }
         | Command::RevokeDevice { .. }
         | Command::RevokePairingLink { .. }
@@ -1669,6 +1718,9 @@ impl Backend for ClientBackend {
         if let Some(network) = hub.network.clone() {
             let _ = tx.try_send(Update::NetworkAccessChanged(Box::new(network)));
         }
+        if let Some(on) = hub.linked_environments {
+            let _ = tx.try_send(Update::LinkedEnvironmentsSetting(on));
+        }
         hub.subscribers.push(tx);
         rx
     }
@@ -1716,6 +1768,7 @@ impl Backend for ClientBackend {
                     subscription.load_earlier();
                 }
             }
+            Command::SetLinkedEnvironments { enabled } => self.set_linked_environments(enabled),
             command @ (Command::RefreshNetworkAccess
             | Command::SetRemoteAccess { .. }
             | Command::CreatePairingLink { .. }

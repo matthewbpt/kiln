@@ -889,6 +889,8 @@ fn settings_change_the_theme_the_default_model_and_manage_environments(cx: &mut 
         assert!(window.try_find("settings").is_some());
 
         // Theme: persisted and applied.
+        window.click("settings-nav-appearance", cx);
+        window.render_frame(cx);
         window.click("theme-dark", cx);
         window.render_frame(cx);
         assert_eq!(kiln_app::theme::preference(cx), ThemePreference::Dark);
@@ -898,6 +900,8 @@ fn settings_change_the_theme_the_default_model_and_manage_environments(cx: &mut 
         );
 
         // Remote environments get rename / reconnect / remove; the local one doesn't.
+        window.click("settings-nav-connections", cx);
+        window.render_frame(cx);
         assert!(window.try_find("reconnect-env-devbox").is_some());
         assert!(window.try_find("reconnect-env-local").is_none());
         window.click("reconnect-env-devbox", cx);
@@ -952,6 +956,8 @@ fn settings_list_the_linked_environments_and_unlink_one(cx: &mut TestAppContext)
     step(cx, &|window, cx| {
         window.render_frame(cx);
         window.click("open-settings", cx);
+        window.render_frame(cx);
+        window.click("settings-nav-connections", cx);
         window.render_frame(cx);
         assert!(window.try_find("settings-linked-environments").is_some());
         assert!(window.try_find("settings-link-env-b").is_none(), "none yet");
@@ -1069,6 +1075,8 @@ fn settings_show_network_access_make_a_pairing_link_and_revoke_a_device(cx: &mut
         .unwrap();
     cx.run_until_parked();
     step(cx, &|window, cx| {
+        window.render_frame(cx);
+        window.click("settings-nav-access", cx);
         window.render_frame(cx);
         assert!(window.try_find("settings-network-access").is_some());
         assert!(window.try_find("device-phone").is_some());
@@ -4599,8 +4607,8 @@ fn top_of(window: &gpui_kit::Window, id: &'static str) -> f32 {
 
 #[gpui_kit::test]
 fn a_dialog_takes_the_scroll_wheel_and_the_conversation_behind_stays_put(cx: &mut TestAppContext) {
-    // Short enough that the settings card scrolls.
-    let (window, workspace, _, _, pushed) = open_sized(cx, size(px(1200.), px(600.)));
+    // Short enough that a settings section scrolls.
+    let (window, workspace, _, _, pushed) = open_sized(cx, size(px(1200.), px(420.)));
     long_conversation_scrolled_mid_way(cx, window, &pushed);
     let before = cx.read(|cx| workspace.read(cx).transcript_scroll_top());
     assert_ne!(
@@ -4612,13 +4620,20 @@ fn a_dialog_takes_the_scroll_wheel_and_the_conversation_behind_stays_put(cx: &mu
     step_in(cx, window, &|window, cx| {
         window.click("open-settings", cx);
         window.render_frame(cx);
-        let theme_top = top_of(window, "theme-dark");
-        window.scroll("settings", wheel(-200.), cx);
+        // Environments is longer than the window: its pane scrolls, and the nav stays put.
+        window.click("settings-nav-connections", cx);
+        window.render_frame(cx);
+        let (row_top, nav_top) = (
+            top_of(window, "settings-linked-environments"),
+            top_of(window, "settings-nav-general"),
+        );
+        window.scroll("settings-content", wheel(-200.), cx);
         window.render_frame(cx);
         assert!(
-            top_of(window, "theme-dark") < theme_top,
-            "the settings card scrolls"
+            top_of(window, "settings-linked-environments") < row_top,
+            "the section scrolls"
         );
+        assert_eq!(top_of(window, "settings-nav-general"), nav_top);
     });
     assert_eq!(
         cx.read(|cx| workspace.read(cx).transcript_scroll_top()),
@@ -4760,5 +4775,108 @@ fn a_task_card_opens_the_tasks_thread(cx: &mut TestAppContext) {
             workspace.read(cx).state().selected(),
             Some(&ThreadId::new("t-task-layout"))
         );
+    });
+}
+
+#[gpui_kit::test]
+fn settings_show_one_section_at_a_time_picked_from_the_nav(cx: &mut TestAppContext) {
+    let (window, workspace, _) = open(cx);
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.click("open-settings", cx);
+        window.render_frame(cx);
+        // General first: its settings, and no other section's.
+        assert!(window.try_find("settings-nav-general").is_some());
+        assert!(window.try_find("settings-notifications").is_some());
+        assert!(window.try_find("theme-dark").is_none());
+
+        window.click("settings-nav-appearance", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("theme-dark").is_some());
+        assert!(window.try_find("settings-notifications").is_none());
+
+        // The arrow keys step through the nav.
+        window.press("down", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("settings-follow-up").is_some(), "Chat");
+        window.press("down", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("default-model").is_some(), "Threads");
+        window.press("up", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("settings-follow-up").is_some(),
+            "Chat again"
+        );
+
+        // Closed and opened again, Settings is where it was left.
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(!workspace.read(cx).settings_open());
+        window.click("open-settings", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("settings-follow-up").is_some());
+    });
+}
+
+#[gpui_kit::test]
+fn an_entry_point_opens_settings_at_its_section(cx: &mut TestAppContext) {
+    use kiln_app::model::settings_nav::SettingsSection;
+    let (window, workspace, _) = open(cx);
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        workspace.update(cx, |ws, cx| {
+            ws.open_settings_at(SettingsSection::Environments, window, cx)
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("settings-import").is_some());
+        assert!(window.try_find("settings-linked-environments").is_some());
+        // Labs' description links back to the Environments section, as T3's links to Connections.
+        window.click("settings-nav-labs", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("settings-import").is_none());
+        window.click("labs-open-connections", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("settings-import").is_some());
+    });
+}
+
+#[gpui_kit::test]
+fn the_labs_switch_turns_linked_environments_on_for_this_computers_server(cx: &mut TestAppContext) {
+    let (window, workspace, commands, _, pushed) = open_with_hooks(cx);
+    let tx = pushed.borrow().clone().unwrap();
+    tx.try_send(Update::LinkedEnvironmentsSetting(false))
+        .unwrap();
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.click("open-settings", cx);
+        window.render_frame(cx);
+        window.click("settings-nav-labs", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("labs-linked-environments").is_some());
+        commands.borrow_mut().clear();
+        window.click("labs-linked-environments-switch", cx);
+        window.render_frame(cx);
+    });
+    assert_eq!(
+        commands.borrow().clone(),
+        vec![Command::SetLinkedEnvironments { enabled: true }]
+    );
+    assert_eq!(
+        cx.read(|cx| workspace.read(cx).state().linked_environments_enabled()),
+        Some(true)
+    );
+    // Off, the Environments section says where to turn it on.
+    tx.try_send(Update::LinkedEnvironmentsSetting(false))
+        .unwrap();
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.click("settings-nav-connections", cx);
+        window.render_frame(cx);
+        window.click("linked-environments-off-open-labs", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("labs-linked-environments").is_some());
     });
 }

@@ -135,6 +135,20 @@ impl Harness {
         }
     }
 
+    /// Like [`Self::start`] on an existing home (a restart).
+    pub async fn start_in(home: tempfile::TempDir) -> Self {
+        let app = App::open(options(home.path())).unwrap();
+        let registry = app.default_registry();
+        let server = app.serve(registry).await.unwrap();
+        let base = format!("http://{}", server.local_addr());
+        Harness {
+            home,
+            server,
+            base,
+            http: reqwest::Client::new(),
+        }
+    }
+
     /// Like [`Self::start_fake`] on an existing home (a restart).
     pub async fn start_fake_in(
         home: tempfile::TempDir,
