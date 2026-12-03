@@ -471,7 +471,15 @@ fn detect(home: &Path) -> Vec<ProviderInstanceSpec> {
             .as_str()
             .map(PathBuf::from)
             .or_else(|| which(known.binary));
-        let Some(binary) = binary else { continue };
+        let Some(binary) = binary else {
+            tracing::info!(
+                driver = known.driver,
+                "provider not found: no {} on PATH",
+                known.binary
+            );
+            continue;
+        };
+        tracing::info!(driver = known.driver, binary = %binary.display(), "provider found");
         let driver: Arc<dyn ProviderDriver> = match known.driver {
             driver_kind::CLAUDE_AGENT => Arc::new(kiln_providers::claude::ClaudeDriver),
             driver_kind::CODEX => Arc::new(kiln_providers::codex::CodexDriver),

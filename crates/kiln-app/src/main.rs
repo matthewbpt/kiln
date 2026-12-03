@@ -6,6 +6,9 @@
 //! machines pair with it. When a `kiln-server` of the same home already runs on the port, the app
 //! uses that one.
 //!
+//! Before anything else it takes PATH and friends from the user's login shell (as T3 does; see
+//! `kiln_server::login_shell`), so a `Kiln.app` started from Finder finds the provider CLIs.
+//!
 //! Flags:
 //!   --no-embedded-server       don't start the in-process server (remote environments only)
 //!   --remote-access            allow network access for this run (not saved)
@@ -68,6 +71,38 @@ fn install_desktop_entry() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Logs go to stderr; when that isn't a terminal (launched from Finder, the Dock or a launcher,
+/// where stderr goes nowhere) also to `<KILN_HOME>/logs/kiln.log`. The previous run's log is kept
+/// as `kiln.previous.log`.
+fn init_logging() {
+    use std::io::IsTerminal;
+    use tracing_subscriber::fmt::writer::{BoxMakeWriter, MakeWriterExt};
+
+    let filter =
+        tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into());
+    let log_file = (!std::io::stderr().is_terminal())
+        .then(|| {
+            let dir = kiln_server::default_home().join("logs");
+            std::fs::create_dir_all(&dir).ok()?;
+            let path = dir.join("kiln.log");
+            let _ = std::fs::rename(&path, dir.join("kiln.previous.log"));
+            std::fs::File::create(path).ok()
+        })
+        .flatten();
+    let (writer, ansi) = match log_file {
+        Some(file) => (
+            BoxMakeWriter::new(std::io::stderr.and(std::sync::Mutex::new(file))),
+            false,
+        ),
+        None => (BoxMakeWriter::new(std::io::stderr), true),
+    };
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_ansi(ansi)
+        .with_writer(writer)
+        .init();
+}
+
 fn main() {
     if std::env::args()
         .skip(1)
@@ -79,12 +114,18 @@ fn main() {
         }
         return;
     }
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()),
-        )
-        .with_writer(std::io::stderr)
-        .init();
+    // Launched from Finder, the Dock or a launcher, PATH is launchd's minimal one: take the
+    // user's login-shell environment (as T3 does) so `claude`, `codex` and `agy` are found.
+    // SAFETY: first thing in main; no other thread exists yet.
+    let shell_env = unsafe { kiln_server::login_shell::hydrate_process_environment() };
+    // A `.app` starts in `/`; T3's packaged app runs its server from the home directory.
+    if std::env::current_dir().is_ok_and(|cwd| cwd == std::path::Path::new("/"))
+        && let Some(home) = std::env::home_dir()
+    {
+        let _ = std::env::set_current_dir(home);
+    }
+    init_logging();
+    kiln_server::login_shell::log_outcome(&shell_env);
 
     // GPUI's executors aren't tokio; backend I/O runs on this runtime and is
     // bridged back through channels (see docs/reference/gpui-libghostty.md).

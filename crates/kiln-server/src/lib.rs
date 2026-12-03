@@ -21,6 +21,7 @@ pub mod home;
 mod http;
 pub mod import;
 pub mod issues;
+pub mod login_shell;
 mod mcp_api;
 mod mcp_issues;
 mod mcp_manage;
