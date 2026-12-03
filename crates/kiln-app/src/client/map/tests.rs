@@ -201,6 +201,9 @@ fn kinds(items: &[TranscriptItem]) -> Vec<&'static str> {
             ItemKind::TurnChanges(_) => "changes",
             ItemKind::Notice { .. } => "notice",
             ItemKind::SecretRequest(_) => "secret",
+            ItemKind::ProposedPlan { .. } => "proposed plan",
+            ItemKind::Task(_) => "task",
+            ItemKind::Interrupted => "interrupted",
         })
         .collect()
 }
@@ -337,7 +340,7 @@ fn a_notification_is_a_notice_with_its_summary() {
     })));
     let [
         TranscriptItem {
-            kind: ItemKind::Notice { text, tone },
+            kind: ItemKind::Notice { text, tone, .. },
             ..
         },
     ] = &items[..]
@@ -2519,4 +2522,44 @@ fn a_real_servers_task_list_maps_to_rows_of_every_kind() {
     assert_eq!(find("t-interval").model.model, "haiku");
     assert_eq!(find("t-interval").last_run, LastRun::Never);
     assert!(find("t-interval").next_run_at.is_some());
+}
+
+#[test]
+fn a_subagent_item_is_a_task_card_with_its_turn() {
+    let items = transcript(&projection_with_row(json!({
+        "type": "subagent", "status": "running", "runId": "run-7",
+        "title": "Fix the flaky test",
+        "subagentId": "task-1", "origin": "app_owned", "driver": "codex",
+        "providerInstanceId": "codex", "childThreadId": "t-child",
+        "prompt": "Fix it\nfor real", "progress": "Running cargo test", "result": null,
+    })));
+    let [item] = &items[..] else {
+        panic!("{items:?}")
+    };
+    assert_eq!(item.turn.run_id.as_deref(), Some("run-7"));
+    let ItemKind::Task(card) = &item.kind else {
+        panic!("{item:?}")
+    };
+    assert_eq!(card.subagent_id, "task-1");
+    assert_eq!(card.title, "Fix the flaky test");
+    assert_eq!(card.status, crate::model::SubagentStatus::Running);
+    assert_eq!(card.child, Some(ThreadId::new("t-child")));
+    assert!(card.app_owned);
+    assert_eq!(card.detail.as_deref(), Some("Running cargo test"));
+}
+
+#[test]
+fn a_dynamic_tool_keeps_its_name_input_and_output_for_its_label() {
+    let items = transcript(&projection_with_row(json!({
+        "type": "dynamic_tool", "status": "completed",
+        "toolName": "mcp__t3-code__delegate_task",
+        "input": {"title": "Fix it"}, "output": {"taskId": "task-1"},
+    })));
+    assert!(matches!(
+        &items[..],
+        [TranscriptItem { kind: ItemKind::ToolCall { call: crate::model::ToolCallKind::Dynamic {
+            tool_name, input, output: Some(output) }, .. }, .. }]
+            if tool_name == "mcp__t3-code__delegate_task"
+                && input["title"] == "Fix it" && output["taskId"] == "task-1"
+    ));
 }

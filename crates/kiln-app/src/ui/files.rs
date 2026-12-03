@@ -280,7 +280,7 @@ impl Workspace {
         self.open_transcript_link(href, window, cx);
     }
 
-    /// Opens every tool call of the selected thread's transcript (screenshots).
+    /// Opens every folded turn, tool group and tool call of the selected thread (screenshots).
     pub fn expand_tools_for_screenshot(&mut self, cx: &mut Context<Self>) {
         if let Some(thread) = self.state.selected().cloned() {
             let ids: Vec<_> = self
@@ -291,13 +291,35 @@ impl Workspace {
                 .filter(|i| matches!(i.kind, crate::model::ItemKind::ToolCall { .. }))
                 .map(|i| i.id.clone())
                 .collect();
-            let count = self.state.transcript(&thread).items().len();
             for id in ids {
                 if !self.state.is_expanded(&id) {
                     self.state.toggle_item_expanded(&id);
                 }
             }
-            self.transcript.remeasure_items(0..count);
+            // Folded turns and tool groups open too.
+            use crate::model::timeline::TimelineRow;
+            for row in self.state.timeline_rows(&thread) {
+                if let TimelineRow::TurnFold {
+                    key,
+                    expanded: false,
+                    ..
+                } = row
+                {
+                    self.state.toggle_turn_expanded(&thread, &key);
+                }
+            }
+            for row in self.state.timeline_rows(&thread) {
+                if let TimelineRow::WorkGroup {
+                    anchor,
+                    expanded: false,
+                    ..
+                } = row
+                {
+                    self.state.toggle_group_expanded(&anchor);
+                }
+            }
+            self.refresh_rows(&[]);
+            self.transcript.remeasure();
             cx.notify();
         }
     }

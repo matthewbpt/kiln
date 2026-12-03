@@ -516,6 +516,8 @@ pub enum ItemKind {
         summary: String,
         status: ToolStatus,
         detail: String,
+        /// What the call is, for its label in the conversation (see `model::timeline::tools`).
+        call: ToolCallKind,
     },
     Approval {
         request_id: RequestId,
@@ -545,7 +547,20 @@ pub enum ItemKind {
     Notice {
         text: String,
         tone: NoticeTone,
+        /// A notification (background work reporting back), which starts a response of its own;
+        /// otherwise a compaction.
+        notification: bool,
     },
+    /// A plan the agent proposes (`proposed_plan`). Never folded into its turn.
+    ProposedPlan {
+        markdown: String,
+        streaming: bool,
+    },
+    /// A delegated task or subagent, as T3's inline task card shows it.
+    Task(TaskCard),
+    /// The user stopped the turn (`run_interrupt_request` / `run_interrupt_result`): never shown,
+    /// but the turn stays open.
+    Interrupted,
     /// An agent asks for a secret in a private card.
     SecretRequest(SecretCard),
 }
@@ -633,7 +648,92 @@ pub struct ChangedFile {
 pub struct TranscriptItem {
     pub id: ItemId,
     pub created_at: DateTime<Utc>,
+    /// The turn the item belongs to.
+    pub turn: TurnRef,
     pub kind: ItemKind,
+}
+
+/// Which turn (run) an item belongs to, and when it last changed: what folds a finished turn and
+/// times it ("Worked for 23s").
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TurnRef {
+    pub run_id: Option<String>,
+    pub updated_at: Option<DateTime<Utc>>,
+}
+
+/// What a tool call is, beyond the name and text it shows.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum ToolCallKind {
+    #[default]
+    Other,
+    /// A shell command.
+    Command {
+        command: String,
+    },
+    /// A file the call changed.
+    FileChange {
+        path: String,
+    },
+    /// A code search.
+    FileSearch {
+        pattern: String,
+    },
+    WebSearch {
+        query: String,
+    },
+    /// A provider or MCP tool, with its input and output as sent.
+    Dynamic {
+        tool_name: String,
+        input: serde_json::Value,
+        output: Option<serde_json::Value>,
+    },
+}
+
+/// A delegated task or subagent in the conversation (T3's `SubagentTimelineLink`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TaskCard {
+    pub subagent_id: String,
+    pub title: String,
+    pub status: SubagentStatus,
+    /// The thread it runs in, when it has one here: what clicking the card opens.
+    pub child: Option<ThreadId>,
+    /// Started by `delegate_task` (not by the provider itself).
+    pub app_owned: bool,
+    pub started_at: Option<DateTime<Utc>>,
+    pub completed_at: Option<DateTime<Utc>>,
+    /// Its latest progress or result line.
+    pub detail: Option<String>,
+}
+
+/// A task card's status, as the wire item status reads (`STATUS_VISUALS`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubagentStatus {
+    Queued,
+    Running,
+    Waiting,
+    Idle,
+    Completed,
+    Failed,
+    Stopped,
+}
+
+impl SubagentStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Queued => "Queued",
+            Self::Running => "Running",
+            Self::Waiting => "Waiting",
+            Self::Idle => "Idle · resumable",
+            Self::Completed => "Completed",
+            Self::Failed => "Failed",
+            Self::Stopped => "Stopped",
+        }
+    }
+
+    /// Still going (`isOrchestrationV2WorkActive`).
+    pub fn is_active(self) -> bool {
+        matches!(self, Self::Queued | Self::Running | Self::Waiting)
+    }
 }
 
 impl TranscriptItem {

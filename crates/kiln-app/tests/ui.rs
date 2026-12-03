@@ -4564,6 +4564,7 @@ fn long_conversation_scrolled_mid_way(
     let tx = pushed.borrow().clone().unwrap();
     let items = (0..80)
         .map(|i| TranscriptItem {
+            turn: Default::default(),
             id: ItemId::new(format!("long-{i}")),
             created_at: Utc::now(),
             kind: ItemKind::AssistantMessage {
@@ -4672,5 +4673,92 @@ fn the_add_environment_dialog_keeps_the_scroll_wheel_from_the_conversation(
         );
         window.render_frame(cx);
         assert!(window.try_find("add-environment").is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn a_finished_turn_shows_collapsed_and_opens_on_click(cx: &mut TestAppContext) {
+    // The demo's "Review the migration plan" turn: commands, a thread read, a delegated task and
+    // an edit before its answer.
+    let (window, workspace, _, _, _) = open_sized(cx, size(px(1200.), px(1400.)));
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.click("thread-t-review", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("turn-fold-run-r1").is_some(),
+            "a Worked-for row"
+        );
+        assert!(
+            window.try_find("message-r2").is_some(),
+            "the final answer shows"
+        );
+        assert!(
+            window.try_find("message-r1a").is_none(),
+            "the commentary before it is folded"
+        );
+        assert!(
+            window.try_find("work-group-r1b").is_none(),
+            "so is the work"
+        );
+
+        window.click("turn-fold-run-r1", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("message-r1a").is_some(),
+            "open: the commentary"
+        );
+        assert!(
+            window.try_find("work-group-r1b").is_some(),
+            "open: the tool group"
+        );
+        assert!(
+            window.try_find("task-card-task-layout").is_some(),
+            "open: the delegated task's card"
+        );
+        assert!(
+            window.try_find("item-r1e").is_none(),
+            "the delegate_task call itself gives way to its card"
+        );
+    });
+    let labels = cx.read(|cx| {
+        let state = workspace.read(cx).state();
+        state.timeline_rows(&ThreadId::new("t-review"))
+    });
+    assert!(
+        labels.iter().any(|row| matches!(row,
+            kiln_app::model::timeline::TimelineRow::WorkGroup { summary, .. }
+                if summary == "Ran 2 commands and read 1 thread")),
+        "{labels:#?}"
+    );
+
+    step_in(cx, window, &|window, cx| {
+        // The group opens into one line per call.
+        window.click("work-group-r1b", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("item-r1b").is_some());
+        assert!(window.try_find("item-r1d").is_some());
+        // Clicking the fold again closes the turn.
+        window.click("turn-fold-run-r1", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("message-r1a").is_none());
+        assert!(window.try_find("message-r2").is_some());
+    });
+}
+
+#[gpui_kit::test]
+fn a_task_card_opens_the_tasks_thread(cx: &mut TestAppContext) {
+    let (window, workspace, _, _, _) = open_sized(cx, size(px(1200.), px(1400.)));
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.click("thread-t-review", cx);
+        window.render_frame(cx);
+        window.click("turn-fold-run-r1", cx);
+        window.render_frame(cx);
+        window.click("task-card-task-layout", cx);
+        assert_eq!(
+            workspace.read(cx).state().selected(),
+            Some(&ThreadId::new("t-task-layout"))
+        );
     });
 }

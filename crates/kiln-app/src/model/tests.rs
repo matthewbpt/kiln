@@ -57,6 +57,7 @@ fn thread(id: &str, project: &str, updated: i64) -> ThreadShell {
 
 fn item(id: &str, kind: ItemKind) -> TranscriptItem {
     TranscriptItem {
+        turn: Default::default(),
         id: ItemId::new(id),
         created_at: t(1),
         kind,
@@ -274,6 +275,7 @@ fn transcript_items_append_update_by_id_and_stream_deltas() {
         item: item(
             "tool",
             ItemKind::ToolCall {
+                call: Default::default(),
                 name: "bash".into(),
                 summary: "ls".into(),
                 status: ToolStatus::Running,
@@ -286,6 +288,7 @@ fn transcript_items_append_update_by_id_and_stream_deltas() {
         item: item(
             "tool",
             ItemKind::ToolCall {
+                call: Default::default(),
                 name: "bash".into(),
                 summary: "ls".into(),
                 status: ToolStatus::Completed,
@@ -464,6 +467,7 @@ fn composer_submit_emits_send_appends_user_message_clears_draft_and_bumps_thread
     let out = s.apply(Update::ItemUpserted {
         thread_id: a1.clone(),
         item: TranscriptItem {
+            turn: Default::default(),
             id: message_id,
             created_at: t(10),
             kind: ItemKind::UserMessage {
@@ -1793,6 +1797,7 @@ fn images_the_server_has_are_fetched_once_and_a_sent_message_keeps_its_own_bytes
         ..from_server.clone()
     };
     let message = |attachments: Vec<MessageAttachment>| TranscriptItem {
+        turn: Default::default(),
         id: ItemId::new("m1"),
         created_at: t(1),
         kind: ItemKind::UserMessage {
@@ -1841,6 +1846,7 @@ fn images_the_server_has_are_fetched_once_and_a_sent_message_keeps_its_own_bytes
     s.apply(Update::ItemUpserted {
         thread_id: a1.clone(),
         item: TranscriptItem {
+            turn: Default::default(),
             id: message_id,
             created_at: t(10),
             kind: ItemKind::UserMessage {
@@ -2131,6 +2137,7 @@ fn a_finished_message_asks_once_for_each_local_image_it_names() {
     let mut s = state();
     let a1 = ThreadId::new("a1");
     let message = |streaming: bool| TranscriptItem {
+        turn: Default::default(),
         id: ItemId::new("m1"),
         created_at: t(1),
         kind: ItemKind::AssistantMessage {

@@ -463,6 +463,7 @@ impl Shared {
         self.broadcast(Update::ItemUpserted {
             thread_id: thread_id.clone(),
             item: TranscriptItem {
+                turn: Default::default(),
                 id: ItemId::new(format!("error-{}", uuid::Uuid::new_v4())),
                 created_at: Utc::now(),
                 kind: ItemKind::Error {

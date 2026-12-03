@@ -19,7 +19,7 @@
 //! `--diff` / `--files` / `--tasks` open the right panel on Changes / Files / Tasks;
 //! `--open-task ID` clicks a task of the selected thread (a detail pane, or a read through a link).
 //! `--open-link HREF` clicks a transcript link (`crates/x.rs:42`); `--expand-tools` opens the
-//! tool calls' output.
+//! folded turns, tool groups and tool calls' output.
 //! `--select-thread ID` opens a thread by id (tasks are not in the sidebar list).
 //! Env: KILN_HOME (use a temp dir!). `KILN_DEMO_DOG1=1` adds DOG1's "Ship DOG1" thread to `--demo`
 //! (`--select-thread t-dogfood`: notices, a thread link, an inline image, a secret card).

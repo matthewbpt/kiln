@@ -138,6 +138,7 @@ fn streamed_changes_become_item_upserts() {
         detail.push_str(" more");
     }
     next.push(TranscriptItem {
+        turn: Default::default(),
         id: ItemId::new("new"),
         created_at: Utc.timestamp_opt(1_800_000_000, 0).unwrap(),
         kind: ItemKind::UserMessage {
