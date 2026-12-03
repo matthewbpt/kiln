@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Kiln
+GenericName=Coding Agent Harness
+Comment=Run and orchestrate coding agents
+Exec=kiln
+Icon=kiln
+Terminal=false
+Categories=Development;
+StartupWMClass=kiln
