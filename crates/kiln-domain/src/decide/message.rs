@@ -350,6 +350,7 @@ fn start_or_queue(ctx: &mut Ctx, message: &MessageDispatch) -> Result<(), Reject
         let item_ordinal = next_turn_item_ordinal(&ctx.projection, &run);
         let item = user_turn_item(
             &chat,
+            &ctx.projection.subagents,
             &run,
             Some(provider_thread.id.clone()),
             InputIntent::TurnStart,
@@ -723,6 +724,7 @@ fn steer(ctx: &mut Ctx, message: &MessageDispatch, target_id: &RunId) -> Result<
     let ordinal = next_turn_item_ordinal(projection, &target);
     let item = user_turn_item(
         &chat,
+        &projection.subagents,
         &target,
         target.provider_thread_id.clone(),
         InputIntent::Steer,

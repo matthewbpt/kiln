@@ -1187,3 +1187,191 @@ fn a_send_from_another_thread_makes_no_follow_up() {
     );
     assert_eq!(child_run(&world, 2).delegated_task_id, None);
 }
+
+// --- ORC4: a wake shows as a notification, the provider gets the detail ----------------------
+
+/// The parent's turn item for the wake run's input.
+fn wake_item(world: &World) -> &kiln_protocol::orchestration::KnownTurnItem {
+    let id = ids::user_turn_item(&wake_run(world).user_message_id);
+    world
+        .parent()
+        .turn_items
+        .iter()
+        .filter_map(|i| i.known())
+        .find(|i| i.id == id)
+        .expect("the wake's input item")
+}
+
+fn land_parent_turn(world: &mut World) {
+    world.ingest_parent_done();
+    let now = world.now();
+    let plan = ingest(
+        &support::capture_landed(1),
+        &world.threads[&ThreadId::from(PARENT)],
+        &world.caps,
+        now,
+        &mut world.ids,
+    )
+    .unwrap();
+    world.commit(&plan);
+}
+
+#[test]
+fn a_wake_starting_on_an_idle_parent_is_a_notification_item_not_a_user_message() {
+    let mut world = World::with_running_parent();
+    world.dispatch(delegate_command(Some("always"))).unwrap();
+    child_started(&mut world);
+    child_says(&mut world, "the bug is in foo.rs");
+    child_finishes(&mut world, TurnOutcome::Completed);
+    land_parent_turn(&mut world);
+    world.settle_child().unwrap();
+
+    let item = serde_json::to_value(wake_item(&world)).unwrap();
+    assert_eq!(item["type"], "notification");
+    assert_eq!(item["outcome"], "completed");
+    assert_eq!(item["summary"], "Delegated task \"Bug hunt\" finished");
+    assert_eq!(
+        item["source"],
+        json!({"kind": "delegated_task", "taskIds": [task_id()], "childThreadId": child_id()})
+    );
+    assert!(item.get("text").is_none() && item.get("messageId").is_none());
+    // The message (the provider's input) keeps the full detail.
+    let message = world
+        .parent()
+        .messages
+        .iter()
+        .find(|m| m.id == wake_run(&world).user_message_id)
+        .unwrap();
+    assert!(message.text.ends_with("[completed]:\nthe bug is in foo.rs"));
+}
+
+#[test]
+fn a_queued_wake_becomes_a_notification_item_when_it_starts() {
+    let mut world = finished_child("always", "done");
+    world.settle_child().unwrap();
+    assert_eq!(wake_run(&world).status, RunStatus::Queued);
+    land_parent_turn(&mut world);
+    assert_ne!(wake_run(&world).status, RunStatus::Queued);
+    assert!(matches!(
+        &wake_item(&world).body,
+        TurnItemBody::Notification(n) if n.summary == "Delegated task \"Bug hunt\" finished"
+    ));
+}
+
+#[test]
+fn completion_notification_summaries_follow_t3() {
+    use kiln_domain::completion_notification;
+    use kiln_protocol::orchestration::{DelegatedCompletionRef, NotificationOutcome};
+    let base = sample_task();
+    let task = |id: &str, title: Option<&str>, status: ItemStatus| {
+        kiln_protocol::orchestration::Subagent {
+            id: id.into(),
+            title: title.map(str::to_owned),
+            prompt: format!("{id} prompt\nsecond line"),
+            status,
+            ..base.clone()
+        }
+    };
+    let reference = |ids: &[&str]| DelegatedCompletionRef {
+        parent_run_id: base.run_id.clone().unwrap(),
+        generation: 1,
+        task_ids: ids.iter().map(|&id| NodeId::from(id)).collect(),
+    };
+    let tasks = vec![
+        task("a", Some("Review src/math.ts"), ItemStatus::Completed),
+        task("b", Some("Write tests"), ItemStatus::Completed),
+        task("c", None, ItemStatus::Failed),
+        task("d", Some(" "), ItemStatus::Interrupted),
+    ];
+
+    let one = completion_notification(&reference(&["a"]), &tasks);
+    assert_eq!(
+        one.summary,
+        "Delegated task \"Review src/math.ts\" finished"
+    );
+    assert_eq!(one.outcome, NotificationOutcome::Completed);
+    // No title: the prompt's first line.
+    let failed = completion_notification(&reference(&["c"]), &tasks);
+    assert_eq!(failed.summary, "Delegated task \"c prompt\" failed");
+    assert_eq!(failed.outcome, NotificationOutcome::Failed);
+    let stopped = completion_notification(&reference(&["d"]), &tasks);
+    assert_eq!(stopped.summary, "Delegated task \"d prompt\" stopped");
+    assert_eq!(stopped.outcome, NotificationOutcome::Cancelled);
+    // An unknown task: no label, outcome unknown.
+    let unknown = completion_notification(&reference(&["zz"]), &tasks);
+    assert_eq!(unknown.summary, "Delegated task finished");
+    assert_eq!(unknown.outcome, NotificationOutcome::Unknown);
+    assert_eq!(
+        unknown.source,
+        json!({"kind": "delegated_task", "taskIds": ["zz"]})
+    );
+
+    // Several: counted out of what the run delegated, labels listed, no childThreadId.
+    let two = completion_notification(&reference(&["a", "b"]), &tasks);
+    assert_eq!(
+        two.summary,
+        "2 of 4 delegated tasks finished: Review src/math.ts, Write tests"
+    );
+    assert_eq!(
+        two.source,
+        json!({"kind": "delegated_task", "taskIds": ["a", "b"]})
+    );
+    let all = completion_notification(&reference(&["a", "b", "c", "d"]), &tasks);
+    assert_eq!(
+        all.summary,
+        "4 delegated tasks failed: Review src/math.ts, Write tests, c prompt, d prompt"
+    );
+
+    // Long labels are cut to 80 characters.
+    let long = vec![task("e", Some(&"a".repeat(100)), ItemStatus::Completed)];
+    assert_eq!(
+        completion_notification(&reference(&["e"]), &long).summary,
+        format!("Delegated task \"{}…\" finished", "a".repeat(79))
+    );
+}
+
+/// T3's own `notificationTurnItem` output (`delegated_completion_notice.json`): the wake's
+/// user-message item becomes this notification, byte for byte (key order included).
+#[test]
+fn completion_notification_items_match_t3_fixture() {
+    use kiln_protocol::orchestration::{DelegatedCompletionRef, Subagent, TurnItem};
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../kiln-protocol/tests/fixtures/delegated_completion_notice.json"
+    ))
+    .unwrap();
+    let base = sample_task();
+    let tasks: Vec<Subagent> = fixture["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| Subagent {
+            id: t["id"].as_str().unwrap().into(),
+            run_id: Some(t["runId"].as_str().unwrap().into()),
+            title: t["title"].as_str().map(str::to_owned),
+            prompt: t["prompt"].as_str().unwrap().to_owned(),
+            status: serde_json::from_value(t["status"].clone()).unwrap(),
+            child_thread_id: Some(t["childThreadId"].as_str().unwrap().into()),
+            ..base.clone()
+        })
+        .collect();
+    let message: TurnItem = serde_json::from_value(fixture["userMessage"].clone()).unwrap();
+    for case in fixture["cases"].as_array().unwrap() {
+        let completion = DelegatedCompletionRef {
+            parent_run_id: fixture["parentRunId"].as_str().unwrap().into(),
+            generation: 1,
+            task_ids: serde_json::from_value(case["taskIds"].clone()).unwrap(),
+        };
+        let mut item = message.clone();
+        let TurnItem::Known(known) = &mut item else {
+            panic!("a known item")
+        };
+        known.body =
+            TurnItemBody::Notification(kiln_domain::completion_notification(&completion, &tasks));
+        assert_eq!(
+            serde_json::to_string(&item).unwrap(),
+            serde_json::to_string(&case["item"]).unwrap(),
+            "{}",
+            case["taskIds"]
+        );
+    }
+}

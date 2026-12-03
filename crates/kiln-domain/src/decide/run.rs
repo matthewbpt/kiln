@@ -343,6 +343,7 @@ pub(super) fn respond(ctx: &mut Ctx, command: &Command) -> Result<(), Rejection>
         };
         let mut item = user_turn_item(
             &message,
+            &[],
             &run,
             run.provider_thread_id.clone(),
             InputIntent::Steer,
