@@ -974,7 +974,12 @@ The flow in `apps/server/src/orchestration-v2/ThreadLaunchService.ts`:
    With the `static` naming setting it becomes `<prefix>/<hex>` (`formatGeneratedBranchName`, `:40`).
    An LLM branch name is generated in parallel from the first message, and the temporary branch is
    renamed once the worktree exists (`:1016-1070`; temporary names are recognised by
-   `isTemporaryWorktreeBranch`, `git.ts:128`).
+   `isTemporaryWorktreeBranch`, `git.ts:128`). In the default `static` mode the model returns only
+   a 2-6 word fragment and `formatGeneratedBranchName` makes it `<prefix>/<sanitizeBranchFragment>`
+   (fragment at most 64 chars, `update` if empty), so `t3/fix-login-bug`; `renameBranch`
+   (`GitVcsDriverCore.ts:7516`) then takes a free variant (`-1`…`-100`, flattened to `t3-…` when a
+   plain `t3` branch exists). `delegate_task` with `isolation:"worktree"` passes only a `baseRef`,
+   so its child gets the same temporary branch, named from the task prompt (not the title).
    **Kiln:** the prefix is ours, `kiln/<8 hex>`, or `worktreeBranchPrefix` from
    `<home>/settings.json` (`kiln-server/src/server_settings.rs`; never sent to clients). T3's
    `t3/<hex>`, `t3-<hex>` and `t3code…` names stay recognised as temporary whatever the prefix.
@@ -1314,8 +1319,9 @@ What runs today, and where it differs from upstream.
   (a `workspace-preparation:<run>` command-execution row shows it) and `orchestrator/prepare.rs`
   prepares it in the background (`after_commit` sees the `run.created`): `prepared-run.progress`
   (`worktree`) → `kiln_git::worktree::create_worktree` → `thread.metadata.update` (branch, worktree
-  path) → the branch is renamed from the first message (`rename_branch`; the name is the first
-  five words, not an LLM) → `progress` (`setup`) → the setup script (project script with
+  path) → the branch is renamed from the first message to `<prefix>/<slug>`
+  (`generated_branch_name` + `rename_branch`; the slug is the message's first five words, not an
+  LLM) → `progress` (`setup`) → the setup script (project script with
   `runOnWorktreeCreate`, else `t3.json`'s) run to completion with `T3CODE_PROJECT_ROOT` /
   `T3CODE_WORKTREE_PATH` → `prepared-run.release` (which creates the checkpoint scope and the
   `provider-turn.start` effect). A failure ends the run `failed` with `workspace_preparation_failed`

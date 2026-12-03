@@ -559,12 +559,12 @@ async fn a_drafts_first_send_launches_a_thread_in_a_new_worktree_and_in_no_proje
     });
     let shell = next(&rx, |u| match u {
         Update::LaunchFailed { message, .. } => panic!("launch refused: {message}"),
-        // The server binds a temporary `t3/<hex>` branch and the worktree, then names the branch
-        // after the first message once the worktree exists.
+        // The server binds a temporary `kiln/<hex>` branch and the worktree, then names the
+        // branch after the first message, under the same prefix, once the worktree exists.
         Update::ThreadUpserted(t)
             if t.id == thread_id
                 && t.worktree_path.is_some()
-                && t.branch.as_deref() == Some("add-a-changelog") =>
+                && t.branch.as_deref() == Some("kiln/add-a-changelog") =>
         {
             Some(t.clone())
         }

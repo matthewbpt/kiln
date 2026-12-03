@@ -63,7 +63,7 @@ async fn the_branch_is_renamed_from_the_first_message_before_the_agent_starts() 
     let thread = launched["threadId"].as_str().unwrap().to_owned();
     assert_eq!(launched["projection"]["runs"][0]["status"], "preparing");
     let finished = projection_when(&mut rpc, &thread, done).await;
-    assert_eq!(finished["thread"]["branch"], "fix-the-login-bug");
+    assert_eq!(finished["thread"]["branch"], "kiln/fix-the-login-bug");
     let branches = std::process::Command::new("git")
         .args(["branch", "--format=%(refname:short)"])
         .current_dir(repo.path())
@@ -71,10 +71,15 @@ async fn the_branch_is_renamed_from_the_first_message_before_the_agent_starts() 
         .unwrap();
     let branches = String::from_utf8_lossy(&branches.stdout);
     assert!(
-        branches.lines().any(|b| b == "fix-the-login-bug"),
+        branches.lines().any(|b| b == "kiln/fix-the-login-bug"),
         "{branches}"
     );
-    assert!(!branches.contains("kiln/"), "{branches}");
+    // The temporary `kiln/<hex>` branch is gone.
+    assert_eq!(
+        branches.lines().filter(|b| b.starts_with("kiln/")).count(),
+        1,
+        "{branches}"
+    );
 }
 
 #[tokio::test]
@@ -206,5 +211,5 @@ async fn generated_branches_take_the_prefix_from_the_settings() {
     let thread = launched["threadId"].as_str().unwrap().to_owned();
     // Still recognised as temporary, so it is renamed from the first message.
     let finished = projection_when(&mut rpc, &thread, done).await;
-    assert_eq!(finished["thread"]["branch"], "fix-the-login-bug");
+    assert_eq!(finished["thread"]["branch"], "team/fix-the-login-bug");
 }

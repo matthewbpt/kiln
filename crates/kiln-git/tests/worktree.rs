@@ -215,6 +215,27 @@ async fn renames_temporary_branch_avoiding_taken_names() {
     );
 }
 
+#[tokio::test]
+async fn renames_to_a_prefixed_name_avoiding_taken_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = init_repo(tmp.path());
+    let created = create_worktree(CreateWorktree {
+        repo: &repo,
+        base_ref: "main",
+        branch: None,
+        branch_prefix: DEFAULT_WORKTREE_BRANCH_PREFIX,
+        worktrees_dir: &tmp.path().join("wt"),
+        start_from_origin: false,
+    })
+    .await
+    .unwrap();
+    git(&repo, &["branch", "kiln/fix-login", "main"]);
+    let renamed = rename_branch(&created.path, &created.branch, "kiln/fix-login")
+        .await
+        .unwrap();
+    assert_eq!(renamed, "kiln/fix-login-1");
+}
+
 #[test]
 fn recognises_temporary_branches() {
     // From t3code packages/shared/src/git.test.ts.

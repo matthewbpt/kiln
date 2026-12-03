@@ -20,8 +20,16 @@ use super::Orchestrator;
 const SETUP_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const FAILURE_CODE: &str = "workspace_preparation_failed";
 
+/// The name a temporary worktree branch is renamed to: `<prefix>/<slug>`, as T3's
+/// `formatGeneratedBranchName` in its default `static` mode makes `t3/<slug>`. T3 has a model
+/// name the branch from the first message (2-6 words); its first words stand in for that here.
+/// [`kiln_git::worktree::rename_branch`] then avoids a taken name, as T3 does.
+pub(crate) fn generated_branch_name(prefix: &str, message: &str) -> String {
+    format!("{prefix}/{}", branch_fragment(message))
+}
+
 /// `sanitizeBranchFragment`: a slug of the first words of the message.
-pub(crate) fn branch_fragment(text: &str) -> String {
+fn branch_fragment(text: &str) -> String {
     let lowered = text.to_lowercase();
     let mut slug = String::new();
     for word in lowered.split_whitespace().take(5) {
@@ -203,15 +211,14 @@ impl Orchestrator {
         }
 
         // A generated `kiln/<hex>` (or T3's `t3/<hex>`) branch gets a name that says what the
-        // thread is for.
+        // thread is for, under the same prefix.
+        let prefix = crate::server_settings::worktree_branch_prefix(&self.inner.home);
         if let (Some(cwd), Some(old)) = (worktree.as_deref(), branch.clone())
-            && kiln_git::worktree::is_temporary_worktree_branch(
-                &old,
-                &crate::server_settings::worktree_branch_prefix(&self.inner.home),
-            )
+            && kiln_git::worktree::is_temporary_worktree_branch(&old, &prefix)
             && !message.trim().is_empty()
         {
-            match kiln_git::worktree::rename_branch(cwd, &old, &branch_fragment(&message)).await {
+            let wanted = generated_branch_name(&prefix, &message);
+            match kiln_git::worktree::rename_branch(cwd, &old, &wanted).await {
                 Ok(renamed) if renamed != old => {
                     let update = self
                         .command(json!({
@@ -348,5 +355,33 @@ async fn run_setup_script(
                 }
             ))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::generated_branch_name;
+
+    #[test]
+    fn a_generated_name_is_the_prefix_then_a_slug_of_the_message() {
+        // T3: `formatGeneratedBranchName(<slug of the first message>, {mode: "static", prefix})`.
+        assert_eq!(
+            generated_branch_name("kiln", "Ticket ORC2 for the Kiln repo: resumed delegate"),
+            "kiln/ticket-orc2-for-the-kiln"
+        );
+        assert_eq!(
+            generated_branch_name("team", "Fix the login bug"),
+            "team/fix-the-login-bug"
+        );
+    }
+
+    #[test]
+    fn a_generated_name_falls_back_to_update_and_stays_short() {
+        assert_eq!(generated_branch_name("kiln", "!!! ???"), "kiln/update");
+        let long = "a".repeat(200);
+        let name = generated_branch_name("kiln", &long);
+        assert!(name.starts_with("kiln/a"), "{name}");
+        // `sanitizeBranchFragment` keeps at most 64 characters after the prefix.
+        assert!(name.len() <= "kiln/".len() + 64, "{name}");
     }
 }
