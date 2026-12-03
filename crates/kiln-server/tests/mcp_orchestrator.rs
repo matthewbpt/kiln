@@ -496,7 +496,8 @@ async fn a_worktree_delegate_gets_its_own_worktree_and_never_touches_the_parents
         .expect("the child is bound to a worktree")
         .to_owned();
     let branch = projection["thread"]["branch"].as_str().unwrap().to_owned();
-    assert_ne!(branch, "main");
+    // T3 names it `t3/<slug of the task>`; ours takes the configured prefix, `kiln` by default.
+    assert_eq!(branch, "kiln/isolated-work");
     let worktree_path = std::path::Path::new(&worktree);
     assert_ne!(
         worktree_path.canonicalize().unwrap(),
@@ -621,4 +622,35 @@ async fn a_send_to_a_finished_delegate_is_a_new_task_whose_result_wakes_the_pare
     assert_eq!(status["status"], "completed");
     assert_eq!(status["summary"], "follow-up result");
     assert_eq!(status["childRunId"], sent["runId"]);
+}
+
+#[tokio::test]
+async fn a_worktree_delegates_branch_takes_the_configured_prefix() {
+    let fake = FakeProvider::new();
+    let harness = Harness::start_fake(&fake).await;
+    std::fs::write(
+        harness.home.path().join("settings.json"),
+        r#"{"worktreeBranchPrefix": "team/"}"#,
+    )
+    .unwrap();
+    let repo = init_repo();
+    let (mut rpc, mut mcp) = delegating_parent(&fake, &harness, repo.path()).await;
+
+    fake.script(|ctx| reply(ctx, "child result"));
+    let task = mcp
+        .tool(
+            "delegate_task",
+            json!({"task": "Fix the login bug", "title": "Login fix", "mode": "async",
+                   "isolation": "worktree"}),
+        )
+        .await
+        .expect("delegate");
+    let child = task["childThreadId"].as_str().unwrap().to_owned();
+    let projection = child_finished(&mut rpc, &child).await;
+    let branch = projection["thread"]["branch"].as_str().unwrap();
+    // Named from the task, as T3 names it from the initial message, not from the title.
+    assert_eq!(branch, "team/fix-the-login-bug");
+    let worktree = std::path::Path::new(projection["thread"]["worktreePath"].as_str().unwrap());
+    assert_eq!(git_out(worktree, &["branch", "--show-current"]), branch);
+    fake.release("parent");
 }
