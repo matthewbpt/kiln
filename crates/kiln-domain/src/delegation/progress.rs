@@ -4,7 +4,7 @@
 use kiln_protocol::ids::{NodeId, RunId, RuntimeRequestId};
 use kiln_protocol::orchestration::{
     ItemStatus, Run, RunStatus, RuntimeRequestKind, RuntimeRequestStatus, Subagent,
-    ThreadProjection,
+    ThreadForkedFrom, ThreadProjection,
 };
 use serde::Serialize;
 
@@ -50,6 +50,63 @@ fn holds_completion(task: &Subagent) -> bool {
             .completion_delivery
             .as_ref()
             .is_some_and(|delivery| matches!(delivery.state, Pending | Claimed)))
+}
+
+/// The child as one of its tasks sees it. A follow-up owns the runs that carry its id and the
+/// wakes their own delegated work started (`delegatedTaskRuns`); the original task, whose runs
+/// carry no id, sees the whole child.
+pub(crate) fn task_view<'a>(
+    child: &'a ThreadProjection,
+    task_id: &NodeId,
+) -> std::borrow::Cow<'a, ThreadProjection> {
+    use std::collections::BTreeSet;
+    let mut owned: BTreeSet<&RunId> = child
+        .runs
+        .iter()
+        .filter(|run| run.delegated_task_id.as_ref() == Some(task_id))
+        .map(|run| &run.id)
+        .collect();
+    let original = matches!(
+        &child.thread.forked_from,
+        Some(ThreadForkedFrom::Node { node_id }) if node_id == task_id
+    );
+    if original && owned.is_empty() {
+        return std::borrow::Cow::Borrowed(child);
+    }
+    let untagged: BTreeSet<&RunId> = child
+        .runs
+        .iter()
+        .filter(|run| run.delegated_task_id.is_none())
+        .map(|run| &run.id)
+        .collect();
+    loop {
+        let wakes: Vec<&RunId> = child
+            .messages
+            .iter()
+            .filter_map(|message| {
+                let run_id = message.run_id.as_ref()?;
+                let wake = message.delegated_completion.as_ref()?;
+                (untagged.contains(run_id)
+                    && !owned.contains(run_id)
+                    && owned.contains(&wake.parent_run_id))
+                .then_some(run_id)
+            })
+            .collect();
+        if wakes.is_empty() {
+            break;
+        }
+        owned.extend(wakes);
+    }
+    let runs = child
+        .runs
+        .iter()
+        .filter(|run| owned.contains(&run.id))
+        .cloned()
+        .collect();
+    std::borrow::Cow::Owned(ThreadProjection {
+        runs,
+        ..child.clone()
+    })
 }
 
 /// The run that settles a child: the latest one that ran (`resultRun`).
@@ -155,6 +212,8 @@ pub fn task_snapshot(
     task_id: &NodeId,
 ) -> Option<TaskSnapshot> {
     let task = app_owned_task(&parent.subagents, task_id)?;
+    let child = task_view(child, task_id);
+    let child = child.as_ref();
     let state = work_state(child);
     let first = child.runs.iter().min_by_key(|run| run.ordinal);
     let latest = child

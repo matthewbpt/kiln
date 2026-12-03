@@ -10,11 +10,13 @@
 //! - [`work_state`] and [`task_snapshot`]: what `task_status` reports.
 //! - [`remote_request`], [`remote_complete`]: tasks that run in a linked environment.
 //!
-//! Not modelled yet: `context-transfer.created` records, follow-ups to a finished child or
-//! remote task, worktree isolation (`defer_start` prepared runs).
+//! - [`subagent_follow_up`]: a message that starts a run on a finished child becomes a new task.
+//!
+//! Not modelled yet: `context-transfer.created` records, follow-ups to a remote task.
 
 mod completion;
 mod delivery;
+mod follow_up;
 mod progress;
 mod remote;
 mod request;
@@ -22,6 +24,7 @@ mod wake;
 
 pub use completion::child_settled;
 pub(crate) use delivery::{acknowledge, dispose, wake_policy};
+pub use follow_up::subagent_follow_up;
 pub use progress::{TaskSnapshot, TaskStatus, WorkState, task_snapshot, work_state};
 pub use remote::{RemoteTaskChild, RemoteTaskRequest, remote_complete, remote_request};
 pub(crate) use request::request;

@@ -855,9 +855,10 @@ impl T3Api for OrchestratorApi {
             .runs
             .iter()
             .find(|r| r.user_message_id.as_str() == message_id);
-        let (run_id, status, delivery) = match run {
+        let (run_id, task_id, status, delivery) = match run {
             Some(run) => (
                 run.id.clone(),
+                run.delegated_task_id.clone(),
                 run_status_name(run.status),
                 if run.status == RunStatus::Queued {
                     "queued"
@@ -869,6 +870,7 @@ impl T3Api for OrchestratorApi {
                 let active = after.runs.iter().rev().find(|r| !terminal(r.status));
                 (
                     active.map(|r| r.id.clone()).unwrap_or_else(|| "".into()),
+                    active.and_then(|r| r.delegated_task_id.clone()),
                     active
                         .map(|r| run_status_name(r.status))
                         .unwrap_or(json!("running")),
@@ -876,15 +878,19 @@ impl T3Api for OrchestratorApi {
                 )
             }
         };
-        Ok(json!({
+        let mut result = json!({
             "threadId": input.thread_id,
             "link": self.link(input.thread_id.as_str(), &after.thread.title),
             "messageId": message_id,
             "runId": run_id,
-            "taskId": null,
-            "status": status,
-            "delivery": delivery,
-        }))
+        });
+        // A run that works for a delegated task names it; others carry no `taskId` at all.
+        if let Some(task_id) = task_id {
+            result["taskId"] = json!(task_id);
+        }
+        result["status"] = status;
+        result["delivery"] = json!(delivery);
+        Ok(result)
     }
 
     async fn thread_wait(&self, _caller: &CallerContext, input: ThreadWaitInput) -> ToolResult {

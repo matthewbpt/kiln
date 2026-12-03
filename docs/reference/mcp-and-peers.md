@@ -977,8 +977,21 @@ id, retries once on `404`, and parses JSON or SSE `data:` lines.
   after each commit on a delegated child (queues the wake, 16 KB inline), `wake_settled` after a
   parent run ends (wake run completed -> `delivered`; interrupted -> offered again), and decides
   `completion-delivery.acknowledge|dispose` / `wake-policy` on the parent. `task_cancel` = dispose
-  + `thread.stop` on the child (+ cancel its queued runs). Not modelled: follow-ups to a finished
-  child, context transfers, worktree isolation (`defer_start`), remote tasks.
+  + `thread.stop` on the child (+ cancel its queued runs). Not modelled: context transfers, remote
+  tasks.
+- **Follow-ups (ORC2, `recordSubagentFollowup`).** After deciding a `message.dispatch` on a
+  delegated child, the server (holding the parent's lock, then the child's) runs
+  `kiln_domain::subagent_follow_up` and commits its events with the message. When the message
+  starts a run or attempt, comes from the parent / a user / a wake (`mayStartSubagentFollowup`),
+  and the original task already has its result: a wake adopts the child's latest open follow-up;
+  otherwise a new task `delegated_task_node(commandId)` is recorded on the parent's
+  `followUpOwnerRun` (latest active run, else the last that ran) with node, subagent row and turn
+  item, `completionWake: always`, delivery `pending`, and the child run gets `delegatedTaskId`; a
+  `stopped` cohort on the owner reopens (`reopenedAfterStop`). A run the child queues for itself
+  (or a restart continuation) inherits `delegatedTaskId` (`continuedTaskId`, `build::new_run`).
+  Each task settles from its own runs (`task_view` = `delegatedTaskRuns`; the original sees the
+  whole child), so `child_settled`, `task_status` and `task_cancel` work on a follow-up id.
+  `t3_thread_send` returns the run's `delegatedTaskId` as `taskId`, omitted when absent (as T3).
 - `T3Api` (`kiln-mcp`): the wait loop lives in the tool layer (`delegate.rs`), so an implementation
   only provides `delegate_task`, `task_status` (read + acknowledge), `task_wait`,
   `task_wake_always`, `task_cancel`.

@@ -492,6 +492,23 @@ impl Orchestrator {
             aggregate_id: thread_id.to_string(),
             command_type: command.command_type().to_owned(),
         };
+        // A message to a delegated child may record a follow-up task on its parent: take the
+        // parent's lock first, as settling a child does. Lineage never changes, so reading it
+        // before the lock is safe.
+        let parent_guard = match &command {
+            Command::MessageDispatch(_) => {
+                let id = thread_id.clone();
+                let parent = self
+                    .blocking(move |store| store.thread_shell(&id))
+                    .await?
+                    .and_then(|shell| shell.lineage.parent_thread_id);
+                match parent {
+                    Some(parent) => Some((self.lock_thread(parent.as_str()).await, parent)),
+                    None => None,
+                }
+            }
+            _ => None,
+        };
         let _guard = self.lock_thread(thread_id.as_str()).await;
         let replay_receipt = receipt.clone();
         if let Some(replayed) = self
@@ -569,6 +586,13 @@ impl Orchestrator {
                 return self.reject(&receipt, rejection.to_string()).await;
             }
         };
+        let plan = match (&parent_guard, &projection) {
+            (Some((_, parent_id)), Some(child)) => {
+                self.with_follow_up(&command, plan, child, parent_id, &caps)
+                    .await?
+            }
+            _ => plan,
+        };
         let committed = self
             .commit(Self::plan_commit(plan, &thread_id, Some(receipt)))
             .await?;
@@ -576,6 +600,42 @@ impl Orchestrator {
             sequence: committed.sequence,
             replayed: committed.replayed,
         })
+    }
+
+    /// Adds to a message's plan the follow-up task it starts on a delegated child, if any
+    /// ([`kiln_domain::subagent_follow_up`]). The caller holds the parent's lock.
+    async fn with_follow_up(
+        &self,
+        command: &Command,
+        mut plan: Plan,
+        child: &ThreadProjection,
+        parent_id: &ThreadId,
+        caps: &Caps,
+    ) -> Result<Plan, DispatchError> {
+        let id = parent_id.clone();
+        let Some(parent) = self
+            .blocking(move |store| store.thread_projection(&id))
+            .await?
+        else {
+            return Ok(plan);
+        };
+        match kiln_domain::subagent_follow_up(
+            command,
+            &plan,
+            child,
+            &parent,
+            caps,
+            self.now(),
+            &mut UuidIds,
+        ) {
+            Ok(follow_up) => {
+                plan.events.extend(follow_up.events);
+                plan.effects.extend(follow_up.effects);
+            }
+            // The message itself stands; only its task bookkeeping is lost.
+            Err(rejection) => tracing::warn!(%parent_id, %rejection, "follow-up task rejected"),
+        }
+        Ok(plan)
     }
 
     /// Moves the pending uploads a message names into its thread (see `crate::attachments`),

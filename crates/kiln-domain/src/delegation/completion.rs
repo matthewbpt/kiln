@@ -6,15 +6,16 @@ use kiln_protocol::orchestration::{
     CohortDisposition, CompletionDelivery, CompletionDeliveryState, CompletionWake,
     ConversationMessage, DelegatedCompletionCohort, DelegatedCompletionDelivery,
     DelegatedCompletionRef, EventBody, ItemStatus, MessageDispatch, NodeStatus, Run, RunStatus,
-    Subagent, ThreadForkedFrom, ThreadProjection, TurnItem, TurnItemBody,
+    Subagent, SubagentOrigin, ThreadForkedFrom, ThreadProjection, TurnItem, TurnItemBody,
 };
 use kiln_protocol::time::Timestamp;
 use serde_json::json;
 
-use super::progress::{WorkState, result_run, work_state};
+use super::progress::{WorkState, result_run, task_view, work_state};
 use super::{app_owned_task, is_terminal, wake_text};
 use crate::ctx::{Ctx, Meta, Origin};
 use crate::decide::dispatch_message;
+use crate::projection::apply;
 use crate::query::is_active;
 use crate::{Caps, IdSource, Plan, Rejection};
 
@@ -244,7 +245,7 @@ pub(super) fn emit_delivery(ctx: &mut Ctx, plan: DeliveryPlan) -> Result<(), Rej
     Ok(())
 }
 
-fn node_status(status: ItemStatus) -> NodeStatus {
+pub(super) fn node_status(status: ItemStatus) -> NodeStatus {
     match status {
         ItemStatus::Completed => NodeStatus::Completed,
         ItemStatus::Failed => NodeStatus::Failed,
@@ -317,28 +318,42 @@ fn terminal_status(status: RunStatus) -> Option<ItemStatus> {
     }
 }
 
-/// The task a child thread belongs to, on the parent.
-fn task_of_child<'a>(
-    parent: &'a ThreadProjection,
-    child: &ThreadProjection,
-) -> Option<&'a Subagent> {
+/// The tasks a child thread works for on the parent: the one that created it, then the
+/// follow-ups sent to it since, oldest first.
+fn tasks_of_child<'a>(parent: &'a ThreadProjection, child: &ThreadProjection) -> Vec<&'a Subagent> {
     let lineage = &child.thread.lineage;
     if lineage.parent_thread_id.as_ref() != Some(&parent.thread.id) {
-        return None;
+        return vec![];
     }
     let Some(ThreadForkedFrom::Node { node_id }) = &child.thread.forked_from else {
-        return None;
+        return vec![];
     };
-    app_owned_task(&parent.subagents, node_id)
-        .filter(|task| task.child_thread_id.as_ref() == Some(&child.thread.id))
+    let of_child = |task: &&Subagent| {
+        task.origin == SubagentOrigin::AppOwned
+            && task.child_thread_id.as_ref() == Some(&child.thread.id)
+    };
+    let Some(original) = app_owned_task(&parent.subagents, node_id).filter(of_child) else {
+        return vec![];
+    };
+    std::iter::once(original)
+        .chain(
+            parent
+                .subagents
+                .iter()
+                .filter(of_child)
+                .filter(|task| &task.id != node_id),
+        )
+        .collect()
 }
 
-/// Call after committing events on a delegated child thread. Once the child's work is over this
-/// records its result on the parent task and, unless the parent is cancelling or already
-/// reading it, queues a wake message carrying the result into the parent.
+/// Call after committing events on a delegated child thread. Once a task's work on the child is
+/// over this records its result on the parent task and, unless the parent is cancelling or
+/// already reading it, queues a wake message carrying the result into the parent. A child works
+/// for the task that created it and then for each follow-up sent to it
+/// ([`super::subagent_follow_up`]); each settles from its own runs.
 ///
 /// Returns an empty plan while the child still works or waits on its own tasks, when the child
-/// is not a delegated task of `parent`, and when the result was already recorded, so the
+/// is not a delegated task of `parent`, and when the results were already recorded, so the
 /// server can call it after every commit on a child. The plan holds events for the parent
 /// thread only.
 pub fn child_settled(
@@ -348,12 +363,40 @@ pub fn child_settled(
     now: Timestamp,
     ids: &mut dyn IdSource,
 ) -> Result<Plan, Rejection> {
-    let Some(task) = task_of_child(parent, child) else {
-        return Ok(Plan::default());
-    };
+    let mut current = parent.clone();
+    let mut settled = Plan::default();
+    for task_id in tasks_of_child(parent, child)
+        .into_iter()
+        .map(|task| task.id.clone())
+        .collect::<Vec<_>>()
+    {
+        let Some(task) = app_owned_task(&current.subagents, &task_id) else {
+            continue;
+        };
+        let plan = task_settled(&current, task, child, caps, now, ids)?;
+        for event in &plan.events {
+            apply(&mut current, event);
+        }
+        settled.events.extend(plan.events);
+        settled.effects.extend(plan.effects);
+    }
+    Ok(settled)
+}
+
+/// One task of the child, settled from the child's runs it owns.
+fn task_settled(
+    parent: &ThreadProjection,
+    task: &Subagent,
+    child: &ThreadProjection,
+    caps: &Caps,
+    now: Timestamp,
+    ids: &mut dyn IdSource,
+) -> Result<Plan, Rejection> {
     if is_terminal(task.status) && task.result.is_some() {
         return Ok(Plan::default());
     }
+    let view = task_view(child, &task.id);
+    let child = view.as_ref();
     if work_state(child) != WorkState::ResultAvailable {
         return Ok(Plan::default());
     }

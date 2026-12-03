@@ -71,7 +71,7 @@ pub(crate) fn new_run(
         restart_continuation_of_run_id: None,
         manual_continuation_of_run_id: None,
         usage_limit_continuation_of_run_id: None,
-        delegated_task_id: None,
+        delegated_task_id: continued_task(projection, message),
         work_started_at: None,
         restart_cancelled_background_work: None,
         source_plan_ref: None,
@@ -81,6 +81,22 @@ pub(crate) fn new_run(
         output_schema: message.output_schema.clone(),
         output: None,
     }
+}
+
+/// A run the thread queues for itself continues the task of the run that sent it, and a restart
+/// continuation the task of the run it continues (`continuedTaskId`).
+fn continued_task(projection: &ThreadProjection, message: &MessageDispatch) -> Option<NodeId> {
+    let thread_id = &projection.thread.id;
+    projection
+        .runs
+        .iter()
+        .find(|run| match &message.restart_continuation_of_run_id {
+            Some(id) => &run.id == id,
+            None => {
+                message.sender_thread_id.as_ref() == Some(thread_id) && crate::query::is_active(run)
+            }
+        })
+        .and_then(|run| run.delegated_task_id.clone())
 }
 
 pub(crate) fn new_attempt(run: &Run, ids: &RunIds) -> RunAttempt {

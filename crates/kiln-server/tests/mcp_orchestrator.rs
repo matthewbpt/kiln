@@ -520,3 +520,74 @@ async fn a_shared_delegate_runs_in_the_parents_checkout() {
     assert_eq!(listed.matches("worktree ").count(), 1, "{listed}");
     fake.release("parent");
 }
+
+#[tokio::test]
+async fn a_send_to_a_finished_delegate_is_a_new_task_whose_result_wakes_the_parent() {
+    let fake = FakeProvider::new();
+    let harness = Harness::start_fake(&fake).await;
+    let repo = init_repo();
+    let (mut rpc, mut mcp) = delegating_parent(&fake, &harness, repo.path()).await;
+    fake.script(|ctx| reply(ctx, "child result"));
+    let task = mcp
+        .tool(
+            "delegate_task",
+            json!({"task": "do the child work", "mode": "async"}),
+        )
+        .await
+        .expect("delegate");
+    let child = task["childThreadId"].as_str().unwrap().to_owned();
+    child_finished(&mut rpc, &child).await;
+
+    // The parent resumes the finished child: the send starts a new task and names it.
+    fake.script(|ctx| reply(ctx, "follow-up result"));
+    let sent = mcp
+        .tool(
+            "t3_thread_send",
+            json!({"threadId": child, "message": "carry on"}),
+        )
+        .await
+        .expect("send");
+    let follow_up = sent["taskId"].as_str().expect("a taskId").to_owned();
+    assert_ne!(follow_up, task["taskId"].as_str().unwrap());
+    let projection = rpc
+        .ok(
+            "orchestration.getThreadProjection",
+            json!({"threadId": child}),
+        )
+        .await;
+    assert_eq!(projection["runs"][1]["id"], sent["runId"]);
+    assert_eq!(projection["runs"][1]["delegatedTaskId"], follow_up.as_str());
+
+    // The follow-up runs to completion; the parent's next turn carries its result.
+    until(async || {
+        rpc.ok(
+            "orchestration.getThreadProjection",
+            json!({"threadId": child}),
+        )
+        .await["runs"][1]["checkpointId"]
+            .is_string()
+    })
+    .await;
+    fake.script(|ctx| reply(ctx, "noted"));
+    fake.release("parent");
+    until(async || {
+        fake.turns()
+            .iter()
+            .any(|turn| turn.text.contains("follow-up result"))
+    })
+    .await;
+    let wake = fake
+        .turns()
+        .into_iter()
+        .find(|turn| turn.text.contains("follow-up result"))
+        .unwrap();
+    assert!(wake.text.contains(&follow_up), "{}", wake.text);
+
+    let status = mcp
+        .tool("task_status", json!({"taskId": follow_up}))
+        .await
+        .expect("status");
+    assert_eq!(status["status"], "completed");
+    assert_eq!(status["summary"], "follow-up result");
+    assert_eq!(status["childRunId"], sent["runId"]);
+}
