@@ -10,6 +10,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::Workspace;
+use super::backdrop::backdrop;
 use crate::theme::ActiveTokens as _;
 
 const ROW_HEIGHT: f32 = 30.;
@@ -295,20 +296,12 @@ impl Workspace {
                     .child("Start from origin"),
             );
 
-        div()
-            .id("branch-backdrop")
-            .absolute()
-            .inset_0()
-            .flex()
-            .items_start()
-            .justify_center()
-            .pt(px(96.))
-            .bg(black().opacity(0.25))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| this.close_branch_picker(window, cx)),
-            )
-            .child(card)
-            .into_any_element()
+        backdrop(
+            "branch-backdrop",
+            px(96.),
+            card,
+            cx.listener(|this, _, window, cx| this.close_branch_picker(window, cx)),
+        )
+        .into_any_element()
     }
 }

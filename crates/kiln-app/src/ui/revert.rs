@@ -7,7 +7,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::Workspace;
-use super::manage::backdrop;
+use super::backdrop::backdrop;
 use crate::model::diff::DiffScope;
 use crate::model::{ItemId, PanelView};
 use crate::theme::ActiveTokens as _;
@@ -163,6 +163,7 @@ impl Workspace {
             );
         backdrop(
             "revert-backdrop",
+            px(120.),
             card,
             cx.listener(|this, _, _, cx| this.close_revert(cx)),
         )

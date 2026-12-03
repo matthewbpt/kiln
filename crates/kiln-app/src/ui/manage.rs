@@ -10,6 +10,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::Workspace;
+use super::backdrop::backdrop;
 use crate::model::{Confirmation, ProjectId, ThreadId, snooze};
 use crate::theme::ActiveTokens as _;
 
@@ -804,6 +805,7 @@ impl Workspace {
             );
         backdrop(
             "rename-backdrop",
+            px(120.),
             card,
             cx.listener(|this, _, window, cx| this.close_rename(window, cx)),
         )
@@ -938,6 +940,7 @@ impl Workspace {
             );
         backdrop(
             "custom-snooze-backdrop",
+            px(120.),
             card,
             cx.listener(|this, _, window, cx| this.close_custom_snooze(window, cx)),
         )
@@ -1080,6 +1083,7 @@ impl Workspace {
             );
         backdrop(
             "confirm-backdrop",
+            px(120.),
             card,
             cx.listener(|this, _, _, cx| this.close_confirm(cx)),
         )
@@ -1091,23 +1095,4 @@ impl Workspace {
             self.open_rename_thread(&id, window, cx);
         }
     }
-}
-
-/// A dimmed full-window backdrop with `card` near the top; clicking the backdrop closes it.
-pub(super) fn backdrop(
-    id: &'static str,
-    card: impl IntoElement,
-    close: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .absolute()
-        .inset_0()
-        .flex()
-        .items_start()
-        .justify_center()
-        .pt(px(120.))
-        .bg(black().opacity(0.25))
-        .on_mouse_down(MouseButton::Left, close)
-        .child(card)
 }

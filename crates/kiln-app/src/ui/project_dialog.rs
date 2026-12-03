@@ -9,6 +9,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::Workspace;
+use super::backdrop::backdrop;
 use crate::model::{
     AddProject, Command, DirectoryListing, EnvironmentId, EnvironmentKind, ProjectId,
 };
@@ -421,19 +422,11 @@ impl Workspace {
                     ),
             );
 
-        div()
-            .id("add-project-backdrop")
-            .absolute()
-            .inset_0()
-            .flex()
-            .items_start()
-            .justify_center()
-            .pt(px(120.))
-            .bg(black().opacity(0.25))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.close_add_project(cx)),
-            )
-            .child(card)
+        backdrop(
+            "add-project-backdrop",
+            px(120.),
+            card,
+            cx.listener(|this, _, _, cx| this.close_add_project(cx)),
+        )
     }
 }

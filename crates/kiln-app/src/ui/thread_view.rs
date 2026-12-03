@@ -221,6 +221,7 @@ impl Workspace {
             .child(
                 div()
                     .id("transcript")
+                    .test_support()
                     .relative()
                     .text_size(px(14.))
                     .line_height(px(22.))

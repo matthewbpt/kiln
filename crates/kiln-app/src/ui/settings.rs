@@ -10,6 +10,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::Workspace;
+use super::backdrop::backdrop;
 use crate::model::{
     Command, ConnectionState, EnvironmentId, EnvironmentKind, LinkAccess, LinkStatus,
     LinkedEnvironment, ModelSelection, Preferences, SidebarListMode, ThemePreference,
@@ -644,20 +645,12 @@ impl Workspace {
                 .child(self.render_confirmation_settings(cx))
                 .child(self.render_archived_threads(cx));
 
-        div()
-            .id("settings-backdrop")
-            .absolute()
-            .inset_0()
-            .flex()
-            .items_start()
-            .justify_center()
-            .pt(px(72.))
-            .bg(black().opacity(0.25))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| this.close_settings(window, cx)),
-            )
-            .child(card)
+        backdrop(
+            "settings-backdrop",
+            px(72.),
+            card,
+            cx.listener(|this, _, window, cx| this.close_settings(window, cx)),
+        )
     }
 }
 
