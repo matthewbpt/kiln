@@ -44,6 +44,8 @@ pub fn options(home: &std::path::Path) -> ServerOptions {
     ));
     // Never a model: commit messages and pull request text come from the plain-words writer.
     options.text_generation = Some(Arc::new(kiln_server::git_actions::text::Heuristic));
+    // Never the real `tailscale` CLI.
+    options.tailscale_status = None;
     options
 }
 

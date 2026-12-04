@@ -99,6 +99,10 @@ pub struct ServerOptions {
     /// Serves Kiln-only peer-link extensions (linking back). Off only to stand in for a real T3
     /// peer in tests.
     pub kiln_peer_extensions: bool,
+    /// How long an access request waits for the user (Kiln-only).
+    pub access_request_ttl: Duration,
+    /// Names the Tailscale node an access request came from. `None`: not looked up.
+    pub tailscale_status: Option<peer::TailscaleStatus>,
     /// How pull requests are read from their code host. `None`: the GitHub CLI (`gh`).
     pub source_control: Option<Arc<dyn pull_requests::SourceControl>>,
     /// Who writes commit messages and pull request text for git actions. `None`: the Claude CLI,
@@ -121,6 +125,10 @@ impl ServerOptions {
             effect_workers: 4,
             linked_environments: true,
             kiln_peer_extensions: true,
+            access_request_ttl: peer::access_requests::DEFAULT_TTL,
+            tailscale_status: Some(peer::TailscaleStatus(Arc::new(
+                peer::access_requests::system_tailscale_status,
+            ))),
             source_control: None,
             text_generation: None,
             scheduler: None,
@@ -225,8 +233,16 @@ impl App {
         };
         let state = Arc::new(state);
         let peer = Arc::new(
-            peer::PeerSupport::new(state.clone(), links, options.kiln_peer_extensions)
-                .context("setting up peer links")?,
+            peer::PeerSupport::new(
+                state.clone(),
+                links,
+                peer::Extensions {
+                    enabled: options.kiln_peer_extensions,
+                    access_request_ttl: options.access_request_ttl,
+                    tailscale: options.tailscale_status.clone(),
+                },
+            )
+            .context("setting up peer links")?,
         );
         let source: Arc<dyn pull_requests::SourceControl> = options
             .source_control
