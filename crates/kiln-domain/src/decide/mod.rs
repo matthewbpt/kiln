@@ -6,6 +6,7 @@
 
 mod checkpoint;
 mod issue;
+mod link;
 mod message;
 mod pull_request;
 mod queue;
@@ -224,7 +225,15 @@ pub fn decide(
             crate::delegation::dispose(&mut ctx, command)?
         }
         Command::SecretRequestRecord { .. } => secret::record(&mut ctx, command)?,
+        Command::LinkRequestRecord { .. } => link::record(&mut ctx, command)?,
         other => return Err(Rejection::Unsupported(other.command_type().to_owned())),
+    }
+    // Stopping, settling or archiving the thread means the user is done with its link cards.
+    if matches!(
+        command,
+        Command::ThreadArchive { .. } | Command::ThreadSettle { .. } | Command::ThreadStop { .. }
+    ) {
+        link::close_pending(&mut ctx);
     }
     Ok(ctx.finish())
 }
@@ -409,6 +418,11 @@ fn target(
             thread_id,
         }
         | SecretRequestRecord {
+            command_id,
+            thread_id,
+            ..
+        }
+        | LinkRequestRecord {
             command_id,
             thread_id,
             ..

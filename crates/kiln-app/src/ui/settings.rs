@@ -37,6 +37,8 @@ pub(super) struct LinkForm {
     target: Entity<InputState>,
     code: Entity<InputState>,
     access: LinkAccess,
+    /// "Link both ways" (Kiln-only): the access that machine's link back here gets, if asked.
+    link_back: Option<LinkAccess>,
     error: Option<String>,
     busy: bool,
     _subscriptions: Vec<Subscription>,
@@ -219,6 +221,7 @@ impl Workspace {
             target,
             code,
             access: LinkAccess::default(),
+            link_back: None,
             error: None,
             busy: false,
             _subscriptions: subscriptions,
@@ -233,7 +236,10 @@ impl Workspace {
             form.target.read(cx).value().to_string(),
             form.code.read(cx).value().to_string(),
         );
-        let Some(command) = self.state.link_environment(&target, &code, form.access) else {
+        let Some(command) =
+            self.state
+                .link_environment(&target, &code, form.access, form.link_back)
+        else {
             return;
         };
         if form.busy {
@@ -245,16 +251,29 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The link form's address input, for a picked machine's address.
+    pub(super) fn settings_link_target(&self) -> Option<Entity<InputState>> {
+        self.settings_link.as_ref().map(|form| form.target.clone())
+    }
+
+    /// The access the link form is set to: what an access request asks for.
+    pub(super) fn settings_link_access(&self) -> LinkAccess {
+        self.settings_link
+            .as_ref()
+            .map_or_else(LinkAccess::default, |form| form.access)
+    }
+
     /// The backend's answer to [`Command::LinkEnvironment`].
-    pub(super) fn finish_link_environment(&mut self, result: Result<(), String>) {
+    pub(super) fn finish_link_environment(&mut self, result: Result<Option<String>, String>) {
         let Some(form) = &mut self.settings_link else {
             return;
         };
         form.busy = false;
         match result {
-            Ok(()) => {
+            Ok(notice) => {
                 // The next open starts with an empty form.
                 self.settings_link = None;
+                self.settings_link_notice = notice;
             }
             Err(message) => form.error = Some(message),
         }
@@ -269,6 +288,7 @@ impl Workspace {
     pub(super) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = false;
         self.settings_rename = None;
+        self.settings_link_notice = None;
         // A pairing link is a credential: it does not linger behind a closed card.
         self.state.clear_created_pairing();
         self.focus.focus(window, cx);
@@ -863,7 +883,74 @@ impl Workspace {
                         .child("."),
                 )
         });
+        let available = self
+            .settings_link
+            .is_some()
+            .then(|| self.render_available(super::available::PickInto::LinkForm, cx));
         let link_form = self.settings_link.as_ref().map(|form| {
+            let link_back = form.link_back;
+            let back_toggle = Button::new("settings-link-back")
+                .small()
+                .icon(if link_back.is_some() {
+                    IconName::Check
+                } else {
+                    IconName::Plus
+                })
+                .label("Link both ways")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(form) = &mut this.settings_link {
+                        form.link_back = match form.link_back {
+                            Some(_) => None,
+                            None => Some(LinkAccess::default()),
+                        };
+                    }
+                    cx.notify();
+                }));
+            let back_toggle = if link_back.is_some() {
+                back_toggle.primary()
+            } else {
+                back_toggle.outline()
+            };
+            let link_back_row = div()
+                .id("settings-link-back-row")
+                .test_support()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(div().flex().child(back_toggle))
+                .when_some(link_back, |d, back| {
+                    d.child(hint(
+                        "Once linked, that machine links back to this one, so its agents can work here too. What its agents may do here:",
+                        &tokens,
+                    ))
+                    .child(div().flex().flex_wrap().gap_1().children(
+                        LinkAccess::ALL.into_iter().map(|access| {
+                            let button = Button::new(SharedString::from(format!(
+                                "link-back-access-{}",
+                                access.wire()
+                            )))
+                            .small()
+                            .label(access.label())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(form) = &mut this.settings_link {
+                                    form.link_back = Some(access);
+                                }
+                                cx.notify();
+                            }));
+                            if access == back {
+                                button.primary()
+                            } else {
+                                button.outline()
+                            }
+                        }),
+                    ))
+                    .when(form.access != LinkAccess::FullAccess, |d| {
+                        d.child(hint(
+                            "Linking back needs Full access this way: the other machine only changes its links for a Full access link.",
+                            &tokens,
+                        ))
+                    })
+                });
             let access_row = div()
                 .flex()
                 .flex_wrap()
@@ -893,9 +980,21 @@ impl Workspace {
                     "Link another machine: paste the link code from its Sharing & access (or `kiln-server environment link-code`), and choose what its agents may do here.",
                     &tokens,
                 ))
-                .child(Input::new(&form.target))
-                .child(Input::new(&form.code))
+                .child(
+                    div()
+                        .id("settings-link-target")
+                        .test_support()
+                        .child(Input::new(&form.target)),
+                )
+                .child(
+                    div()
+                        .id("settings-link-code")
+                        .test_support()
+                        .child(Input::new(&form.code)),
+                )
                 .child(access_row)
+                .child(link_back_row)
+                .children(available)
                 .when_some(form.error.clone(), |d, error| {
                     d.child(
                         div()
@@ -970,6 +1069,16 @@ impl Workspace {
                     .child(heading("Linked environments", &tokens))
                     .children(off_notice)
                     .child(links)
+                    .children(self.settings_link_notice.clone().map(|notice| {
+                        div()
+                            .id("settings-link-notice")
+                            .test_support()
+                            .p_2()
+                            .rounded_md()
+                            .text_sm()
+                            .bg(tokens.muted)
+                            .child(notice)
+                    }))
                     .children(link_form),
             )
             .into_any_element()
@@ -978,9 +1087,23 @@ impl Workspace {
     /// Sharing & access: this computer's server on the network, pairing and paired devices.
     fn settings_access(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let tokens = *cx.tokens();
-        self.render_network_section(cx).unwrap_or_else(|| {
+        let network = self.render_network_section(cx).unwrap_or_else(|| {
             hint("Waiting for this computer's server…", &tokens).into_any_element()
-        })
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap_6()
+            .child(network)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(heading("Access requests", &tokens))
+                    .child(self.render_access_requests_section(cx)),
+            )
+            .into_any_element()
     }
 
     /// Labs: T3's Beta switches that Kiln has the feature for.

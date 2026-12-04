@@ -84,12 +84,18 @@ impl Workspace {
         }
     }
 
+    /// The dialog's address input, for a picked machine's address.
+    pub(super) fn add_environment_target(&self) -> Option<Entity<InputState>> {
+        self.add_environment.as_ref().map(|d| d.target.clone())
+    }
+
     pub(super) fn render_add_environment(
         &mut self,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let tokens = *cx.tokens();
+        let available = self.render_available(super::available::PickInto::AddEnvironment, cx);
         let dialog = self.add_environment.as_ref().expect("dialog is open");
         let label = |text: &'static str| {
             div()
@@ -127,6 +133,7 @@ impl Workspace {
             .child(Input::new(&dialog.target))
             .child(label("Pairing code"))
             .child(Input::new(&dialog.code))
+            .child(available)
             .when_some(dialog.error.clone(), |d, error| {
                 d.child(
                     div()

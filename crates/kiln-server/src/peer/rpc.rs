@@ -195,3 +195,48 @@ pub(crate) fn register_relay(registry: &mut Registry, relay: Arc<PeerThreadRelay
         },
     );
 }
+
+/// `peerLinks.answerRequest` (`access:write`): the user's answer to an agent's link card.
+pub(crate) fn register_answer(
+    registry: &mut Registry,
+    requests: Arc<super::link_requests::PeerLinkRequests>,
+) {
+    registry.register_unary(
+        "peerLinks.answerRequest",
+        AuthScope::AccessWrite,
+        move |_, input: super::link_requests::AnswerInput| {
+            let requests = requests.clone();
+            async move { requests.answer(input).await }
+        },
+    );
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LinkBackInput {
+    environment_id: String,
+    access: kiln_protocol::peer::McpClientAccess,
+}
+
+/// `kiln.peerLinks.linkBack` (Kiln-only, `access:write`): asks a linked environment to link back
+/// to this one. Handing out access takes holding it, as for `peerLinks.pairLink`.
+pub(crate) fn register_link_back(
+    registry: &mut Registry,
+    state: Arc<crate::ServerState>,
+    links: Arc<PeerLinks>,
+) {
+    registry.register_unary(
+        "kiln.peerLinks.linkBack",
+        AuthScope::AccessWrite,
+        move |ctx, input: LinkBackInput| {
+            let (state, links) = (state.clone(), links.clone());
+            async move {
+                ctx.require_scopes(input.access.scopes())?;
+                Ok(
+                    super::link_back::ask(&state, &links, &input.environment_id, input.access)
+                        .await,
+                )
+            }
+        },
+    );
+}

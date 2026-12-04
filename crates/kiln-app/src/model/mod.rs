@@ -13,11 +13,13 @@ pub mod checkpoints;
 pub mod composer_menu;
 mod composer_state;
 pub mod diff;
+pub mod discovery;
 pub mod draft;
 pub mod files;
 pub mod git_actions;
 pub mod import;
 pub mod issues;
+pub mod link_card;
 pub mod linked;
 pub mod links;
 pub mod manage;
@@ -54,6 +56,9 @@ pub use attachments::{ComposerAttachment, ComposerAttachments, ComposerTarget, P
 pub use catalog::Catalog;
 pub use checkpoints::{PendingRevert, RevertPoint, ThreadCheckpoints};
 pub use composer_state::{ComposerMenu, MenuAccept, PATH_SEARCH_LIMIT};
+pub use discovery::{
+    AccessRequests, AvailableMachine, IncomingAccessRequest, MachineStatus, OutgoingAccessRequest,
+};
 pub use draft::{
     BranchChoice, BranchPicker, BranchSearch, DraftTarget, GitRef, LaunchTarget, MachineChoice,
     NewThreadChoice, NewThreadDraft, REFS_PAGE_SIZE, RefList, WorkspaceMode, WorkspaceOption,
@@ -69,6 +74,7 @@ pub use git_actions::{
     GitStatus, MenuItem, MenuKind, Quick, RunRequest, ThreadGit,
 };
 pub use issues::{IssueRef, IssueStatus, IssueTone, ThreadIssues};
+pub use link_card::{LinkAnswer, LinkCard, LinkCardStatus};
 pub use linked::{LinkedHistory, LinkedRead, LinkedThread, RemoteOpening, linked_thread_id};
 pub use links::{LinkAccess, LinkStatus, LinkedEnvironment};
 pub use manage::{Confirmation, ConfirmedAction};
@@ -203,9 +209,15 @@ pub enum Update {
     BuildCacheSize(u64),
     /// The answer to a [`Command::CreatePairingLink`].
     PairingLinkCreated(Result<CreatedPairing, String>),
-    /// The outcome of a [`Command::LinkEnvironment`]: `None` on success.
+    /// The machines a [`Command::DiscoverMachines`] found.
+    MachinesDiscovered(Vec<AvailableMachine>),
+    /// This computer's server's access requests changed.
+    AccessRequestsChanged(AccessRequests),
+    /// The outcome of a [`Command::LinkEnvironment`]: `error` is `None` on success, and
+    /// `notice` says how linking back went when it was asked for.
     LinkEnvironmentFinished {
         error: Option<String>,
+        notice: Option<String>,
     },
     /// A project's git refs (`vcs.listRefs`), answering a [`Command::LoadRefs`].
     RefsLoaded {
@@ -399,6 +411,13 @@ pub enum Command {
         thread_id: ThreadId,
         turn_item_id: String,
         answer: SecretAnswer,
+    },
+    /// Answers a `t3_environment_link` card (`peerLinks.answerRequest`). A pairing code goes to
+    /// the server only; nothing keeps it.
+    AnswerLinkRequest {
+        thread_id: ThreadId,
+        turn_item_id: String,
+        answer: LinkAnswer,
     },
     ArchiveThread {
         thread_id: ThreadId,
@@ -735,11 +754,30 @@ pub enum Command {
         target: String,
         code: Option<String>,
         access: LinkAccess,
+        /// Kiln-only: once linked, ask that machine to link back to this one at this access
+        /// (`kiln.peerLinks.linkBack`).
+        link_back: Option<LinkAccess>,
     },
     /// Forget a link (and end its session there).
     UnlinkEnvironment {
         linked_environment_id: String,
     },
+    /// Look for machines nearby; answered by [`Update::MachinesDiscovered`].
+    DiscoverMachines,
+    /// Ask a Kiln machine to link this computer's server to it (Kiln-only access request).
+    RequestAccess {
+        url: String,
+        environment_id: String,
+        access: LinkAccess,
+    },
+    /// Answer an access request another machine sent this one.
+    AnswerAccessRequest {
+        request_id: String,
+        approve: bool,
+        access: LinkAccess,
+    },
+    /// "Allow access requests" on this computer's server.
+    SetAccessRequestsEnabled(bool),
 }
 
 /// One edit of a project's settings.
@@ -760,8 +798,9 @@ pub struct ApplyOutcome {
     pub transcript_changes: Vec<(ThreadId, TranscriptChange)>,
     /// Set by [`Update::AddEnvironmentFinished`]: `Err` carries the message to show.
     pub add_environment: Option<Result<(), String>>,
-    /// Set by [`Update::LinkEnvironmentFinished`]: `Err` carries the message to show.
-    pub link_environment: Option<Result<(), String>>,
+    /// Set by [`Update::LinkEnvironmentFinished`]: `Err` carries the message to show, `Ok` a
+    /// notice about linking back.
+    pub link_environment: Option<Result<Option<String>, String>>,
     /// Threads whose turn count changed (an open diff should refresh).
     pub turns_changed: Vec<ThreadId>,
     /// The project a [`Command::CreateProject`] made has arrived: open it.
@@ -891,6 +930,11 @@ pub struct AppState {
     network: Option<NetworkAccess>,
     /// The local server's `linkedEnvironmentsEnabled`; `None` until it reports.
     linked_environments_enabled: Option<bool>,
+    /// Machines found nearby (Kiln-only discovery), and whether a search is running.
+    available_machines: Vec<AvailableMachine>,
+    discovering: bool,
+    /// This computer's server's access requests (Kiln-only).
+    access_requests: AccessRequests,
     /// The local server's usage-limit settings; `None` until it reports.
     limit_recovery_settings: Option<LimitRecoverySettings>,
     /// The local server's `sharedBuildFolderEnabled`; `None` until it reports.
@@ -1210,8 +1254,13 @@ impl AppState {
             Update::SharedBuildFolderSetting(on) => self.shared_build_folder = Some(on),
             Update::BuildCacheSize(bytes) => self.build_cache_bytes = Some(bytes),
             Update::PairingLinkCreated(result) => self.created_pairing = Some(result),
-            Update::LinkEnvironmentFinished { error } => {
-                out.link_environment = Some(error.map_or(Ok(()), Err));
+            Update::MachinesDiscovered(machines) => {
+                self.available_machines = machines;
+                self.discovering = false;
+            }
+            Update::AccessRequestsChanged(requests) => self.access_requests = requests,
+            Update::LinkEnvironmentFinished { error, notice } => {
+                out.link_environment = Some(error.map_or(Ok(notice), Err));
             }
             Update::AssistantDelta {
                 thread_id,
@@ -1332,13 +1381,89 @@ impl AppState {
         target: &str,
         code: &str,
         access: LinkAccess,
+        link_back: Option<LinkAccess>,
     ) -> Option<Command> {
         let (target, code) = (target.trim(), code.trim());
         (!target.is_empty()).then(|| Command::LinkEnvironment {
             target: target.to_owned(),
             code: (!code.is_empty()).then(|| code.to_owned()),
             access,
+            link_back,
         })
+    }
+
+    // ---- discovery and access requests (Kiln-only) -----------------------------------
+
+    /// Starts a search for machines nearby.
+    pub fn discover_machines(&mut self) -> Command {
+        self.discovering = true;
+        Command::DiscoverMachines
+    }
+
+    pub fn discovering(&self) -> bool {
+        self.discovering
+    }
+
+    pub fn available_machines(&self) -> &[AvailableMachine] {
+        &self.available_machines
+    }
+
+    /// Whether this computer is linked to the machine, or the app has it saved.
+    pub fn machine_status(&self, machine: &AvailableMachine) -> MachineStatus {
+        if self
+            .linked_environments
+            .iter()
+            .any(|l| l.environment_id == machine.environment_id)
+        {
+            MachineStatus::Linked
+        } else if self
+            .environments
+            .iter()
+            .any(|e| e.id.as_str() == machine.environment_id)
+        {
+            MachineStatus::Saved
+        } else {
+            MachineStatus::New
+        }
+    }
+
+    pub fn access_requests(&self) -> &AccessRequests {
+        &self.access_requests
+    }
+
+    /// Asks a found Kiln machine to link this one at `access`.
+    pub fn request_access(&self, machine: &AvailableMachine, access: LinkAccess) -> Command {
+        Command::RequestAccess {
+            url: machine.url.clone(),
+            environment_id: machine.environment_id.clone(),
+            access,
+        }
+    }
+
+    /// Answers a waiting request: gone from the prompt at once, the server's update follows.
+    pub fn answer_access_request(
+        &mut self,
+        request_id: &str,
+        approve: bool,
+        access: LinkAccess,
+    ) -> Option<Command> {
+        let before = self.access_requests.incoming.len();
+        self.access_requests
+            .incoming
+            .retain(|r| r.request_id != request_id);
+        (self.access_requests.incoming.len() < before).then(|| Command::AnswerAccessRequest {
+            request_id: request_id.to_owned(),
+            approve,
+            access,
+        })
+    }
+
+    pub fn set_access_requests_enabled(&mut self, on: bool) -> Command {
+        self.access_requests.enabled = on;
+        if !on {
+            self.access_requests.incoming.clear();
+        }
+        Command::SetAccessRequestsEnabled(on)
     }
 
     /// Forgets a link: gone from the list at once, and the command ends it on the server.
@@ -2389,6 +2514,54 @@ impl AppState {
             true
         });
         Some(Command::AnswerSecret {
+            thread_id,
+            turn_item_id: turn_item_id.to_owned(),
+            answer,
+        })
+    }
+
+    /// The selected thread's first link card still waiting for the user.
+    pub fn pending_link_request(&self) -> Option<&LinkCard> {
+        let id = self.selected.as_ref()?;
+        self.transcripts
+            .get(id)?
+            .items()
+            .iter()
+            .find_map(|i| match &i.kind {
+                ItemKind::LinkRequest(card) if card.status == LinkCardStatus::Pending => Some(card),
+                _ => None,
+            })
+    }
+
+    /// Answers a pending link card of the selected thread, closing it here at once (the server's
+    /// update, with the outcome, follows). `None` when it is not pending.
+    pub fn answer_link_request(
+        &mut self,
+        turn_item_id: &str,
+        answer: LinkAnswer,
+    ) -> Option<Command> {
+        let thread_id = self.selected.clone()?;
+        let transcript = self.transcripts.get_mut(&thread_id)?;
+        let item = transcript
+            .items()
+            .iter()
+            .find(|i| {
+                matches!(&i.kind, ItemKind::LinkRequest(card)
+                    if card.turn_item_id == turn_item_id && card.status == LinkCardStatus::Pending)
+            })
+            .map(|i| i.id.clone())?;
+        let status = match answer {
+            LinkAnswer::Decline => LinkCardStatus::Declined,
+            // Linked once the server says so; until then the card is just no longer asking.
+            _ => LinkCardStatus::Cancelled,
+        };
+        transcript.update_kind(&item, |kind| {
+            if let ItemKind::LinkRequest(card) = kind {
+                card.status = status;
+            }
+            true
+        });
+        Some(Command::AnswerLinkRequest {
             thread_id,
             turn_item_id: turn_item_id.to_owned(),
             answer,

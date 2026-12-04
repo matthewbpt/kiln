@@ -25,6 +25,10 @@ pub(crate) fn register(registry: &mut Registry, orchestrator: &Orchestrator) {
                 if let Command::SecretRequestRecord { .. } = command {
                     return Err(RpcError::defect("unknown variant `secret_request.record`"));
                 }
+                // Nor a link card linked without the link being made.
+                if let Command::LinkRequestRecord { .. } = command {
+                    return Err(RpcError::defect("unknown variant `link_request.record`"));
+                }
                 let wire = serde_json::to_value(&command).unwrap_or(Value::Null);
                 let command_type = command.command_type();
                 match o.dispatch(command).await {

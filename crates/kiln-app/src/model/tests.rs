@@ -975,25 +975,36 @@ fn the_links_the_server_reports_are_listed_in_its_order_and_replaced_by_the_next
 #[test]
 fn linking_needs_something_typed_and_a_code_only_when_the_target_is_a_bare_host() {
     let state = AppState::default();
-    assert_eq!(state.link_environment("  ", "abc", LinkAccess::Auto), None);
+    assert_eq!(
+        state.link_environment("  ", "abc", LinkAccess::Auto, None),
+        None
+    );
     assert_eq!(
         state.link_environment(
             " http://100.64.0.5:3774/pair#token=ABCD ",
             "",
-            LinkAccess::ReadOnly
+            LinkAccess::ReadOnly,
+            None
         ),
         Some(Command::LinkEnvironment {
             target: "http://100.64.0.5:3774/pair#token=ABCD".into(),
             code: None,
             access: LinkAccess::ReadOnly,
+            link_back: None,
         })
     );
     assert_eq!(
-        state.link_environment("100.64.0.5:3774", " ABCD-EFGH ", LinkAccess::default()),
+        state.link_environment(
+            "100.64.0.5:3774",
+            " ABCD-EFGH ",
+            LinkAccess::FullAccess,
+            Some(LinkAccess::Auto)
+        ),
         Some(Command::LinkEnvironment {
             target: "100.64.0.5:3774".into(),
             code: Some("ABCD-EFGH".into()),
-            access: LinkAccess::ApprovalRequired,
+            access: LinkAccess::FullAccess,
+            link_back: Some(LinkAccess::Auto),
         })
     );
 }
@@ -1023,10 +1034,24 @@ fn unlinking_removes_the_row_at_once_and_asks_the_server_to_end_it() {
 #[test]
 fn the_outcome_of_linking_reaches_the_view() {
     let mut state = AppState::default();
-    let ok = state.apply(Update::LinkEnvironmentFinished { error: None });
-    assert_eq!(ok.link_environment, Some(Ok(())));
+    let ok = state.apply(Update::LinkEnvironmentFinished {
+        error: None,
+        notice: None,
+    });
+    assert_eq!(ok.link_environment, Some(Ok(None)));
+    let one_way = state.apply(Update::LinkEnvironmentFinished {
+        error: None,
+        notice: Some("The other machine doesn't support linking back; link it from there.".into()),
+    });
+    assert_eq!(
+        one_way.link_environment,
+        Some(Ok(Some(
+            "The other machine doesn't support linking back; link it from there.".into()
+        )))
+    );
     let failed = state.apply(Update::LinkEnvironmentFinished {
         error: Some("the code was refused".into()),
+        notice: None,
     });
     assert_eq!(
         failed.link_environment,
@@ -2195,5 +2220,195 @@ fn a_finished_message_asks_once_for_each_local_image_it_names() {
     assert_eq!(
         s.markdown_image(&a1, "/tmp/shot.png").unwrap().as_ref(),
         b"png"
+    );
+}
+
+// ---- link request cards ------------------------------------------------------
+
+fn link_card(id: &str, status: LinkCardStatus) -> TranscriptItem {
+    item(
+        id,
+        ItemKind::LinkRequest(LinkCard {
+            turn_item_id: id.into(),
+            url: None,
+            reason: "To run tests".into(),
+            environment_id: None,
+            hint: Some("linux".into()),
+            requested_access: Some(LinkAccess::Auto),
+            status,
+            linked_label: None,
+            linked_access: None,
+            failure: None,
+        }),
+    )
+}
+
+#[test]
+fn a_pending_link_card_is_answered_once_and_closes_at_once() {
+    let mut s = state();
+    let a1 = ThreadId::new("a1");
+    s.select(&a1);
+    s.apply(Update::ItemUpserted {
+        thread_id: a1.clone(),
+        item: link_card("card-1", LinkCardStatus::Pending),
+    });
+    assert_eq!(s.pending_link_request().unwrap().turn_item_id, "card-1");
+    let answer = LinkAnswer::UseExisting {
+        environment_id: "env-b".into(),
+    };
+    let command = s.answer_link_request("card-1", answer.clone());
+    assert_eq!(
+        command,
+        Some(Command::AnswerLinkRequest {
+            thread_id: a1.clone(),
+            turn_item_id: "card-1".into(),
+            answer,
+        })
+    );
+    assert!(s.pending_link_request().is_none());
+    assert_eq!(s.answer_link_request("card-1", LinkAnswer::Decline), None);
+}
+
+#[test]
+fn a_link_card_preselects_the_named_or_hinted_link_and_builds_its_answer() {
+    use crate::model::link_card::answer_from_form;
+    let link = |id: &str, label: &str, status| LinkedEnvironment {
+        environment_id: id.into(),
+        label: label.into(),
+        urls: vec![],
+        access: LinkAccess::Auto,
+        status,
+        expires_at: None,
+        last_error: None,
+    };
+    let links = [
+        link("env-mac", "Mac Studio", LinkStatus::Reachable),
+        link("env-linux", "linux-box", LinkStatus::Reachable),
+        link("env-old", "Old Linux", LinkStatus::Expired),
+    ];
+    let ItemKind::LinkRequest(mut card) = link_card("c", LinkCardStatus::Pending).kind else {
+        unreachable!()
+    };
+    assert_eq!(card.title(&links), "Link a machine to this environment");
+    assert_eq!(
+        card.preselected(&links).map(|l| l.environment_id.as_str()),
+        Some("env-linux")
+    );
+    assert_eq!(card.initial_access(), LinkAccess::Auto);
+    card.environment_id = Some("env-mac".into());
+    assert_eq!(card.title(&links), "Link Mac Studio to this environment");
+    assert_eq!(
+        card.preselected(&links).map(|l| l.environment_id.as_str()),
+        Some("env-mac")
+    );
+    // An expired link needs a new code.
+    card.environment_id = Some("env-old".into());
+    assert!(card.preselected(&links).is_none());
+    // An id beside an address is ignored.
+    card.url = Some("https://vps.example".into());
+    assert_eq!(
+        card.title(&links),
+        "Link https://vps.example to this environment"
+    );
+    assert!(card.preselected(&links).is_none());
+
+    assert_eq!(
+        answer_from_form(None, "100.64.0.5:3774", "", LinkAccess::Auto),
+        None
+    );
+    assert_eq!(
+        answer_from_form(None, " 100.64.0.5:3774/ ", " CODE ", LinkAccess::Auto),
+        Some(LinkAnswer::Link {
+            urls: vec!["http://100.64.0.5:3774".into()],
+            pairing_code: "CODE".into(),
+            access: LinkAccess::Auto,
+            environment_id: None,
+            label: None,
+        })
+    );
+    assert_eq!(
+        answer_from_form(Some("env-mac"), "", "", LinkAccess::Auto),
+        Some(LinkAnswer::UseExisting {
+            environment_id: "env-mac".into()
+        })
+    );
+}
+
+// ---- discovery and access requests -------------------------------------------------------
+
+#[test]
+fn found_machines_say_whether_they_are_linked_or_saved_and_requests_are_answered_once() {
+    let mut s = state();
+    let machine = |id: &str| AvailableMachine {
+        url: format!("http://{id}:3774"),
+        environment_id: id.into(),
+        label: id.into(),
+        kiln: true,
+        accepts_access_requests: true,
+        found: "Tailscale · x".into(),
+    };
+    assert_eq!(s.discover_machines(), Command::DiscoverMachines);
+    assert!(s.discovering());
+    s.apply(Update::MachinesDiscovered(vec![
+        machine("env-b"),
+        machine("remote"),
+        machine("env-new"),
+    ]));
+    assert!(!s.discovering());
+    s.apply(Update::LinksLoaded(vec![link(
+        "env-b",
+        "B",
+        LinkStatus::Reachable,
+    )]));
+    let statuses: Vec<_> = s
+        .available_machines()
+        .iter()
+        .map(|m| s.machine_status(m))
+        .collect();
+    assert_eq!(
+        statuses,
+        [
+            MachineStatus::Linked,
+            MachineStatus::Saved,
+            MachineStatus::New
+        ]
+    );
+    assert_eq!(
+        s.request_access(&machine("env-new"), LinkAccess::Auto),
+        Command::RequestAccess {
+            url: "http://env-new:3774".into(),
+            environment_id: "env-new".into(),
+            access: LinkAccess::Auto
+        }
+    );
+
+    s.apply(Update::AccessRequestsChanged(AccessRequests {
+        enabled: true,
+        incoming: vec![IncomingAccessRequest {
+            request_id: "r1".into(),
+            environment_id: "env-a".into(),
+            label: "Mac".into(),
+            requested_access: LinkAccess::FullAccess,
+            source_address: "100.64.0.1".into(),
+            tailscale_node: None,
+        }],
+        outgoing: vec![],
+    }));
+    assert_eq!(
+        s.answer_access_request("r1", true, LinkAccess::ReadOnly),
+        Some(Command::AnswerAccessRequest {
+            request_id: "r1".into(),
+            approve: true,
+            access: LinkAccess::ReadOnly
+        })
+    );
+    assert!(s.access_requests().incoming.is_empty());
+    assert_eq!(
+        s.answer_access_request("r1", false, LinkAccess::ReadOnly),
+        None
+    );
+    assert_eq!(
+        s.set_access_requests_enabled(false),
+        Command::SetAccessRequestsEnabled(false)
     );
 }

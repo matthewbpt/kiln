@@ -108,6 +108,7 @@ fn in_turn(item: &TranscriptItem) -> bool {
         | ItemKind::Question { .. }
         | ItemKind::Task(_)
         | ItemKind::SecretRequest(_)
+        | ItemKind::LinkRequest(_)
         | ItemKind::Notice {
             notification: false,
             ..
@@ -370,7 +371,9 @@ pub fn timeline_rows(input: &TimelineInput<'_>) -> Vec<TimelineRow> {
             let kept = Some(&pos) == latest_compaction
                 || matches!(
                     &item.kind,
-                    ItemKind::SecretRequest(_) | ItemKind::Question { .. }
+                    ItemKind::SecretRequest(_)
+                        | ItemKind::LinkRequest(_)
+                        | ItemKind::Question { .. }
                 )
                 || matches!(&item.kind, ItemKind::Task(card) if card.status.is_active())
                 || item.is_pending_approval();

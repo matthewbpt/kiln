@@ -44,6 +44,8 @@ pub fn options(home: &std::path::Path) -> ServerOptions {
     ));
     // Never a model: commit messages and pull request text come from the plain-words writer.
     options.text_generation = Some(Arc::new(kiln_server::git_actions::text::Heuristic));
+    // Never the real `tailscale` CLI.
+    options.tailscale_status = None;
     options
 }
 
@@ -154,7 +156,17 @@ impl Harness {
         home: tempfile::TempDir,
         fake: &fake_provider::FakeProvider,
     ) -> Self {
+        Self::start_fake_in_with(home, fake, |_| {}).await
+    }
+
+    /// Like [`Self::start_fake_in`], with `tweak` applied to the options first.
+    pub async fn start_fake_in_with(
+        home: tempfile::TempDir,
+        fake: &fake_provider::FakeProvider,
+        tweak: impl FnOnce(&mut ServerOptions),
+    ) -> Self {
         let mut options = options(home.path());
+        tweak(&mut options);
         options.providers = kiln_server::providers::ProviderSetup::Explicit(vec![
             kiln_server::providers::ProviderInstanceSpec {
                 instance_id: "claudeAgent".into(),

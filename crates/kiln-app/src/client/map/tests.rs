@@ -201,6 +201,7 @@ fn kinds(items: &[TranscriptItem]) -> Vec<&'static str> {
             ItemKind::TurnChanges(_) => "changes",
             ItemKind::Notice { .. } => "notice",
             ItemKind::SecretRequest(_) => "secret",
+            ItemKind::LinkRequest(_) => "link request",
             ItemKind::ProposedPlan { .. } => "proposed plan",
             ItemKind::Task(_) => "task",
             ItemKind::Interrupted => "interrupted",
@@ -2661,4 +2662,86 @@ fn an_armed_auto_resume_says_when_the_thread_resumes() {
     assert_eq!(thread_shell(&shell, false).activity.resumes_at, None);
     shell.limit_recovery = Some(Some(recovery(true, "2026-01-02T09:00:00.000Z")));
     assert_eq!(thread_shell(&shell, false).activity.resumes_at, None);
+}
+
+#[test]
+fn a_link_request_is_a_card_with_what_the_agent_asked() {
+    let items = transcript(&projection_with_row(json!({
+        "type": "link_request", "status": "waiting", "reason": "Run the tests on Linux",
+        "hint": "linux", "requestedAccess": "auto", "linkStatus": "pending",
+    })));
+    let ItemKind::LinkRequest(card) = &items[0].kind else {
+        panic!("{items:?}")
+    };
+    assert_eq!(
+        *card,
+        LinkCard {
+            turn_item_id: "turn-item:row-1".into(),
+            url: None,
+            reason: "Run the tests on Linux".into(),
+            environment_id: None,
+            hint: Some("linux".into()),
+            requested_access: Some(LinkAccess::Auto),
+            status: LinkCardStatus::Pending,
+            linked_label: None,
+            linked_access: None,
+            failure: None,
+        }
+    );
+    let linked = transcript(&projection_with_row(json!({
+        "type": "link_request", "status": "completed", "reason": "", "linkStatus": "linked",
+        "linkedEnvironmentId": "env-b", "linkedLabel": "linux", "linkedAccess": "read-only",
+    })));
+    let ItemKind::LinkRequest(card) = &linked[0].kind else {
+        panic!()
+    };
+    assert_eq!(card.status, LinkCardStatus::Linked);
+    assert_eq!(card.outcome_line(), "Linked linux · Read only");
+}
+
+#[test]
+fn answering_a_link_card_calls_peer_links_answer_request() {
+    let link = link_answer_payload(
+        "thread-1",
+        "card-1",
+        &LinkAnswer::Link {
+            urls: vec!["http://100.64.0.5:3774".into()],
+            pairing_code: "ABCD".into(),
+            access: LinkAccess::Auto,
+            environment_id: None,
+            label: None,
+        },
+    );
+    assert_eq!(
+        link,
+        json!({"threadId": "thread-1", "turnItemId": "card-1",
+               "answer": {"type": "link", "urls": ["http://100.64.0.5:3774"],
+                          "access": "auto", "pairingCode": "ABCD"}})
+    );
+    assert_eq!(
+        link_answer_payload(
+            "t",
+            "c",
+            &LinkAnswer::UseExisting {
+                environment_id: "env-b".into()
+            }
+        )["answer"],
+        json!({"type": "use-existing", "environmentId": "env-b"})
+    );
+    assert_eq!(
+        link_answer_payload("t", "c", &LinkAnswer::Decline)["answer"],
+        json!({"type": "decline"})
+    );
+    // The code never shows in logs.
+    let debug = format!(
+        "{:?}",
+        LinkAnswer::Link {
+            urls: vec![],
+            pairing_code: "SECRET-CODE".into(),
+            access: LinkAccess::Auto,
+            environment_id: None,
+            label: None,
+        }
+    );
+    assert!(!debug.contains("SECRET-CODE"), "{debug}");
 }

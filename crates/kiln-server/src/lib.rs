@@ -96,6 +96,13 @@ pub struct ServerOptions {
     /// Linked environments (`settings.linkedEnvironmentsEnabled`): links to other environments
     /// and from them. On by default here; upstream ships it off while in beta.
     pub linked_environments: bool,
+    /// Serves Kiln-only peer-link extensions (linking back). Off only to stand in for a real T3
+    /// peer in tests.
+    pub kiln_peer_extensions: bool,
+    /// How long an access request waits for the user (Kiln-only).
+    pub access_request_ttl: Duration,
+    /// Names the Tailscale node an access request came from. `None`: not looked up.
+    pub tailscale_status: Option<peer::TailscaleStatus>,
     /// How pull requests are read from their code host. `None`: the GitHub CLI (`gh`).
     pub source_control: Option<Arc<dyn pull_requests::SourceControl>>,
     /// Who writes commit messages and pull request text for git actions. `None`: the Claude CLI,
@@ -117,6 +124,11 @@ impl ServerOptions {
             providers: ProviderSetup::Detect,
             effect_workers: 4,
             linked_environments: true,
+            kiln_peer_extensions: true,
+            access_request_ttl: peer::access_requests::DEFAULT_TTL,
+            tailscale_status: Some(peer::TailscaleStatus(Arc::new(
+                peer::access_requests::system_tailscale_status,
+            ))),
             source_control: None,
             text_generation: None,
             scheduler: None,
@@ -221,7 +233,16 @@ impl App {
         };
         let state = Arc::new(state);
         let peer = Arc::new(
-            peer::PeerSupport::new(state.clone(), links).context("setting up peer links")?,
+            peer::PeerSupport::new(
+                state.clone(),
+                links,
+                peer::Extensions {
+                    enabled: options.kiln_peer_extensions,
+                    access_request_ttl: options.access_request_ttl,
+                    tailscale: options.tailscale_status.clone(),
+                },
+            )
+            .context("setting up peer links")?,
         );
         let source: Arc<dyn pull_requests::SourceControl> = options
             .source_control
@@ -340,6 +361,7 @@ impl App {
             std::sync::Arc::new(
                 crate::mcp_api::OrchestratorApi::new(orchestrator.clone())
                     .with_remote(self.peer.remote_delegation())
+                    .with_link_requests(self.peer.link_requests())
                     .with_pull_requests(self.pull_requests.clone())
                     .with_issues(self.issues.clone()),
             ),
@@ -360,11 +382,15 @@ impl App {
         let (listener, rebinder) = listener::switchable(listener);
         let mut stopping = self.state.shutdown.clone();
         let task = tokio::spawn(async move {
-            let served = axum::serve(listener, router)
-                .with_graceful_shutdown(async move {
-                    let _ = stopping.wait_for(|stop| *stop).await;
-                })
-                .await;
+            // Linking back reads the address a request came from.
+            let served = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<listener::RemoteAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = stopping.wait_for(|stop| *stop).await;
+            })
+            .await;
             if let Err(error) = served {
                 tracing::error!(%error, "server stopped");
             }

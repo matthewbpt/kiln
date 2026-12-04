@@ -552,3 +552,33 @@ async fn a_real_t3_links_to_our_server_and_calls_our_tools() {
     assert_eq!(unlinked["removed"], true);
     assert_eq!(unlinked["endedThere"], true);
 }
+
+/// Kiln-only *Link both ways* against real T3: it has no link-back route, so the link stays
+/// one-way and the user is told to link from there.
+#[tokio::test]
+#[ignore = "needs a running `t3 serve` oracle (see the module docs)"]
+async fn linking_back_from_a_real_t3_degrades_to_a_one_way_link() {
+    let (url, base_dir) = oracle();
+    let (_harness, _fake, mut rpc, _repo) = our_env("project-a").await;
+    let linked = rpc
+        .ok(
+            "peerLinks.link",
+            json!({"url": url, "pairingCode": oracle_code(&base_dir), "access": "full-access"}),
+        )
+        .await;
+    let back = rpc
+        .ok(
+            "kiln.peerLinks.linkBack",
+            json!({"environmentId": linked["environmentId"], "access": "auto"}),
+        )
+        .await;
+    assert_eq!(back["type"], "unsupported", "{back}");
+    assert_eq!(back["reason"], "version", "{back}");
+    let listed = rpc.ok("peerLinks.list", json!({})).await;
+    assert_eq!(listed["links"][0]["environmentId"], linked["environmentId"]);
+    // Nor does it take access requests: discovery would show it as T3.
+    let info = reqwest::get(format!("{url}/api/kiln/peer-link/access-requests"))
+        .await
+        .unwrap();
+    assert_eq!(info.status(), 404);
+}

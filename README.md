@@ -109,3 +109,29 @@ Scan the QR code with the T3 Code mobile app (or enter the host and token by han
 is **3774**, so a real T3 Code install on 3773 is unaffected. `--base-url http://<host>:<port>`
 overrides the address put in the link (e.g. a Tailscale name). Home directory contents:
 `environment-id`, `auth.sqlite` (pairing codes, sessions, signing key), `server-runtime.json`.
+
+## Linking two machines
+
+A link lets the agents on one machine work on another (T3's peer links; Settings → Labs → Linked
+environments must be on at both ends). A link is **one-way**: machine A links to B with a pairing
+code minted on B. Kiln adds three things so you don't have to walk codes back and forth
+(`docs/reference/mcp-and-peers.md` §3.11 has the details and the threat model):
+
+- **Link both ways.** In Settings → Connections → Link, turn on *Link both ways* and pick what B's
+  agents may do here. Once A is linked, A mints a code for itself and asks B over the new link to
+  link back. B only does this for a **Full access** link (a lower link may not change B's links),
+  and never replaces a link it already has. A real T3 machine doesn't support it: the link stays
+  one-way and Kiln tells you to link from there.
+- **Available machines.** *Find machines* (in the link form and Add environment) lists Tailscale
+  peers (`tailscale status --json`, if Tailscale is installed) and hosts from `~/.ssh/config` and
+  `~/.ssh/known_hosts` that answer as Kiln or T3 on port 3773 or 3774, and says which are already
+  linked or saved. Picking one fills in its address.
+- **Access requests.** On a found Kiln machine, *Request access* asks it to link you, without a
+  code: that machine shows a prompt with who is asking (its source address and Tailscale name), lets
+  its user choose the access, and approves or denies. Approving links you. Requests are **off by
+  default** (Settings → Sharing & access → *Allow access requests*), accepted only from this
+  machine, a private LAN or the tailnet, rate-limited, and expire after 5 minutes.
+
+Agents can also ask: `t3_environment_link` puts a card in the thread where you pick the machine
+and access and paste a pairing code (or choose an existing link). The code goes straight to the
+link and never into the transcript; the agent hears how it went as a message.

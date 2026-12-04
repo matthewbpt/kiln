@@ -9,7 +9,10 @@
 //! - **Linking** (we link to others): [`PeerLinks`] probes, signs in and stores the link;
 //!   [`PeerMcpClient`] forwards tool calls that name a linked environment.
 
+pub mod access_requests;
 mod client_pairing;
+mod link_back;
+mod link_requests;
 mod links;
 mod mcp_client;
 mod orchestrator_source;
@@ -25,6 +28,8 @@ use std::sync::{Arc, OnceLock};
 use axum::Router;
 use kiln_mcp::{ClientAuthenticator, McpServer, PeerForwarder};
 
+pub use access_requests::{AccessRequests, TailscaleStatus};
+pub use link_requests::PeerLinkRequests;
 pub use links::{
     LINK_CLIENT_NAME_PREFIX, PeerLinks, ResolvedPeerLink, is_local_loopback_host, is_tailnet_host,
     peer_origin, probe_timeout,
@@ -69,15 +74,36 @@ pub struct PeerSupport {
     oauth: Arc<McpOAuth>,
     authenticator: Arc<OAuthAuthenticator>,
     links: Arc<PeerLinks>,
+    link_requests: Arc<PeerLinkRequests>,
     client: Arc<PeerMcpClient>,
     relay: Arc<PeerThreadRelay>,
     remote: Arc<RemoteDelegation>,
     state: Arc<ServerState>,
     source: Arc<OnceLock<Arc<dyn LinkedThreadSource>>>,
+    /// Serves the Kiln-only link-back and access-request routes.
+    extensions: bool,
+    access_requests: Arc<AccessRequests>,
+}
+
+/// Kiln-only peer-link extensions and their settings.
+pub struct Extensions {
+    pub enabled: bool,
+    pub access_request_ttl: std::time::Duration,
+    pub tailscale: Option<TailscaleStatus>,
 }
 
 impl PeerSupport {
-    pub(crate) fn new(state: Arc<ServerState>, enabled: LinksFlag) -> anyhow::Result<PeerSupport> {
+    pub(crate) fn new(
+        state: Arc<ServerState>,
+        enabled: LinksFlag,
+        extensions: Extensions,
+    ) -> anyhow::Result<PeerSupport> {
+        let access_requests = Arc::new(AccessRequests::new(
+            &state.home,
+            extensions.access_request_ttl,
+            extensions.tailscale.clone(),
+        ));
+        let extensions = extensions.enabled;
         let store = LinkStore::open(&state.home).map_err(|e| anyhow::anyhow!(e.message))?;
         let links = Arc::new(PeerLinks::new(
             store,
@@ -98,7 +124,12 @@ impl PeerSupport {
             state.shutdown.clone(),
             RetrySchedule::default(),
         );
+        let link_requests = Arc::new(PeerLinkRequests::new(
+            state.orchestrator.clone(),
+            links.clone(),
+        ));
         Ok(PeerSupport {
+            link_requests,
             authenticator: Arc::new(OAuthAuthenticator {
                 state: state.clone(),
                 links_enabled: enabled.shared(),
@@ -111,12 +142,19 @@ impl PeerSupport {
             links,
             state,
             source,
+            extensions,
+            access_requests,
         })
     }
 
     /// Tasks delegated to linked environments, and the followers that wait for their results.
     pub fn remote_delegation(&self) -> Arc<RemoteDelegation> {
         self.remote.clone()
+    }
+
+    /// Links agents ask the user to make (`t3_environment_link`).
+    pub fn link_requests(&self) -> Arc<PeerLinkRequests> {
+        self.link_requests.clone()
     }
 
     /// The links this environment holds to others.
@@ -140,7 +178,21 @@ impl PeerSupport {
 
     /// OAuth discovery and sign-in, and the read-only thread routes for links.
     pub(crate) fn routes(&self) -> Router {
-        crate::oauth::router(self.oauth.clone())
+        let mut router = crate::oauth::router(self.oauth.clone());
+        if self.extensions {
+            router = router.merge(link_back::router(link_back::LinkBackRoutes {
+                state: self.state.clone(),
+                enabled: self.enabled.clone(),
+                links: self.links.clone(),
+            }));
+            router = router.merge(access_requests::router(
+                access_requests::AccessRequestRoutes {
+                    requests: self.access_requests.clone(),
+                    enabled: self.enabled.clone(),
+                },
+            ));
+        }
+        router
             .merge(client_pairing::router(
                 client_pairing::ClientPairingRoutes {
                     state: self.state.clone(),
@@ -156,6 +208,14 @@ impl PeerSupport {
 
     pub(crate) fn register(&self, registry: &mut Registry) {
         rpc::register(registry, self.links.clone());
+        rpc::register_answer(registry, self.link_requests.clone());
+        rpc::register_link_back(registry, self.state.clone(), self.links.clone());
+        access_requests::register(
+            registry,
+            self.access_requests.clone(),
+            self.state.clone(),
+            self.links.clone(),
+        );
         rpc::register_relay(registry, self.relay.clone());
     }
 }

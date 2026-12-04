@@ -87,8 +87,16 @@ pub struct Env {
 
 impl Env {
     pub async fn start(project: &str) -> Env {
+        Self::start_with(project, |_| {}).await
+    }
+
+    /// Like [`Self::start`], with `tweak` applied to the server's options first.
+    pub async fn start_with(
+        project: &str,
+        tweak: impl FnOnce(&mut kiln_server::ServerOptions),
+    ) -> Env {
         let fake = FakeProvider::new();
-        let harness = Harness::start_fake(&fake).await;
+        let harness = Harness::start_fake_in_with(tempfile::tempdir().unwrap(), &fake, tweak).await;
         let repo = init_repo();
         let mut rpc = harness.rpc().await;
         rpc.ok(
@@ -180,6 +188,21 @@ impl Env {
             rpc,
             _repo,
         }
+    }
+
+    /// This environment's id, from its descriptor.
+    pub async fn environment_id(&self) -> String {
+        let descriptor: Value = self
+            .harness
+            .http
+            .get(self.harness.url("/.well-known/t3/environment"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        descriptor["environmentId"].as_str().unwrap().to_owned()
     }
 
     /// A thread's projection.

@@ -1085,7 +1085,11 @@ impl Backend for DemoBackend {
             | Command::RefreshLinks
             | Command::LinkEnvironment { .. }
             | Command::Import(_)
-            | Command::UnlinkEnvironment { .. } => {}
+            | Command::UnlinkEnvironment { .. }
+            | Command::DiscoverMachines
+            | Command::RequestAccess { .. }
+            | Command::AnswerAccessRequest { .. }
+            | Command::SetAccessRequestsEnabled(_) => {}
             Command::RenameEnvironment {
                 environment_id,
                 label,
@@ -1430,7 +1434,8 @@ impl Backend for DemoBackend {
             // without them.
             Command::RespondToQuestion { .. }
             | Command::DismissQuestion { .. }
-            | Command::AnswerSecret { .. } => {}
+            | Command::AnswerSecret { .. }
+            | Command::AnswerLinkRequest { .. } => {}
             // The scripted threads have no checkpoints to rewind.
             Command::RevertToTurn { .. } => {}
             Command::LoadDiff {

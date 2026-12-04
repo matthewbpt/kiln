@@ -566,6 +566,8 @@ pub enum ItemKind {
     Interrupted,
     /// An agent asks for a secret in a private card.
     SecretRequest(SecretCard),
+    /// An agent asks the user to link another machine (`t3_environment_link`).
+    LinkRequest(super::LinkCard),
     /// A page the agent showed with `html_render` (chart, diagram, mockup). GPUI cannot run
     /// HTML, so the card draws a picture of the page taken with headless Chrome, and opens the
     /// live page in the browser. Never folded into its turn, as T3 keeps it above the reply.

@@ -320,6 +320,16 @@ impl EnvironmentClient {
         AccessSubscription { inner }
     }
 
+    /// Subscribes to the environment's access requests (Kiln-only `kiln.accessRequests.subscribe`,
+    /// needs `access:read`). Each call opens its own stream.
+    pub fn subscribe_access_requests(&self) -> crate::access_requests::AccessRequestsSubscription {
+        let state = Observable::new(crate::access_requests::AccessRequestsState::default());
+        let task = subscription::spawn(state.clone(), self.supervisor.session());
+        crate::access_requests::AccessRequestsSubscription {
+            inner: Arc::new(crate::access_requests::AccessRequestsInner { state, task }),
+        }
+    }
+
     /// Subscribes to the environment's scheduled tasks (`scheduledTasks.subscribe`). Subscribing
     /// again while a handle is alive shares it.
     pub fn subscribe_scheduled_tasks(&self) -> ScheduledTasksSubscription {

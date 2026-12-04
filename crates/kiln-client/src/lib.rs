@@ -40,9 +40,11 @@
 //! ```
 
 pub mod access;
+pub mod access_requests;
 pub mod attachments;
 pub mod connection;
 pub mod credentials;
+pub mod discovery;
 pub mod environment;
 mod http;
 pub mod import;

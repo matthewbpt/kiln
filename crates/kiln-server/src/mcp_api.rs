@@ -30,6 +30,8 @@ pub(crate) struct OrchestratorApi {
     pub(crate) pull_requests: Option<crate::pull_requests::PullRequestSync>,
     /// Reads and writes issues; without it the issue tools are unsupported.
     pub(crate) issues: Option<crate::issues::IssueService>,
+    /// Shows `t3_environment_link`'s card; without it asking is unsupported.
+    link_requests: Option<Arc<crate::peer::PeerLinkRequests>>,
 }
 
 impl OrchestratorApi {
@@ -39,6 +41,7 @@ impl OrchestratorApi {
             remote: None,
             pull_requests: None,
             issues: None,
+            link_requests: None,
         }
     }
 
@@ -49,6 +52,11 @@ impl OrchestratorApi {
 
     pub fn with_pull_requests(mut self, sync: crate::pull_requests::PullRequestSync) -> Self {
         self.pull_requests = Some(sync);
+        self
+    }
+
+    pub fn with_link_requests(mut self, requests: Arc<crate::peer::PeerLinkRequests>) -> Self {
+        self.link_requests = Some(requests);
         self
     }
 
@@ -1407,6 +1415,20 @@ impl T3Api for OrchestratorApi {
             .filter(|id| !matched.contains(id))
             .collect();
         Ok(json!({"matched": matched, "unmatched": unmatched}))
+    }
+
+    async fn environment_link(
+        &self,
+        caller: &CallerContext,
+        input: kiln_mcp::input::EnvironmentLinkInput,
+    ) -> ToolResult {
+        match &self.link_requests {
+            Some(requests) => requests.request(caller, input).await,
+            None => Err(McpFailure::new(
+                kiln_mcp::FailureCode::OrchestrationError,
+                "Asking the user to link an environment is not supported by this server.",
+            )),
+        }
     }
 
     async fn request_secret(
