@@ -184,6 +184,7 @@ impl PeerSupport {
                 state: self.state.clone(),
                 enabled: self.enabled.clone(),
                 links: self.links.clone(),
+                requests: self.access_requests.clone(),
             }));
             router = router.merge(access_requests::router(
                 access_requests::AccessRequestRoutes {
