@@ -200,9 +200,9 @@ commands! {
         /// Reject unless no message or run has landed on the thread.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_empty: Option<bool>,
-        /// `OrchestrationV2LimitRecoveryUpdate`, kept as sent.
+        /// Set (or with `null` clear) the thread's usage-limit recovery.
         #[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]
-        limit_recovery: Option<Option<Value>>,
+        limit_recovery: Option<Option<super::thread::LimitRecoveryUpdate>>,
         /// Link (object) or unlink (null) a pull request, kept as sent.
         #[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]
         linked_pull_request: Option<Option<LinkedPullRequest>>,

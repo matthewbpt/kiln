@@ -185,7 +185,7 @@ pub struct ThreadShell {
         skip_serializing_if = "Option::is_none",
         with = "double_option"
     )]
-    pub limit_recovery: Option<Option<Value>>,
+    pub limit_recovery: Option<Option<super::thread::LimitRecovery>>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

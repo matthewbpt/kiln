@@ -151,6 +151,8 @@ struct Hub {
     network: Option<crate::model::NetworkAccess>,
     /// The local server's `linkedEnvironmentsEnabled`, for late subscribers.
     linked_environments: Option<bool>,
+    /// The local server's usage-limit settings, for late subscribers.
+    limit_recovery: Option<crate::model::LimitRecoverySettings>,
 }
 
 impl Hub {
@@ -186,6 +188,7 @@ impl Hub {
             }
             Update::NetworkAccessChanged(network) => self.network = Some((**network).clone()),
             Update::LinkedEnvironmentsSetting(on) => self.linked_environments = Some(*on),
+            Update::LimitRecoverySettings(settings) => self.limit_recovery = Some(*settings),
             Update::ProjectRemoved(id) => self.forget_project(id),
             Update::ThreadUpserted(shell) => {
                 if let Some(env) = self.project_env.get(&shell.project_id) {
@@ -534,6 +537,7 @@ async fn watch_environment(shared: Arc<Shared>, client: Arc<EnvironmentClient>) 
     let mut mirror = EnvMirror::default();
     let mut catalog: Option<Catalog> = None;
     let mut linked_setting: Option<bool> = None;
+    let mut limit_settings: Option<crate::model::LimitRecoverySettings> = None;
     loop {
         let label = match kind {
             EnvironmentKind::Local => LOCAL_LABEL.to_owned(),
@@ -575,6 +579,14 @@ async fn watch_environment(shared: Arc<Shared>, client: Arc<EnvironmentClient>) 
             linked_setting = Some(on);
             shared.broadcast(Update::LinkedEnvironmentsSetting(on));
         }
+        // Settings → Threads shows its usage-limit settings.
+        if kind == EnvironmentKind::Local
+            && let Some(settings) = limit_recovery_settings(&client)
+            && limit_settings != Some(settings)
+        {
+            limit_settings = Some(settings);
+            shared.broadcast(Update::LimitRecoverySettings(settings));
+        }
         shared.ensure_subscription();
         tokio::select! {
             more = connection.changed() => if !more { break },
@@ -582,6 +594,13 @@ async fn watch_environment(shared: Arc<Shared>, client: Arc<EnvironmentClient>) 
             more = config.changed() => if !more { break },
         }
     }
+}
+
+/// The usage-limit settings in an environment's config, once it is known.
+fn limit_recovery_settings(
+    client: &EnvironmentClient,
+) -> Option<crate::model::LimitRecoverySettings> {
+    crate::model::LimitRecoverySettings::from_settings(&client.config().read().as_ref()?.settings)
 }
 
 /// `config.settings.linkedEnvironmentsEnabled` of an environment, once its config is known.
@@ -836,6 +855,38 @@ impl ClientBackend {
                 });
                 if let Some(held) = linked_environments_setting(&client) {
                     shared.broadcast(Update::LinkedEnvironmentsSetting(held));
+                }
+            }
+        });
+    }
+
+    /// Settings → Threads → Usage limits: `server.updateSettings` on this computer's server, as
+    /// T3's switches do. Its config stream brings the change back; a failure puts back what the
+    /// server still holds.
+    fn set_limit_recovery_setting(
+        &self,
+        setting: crate::model::LimitRecoverySetting,
+        enabled: bool,
+    ) {
+        let shared = self.shared.clone();
+        let client = self.local_client();
+        self.shared.handle.spawn(async move {
+            let label = setting.label();
+            let Some(client) = client else {
+                shared.broadcast(Update::ActionFailed {
+                    message: format!(
+                        "Could not change {label}: this computer's server is not connected"
+                    ),
+                });
+                return;
+            };
+            let patch = serde_json::json!({"patch": {setting.key(): enabled}});
+            if let Err(error) = client.call("server.updateSettings", patch).await {
+                shared.broadcast(Update::ActionFailed {
+                    message: format!("Could not change {label}: {error}"),
+                });
+                if let Some(held) = limit_recovery_settings(&client) {
+                    shared.broadcast(Update::LimitRecoverySettings(held));
                 }
             }
         });
@@ -1705,6 +1756,7 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::RefreshNetworkAccess
         | Command::SetRemoteAccess { .. }
         | Command::SetLinkedEnvironments { .. }
+        | Command::SetLimitRecoverySetting { .. }
         | Command::CreatePairingLink { .. }
         | Command::RevokeDevice { .. }
         | Command::RevokePairingLink { .. }
@@ -1795,6 +1847,9 @@ impl Backend for ClientBackend {
         if let Some(on) = hub.linked_environments {
             let _ = tx.try_send(Update::LinkedEnvironmentsSetting(on));
         }
+        if let Some(settings) = hub.limit_recovery {
+            let _ = tx.try_send(Update::LimitRecoverySettings(settings));
+        }
         hub.subscribers.push(tx);
         rx
     }
@@ -1843,6 +1898,9 @@ impl Backend for ClientBackend {
                 }
             }
             Command::SetLinkedEnvironments { enabled } => self.set_linked_environments(enabled),
+            Command::SetLimitRecoverySetting { setting, enabled } => {
+                self.set_limit_recovery_setting(setting, enabled)
+            }
             command @ (Command::RefreshNetworkAccess
             | Command::SetRemoteAccess { .. }
             | Command::CreatePairingLink { .. }

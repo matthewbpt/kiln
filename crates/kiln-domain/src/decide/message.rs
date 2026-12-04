@@ -49,6 +49,14 @@ pub(crate) fn dispatch(ctx: &mut Ctx, message: &MessageDispatch) -> Result<(), R
     }) {
         return Err(Rejection::Unsupported("provider switching".into()));
     }
+    if let Some(run_id) = &message.usage_limit_continuation_of_run_id
+        && !owes_usage_limit_continuation(&ctx.projection, run_id, message)
+    {
+        // The user carried on, or changed the recovery, since the sweep read the thread: a
+        // stale resume re-emits the thread unchanged, as T3 does.
+        ctx.mutate_thread(ThreadChange::MetadataUpdated, |_| {});
+        return Ok(());
+    }
     let mode = resolve_mode(&ctx.projection, ctx.caps, message)?;
 
     prelude(ctx, message);
@@ -71,10 +79,6 @@ fn reject_unsupported(message: &MessageDispatch) -> Result<(), Rejection> {
             "manual continuations",
         ),
         (
-            message.usage_limit_continuation_of_run_id.is_some(),
-            "usage-limit continuations",
-        ),
-        (
             message.steer_follow_up_of_run_id.is_some(),
             "steer follow-ups",
         ),
@@ -83,7 +87,8 @@ fn reject_unsupported(message: &MessageDispatch) -> Result<(), Rejection> {
             "steer follow-ups",
         ),
         (
-            message.usage_limit_recovery_request_id.is_some(),
+            message.usage_limit_recovery_request_id.is_some()
+                && message.usage_limit_continuation_of_run_id.is_none(),
             "usage-limit recovery",
         ),
         (
@@ -99,6 +104,33 @@ fn reject_unsupported(message: &MessageDispatch) -> Result<(), Rejection> {
         Some((_, what)) => Err(Rejection::Unsupported(format!("message.dispatch {what}"))),
         None => Ok(()),
     }
+}
+
+/// Whether the thread still owes the automatic resume `message` (T3's checks before
+/// `usageLimitContinuationOfRunId`): `run_id` is the latest run and a usage limit failed it, and
+/// the armed recovery the sweep acted on still asks to resume. When is the sweep's to say.
+fn owes_usage_limit_continuation(
+    projection: &ThreadProjection,
+    run_id: &RunId,
+    message: &MessageDispatch,
+) -> bool {
+    let Some((run, failure)) = crate::shell::usage_limited_run(projection) else {
+        return false;
+    };
+    let thread = &projection.thread;
+    let Some(recovery) = thread.limit_recovery.clone().flatten() else {
+        return false;
+    };
+    &run.id == run_id
+        && recovery.auto_resume
+        && recovery.request_id == message.usage_limit_recovery_request_id
+        && recovery.run_id == run.id
+        && failure.reset_at.clone().flatten().as_deref() == Some(recovery.reset_at.as_str())
+        && thread.settled_override.flatten() != Some(SettledOverride::Settled)
+        && thread.provider_instance_id == run.provider_instance_id
+        && !projection.runtime_requests.iter().any(|request| {
+            request.status == kiln_protocol::orchestration::RuntimeRequestStatus::Pending
+        })
 }
 
 /// `resolveMessageDispatch` plus the downgrades `dispatchMessage` applies before acting.

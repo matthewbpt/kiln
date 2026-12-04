@@ -16,6 +16,7 @@ mod delegation;
 mod effect;
 mod ids;
 mod ingest;
+mod limit_recovery;
 mod projection;
 mod query;
 mod rejection;
@@ -33,6 +34,10 @@ pub use delegation::{
 pub use effect::{Effect, PendingEffect, TitleKind};
 pub use ids::{IdSource, SequentialIds};
 pub use ingest::{ProviderInput, RollbackApplied, TurnOutcome, TurnStarted, ingest};
+pub use limit_recovery::{
+    LIMIT_RESUME_TEXT, LimitRecoveryPrefs, MAX_OVERDUE_ARM, limit_recovery_command,
+    limit_recovery_wake_at,
+};
 pub use projection::{apply, empty_projection, refresh_visible_turn_items};
 pub use rejection::Rejection;
 pub use settlement::{

@@ -25,6 +25,10 @@ pub(super) fn interrupt(
     reason: Option<&str>,
     hold_queue: bool,
 ) -> Result<(), Rejection> {
+    // A stop that holds the queue also cancels a scheduled usage-limit resume.
+    if hold_queue {
+        super::thread::disarm_limit_recovery(ctx);
+    }
     let projection = &ctx.projection;
     let run = projection
         .runs
@@ -180,6 +184,7 @@ pub(super) fn stop(ctx: &mut Ctx, reason: Option<&str>) -> Result<(), Rejection>
     match target {
         Some(run_id) => interrupt(ctx, &run_id, reason, true),
         None => {
+            super::thread::disarm_limit_recovery(ctx);
             super::queue::hold_queue(ctx);
             Ok(())
         }

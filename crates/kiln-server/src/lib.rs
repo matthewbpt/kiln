@@ -21,6 +21,7 @@ pub mod home;
 mod http;
 pub mod import;
 pub mod issues;
+pub mod limit_recovery;
 mod listener;
 pub mod login_shell;
 mod mcp_api;
@@ -369,6 +370,11 @@ impl App {
         workers.push(settlement::spawn(
             orchestrator.clone(),
             self.state.home.clone(),
+            self.state.shutdown.clone(),
+        ));
+        workers.push(limit_recovery::spawn(
+            orchestrator.clone(),
+            self.state.settings.subscribe(),
             self.state.shutdown.clone(),
         ));
         // Linked pull requests stay fresh, and threads' branches are looked up for theirs.

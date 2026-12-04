@@ -18,6 +18,7 @@ use super::{
     SettingsSectionFirst, SettingsSectionLast, SettingsSectionNext, SettingsSectionPrevious,
     Workspace,
 };
+use crate::model::LimitRecoverySetting;
 use crate::model::settings_nav::{NAV_GROUPS, NavKey, SettingsSection};
 use crate::model::{
     Command, ConnectionState, EnvironmentId, EnvironmentKind, LinkAccess, LinkStatus,
@@ -646,6 +647,84 @@ impl Workspace {
                 &tokens,
             ))
             .child(div().flex().child(default_picker))
+            .child(self.render_usage_limit_settings(cx))
+            .into_any_element()
+    }
+
+    /// T3's Threads → Usage limits: resume and snooze threads a usage limit stopped, both
+    /// settings of this computer's server.
+    fn render_usage_limit_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let tokens = *cx.tokens();
+        let settings = self.state.limit_recovery_settings();
+        let rows = [
+            (
+                LimitRecoverySetting::AutoResume,
+                "settings-auto-resume-limited-threads",
+                "Automatically resume threads when their usage limits reset. You can cancel auto-resume in each thread.",
+                settings.map(|s| s.auto_resume),
+            ),
+            (
+                LimitRecoverySetting::Snooze,
+                "settings-snooze-limited-threads",
+                "Snooze threads until their usage limits reset. Enable auto-resume to continue the agent after the reset.",
+                settings.map(|s| s.snooze),
+            ),
+        ];
+        let mut card = div()
+            .rounded_xl()
+            .border_1()
+            .border_color(tokens.border)
+            .bg(tokens.card);
+        for (index, (setting, id, description, checked)) in rows.into_iter().enumerate() {
+            card = card.child(
+                div()
+                    .id(id)
+                    .test_support()
+                    .flex()
+                    .items_start()
+                    .gap_4()
+                    .px_4()
+                    .py_3()
+                    .when(index > 0, |row| {
+                        row.border_t_1().border_color(tokens.border)
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(setting.label()),
+                            )
+                            .child(hint(description, &tokens)),
+                    )
+                    .child(
+                        Switch::new(format!("{id}-switch"))
+                            .checked(checked.unwrap_or(false))
+                            .disabled(checked.is_none())
+                            .on_click(cx.listener(move |this, on: &bool, _, cx| {
+                                let command = this.state.set_limit_recovery_setting(setting, *on);
+                                this.backend.execute(command);
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .pt_4()
+            .child(heading("Usage limits", &tokens))
+            .when(settings.is_none(), |d| {
+                d.child(hint("Waiting for this computer's server…", &tokens))
+            })
+            .child(card)
             .into_any_element()
     }
 

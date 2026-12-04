@@ -92,8 +92,11 @@ across environments.
   instead of sending a prompt, as T3 intercepts it; the chip also toggles it; the × closes it.
 - **Usage limit reached** banner state (`ThreadActivity.usage_limit_reset_at` from the shell's
   `usageLimitResetAt`; wording from `limit_reached_detail`) is modelled and tested, and drawn above
-  the composer when the last run stopped on a limit. The auto-resume controls (`limitRecovery`) are
-  deferred.
+  the composer when the last run stopped on a limit. With an armed auto-resume
+  (`ThreadActivity.resumes_at`, T3's `limitRecoveryScheduleState`) it says `Resumes {time}`
+  instead (`resume_detail`, T3's `formatUpcomingTimestamp`). The banner's per-thread "Resume at
+  reset" / "Snooze until reset" buttons are deferred; the two settings live in Settings → Threads
+  → Usage limits.
 - **Deferred**: the Settings → Usage page (charts over `getUsageSummary`), provider rows in the
   thread details card, the ChatGPT usage links.
 

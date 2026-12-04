@@ -28,6 +28,8 @@ const SHARED_KEYS: &[&str] = &[
     "sidebarAutoSettleAfterDays",
     "sidebarAutoSettleOnMerge",
     "sidebarAutoSettleKeepPullRequests",
+    "autoResumeLimitedThreads",
+    "snoozeLimitedThreads",
 ];
 
 /// The drivers `providers.<driver>.enabled` is read for (`providers.rs`).
@@ -162,6 +164,16 @@ mod tests {
         );
         // Credentials are not copied under any key.
         assert!(!out.merged.to_string().contains("sk-secret"));
+    }
+
+    /// ORC6: a user who had T3 resume (or snooze) limited threads keeps that here.
+    #[test]
+    fn usage_limit_recovery_settings_are_carried_over() {
+        let source = json!({"autoResumeLimitedThreads": true, "snoozeLimitedThreads": true});
+        let out = map_server_settings(&source, &json!({}));
+        assert_eq!(out.merged["autoResumeLimitedThreads"], true);
+        assert_eq!(out.merged["snoozeLimitedThreads"], true);
+        assert!(out.report.skipped.is_empty());
     }
 
     #[test]

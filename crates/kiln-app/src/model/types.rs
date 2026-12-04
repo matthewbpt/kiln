@@ -364,6 +364,9 @@ pub struct ThreadActivity {
     pub usage_limited: bool,
     /// When the provider says the limit lifts (`usageLimitResetAt`).
     pub usage_limit_reset_at: Option<DateTime<Utc>>,
+    /// When the server will resume the thread by itself after its usage limit (an armed
+    /// `limitRecovery`), or a later snooze that holds the resume back.
+    pub resumes_at: Option<DateTime<Utc>>,
 }
 
 /// A request the agent is waiting on.
@@ -761,5 +764,54 @@ impl TranscriptItem {
                 ..
             }
         )
+    }
+}
+
+/// A server's usage-limit settings (T3's Settings → Threads → Usage limits).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LimitRecoverySettings {
+    /// `autoResumeLimitedThreads`: resume threads when their usage limits reset.
+    pub auto_resume: bool,
+    /// `snoozeLimitedThreads`: snooze threads until their usage limits reset.
+    pub snooze: bool,
+}
+
+impl LimitRecoverySettings {
+    /// Reads them from a server's `settings`; `None` when it has neither.
+    pub fn from_settings(settings: &serde_json::Value) -> Option<Self> {
+        let flag = |key: &str| settings.get(key).and_then(serde_json::Value::as_bool);
+        let (auto_resume, snooze) = (
+            flag("autoResumeLimitedThreads"),
+            flag("snoozeLimitedThreads"),
+        );
+        (auto_resume.is_some() || snooze.is_some()).then(|| Self {
+            auto_resume: auto_resume.unwrap_or(false),
+            snooze: snooze.unwrap_or(false),
+        })
+    }
+}
+
+/// One of [`LimitRecoverySettings`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LimitRecoverySetting {
+    AutoResume,
+    Snooze,
+}
+
+impl LimitRecoverySetting {
+    /// The server setting's key.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::AutoResume => "autoResumeLimitedThreads",
+            Self::Snooze => "snoozeLimitedThreads",
+        }
+    }
+
+    /// T3's label for it.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AutoResume => "Resume after usage limits",
+            Self::Snooze => "Snooze until limits reset",
+        }
     }
 }

@@ -2,7 +2,7 @@
 //! read from the server config), and how full a thread's context window is
 //! (`deriveLatestContextWindowSnapshot`). See `docs/reference/usage.md`.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, Utc};
 use serde_json::Value;
 
 /// `ServerProviderUsageWindow`.
@@ -148,6 +148,30 @@ pub fn limit_reached_detail(
         Some(at) => format!("Reset {}", at.with_timezone(&offset).format("%-I:%M %p")),
         None => "Reset time unavailable; retry manually".to_owned(),
     }
+}
+
+/// The line under `Usage limit reached` once the server will resume the thread by itself
+/// (`Resumes {time}`, with T3's `formatUpcomingTimestamp`); before `resumes_at` only.
+pub fn resume_detail(
+    resumes_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+    offset: chrono::FixedOffset,
+) -> Option<String> {
+    if resumes_at <= now {
+        return None;
+    }
+    let (at, today) = (
+        resumes_at.with_timezone(&offset),
+        now.with_timezone(&offset),
+    );
+    let time = at.format("%-I:%M %p");
+    let days = (at.date_naive() - today.date_naive()).num_days();
+    Some(match days {
+        0 => format!("Resumes {time}"),
+        1 => format!("Resumes tomorrow at {time}"),
+        _ if at.year() == today.year() => format!("Resumes {} {time}", at.format("%-m/%-d")),
+        _ => format!("Resumes {} {time}", at.format("%-m/%-d/%Y")),
+    })
 }
 
 /// `formatDuration`: `2d 3h`, `4h 5m` or `7m`.
@@ -359,6 +383,31 @@ mod tests {
             limit_reached_detail(None, now, utc),
             "Reset time unavailable; retry manually"
         );
+    }
+
+    #[test]
+    fn an_armed_resume_says_when_it_resumes() {
+        let utc = chrono::FixedOffset::east_opt(0).unwrap();
+        let now = at("2026-12-02T10:00:00Z");
+        let resume = |s: &str| resume_detail(at(s), now, utc);
+        assert_eq!(
+            resume("2026-12-02T12:50:00Z").as_deref(),
+            Some("Resumes 12:50 PM")
+        );
+        assert_eq!(
+            resume("2026-12-03T08:05:00Z").as_deref(),
+            Some("Resumes tomorrow at 8:05 AM")
+        );
+        assert_eq!(
+            resume("2026-12-05T08:05:00Z").as_deref(),
+            Some("Resumes 12/5 8:05 AM")
+        );
+        assert_eq!(
+            resume("2027-01-05T08:05:00Z").as_deref(),
+            Some("Resumes 1/5/2027 8:05 AM")
+        );
+        // Once the time passed the banner falls back to the reset line.
+        assert_eq!(resume("2026-12-02T10:00:00Z"), None);
     }
 
     #[test]

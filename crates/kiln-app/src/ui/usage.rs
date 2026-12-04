@@ -14,6 +14,7 @@ use super::thread_view::CONTENT_MAX_WIDTH;
 use crate::model::ThreadId;
 use crate::model::usage::{
     ContextWindow, LimitWindow, ThreadLimits, format_tokens, limit_reached_detail, reset_text,
+    resume_detail,
 };
 use crate::theme::{ActiveTokens as _, Tokens};
 
@@ -309,7 +310,13 @@ impl Workspace {
         }
         let tokens = *cx.tokens();
         let now = Utc::now();
-        let detail = limit_reached_detail(activity.usage_limit_reset_at, now, local_offset(now));
+        let offset = local_offset(now);
+        let resumes = activity
+            .resumes_at
+            .and_then(|at| resume_detail(at, now, offset));
+        let scheduled = resumes.is_some();
+        let detail = resumes
+            .unwrap_or_else(|| limit_reached_detail(activity.usage_limit_reset_at, now, offset));
         Some(
             div()
                 .id("usage-limit-banner")
@@ -333,7 +340,17 @@ impl Workspace {
                         .font_weight(FontWeight::MEDIUM)
                         .child("Usage limit reached"),
                 )
-                .child(div().text_color(tokens.muted_foreground).child(detail))
+                .child(
+                    div()
+                        .id(if scheduled {
+                            "usage-limit-resumes"
+                        } else {
+                            "usage-limit-reset"
+                        })
+                        .test_support()
+                        .text_color(tokens.muted_foreground)
+                        .child(detail),
+                )
                 .into_any_element(),
         )
     }

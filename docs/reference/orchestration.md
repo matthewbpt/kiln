@@ -588,6 +588,37 @@ Code anchors:
   (`queueHeld`), and only a user's own message from a client releases them; that message starts
   at once and the queue follows it. Kiln: `shell::usage_limit_holds_queue`, used by
   `decide::queue::start_next_queued`, `resume` and `start` (ORC5).
+- **Usage-limit recovery** (`UsageLimitRecoveryWorker.ts`, `limitRecoveryCommand`). Opt-in by
+  two server settings, both off by default (`settings.ts:1510-1511`): `autoResumeLimitedThreads`
+  and `snoozeLimitedThreads`. A candidate is a thread whose shell is `failed` with
+  `lastErrorClass: usage_limit` and a parseable `usageLimitResetAt` later than the run's
+  completion (an already-past reset cannot start a loop), not archived, settled or waiting on a
+  request. **An unknown reset is never recovered** (no probe, no backoff: the banner says
+  "Reset time unavailable; retry manually"). The sweep first *arms* the thread's
+  `limitRecovery {runId, resetAt, autoResume, snooze, requestId}` with
+  `thread.metadata.update` (command id `limit-arm:<thread>:<run>:<resetMs>`; `requestId` becomes
+  that command's id) when either setting is on, unless the reset is more than 24 h overdue or
+  only snooze is on and the reset has passed; a Stop that reached the run arms it disarmed.
+  `snooze` sets `snoozedUntil = resetAt`. Once an armed `autoResume`'s reset passes (and no
+  later user snooze holds it), it sends `message.dispatch` `text: "Continue where you left off."`,
+  `createdBy: agent`, `creationSource: server`, `dispatchMode: start_immediately`,
+  `usageLimitContinuationOfRunId: <run>`, `usageLimitRecoveryRequestId: <requestId>`, with
+  command and message id `limit-resume:<thread>:<run>:<resetMs>:<requestId>` (so a repeat
+  replays). Dispatch re-checks that run is still the latest, still usage-limited, and the
+  recovery still armed with that request (else a no-op `thread.metadata-updated`). The resume
+  does not release `queueHeld` runs (it is not a client message); the user's Resume does, and the
+  limit no longer refuses it once the resumed run succeeded. On a delegated child the
+  continuation counts as an owner send (`recordSubagentFollowup`), so its result reaches the
+  parent once as a follow-up task. `thread.stop` and `run.interrupt` (`holdStoppedThread`) and
+  `thread.settle` disarm `autoResume`; a user `thread.snooze` clears `snooze`. Clients change one
+  thread's choice with `thread.metadata.update` `limitRecovery: {runId, resetAt, autoResume?,
+  snooze?}` (one flag required; refused when the limit changed, the thread is settled, or a
+  snooze's reset passed). The sweep runs on a scheduler tick, skipped until a relevant event, a
+  settings change or `getLimitRecoveryWakeAt` (the earliest future armed reset or snooze). Kiln:
+  `kiln_domain::limit_recovery_command` / `limit_recovery_wake_at`, swept by
+  `kiln-server/src/limit_recovery.rs` (at startup, 0.5 s after a relevant event, on a settings
+  change, at the wake time, else every minute). Kiln's dispatch leaves *when* to the sweep: it
+  does not re-check the reset or snooze time (ORC6).
 - Running (`ProviderTurnStartService.ts:2273-2315`). When the provider turn starts, the run
   becomes `running`, the attempt `running` (stamping `startedModes`), the root node `running`, the
   provider thread `active` and the provider session `updated`.
@@ -1379,10 +1410,6 @@ What runs today, and where it differs from upstream.
 - **Thread locks** (`orchestrator/locks.rs`) are dropped when idle.
 
 **Deferred**: `prepared-run.retry`, steer-restart, `provider.switch`, forks, rollback,
-usage-limit recovery (`limitRecovery`: the opt-in `autoResumeLimitedThreads` /
-`snoozeLimitedThreads` settings, off by default in T3, and `UsageLimitRecoveryWorker`, which
-sends "Continue where you left off." as `usageLimitContinuationOfRunId` once the reset passes;
-without it, as in T3 by default, a limited thread waits for the user's next message),
 `projects.listIgnoredFiles`, `workspace.*` task folders,
 `subscribeWorktreeSetup`, settled-row pruning of the outbox, the separate `thread-title.generate`
 lane, and re-running a `preparing` run's workspace preparation after a restart (recovery interrupts
