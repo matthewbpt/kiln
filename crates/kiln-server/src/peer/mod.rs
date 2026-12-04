@@ -10,6 +10,7 @@
 //!   [`PeerMcpClient`] forwards tool calls that name a linked environment.
 
 mod client_pairing;
+mod link_requests;
 mod links;
 mod mcp_client;
 mod orchestrator_source;
@@ -25,6 +26,7 @@ use std::sync::{Arc, OnceLock};
 use axum::Router;
 use kiln_mcp::{ClientAuthenticator, McpServer, PeerForwarder};
 
+pub use link_requests::PeerLinkRequests;
 pub use links::{
     LINK_CLIENT_NAME_PREFIX, PeerLinks, ResolvedPeerLink, is_local_loopback_host, is_tailnet_host,
     peer_origin, probe_timeout,
@@ -69,6 +71,7 @@ pub struct PeerSupport {
     oauth: Arc<McpOAuth>,
     authenticator: Arc<OAuthAuthenticator>,
     links: Arc<PeerLinks>,
+    link_requests: Arc<PeerLinkRequests>,
     client: Arc<PeerMcpClient>,
     relay: Arc<PeerThreadRelay>,
     remote: Arc<RemoteDelegation>,
@@ -98,7 +101,12 @@ impl PeerSupport {
             state.shutdown.clone(),
             RetrySchedule::default(),
         );
+        let link_requests = Arc::new(PeerLinkRequests::new(
+            state.orchestrator.clone(),
+            links.clone(),
+        ));
         Ok(PeerSupport {
+            link_requests,
             authenticator: Arc::new(OAuthAuthenticator {
                 state: state.clone(),
                 links_enabled: enabled.shared(),
@@ -117,6 +125,11 @@ impl PeerSupport {
     /// Tasks delegated to linked environments, and the followers that wait for their results.
     pub fn remote_delegation(&self) -> Arc<RemoteDelegation> {
         self.remote.clone()
+    }
+
+    /// Links agents ask the user to make (`t3_environment_link`).
+    pub fn link_requests(&self) -> Arc<PeerLinkRequests> {
+        self.link_requests.clone()
     }
 
     /// The links this environment holds to others.
@@ -156,6 +169,7 @@ impl PeerSupport {
 
     pub(crate) fn register(&self, registry: &mut Registry) {
         rpc::register(registry, self.links.clone());
+        rpc::register_answer(registry, self.link_requests.clone());
         rpc::register_relay(registry, self.relay.clone());
     }
 }

@@ -595,9 +595,20 @@ impl Tool {
                     return Ok(Err(denied));
                 }
                 let input: EnvironmentLinkInput = parse(arguments)?;
-                // A machine that is already linked needs no card.
+                if forwarder.is_some_and(|f| !f.enabled()) {
+                    return Ok(Err(McpFailure::capability_denied(LINKED_ENVIRONMENTS_OFF)));
+                }
+                if input.url.is_some() && input.environment_id.is_some() {
+                    return Ok(Err(McpFailure::invalid_request(
+                        "Pass either environmentId or url, not both. Pass neither to let the user pick the machine.",
+                    )));
+                }
+                // A machine that is already linked needs no card. With a clientRequestId the
+                // implementation answers, so it can also close that request's card.
                 let linked = match (&input.environment_id, forwarder) {
-                    (Some(id), Some(forwarder)) => forwarder.link_info(id).await,
+                    (Some(id), Some(forwarder)) if input.client_request_id.is_none() => {
+                        forwarder.link_info(id).await
+                    }
                     _ => None,
                 };
                 match linked {

@@ -340,6 +340,7 @@ impl App {
             std::sync::Arc::new(
                 crate::mcp_api::OrchestratorApi::new(orchestrator.clone())
                     .with_remote(self.peer.remote_delegation())
+                    .with_link_requests(self.peer.link_requests())
                     .with_pull_requests(self.pull_requests.clone())
                     .with_issues(self.issues.clone()),
             ),

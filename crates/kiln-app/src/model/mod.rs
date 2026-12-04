@@ -18,6 +18,7 @@ pub mod files;
 pub mod git_actions;
 pub mod import;
 pub mod issues;
+pub mod link_card;
 pub mod linked;
 pub mod links;
 pub mod manage;
@@ -69,6 +70,7 @@ pub use git_actions::{
     GitStatus, MenuItem, MenuKind, Quick, RunRequest, ThreadGit,
 };
 pub use issues::{IssueRef, IssueStatus, IssueTone, ThreadIssues};
+pub use link_card::{LinkAnswer, LinkCard, LinkCardStatus};
 pub use linked::{LinkedHistory, LinkedRead, LinkedThread, RemoteOpening, linked_thread_id};
 pub use links::{LinkAccess, LinkStatus, LinkedEnvironment};
 pub use manage::{Confirmation, ConfirmedAction};
@@ -399,6 +401,13 @@ pub enum Command {
         thread_id: ThreadId,
         turn_item_id: String,
         answer: SecretAnswer,
+    },
+    /// Answers a `t3_environment_link` card (`peerLinks.answerRequest`). A pairing code goes to
+    /// the server only; nothing keeps it.
+    AnswerLinkRequest {
+        thread_id: ThreadId,
+        turn_item_id: String,
+        answer: LinkAnswer,
     },
     ArchiveThread {
         thread_id: ThreadId,
@@ -2389,6 +2398,54 @@ impl AppState {
             true
         });
         Some(Command::AnswerSecret {
+            thread_id,
+            turn_item_id: turn_item_id.to_owned(),
+            answer,
+        })
+    }
+
+    /// The selected thread's first link card still waiting for the user.
+    pub fn pending_link_request(&self) -> Option<&LinkCard> {
+        let id = self.selected.as_ref()?;
+        self.transcripts
+            .get(id)?
+            .items()
+            .iter()
+            .find_map(|i| match &i.kind {
+                ItemKind::LinkRequest(card) if card.status == LinkCardStatus::Pending => Some(card),
+                _ => None,
+            })
+    }
+
+    /// Answers a pending link card of the selected thread, closing it here at once (the server's
+    /// update, with the outcome, follows). `None` when it is not pending.
+    pub fn answer_link_request(
+        &mut self,
+        turn_item_id: &str,
+        answer: LinkAnswer,
+    ) -> Option<Command> {
+        let thread_id = self.selected.clone()?;
+        let transcript = self.transcripts.get_mut(&thread_id)?;
+        let item = transcript
+            .items()
+            .iter()
+            .find(|i| {
+                matches!(&i.kind, ItemKind::LinkRequest(card)
+                    if card.turn_item_id == turn_item_id && card.status == LinkCardStatus::Pending)
+            })
+            .map(|i| i.id.clone())?;
+        let status = match answer {
+            LinkAnswer::Decline => LinkCardStatus::Declined,
+            // Linked once the server says so; until then the card is just no longer asking.
+            _ => LinkCardStatus::Cancelled,
+        };
+        transcript.update_kind(&item, |kind| {
+            if let ItemKind::LinkRequest(card) = kind {
+                card.status = status;
+            }
+            true
+        });
+        Some(Command::AnswerLinkRequest {
             thread_id,
             turn_item_id: turn_item_id.to_owned(),
             answer,

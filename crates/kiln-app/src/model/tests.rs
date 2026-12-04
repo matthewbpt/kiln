@@ -2197,3 +2197,114 @@ fn a_finished_message_asks_once_for_each_local_image_it_names() {
         b"png"
     );
 }
+
+// ---- link request cards ------------------------------------------------------
+
+fn link_card(id: &str, status: LinkCardStatus) -> TranscriptItem {
+    item(
+        id,
+        ItemKind::LinkRequest(LinkCard {
+            turn_item_id: id.into(),
+            url: None,
+            reason: "To run tests".into(),
+            environment_id: None,
+            hint: Some("linux".into()),
+            requested_access: Some(LinkAccess::Auto),
+            status,
+            linked_label: None,
+            linked_access: None,
+            failure: None,
+        }),
+    )
+}
+
+#[test]
+fn a_pending_link_card_is_answered_once_and_closes_at_once() {
+    let mut s = state();
+    let a1 = ThreadId::new("a1");
+    s.select(&a1);
+    s.apply(Update::ItemUpserted {
+        thread_id: a1.clone(),
+        item: link_card("card-1", LinkCardStatus::Pending),
+    });
+    assert_eq!(s.pending_link_request().unwrap().turn_item_id, "card-1");
+    let answer = LinkAnswer::UseExisting {
+        environment_id: "env-b".into(),
+    };
+    let command = s.answer_link_request("card-1", answer.clone());
+    assert_eq!(
+        command,
+        Some(Command::AnswerLinkRequest {
+            thread_id: a1.clone(),
+            turn_item_id: "card-1".into(),
+            answer,
+        })
+    );
+    assert!(s.pending_link_request().is_none());
+    assert_eq!(s.answer_link_request("card-1", LinkAnswer::Decline), None);
+}
+
+#[test]
+fn a_link_card_preselects_the_named_or_hinted_link_and_builds_its_answer() {
+    use crate::model::link_card::answer_from_form;
+    let link = |id: &str, label: &str, status| LinkedEnvironment {
+        environment_id: id.into(),
+        label: label.into(),
+        urls: vec![],
+        access: LinkAccess::Auto,
+        status,
+        expires_at: None,
+        last_error: None,
+    };
+    let links = [
+        link("env-mac", "Mac Studio", LinkStatus::Reachable),
+        link("env-linux", "linux-box", LinkStatus::Reachable),
+        link("env-old", "Old Linux", LinkStatus::Expired),
+    ];
+    let ItemKind::LinkRequest(mut card) = link_card("c", LinkCardStatus::Pending).kind else {
+        unreachable!()
+    };
+    assert_eq!(card.title(&links), "Link a machine to this environment");
+    assert_eq!(
+        card.preselected(&links).map(|l| l.environment_id.as_str()),
+        Some("env-linux")
+    );
+    assert_eq!(card.initial_access(), LinkAccess::Auto);
+    card.environment_id = Some("env-mac".into());
+    assert_eq!(card.title(&links), "Link Mac Studio to this environment");
+    assert_eq!(
+        card.preselected(&links).map(|l| l.environment_id.as_str()),
+        Some("env-mac")
+    );
+    // An expired link needs a new code.
+    card.environment_id = Some("env-old".into());
+    assert!(card.preselected(&links).is_none());
+    // An id beside an address is ignored.
+    card.url = Some("https://vps.example".into());
+    assert_eq!(
+        card.title(&links),
+        "Link https://vps.example to this environment"
+    );
+    assert!(card.preselected(&links).is_none());
+
+    assert_eq!(
+        answer_from_form(None, "100.64.0.5:3774", "", LinkAccess::Auto),
+        None
+    );
+    assert_eq!(
+        answer_from_form(None, " 100.64.0.5:3774/ ", " CODE ", LinkAccess::Auto),
+        Some(LinkAnswer::Link {
+            urls: vec!["http://100.64.0.5:3774".into()],
+            pairing_code: "CODE".into(),
+            access: LinkAccess::Auto,
+            environment_id: None,
+            label: None,
+        })
+    );
+    assert_eq!(
+        answer_from_form(Some("env-mac"), "", "", LinkAccess::Auto),
+        Some(LinkAnswer::UseExisting {
+            environment_id: "env-mac".into()
+        })
+    );
+}

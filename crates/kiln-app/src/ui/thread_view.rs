@@ -12,8 +12,8 @@ use super::window_frame::claim_press;
 use crate::model::path_links;
 use crate::model::timeline::{self, TimelineRow};
 use crate::model::{
-    ApprovalDecision, ApprovalState, ItemKind, NoticeTone, PlanStepStatus, QuestionState,
-    SecretCardStatus, ThreadStatus, ToolStatus, TranscriptItem,
+    ApprovalDecision, ApprovalState, ItemKind, LinkCardStatus, NoticeTone, PlanStepStatus,
+    QuestionState, SecretCardStatus, ThreadStatus, ToolStatus, TranscriptItem,
 };
 use crate::model::{ItemId, SubagentStatus, TaskCard, ThreadId};
 use crate::theme::{ActiveTokens as _, Tokens};
@@ -1247,6 +1247,28 @@ impl Workspace {
                     .child(Icon::new(IconName::EyeOff).small().text_color(color))
                     .child(div().flex_1().child(format!("Secret: {}", card.label)))
                     .child(div().text_xs().text_color(color).child(status))
+                    .into_any_element()
+            }
+            ItemKind::LinkRequest(card) => {
+                let color = match card.status {
+                    LinkCardStatus::Pending => tokens.primary,
+                    LinkCardStatus::Linked => tokens.success,
+                    LinkCardStatus::Failed => tokens.error_foreground,
+                    LinkCardStatus::Declined | LinkCardStatus::Cancelled => tokens.muted_foreground,
+                };
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(tokens.border)
+                    .bg(tokens.card)
+                    .text_sm()
+                    .child(Icon::new(IconName::Network).small().text_color(color))
+                    .child(div().flex_1().child(card.outcome_line()))
                     .into_any_element()
             }
             ItemKind::Notice { text, tone, .. } => {

@@ -1082,6 +1082,10 @@ fn transcript_item(
             item.id.as_str(),
             ItemKind::SecretRequest(secret_card(item.id.as_str(), card)),
         ),
+        B::LinkRequest(card) => (
+            item.id.as_str(),
+            ItemKind::LinkRequest(link_card(item.id.as_str(), card)),
+        ),
         B::Compaction(c) => (
             item.id.as_str(),
             ItemKind::Notice {
@@ -1211,6 +1215,64 @@ fn secret_card(turn_item_id: &str, card: &wire::SecretRequestItem) -> SecretCard
             wire::SecretRequestStatus::Cancelled => SecretCardStatus::Cancelled,
         },
     }
+}
+
+fn link_card(turn_item_id: &str, card: &wire::LinkRequestItem) -> crate::model::LinkCard {
+    use crate::model::{LinkAccess, LinkCardStatus};
+    let access = |a: &Option<String>| a.as_deref().and_then(LinkAccess::from_wire);
+    crate::model::LinkCard {
+        turn_item_id: turn_item_id.to_owned(),
+        url: card.url.clone(),
+        reason: card.reason.clone(),
+        environment_id: card.environment_id.as_ref().map(ToString::to_string),
+        hint: card.hint.clone(),
+        requested_access: access(&card.requested_access),
+        status: match card.link_status {
+            wire::LinkRequestStatus::Pending => LinkCardStatus::Pending,
+            wire::LinkRequestStatus::Linked => LinkCardStatus::Linked,
+            wire::LinkRequestStatus::Declined => LinkCardStatus::Declined,
+            wire::LinkRequestStatus::Cancelled => LinkCardStatus::Cancelled,
+            wire::LinkRequestStatus::Failed => LinkCardStatus::Failed,
+        },
+        linked_label: card.linked_label.clone(),
+        linked_access: access(&card.linked_access),
+        failure: card.failure.clone(),
+    }
+}
+
+/// `peerLinks.answerRequest`'s payload (`PeerLinkRequestAnswerInput`).
+pub fn link_answer_payload(
+    thread_id: &str,
+    turn_item_id: &str,
+    answer: &crate::model::LinkAnswer,
+) -> Value {
+    use crate::model::LinkAnswer;
+    let answer = match answer {
+        LinkAnswer::Decline => serde_json::json!({"type": "decline"}),
+        LinkAnswer::UseExisting { environment_id } => {
+            serde_json::json!({"type": "use-existing", "environmentId": environment_id})
+        }
+        LinkAnswer::Link {
+            urls,
+            pairing_code,
+            access,
+            environment_id,
+            label,
+        } => {
+            let mut answer = serde_json::json!({"type": "link"});
+            if let Some(id) = environment_id {
+                answer["environmentId"] = Value::from(id.as_str());
+            }
+            if let Some(label) = label {
+                answer["label"] = Value::from(label.as_str());
+            }
+            answer["urls"] = serde_json::json!(urls);
+            answer["access"] = Value::from(access.wire());
+            answer["pairingCode"] = Value::from(pairing_code.as_str());
+            answer
+        }
+    };
+    serde_json::json!({"threadId": thread_id, "turnItemId": turn_item_id, "answer": answer})
 }
 
 /// `secrets.answerRequest`'s payload (`SecretRequestAnswerInput`).
@@ -1728,6 +1790,7 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
         | Command::LoadEarlierLinked { .. }
         | Command::LoadDiff { .. }
         | Command::AnswerSecret { .. }
+        | Command::AnswerLinkRequest { .. }
         | Command::LoadMarkdownImage { .. }
         | Command::LoadHtmlRender { .. }
         | Command::OpenHtmlRender { .. } => None,

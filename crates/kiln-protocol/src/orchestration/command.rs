@@ -332,6 +332,41 @@ commands! {
         fields: Option<Vec<super::turn_item::SecretRequestField>>,
         secret_status: super::turn_item::SecretRequestStatus,
     },
+    /// Server-only (`OrchestrationV2InternalCommand`): the card `t3_environment_link` shows,
+    /// opened or answered. Clients cannot send it: a card is marked linked only once the link is
+    /// made. `wake` tells the agent how the card ended, in the same commit that closes it.
+    LinkRequestRecord = "link_request.record" {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        run_id: RunId,
+        node_id: NodeId,
+        turn_item_id: crate::ids::TurnItemId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        environment_id: Option<crate::ids::EnvironmentId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hint: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        requested_access: Option<String>,
+        link_status: super::turn_item::LinkRequestStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        linked_environment_id: Option<crate::ids::EnvironmentId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        linked_label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        linked_access: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure: Option<String>,
+        /// Cards still being answered when this one linked; never stored on a card.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answering_turn_item_ids: Option<Vec<crate::ids::TurnItemId>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wake: Option<LinkRequestWake>,
+    },
     NotificationDeliveryAccept = "notification.delivery.accept" {
         command_id: CommandId,
         thread_id: ThreadId,
@@ -647,4 +682,13 @@ pub struct PullRequestSyncExpected {
     pub worktree_path: Option<String>,
     pub linked_pull_request: Option<LinkedPullRequest>,
     pub branch_pull_request: Option<LinkedPullRequest>,
+}
+
+/// `link_request.record`'s `wake`: the notification that tells the agent how its card ended.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkRequestWake {
+    pub message_id: MessageId,
+    pub text: String,
+    pub notification: Notification,
 }

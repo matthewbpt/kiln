@@ -182,6 +182,21 @@ impl Env {
         }
     }
 
+    /// This environment's id, from its descriptor.
+    pub async fn environment_id(&self) -> String {
+        let descriptor: Value = self
+            .harness
+            .http
+            .get(self.harness.url("/.well-known/t3/environment"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        descriptor["environmentId"].as_str().unwrap().to_owned()
+    }
+
     /// A thread's projection.
     pub async fn projection(&mut self, id: &str) -> Value {
         self.rpc

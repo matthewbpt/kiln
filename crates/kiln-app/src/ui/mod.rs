@@ -17,6 +17,7 @@ mod git_actions;
 mod import_wizard;
 mod issues;
 mod keymap;
+mod link_card;
 mod linked;
 mod manage;
 mod network;
@@ -173,6 +174,8 @@ pub struct Workspace {
     question_inputs: HashMap<(RequestId, String), (Entity<InputState>, Subscription)>,
     /// The inputs of the open secret card, by card and field.
     secret_inputs: HashMap<(String, usize), (Entity<InputState>, Subscription)>,
+    /// The open `t3_environment_link` card's form.
+    link_card_form: Option<link_card::LinkCardForm>,
     terminal_height: Pixels,
     terminal_command: Option<(String, Vec<String>)>,
     palette: Option<palette::PaletteState>,
@@ -357,6 +360,7 @@ impl Workspace {
             terminals: HashMap::new(),
             question_inputs: HashMap::new(),
             secret_inputs: HashMap::new(),
+            link_card_form: None,
             terminal_height: terminal_dock::default_height(),
             terminal_command: None,
             palette: None,

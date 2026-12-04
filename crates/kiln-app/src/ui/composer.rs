@@ -224,6 +224,7 @@ impl Workspace {
             .pb_4()
             .when_some(self.render_question_card(window, cx), |d, c| d.child(c))
             .when_some(self.render_secret_card(window, cx), |d, c| d.child(c))
+            .when_some(self.render_link_card(window, cx), |d, c| d.child(c))
             .when_some(self.render_approval_card(&tokens, cx), |d, c| d.child(c))
             .when_some(queue, |d, q| d.child(q))
             .when_some(usage_banner, |d, b| d.child(b))

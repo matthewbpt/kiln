@@ -195,3 +195,18 @@ pub(crate) fn register_relay(registry: &mut Registry, relay: Arc<PeerThreadRelay
         },
     );
 }
+
+/// `peerLinks.answerRequest` (`access:write`): the user's answer to an agent's link card.
+pub(crate) fn register_answer(
+    registry: &mut Registry,
+    requests: Arc<super::link_requests::PeerLinkRequests>,
+) {
+    registry.register_unary(
+        "peerLinks.answerRequest",
+        AuthScope::AccessWrite,
+        move |_, input: super::link_requests::AnswerInput| {
+            let requests = requests.clone();
+            async move { requests.answer(input).await }
+        },
+    );
+}

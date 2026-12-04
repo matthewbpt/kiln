@@ -5081,3 +5081,103 @@ fn an_html_render_item_shows_as_an_image_card(cx: &mut TestAppContext) {
             if id == &attachment_id && title == "Revenue"
     )));
 }
+
+#[gpui_kit::test]
+fn a_link_request_card_answers_with_the_hinted_link_or_declines(cx: &mut TestAppContext) {
+    use kiln_app::model::{
+        ItemId, ItemKind, LinkAccess, LinkAnswer, LinkCard, LinkCardStatus, LinkStatus,
+        LinkedEnvironment, TranscriptItem,
+    };
+    let (window, _workspace, commands, _, pushed) = open_sized(cx, size(px(1200.), px(1400.)));
+    let tx = pushed.borrow().clone().unwrap();
+    let card = |id: &str| TranscriptItem {
+        turn: Default::default(),
+        id: ItemId::new(id),
+        created_at: Utc::now(),
+        kind: ItemKind::LinkRequest(LinkCard {
+            turn_item_id: id.into(),
+            url: None,
+            reason: "To run the tests on Linux".into(),
+            environment_id: None,
+            hint: Some("linux".into()),
+            requested_access: Some(LinkAccess::Auto),
+            status: LinkCardStatus::Pending,
+            linked_label: None,
+            linked_access: None,
+            failure: None,
+        }),
+    };
+    tx.try_send(Update::LinksLoaded(vec![LinkedEnvironment {
+        environment_id: "env-linux".into(),
+        label: "linux-box".into(),
+        urls: vec![],
+        access: LinkAccess::Auto,
+        status: LinkStatus::Reachable,
+        expires_at: None,
+        last_error: None,
+    }]))
+    .unwrap();
+    let thread = ThreadId::new("t-flaky");
+    tx.try_send(Update::ItemUpserted {
+        thread_id: thread.clone(),
+        item: card("card-1"),
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let step = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+        cx.update_window(window.into(), |_, window, cx| f(window, cx))
+            .unwrap();
+    };
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        window.click("thread-t-flaky", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("link-card").is_some());
+        // The hint picked the existing link, so no code is needed.
+        assert!(window.try_find("link-card-machine-env-linux").is_some());
+        window.click("link-card-link", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("link-card").is_none(), "answered");
+    });
+    tx.try_send(Update::ItemUpserted {
+        thread_id: thread.clone(),
+        item: card("card-2"),
+    })
+    .unwrap();
+    cx.run_until_parked();
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        // "Another machine" needs an address and a code: Link waits for them.
+        window.click("link-card-machine-other", cx);
+        window.render_frame(cx);
+        window.click("link-card-link", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("link-card").is_some(), "not ready");
+        window.click("link-card-decline", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("link-card").is_none(), "declined");
+    });
+    let sent: Vec<_> = commands
+        .borrow()
+        .iter()
+        .filter(|c| matches!(c, Command::AnswerLinkRequest { .. }))
+        .cloned()
+        .collect();
+    assert_eq!(
+        sent,
+        vec![
+            Command::AnswerLinkRequest {
+                thread_id: thread.clone(),
+                turn_item_id: "card-1".into(),
+                answer: LinkAnswer::UseExisting {
+                    environment_id: "env-linux".into()
+                },
+            },
+            Command::AnswerLinkRequest {
+                thread_id: thread,
+                turn_item_id: "card-2".into(),
+                answer: LinkAnswer::Decline,
+            },
+        ]
+    );
+}
