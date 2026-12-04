@@ -48,34 +48,64 @@ impl AvailableMachine {
     }
 }
 
-/// How a found machine relates to this one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MachineStatus {
-    /// This computer's server is linked to it.
-    Linked,
-    /// Saved as an environment this app connects to.
-    Saved,
-    New,
+/// What an access request asks for (or an answer grants), each part at an access; `None` is
+/// not asked (or not granted). Named from the **requester's** side.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AccessParts {
+    /// Show the approving machine in the requester's app (a client pairing there).
+    pub environment: Option<LinkAccess>,
+    /// The requester's agents can use the approving machine (a link requester → approver).
+    pub link: Option<LinkAccess>,
+    /// The approving machine's agents can use the requester (a link approver → requester, made
+    /// by linking back once the link is there).
+    pub link_back: Option<LinkAccess>,
 }
 
-impl MachineStatus {
-    pub fn label(self) -> Option<&'static str> {
-        match self {
-            MachineStatus::Linked => Some("Linked"),
-            MachineStatus::Saved => Some("Saved"),
-            MachineStatus::New => None,
+impl AccessParts {
+    pub fn is_empty(&self) -> bool {
+        self.environment.is_none() && self.link.is_none() && self.link_back.is_none()
+    }
+
+    /// The wire form: `{environment?: {access}, link?: {access}, linkBack?: {access}}`.
+    pub fn to_wire(self) -> Value {
+        let mut parts = serde_json::Map::new();
+        for (key, part) in [
+            ("environment", self.environment),
+            ("link", self.link),
+            ("linkBack", self.link_back),
+        ] {
+            if let Some(access) = part {
+                parts.insert(key.into(), serde_json::json!({"access": access.wire()}));
+            }
+        }
+        Value::Object(parts)
+    }
+
+    pub fn from_wire(parts: &Value) -> AccessParts {
+        let part = |key: &str| {
+            parts[key]["access"]
+                .as_str()
+                .and_then(LinkAccess::from_wire)
+        };
+        AccessParts {
+            environment: part("environment"),
+            link: part("link"),
+            link_back: part("linkBack"),
         }
     }
 }
 
-/// Another machine asking to be linked to this one, waiting for the user. Its label and id are
+/// Another machine asking for access to this one, waiting for the user. Its label and id are
 /// what it says; the source address and Tailscale name are what the network says.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IncomingAccessRequest {
     pub request_id: String,
     pub environment_id: String,
     pub label: String,
+    /// The link access an older Kiln asks for (`requestedAccess`); `parts.link` too.
     pub requested_access: LinkAccess,
+    /// What it asks for. An older Kiln only asks for the link.
+    pub parts: AccessParts,
     pub source_address: String,
     pub tailscale_node: Option<String>,
 }
@@ -97,7 +127,24 @@ pub struct OutgoingAccessRequest {
     pub url: String,
     pub environment_id: Option<String>,
     pub label: Option<String>,
-    /// `pending`, `linked`, `denied`, `expired` or `failed`.
+    /// `pending`, `approved`, `linked`, `denied`, `expired` or `failed`.
+    pub status: String,
+    pub message: Option<String>,
+    /// How each part asked for went.
+    pub parts: OutgoingParts,
+}
+
+/// How each part of a sent request went: `None` when it was not asked for; otherwise the
+/// server's word (`pending`, `done`, `denied`, `failed`, `unsupported`) and a message.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OutgoingParts {
+    pub environment: Option<PartOutcome>,
+    pub link: Option<PartOutcome>,
+    pub link_back: Option<PartOutcome>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartOutcome {
     pub status: String,
     pub message: Option<String>,
 }
@@ -129,6 +176,25 @@ pub struct AccessRequests {
     /// Waiting for the user, oldest first.
     pub incoming: Vec<IncomingAccessRequest>,
     pub outgoing: Vec<OutgoingAccessRequest>,
+    /// The requests here that are no longer waiting, one word each (`id:status[:collected]
+    /// [:linkedBack]`): when one changes, who may use this machine changed.
+    pub settled: Vec<String>,
+}
+
+impl AccessRequests {
+    /// Whether going from `self` to `next` settled something: a sent request was answered or
+    /// finished, or one here was answered, collected or linked back. Links and devices are
+    /// read again then.
+    pub fn settled_since(&self, next: &AccessRequests) -> bool {
+        let words = |r: &AccessRequests| {
+            r.outgoing
+                .iter()
+                .filter(|o| o.status != "pending")
+                .map(|o| format!("{}:{}:{:?}", o.request_id, o.status, o.parts))
+                .collect::<Vec<_>>()
+        };
+        self.settled != next.settled || words(self) != words(next)
+    }
 }
 
 pub fn parse_access_requests(snapshot: &Value) -> AccessRequests {
@@ -141,11 +207,20 @@ pub fn parse_access_requests(snapshot: &Value) -> AccessRequests {
             .flatten()
             .filter(|r| r["status"] == "pending")
             .filter_map(|r| {
+                let requested_access = LinkAccess::from_wire(r["requestedAccess"].as_str()?)?;
+                let parts = match r.get("parts") {
+                    Some(parts) if parts.is_object() => AccessParts::from_wire(parts),
+                    _ => AccessParts {
+                        link: Some(requested_access),
+                        ..AccessParts::default()
+                    },
+                };
                 Some(IncomingAccessRequest {
                     request_id: str_of(r, "requestId")?,
                     environment_id: str_of(r, "environmentId")?,
                     label: str_of(r, "label")?,
-                    requested_access: LinkAccess::from_wire(r["requestedAccess"].as_str()?)?,
+                    requested_access,
+                    parts,
                     source_address: str_of(r, "sourceAddress").unwrap_or_default(),
                     tailscale_node: str_of(r, "tailscaleNode"),
                 })
@@ -163,7 +238,37 @@ pub fn parse_access_requests(snapshot: &Value) -> AccessRequests {
                     label: str_of(r, "label"),
                     status: str_of(r, "status")?,
                     message: str_of(r, "message"),
+                    parts: {
+                        let part = |key: &str| {
+                            let part = &r["parts"][key];
+                            Some(PartOutcome {
+                                status: part["status"].as_str()?.to_owned(),
+                                message: str_of(part, "message"),
+                            })
+                        };
+                        OutgoingParts {
+                            environment: part("environment"),
+                            link: part("link"),
+                            link_back: part("linkBack"),
+                        }
+                    },
                 })
+            })
+            .collect(),
+        settled: snapshot["incoming"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|r| r["status"] != "pending")
+            .filter_map(|r| {
+                let mut word = format!("{}:{}", r["requestId"].as_str()?, r["status"].as_str()?);
+                if r["collected"] == true {
+                    word.push_str(":collected");
+                }
+                if r["linkedBack"] == true {
+                    word.push_str(":linkedBack");
+                }
+                Some(word)
             })
             .collect(),
     }

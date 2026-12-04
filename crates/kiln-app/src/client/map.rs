@@ -1787,6 +1787,9 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
         | Command::UnlinkEnvironment { .. }
         | Command::DiscoverMachines
         | Command::RequestAccess { .. }
+        | Command::RefreshMachines
+        | Command::LinkMachine { .. }
+        | Command::UnlinkMachine { .. }
         | Command::AnswerAccessRequest { .. }
         | Command::SetAccessRequestsEnabled(_)
         | Command::OpenLinkedThread { .. }

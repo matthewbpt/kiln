@@ -22,6 +22,7 @@ pub mod issues;
 pub mod link_card;
 pub mod linked;
 pub mod links;
+pub mod machines;
 pub mod manage;
 pub mod markdown_images;
 pub mod network;
@@ -57,7 +58,8 @@ pub use catalog::Catalog;
 pub use checkpoints::{PendingRevert, RevertPoint, ThreadCheckpoints};
 pub use composer_state::{ComposerMenu, MenuAccept, PATH_SEARCH_LIMIT};
 pub use discovery::{
-    AccessRequests, AvailableMachine, IncomingAccessRequest, MachineStatus, OutgoingAccessRequest,
+    AccessParts, AccessRequests, AvailableMachine, IncomingAccessRequest, OutgoingAccessRequest,
+    OutgoingParts, PartOutcome,
 };
 pub use draft::{
     BranchChoice, BranchPicker, BranchSearch, DraftTarget, GitRef, LaunchTarget, MachineChoice,
@@ -77,6 +79,7 @@ pub use issues::{IssueRef, IssueStatus, IssueTone, ThreadIssues};
 pub use link_card::{LinkAnswer, LinkCard, LinkCardStatus};
 pub use linked::{LinkedHistory, LinkedRead, LinkedThread, RemoteOpening, linked_thread_id};
 pub use links::{LinkAccess, LinkStatus, LinkedEnvironment};
+pub use machines::{EnvironmentAccess, LinkDirection, Machine, MachinePart, Reverse, TurnOn};
 pub use manage::{Confirmation, ConfirmedAction};
 pub use network::{CreatedPairing, NetworkAccess};
 pub use notifications::{Alert, NotificationMode, NotificationSettings};
@@ -213,6 +216,11 @@ pub enum Update {
     MachinesDiscovered(Vec<AvailableMachine>),
     /// This computer's server's access requests changed.
     AccessRequestsChanged(AccessRequests),
+    /// What this app read of an environment with its session there: scopes, links, settings.
+    MachineAccess {
+        environment_id: EnvironmentId,
+        access: EnvironmentAccess,
+    },
     /// The outcome of a [`Command::LinkEnvironment`]: `error` is `None` on success, and
     /// `notice` says how linking back went when it was asked for.
     LinkEnvironmentFinished {
@@ -747,6 +755,9 @@ pub enum Command {
     RevokeOtherDevices,
     /// Ask the server for its links; answered by [`Update::LinksLoaded`].
     RefreshLinks,
+    /// Read again what this app knows of each saved environment: its links and this app's
+    /// scopes there. Answered by [`Update::MachineAccess`].
+    RefreshMachines,
     /// Link another environment to this computer's server: `target` is a link URL (with the
     /// code in it), or a host when `code` is given. Answered by
     /// [`Update::LinkEnvironmentFinished`].
@@ -764,17 +775,30 @@ pub enum Command {
     },
     /// Look for machines nearby; answered by [`Update::MachinesDiscovered`].
     DiscoverMachines,
-    /// Ask a Kiln machine to link this computer's server to it (Kiln-only access request).
+    /// Ask a Kiln machine for access (Kiln-only access request): any of showing it in this
+    /// app, a link to it, and its link back.
     RequestAccess {
         url: String,
         environment_id: String,
-        access: LinkAccess,
+        parts: AccessParts,
     },
-    /// Answer an access request another machine sent this one.
+    /// Answer an access request another machine sent this one, granting `parts` (each at most
+    /// what was asked).
     AnswerAccessRequest {
         request_id: String,
         approve: bool,
+        parts: AccessParts,
+    },
+    /// Link this computer and a saved environment directly, with this app's sessions on both:
+    /// mint a one-use link code on the machine linked to, and `peerLinks.link` on the other.
+    LinkMachine {
+        environment_id: String,
+        direction: LinkDirection,
         access: LinkAccess,
+    },
+    /// Forget a saved environment's link to this computer (`peerLinks.unlink` there).
+    UnlinkMachine {
+        environment_id: String,
     },
     /// "Allow access requests" on this computer's server.
     SetAccessRequestsEnabled(bool),
@@ -819,6 +843,8 @@ pub struct ApplyOutcome {
     pub git_branch_created: Option<(ThreadId, String)>,
     /// A scheduled-task request finished: the page closes its form or shows the failure.
     pub scheduled_action: Option<(TaskAction, Result<(), String>)>,
+    /// Commands the update calls for (reading again what it changed).
+    pub follow_ups: Vec<Command>,
 }
 
 /// Where a terminal for a thread can run.
@@ -935,6 +961,8 @@ pub struct AppState {
     discovering: bool,
     /// This computer's server's access requests (Kiln-only).
     access_requests: AccessRequests,
+    /// What this app read of each environment with its session there (see [`machines`]).
+    environment_access: HashMap<String, EnvironmentAccess>,
     /// The local server's usage-limit settings; `None` until it reports.
     limit_recovery_settings: Option<LimitRecoverySettings>,
     /// The local server's `sharedBuildFolderEnabled`; `None` until it reports.
@@ -1258,7 +1286,24 @@ impl AppState {
                 self.available_machines = machines;
                 self.discovering = false;
             }
-            Update::AccessRequestsChanged(requests) => self.access_requests = requests,
+            Update::AccessRequestsChanged(requests) => {
+                // Something settled: links (either way) and devices changed with it.
+                if self.access_requests.settled_since(&requests) {
+                    out.follow_ups.extend([
+                        Command::RefreshLinks,
+                        Command::RefreshMachines,
+                        Command::RefreshNetworkAccess,
+                    ]);
+                }
+                self.access_requests = requests;
+            }
+            Update::MachineAccess {
+                environment_id,
+                access,
+            } => {
+                self.environment_access
+                    .insert(environment_id.as_str().to_owned(), access);
+            }
             Update::LinkEnvironmentFinished { error, notice } => {
                 out.link_environment = Some(error.map_or(Ok(notice), Err));
             }
@@ -1408,36 +1453,8 @@ impl AppState {
         &self.available_machines
     }
 
-    /// Whether this computer is linked to the machine, or the app has it saved.
-    pub fn machine_status(&self, machine: &AvailableMachine) -> MachineStatus {
-        if self
-            .linked_environments
-            .iter()
-            .any(|l| l.environment_id == machine.environment_id)
-        {
-            MachineStatus::Linked
-        } else if self
-            .environments
-            .iter()
-            .any(|e| e.id.as_str() == machine.environment_id)
-        {
-            MachineStatus::Saved
-        } else {
-            MachineStatus::New
-        }
-    }
-
     pub fn access_requests(&self) -> &AccessRequests {
         &self.access_requests
-    }
-
-    /// Asks a found Kiln machine to link this one at `access`.
-    pub fn request_access(&self, machine: &AvailableMachine, access: LinkAccess) -> Command {
-        Command::RequestAccess {
-            url: machine.url.clone(),
-            environment_id: machine.environment_id.clone(),
-            access,
-        }
     }
 
     /// Answers a waiting request: gone from the prompt at once, the server's update follows.
@@ -1445,16 +1462,37 @@ impl AppState {
         &mut self,
         request_id: &str,
         approve: bool,
-        access: LinkAccess,
+        parts: AccessParts,
     ) -> Option<Command> {
-        let before = self.access_requests.incoming.len();
+        // Never more than was asked for.
+        let asked = self
+            .access_requests
+            .incoming
+            .iter()
+            .find(|r| r.request_id == request_id)
+            .map(|r| r.parts);
+        let parts = match asked {
+            Some(asked) => {
+                let narrow = |asked: Option<LinkAccess>, chosen: Option<LinkAccess>| {
+                    Some(asked?.min(chosen?))
+                };
+                AccessParts {
+                    environment: narrow(asked.environment, parts.environment),
+                    link: narrow(asked.link, parts.link),
+                    link_back: narrow(asked.link_back, parts.link_back),
+                }
+            }
+            None => return None,
+        };
+        // Nothing granted is a no.
+        let approve = approve && !parts.is_empty();
         self.access_requests
             .incoming
             .retain(|r| r.request_id != request_id);
-        (self.access_requests.incoming.len() < before).then(|| Command::AnswerAccessRequest {
+        Some(Command::AnswerAccessRequest {
             request_id: request_id.to_owned(),
             approve,
-            access,
+            parts,
         })
     }
 

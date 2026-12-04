@@ -983,7 +983,7 @@ impl Workspace {
         self.ask(prompt, window, cx);
     }
 
-    fn show_confirm(&mut self, prompt: Option<Confirmation>, cx: &mut Context<Self>) {
+    pub(super) fn show_confirm(&mut self, prompt: Option<Confirmation>, cx: &mut Context<Self>) {
         if prompt.is_some() {
             self.rename = None;
             self.inline_rename = None;

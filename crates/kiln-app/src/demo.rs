@@ -1088,6 +1088,9 @@ impl Backend for DemoBackend {
             | Command::UnlinkEnvironment { .. }
             | Command::DiscoverMachines
             | Command::RequestAccess { .. }
+            | Command::RefreshMachines
+            | Command::LinkMachine { .. }
+            | Command::UnlinkMachine { .. }
             | Command::AnswerAccessRequest { .. }
             | Command::SetAccessRequestsEnabled(_) => {}
             Command::RenameEnvironment {

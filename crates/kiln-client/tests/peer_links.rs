@@ -108,11 +108,8 @@ async fn a_session_that_cannot_create_pairing_codes_says_so_and_links_nothing() 
     let identity = ClientIdentity::default();
     let here = registry
         .pair(
-            &PairingTarget::from_host_and_code(
-                &here_server.base_url(),
-                &code(&here_server, None),
-            )
-            .unwrap(),
+            &PairingTarget::from_host_and_code(&here_server.base_url(), &code(&here_server, None))
+                .unwrap(),
             &identity,
         )
         .await
@@ -124,7 +121,10 @@ async fn a_session_that_cannot_create_pairing_codes_says_so_and_links_nothing() 
                 &there_server.base_url(),
                 &code(
                     &there_server,
-                    Some(vec![AuthScope::OrchestrationRead, AuthScope::OrchestrationOperate]),
+                    Some(vec![
+                        AuthScope::OrchestrationRead,
+                        AuthScope::OrchestrationOperate,
+                    ]),
                 ),
             )
             .unwrap(),

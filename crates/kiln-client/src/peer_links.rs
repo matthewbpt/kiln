@@ -39,7 +39,10 @@ pub enum LinkWithCodeError {
 /// The scopes this client's session holds on `client`'s environment.
 pub async fn session_scopes(client: &EnvironmentClient) -> Result<Vec<AuthScope>, MutationError> {
     let record = client.record();
-    let url = format!("{}api/auth/session", crate::http::base_url(&record.base_url));
+    let url = format!(
+        "{}api/auth/session",
+        crate::http::base_url(&record.base_url)
+    );
     let response = client
         .http
         .get(url)
@@ -64,7 +67,12 @@ pub async fn session_scopes(client: &EnvironmentClient) -> Result<Vec<AuthScope>
 /// Whether `client`'s environment mints link pairing codes for a client (`peerLinkPairingCodes`).
 pub fn mints_link_codes(client: &EnvironmentClient) -> bool {
     client.config().read().as_ref().is_some_and(|config| {
-        config.environment.capabilities.other.get("peerLinkPairingCodes") == Some(&Value::Bool(true))
+        config
+            .environment
+            .capabilities
+            .other
+            .get("peerLinkPairingCodes")
+            == Some(&Value::Bool(true))
     })
 }
 
@@ -90,7 +98,8 @@ pub async fn mint_link_code(
     .await;
     match minted {
         Ok(minted)
-            if minted.purpose == Some(PairingPurpose::PeerLink) && minted.access == Some(access) =>
+            if minted.purpose == Some(PairingPurpose::PeerLink)
+                && minted.access == Some(access) =>
         {
             Ok(minted.credential)
         }

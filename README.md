@@ -110,27 +110,39 @@ is **3774**, so a real T3 Code install on 3773 is unaffected. `--base-url http:/
 overrides the address put in the link (e.g. a Tailscale name). Home directory contents:
 `environment-id`, `auth.sqlite` (pairing codes, sessions, signing key), `server-runtime.json`.
 
-## Linking two machines
+## Machines: environments and links
 
-A link lets the agents on one machine work on another (T3's peer links; Settings → Labs → Linked
-environments must be on at both ends). A link is **one-way**: machine A links to B with a pairing
-code minted on B. Kiln adds three things so you don't have to walk codes back and forth
-(`docs/reference/mcp-and-peers.md` §3.11 has the details and the threat model):
+Settings → Connections lists every other machine this app knows of, one row each, with three
+separate switches:
 
-- **Link both ways.** In Settings → Connections → Link, turn on *Link both ways* and pick what B's
-  agents may do here. Once A is linked, A mints a code for itself and asks B over the new link to
-  link back. B only does this for a **Full access** link (a lower link may not change B's links),
-  and never replaces a link it already has. A real T3 machine doesn't support it: the link stays
-  one-way and Kiln tells you to link from there.
-- **Available machines.** *Find machines* (in the link form and Add environment) lists Tailscale
-  peers (`tailscale status --json`, if Tailscale is installed) and hosts from `~/.ssh/config` and
-  `~/.ssh/known_hosts` that answer as Kiln or T3 on port 3773 or 3774, and says which are already
-  linked or saved. Picking one fills in its address.
-- **Access requests.** On a found Kiln machine, *Request access* asks it to link you, without a
-  code: that machine shows a prompt with who is asking (its source address and Tailscale name), lets
-  its user choose the access, and approves or denies. Approving links you. Requests are **off by
+- **In this app** — this app connects to that machine's server as a client, so its projects and
+  threads appear in your sidebar (T3 calls this an *environment*).
+- **Agents here can use it** — this computer's server holds a link to it, so agents here can read
+  and run threads there, at the access you chose (T3's *peer link*).
+- **Its agents can use this machine** — it holds a link to this computer: the same, the other way.
+
+A link is between the two servers, not this app, and each direction is its own link with its own
+access. Linked environments (Settings → Labs) must be on at both ends. Rows come from the
+environments you added, the links either machine holds, and *Find machines* (Tailscale peers and
+`~/.ssh/config` / `known_hosts` hosts that answer as Kiln or T3 on port 3773 or 3774).
+`docs/reference/mcp-and-peers.md` §3.11 has the details and the threat model.
+
+- **Linking a machine you added, either way, in one click.** When this app holds sessions on both
+  this computer and the other machine that may manage access (`access:write`), turning on either
+  link mints a one-use code on one side with this app's session there and links from the other, as
+  T3's "Also link back" does. Only T3 wire is used, so it works with T3 machines too. If the
+  session there can't, the row says why and offers *Request access* or a link code.
+- **Request access** (a found Kiln that takes requests): tick any of *Show it in this app*, *Agents
+  here can use it* and *Its agents can use this machine*, each with an access. The other machine's
+  user sees one prompt listing exactly that, unticks or lowers each part, and approves. Then this
+  app adds it, this computer links to it, and it links back, as approved. Requests are **off by
   default** (Settings → Sharing & access → *Allow access requests*), accepted only from this
-  machine, a private LAN or the tailnet, rate-limited, and expire after 5 minutes.
+  machine, a private LAN or the tailnet, rate-limited, and expire after 5 minutes. An older Kiln
+  only grants the link.
+- **Link with a code** (any machine, T3 too): paste a link code from its Sharing & access; *Link
+  both ways* asks it to link back over a Full access link.
+- Turning anything off asks first: a link is forgotten on the machine that holds it (the reverse
+  one through this app's session there), and removing it from this app forgets the pairing only.
 
 Agents can also ask: `t3_environment_link` puts a card in the thread where you pick the machine
 and access and paste a pairing code (or choose an existing link). The code goes straight to the

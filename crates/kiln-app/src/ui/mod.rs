@@ -20,6 +20,7 @@ mod issues;
 mod keymap;
 mod link_card;
 mod linked;
+mod machines;
 mod manage;
 mod network;
 mod notifications;
@@ -179,8 +180,12 @@ pub struct Workspace {
     link_card_form: Option<link_card::LinkCardForm>,
     /// How linking back went, shown under Settings' links until Settings closes.
     settings_link_notice: Option<String>,
-    /// The access picked on each access-request prompt, until answered.
-    access_prompt_choice: HashMap<String, crate::model::LinkAccess>,
+    /// What is ticked on each access-request prompt, until answered.
+    access_prompt_choice: HashMap<String, crate::model::AccessParts>,
+    /// Settings → Machines: a link being turned on, why a toggle can't be, and a request form.
+    machine_pending: Option<machines::PendingLink>,
+    machine_notice: Option<machines::MachineNotice>,
+    machine_request: Option<machines::RequestForm>,
     terminal_height: Pixels,
     terminal_command: Option<(String, Vec<String>)>,
     palette: Option<palette::PaletteState>,
@@ -368,6 +373,9 @@ impl Workspace {
             link_card_form: None,
             settings_link_notice: None,
             access_prompt_choice: HashMap::new(),
+            machine_pending: None,
+            machine_notice: None,
+            machine_request: None,
             terminal_height: terminal_dock::default_height(),
             terminal_command: None,
             palette: None,
@@ -493,9 +501,12 @@ impl Workspace {
             return;
         }
         let is_snapshot = matches!(update, Update::Snapshot(_));
-        let outcome = self.state.apply(update);
+        let mut outcome = self.state.apply(update);
         for load in self.state.take_attachment_loads() {
             self.backend.execute(load);
+        }
+        for command in std::mem::take(&mut outcome.follow_ups) {
+            self.backend.execute(command);
         }
         if is_snapshot && self.state.selected().is_none() && !self.state.is_drafting() {
             self.state.select_next();

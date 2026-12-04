@@ -35,6 +35,11 @@ pub enum ConfirmedAction {
     ArchiveThread(ThreadId),
     UnpinThread(ThreadId),
     RemoveEnvironment(EnvironmentId),
+    /// Forget a link between this computer and a machine (Settings → Connections → Machines).
+    ForgetLink {
+        environment_id: String,
+        direction: super::LinkDirection,
+    },
 }
 
 /// T3's delete prompt, for a live or an archived thread.
@@ -180,7 +185,9 @@ impl AppState {
             }
             ConfirmedAction::ArchiveThread(_) => self.confirmations.thread_archive,
             ConfirmedAction::UnpinThread(_) => self.confirmations.thread_unpin,
-            ConfirmedAction::DeleteProject(_) | ConfirmedAction::RemoveEnvironment(_) => true,
+            ConfirmedAction::DeleteProject(_)
+            | ConfirmedAction::RemoveEnvironment(_)
+            | ConfirmedAction::ForgetLink { .. } => true,
         }
     }
 
@@ -203,6 +210,10 @@ impl AppState {
             ConfirmedAction::RemoveEnvironment(id) => Some(Command::RemoveEnvironment {
                 environment_id: id.clone(),
             }),
+            ConfirmedAction::ForgetLink {
+                environment_id,
+                direction,
+            } => self.forget_link(environment_id, *direction),
         }
     }
 

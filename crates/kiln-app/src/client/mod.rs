@@ -549,7 +549,19 @@ async fn watch_environment(shared: Arc<Shared>, client: Arc<EnvironmentClient>) 
     let mut linked_setting: Option<bool> = None;
     let mut limit_settings: Option<crate::model::LimitRecoverySettings> = None;
     let mut build_folder_setting: Option<bool> = None;
+    let mut read_access_for: Option<(bool, Option<bool>)> = None;
     loop {
+        // Once connected (and when its Linked environments switch turns), read what this app may
+        // do there, for Settings → Connections → Machines.
+        let ready = client.connection_state().get()
+            == kiln_client::supervisor::ConnectionState::Ready
+            && client.config().read().is_some();
+        let seen = (ready, linked_environments_setting(&client));
+        if ready && read_access_for != Some(seen) {
+            read_access_for = Some(seen);
+            let (shared, client) = (shared.clone(), client.clone());
+            tokio::spawn(async move { read_machine_access(&shared, &client).await });
+        }
         let label = match kind {
             EnvironmentKind::Local => LOCAL_LABEL.to_owned(),
             EnvironmentKind::Remote => client.record().label,
@@ -649,6 +661,7 @@ async fn mirror_access_requests(shared: Arc<Shared>, client: Arc<EnvironmentClie
     let state = subscription.state().clone();
     let mut changes = state.subscribe();
     let mut last: Option<crate::model::AccessRequests> = None;
+    let mut collecting: std::collections::HashSet<String> = Default::default();
     loop {
         let next = state
             .read()
@@ -658,6 +671,21 @@ async fn mirror_access_requests(shared: Arc<Shared>, client: Arc<EnvironmentClie
         if let Some(next) = next
             && last.as_ref() != Some(&next)
         {
+            // "Show in this app" was granted: collect the client pairing and save it.
+            for request in &next.outgoing {
+                let ready = request
+                    .parts
+                    .environment
+                    .as_ref()
+                    .is_some_and(|p| p.status == "ready");
+                if ready && collecting.insert(request.request_id.clone()) {
+                    shared.handle.spawn(save_granted_environment(
+                        shared.clone(),
+                        client.clone(),
+                        request.request_id.clone(),
+                    ));
+                }
+            }
             last = Some(next.clone());
             shared.broadcast(Update::AccessRequestsChanged(next));
         }
@@ -665,6 +693,82 @@ async fn mirror_access_requests(shared: Arc<Shared>, client: Arc<EnvironmentClie
             return;
         }
     }
+}
+
+/// Collects the client pairing an approved access request brought (`kiln.accessRequests.collect`,
+/// only for the session that asked) and pairs with it, as "Add environment" would.
+async fn save_granted_environment(
+    shared: Arc<Shared>,
+    client: Arc<EnvironmentClient>,
+    request_id: String,
+) {
+    let granted = client
+        .call(
+            "kiln.accessRequests.collect",
+            serde_json::json!({"requestId": request_id}),
+        )
+        .await;
+    // Another of this computer's apps asked: it collects its own.
+    let Ok(granted) = granted else { return };
+    let (Some(url), Some(credential)) = (granted["url"].as_str(), granted["credential"].as_str())
+    else {
+        return;
+    };
+    let target = match PairingTarget::from_host_and_code(url, credential) {
+        Ok(target) => target,
+        Err(error) => {
+            shared.broadcast(Update::ActionFailed {
+                message: format!("Could not add the machine to this app: {error}"),
+            });
+            return;
+        }
+    };
+    if let Err(error) = shared.registry.pair(&target, &shared.identity).await {
+        shared.broadcast(Update::ActionFailed {
+            message: format!("Could not add the machine to this app: {error}"),
+        });
+    }
+}
+
+/// What this app can read of `client`'s environment with its session there: its scopes, its
+/// links (with `access:read`), whether it offers links, and whether it is a Kiln.
+async fn read_machine_access(shared: &Arc<Shared>, client: &Arc<EnvironmentClient>) {
+    use kiln_client::peer_links::session_scopes;
+    let scopes = session_scopes(client).await.ok().map(|scopes| {
+        scopes
+            .iter()
+            .map(|s| s.as_str().to_owned())
+            .collect::<Vec<_>>()
+    });
+    let readable = scopes
+        .as_ref()
+        .is_some_and(|s| s.iter().any(|s| s == "access:read"));
+    let links = if readable {
+        client
+            .call("peerLinks.list", serde_json::json!({}))
+            .await
+            .ok()
+            .map(|result| crate::model::links::parse_links(&result))
+    } else {
+        None
+    };
+    let kiln = client.config().read().as_ref().map(|config| {
+        config
+            .environment
+            .capabilities
+            .other
+            // Kiln's descriptor capability (LINK2); a T3 server has none.
+            .contains_key("kilnRemoteWorktreeTasks")
+    });
+    shared.broadcast(Update::MachineAccess {
+        environment_id: EnvironmentId::new(client.environment_id()),
+        access: crate::model::EnvironmentAccess {
+            scopes,
+            links,
+            links_enabled: linked_environments_setting(client),
+            kiln,
+        },
+    });
 }
 
 async fn mirror_thread(shared: Arc<Shared>, thread_id: ThreadId, subscription: ThreadSubscription) {
@@ -1003,6 +1107,125 @@ impl ClientBackend {
         let client = self.local_client();
         self.shared.handle.spawn(async move {
             refresh_links(&shared, client).await;
+        });
+    }
+
+    /// Reads again what this app knows of every environment (scopes, links).
+    fn refresh_machines(&self) {
+        let shared = self.shared.clone();
+        let clients: Vec<_> = self
+            .shared
+            .registry
+            .environments()
+            .read()
+            .values()
+            .cloned()
+            .collect();
+        for client in clients.into_iter().filter(|c| c.session().is_some()) {
+            let shared = shared.clone();
+            self.shared
+                .handle
+                .spawn(async move { read_machine_access(&shared, &client).await });
+        }
+    }
+
+    /// Links this computer and a saved environment with this app's sessions on both, as T3's
+    /// `linkWithMintedCode`: a code minted on the machine linked to, `peerLinks.link` on the
+    /// other.
+    fn link_machine(
+        &self,
+        environment_id: String,
+        direction: crate::model::LinkDirection,
+        access: LinkAccess,
+    ) {
+        use kiln_client::peer_links::{LinkTarget, link_with_minted_code, reachable_urls};
+        let shared = self.shared.clone();
+        let local = self.local_client();
+        let remote = self.shared.registry.get(&environment_id);
+        // The addresses this computer's server answers on beyond itself.
+        let local_urls: Vec<String> = self
+            .shared
+            .host
+            .get()
+            .map(|host| {
+                host.status()
+                    .endpoints
+                    .iter()
+                    .map(|e| e.url.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.shared.handle.spawn(async move {
+            let (Some(local), Some(remote)) = (local, remote) else {
+                shared.broadcast(Update::ActionFailed {
+                    message: "Could not link: this app is not connected to both machines.".into(),
+                });
+                return;
+            };
+            let Some(access) = kiln_protocol::peer::McpClientAccess::ALL
+                .into_iter()
+                .find(|a| a.as_str() == access.wire())
+            else {
+                return;
+            };
+            fn target_of<'a>(client: &'a EnvironmentClient, extra: &[String]) -> LinkTarget<'a> {
+                LinkTarget {
+                    client,
+                    environment_id: client.environment_id(),
+                    label: client.record().label,
+                    urls: reachable_urls(client, extra),
+                }
+            }
+            let result = match direction {
+                crate::model::LinkDirection::HereToIt => {
+                    link_with_minted_code(&local, target_of(&remote, &[]), access).await
+                }
+                crate::model::LinkDirection::ItToHere => {
+                    let mut target = target_of(&local, &local_urls);
+                    target.label = local
+                        .config()
+                        .read()
+                        .as_ref()
+                        .map(|c| c.environment.label.clone())
+                        .unwrap_or(target.label);
+                    link_with_minted_code(&remote, target, access).await
+                }
+            };
+            if let Err(error) = result {
+                shared.broadcast(Update::ActionFailed {
+                    message: format!("Could not link {}: {error}", remote.record().label),
+                });
+            }
+            refresh_links(&shared, Some(local.clone())).await;
+            read_machine_access(&shared, &remote).await;
+        });
+    }
+
+    /// Forgets a saved environment's link to this computer, with this app's session there.
+    fn unlink_machine(&self, environment_id: String) {
+        let shared = self.shared.clone();
+        let remote = self.shared.registry.get(&environment_id);
+        let local_id = self.shared.local_environment_id.clone();
+        self.shared.handle.spawn(async move {
+            let (Some(remote), Some(local_id)) = (remote, local_id) else {
+                return;
+            };
+            if let Err(error) = remote
+                .call(
+                    "peerLinks.unlink",
+                    serde_json::json!({"environmentId": local_id}),
+                )
+                .await
+            {
+                shared.broadcast(Update::ActionFailed {
+                    message: format!(
+                        "Could not forget {}'s link: {}",
+                        remote.record().label,
+                        map::peer_link_error(&error)
+                    ),
+                });
+            }
+            read_machine_access(&shared, &remote).await;
         });
     }
 
@@ -1692,19 +1915,19 @@ impl ClientBackend {
                 Command::RequestAccess {
                     url,
                     environment_id,
-                    access,
+                    parts,
                 } => (
                     "kiln.accessRequests.request",
-                    serde_json::json!({"url": url, "environmentId": environment_id, "access": access.wire()}),
+                    serde_json::json!({"url": url, "environmentId": environment_id, "parts": parts.to_wire()}),
                     "Could not request access",
                 ),
                 Command::AnswerAccessRequest {
                     request_id,
                     approve,
-                    access,
+                    parts,
                 } => (
                     "kiln.accessRequests.answer",
-                    serde_json::json!({"requestId": request_id, "approve": approve, "access": access.wire()}),
+                    serde_json::json!({"requestId": request_id, "approve": approve, "parts": parts.to_wire()}),
                     "Could not answer the access request",
                 ),
                 Command::SetAccessRequestsEnabled(enabled) => (
@@ -1964,6 +2187,9 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::UnlinkEnvironment { .. }
         | Command::DiscoverMachines
         | Command::RequestAccess { .. }
+        | Command::RefreshMachines
+        | Command::LinkMachine { .. }
+        | Command::UnlinkMachine { .. }
         | Command::AnswerAccessRequest { .. }
         | Command::SetAccessRequestsEnabled(_)
         | Command::OpenLinkedThread { .. }
@@ -2090,6 +2316,13 @@ impl Backend for ClientBackend {
                 label,
             } => self.rename_environment(&environment_id, label),
             Command::RefreshLinks => self.refresh_links(),
+            Command::RefreshMachines => self.refresh_machines(),
+            Command::LinkMachine {
+                environment_id,
+                direction,
+                access,
+            } => self.link_machine(environment_id, direction, access),
+            Command::UnlinkMachine { environment_id } => self.unlink_machine(environment_id),
             Command::OpenLinkedThread {
                 id,
                 via,

@@ -2337,22 +2337,24 @@ fn a_link_card_preselects_the_named_or_hinted_link_and_builds_its_answer() {
 // ---- discovery and access requests -------------------------------------------------------
 
 #[test]
-fn found_machines_say_whether_they_are_linked_or_saved_and_requests_are_answered_once() {
+fn machines_merge_saved_environments_links_either_way_and_found_ones_by_environment_id() {
     let mut s = state();
-    let machine = |id: &str| AvailableMachine {
+    let machine = |id: &str, kiln: bool| AvailableMachine {
         url: format!("http://{id}:3774"),
         environment_id: id.into(),
-        label: id.into(),
-        kiln: true,
-        accepts_access_requests: true,
+        label: format!("{id} (found)"),
+        kiln,
+        accepts_access_requests: kiln,
         found: "Tailscale · x".into(),
     };
     assert_eq!(s.discover_machines(), Command::DiscoverMachines);
     assert!(s.discovering());
     s.apply(Update::MachinesDiscovered(vec![
-        machine("env-b"),
-        machine("remote"),
-        machine("env-new"),
+        machine("env-b", true),
+        machine("remote", true),
+        machine("env-new", true),
+        machine("env-t3", false),
+        machine("local", true),
     ]));
     assert!(!s.discovering());
     s.apply(Update::LinksLoaded(vec![link(
@@ -2360,55 +2362,220 @@ fn found_machines_say_whether_they_are_linked_or_saved_and_requests_are_answered
         "B",
         LinkStatus::Reachable,
     )]));
-    let statuses: Vec<_> = s
-        .available_machines()
-        .iter()
-        .map(|m| s.machine_status(m))
-        .collect();
+    // The saved environment links back to this computer; this app may manage links there.
+    s.apply(Update::MachineAccess {
+        environment_id: EnvironmentId::new("remote"),
+        access: EnvironmentAccess {
+            scopes: Some(vec!["access:read".into(), "access:write".into()]),
+            links: Some(vec![link("local", "Local", LinkStatus::Reachable)]),
+            links_enabled: Some(true),
+            kiln: Some(true),
+        },
+    });
+    let rows = s.machine_rows();
+    let ids: Vec<_> = rows.iter().map(|m| m.environment_id.as_str()).collect();
+    // Saved first, then linked only, then found only; this computer is never a row.
+    assert_eq!(ids, ["remote", "env-b", "env-new", "env-t3"]);
+    let remote = &rows[0];
+    assert_eq!(remote.label, "remote", "the saved label wins");
+    assert!(remote.is_on(MachinePart::InApp));
+    assert!(!remote.is_on(MachinePart::UsesIt));
+    assert!(remote.is_on(MachinePart::UsedByIt));
+    assert!(remote.found.is_some());
+    assert_eq!(rows[1].label, "B");
+    assert!(rows[1].is_on(MachinePart::UsesIt));
     assert_eq!(
-        statuses,
-        [
-            MachineStatus::Linked,
-            MachineStatus::Saved,
-            MachineStatus::New
-        ]
-    );
-    assert_eq!(
-        s.request_access(&machine("env-new"), LinkAccess::Auto),
-        Command::RequestAccess {
-            url: "http://env-new:3774".into(),
-            environment_id: "env-new".into(),
-            access: LinkAccess::Auto
-        }
+        rows[1].used_by_it,
+        Reverse::Unknown,
+        "not in this app: unknown"
     );
 
+    // With sessions on both, a link either way is direct.
+    assert_eq!(s.turn_on(remote, MachinePart::UsesIt), TurnOn::Direct);
+    assert_eq!(
+        s.link_machine("remote", MachinePart::UsesIt, LinkAccess::Auto),
+        Some(Command::LinkMachine {
+            environment_id: "remote".into(),
+            direction: LinkDirection::HereToIt,
+            access: LinkAccess::Auto
+        })
+    );
+    // Not in this app: a found Kiln is asked; a T3 machine needs a code.
+    let new = s.machine("env-new").unwrap();
+    assert!(matches!(
+        s.turn_on(&new, MachinePart::UsedByIt),
+        TurnOn::Unavailable {
+            request_access: true,
+            ..
+        }
+    ));
+    let t3 = s.machine("env-t3").unwrap();
+    assert!(matches!(
+        s.turn_on(&t3, MachinePart::UsesIt),
+        TurnOn::Unavailable {
+            request_access: false,
+            pairing_code: true,
+            ..
+        }
+    ));
+    assert_eq!(
+        s.link_machine("env-t3", MachinePart::UsesIt, LinkAccess::Auto),
+        None
+    );
+    // The link back needs the link: asked for alone, it is dropped.
+    assert_eq!(
+        s.request_machine_access(
+            "env-new",
+            AccessParts {
+                environment: Some(LinkAccess::Auto),
+                link_back: Some(LinkAccess::Auto),
+                ..AccessParts::default()
+            }
+        ),
+        Some(Command::RequestAccess {
+            url: "http://env-new:3774".into(),
+            environment_id: "env-new".into(),
+            parts: AccessParts {
+                environment: Some(LinkAccess::Auto),
+                ..AccessParts::default()
+            },
+        })
+    );
+    assert_eq!(
+        s.request_machine_access(
+            "env-t3",
+            AccessParts {
+                link: Some(LinkAccess::Auto),
+                ..AccessParts::default()
+            }
+        ),
+        None
+    );
+
+    // Turning the reverse off asks first, then forgets it there.
+    let prompt = s.turn_off_prompt("remote", MachinePart::UsedByIt).unwrap();
+    assert_eq!(
+        s.confirmed(&prompt.action),
+        Some(Command::UnlinkMachine {
+            environment_id: "remote".into()
+        })
+    );
+    assert!(
+        !s.machine("remote").unwrap().is_on(MachinePart::UsedByIt),
+        "gone at once"
+    );
+
+    // A session that may not manage links there says why.
+    s.apply(Update::MachineAccess {
+        environment_id: EnvironmentId::new("remote"),
+        access: EnvironmentAccess {
+            scopes: Some(vec!["orchestration:read".into()]),
+            ..EnvironmentAccess::default()
+        },
+    });
+    let remote = s.machine("remote").unwrap();
+    assert_eq!(remote.used_by_it, Reverse::Unknown);
+    match s.turn_on(&remote, MachinePart::UsesIt) {
+        TurnOn::Unavailable {
+            reason,
+            request_access,
+            ..
+        } => {
+            assert!(reason.contains("can't create pairing codes"), "{reason}");
+            assert!(request_access);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(s.turn_off_prompt("remote", MachinePart::UsedByIt).is_err());
+}
+
+#[test]
+fn an_access_request_is_answered_once_part_by_part_and_never_beyond_what_was_asked() {
+    let mut s = state();
     s.apply(Update::AccessRequestsChanged(AccessRequests {
         enabled: true,
         incoming: vec![IncomingAccessRequest {
             request_id: "r1".into(),
             environment_id: "env-a".into(),
             label: "Mac".into(),
-            requested_access: LinkAccess::FullAccess,
+            requested_access: LinkAccess::Auto,
+            parts: AccessParts {
+                environment: None,
+                link: Some(LinkAccess::Auto),
+                link_back: Some(LinkAccess::ReadOnly),
+            },
             source_address: "100.64.0.1".into(),
             tailscale_node: None,
         }],
-        outgoing: vec![],
+        ..AccessRequests::default()
     }));
     assert_eq!(
-        s.answer_access_request("r1", true, LinkAccess::ReadOnly),
+        s.answer_access_request(
+            "r1",
+            true,
+            AccessParts {
+                environment: Some(LinkAccess::FullAccess),
+                link: Some(LinkAccess::FullAccess),
+                link_back: Some(LinkAccess::ReadOnly),
+            }
+        ),
         Some(Command::AnswerAccessRequest {
             request_id: "r1".into(),
             approve: true,
-            access: LinkAccess::ReadOnly
+            parts: AccessParts {
+                environment: None,
+                link: Some(LinkAccess::Auto),
+                link_back: Some(LinkAccess::ReadOnly),
+            }
         })
     );
     assert!(s.access_requests().incoming.is_empty());
     assert_eq!(
-        s.answer_access_request("r1", false, LinkAccess::ReadOnly),
+        s.answer_access_request("r1", false, AccessParts::default()),
         None
     );
     assert_eq!(
         s.set_access_requests_enabled(false),
         Command::SetAccessRequestsEnabled(false)
     );
+}
+
+#[test]
+fn a_settled_access_request_rereads_links_and_devices_while_settings_is_open() {
+    let mut s = state();
+    let outgoing = |status: &str| OutgoingAccessRequest {
+        request_id: "o1".into(),
+        url: "http://100.64.0.5:3774".into(),
+        environment_id: Some("env-b".into()),
+        label: None,
+        status: status.into(),
+        message: None,
+        parts: Default::default(),
+    };
+    let first = s.apply(Update::AccessRequestsChanged(AccessRequests {
+        outgoing: vec![outgoing("pending")],
+        ..AccessRequests::default()
+    }));
+    assert!(first.follow_ups.is_empty(), "nothing settled yet");
+    // The other machine approved: this computer's server linked to it.
+    let linked = s.apply(Update::AccessRequestsChanged(AccessRequests {
+        outgoing: vec![outgoing("linked")],
+        ..AccessRequests::default()
+    }));
+    assert!(linked.follow_ups.contains(&Command::RefreshLinks));
+    assert!(linked.follow_ups.contains(&Command::RefreshMachines));
+    // The same snapshot again changes nothing.
+    let again = s.apply(Update::AccessRequestsChanged(AccessRequests {
+        outgoing: vec![outgoing("linked")],
+        ..AccessRequests::default()
+    }));
+    assert!(again.follow_ups.is_empty());
+    // On the approving side: a request answered (or collected) here changes who may use it.
+    let answered = s.apply(Update::AccessRequestsChanged(AccessRequests {
+        outgoing: vec![outgoing("linked")],
+        settled: vec!["r1:approved:collected".into()],
+        ..AccessRequests::default()
+    }));
+    assert!(answered.follow_ups.contains(&Command::RefreshNetworkAccess));
+    assert!(answered.follow_ups.contains(&Command::RefreshLinks));
 }
