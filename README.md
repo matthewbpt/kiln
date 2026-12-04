@@ -55,6 +55,33 @@ a terminal. Started from Finder the app also moves from `/` to your home directo
 isn't a terminal it logs to `~/.kiln/logs/kiln.log` too (the previous run's in `kiln.previous.log`;
 `RUST_LOG=info` for more).
 
+## Install on Linux
+
+```sh
+scripts/package-linux.sh             # release build → target/release/packages/kiln_<v>_<arch>.deb
+                                     #                 and Kiln-<v>-<arch>.AppImage
+scripts/check-linux-package.sh       # inspects them (control fields, desktop entry, icons, libraries)
+sudo apt install ./target/release/packages/kiln_*.deb
+```
+
+Both packages hold `kiln` (the desktop app, with the server built in) and `kiln-server`, plus
+`kiln.desktop` (category Development, `StartupWMClass=kiln`, the app id the window carries), the
+hicolor icons (16–512 px and scalable) and AppStream metainfo (`dev.kiln.Kiln`). libghostty-vt is
+linked statically, so nothing else ships. The .deb installs under `/usr`; its `Depends` come from
+`dpkg-shlibdeps` on the binaries plus the two libraries gpui opens at runtime (the Vulkan loader and
+the Wayland client library); Mesa's EGL and Vulkan drivers are recommended. The AppImage
+(`chmod +x Kiln-*.AppImage && ./Kiln-*.AppImage`) uses AppImage's static runtime, so FUSE 3 alone
+is enough, and expects the same libraries on the host. Both need the glibc of the machine that
+built them or newer (`libc6 (>= …)` in the .deb): build on the oldest distribution you target.
+
+`--deb`, `--appimage` and `--skip-build` (reuse the release binaries) narrow it down;
+`CARGO_TARGET_DIR` is respected. Building needs `dpkg-dev`, `squashfs-tools`, and `curl` once to
+fetch the pinned AppImage runtime (checked against its sha256 and cached in the target dir).
+
+Unlike T3 Code (`t3code://`), Kiln registers no URL scheme, so the packages declare none. If you ran
+`kiln --install-desktop-entry` before, delete `~/.local/share/applications/kiln.desktop`: it
+shadows the package's entry and launches the build it was written from.
+
 ## Worktrees share one build folder
 
 Every git worktree used to build Rust into a `target/` of its own, several GB each. When Kiln starts
