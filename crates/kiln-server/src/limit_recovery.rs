@@ -65,7 +65,7 @@ pub async fn recover_limited_threads(
         swept.acted += 1;
         if let Err(error) = orchestrator.dispatch(command).await {
             // The thread changed since the sweep read it: the next sweep decides again.
-            tracing::warn!(thread = %thread.id, %error, "usage-limit recovery dispatch failed");
+            tracing::debug!(thread = %thread.id, %error, "usage-limit recovery dispatch refused");
         }
     }
     if swept.acted == 0 {

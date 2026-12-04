@@ -12,7 +12,7 @@ use gpui_kit::{
 };
 use kiln_app::backend::Backend;
 use kiln_app::demo::demo_snapshot;
-use kiln_app::model::{Command, ThreadId, Update};
+use kiln_app::model::{Command, LimitRecoverySetting, LimitRecoverySettings, ThreadId, Update};
 use kiln_app::ui::Workspace;
 
 /// Hands out the demo snapshot and records every command and selection.
@@ -4339,11 +4339,22 @@ mod composer_f2 {
         shell.activity.usage_limited = true;
         shell.activity.run_active = false;
         shell.activity.usage_limit_reset_at = Some(Utc::now() + chrono::Duration::hours(2));
-        tx.try_send(Update::ThreadUpserted(shell)).unwrap();
+        tx.try_send(Update::ThreadUpserted(shell.clone())).unwrap();
         cx.run_until_parked();
         step_in(cx, window, &|window, cx| {
             window.render_frame(cx);
             assert!(window.try_find("usage-limit-banner").is_some());
+            assert!(window.try_find("usage-limit-reset").is_some());
+            assert!(window.try_find("usage-limit-resumes").is_none());
+        });
+        // ORC6: once the server armed an auto-resume, the banner says when it resumes.
+        shell.activity.resumes_at = shell.activity.usage_limit_reset_at;
+        tx.try_send(Update::ThreadUpserted(shell)).unwrap();
+        cx.run_until_parked();
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("usage-limit-resumes").is_some());
+            assert!(window.try_find("usage-limit-reset").is_none());
         });
     }
 
@@ -4839,6 +4850,57 @@ fn an_entry_point_opens_settings_at_its_section(cx: &mut TestAppContext) {
         window.render_frame(cx);
         assert!(window.try_find("settings-import").is_some());
     });
+}
+
+/// ORC6: Settings → Threads → Usage limits switches T3's two server settings.
+#[gpui_kit::test]
+fn the_usage_limit_switches_change_this_computers_server_settings(cx: &mut TestAppContext) {
+    let (window, workspace, commands, _, pushed) = open_with_hooks(cx);
+    let tx = pushed.borrow().clone().unwrap();
+    tx.try_send(Update::LimitRecoverySettings(LimitRecoverySettings {
+        auto_resume: false,
+        snooze: true,
+    }))
+    .unwrap();
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.click("open-settings", cx);
+        window.render_frame(cx);
+        window.click("settings-nav-threads", cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find("settings-auto-resume-limited-threads")
+                .is_some()
+        );
+        assert!(window.try_find("settings-snooze-limited-threads").is_some());
+        commands.borrow_mut().clear();
+        window.click("settings-auto-resume-limited-threads-switch", cx);
+        window.render_frame(cx);
+        window.click("settings-snooze-limited-threads-switch", cx);
+        window.render_frame(cx);
+    });
+    assert_eq!(
+        commands.borrow().clone(),
+        vec![
+            Command::SetLimitRecoverySetting {
+                setting: LimitRecoverySetting::AutoResume,
+                enabled: true
+            },
+            Command::SetLimitRecoverySetting {
+                setting: LimitRecoverySetting::Snooze,
+                enabled: false
+            },
+        ]
+    );
+    assert_eq!(
+        cx.read(|cx| workspace.read(cx).state().limit_recovery_settings()),
+        Some(LimitRecoverySettings {
+            auto_resume: true,
+            snooze: false
+        })
+    );
 }
 
 #[gpui_kit::test]

@@ -53,11 +53,8 @@ pub(crate) fn dispatch(ctx: &mut Ctx, message: &MessageDispatch) -> Result<(), R
         && !owes_usage_limit_continuation(&ctx.projection, run_id, message)
     {
         // The user carried on, or changed the recovery, since the sweep read the thread: a
-        // stale resume commits nothing new.
-        let now = ctx.now;
-        ctx.mutate_thread(ThreadChange::MetadataUpdated, |thread| {
-            thread.updated_at = thread.updated_at.max(now);
-        });
+        // stale resume re-emits the thread unchanged, as T3 does.
+        ctx.mutate_thread(ThreadChange::MetadataUpdated, |_| {});
         return Ok(());
     }
     let mode = resolve_mode(&ctx.projection, ctx.caps, message)?;

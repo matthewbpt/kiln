@@ -32,7 +32,7 @@ pub struct LimitRecoveryPrefs {
 /// The limited run and its reset, when `shell` is a thread recovery may act on.
 fn limited(shell: &ThreadShell) -> Option<(&kiln_protocol::ids::RunId, &str, Timestamp)> {
     if shell.status != ShellThreadStatus::Failed
-        || shell.last_error_class.clone().flatten() != Some(ProviderFailureClass::UsageLimit)
+        || shell.last_error_class.flatten() != Some(ProviderFailureClass::UsageLimit)
         || shell.archived_at.is_some()
         || shell.deleted_at.is_some()
         || shell.settled_override == Some(SettledOverride::Settled)

@@ -613,7 +613,33 @@ fn thread_activity(shell: &wire::ThreadShell) -> ThreadActivity {
             .and_then(|at| at.as_deref())
             .and_then(|at| at.parse::<kiln_protocol::time::Timestamp>().ok())
             .map(|at| at.as_datetime()),
+        resumes_at: resumes_at(shell),
     }
+}
+
+/// T3's `limitRecoveryScheduleState`: an armed auto-resume for the thread's current limit
+/// resumes at the reset, or when a later snooze ends.
+fn resumes_at(shell: &wire::ThreadShell) -> Option<DateTime<Utc>> {
+    if shell.status != wire::ShellThreadStatus::Failed
+        || shell.last_error_class != Some(Some(wire::ProviderFailureClass::UsageLimit))
+        || shell.settled_override == Some(wire::SettledOverride::Settled)
+    {
+        return None;
+    }
+    let reset_text = shell.usage_limit_reset_at.clone().flatten()?;
+    let recovery = shell.limit_recovery.clone().flatten()?;
+    if !recovery.auto_resume
+        || Some(&recovery.run_id) != shell.latest_run_id.as_ref()
+        || recovery.reset_at != reset_text
+    {
+        return None;
+    }
+    let reset = reset_text
+        .parse::<kiln_protocol::time::Timestamp>()
+        .ok()?
+        .as_datetime();
+    let snoozed = shell.snoozed_until.flatten().map(|at| at.as_datetime());
+    Some(snoozed.filter(|until| *until > reset).unwrap_or(reset))
 }
 
 /// T3's `backgroundWorkHoldsCompletion`: an awaited task, a subagent or a background task keeps
@@ -1685,6 +1711,7 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
         | Command::RefreshNetworkAccess
         | Command::SetRemoteAccess { .. }
         | Command::SetLinkedEnvironments { .. }
+        | Command::SetLimitRecoverySetting { .. }
         | Command::CreatePairingLink { .. }
         | Command::RevokeDevice { .. }
         | Command::RevokePairingLink { .. }

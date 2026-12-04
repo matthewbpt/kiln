@@ -2622,3 +2622,43 @@ fn a_dynamic_tool_keeps_its_name_input_and_output_for_its_label() {
                 && input["title"] == "Fix it" && output["taskId"] == "task-1"
     ));
 }
+
+/// ORC6: an armed auto-resume for the thread's current limit shows when it resumes (T3's
+/// `limitRecoveryScheduleState`); a later snooze of the user's pushes that out.
+#[test]
+fn an_armed_auto_resume_says_when_the_thread_resumes() {
+    let at = |s: &str| s.parse::<kiln_protocol::time::Timestamp>().unwrap();
+    let mut shell = shell().threads[0].clone();
+    let run = shell
+        .latest_run_id
+        .clone()
+        .unwrap_or_else(|| "run-1".into());
+    shell.latest_run_id = Some(run.clone());
+    shell.status = wire::ShellThreadStatus::Failed;
+    shell.last_error_class = Some(Some(wire::ProviderFailureClass::UsageLimit));
+    shell.usage_limit_reset_at = Some(Some("2026-01-03T09:00:00.000Z".into()));
+    let recovery = |auto_resume: bool, reset_at: &str| wire::LimitRecovery {
+        run_id: run.clone(),
+        reset_at: reset_at.into(),
+        auto_resume,
+        snooze: Some(false),
+        request_id: None,
+    };
+    assert_eq!(thread_shell(&shell, false).activity.resumes_at, None);
+
+    shell.limit_recovery = Some(Some(recovery(true, "2026-01-03T09:00:00.000Z")));
+    let reset = at("2026-01-03T09:00:00.000Z").as_datetime();
+    assert_eq!(thread_shell(&shell, false).activity.resumes_at, Some(reset));
+
+    shell.snoozed_until = Some(Some(at("2026-01-03T11:00:00.000Z")));
+    assert_eq!(
+        thread_shell(&shell, false).activity.resumes_at,
+        Some(at("2026-01-03T11:00:00.000Z").as_datetime())
+    );
+
+    // Cancelled, or armed for an older reset: no resume.
+    shell.limit_recovery = Some(Some(recovery(false, "2026-01-03T09:00:00.000Z")));
+    assert_eq!(thread_shell(&shell, false).activity.resumes_at, None);
+    shell.limit_recovery = Some(Some(recovery(true, "2026-01-02T09:00:00.000Z")));
+    assert_eq!(thread_shell(&shell, false).activity.resumes_at, None);
+}

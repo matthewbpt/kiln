@@ -193,6 +193,8 @@ pub enum Update {
     /// This computer's server's `linkedEnvironmentsEnabled` (Settings → Labs), as its config
     /// reports it.
     LinkedEnvironmentsSetting(bool),
+    /// This computer's server's usage-limit settings (Settings → Threads), as its config reports.
+    LimitRecoverySettings(LimitRecoverySettings),
     /// The answer to a [`Command::CreatePairingLink`].
     PairingLinkCreated(Result<CreatedPairing, String>),
     /// The outcome of a [`Command::LinkEnvironment`]: `None` on success.
@@ -688,6 +690,12 @@ pub enum Command {
     SetLinkedEnvironments {
         enabled: bool,
     },
+    /// Turn one usage-limit setting on or off on this computer's server
+    /// (`server.updateSettings`); confirmed by [`Update::LimitRecoverySettings`].
+    SetLimitRecoverySetting {
+        setting: LimitRecoverySetting,
+        enabled: bool,
+    },
     /// Make a one-time pairing link for `base_url` (one of the server's addresses); answered by
     /// [`Update::PairingLinkCreated`].
     CreatePairingLink {
@@ -868,6 +876,8 @@ pub struct AppState {
     network: Option<NetworkAccess>,
     /// The local server's `linkedEnvironmentsEnabled`; `None` until it reports.
     linked_environments_enabled: Option<bool>,
+    /// The local server's usage-limit settings; `None` until it reports.
+    limit_recovery_settings: Option<LimitRecoverySettings>,
     scheduled: ScheduledTasks,
     created_pairing: Option<Result<CreatedPairing, String>>,
     /// Threads the user confirmed deleting, until the server reports them gone.
@@ -1175,6 +1185,9 @@ impl AppState {
             Update::LinksLoaded(links) => self.linked_environments = links,
             Update::NetworkAccessChanged(network) => self.network = Some(*network),
             Update::LinkedEnvironmentsSetting(on) => self.linked_environments_enabled = Some(on),
+            Update::LimitRecoverySettings(settings) => {
+                self.limit_recovery_settings = Some(settings)
+            }
             Update::PairingLinkCreated(result) => self.created_pairing = Some(result),
             Update::LinkEnvironmentFinished { error } => {
                 out.link_environment = Some(error.map_or(Ok(()), Err));
@@ -1311,6 +1324,26 @@ impl AppState {
     /// Settings → Labs → Linked environments: `None` until this computer's server reports.
     pub fn linked_environments_enabled(&self) -> Option<bool> {
         self.linked_environments_enabled
+    }
+
+    /// Settings → Threads → Usage limits: `None` until this computer's server reports.
+    pub fn limit_recovery_settings(&self) -> Option<LimitRecoverySettings> {
+        self.limit_recovery_settings
+    }
+
+    /// Flips one usage-limit switch at once and asks the server to change the setting.
+    pub fn set_limit_recovery_setting(
+        &mut self,
+        setting: LimitRecoverySetting,
+        enabled: bool,
+    ) -> Command {
+        let mut settings = self.limit_recovery_settings.unwrap_or_default();
+        match setting {
+            LimitRecoverySetting::AutoResume => settings.auto_resume = enabled,
+            LimitRecoverySetting::Snooze => settings.snooze = enabled,
+        }
+        self.limit_recovery_settings = Some(settings);
+        Command::SetLimitRecoverySetting { setting, enabled }
     }
 
     /// Flips the switch at once and asks the server to change the setting.

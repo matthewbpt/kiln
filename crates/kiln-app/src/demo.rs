@@ -63,6 +63,8 @@ struct DemoInner {
     scheduled: Vec<crate::model::ScheduledTask>,
     /// The pretend server's `linkedEnvironmentsEnabled` (Settings → Labs).
     linked_environments: bool,
+    /// The pretend server's usage-limit settings (Settings → Threads).
+    limit_recovery: crate::model::LimitRecoverySettings,
 }
 
 /// The tasks a demo machine starts with: one of each kind of trigger and each way a run ends.
@@ -524,6 +526,7 @@ impl Backend for DemoBackend {
         }
         let _ = tx.try_send(inner.scheduled_update());
         let _ = tx.try_send(Update::LinkedEnvironmentsSetting(inner.linked_environments));
+        let _ = tx.try_send(Update::LimitRecoverySettings(inner.limit_recovery));
         inner.subscribers.push(tx);
         rx
     }
@@ -534,6 +537,19 @@ impl Backend for DemoBackend {
                 let mut inner = self.inner.lock().unwrap();
                 inner.linked_environments = enabled;
                 inner.broadcast(Update::LinkedEnvironmentsSetting(enabled));
+            }
+            Command::SetLimitRecoverySetting { setting, enabled } => {
+                let mut inner = self.inner.lock().unwrap();
+                match setting {
+                    crate::model::LimitRecoverySetting::AutoResume => {
+                        inner.limit_recovery.auto_resume = enabled
+                    }
+                    crate::model::LimitRecoverySetting::Snooze => {
+                        inner.limit_recovery.snooze = enabled
+                    }
+                }
+                let settings = inner.limit_recovery;
+                inner.broadcast(Update::LimitRecoverySettings(settings));
             }
             Command::SaveScheduledTask { input, .. } => {
                 let result = self.inner.lock().unwrap().save_scheduled(&input);
