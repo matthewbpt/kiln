@@ -2333,3 +2333,82 @@ fn a_link_card_preselects_the_named_or_hinted_link_and_builds_its_answer() {
         })
     );
 }
+
+// ---- discovery and access requests -------------------------------------------------------
+
+#[test]
+fn found_machines_say_whether_they_are_linked_or_saved_and_requests_are_answered_once() {
+    let mut s = state();
+    let machine = |id: &str| AvailableMachine {
+        url: format!("http://{id}:3774"),
+        environment_id: id.into(),
+        label: id.into(),
+        kiln: true,
+        accepts_access_requests: true,
+        found: "Tailscale · x".into(),
+    };
+    assert_eq!(s.discover_machines(), Command::DiscoverMachines);
+    assert!(s.discovering());
+    s.apply(Update::MachinesDiscovered(vec![
+        machine("env-b"),
+        machine("remote"),
+        machine("env-new"),
+    ]));
+    assert!(!s.discovering());
+    s.apply(Update::LinksLoaded(vec![link(
+        "env-b",
+        "B",
+        LinkStatus::Reachable,
+    )]));
+    let statuses: Vec<_> = s
+        .available_machines()
+        .iter()
+        .map(|m| s.machine_status(m))
+        .collect();
+    assert_eq!(
+        statuses,
+        [
+            MachineStatus::Linked,
+            MachineStatus::Saved,
+            MachineStatus::New
+        ]
+    );
+    assert_eq!(
+        s.request_access(&machine("env-new"), LinkAccess::Auto),
+        Command::RequestAccess {
+            url: "http://env-new:3774".into(),
+            environment_id: "env-new".into(),
+            access: LinkAccess::Auto
+        }
+    );
+
+    s.apply(Update::AccessRequestsChanged(AccessRequests {
+        enabled: true,
+        incoming: vec![IncomingAccessRequest {
+            request_id: "r1".into(),
+            environment_id: "env-a".into(),
+            label: "Mac".into(),
+            requested_access: LinkAccess::FullAccess,
+            source_address: "100.64.0.1".into(),
+            tailscale_node: None,
+        }],
+        outgoing: vec![],
+    }));
+    assert_eq!(
+        s.answer_access_request("r1", true, LinkAccess::ReadOnly),
+        Some(Command::AnswerAccessRequest {
+            request_id: "r1".into(),
+            approve: true,
+            access: LinkAccess::ReadOnly
+        })
+    );
+    assert!(s.access_requests().incoming.is_empty());
+    assert_eq!(
+        s.answer_access_request("r1", false, LinkAccess::ReadOnly),
+        None
+    );
+    assert_eq!(
+        s.set_access_requests_enabled(false),
+        Command::SetAccessRequestsEnabled(false)
+    );
+}

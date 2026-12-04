@@ -534,6 +534,13 @@ async fn watch_environment(shared: Arc<Shared>, client: Arc<EnvironmentClient>) 
         shared.clone(),
         client.clone(),
     )));
+    // This computer's access requests (Kiln-only), for the approval prompt and Settings.
+    let _access_requests = (kind == EnvironmentKind::Local).then(|| {
+        AbortOnDrop(tokio::spawn(mirror_access_requests(
+            shared.clone(),
+            client.clone(),
+        )))
+    });
     let mut connection = client.connection_state().subscribe();
     let mut shell = client.shell().subscribe();
     let mut config = client.config().subscribe();
@@ -635,6 +642,29 @@ fn linked_environments_setting(client: &EnvironmentClient) -> Option<bool> {
         .settings
         .get("linkedEnvironmentsEnabled")?
         .as_bool()
+}
+
+async fn mirror_access_requests(shared: Arc<Shared>, client: Arc<EnvironmentClient>) {
+    let subscription = client.subscribe_access_requests();
+    let state = subscription.state().clone();
+    let mut changes = state.subscribe();
+    let mut last: Option<crate::model::AccessRequests> = None;
+    loop {
+        let next = state
+            .read()
+            .snapshot
+            .as_ref()
+            .map(crate::model::discovery::parse_access_requests);
+        if let Some(next) = next
+            && last.as_ref() != Some(&next)
+        {
+            last = Some(next.clone());
+            shared.broadcast(Update::AccessRequestsChanged(next));
+        }
+        if !changes.changed().await {
+            return;
+        }
+    }
 }
 
 async fn mirror_thread(shared: Arc<Shared>, thread_id: ThreadId, subscription: ThreadSubscription) {
@@ -1631,6 +1661,76 @@ impl ClientBackend {
         });
     }
 
+    /// Looks for machines nearby (Tailscale, SSH config), leaving this one out.
+    fn discover_machines(&self) {
+        let shared = self.shared.clone();
+        let mut options = kiln_client::discovery::DiscoveryOptions::system();
+        options.own_environment_id = self.shared.local_environment_id.clone();
+        self.shared.handle.spawn(async move {
+            let found = kiln_client::discovery::discover(&options).await;
+            shared.broadcast(Update::MachinesDiscovered(
+                found
+                    .into_iter()
+                    .map(crate::model::AvailableMachine::from_discovered)
+                    .collect(),
+            ));
+        });
+    }
+
+    /// Access requests go to this computer's server, which sends, answers and follows them.
+    fn access_request_command(&self, command: Command) {
+        let shared = self.shared.clone();
+        let client = self.local_client();
+        self.shared.handle.spawn(async move {
+            let Some(client) = client else {
+                shared.broadcast(Update::ActionFailed {
+                    message: "This computer's server is not running.".into(),
+                });
+                return;
+            };
+            let (tag, payload, what) = match command {
+                Command::RequestAccess {
+                    url,
+                    environment_id,
+                    access,
+                } => (
+                    "kiln.accessRequests.request",
+                    serde_json::json!({"url": url, "environmentId": environment_id, "access": access.wire()}),
+                    "Could not request access",
+                ),
+                Command::AnswerAccessRequest {
+                    request_id,
+                    approve,
+                    access,
+                } => (
+                    "kiln.accessRequests.answer",
+                    serde_json::json!({"requestId": request_id, "approve": approve, "access": access.wire()}),
+                    "Could not answer the access request",
+                ),
+                Command::SetAccessRequestsEnabled(enabled) => (
+                    "kiln.accessRequests.setEnabled",
+                    serde_json::json!({"enabled": enabled}),
+                    "Could not change Allow access requests",
+                ),
+                _ => return,
+            };
+            if let Err(error) = client.call(tag, payload).await {
+                let detail = match &error {
+                    kiln_client::environment::MutationError::Rejected { error, message } => {
+                        error["message"].as_str().unwrap_or(message).to_owned()
+                    }
+                    kiln_client::environment::MutationError::Defect(_) => {
+                        "this computer's server does not support it".to_owned()
+                    }
+                    other => other.to_string(),
+                };
+                shared.broadcast(Update::ActionFailed {
+                    message: format!("{what}: {detail}"),
+                });
+            }
+        });
+    }
+
     fn unlink_environment(&self, linked_environment_id: String) {
         let shared = self.shared.clone();
         let client = self.local_client();
@@ -1862,6 +1962,10 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::RevokeOtherDevices
         | Command::LinkEnvironment { .. }
         | Command::UnlinkEnvironment { .. }
+        | Command::DiscoverMachines
+        | Command::RequestAccess { .. }
+        | Command::AnswerAccessRequest { .. }
+        | Command::SetAccessRequestsEnabled(_)
         | Command::OpenLinkedThread { .. }
         | Command::RetryLinkedThread { .. }
         | Command::LoadEarlierLinked { .. } => return,
@@ -2035,6 +2139,10 @@ impl Backend for ClientBackend {
             Command::UnlinkEnvironment {
                 linked_environment_id,
             } => self.unlink_environment(linked_environment_id),
+            Command::DiscoverMachines => self.discover_machines(),
+            command @ (Command::RequestAccess { .. }
+            | Command::AnswerAccessRequest { .. }
+            | Command::SetAccessRequestsEnabled(_)) => self.access_request_command(command),
             Command::ReconnectEnvironment { environment_id } => {
                 if let Some(client) = self.shared.registry.get(environment_id.as_str()) {
                     client.wake();

@@ -13,6 +13,7 @@ pub mod checkpoints;
 pub mod composer_menu;
 mod composer_state;
 pub mod diff;
+pub mod discovery;
 pub mod draft;
 pub mod files;
 pub mod git_actions;
@@ -55,6 +56,9 @@ pub use attachments::{ComposerAttachment, ComposerAttachments, ComposerTarget, P
 pub use catalog::Catalog;
 pub use checkpoints::{PendingRevert, RevertPoint, ThreadCheckpoints};
 pub use composer_state::{ComposerMenu, MenuAccept, PATH_SEARCH_LIMIT};
+pub use discovery::{
+    AccessRequests, AvailableMachine, IncomingAccessRequest, MachineStatus, OutgoingAccessRequest,
+};
 pub use draft::{
     BranchChoice, BranchPicker, BranchSearch, DraftTarget, GitRef, LaunchTarget, MachineChoice,
     NewThreadChoice, NewThreadDraft, REFS_PAGE_SIZE, RefList, WorkspaceMode, WorkspaceOption,
@@ -205,6 +209,10 @@ pub enum Update {
     BuildCacheSize(u64),
     /// The answer to a [`Command::CreatePairingLink`].
     PairingLinkCreated(Result<CreatedPairing, String>),
+    /// The machines a [`Command::DiscoverMachines`] found.
+    MachinesDiscovered(Vec<AvailableMachine>),
+    /// This computer's server's access requests changed.
+    AccessRequestsChanged(AccessRequests),
     /// The outcome of a [`Command::LinkEnvironment`]: `error` is `None` on success, and
     /// `notice` says how linking back went when it was asked for.
     LinkEnvironmentFinished {
@@ -754,6 +762,22 @@ pub enum Command {
     UnlinkEnvironment {
         linked_environment_id: String,
     },
+    /// Look for machines nearby; answered by [`Update::MachinesDiscovered`].
+    DiscoverMachines,
+    /// Ask a Kiln machine to link this computer's server to it (Kiln-only access request).
+    RequestAccess {
+        url: String,
+        environment_id: String,
+        access: LinkAccess,
+    },
+    /// Answer an access request another machine sent this one.
+    AnswerAccessRequest {
+        request_id: String,
+        approve: bool,
+        access: LinkAccess,
+    },
+    /// "Allow access requests" on this computer's server.
+    SetAccessRequestsEnabled(bool),
 }
 
 /// One edit of a project's settings.
@@ -906,6 +930,11 @@ pub struct AppState {
     network: Option<NetworkAccess>,
     /// The local server's `linkedEnvironmentsEnabled`; `None` until it reports.
     linked_environments_enabled: Option<bool>,
+    /// Machines found nearby (Kiln-only discovery), and whether a search is running.
+    available_machines: Vec<AvailableMachine>,
+    discovering: bool,
+    /// This computer's server's access requests (Kiln-only).
+    access_requests: AccessRequests,
     /// The local server's usage-limit settings; `None` until it reports.
     limit_recovery_settings: Option<LimitRecoverySettings>,
     /// The local server's `sharedBuildFolderEnabled`; `None` until it reports.
@@ -1225,6 +1254,11 @@ impl AppState {
             Update::SharedBuildFolderSetting(on) => self.shared_build_folder = Some(on),
             Update::BuildCacheSize(bytes) => self.build_cache_bytes = Some(bytes),
             Update::PairingLinkCreated(result) => self.created_pairing = Some(result),
+            Update::MachinesDiscovered(machines) => {
+                self.available_machines = machines;
+                self.discovering = false;
+            }
+            Update::AccessRequestsChanged(requests) => self.access_requests = requests,
             Update::LinkEnvironmentFinished { error, notice } => {
                 out.link_environment = Some(error.map_or(Ok(notice), Err));
             }
@@ -1356,6 +1390,80 @@ impl AppState {
             access,
             link_back,
         })
+    }
+
+    // ---- discovery and access requests (Kiln-only) -----------------------------------
+
+    /// Starts a search for machines nearby.
+    pub fn discover_machines(&mut self) -> Command {
+        self.discovering = true;
+        Command::DiscoverMachines
+    }
+
+    pub fn discovering(&self) -> bool {
+        self.discovering
+    }
+
+    pub fn available_machines(&self) -> &[AvailableMachine] {
+        &self.available_machines
+    }
+
+    /// Whether this computer is linked to the machine, or the app has it saved.
+    pub fn machine_status(&self, machine: &AvailableMachine) -> MachineStatus {
+        if self
+            .linked_environments
+            .iter()
+            .any(|l| l.environment_id == machine.environment_id)
+        {
+            MachineStatus::Linked
+        } else if self
+            .environments
+            .iter()
+            .any(|e| e.id.as_str() == machine.environment_id)
+        {
+            MachineStatus::Saved
+        } else {
+            MachineStatus::New
+        }
+    }
+
+    pub fn access_requests(&self) -> &AccessRequests {
+        &self.access_requests
+    }
+
+    /// Asks a found Kiln machine to link this one at `access`.
+    pub fn request_access(&self, machine: &AvailableMachine, access: LinkAccess) -> Command {
+        Command::RequestAccess {
+            url: machine.url.clone(),
+            environment_id: machine.environment_id.clone(),
+            access,
+        }
+    }
+
+    /// Answers a waiting request: gone from the prompt at once, the server's update follows.
+    pub fn answer_access_request(
+        &mut self,
+        request_id: &str,
+        approve: bool,
+        access: LinkAccess,
+    ) -> Option<Command> {
+        let before = self.access_requests.incoming.len();
+        self.access_requests
+            .incoming
+            .retain(|r| r.request_id != request_id);
+        (self.access_requests.incoming.len() < before).then(|| Command::AnswerAccessRequest {
+            request_id: request_id.to_owned(),
+            approve,
+            access,
+        })
+    }
+
+    pub fn set_access_requests_enabled(&mut self, on: bool) -> Command {
+        self.access_requests.enabled = on;
+        if !on {
+            self.access_requests.incoming.clear();
+        }
+        Command::SetAccessRequestsEnabled(on)
     }
 
     /// Forgets a link: gone from the list at once, and the command ends it on the server.

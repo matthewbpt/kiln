@@ -5240,3 +5240,139 @@ fn linking_both_ways_asks_the_other_machine_to_link_back_and_shows_how_it_went(
         assert!(window.try_find("settings-link-notice").is_some());
     });
 }
+
+#[gpui_kit::test]
+fn found_machines_are_listed_in_the_link_form_and_a_kiln_one_takes_an_access_request(
+    cx: &mut TestAppContext,
+) {
+    use kiln_app::model::{AvailableMachine, LinkAccess};
+    let (window, _workspace, commands, _, pushed) = open_sized(cx, size(px(1200.), px(1600.)));
+    let step = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+        cx.update_window(window.into(), |_, window, cx| f(window, cx))
+            .unwrap();
+    };
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        window.click("open-settings", cx);
+        window.render_frame(cx);
+        window.click("settings-nav-connections", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("link-available").is_some());
+        window.click("link-discover", cx);
+        window.render_frame(cx);
+    });
+    let tx = pushed.borrow().clone().unwrap();
+    let machine = |id: &str, kiln: bool| AvailableMachine {
+        url: format!("http://100.64.0.5:{}", if kiln { 3774 } else { 3773 }),
+        environment_id: id.into(),
+        label: id.into(),
+        kiln,
+        accepts_access_requests: kiln,
+        found: "Tailscale · linux-box".into(),
+    };
+    tx.try_send(Update::MachinesDiscovered(vec![
+        machine("env-kiln", true),
+        machine("env-t3", false),
+    ]))
+    .unwrap();
+    cx.run_until_parked();
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("link-available-env-kiln").is_some());
+        assert!(window.try_find("link-available-env-t3").is_some());
+        // T3 takes no requests: link it with a code.
+        assert!(window.try_find("link-request-env-t3").is_none());
+        window.click("link-access-auto", cx);
+        window.render_frame(cx);
+        window.click("link-request-env-kiln", cx);
+        window.render_frame(cx);
+    });
+    let sent: Vec<_> = commands
+        .borrow()
+        .iter()
+        .filter(|c| matches!(c, Command::DiscoverMachines | Command::RequestAccess { .. }))
+        .cloned()
+        .collect();
+    assert_eq!(
+        sent,
+        vec![
+            Command::DiscoverMachines,
+            Command::RequestAccess {
+                url: "http://100.64.0.5:3774".into(),
+                environment_id: "env-kiln".into(),
+                access: LinkAccess::Auto,
+            },
+        ]
+    );
+}
+
+#[gpui_kit::test]
+fn an_access_request_prompts_and_is_approved_at_the_access_chosen_here(cx: &mut TestAppContext) {
+    use kiln_app::model::{AccessRequests, IncomingAccessRequest, LinkAccess};
+    let (window, _workspace, commands, _, pushed) = open_sized(cx, size(px(1200.), px(1000.)));
+    let step = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+        cx.update_window(window.into(), |_, window, cx| f(window, cx))
+            .unwrap();
+    };
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("access-request-prompt").is_none());
+    });
+    let tx = pushed.borrow().clone().unwrap();
+    tx.try_send(Update::AccessRequestsChanged(AccessRequests {
+        enabled: true,
+        incoming: vec![IncomingAccessRequest {
+            request_id: "r1".into(),
+            environment_id: "env-mac".into(),
+            label: "MacBook".into(),
+            requested_access: LinkAccess::FullAccess,
+            source_address: "100.64.0.1".into(),
+            tailscale_node: Some("macbook".into()),
+        }],
+        outgoing: vec![],
+    }))
+    .unwrap();
+    cx.run_until_parked();
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("access-request-prompt").is_some());
+        window.click("access-request-access-read-only", cx);
+        window.render_frame(cx);
+        window.click("access-request-approve", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("access-request-prompt").is_none(),
+            "answered"
+        );
+        // Settings → Sharing & access turns requests off.
+        window.click("open-settings", cx);
+        window.render_frame(cx);
+        window.click("settings-nav-access", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("settings-access-requests").is_some());
+        window.click("allow-access-requests", cx);
+        window.render_frame(cx);
+    });
+    let sent: Vec<_> = commands
+        .borrow()
+        .iter()
+        .filter(|c| {
+            matches!(
+                c,
+                Command::AnswerAccessRequest { .. } | Command::SetAccessRequestsEnabled(_)
+            )
+        })
+        .cloned()
+        .collect();
+    assert_eq!(
+        sent,
+        vec![
+            Command::AnswerAccessRequest {
+                request_id: "r1".into(),
+                approve: true,
+                access: LinkAccess::ReadOnly,
+            },
+            Command::SetAccessRequestsEnabled(false),
+        ]
+    );
+}

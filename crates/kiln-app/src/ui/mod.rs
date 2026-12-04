@@ -4,6 +4,7 @@
 
 mod archived;
 mod attachments;
+mod available;
 mod backdrop;
 mod branch_picker;
 mod composer;
@@ -178,6 +179,8 @@ pub struct Workspace {
     link_card_form: Option<link_card::LinkCardForm>,
     /// How linking back went, shown under Settings' links until Settings closes.
     settings_link_notice: Option<String>,
+    /// The access picked on each access-request prompt, until answered.
+    access_prompt_choice: HashMap<String, crate::model::LinkAccess>,
     terminal_height: Pixels,
     terminal_command: Option<(String, Vec<String>)>,
     palette: Option<palette::PaletteState>,
@@ -364,6 +367,7 @@ impl Workspace {
             secret_inputs: HashMap::new(),
             link_card_form: None,
             settings_link_notice: None,
+            access_prompt_choice: HashMap::new(),
             terminal_height: terminal_dock::default_height(),
             terminal_command: None,
             palette: None,
@@ -1080,5 +1084,6 @@ impl Render for Workspace {
             .when(!self.state.toasts().is_empty(), |d| {
                 d.child(self.render_toasts(cx))
             })
+            .children(self.render_access_request_prompt(cx))
     }
 }

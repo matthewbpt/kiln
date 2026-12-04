@@ -251,6 +251,18 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The link form's address input, for a picked machine's address.
+    pub(super) fn settings_link_target(&self) -> Option<Entity<InputState>> {
+        self.settings_link.as_ref().map(|form| form.target.clone())
+    }
+
+    /// The access the link form is set to: what an access request asks for.
+    pub(super) fn settings_link_access(&self) -> LinkAccess {
+        self.settings_link
+            .as_ref()
+            .map_or_else(LinkAccess::default, |form| form.access)
+    }
+
     /// The backend's answer to [`Command::LinkEnvironment`].
     pub(super) fn finish_link_environment(&mut self, result: Result<Option<String>, String>) {
         let Some(form) = &mut self.settings_link else {
@@ -871,6 +883,10 @@ impl Workspace {
                         .child("."),
                 )
         });
+        let available = self
+            .settings_link
+            .is_some()
+            .then(|| self.render_available(super::available::PickInto::LinkForm, cx));
         let link_form = self.settings_link.as_ref().map(|form| {
             let link_back = form.link_back;
             let back_toggle = Button::new("settings-link-back")
@@ -978,6 +994,7 @@ impl Workspace {
                 )
                 .child(access_row)
                 .child(link_back_row)
+                .children(available)
                 .when_some(form.error.clone(), |d, error| {
                     d.child(
                         div()
@@ -1070,9 +1087,23 @@ impl Workspace {
     /// Sharing & access: this computer's server on the network, pairing and paired devices.
     fn settings_access(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let tokens = *cx.tokens();
-        self.render_network_section(cx).unwrap_or_else(|| {
+        let network = self.render_network_section(cx).unwrap_or_else(|| {
             hint("Waiting for this computer's server…", &tokens).into_any_element()
-        })
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap_6()
+            .child(network)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(heading("Access requests", &tokens))
+                    .child(self.render_access_requests_section(cx)),
+            )
+            .into_any_element()
     }
 
     /// Labs: T3's Beta switches that Kiln has the feature for.
