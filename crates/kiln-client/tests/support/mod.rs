@@ -30,8 +30,21 @@ impl TestServer {
     }
 
     pub async fn start_with(extend: impl FnOnce(&mut Registry)) -> Self {
+        Self::start_tweaked(|_| {}, extend).await
+    }
+
+    /// With `tweak` applied to the server's options first.
+    pub async fn start_tweaked(
+        tweak: impl FnOnce(&mut ServerOptions),
+        extend: impl FnOnce(&mut Registry),
+    ) -> Self {
         let home = tempfile::tempdir().unwrap();
-        let server = serve(home.path(), 0, extend).await;
+        let mut options = options(home.path(), 0);
+        tweak(&mut options);
+        let app = App::open(options).unwrap();
+        let mut registry = app.default_registry();
+        extend(&mut registry);
+        let server = app.serve(registry).await.unwrap();
         let addr = server.local_addr();
         TestServer {
             home,
