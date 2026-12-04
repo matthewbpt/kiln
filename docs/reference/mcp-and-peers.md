@@ -813,7 +813,9 @@ Threads started by a link may not use the receiving environment's own links
 `delegate_task` with `target.environmentId` (`RemoteDelegation.ts:269-466`):
 
 1. **Requires an active parent run**, as for a local task. `isolation:"worktree"` is refused,
-   because the commit may not exist there (`294-303`).
+   because the commit may not exist there (`294-303`): the forwarded `t3_thread_launch` below
+   carries no `workspaceStrategy`, so the thread there runs in the project's checkout. (Kiln
+   lifts this for Kiln peers only: §3.11 *Remote worktree tasks*.)
 2. **Picks provider, model and options.** They inherit when the provider is the same. Agent-mode
    picks are stripped unless both the parent and the link are full-access. Runtime and
    interaction modes are sent only if explicitly requested.
@@ -924,7 +926,7 @@ peer-link session.
   from A carry the `T3-Sender-Thread` name.
 - `@`-mentions can reference threads on linked machines.
 
-### 3.11 Kiln-only extensions (LINK1): linking both ways, discovery, access requests
+### 3.11 Kiln-only extensions (LINK1, LINK2): linking both ways, discovery, access requests, remote worktree tasks
 
 **None of this is T3 wire.** Every route and RPC here is new and namespaced `kiln`; a real T3 peer
 answers 404 / unknown method and Kiln degrades to T3's one-way behaviour. Nothing T3 sends or
@@ -1006,6 +1008,45 @@ adds a server-to-server path for the common case where the client only knows one
   source address and Tailscale node name, access picker starting at the requested access, Approve
   / Deny), and Settings → Sharing & access → *Allow access requests* with the same list.
   *Request access* appears on found Kiln machines that accept requests, at the link form's access.
+
+#### Remote worktree tasks (LINK2)
+
+T3 refuses `delegate_task {isolation:"worktree", target:{environmentId}}`
+(`RemoteDelegation.ts:294-303`, quoted in §3.7). Its workaround, `t3_thread_launch` with
+`environmentId` and a worktree `workspaceStrategy`, starts a top-level thread there that is not a
+task here: no `delegated_task.remote.request`, so no follower, no subagent card and no wake.
+Kiln runs the task in a worktree of its own when the other machine is a Kiln:
+
+- **Capability.** A Kiln's descriptor advertises `capabilities.kilnRemoteWorktreeTasks: true`
+  (dropped with `ServerOptions::kiln_peer_extensions = false`, the tests' T3 stand-in). The parent
+  reads it from the peer's descriptor (`PeerLinks::resolve`) before launching.
+- **Wire.** The forwarded `t3_thread_launch` is T3's (§3.7 step 4) plus the Kiln-only field
+  `kilnIsolation: "worktree"`. Kiln's validator accepts that one extra argument on
+  `t3_thread_launch` without listing it in `tools/list`; any other value is `-32602`. A real T3's
+  strict argument validation would refuse it as an unknown argument, which is why it is only sent
+  to a peer with the flag.
+- **There.** Without a `workspaceStrategy`, `kilnIsolation:"worktree"` becomes
+  `{type:"worktree", baseRef:"<primary remote>/<its default branch>", startFromOrigin:true}`
+  (default branch: `refs/remotes/<remote>/HEAD`, else `main`/`master` there), so the worktree
+  branches from a freshly fetched default branch on a new `kiln/…` branch, as `t3_thread_launch`
+  would by hand. A project with no remote branches from its checkout's `HEAD`. Everything a local
+  worktree thread gets follows: the worktree under that machine's `<home>/worktrees`, setup
+  scripts, and the shared build folder (DISK1). The parent's local commits are **not** there: the
+  task starts from the remote's origin, so push first if the task needs them. A caller-chosen base
+  is not offered (deferred).
+- **Here.** Nothing else changes: the task is recorded with `remoteChild`, followed, listed by
+  `task_status`, shown as a subagent card, completes and wakes the parent exactly once, and
+  `task_cancel` stops the thread there. `target.projectId` resolves as before.
+- **No flag** (T3, older Kiln): refused before anything starts, `invalid_request`: "<label> does
+  not support tasks in a worktree of their own (it is a T3 Code server or an older Kiln), so a task
+  there runs in that project's checkout. Omit isolation, or use t3_thread_launch with
+  environmentId (<id>) and a worktree workspaceStrategy (that thread is not a task: its completion
+  will not wake you)." An unreachable peer fails as the forwarded call would.
+- **Cleanup.** As for a local delegated worktree task: nothing removes the worktree when the task
+  finishes, settles or is cancelled (T3 leaves it to storage cleanup, orchestration.md §5.2;
+  Kiln has no storage-cleanup pass yet). It stays on the other machine for review or handoff.
+- **Power.** A linked agent may already launch a worktree thread there with `workspaceStrategy`;
+  `kilnIsolation` only lets the other side pick the base, so it adds no reach.
 
 #### Threat model (access requests and link-back)
 
