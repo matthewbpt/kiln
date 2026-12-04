@@ -46,6 +46,7 @@ Capturing real frames from it beats guessing.
 | `kiln-git`       | Git worktrees, checkpoints (hidden refs), diffs.                                        |
 | `kiln-providers` | Provider trait + adapters: Claude (CLI stream-json), Codex (app-server), ACP/Antigravity |
 | `kiln-mcp`       | T3 MCP server exposed to agents (orchestration tools).                                  |
+| `kiln-html`      | `html_preview` / `html_render`: T3's page theme and bootstrap, page checks, headless Chrome (installed) over CDP. |
 | `kiln-server`    | HTTP/WebSocket server, auth/pairing, RPC dispatch, effect worker, peer links. Bin `kiln-server`. |
 | `kiln-client`    | Connection runtime + client state (UI-agnostic), talks to any T3 server.                |
 | `kiln-terminal`  | PTY + libghostty VT state, UI-agnostic grid model.                                      |

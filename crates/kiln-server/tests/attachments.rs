@@ -560,3 +560,82 @@ mod claude {
         harness.stop().await;
     }
 }
+
+/// A page `html_render` published is served as T3's `HtmlRenderFrame` asks for it: inline,
+/// as UTF-8 HTML, sandboxed so its scripts run in an opaque origin. Asked without `inline`,
+/// it downloads.
+#[tokio::test]
+async fn a_published_html_page_is_served_sandboxed_inline() {
+    let harness = Harness::start().await;
+    let mut rpc = harness.rpc().await;
+    let store = kiln_server::attachments::AttachmentStore::new(
+        harness.home.path().join("attachments"),
+        Vec::new(),
+    );
+    let page = "<!doctype html><p>Revenue · Q3</p>";
+    let id = store
+        .save_thread_file("Thread ABC/1", "html", page.as_bytes())
+        .unwrap();
+    assert!(
+        id.starts_with("thread-abc-1-") && id.ends_with("-html"),
+        "{id}"
+    );
+    assert!(
+        harness
+            .home
+            .path()
+            .join(format!("attachments/{id}.html"))
+            .is_file()
+    );
+
+    let asset = rpc
+        .ok(
+            "assets.createUrl",
+            json!({"resource": {"_tag": "attachment", "attachmentId": id,
+                "fileName": "Revenue.html", "mimeType": "text/html", "disposition": "inline"}}),
+        )
+        .await;
+    let relative = asset["relativeUrl"].as_str().unwrap();
+    assert!(relative.ends_with("/Revenue.html"), "{relative}");
+    assert!(asset.get("imageDimensions").is_none());
+    let fetched = harness
+        .http
+        .get(harness.url(relative))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fetched.status(), 200);
+    assert_eq!(
+        fetched.headers()["content-type"],
+        "text/html; charset=utf-8"
+    );
+    assert_eq!(
+        fetched.headers()["content-security-policy"],
+        "sandbox allow-scripts allow-forms allow-popups allow-downloads"
+    );
+    assert!(fetched.headers().get("content-disposition").is_none());
+    assert_eq!(fetched.text().await.unwrap(), page);
+
+    let download = rpc
+        .ok(
+            "assets.createUrl",
+            json!({"resource": {"_tag": "attachment", "attachmentId": id, "mimeType": "text/html"}}),
+        )
+        .await;
+    let fetched = harness
+        .http
+        .get(harness.url(download["relativeUrl"].as_str().unwrap()))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        fetched.headers()["content-disposition"]
+            .to_str()
+            .unwrap()
+            .starts_with("attachment")
+    );
+    assert_ne!(
+        fetched.headers()["content-type"],
+        "text/html; charset=utf-8"
+    );
+}

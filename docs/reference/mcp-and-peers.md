@@ -477,6 +477,48 @@ after `task_cancel`; `send_to_user` last).
   answer with RPC `secrets.answerRequest {threadId, turnItemId, answer: {type: save, secret} |
   {type: save, values} | {type: decline}}`; errors `{_tag: SecretRequestError, reason}`.
 
+### 2.2b `html_preview`, `html_render` (HTML1)
+
+T3: `apps/server/src/mcp/toolkits/html/{tools,handlers}.ts`, `apps/server/src/htmlRender/{HtmlRender,headlessChrome}.ts`,
+`packages/shared/src/htmlRender.ts`. Kiln: `crates/kiln-html` (the logic and the browser), `kiln-mcp/src/html_tools.rs`.
+
+- Both are thread-only (`hiddenFromOutsideClients`). `html_preview` is `readsAsCaller`, `html_render` is `actsAsCaller`.
+  The definitions in `definitions.json` come from T3's tool source registered with Effect 4.1.6's `McpServer` and
+  `advertisedJsonSchema` (fixture `kiln-mcp/tests/fixtures/t3_html_tools.json`), since a thread token can't be minted
+  against a real server from outside.
+- A page is exactly one of `html` (1 to 512000 chars) or `path`. Only a `full-access` caller may pass a `path`
+  (`capability_denied`: "Pass html instead of path: …"). A path must be absolute, resolve to a regular `.html`/`.htm`
+  file with one hard link, be at most 25 MiB, and start with `<!doctype html` or `<html`.
+- Prepare: viewport-height units (`vh`, `dvh`, `vb`, `vmax`, … in sheets, style attributes and scripts) are refused.
+  `height:100%` is not refused; the client caps the fitted height at 20000. T3's bootstrap goes in first (theme sheet
+  `<style id="t3-theme">` with dark, then light under `prefers-color-scheme`, then the base sheet with the 8px `html`
+  gutter, and the script that posts `ui/notifications/size-changed`, links, images and shortcuts to the framing client).
+  Then absolute local image paths become `data:` URLs (judged by bytes; 10 MiB each, 25 MiB per page). Kiln's
+  bootstrap is T3's byte for byte (`kiln-html/assets/bootstrap.js`, tested against T3's output).
+- `html_preview {path|html, width 240..1600 (728), appearance dark|light}`: headless Chrome at that width (viewport
+  800 tall, scale 1), theme fragment `#t3-theme=…` with Arial-metric fonts. Answers like T3's `registerImageTool`:
+  `structuredContent` `{width, contentHeight, capturedHeight, consoleMessages, missingImages?, screenshot{mimeType,
+  width, height}}`, the same JSON as text, then an `image` block. A failure is `isError` with `structuredContent.error
+  {_tag, operation: "preview", failureCount, message}` and the message as text. Missing images are reported, not refused.
+- `html_render {path|html, title 1..200, height}`: missing images are refused (`invalid_request`). The page is stored as
+  attachment `<thread segment>-<uuid>-html` (`attachments/<id>.html`) and measured at 320, 375, 430, 520, 640, 728, 860,
+  1000 and 1144 (6 s; with no browser it is published without `heights`). The result is `{htmlRender: {attachmentId,
+  title (trimmed, "HTML" when empty), height (clamped 80..2000, not refused), heights?}, message}`. Persistence is the
+  `dynamic_tool` item's output: clients read `htmlRender` with `compactDynamicToolOutput` whatever the provider kept
+  (Claude: the JSON text; Codex: the result object). T3's `recordHtmlRender` fallback for providers that drop the
+  result (Antigravity) is not ported.
+- Serving: `assets.createUrl {attachment, mimeType: "text/html", disposition: "inline"}` serves `text/html;
+  charset=utf-8` with `Content-Security-Policy: sandbox allow-scripts allow-forms allow-popups allow-downloads`. Without
+  `inline` it downloads.
+- Browser: T3 downloads Chrome for Testing's headless shell and routes it through a SOCKS proxy that blocks private
+  addresses. Kiln uses an installed Chrome/Chromium/Edge/Brave (`KILN_CHROME`, `/Applications`, `~/Applications`, `PATH`,
+  including `chrome-headless-shell`), looked up per call, over `--remote-debugging-pipe`. The page is served from memory
+  at `http://t3-page.localhost/page.html` via `Fetch`. There is no proxy yet. `--no-sandbox` is used only as root or with
+  `KILN_CHROME_NO_SANDBOX=1`.
+- Kiln's GPUI client can't run HTML. The card fetches the page and draws it with local headless Chrome at 728 px,
+  scale 2, in the app's appearance. "Open in browser" opens the signed, sandboxed asset URL. The card isn't
+  interactive: no hover, links or live resize.
+
 ### 2.3 Project toolkit (`apps/server/src/mcp/toolkits/project/tools.ts`, handlers `project/handlers.ts:226-671`)
 
 | Tool                | Access | Input | Output |

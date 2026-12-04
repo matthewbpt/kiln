@@ -4880,3 +4880,93 @@ fn the_labs_switch_turns_linked_environments_on_for_this_computers_server(cx: &m
         assert!(window.try_find("labs-linked-environments").is_some());
     });
 }
+
+/// A page `html_render` showed is a card: it asks once for a picture of the page (drawn with
+/// headless Chrome by the backend), shows it as an image when it comes, and opens the live page
+/// in the browser from its button.
+#[gpui_kit::test]
+fn an_html_render_item_shows_as_an_image_card(cx: &mut TestAppContext) {
+    use kiln_app::model::{ItemId, ItemKind, TranscriptItem};
+    let (window, _workspace, commands, _, pushed) = open_with_hooks(cx);
+    let tx = pushed.borrow().clone().unwrap();
+    tx.try_send(Update::TranscriptLoaded {
+        thread_id: ThreadId::new("t-sidebar"),
+        items: vec![TranscriptItem {
+            turn: Default::default(),
+            id: ItemId::new("render-1"),
+            created_at: Utc::now(),
+            kind: ItemKind::HtmlRender(kiln_html::HtmlRenderReference {
+                attachment_id: "t-sidebar-0457b914-3208-48de-86a6-71531af65cd9-html".into(),
+                title: "Revenue".into(),
+                height: 240,
+                heights: None,
+            }),
+        }],
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("html-render-render-1").is_some());
+        assert!(
+            window.try_find("html-render-image-render-1").is_none(),
+            "not drawn yet"
+        );
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let loads: Vec<_> = commands
+        .borrow()
+        .iter()
+        .filter_map(|c| match c {
+            Command::LoadHtmlRender {
+                thread_id,
+                attachment_id,
+                title,
+                appearance,
+            } => Some((
+                thread_id.clone(),
+                attachment_id.clone(),
+                title.clone(),
+                *appearance,
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(loads.len(), 1, "asked once: {loads:?}");
+    let (thread_id, attachment_id, title, appearance) = loads[0].clone();
+    assert_eq!(
+        (thread_id.as_str(), title.as_str()),
+        ("t-sidebar", "Revenue")
+    );
+
+    // A 4×2 PNG: the card keeps its 2:1 shape.
+    const PNG: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, b'I', b'H', b'D', b'R', 0,
+        0, 0, 4, 0, 0, 0, 2, 8, 2, 0, 0, 0,
+    ];
+    tx.try_send(Update::AttachmentLoaded {
+        attachment_id: kiln_app::model::html_render_key(&attachment_id, appearance),
+        result: Ok(std::sync::Arc::from(PNG)),
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let image = window
+            .try_find("html-render-image-render-1")
+            .expect("the picture is shown");
+        let bounds = image.bounds();
+        assert!(
+            (bounds.size.width / bounds.size.height - 2.0).abs() < 0.05,
+            "{bounds:?}"
+        );
+        window.click("html-open-render-1", cx);
+    })
+    .unwrap();
+    assert!(commands.borrow().iter().any(|c| matches!(
+        c,
+        Command::OpenHtmlRender { attachment_id: id, title, .. }
+            if id == &attachment_id && title == "Revenue"
+    )));
+}

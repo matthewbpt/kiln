@@ -204,6 +204,7 @@ fn kinds(items: &[TranscriptItem]) -> Vec<&'static str> {
             ItemKind::ProposedPlan { .. } => "proposed plan",
             ItemKind::Task(_) => "task",
             ItemKind::Interrupted => "interrupted",
+            ItemKind::HtmlRender(_) => "html render",
         })
         .collect()
 }
@@ -397,6 +398,64 @@ fn a_send_to_user_call_reads_as_the_agents_own_message() {
         "input": {"message": "hi"},
     })));
     assert!(matches!(other[0].kind, ItemKind::ToolCall { .. }));
+}
+
+/// A completed `html_render` call is a page card, read from the item's output however it came:
+/// as T3's own tests shape it (`session-logic.test.ts`: `{structuredContent: {htmlRender}}`), as
+/// a T3 server projects it (the compact `{htmlRender}`), and as Kiln stores what Claude returned
+/// (the result's JSON text).
+#[test]
+fn an_html_render_call_is_a_page_card() {
+    let html_render =
+        json!({"attachmentId": "render-thread-chart.html", "title": "Chart", "height": 420});
+    let text = json!({"htmlRender": html_render, "message": "Shown."}).to_string();
+    let outputs = [
+        json!({"structuredContent": {"htmlRender": html_render}, "content": []}),
+        json!({"htmlRender": html_render}),
+        json!(text),
+        json!({"content": [{"type": "text", "text": text}], "structuredContent": {"htmlRender": html_render}}),
+    ];
+    for output in outputs {
+        let items = transcript(&projection_with_row(json!({
+            "type": "dynamic_tool", "status": "completed", "toolName": "mcp__t3-code__html_render",
+            "input": {"title": "Chart", "height": 420}, "output": output,
+        })));
+        let [
+            TranscriptItem {
+                kind: ItemKind::HtmlRender(reference),
+                ..
+            },
+        ] = &items[..]
+        else {
+            panic!("{output}: {items:?}")
+        };
+        assert_eq!(
+            reference,
+            &kiln_html::HtmlRenderReference {
+                attachment_id: "render-thread-chart.html".into(),
+                title: "Chart".into(),
+                height: 420,
+                heights: None,
+            }
+        );
+    }
+    // Still running, or failed: a tool row as any other.
+    for (status, output) in [
+        ("running", json!(null)),
+        (
+            "completed",
+            json!({"structuredContent": {"htmlRender": html_render}, "isError": true}),
+        ),
+    ] {
+        let items = transcript(&projection_with_row(json!({
+            "type": "dynamic_tool", "status": status, "toolName": "mcp__t3-code__html_render",
+            "input": {"title": "Chart", "height": 420}, "output": output,
+        })));
+        assert!(
+            matches!(items[0].kind, ItemKind::ToolCall { .. }),
+            "{status}"
+        );
+    }
 }
 
 #[test]

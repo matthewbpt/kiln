@@ -57,6 +57,7 @@ struct Inner {
     tokens: McpTokens,
     clients: Option<Arc<dyn ClientAuthenticator>>,
     forwarder: Option<Arc<dyn PeerForwarder>>,
+    html: Option<Arc<kiln_html::HtmlRender>>,
     sessions: Mutex<Sessions>,
     version: String,
 }
@@ -107,6 +108,7 @@ impl McpServer {
                 tokens,
                 clients: None,
                 forwarder: None,
+                html: None,
                 sessions: Mutex::new(Sessions::default()),
                 version: env!("CARGO_PKG_VERSION").into(),
             }),
@@ -126,6 +128,14 @@ impl McpServer {
         Arc::get_mut(&mut self.inner)
             .expect("configure the server before cloning it")
             .forwarder = Some(forwarder);
+        self
+    }
+
+    /// Serves `html_preview` and `html_render` (without it they fail as unsupported).
+    pub fn with_html(mut self, html: Arc<kiln_html::HtmlRender>) -> Self {
+        Arc::get_mut(&mut self.inner)
+            .expect("configure the server before cloning it")
+            .html = Some(html);
         self
     }
 
@@ -520,9 +530,20 @@ impl Inner {
         };
         let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
         match tool
-            .call(&*self.api, self.forwarder.as_deref(), caller, arguments)
+            .call(
+                &*self.api,
+                self.forwarder.as_deref(),
+                self.html.as_deref(),
+                caller,
+                arguments,
+            )
             .await
         {
+            // A screenshot reaches the model as an image (`registerImageTool`).
+            Ok(result) if name == "html_preview" => json!({
+                "jsonrpc": "2.0", "id": id,
+                "result": crate::html_tools::image_tool_result(result, "preview"),
+            }),
             Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": tool_result(result)}),
             Err(InvalidParams(message)) => rpc_error(id, -32602, message),
         }

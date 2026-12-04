@@ -25,6 +25,7 @@ pub mod error;
 pub mod fake;
 pub mod fence;
 pub mod forward;
+pub mod html_tools;
 pub mod input;
 mod schema_errors;
 pub mod server;

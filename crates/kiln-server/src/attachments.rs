@@ -45,6 +45,9 @@ const PENDING_SEGMENT: &str = "pending";
 const UPLOAD_ROUTE_PREFIX: &str = "/api/attachments/upload";
 const ASSET_ROUTE_PREFIX: &str = "/api/assets";
 const SIGNING_SECRET_NAME: &str = "asset-access-signing-key";
+/// How T3 serves an HTML attachment inline: scripts run, but in an opaque origin.
+const HTML_CONTENT_SECURITY_POLICY: &str =
+    "sandbox allow-scripts allow-forms allow-popups allow-downloads";
 
 pub fn is_supported_image_mime(mime_type: &str) -> bool {
     SUPPORTED_IMAGE_MIME_TYPES.contains(&mime_type.to_ascii_lowercase().as_str())
@@ -129,6 +132,29 @@ impl AttachmentStore {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// Stores a file the server made for a thread (`createAttachmentId(threadId, extension)`):
+    /// `<thread segment>-<uuid>-<extension>`, kept as `<id>.<extension>`. Returns its id.
+    pub fn save_thread_file(
+        &self,
+        thread_id: &str,
+        extension: &str,
+        bytes: &[u8],
+    ) -> Option<String> {
+        let segment = thread_segment(thread_id)?;
+        let suffix = id_suffix(Some(extension));
+        let id = format!("{segment}-{}{suffix}", uuid::Uuid::new_v4());
+        let extension = suffix.trim_start_matches('-');
+        std::fs::create_dir_all(&self.dir).ok()?;
+        let path = self.dir.join(format!("{id}.{extension}"));
+        let part = self.dir.join(format!("{id}.{extension}.part"));
+        let written = std::fs::write(&part, bytes).and_then(|()| std::fs::rename(&part, &path));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&part);
+            return None;
+        }
+        Some(id)
     }
 
     // ---- signing ---------------------------------------------------------------------
@@ -612,6 +638,8 @@ fn inline_preview_mime(path: &Path) -> Option<&'static str> {
     match extension.to_ascii_lowercase().as_str() {
         "png" | "jpg" | "jpeg" | "gif" | "webp" => mime_for_extension(&extension),
         "pdf" => Some("application/pdf"),
+        // A page `html_render` published; served sandboxed (`HTML_CONTENT_SECURITY_POLICY`).
+        "html" | "htm" => Some("text/html"),
         _ => None,
     }
 }
@@ -982,9 +1010,14 @@ async fn asset(
     };
     let mut response = Response::new(Body::from(bytes));
     let headers = response.headers_mut();
+    let served_type = if content_type == "text/html" {
+        "text/html; charset=utf-8".to_owned()
+    } else {
+        content_type.clone()
+    };
     headers.insert(
         header::CONTENT_TYPE,
-        HeaderValue::from_str(&content_type)
+        HeaderValue::from_str(&served_type)
             .unwrap_or(HeaderValue::from_static("application/octet-stream")),
     );
     headers.insert(
@@ -995,7 +1028,10 @@ async fn asset(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    if let Some(policy) = asset.content_security_policy {
+    let policy = asset
+        .content_security_policy
+        .or((content_type == "text/html").then_some(HTML_CONTENT_SECURITY_POLICY));
+    if let Some(policy) = policy {
         headers.insert(
             header::CONTENT_SECURITY_POLICY,
             HeaderValue::from_static(policy),
@@ -1017,6 +1053,12 @@ async fn asset(
         }
     }
     response
+}
+
+impl kiln_html::PageStore for AttachmentStore {
+    fn save(&self, thread_id: &str, html: &str) -> Option<String> {
+        self.save_thread_file(thread_id, "html", html.as_bytes())
+    }
 }
 
 #[cfg(test)]

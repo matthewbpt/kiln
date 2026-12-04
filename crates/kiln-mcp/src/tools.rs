@@ -15,8 +15,10 @@ use crate::api::{T3Api, ToolResult};
 use crate::caller::{CallerContext, Capability};
 use crate::delegate;
 use crate::error::McpFailure;
+use crate::html_tools::{self, HtmlPreviewInput, HtmlRenderInput};
 use crate::input::*;
 use crate::schema_errors;
+use kiln_html::HtmlRender;
 
 const DEFINITIONS: &str = include_str!("definitions.json");
 
@@ -63,6 +65,8 @@ enum ToolId {
     LinkIssue,
     UnlinkIssue,
     ListThreadIssues,
+    HtmlRender,
+    HtmlPreview,
 }
 
 /// How each tool is guarded: `(name, id, access, visibility, capability)`. The order is the
@@ -355,6 +359,21 @@ const TABLE: &[(&str, ToolId, Access, Visibility, Option<Capability>)] = &[
         Visibility::ThreadsOnly,
         None,
     ),
+    // Only the caller's thread changes, so read-only sandboxes and plan mode may show a page.
+    (
+        "html_render",
+        ToolId::HtmlRender,
+        Access::ActsAsCaller,
+        Visibility::ThreadsOnly,
+        None,
+    ),
+    (
+        "html_preview",
+        ToolId::HtmlPreview,
+        Access::ReadsAsCaller,
+        Visibility::ThreadsOnly,
+        None,
+    ),
 ];
 
 pub struct Tool {
@@ -440,6 +459,7 @@ impl Tool {
         &self,
         api: &dyn T3Api,
         forwarder: Option<&dyn PeerForwarder>,
+        html: Option<&HtmlRender>,
         caller: &CallerContext,
         arguments: Value,
     ) -> Result<ToolResult, InvalidParams> {
@@ -528,7 +548,7 @@ impl Tool {
         if let Err(denied) = access::check(caller, self.access, self.capability) {
             return Ok(Err(denied));
         }
-        self.dispatch(api, forwarder, caller, Value::Object(arguments))
+        self.dispatch(api, forwarder, html, caller, Value::Object(arguments))
             .await
             .map_err(invalid)
     }
@@ -537,6 +557,7 @@ impl Tool {
         &self,
         api: &dyn T3Api,
         forwarder: Option<&dyn PeerForwarder>,
+        html: Option<&HtmlRender>,
         caller: &CallerContext,
         arguments: Value,
     ) -> Result<ToolResult, String> {
@@ -644,6 +665,14 @@ impl Tool {
                     "sentMessage": input.message,
                     "message": "Shown to the user. Don't repeat it.",
                 }))
+            }
+            ToolId::HtmlPreview => {
+                let input: HtmlPreviewInput = parse(arguments)?;
+                html_tools::preview(html, caller, input).await
+            }
+            ToolId::HtmlRender => {
+                let input: HtmlRenderInput = parse(arguments)?;
+                html_tools::render(html, caller, input).await
             }
             ToolId::CreateThreads => {
                 let wire: CreateThreadsWire = parse(arguments)?;
@@ -894,6 +923,8 @@ mod tests {
                 "unlink_issue",
                 "list_thread_issues",
                 "send_to_user",
+                "html_render",
+                "html_preview",
             ]
         );
         for tool in &registry.tools {

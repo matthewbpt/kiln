@@ -261,6 +261,36 @@ impl EnvironmentClient {
         .await
     }
 
+    /// The page `html_render` published (an `-html` attachment), as T3's `HtmlRenderFrame` asks
+    /// for it: inline, `text/html`, named for its title.
+    pub async fn fetch_html_render(
+        &self,
+        attachment_id: &str,
+        file_name: &str,
+    ) -> Result<Vec<u8>, AttachmentError> {
+        self.fetch_asset(html_render_resource(attachment_id, file_name), None)
+            .await
+    }
+
+    /// A signed URL that serves that page (sandboxed), for a browser to open.
+    pub async fn html_render_url(
+        &self,
+        attachment_id: &str,
+        file_name: &str,
+    ) -> Result<String, AttachmentError> {
+        let asset: Value = self
+            .call(
+                "assets.createUrl",
+                json!({"resource": html_render_resource(attachment_id, file_name)}),
+            )
+            .await
+            .map_err(asset_error)?;
+        Ok(join(
+            &self.record().base_url,
+            asset["relativeUrl"].as_str().unwrap_or_default(),
+        ))
+    }
+
     async fn fetch_asset(
         &self,
         resource: Value,
@@ -294,6 +324,11 @@ impl EnvironmentClient {
             .map(|b| b.to_vec())
             .map_err(|e| AttachmentError::Http(e.to_string()))
     }
+}
+
+fn html_render_resource(attachment_id: &str, file_name: &str) -> Value {
+    json!({"_tag": "attachment", "attachmentId": attachment_id, "fileName": file_name,
+        "mimeType": "text/html", "disposition": "inline"})
 }
 
 /// An `assets.createUrl` refusal, in the words T3 gives each error (the `message` of the

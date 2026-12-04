@@ -498,6 +498,9 @@ impl Workspace {
         if let Some(message) = outcome.action_error {
             self.notice = Some(message);
         }
+        if let Some(url) = outcome.open_url {
+            cx.open_url(&url);
+        }
         if let Some((action, result)) = outcome.scheduled_action {
             self.finish_scheduled_action(action, result);
         }

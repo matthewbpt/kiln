@@ -897,6 +897,16 @@ fn transcript_item(
                 },
             )
         }
+        // A page the agent showed (`htmlRenderFromToolItem`), once the call completed.
+        B::DynamicTool(t)
+            if item.status == wire::ItemStatus::Completed
+                && let Some(reference) = kiln_html::reference::from_tool_output(
+                    t.tool_name.as_deref(),
+                    t.output.as_ref(),
+                ) =>
+        {
+            (item.id.as_str(), ItemKind::HtmlRender(reference))
+        }
         B::DynamicTool(t) => {
             let name = t.tool_name.as_deref().unwrap_or("Tool");
             let summary = compact_json(&t.input, 120);
@@ -1688,7 +1698,9 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
         | Command::LoadEarlierLinked { .. }
         | Command::LoadDiff { .. }
         | Command::AnswerSecret { .. }
-        | Command::LoadMarkdownImage { .. } => None,
+        | Command::LoadMarkdownImage { .. }
+        | Command::LoadHtmlRender { .. }
+        | Command::OpenHtmlRender { .. } => None,
     }
 }
 

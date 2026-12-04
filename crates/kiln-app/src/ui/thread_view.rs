@@ -752,6 +752,123 @@ impl Workspace {
             .into_any_element()
     }
 
+    /// A page the agent showed (`html_render`): its title, a picture of it drawn by headless
+    /// Chrome at the reply column's width, and the live page in the browser. GPUI cannot run the
+    /// page, so it is not interactive here.
+    fn render_html_card(
+        &mut self,
+        item: &TranscriptItem,
+        reference: &kiln_html::HtmlRenderReference,
+        tokens: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let appearance = match tokens.appearance {
+            crate::theme::Appearance::Dark => kiln_html::Appearance::Dark,
+            crate::theme::Appearance::Light => kiln_html::Appearance::Light,
+        };
+        let thread = self.list_thread.clone();
+        if let Some(thread) = &thread
+            && let Some(load) = self
+                .state
+                .request_html_render(thread, reference, appearance)
+        {
+            self.backend.execute(load);
+        }
+        let key = crate::model::html_render_key(&reference.attachment_id, appearance);
+        let preview = self
+            .state
+            .html_render_preview(&reference.attachment_id, appearance)
+            .cloned();
+        let column = kiln_html::reference::HTML_RENDER_COLUMN_WIDTH as f32;
+        let body = match preview {
+            Some(crate::model::Preview::Ready(bytes)) => {
+                let (width, height) = png_size(&bytes).unwrap_or((2, 1));
+                let image = self.image_for(&key, "image/png", &bytes);
+                div()
+                    .id(SharedString::from(format!(
+                        "html-render-image-{}",
+                        item.id.as_str()
+                    )))
+                    .test_support()
+                    .w_full()
+                    .max_w(px(column))
+                    .aspect_ratio(width as f32 / height.max(1) as f32)
+                    .child(
+                        img(ImageSource::Image(image))
+                            .size_full()
+                            .object_fit(ObjectFit::Contain),
+                    )
+                    .into_any_element()
+            }
+            other => {
+                let text = match other {
+                    Some(crate::model::Preview::Failed(error)) => error,
+                    _ => "Drawing the page…".to_owned(),
+                };
+                div()
+                    .w_full()
+                    .max_w(px(column))
+                    .h(px(reference.height.min(400) as f32))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .px_4()
+                    .text_xs()
+                    .text_color(tokens.muted_foreground)
+                    .child(text)
+                    .into_any_element()
+            }
+        };
+        let open = {
+            let attachment_id = reference.attachment_id.clone();
+            let title = reference.title.clone();
+            Button::new(SharedString::from(format!(
+                "html-open-{}",
+                item.id.as_str()
+            )))
+            .ghost()
+            .xsmall()
+            .label("Open in browser")
+            .on_click(cx.listener(move |this, _, _, _| {
+                if let Some(thread_id) = thread.clone() {
+                    this.backend.execute(crate::model::Command::OpenHtmlRender {
+                        thread_id,
+                        attachment_id: attachment_id.clone(),
+                        title: title.clone(),
+                    });
+                }
+            }))
+        };
+        div()
+            .id(SharedString::from(format!(
+                "html-render-{}",
+                item.id.as_str()
+            )))
+            .test_support()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(tokens.muted_foreground)
+                    .child(Icon::new(IconName::Globe).small())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(reference.title.clone()),
+                    )
+                    .child(open),
+            )
+            .child(body)
+            .into_any_element()
+    }
+
     fn render_item_body(
         &mut self,
         item: &TranscriptItem,
@@ -1108,6 +1225,7 @@ impl Workspace {
                 .child(Icon::new(IconName::CircleAlert).small())
                 .child(div().flex_1().child(message.clone()))
                 .into_any_element(),
+            ItemKind::HtmlRender(reference) => self.render_html_card(item, reference, tokens, cx),
             ItemKind::SecretRequest(card) => {
                 let (status, color) = match card.status {
                     SecretCardStatus::Pending => ("waiting for you", tokens.primary),
@@ -1299,4 +1417,14 @@ fn message_text(text: &str, tokens: &Tokens, find: Option<&str>) -> AnyElement {
     StyledText::new(shown)
         .with_highlights(all)
         .into_any_element()
+}
+
+/// A PNG's pixel size, from its header.
+fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    if !bytes.starts_with(b"\x89PNG") || bytes.len() < 24 {
+        return None;
+    }
+    let width = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
+    let height = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
+    Some((width, height))
 }

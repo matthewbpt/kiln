@@ -418,6 +418,8 @@ async fn tools_list_offers_the_upstream_tools_to_a_thread() {
             "unlink_issue",
             "list_thread_issues",
             "send_to_user",
+            "html_render",
+            "html_preview",
         ]
     );
     let wait = tools
@@ -467,6 +469,8 @@ async fn tools_that_act_as_the_thread_are_hidden_from_outside_clients() {
         "t3_background_wait",
         "request_secret",
         "send_to_user",
+        "html_preview",
+        "html_render",
     ] {
         assert!(!names.contains(&hidden), "{hidden}");
     }

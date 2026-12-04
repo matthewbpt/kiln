@@ -563,6 +563,10 @@ pub enum ItemKind {
     Interrupted,
     /// An agent asks for a secret in a private card.
     SecretRequest(SecretCard),
+    /// A page the agent showed with `html_render` (chart, diagram, mockup). GPUI cannot run
+    /// HTML, so the card draws a picture of the page taken with headless Chrome, and opens the
+    /// live page in the browser. Never folded into its turn, as T3 keeps it above the reply.
+    HtmlRender(kiln_html::HtmlRenderReference),
 }
 
 /// The private card `request_secret` shows (`secret_request`). It never holds the value: what

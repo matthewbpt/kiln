@@ -22,6 +22,8 @@ iana-time-zone = "0.1"
 chrono-tz = "0.10"
 url = "2"
 regex = "1"
+# Lookaround and backreferences, for patterns ported from T3's JavaScript (kiln-html).
+fancy-regex = "0.14"
 sha2 = "0.10"
 hex = "0.4"
 base64 = "0.22"

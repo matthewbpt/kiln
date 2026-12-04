@@ -336,7 +336,11 @@ impl App {
                     .with_issues(self.issues.clone()),
             ),
             orchestrator.mcp_tokens().clone(),
-        );
+        )
+        .with_html(std::sync::Arc::new(kiln_html::HtmlRender::new(
+            std::sync::Arc::new(kiln_html::chrome::ChromeRenderer::system()),
+            std::sync::Arc::new(self.state.attachments.clone()),
+        )));
         let mcp = self.peer.attach(mcp);
         let mut router = http::router(self.state.clone(), registry)
             .merge(self.peer.routes())

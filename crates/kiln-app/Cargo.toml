@@ -14,6 +14,7 @@ kiln-protocol = { path = "../kiln-protocol" }
 kiln-search = { path = "../kiln-search" }
 kiln-client = { path = "../kiln-client" }
 kiln-server = { path = "../kiln-server" }
+kiln-html = { path = "../kiln-html" }
 async-trait.workspace = true
 kiln-terminal = { path = "../kiln-terminal" }
 gpui-kit.workspace = true
