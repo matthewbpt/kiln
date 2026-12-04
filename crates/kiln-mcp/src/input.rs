@@ -112,6 +112,9 @@ pub struct ThreadLaunchInput {
     /// Set by a peer for remote delegation.
     pub delegated_from: Option<LinkedThread>,
     pub workflow_run: Option<Value>,
+    /// Kiln-only ([`crate::forward::KILN_ISOLATION_FIELD`]): `"worktree"` without a
+    /// `workspaceStrategy` starts in a new worktree from the project's default branch.
+    pub kiln_isolation: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]

@@ -8,6 +8,10 @@
 //! child's does. Everything the follower needs is in the stored task, so a restarted server
 //! follows its open tasks again ([`RemoteDelegation::resume`]).
 //!
+//! `isolation: "worktree"` (Kiln-only, LINK2) is sent only to a peer advertising
+//! `kilnRemoteWorktreeTasks`; it starts the thread there in a new worktree from that project's
+//! default branch on its origin. Any other peer refuses it here, as T3 does.
+//!
 //! Not built: follow-ups to a finished remote task (`t3_thread_send` then `followUp`), and the
 //! stop a cancel owes a peer that was unreachable when it was asked (`stoppedThere`/`stopCount`).
 
@@ -17,7 +21,7 @@ use std::time::Duration;
 
 use kiln_domain::{RemoteTaskChild, RemoteTaskRequest};
 use kiln_mcp::forward::{self, LINKED_ENVIRONMENTS_OFF};
-use kiln_mcp::input::DelegateTaskRequest;
+use kiln_mcp::input::{DelegateTaskRequest, Isolation};
 use kiln_mcp::{
     CallerContext, Capability, FailureCode, McpFailure, Modes, PeerForwarder, ToolResult,
 };
@@ -251,6 +255,18 @@ impl RemoteDelegation {
                 "This environment is not linked to {environment}. t3_environment_links lists the linked ones."
             ))
         })?;
+        let worktree = request.isolation == Isolation::Worktree;
+        if worktree
+            && !self
+                .forwarder
+                .peer_capability(environment, forward::KILN_REMOTE_WORKTREE_TASKS)
+                .await?
+        {
+            return Err(McpFailure::invalid_request(format!(
+                "{} does not support tasks in a worktree of their own (it is a T3 Code server or an older Kiln), so a task there runs in that project's checkout. Omit isolation, or use t3_thread_launch with environmentId ({environment}) and a worktree workspaceStrategy (that thread is not a task: its completion will not wake you).",
+                link.label
+            )));
+        }
         let target = request.target.clone().unwrap_or_default();
         let inherited = &parent.thread.model_selection;
         let instance = match target.driver_kind.as_deref() {
@@ -309,12 +325,7 @@ impl RemoteDelegation {
             .title
             .clone()
             .unwrap_or_else(|| parent.thread.title.clone());
-        let launched = self
-            .call(
-                caller,
-                "t3_thread_launch",
-                environment,
-                json!({
+        let mut launch = json!({
                     "projectId": project,
                     "title": title,
                     "modelSelection": selection,
@@ -326,8 +337,14 @@ impl RemoteDelegation {
                         "threadId": parent.thread.id,
                         "title": parent.thread.title,
                     },
-                }),
-            )
+        });
+        if worktree {
+            // Kiln-only (LINK2): the peer picks its project's default branch on its origin.
+            // This checkout's commits are not there, so it cannot branch from them.
+            launch[forward::KILN_ISOLATION_FIELD] = json!("worktree");
+        }
+        let launched = self
+            .call(caller, "t3_thread_launch", environment, launch)
             .await?;
         let remote_thread = launched["threadId"]
             .as_str()

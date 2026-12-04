@@ -411,6 +411,18 @@ impl PeerForwarder for PeerMcpClient {
             expired: link.expires_at.as_datetime() <= Utc::now(),
         })
     }
+
+    async fn peer_capability(&self, environment_id: &str, flag: &str) -> Result<bool, McpFailure> {
+        let resolved = self
+            .links
+            .resolve(environment_id)
+            .await
+            .map_err(|e| McpFailure::orchestration_error(e.message))?;
+        Ok(match flag {
+            kiln_mcp::forward::KILN_REMOTE_WORKTREE_TASKS => resolved.remote_worktree_tasks,
+            _ => false,
+        })
+    }
 }
 
 #[cfg(test)]

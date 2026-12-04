@@ -65,7 +65,24 @@ pub trait PeerForwarder: Send + Sync + 'static {
 
     /// The stored link, without asking the peer.
     async fn link_info(&self, environment_id: &str) -> Option<LinkInfo>;
+
+    /// Whether the peer's environment descriptor advertises `flag` (`capabilities.<flag>: true`).
+    /// Asks the peer. A forwarder that cannot tell says no.
+    async fn peer_capability(&self, environment_id: &str, flag: &str) -> Result<bool, McpFailure> {
+        let _ = (environment_id, flag);
+        Ok(false)
+    }
 }
+
+/// Kiln-only descriptor capability (LINK2): the environment runs a task delegated from a link in
+/// a worktree of its own when the forwarded `t3_thread_launch` carries [`KILN_ISOLATION_FIELD`].
+pub const KILN_REMOTE_WORKTREE_TASKS: &str = "kilnRemoteWorktreeTasks";
+
+/// Kiln-only `t3_thread_launch` field (LINK2): `"worktree"` starts the thread in a new worktree
+/// from the project's default branch on its primary remote, when `workspaceStrategy` is absent.
+/// A real T3 ignores it, so it is only sent to a peer advertising
+/// [`KILN_REMOTE_WORKTREE_TASKS`].
+pub const KILN_ISOLATION_FIELD: &str = "kilnIsolation";
 
 /// The sha256 key a forwarded `clientRequestId` travels under, so two agents here that share the
 /// one link session never collide there.

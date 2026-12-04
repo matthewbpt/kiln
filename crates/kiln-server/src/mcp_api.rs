@@ -758,6 +758,24 @@ impl T3Api for OrchestratorApi {
                 ),
             ));
         }
+        let workspace_strategy = match (&input.workspace_strategy, input.kiln_isolation.as_deref())
+        {
+            (Some(strategy), _) => strategy.clone(),
+            (None, Some("worktree")) => {
+                let root = self
+                    .orchestrator
+                    .workspace_root_of(project_id.as_str())
+                    .await
+                    .map_err(failure)?;
+                default_branch_worktree(Path::new(&root)).await
+            }
+            (None, None) => WorkspaceStrategy::Root { branch: None },
+            (None, Some(other)) => {
+                return Err(McpFailure::invalid_request(format!(
+                    "Unknown kilnIsolation \"{other}\": only \"worktree\"."
+                )));
+            }
+        };
         let command_id = match &input.client_request_id {
             Some(id) => format!("mcp:{}:{}", caller.request_namespace, id),
             None => format!("mcp:{}", uuid::Uuid::new_v4()),
@@ -776,10 +794,7 @@ impl T3Api for OrchestratorApi {
             model_selection: model_selection.clone(),
             runtime_mode: modes.runtime_mode,
             interaction_mode: modes.interaction_mode,
-            workspace_strategy: input
-                .workspace_strategy
-                .clone()
-                .unwrap_or(WorkspaceStrategy::Root { branch: None }),
+            workspace_strategy,
             initial_message: input.message.clone().map(|text| {
                 crate::orchestrator::InitialMessage {
                     message_id: None,
@@ -1520,4 +1535,25 @@ async fn git(cwd: &Path, args: &[&str]) -> Option<String> {
         .status
         .success()
         .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+/// Kiln-only `kilnIsolation: "worktree"` (LINK2): a new worktree from the project's default
+/// branch on its primary remote, fetched fresh (`origin/main`, `startFromOrigin`), as
+/// `t3_thread_launch` would be asked for by hand. Without a remote, from the checkout's `HEAD`.
+async fn default_branch_worktree(root: &Path) -> WorkspaceStrategy {
+    let remote = kiln_git::actions::primary_remote(root).await.ok().flatten();
+    let base = match &remote {
+        Some(remote) => kiln_git::actions::default_branch_name(root, remote)
+            .await
+            .ok()
+            .flatten()
+            .map(|branch| format!("{remote}/{branch}")),
+        None => None,
+    };
+    WorkspaceStrategy::Worktree {
+        start_from_origin: Some(base.is_some()),
+        base_ref: base.unwrap_or_else(|| "HEAD".to_owned()),
+        branch: None,
+        repositories: None,
+    }
 }
