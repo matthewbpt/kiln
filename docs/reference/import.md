@@ -141,8 +141,8 @@ that cannot truncate its history.
 **Server settings** (`import/settings.rs`). The mapped keys are written to `<KILN_HOME>/settings.json`.
 The file that was there before is kept once as `settings.json.before-import`.
 
-- **Mapped:** `sidebarAutoSettleAfterDays`, `sidebarAutoSettleOnMerge` and
-  `sidebarAutoSettleKeepPullRequests`. For the built-in drivers (`claudeAgent`, `codex`,
+- **Mapped:** `sidebarAutoSettleAfterDays`, `sidebarAutoSettleOnMerge`,
+  `sidebarAutoSettleKeepPullRequests`, `autoResumeLimitedThreads` and `snoozeLimitedThreads`. For the built-in drivers (`claudeAgent`, `codex`,
   `antigravity`), `providerInstances.<driver>.enabled` maps to `providers.<driver>.enabled`.
   `defaultModelSelection` goes to the app's preferences (`defaultModel`).
 - **Never imported:** any key that looks like a credential (`secret`, `token`, `credential`,

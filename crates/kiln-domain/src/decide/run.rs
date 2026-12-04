@@ -165,6 +165,7 @@ pub(super) fn interrupt(
 /// `thread.stop`: interrupt what runs and hold the queue, so nothing starts behind the stop.
 /// It succeeds even when there is nothing to stop.
 pub(super) fn stop(ctx: &mut Ctx, reason: Option<&str>) -> Result<(), Rejection> {
+    super::thread::disarm_limit_recovery(ctx);
     let target = ctx
         .projection
         .runs

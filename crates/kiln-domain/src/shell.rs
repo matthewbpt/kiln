@@ -215,6 +215,15 @@ fn outlived_before_start(run: &Run, runs: &[Run]) -> bool {
     })
 }
 
+/// `usageLimitBlockedRun` with its `latestRootProviderFailure`: the thread's latest run when a
+/// usage limit failed it, and that failure.
+pub(crate) fn usage_limited_run(projection: &ThreadProjection) -> Option<(&Run, &ProviderFailure)> {
+    let run =
+        latest_executed_run(&projection.runs).filter(|run| run.status == RunStatus::Failed)?;
+    let failure = latest_root_provider_failure(projection, Some(run))?;
+    (failure.class == ProviderFailureClass::UsageLimit).then_some((run, failure))
+}
+
 fn latest_root_provider_failure<'a>(
     projection: &'a ThreadProjection,
     run: Option<&Run>,

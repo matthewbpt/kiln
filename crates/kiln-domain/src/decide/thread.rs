@@ -3,9 +3,10 @@
 
 use kiln_protocol::ids::RunId;
 use kiln_protocol::orchestration::{
-    Actor, AppThread, Command, EventBody, InteractionMode, ModelSelection, ResponseCapability,
-    RunStatus, RuntimeMode, RuntimeRequestKind, RuntimeRequestStatus, SettledOverride,
-    ThreadChange, ThreadLineage, ThreadProjection, ThreadVisit, TitleRegeneration,
+    Actor, AppThread, Command, EventBody, InteractionMode, LimitRecovery, LimitRecoveryUpdate,
+    ModelSelection, ResponseCapability, RunStatus, RuntimeMode, RuntimeRequestKind,
+    RuntimeRequestStatus, SettledOverride, ThreadChange, ThreadLineage, ThreadProjection,
+    ThreadVisit, TitleRegeneration,
 };
 use kiln_protocol::time::Timestamp;
 
@@ -256,6 +257,11 @@ pub(super) fn settle(
         thread.active_order_key = Some(None);
         thread.snoozed_until = Some(None);
         thread.snoozed_at = Some(None);
+        // Settled threads refuse recovery, so an armed resume would stay hidden until un-settled.
+        if let Some(Some(recovery)) = &mut thread.limit_recovery {
+            recovery.auto_resume = false;
+            recovery.snooze = Some(false);
+        }
         if !(already_settled && !had_snooze) {
             thread.updated_at = now;
         }
@@ -473,6 +479,10 @@ pub(super) fn snooze(ctx: &mut Ctx, until: &str) -> Result<(), Rejection> {
     ctx.mutate_thread(ThreadChange::Snoozed, |thread| {
         thread.snoozed_until = Some(Some(until));
         thread.snoozed_at = Some(Some(now));
+        // The user's own snooze replaces one a usage limit set.
+        if let Some(Some(recovery)) = &mut thread.limit_recovery {
+            recovery.snooze = Some(false);
+        }
         thread.updated_at = now;
     });
     Ok(())
@@ -576,10 +586,13 @@ pub(super) fn metadata_update(ctx: &mut Ctx, command: &Command) -> Result<(), Re
             "thread.metadata.update continuation".into(),
         ));
     }
-    if limit_recovery.is_some() || linked_pull_request.is_some() {
+    if linked_pull_request.is_some() {
         return Err(Rejection::Unsupported(
-            "thread.metadata.update limitRecovery and linkedPullRequest".into(),
+            "thread.metadata.update linkedPullRequest".into(),
         ));
+    }
+    if let Some(Some(update)) = limit_recovery {
+        check_limit_recovery(ctx, update)?;
     }
     let thread = &ctx.projection.thread;
     let id = thread.id.clone();
@@ -612,6 +625,9 @@ pub(super) fn metadata_update(ctx: &mut Ctx, command: &Command) -> Result<(), Re
         if let Some(worktree_path) = worktree_path {
             thread.worktree_path = worktree_path.clone();
         }
+        if let Some(update) = limit_recovery {
+            set_limit_recovery(thread, update.as_ref(), command_id, now);
+        }
         match regenerate_title {
             Some(true) => {
                 thread.title_regeneration = Some(Some(TitleRegeneration {
@@ -634,6 +650,145 @@ pub(super) fn metadata_update(ctx: &mut Ctx, command: &Command) -> Result<(), Re
         );
     }
     Ok(())
+}
+
+/// The checks T3 makes before a `limitRecovery` change: it must name the thread's current
+/// usage-limit failure and reset, on a thread that can still resume.
+fn check_limit_recovery(ctx: &Ctx, update: &LimitRecoveryUpdate) -> Result<(), Rejection> {
+    if update.auto_resume.is_none() && update.snooze.is_none() {
+        return Err(Rejection::Invalid(
+            "A recovery update must include autoResume or snooze.".into(),
+        ));
+    }
+    let reset = update.reset_at.parse::<Timestamp>().ok();
+    if update.snooze == Some(true) && reset.is_some_and(|reset| reset <= ctx.now) {
+        return Err(Rejection::Invalid(
+            "The reset time has passed. Retry the thread manually.".into(),
+        ));
+    }
+    let projection = &ctx.projection;
+    if projection.thread.settled_override.flatten() == Some(SettledOverride::Settled) {
+        return Err(Rejection::Invalid(
+            "The thread is settled. Un-settle it to resume at the reset.".into(),
+        ));
+    }
+    let limited = crate::shell::usage_limited_run(projection);
+    let matches = match (reset, limited) {
+        (Some(reset), Some((run, failure))) => {
+            run.id == update.run_id
+                && failure.reset_at.clone().flatten().as_deref() == Some(update.reset_at.as_str())
+                && run.completed_at.unwrap_or(run.requested_at).as_datetime() < reset.as_datetime()
+        }
+        _ => false,
+    };
+    if !matches
+        || projection.thread.archived_at.is_some()
+        || projection
+            .runtime_requests
+            .iter()
+            .any(|request| request.status == RuntimeRequestStatus::Pending)
+    {
+        return Err(Rejection::Invalid(
+            "The provider limit changed before recovery could be configured.".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Applies a `limitRecovery` change (`null` clears it). Unset flags keep what the same limit
+/// had; a snooze holds the thread until the reset, and turning that snooze off wakes it.
+fn set_limit_recovery(
+    thread: &mut AppThread,
+    update: Option<&LimitRecoveryUpdate>,
+    command_id: &kiln_protocol::ids::CommandId,
+    now: Timestamp,
+) {
+    let previous = thread.limit_recovery.clone().flatten();
+    let next = update.map(|update| {
+        let same = previous
+            .as_ref()
+            .filter(|old| old.run_id == update.run_id && old.reset_at == update.reset_at);
+        LimitRecovery {
+            run_id: update.run_id.clone(),
+            reset_at: update.reset_at.clone(),
+            auto_resume: update
+                .auto_resume
+                .or(same.map(|old| old.auto_resume))
+                .unwrap_or(false),
+            snooze: Some(
+                update
+                    .snooze
+                    .or(same.and_then(|old| old.snooze))
+                    .unwrap_or(false),
+            ),
+            request_id: Some(command_id.clone()),
+        }
+    });
+    let reset = next
+        .as_ref()
+        .and_then(|next| next.reset_at.parse::<Timestamp>().ok());
+    let snoozes_now = next.as_ref().is_some_and(|next| next.snooze == Some(true))
+        && reset.is_some_and(|reset| reset > now);
+    let owned_snooze = previous.as_ref().is_some_and(|old| {
+        old.snooze == Some(true)
+            && thread
+                .snoozed_until
+                .flatten()
+                .is_some_and(|until| old.reset_at.parse::<Timestamp>().ok() == Some(until))
+    });
+    if let (true, Some(reset)) = (snoozes_now, reset) {
+        thread.snoozed_until = Some(Some(reset));
+        thread.snoozed_at = Some(Some(now));
+    } else if owned_snooze {
+        thread.snoozed_until = Some(None);
+        thread.snoozed_at = Some(None);
+        thread.last_snooze_wake_at = Some(Some(now));
+    }
+    thread.limit_recovery = Some(next);
+}
+
+/// Stop cancels an armed resume, and records a disarmed recovery for a limit the sweep has not
+/// armed yet, so it never arms it (`holdStoppedThread`).
+pub(super) fn disarm_limit_recovery(ctx: &mut Ctx) {
+    let mut recovery = ctx.projection.thread.limit_recovery.clone().flatten();
+    if let Some((run, failure)) = crate::shell::usage_limited_run(&ctx.projection)
+        && let Some(reset) = failure.reset_at.clone().flatten()
+        && reset.parse::<Timestamp>().is_ok()
+        && recovery
+            .as_ref()
+            .is_none_or(|old| old.run_id != run.id || old.reset_at != reset)
+    {
+        recovery = Some(LimitRecovery {
+            run_id: run.id.clone(),
+            reset_at: reset,
+            auto_resume: false,
+            snooze: Some(false),
+            request_id: None,
+        });
+    }
+    let Some(recovery) = recovery else {
+        return;
+    };
+    let unchanged = ctx
+        .projection
+        .thread
+        .limit_recovery
+        .clone()
+        .flatten()
+        .as_ref()
+        == Some(&recovery);
+    if unchanged && !recovery.auto_resume {
+        return;
+    }
+    let (now, request_id) = (ctx.now, ctx.command_id().cloned());
+    ctx.mutate_thread(ThreadChange::MetadataUpdated, |thread| {
+        thread.limit_recovery = Some(Some(LimitRecovery {
+            auto_resume: false,
+            request_id: request_id.or(recovery.request_id.clone()),
+            ..recovery
+        }));
+        thread.updated_at = now;
+    });
 }
 
 pub(super) fn set_runtime_mode(ctx: &mut Ctx, mode: RuntimeMode) -> Result<(), Rejection> {

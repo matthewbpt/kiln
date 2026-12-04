@@ -20,7 +20,7 @@ use crate::time::Timestamp;
 /// updated thread.
 ///
 /// Integration-specific fields this build does not interpret (pull requests, issues, guest
-/// share, limit recovery, rollback outcomes, open stats) are kept as raw JSON.
+/// share, rollback outcomes, open stats) are kept as raw JSON.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppThread {
@@ -114,7 +114,7 @@ pub struct AppThread {
         skip_serializing_if = "Option::is_none",
         with = "double_option"
     )]
-    pub limit_recovery: Option<Option<Value>>,
+    pub limit_recovery: Option<Option<LimitRecovery>>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -240,6 +240,38 @@ pub enum ThreadForkedFrom {
 pub enum SettledOverride {
     Settled,
     Active,
+}
+
+/// `OrchestrationV2LimitRecovery`: what happens to a thread stopped by a usage limit once the
+/// limit resets. It names the limited run and the reset it waits for; a newer failure or reset
+/// leaves it stale.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LimitRecovery {
+    pub run_id: RunId,
+    /// `IsoDateTime`, compared as text with the failure's `resetAt` as T3 does.
+    pub reset_at: String,
+    /// Send "Continue where you left off." once the reset passes.
+    pub auto_resume: bool,
+    /// The thread is snoozed until the reset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snooze: Option<bool>,
+    /// The command that last set it; a resume names it, so a later choice voids an earlier one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<CommandId>,
+}
+
+/// `OrchestrationV2LimitRecoveryUpdate`: a change to [`LimitRecovery`]; an absent flag keeps
+/// what the same limit already had.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LimitRecoveryUpdate {
+    pub run_id: RunId,
+    pub reset_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_resume: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snooze: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
