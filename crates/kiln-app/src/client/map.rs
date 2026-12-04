@@ -1889,6 +1889,27 @@ pub fn peer_link_request(
     }))
 }
 
+/// What the user is told about linking back (`kiln.peerLinks.linkBack`): done, or why not.
+pub fn link_back_notice(answer: &Result<Value, kiln_client::environment::MutationError>) -> String {
+    match answer {
+        Ok(answer) if answer["type"] == "linked" => format!(
+            "{} linked back to this machine.",
+            answer["link"]["label"]
+                .as_str()
+                .unwrap_or("The other machine")
+        ),
+        Ok(answer) => answer["message"]
+            .as_str()
+            .unwrap_or("The other machine did not link back; link it from there.")
+            .to_owned(),
+        // An older server here has no such method.
+        Err(_) => {
+            "This computer's server can't ask the other machine to link back; link it from there."
+                .to_owned()
+        }
+    }
+}
+
 /// What to tell the user when a `peerLinks.*` call failed: the link error's own message.
 pub fn peer_link_error(error: &kiln_client::environment::MutationError) -> String {
     use kiln_client::environment::MutationError as E;

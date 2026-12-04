@@ -210,3 +210,33 @@ pub(crate) fn register_answer(
         },
     );
 }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LinkBackInput {
+    environment_id: String,
+    access: kiln_protocol::peer::McpClientAccess,
+}
+
+/// `kiln.peerLinks.linkBack` (Kiln-only, `access:write`): asks a linked environment to link back
+/// to this one. Handing out access takes holding it, as for `peerLinks.pairLink`.
+pub(crate) fn register_link_back(
+    registry: &mut Registry,
+    state: Arc<crate::ServerState>,
+    links: Arc<PeerLinks>,
+) {
+    registry.register_unary(
+        "kiln.peerLinks.linkBack",
+        AuthScope::AccessWrite,
+        move |ctx, input: LinkBackInput| {
+            let (state, links) = (state.clone(), links.clone());
+            async move {
+                ctx.require_scopes(input.access.scopes())?;
+                Ok(
+                    super::link_back::ask(&state, &links, &input.environment_id, input.access)
+                        .await,
+                )
+            }
+        },
+    );
+}

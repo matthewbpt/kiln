@@ -1238,10 +1238,11 @@ async fn a_thread_of_a_linked_machine_is_read_through_the_embedded_server() {
         target: format!("http://{}", remote.local_addr()),
         code: Some(code),
         access: LinkAccess::ReadOnly,
+        link_back: None,
     });
     let linked = next(&rx, |u| match u {
         Update::LinksLoaded(links) => links.first().cloned(),
-        Update::LinkEnvironmentFinished { error: Some(e) } => panic!("linking failed: {e}"),
+        Update::LinkEnvironmentFinished { error: Some(e), .. } => panic!("linking failed: {e}"),
         _ => None,
     })
     .await;
@@ -1267,4 +1268,62 @@ async fn a_thread_of_a_linked_machine_is_read_through_the_embedded_server() {
         kiln_client::linked::ReadFailure::ThreadNotFound
     );
     assert!(!read.loaded);
+}
+
+#[tokio::test]
+async fn linking_both_ways_leaves_each_machine_linked_to_the_other() {
+    let home = tempfile::tempdir().unwrap();
+    let launched = launch(
+        tokio::runtime::Handle::current(),
+        local_options(home.path()),
+    )
+    .await
+    .unwrap();
+    let rx = launched.backend.subscribe();
+    next(&rx, |u| connected(u, "Local")).await;
+
+    let remote_home = tempfile::tempdir().unwrap();
+    let mut options = ServerOptions::new(remote_home.path().to_path_buf());
+    options.host = "127.0.0.1".into();
+    options.port = 0;
+    options.label = Some("Build box".into());
+    let app = App::open(options).unwrap();
+    let registry = app.default_registry();
+    let remote = app.serve(registry).await.unwrap();
+    let code = issue_pairing_credential(
+        remote_home.path(),
+        PairingOptions {
+            access: Some(kiln_protocol::peer::McpClientAccess::FullAccess),
+            purpose: Some(kiln_protocol::peer::PairingPurpose::PeerLink),
+            ..PairingOptions::default()
+        },
+    )
+    .unwrap()
+    .credential;
+    launched.backend.execute(Command::LinkEnvironment {
+        target: format!("http://{}", remote.local_addr()),
+        code: Some(code),
+        access: LinkAccess::FullAccess,
+        link_back: Some(LinkAccess::Auto),
+    });
+    let notice = next(&rx, |u| match u {
+        Update::LinkEnvironmentFinished { error: Some(e), .. } => panic!("linking failed: {e}"),
+        Update::LinkEnvironmentFinished { notice, .. } => Some(notice.clone()),
+        _ => None,
+    })
+    .await;
+    assert!(
+        notice
+            .as_deref()
+            .unwrap_or_default()
+            .ends_with("linked back to this machine."),
+        "{notice:?}"
+    );
+    let back = kiln_server::peer::PeerLinks::open_in_home(remote_home.path()).unwrap();
+    let links = back.list().await.unwrap();
+    assert_eq!(links.len(), 1, "the build box links back");
+    assert_eq!(
+        links[0].link.access,
+        kiln_protocol::peer::McpClientAccess::Auto
+    );
 }

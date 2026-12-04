@@ -205,9 +205,11 @@ pub enum Update {
     BuildCacheSize(u64),
     /// The answer to a [`Command::CreatePairingLink`].
     PairingLinkCreated(Result<CreatedPairing, String>),
-    /// The outcome of a [`Command::LinkEnvironment`]: `None` on success.
+    /// The outcome of a [`Command::LinkEnvironment`]: `error` is `None` on success, and
+    /// `notice` says how linking back went when it was asked for.
     LinkEnvironmentFinished {
         error: Option<String>,
+        notice: Option<String>,
     },
     /// A project's git refs (`vcs.listRefs`), answering a [`Command::LoadRefs`].
     RefsLoaded {
@@ -744,6 +746,9 @@ pub enum Command {
         target: String,
         code: Option<String>,
         access: LinkAccess,
+        /// Kiln-only: once linked, ask that machine to link back to this one at this access
+        /// (`kiln.peerLinks.linkBack`).
+        link_back: Option<LinkAccess>,
     },
     /// Forget a link (and end its session there).
     UnlinkEnvironment {
@@ -769,8 +774,9 @@ pub struct ApplyOutcome {
     pub transcript_changes: Vec<(ThreadId, TranscriptChange)>,
     /// Set by [`Update::AddEnvironmentFinished`]: `Err` carries the message to show.
     pub add_environment: Option<Result<(), String>>,
-    /// Set by [`Update::LinkEnvironmentFinished`]: `Err` carries the message to show.
-    pub link_environment: Option<Result<(), String>>,
+    /// Set by [`Update::LinkEnvironmentFinished`]: `Err` carries the message to show, `Ok` a
+    /// notice about linking back.
+    pub link_environment: Option<Result<Option<String>, String>>,
     /// Threads whose turn count changed (an open diff should refresh).
     pub turns_changed: Vec<ThreadId>,
     /// The project a [`Command::CreateProject`] made has arrived: open it.
@@ -1219,8 +1225,8 @@ impl AppState {
             Update::SharedBuildFolderSetting(on) => self.shared_build_folder = Some(on),
             Update::BuildCacheSize(bytes) => self.build_cache_bytes = Some(bytes),
             Update::PairingLinkCreated(result) => self.created_pairing = Some(result),
-            Update::LinkEnvironmentFinished { error } => {
-                out.link_environment = Some(error.map_or(Ok(()), Err));
+            Update::LinkEnvironmentFinished { error, notice } => {
+                out.link_environment = Some(error.map_or(Ok(notice), Err));
             }
             Update::AssistantDelta {
                 thread_id,
@@ -1341,12 +1347,14 @@ impl AppState {
         target: &str,
         code: &str,
         access: LinkAccess,
+        link_back: Option<LinkAccess>,
     ) -> Option<Command> {
         let (target, code) = (target.trim(), code.trim());
         (!target.is_empty()).then(|| Command::LinkEnvironment {
             target: target.to_owned(),
             code: (!code.is_empty()).then(|| code.to_owned()),
             access,
+            link_back,
         })
     }
 

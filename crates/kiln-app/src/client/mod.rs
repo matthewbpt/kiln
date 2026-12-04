@@ -1588,7 +1588,13 @@ impl ClientBackend {
         });
     }
 
-    fn link_environment(&self, target: String, code: Option<String>, access: LinkAccess) {
+    fn link_environment(
+        &self,
+        target: String,
+        code: Option<String>,
+        access: LinkAccess,
+        link_back: Option<LinkAccess>,
+    ) {
         let shared = self.shared.clone();
         let client = self.local_client();
         self.shared.handle.spawn(async move {
@@ -1601,11 +1607,25 @@ impl ClientBackend {
                 (Some(client), Ok(payload)) => client
                     .call("peerLinks.link", payload)
                     .await
-                    .map(|_| ())
                     .map_err(|e| map::peer_link_error(&e)),
+            };
+            // Linking back never changes how the link itself went.
+            let notice = match (&result, &client, link_back) {
+                (Ok(link), Some(client), Some(back)) => {
+                    let environment_id = link["environmentId"].as_str().unwrap_or_default();
+                    let answer = client
+                        .call(
+                            "kiln.peerLinks.linkBack",
+                            serde_json::json!({"environmentId": environment_id, "access": back.wire()}),
+                        )
+                        .await;
+                    Some(map::link_back_notice(&answer))
+                }
+                _ => None,
             };
             shared.broadcast(Update::LinkEnvironmentFinished {
                 error: result.err(),
+                notice,
             });
             refresh_links(&shared, client).await;
         });
@@ -2010,7 +2030,8 @@ impl Backend for ClientBackend {
                 target,
                 code,
                 access,
-            } => self.link_environment(target, code, access),
+                link_back,
+            } => self.link_environment(target, code, access, link_back),
             Command::UnlinkEnvironment {
                 linked_environment_id,
             } => self.unlink_environment(linked_environment_id),

@@ -87,8 +87,16 @@ pub struct Env {
 
 impl Env {
     pub async fn start(project: &str) -> Env {
+        Self::start_with(project, |_| {}).await
+    }
+
+    /// Like [`Self::start`], with `tweak` applied to the server's options first.
+    pub async fn start_with(
+        project: &str,
+        tweak: impl FnOnce(&mut kiln_server::ServerOptions),
+    ) -> Env {
         let fake = FakeProvider::new();
-        let harness = Harness::start_fake(&fake).await;
+        let harness = Harness::start_fake_in_with(tempfile::tempdir().unwrap(), &fake, tweak).await;
         let repo = init_repo();
         let mut rpc = harness.rpc().await;
         rpc.ok(

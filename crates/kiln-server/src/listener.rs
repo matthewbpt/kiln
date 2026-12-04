@@ -122,3 +122,15 @@ fn is_connection_error(error: &io::Error) -> bool {
             | io::ErrorKind::ConnectionReset
     )
 }
+
+/// The address a request came from, for handlers that read it (`ConnectInfo<RemoteAddr>`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RemoteAddr(pub SocketAddr);
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, SwitchableListener>>
+    for RemoteAddr
+{
+    fn connect_info(stream: axum::serve::IncomingStream<'_, SwitchableListener>) -> Self {
+        RemoteAddr(*stream.remote_addr())
+    }
+}

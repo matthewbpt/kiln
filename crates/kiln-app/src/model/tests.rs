@@ -975,25 +975,36 @@ fn the_links_the_server_reports_are_listed_in_its_order_and_replaced_by_the_next
 #[test]
 fn linking_needs_something_typed_and_a_code_only_when_the_target_is_a_bare_host() {
     let state = AppState::default();
-    assert_eq!(state.link_environment("  ", "abc", LinkAccess::Auto), None);
+    assert_eq!(
+        state.link_environment("  ", "abc", LinkAccess::Auto, None),
+        None
+    );
     assert_eq!(
         state.link_environment(
             " http://100.64.0.5:3774/pair#token=ABCD ",
             "",
-            LinkAccess::ReadOnly
+            LinkAccess::ReadOnly,
+            None
         ),
         Some(Command::LinkEnvironment {
             target: "http://100.64.0.5:3774/pair#token=ABCD".into(),
             code: None,
             access: LinkAccess::ReadOnly,
+            link_back: None,
         })
     );
     assert_eq!(
-        state.link_environment("100.64.0.5:3774", " ABCD-EFGH ", LinkAccess::default()),
+        state.link_environment(
+            "100.64.0.5:3774",
+            " ABCD-EFGH ",
+            LinkAccess::FullAccess,
+            Some(LinkAccess::Auto)
+        ),
         Some(Command::LinkEnvironment {
             target: "100.64.0.5:3774".into(),
             code: Some("ABCD-EFGH".into()),
-            access: LinkAccess::ApprovalRequired,
+            access: LinkAccess::FullAccess,
+            link_back: Some(LinkAccess::Auto),
         })
     );
 }
@@ -1023,10 +1034,24 @@ fn unlinking_removes_the_row_at_once_and_asks_the_server_to_end_it() {
 #[test]
 fn the_outcome_of_linking_reaches_the_view() {
     let mut state = AppState::default();
-    let ok = state.apply(Update::LinkEnvironmentFinished { error: None });
-    assert_eq!(ok.link_environment, Some(Ok(())));
+    let ok = state.apply(Update::LinkEnvironmentFinished {
+        error: None,
+        notice: None,
+    });
+    assert_eq!(ok.link_environment, Some(Ok(None)));
+    let one_way = state.apply(Update::LinkEnvironmentFinished {
+        error: None,
+        notice: Some("The other machine doesn't support linking back; link it from there.".into()),
+    });
+    assert_eq!(
+        one_way.link_environment,
+        Some(Ok(Some(
+            "The other machine doesn't support linking back; link it from there.".into()
+        )))
+    );
     let failed = state.apply(Update::LinkEnvironmentFinished {
         error: Some("the code was refused".into()),
+        notice: None,
     });
     assert_eq!(
         failed.link_environment,

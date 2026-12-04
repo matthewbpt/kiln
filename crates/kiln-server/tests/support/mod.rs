@@ -154,7 +154,17 @@ impl Harness {
         home: tempfile::TempDir,
         fake: &fake_provider::FakeProvider,
     ) -> Self {
+        Self::start_fake_in_with(home, fake, |_| {}).await
+    }
+
+    /// Like [`Self::start_fake_in`], with `tweak` applied to the options first.
+    pub async fn start_fake_in_with(
+        home: tempfile::TempDir,
+        fake: &fake_provider::FakeProvider,
+        tweak: impl FnOnce(&mut ServerOptions),
+    ) -> Self {
         let mut options = options(home.path());
+        tweak(&mut options);
         options.providers = kiln_server::providers::ProviderSetup::Explicit(vec![
             kiln_server::providers::ProviderInstanceSpec {
                 instance_id: "claudeAgent".into(),

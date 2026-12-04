@@ -176,6 +176,8 @@ pub struct Workspace {
     secret_inputs: HashMap<(String, usize), (Entity<InputState>, Subscription)>,
     /// The open `t3_environment_link` card's form.
     link_card_form: Option<link_card::LinkCardForm>,
+    /// How linking back went, shown under Settings' links until Settings closes.
+    settings_link_notice: Option<String>,
     terminal_height: Pixels,
     terminal_command: Option<(String, Vec<String>)>,
     palette: Option<palette::PaletteState>,
@@ -361,6 +363,7 @@ impl Workspace {
             question_inputs: HashMap::new(),
             secret_inputs: HashMap::new(),
             link_card_form: None,
+            settings_link_notice: None,
             terminal_height: terminal_dock::default_height(),
             terminal_command: None,
             palette: None,

@@ -10,6 +10,7 @@
 //!   [`PeerMcpClient`] forwards tool calls that name a linked environment.
 
 mod client_pairing;
+mod link_back;
 mod link_requests;
 mod links;
 mod mcp_client;
@@ -77,10 +78,16 @@ pub struct PeerSupport {
     remote: Arc<RemoteDelegation>,
     state: Arc<ServerState>,
     source: Arc<OnceLock<Arc<dyn LinkedThreadSource>>>,
+    /// Serves the Kiln-only link-back route.
+    extensions: bool,
 }
 
 impl PeerSupport {
-    pub(crate) fn new(state: Arc<ServerState>, enabled: LinksFlag) -> anyhow::Result<PeerSupport> {
+    pub(crate) fn new(
+        state: Arc<ServerState>,
+        enabled: LinksFlag,
+        extensions: bool,
+    ) -> anyhow::Result<PeerSupport> {
         let store = LinkStore::open(&state.home).map_err(|e| anyhow::anyhow!(e.message))?;
         let links = Arc::new(PeerLinks::new(
             store,
@@ -119,6 +126,7 @@ impl PeerSupport {
             links,
             state,
             source,
+            extensions,
         })
     }
 
@@ -153,7 +161,15 @@ impl PeerSupport {
 
     /// OAuth discovery and sign-in, and the read-only thread routes for links.
     pub(crate) fn routes(&self) -> Router {
-        crate::oauth::router(self.oauth.clone())
+        let mut router = crate::oauth::router(self.oauth.clone());
+        if self.extensions {
+            router = router.merge(link_back::router(link_back::LinkBackRoutes {
+                state: self.state.clone(),
+                enabled: self.enabled.clone(),
+                links: self.links.clone(),
+            }));
+        }
+        router
             .merge(client_pairing::router(
                 client_pairing::ClientPairingRoutes {
                     state: self.state.clone(),
@@ -170,6 +186,7 @@ impl PeerSupport {
     pub(crate) fn register(&self, registry: &mut Registry) {
         rpc::register(registry, self.links.clone());
         rpc::register_answer(registry, self.link_requests.clone());
+        rpc::register_link_back(registry, self.state.clone(), self.links.clone());
         rpc::register_relay(registry, self.relay.clone());
     }
 }

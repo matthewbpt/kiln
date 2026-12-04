@@ -5181,3 +5181,62 @@ fn a_link_request_card_answers_with_the_hinted_link_or_declines(cx: &mut TestApp
         ]
     );
 }
+
+#[gpui_kit::test]
+fn linking_both_ways_asks_the_other_machine_to_link_back_and_shows_how_it_went(
+    cx: &mut TestAppContext,
+) {
+    use kiln_app::model::LinkAccess;
+    let (window, _workspace, commands, _, pushed) = open_sized(cx, size(px(1200.), px(1600.)));
+    let step = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+        cx.update_window(window.into(), |_, window, cx| f(window, cx))
+            .unwrap();
+    };
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        window.click("open-settings", cx);
+        window.render_frame(cx);
+        window.click("settings-nav-connections", cx);
+        window.render_frame(cx);
+        window.click("settings-link-target", cx);
+        window.input("100.64.0.5:3774", cx);
+        window.click("settings-link-code", cx);
+        window.input("ABCD-EFGH", cx);
+        window.click("link-access-full-access", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("link-back-access-auto").is_none(), "off");
+        window.click("settings-link-back", cx);
+        window.render_frame(cx);
+        window.click("link-back-access-auto", cx);
+        window.render_frame(cx);
+        window.click("settings-link-environment", cx);
+        window.render_frame(cx);
+    });
+    let sent: Vec<_> = commands
+        .borrow()
+        .iter()
+        .filter(|c| matches!(c, Command::LinkEnvironment { .. }))
+        .cloned()
+        .collect();
+    assert_eq!(
+        sent,
+        vec![Command::LinkEnvironment {
+            target: "100.64.0.5:3774".into(),
+            code: Some("ABCD-EFGH".into()),
+            access: LinkAccess::FullAccess,
+            link_back: Some(LinkAccess::Auto),
+        }]
+    );
+    // The link stands; the other machine could not link back, and says where to do it.
+    let tx = pushed.borrow().clone().unwrap();
+    tx.try_send(Update::LinkEnvironmentFinished {
+        error: None,
+        notice: Some("The other machine doesn't support linking back; link it from there.".into()),
+    })
+    .unwrap();
+    cx.run_until_parked();
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("settings-link-notice").is_some());
+    });
+}
