@@ -80,7 +80,7 @@ pub const KILN_REMOTE_WORKTREE_TASKS: &str = "kilnRemoteWorktreeTasks";
 
 /// Kiln-only `t3_thread_launch` field (LINK2): `"worktree"` starts the thread in a new worktree
 /// from the project's default branch on its primary remote, when `workspaceStrategy` is absent.
-/// A real T3 ignores it, so it is only sent to a peer advertising
+/// A real T3 refuses it as an unknown argument, so it is only sent to a peer advertising
 /// [`KILN_REMOTE_WORKTREE_TASKS`].
 pub const KILN_ISOLATION_FIELD: &str = "kilnIsolation";
 

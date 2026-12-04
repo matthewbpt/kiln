@@ -326,17 +326,17 @@ impl RemoteDelegation {
             .clone()
             .unwrap_or_else(|| parent.thread.title.clone());
         let mut launch = json!({
-                    "projectId": project,
-                    "title": title,
-                    "modelSelection": selection,
-                    "message": request.task,
-                    "clientRequestId": format!("delegate:{}:{key}", parent.thread.id),
-                    // The thread there shows it is this thread's subagent, with a way back.
-                    "delegatedFrom": {
-                        "environmentId": self.orchestrator.environment_id(),
-                        "threadId": parent.thread.id,
-                        "title": parent.thread.title,
-                    },
+            "projectId": project,
+            "title": title,
+            "modelSelection": selection,
+            "message": request.task,
+            "clientRequestId": format!("delegate:{}:{key}", parent.thread.id),
+            // The thread there shows it is this thread's subagent, with a way back.
+            "delegatedFrom": {
+                "environmentId": self.orchestrator.environment_id(),
+                "threadId": parent.thread.id,
+                "title": parent.thread.title,
+            },
         });
         if worktree {
             // Kiln-only (LINK2): the peer picks its project's default branch on its origin.
