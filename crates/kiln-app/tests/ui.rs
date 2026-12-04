@@ -918,6 +918,7 @@ fn settings_change_the_theme_the_default_model_and_manage_environments(cx: &mut 
             // Opening Settings reads the links again.
             Command::RefreshLinks,
             Command::RefreshNetworkAccess,
+            Command::MeasureBuildCache,
             // ... and the archive of every connected machine.
             Command::LoadArchived {
                 environment_id: EnvironmentId::new("env-local")
@@ -988,6 +989,7 @@ fn settings_list_the_linked_environments_and_unlink_one(cx: &mut TestAppContext)
         vec![
             Command::RefreshLinks,
             Command::RefreshNetworkAccess,
+            Command::MeasureBuildCache,
             Command::LoadArchived {
                 environment_id: kiln_app::model::EnvironmentId::new("env-local")
             },
@@ -1120,6 +1122,7 @@ fn settings_show_network_access_make_a_pairing_link_and_revoke_a_device(cx: &mut
         vec![
             Command::RefreshLinks,
             Command::RefreshNetworkAccess,
+            Command::MeasureBuildCache,
             Command::LoadArchived {
                 environment_id: kiln_app::model::EnvironmentId::new("env-local")
             },
@@ -4900,6 +4903,52 @@ fn the_usage_limit_switches_change_this_computers_server_settings(cx: &mut TestA
             auto_resume: true,
             snooze: false
         })
+    );
+}
+
+/// DISK1: Settings → Threads → Build folder: the shared build folder switch, and a button that
+/// clears the folder, showing its size (measured when Settings opens).
+#[gpui_kit::test]
+fn the_build_folder_settings_switch_sharing_and_clear_the_cache(cx: &mut TestAppContext) {
+    let (window, workspace, commands, _, pushed) = open_with_hooks(cx);
+    let tx = pushed.borrow().clone().unwrap();
+    tx.try_send(Update::SharedBuildFolderSetting(true)).unwrap();
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        commands.borrow_mut().clear();
+        window.click("open-settings", cx);
+        window.render_frame(cx);
+    });
+    assert!(commands.borrow().contains(&Command::MeasureBuildCache));
+    tx.try_send(Update::BuildCacheSize(3 * 1024 * 1024 * 1024))
+        .unwrap();
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.click("settings-nav-threads", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("settings-shared-build-folder").is_some());
+        commands.borrow_mut().clear();
+        window.click("settings-shared-build-folder-switch", cx);
+        window.render_frame(cx);
+        window.click("settings-clear-build-cache", cx);
+        window.render_frame(cx);
+    });
+    assert_eq!(
+        commands.borrow().clone(),
+        vec![
+            Command::SetSharedBuildFolder { enabled: false },
+            Command::ClearBuildCache,
+        ]
+    );
+    assert_eq!(
+        cx.read(|cx| workspace.read(cx).state().build_cache_label()),
+        Some("Clear build cache (3.0 GB)".to_owned())
+    );
+    assert_eq!(
+        cx.read(|cx| workspace.read(cx).state().shared_build_folder()),
+        Some(false)
     );
 }
 

@@ -1,6 +1,6 @@
 //! Kiln's own server settings, kept in `<home>/settings.json` next to the ones T3 defines. They
-//! are read where they are used and never sent to clients (T3's settings schema has no place for
-//! them).
+//! are read where they are used. `worktreeBranchPrefix` is never sent to clients;
+//! `sharedBuildFolderEnabled` is (see [`crate::settings_store`]), so Settings can switch it.
 
 use std::path::Path;
 
@@ -35,6 +35,16 @@ pub fn worktree_branch_prefix(home: &Path) -> String {
             }
         }
     }
+}
+
+/// `sharedBuildFolderEnabled` from `settings.json`: whether worktrees share a build folder
+/// ([`crate::build_dir`]). On unless the file says `false`.
+pub fn shared_build_folder_enabled(home: &Path) -> bool {
+    std::fs::read_to_string(home.join("settings.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|file| file.get(crate::build_dir::ENABLED_KEY)?.as_bool())
+        .unwrap_or(true)
 }
 
 fn valid_prefix(prefix: &str) -> bool {

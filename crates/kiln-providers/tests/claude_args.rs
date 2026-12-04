@@ -20,6 +20,7 @@ fn input(native_thread: NativeThread, runtime_policy: RuntimePolicy) -> OpenSess
         append_system_prompt: None,
         title: None,
         resume_session_at: None,
+        env: Vec::new(),
     }
 }
 
@@ -171,4 +172,31 @@ fn runtime_modes_map_to_claude_permission_modes() {
     assert_eq!(mode(RuntimeMode::AutoAcceptEdits), "acceptEdits");
     assert_eq!(mode(RuntimeMode::Auto), "auto");
     assert_eq!(mode(RuntimeMode::FullAccess), "bypassPermissions");
+}
+
+#[test]
+fn the_session_env_reaches_claude_and_the_instance_env_wins_over_it() {
+    let mut input = input(
+        NativeThread::Start("11111111-2222-4333-8444-555555555555".into()),
+        RuntimePolicy {
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+        },
+    );
+    input.env = vec![("CARGO_TARGET_DIR".into(), "/shared".into())];
+    let spec = launch_spec(&PathBuf::from("claude"), &input, &[]);
+    assert!(
+        spec.env
+            .contains(&("CARGO_TARGET_DIR".into(), "/shared".into()))
+    );
+    // `Command::envs` keeps the last value of a key: the instance's comes later.
+    let instance = [("CARGO_TARGET_DIR".to_string(), "/mine".to_string())];
+    let spec = launch_spec(&PathBuf::from("claude"), &input, &instance);
+    let last = spec
+        .env
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "CARGO_TARGET_DIR")
+        .unwrap();
+    assert_eq!(last.1, "/mine");
 }

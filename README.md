@@ -55,6 +55,22 @@ a terminal. Started from Finder the app also moves from `/` to your home directo
 isn't a terminal it logs to `~/.kiln/logs/kiln.log` too (the previous run's in `kiln.previous.log`;
 `RUST_LOG=info` for more).
 
+## Worktrees share one build folder
+
+Every git worktree used to build Rust into a `target/` of its own, several GB each. When Kiln starts
+an agent, a terminal or a setup script inside a linked worktree, it sets `CARGO_TARGET_DIR` to one
+folder per repository, `~/.kiln/build/<repo>-<hash>`, so dependencies are built once for all of its
+worktrees. The main checkout keeps its own `target/`, so your builds there never wait on an agent's
+lock. Nothing changes when a target dir is already chosen: `CARGO_TARGET_DIR` or
+`CARGO_BUILD_TARGET_DIR` in the environment Kiln runs with, or `build.target-dir` in a
+`.cargo/config.toml` cargo would read (the repository's, or `$CARGO_HOME`'s). Agents building in
+several worktrees at once take turns on cargo's build lock.
+
+Settings → Threads → Build folder turns it off (`sharedBuildFolderEnabled` in
+`~/.kiln/settings.json`) and has **Clear build cache (size)**, which deletes `~/.kiln/build`.
+Removing a worktree deletes a `target/` inside it with the rest of its files and never touches the
+shared folder. Binaries land in the shared folder: use `cargo run`, or `$CARGO_TARGET_DIR/debug/…`.
+
 ## Running the server and pairing a phone
 
 ```sh

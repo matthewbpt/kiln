@@ -140,6 +140,9 @@ pub struct OpenSessionInput {
     /// Claude only: resume the native thread as it stood at this message (the rewind point of
     /// a checkpoint rollback), not at its latest message.
     pub resume_session_at: Option<String>,
+    /// Extra environment for this session's agent and the commands it runs (e.g. the shared
+    /// build folder's `CARGO_TARGET_DIR`). The instance's own `env` wins over it.
+    pub env: Vec<(String, String)>,
 }
 
 /// Which native thread a session binds to.

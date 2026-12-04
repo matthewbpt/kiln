@@ -214,6 +214,11 @@ impl ProviderAdapter for CodexAdapter {
             },
         });
         let server = self.server(&input.cwd).await?;
+        // The app-server already runs with the instance's env; it wins over the session's.
+        let mut input = input;
+        input
+            .env
+            .retain(|(key, _)| !self.config.env.iter().any(|(own, _)| own == key));
         let session = session::CodexSession::open(server, &input, events).await?;
         Ok((Box::new(session), stream))
     }

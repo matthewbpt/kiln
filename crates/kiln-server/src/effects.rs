@@ -573,6 +573,7 @@ impl OrchestratorEffects {
             append_system_prompt,
             title: Some(thread.title.clone()),
             resume_session_at,
+            env: crate::build_dir::spawn_env(&orchestrator.inner.home, cwd),
         };
         let (session, mut events) = spec
             .instance
