@@ -101,3 +101,28 @@ async fn loader_never_fails() {
         Some("x.svg")
     );
 }
+
+/// DISK1R: this repository's own `t3.json` cleans a settled thread's build output with
+/// `cargo clean` (its settle script); nothing runs it when a worktree is created.
+#[tokio::test]
+async fn this_repositorys_t3_json_cleans_build_output_on_settle() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let file = load_t3_project_file(&root).await.expect("t3.json loads");
+    assert_eq!(
+        file.schema.as_deref(),
+        Some(kiln_git::project_file::T3_PROJECT_FILE_SCHEMA_URL)
+    );
+    let scripts = file.scripts.expect("scripts");
+    // As `settle_project_script`: the first script with `runOnSettle`.
+    let settle = scripts
+        .iter()
+        .find(|s| s.run_on_settle == Some(true))
+        .expect("a settle script");
+    assert_eq!(settle.name, "Clean build output");
+    assert_eq!(settle.command, "cargo clean");
+    assert!(
+        scripts
+            .iter()
+            .all(|s| s.run_on_worktree_create != Some(true))
+    );
+}
