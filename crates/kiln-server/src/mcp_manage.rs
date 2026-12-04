@@ -478,7 +478,13 @@ impl OrchestratorApi {
         let setup_script = if input.run_setup_script == Some(false) {
             json!({"status": "skipped"})
         } else {
-            run_handoff_setup(&root, &created.path, &project).await
+            run_handoff_setup(
+                &self.orchestrator.inner.home,
+                &root,
+                &created.path,
+                &project,
+            )
+            .await
         };
         let scheduled = continuation["status"] == "scheduled";
         Ok(json!({
@@ -500,6 +506,7 @@ impl OrchestratorApi {
 
 /// Runs the project's worktree-create script (project script, else `t3.json`'s) to completion.
 async fn run_handoff_setup(
+    home: &Path,
     root: &Path,
     worktree: &Path,
     project: &kiln_protocol::orchestration::ProjectShell,
@@ -510,7 +517,9 @@ async fn run_handoff_setup(
     let context = kiln_git::scripts::ScriptContext {
         project_root: root,
         worktree_path: Some(worktree),
-        extra_env: Default::default(),
+        extra_env: crate::build_dir::spawn_env(home, worktree)
+            .into_iter()
+            .collect(),
     };
     match kiln_git::scripts::run_project_script(&script, &context).await {
         Ok(run) if run.exit_code == Some(0) => json!({

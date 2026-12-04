@@ -153,6 +153,8 @@ struct Hub {
     linked_environments: Option<bool>,
     /// The local server's usage-limit settings, for late subscribers.
     limit_recovery: Option<crate::model::LimitRecoverySettings>,
+    /// The local server's `sharedBuildFolderEnabled`, for late subscribers.
+    shared_build_folder: Option<bool>,
 }
 
 impl Hub {
@@ -189,6 +191,7 @@ impl Hub {
             Update::NetworkAccessChanged(network) => self.network = Some((**network).clone()),
             Update::LinkedEnvironmentsSetting(on) => self.linked_environments = Some(*on),
             Update::LimitRecoverySettings(settings) => self.limit_recovery = Some(*settings),
+            Update::SharedBuildFolderSetting(on) => self.shared_build_folder = Some(*on),
             Update::ProjectRemoved(id) => self.forget_project(id),
             Update::ThreadUpserted(shell) => {
                 if let Some(env) = self.project_env.get(&shell.project_id) {
@@ -538,6 +541,7 @@ async fn watch_environment(shared: Arc<Shared>, client: Arc<EnvironmentClient>) 
     let mut catalog: Option<Catalog> = None;
     let mut linked_setting: Option<bool> = None;
     let mut limit_settings: Option<crate::model::LimitRecoverySettings> = None;
+    let mut build_folder_setting: Option<bool> = None;
     loop {
         let label = match kind {
             EnvironmentKind::Local => LOCAL_LABEL.to_owned(),
@@ -587,6 +591,14 @@ async fn watch_environment(shared: Arc<Shared>, client: Arc<EnvironmentClient>) 
             limit_settings = Some(settings);
             shared.broadcast(Update::LimitRecoverySettings(settings));
         }
+        // And Kiln's shared build folder switch (a T3 server has none).
+        if kind == EnvironmentKind::Local
+            && let Some(on) = shared_build_folder_setting(&client)
+            && build_folder_setting != Some(on)
+        {
+            build_folder_setting = Some(on);
+            shared.broadcast(Update::SharedBuildFolderSetting(on));
+        }
         shared.ensure_subscription();
         tokio::select! {
             more = connection.changed() => if !more { break },
@@ -601,6 +613,17 @@ fn limit_recovery_settings(
     client: &EnvironmentClient,
 ) -> Option<crate::model::LimitRecoverySettings> {
     crate::model::LimitRecoverySettings::from_settings(&client.config().read().as_ref()?.settings)
+}
+
+/// `config.settings.sharedBuildFolderEnabled` of an environment (Kiln servers only).
+fn shared_build_folder_setting(client: &EnvironmentClient) -> Option<bool> {
+    client
+        .config()
+        .read()
+        .as_ref()?
+        .settings
+        .get(kiln_server::build_dir::ENABLED_KEY)?
+        .as_bool()
 }
 
 /// `config.settings.linkedEnvironmentsEnabled` of an environment, once its config is known.
@@ -889,6 +912,58 @@ impl ClientBackend {
                     shared.broadcast(Update::LimitRecoverySettings(held));
                 }
             }
+        });
+    }
+
+    /// Settings → Threads → Build folder: `server.updateSettings` on this computer's server. Its
+    /// config stream brings the change back; a failure puts back what the server still holds.
+    fn set_shared_build_folder(&self, enabled: bool) {
+        let shared = self.shared.clone();
+        let client = self.local_client();
+        self.shared.handle.spawn(async move {
+            let Some(client) = client else {
+                shared.broadcast(Update::ActionFailed {
+                    message: "Could not change Shared build folder: this computer's server is not connected".into(),
+                });
+                return;
+            };
+            let patch =
+                serde_json::json!({"patch": {kiln_server::build_dir::ENABLED_KEY: enabled}});
+            if let Err(error) = client.call("server.updateSettings", patch).await {
+                shared.broadcast(Update::ActionFailed {
+                    message: format!("Could not change Shared build folder: {error}"),
+                });
+                if let Some(held) = shared_build_folder_setting(&client) {
+                    shared.broadcast(Update::SharedBuildFolderSetting(held));
+                }
+            }
+        });
+    }
+
+    /// Measures (and with `clear`, first deletes) the shared build folders of this computer's
+    /// server, on disk under its home: the app and its server share one.
+    fn build_cache(&self, clear: bool) {
+        let Some(home) = self.shared.host.get().map(|host| host.home().to_path_buf()) else {
+            return;
+        };
+        let shared = self.shared.clone();
+        self.shared.handle.spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                let cleared = if clear {
+                    kiln_server::build_dir::clear(&home)
+                } else {
+                    Ok(())
+                };
+                (cleared, kiln_server::build_dir::size(&home))
+            })
+            .await;
+            let Ok((cleared, bytes)) = result else { return };
+            if let Err(error) = cleared {
+                shared.broadcast(Update::ActionFailed {
+                    message: format!("Could not clear the build cache: {error}"),
+                });
+            }
+            shared.broadcast(Update::BuildCacheSize(bytes));
         });
     }
 
@@ -1757,6 +1832,9 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::SetRemoteAccess { .. }
         | Command::SetLinkedEnvironments { .. }
         | Command::SetLimitRecoverySetting { .. }
+        | Command::SetSharedBuildFolder { .. }
+        | Command::MeasureBuildCache
+        | Command::ClearBuildCache
         | Command::CreatePairingLink { .. }
         | Command::RevokeDevice { .. }
         | Command::RevokePairingLink { .. }
@@ -1850,6 +1928,9 @@ impl Backend for ClientBackend {
         if let Some(settings) = hub.limit_recovery {
             let _ = tx.try_send(Update::LimitRecoverySettings(settings));
         }
+        if let Some(on) = hub.shared_build_folder {
+            let _ = tx.try_send(Update::SharedBuildFolderSetting(on));
+        }
         hub.subscribers.push(tx);
         rx
     }
@@ -1901,6 +1982,9 @@ impl Backend for ClientBackend {
             Command::SetLimitRecoverySetting { setting, enabled } => {
                 self.set_limit_recovery_setting(setting, enabled)
             }
+            Command::SetSharedBuildFolder { enabled } => self.set_shared_build_folder(enabled),
+            Command::MeasureBuildCache => self.build_cache(false),
+            Command::ClearBuildCache => self.build_cache(true),
             command @ (Command::RefreshNetworkAccess
             | Command::SetRemoteAccess { .. }
             | Command::CreatePairingLink { .. }

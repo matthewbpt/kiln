@@ -137,6 +137,7 @@ fn new_thread_params_set_the_thread_env_and_default_config() {
         model: "gpt-6-luna",
         mcp: None,
         stdio_mcp_servers: &["playwright".to_string()],
+        env: &[],
     });
     assert_eq!(
         params,
@@ -166,6 +167,7 @@ fn injects_the_t3_mcp_server_twice_one_of_them_direct_only() {
         model: "m",
         mcp: Some(&mcp),
         stdio_mcp_servers: &[],
+        env: &[],
     });
     let config = &params["config"];
     assert_eq!(
@@ -186,5 +188,22 @@ fn injects_the_t3_mcp_server_twice_one_of_them_direct_only() {
             "enabled_tools": ["t3_thread_wait", "delegate_task"],
             "omit_tools_from": ["code_mode", "deferred"],
         })
+    );
+}
+
+#[test]
+fn the_session_env_goes_in_the_threads_shell_policy() {
+    let env = vec![("CARGO_TARGET_DIR".to_string(), "/shared".to_string())];
+    let params = thread_params(&ThreadParams {
+        thread_id: "thread-1",
+        cwd: "/work",
+        model: "gpt",
+        mcp: None,
+        stdio_mcp_servers: &[],
+        env: &env,
+    });
+    assert_eq!(
+        params["config"]["shell_environment_policy.set.CARGO_TARGET_DIR"],
+        "/shared"
     );
 }

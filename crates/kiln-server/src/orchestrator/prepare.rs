@@ -249,7 +249,7 @@ impl Orchestrator {
                 "threadId": thread_id, "runId": run_id, "phase": "setup",
             }))
             .await?;
-            run_setup_script(&root, cwd, &project, run).await?;
+            run_setup_script(&self.inner.home, &root, cwd, &project, run).await?;
         }
 
         self.command(json!({
@@ -296,6 +296,7 @@ pub(crate) async fn setup_script(
 }
 
 async fn run_setup_script(
+    home: &Path,
     root: &Path,
     worktree: &Path,
     project: &kiln_protocol::orchestration::ProjectShell,
@@ -304,10 +305,13 @@ async fn run_setup_script(
     let Some(script) = setup_script(root, project).await else {
         return Ok(());
     };
+    let extra_env: std::collections::BTreeMap<_, _> = crate::build_dir::spawn_env(home, worktree)
+        .into_iter()
+        .collect();
     let context = ScriptContext {
         project_root: root,
         worktree_path: Some(worktree),
-        extra_env: Default::default(),
+        extra_env: extra_env.clone(),
     };
     if script.r#async == Some(true) {
         // Not waited for: it runs beside the agent.
@@ -317,7 +321,7 @@ async fn run_setup_script(
             let context = ScriptContext {
                 project_root: &root,
                 worktree_path: Some(&worktree),
-                extra_env: Default::default(),
+                extra_env,
             };
             if let Err(error) = kiln_git::scripts::run_project_script(&script, &context).await {
                 tracing::warn!(%error, "async setup script failed to run");

@@ -1076,6 +1076,34 @@ order: project override, then environment setting, then `t3.json`, then the buil
   (`packages/contracts/src/settings.ts:1189`; `apps/server/src/storageCleanup.ts:129-330`), using
   `git worktree remove` (`vcs/worktreeRemoval.ts`). A worktree shared by a chain of subagents or
   side chats belongs to the root of that chain.
+- **Removal and build output (checked for DISK1).** T3 removes a linked worktree itself
+  (`vcs/worktreeRemoval.ts` `removeLinkedWorktree`): it mirrors Git's checks (registered worktree,
+  lock file, and without `force` no submodules and an empty
+  `git -c status.showUntrackedFiles=normal status --porcelain --ignore-submodules=none`), deletes
+  every entry but `.git`, then `.git`, then runs `git --git-dir=<common> worktree remove [--force]`
+  to drop the metadata. Git's status omits ignored files, so an ignored `target/` never blocks a
+  plain removal and is deleted with the folder; an untracked one needs `--force`. Storage cleanup
+  (`storageCleanup.ts:965-977`) only keeps a worktree for ignored files when
+  `worktreeKeepWhen` is `any-local-files` (`node_modules/` excepted). **Kiln:** `remove_worktree`
+  runs `git worktree remove [--force]` directly, with the same outcome for `target/`
+  (`kiln-git/tests/worktree.rs`); Kiln has no storage-cleanup pass yet.
+- **Shared build folder (Kiln only, DISK1).** Whatever Kiln starts with a cwd inside a linked
+  worktree (provider sessions, server terminals, setup scripts) gets
+  `CARGO_TARGET_DIR=<home>/build/<repo name>-<sha256(realpath(git common dir))[0:16]>`, one folder
+  per repository (`kiln-server/src/build_dir.rs`). Not set when the setting
+  `sharedBuildFolderEnabled` is `false`, when cwd is a main checkout or not in a repository, when
+  `CARGO_TARGET_DIR` / `CARGO_BUILD_TARGET_DIR` is set in the server's environment, or when a
+  `.cargo/config[.toml]` in cwd's ancestors or `$CARGO_HOME` (default `$HOME/.cargo`) has
+  `build.target-dir`. A provider instance's own `env` and a terminal's requested `env` win over
+  it. Claude and ACP get it in the process environment; Codex, whose one app-server serves many
+  threads, gets `shell_environment_policy.set.CARGO_TARGET_DIR` in the thread's config. The
+  setting is reported in `server.getConfig` / `settingsUpdated` and accepted by
+  `server.updateSettings` (T3 clients' Effect Schema decoding ignores the extra key). Settings →
+  Threads → Build folder switches it and clears `<home>/build` (the app measures and deletes it
+  on disk, as it shares its server's home). Worktree removal never touches `<home>/build`.
+  Location: not the main checkout's `target/`, because cargo locks the whole target dir for a
+  build, so the user's builds would queue behind agents', and agents' different sources would
+  churn the user's incremental caches; worktrees of one repository still queue on each other.
 - **Settle scripts:** a project script with `runOnSettle` runs when a thread settles. It gets a
   terminal id `settle-<id>-<8 hex>`, and `stopOnSettle` scripts are stopped
   (`ProjectSetupScriptRunner.ts:505-509`; `ThreadSettlementService.ts:59`).

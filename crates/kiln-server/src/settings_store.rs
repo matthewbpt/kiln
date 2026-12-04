@@ -4,6 +4,9 @@
 //!
 //! Only `linkedEnvironmentsEnabled` acts on the running server here (it is the shared
 //! [`LinksFlag`]); the rest are kept and reported for the clients that read them.
+//!
+//! Kiln adds `sharedBuildFolderEnabled` ([`crate::build_dir`]) so its Settings can switch it.
+//! T3 clients decode settings with Effect Schema, which ignores keys it does not know.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -16,6 +19,13 @@ use crate::peer::LinksFlag;
 
 const FILE: &str = "settings.json";
 const LINKED_ENVIRONMENTS: &str = "linkedEnvironmentsEnabled";
+
+/// T3's defaults plus Kiln's own settings.
+fn defaults() -> Value {
+    let mut settings = default_server_settings();
+    settings[crate::build_dir::ENABLED_KEY] = Value::Bool(true);
+    settings
+}
 
 /// The settings of one server.
 pub struct ServerSettings {
@@ -74,7 +84,7 @@ impl ServerSettings {
     /// The settings as they stand: the defaults, each known key the file sets, and whether
     /// Linked environments is on.
     pub fn current(&self) -> Value {
-        let mut settings = default_server_settings();
+        let mut settings = defaults();
         if let (Some(settings), Value::Object(file)) =
             (settings.as_object_mut(), read_file(&self.path))
         {
@@ -100,7 +110,7 @@ impl ServerSettings {
         let Value::Object(patch) = patch else {
             return Err(normalize("the patch is not an object"));
         };
-        let defaults = default_server_settings();
+        let defaults = defaults();
         for (key, value) in patch {
             match defaults.get(key) {
                 Some(default) if same_kind(default, value) => {}

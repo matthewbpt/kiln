@@ -65,6 +65,9 @@ struct DemoInner {
     linked_environments: bool,
     /// The pretend server's usage-limit settings (Settings → Threads).
     limit_recovery: crate::model::LimitRecoverySettings,
+    /// The pretend server's `sharedBuildFolderEnabled` and build folder size (Settings → Threads).
+    shared_build_folder: bool,
+    build_cache_bytes: u64,
 }
 
 /// The tasks a demo machine starts with: one of each kind of trigger and each way a run ends.
@@ -448,6 +451,8 @@ impl DemoBackend {
             handle,
             inner: Arc::new(Mutex::new(DemoInner {
                 snapshot,
+                shared_build_folder: true,
+                build_cache_bytes: 3_400_000_000,
                 ..Default::default()
             })),
         }
@@ -527,6 +532,7 @@ impl Backend for DemoBackend {
         let _ = tx.try_send(inner.scheduled_update());
         let _ = tx.try_send(Update::LinkedEnvironmentsSetting(inner.linked_environments));
         let _ = tx.try_send(Update::LimitRecoverySettings(inner.limit_recovery));
+        let _ = tx.try_send(Update::SharedBuildFolderSetting(inner.shared_build_folder));
         inner.subscribers.push(tx);
         rx
     }
@@ -537,6 +543,19 @@ impl Backend for DemoBackend {
                 let mut inner = self.inner.lock().unwrap();
                 inner.linked_environments = enabled;
                 inner.broadcast(Update::LinkedEnvironmentsSetting(enabled));
+            }
+            Command::SetSharedBuildFolder { enabled } => {
+                let mut inner = self.inner.lock().unwrap();
+                inner.shared_build_folder = enabled;
+                inner.broadcast(Update::SharedBuildFolderSetting(enabled));
+            }
+            Command::MeasureBuildCache | Command::ClearBuildCache => {
+                let mut inner = self.inner.lock().unwrap();
+                if command == Command::ClearBuildCache {
+                    inner.build_cache_bytes = 0;
+                }
+                let bytes = inner.build_cache_bytes;
+                inner.broadcast(Update::BuildCacheSize(bytes));
             }
             Command::SetLimitRecoverySetting { setting, enabled } => {
                 let mut inner = self.inner.lock().unwrap();

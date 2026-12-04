@@ -147,6 +147,8 @@ pub struct ThreadParams<'a> {
     pub mcp: Option<&'a McpServerConfig>,
     /// Names of the user's stdio MCP servers (from `config/read`).
     pub stdio_mcp_servers: &'a [String],
+    /// The session's extra environment, for the thread's shell commands.
+    pub env: &'a [(String, String)],
 }
 
 /// The parameters shared by `thread/start` and `thread/resume` (`codexThreadRuntimeParams`).
@@ -165,6 +167,9 @@ pub fn thread_params(input: &ThreadParams<'_>) -> Value {
         format!("shell_environment_policy.set.{THREAD_ENV}"),
         json!(input.thread_id),
     );
+    for (key, value) in input.env {
+        config.insert(format!("shell_environment_policy.set.{key}"), json!(value));
+    }
     // Codex starts the user's stdio MCP servers per thread, outside the shell policy.
     for name in input.stdio_mcp_servers {
         config.insert(

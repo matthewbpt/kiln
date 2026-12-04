@@ -1712,6 +1712,9 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
         | Command::SetRemoteAccess { .. }
         | Command::SetLinkedEnvironments { .. }
         | Command::SetLimitRecoverySetting { .. }
+        | Command::SetSharedBuildFolder { .. }
+        | Command::MeasureBuildCache
+        | Command::ClearBuildCache
         | Command::CreatePairingLink { .. }
         | Command::RevokeDevice { .. }
         | Command::RevokePairingLink { .. }

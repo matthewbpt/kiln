@@ -126,3 +126,26 @@ async fn a_patch_that_is_not_settings_fails_as_t3s_does() {
     assert_eq!(error["_tag"], "ServerSettingsError", "{error}");
     assert_eq!(error["operation"], "normalize");
 }
+
+/// DISK1: Kiln's shared build folder switch is a server setting, on by default, that Settings
+/// can turn off.
+#[tokio::test]
+async fn the_shared_build_folder_is_a_setting_on_by_default() {
+    let harness = Harness::start().await;
+    let mut rpc = harness.rpc().await;
+    let config = rpc.ok("server.getConfig", json!({})).await;
+    assert_eq!(config["settings"]["sharedBuildFolderEnabled"], true);
+    assert!(kiln_server::server_settings::shared_build_folder_enabled(
+        harness.home.path()
+    ));
+    let settings = rpc
+        .ok(
+            "server.updateSettings",
+            json!({"patch": {"sharedBuildFolderEnabled": false}}),
+        )
+        .await;
+    assert_eq!(settings["sharedBuildFolderEnabled"], false);
+    assert!(!kiln_server::server_settings::shared_build_folder_enabled(
+        harness.home.path()
+    ));
+}

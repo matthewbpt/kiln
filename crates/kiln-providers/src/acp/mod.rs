@@ -173,7 +173,9 @@ impl AcpAdapter {
     }
 
     pub fn launch_spec(&self, input: &OpenSessionInput) -> LaunchSpec {
-        let mut env = self.config.env.clone();
+        // The session's env first, so the instance's own wins (`Command::envs` keeps the last).
+        let mut env = input.env.clone();
+        env.extend(self.config.env.iter().cloned());
         env.push(("T3CODE_THREAD_ID".into(), input.thread_id.clone()));
         if let Some(mcp) = &input.mcp {
             env.push(("T3_ACP_MCP_ENDPOINT".into(), mcp.endpoint.clone()));

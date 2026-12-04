@@ -13,6 +13,7 @@
 mod access;
 pub mod attachments;
 pub mod auth;
+pub mod build_dir;
 pub mod cli;
 pub mod effects;
 pub mod environment;
@@ -203,7 +204,13 @@ impl App {
             heartbeat_interval: options.heartbeat_interval,
             shutdown: shutdown_rx,
             orchestrator,
-            terminals: terminal::TerminalManager::new(terminal::ManagerOptions::default()),
+            terminals: terminal::TerminalManager::new(terminal::ManagerOptions {
+                cwd_env: {
+                    let home = options.home.clone();
+                    terminal::CwdEnv::new(move |cwd| build_dir::spawn_env(&home, cwd))
+                },
+                ..terminal::ManagerOptions::default()
+            }),
             connections: Arc::new(access::Connections::new()),
             attachments,
             settings: settings_store::ServerSettings::open(
