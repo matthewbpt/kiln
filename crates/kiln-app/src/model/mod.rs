@@ -258,6 +258,8 @@ pub enum Update {
         action_id: String,
         result: Result<GitActionResult, String>,
     },
+    /// A URL to open in the browser, or why there is none ([`Command::OpenHtmlRender`]).
+    OpenUrl(Result<String, String>),
     /// An image's bytes (`assets.createUrl` then the signed GET), answering a
     /// [`Command::LoadAttachment`].
     AttachmentLoaded {
@@ -350,6 +352,21 @@ pub enum Command {
     },
     Stop {
         thread_id: ThreadId,
+    },
+    /// Fetch a page `html_render` showed and draw it with headless Chrome at the reply column's
+    /// width; answered by [`Update::AttachmentLoaded`] under [`html_render_key`] (a PNG).
+    LoadHtmlRender {
+        thread_id: ThreadId,
+        attachment_id: String,
+        title: String,
+        appearance: kiln_html::Appearance,
+    },
+    /// Open a page `html_render` showed in the browser, through a signed asset URL served
+    /// sandboxed; answered by [`Update::OpenUrl`].
+    OpenHtmlRender {
+        thread_id: ThreadId,
+        attachment_id: String,
+        title: String,
     },
     /// Fetch an image a message names by path (`assets.createUrl` with a `media-file`, then the
     /// GET); answered by [`Update::AttachmentLoaded`] under [`markdown_image_key`].
@@ -715,6 +732,8 @@ pub enum ProjectChange {
 /// What [`AppState::apply`] changed that a view may need to react to.
 #[derive(Debug, Default)]
 pub struct ApplyOutcome {
+    /// A URL the browser should open ([`Update::OpenUrl`]).
+    pub open_url: Option<String>,
     pub transcript_changes: Vec<(ThreadId, TranscriptChange)>,
     /// Set by [`Update::AddEnvironmentFinished`]: `Err` carries the message to show.
     pub add_environment: Option<Result<(), String>>,
@@ -1086,6 +1105,8 @@ impl AppState {
             }
             Update::TasksLoaded { thread_id, tasks } => self.set_tasks(thread_id, tasks),
             Update::ContextLoaded { thread_id, context } => self.set_context(thread_id, context),
+            Update::OpenUrl(Ok(url)) => out.open_url = Some(url),
+            Update::OpenUrl(Err(error)) => out.action_error = Some(error),
             Update::AttachmentLoaded {
                 attachment_id,
                 result,
@@ -1584,6 +1605,37 @@ impl AppState {
                 Some(Preview::Ready(bytes)) => Some(bytes.clone()),
                 _ => None,
             })
+    }
+
+    /// How far drawing an `html_render` page has come, or `None` before anyone asked.
+    pub fn html_render_preview(
+        &self,
+        attachment_id: &str,
+        appearance: kiln_html::Appearance,
+    ) -> Option<&Preview> {
+        self.previews
+            .get(&html_render_key(attachment_id, appearance))
+    }
+
+    /// Asks once for a picture of a page in this appearance: the load to run, or `None` when it
+    /// is already here or on its way.
+    pub fn request_html_render(
+        &mut self,
+        thread_id: &ThreadId,
+        reference: &kiln_html::HtmlRenderReference,
+        appearance: kiln_html::Appearance,
+    ) -> Option<Command> {
+        let key = html_render_key(&reference.attachment_id, appearance);
+        if self.previews.contains_key(&key) {
+            return None;
+        }
+        self.previews.insert(key, Preview::Loading);
+        Some(Command::LoadHtmlRender {
+            thread_id: thread_id.clone(),
+            attachment_id: reference.attachment_id.clone(),
+            title: reference.title.clone(),
+            appearance,
+        })
     }
 
     /// Whether fetching an attachment's bytes failed (the thumbnail shows a placeholder).
@@ -2460,4 +2512,10 @@ fn default_model() -> ModelSelection {
 /// Where an image a message names by path is kept among the fetched previews.
 pub fn markdown_image_key(thread_id: &ThreadId, source: &str) -> String {
     format!("markdown-image:{}:{source}", thread_id.as_str())
+}
+
+/// The key a picture of an `html_render` page is kept under: one per appearance, as the page
+/// follows the app's theme.
+pub fn html_render_key(attachment_id: &str, appearance: kiln_html::Appearance) -> String {
+    format!("html-render:{}:{attachment_id}", appearance.as_str())
 }

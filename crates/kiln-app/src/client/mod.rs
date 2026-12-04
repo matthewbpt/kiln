@@ -979,6 +979,55 @@ impl ClientBackend {
         });
     }
 
+    /// Fetches a page `html_render` showed and draws it with this machine's headless Chrome at
+    /// the reply column's width, twice as sharp, in the app's appearance.
+    fn load_html_render(
+        &self,
+        thread_id: ThreadId,
+        attachment_id: String,
+        title: String,
+        appearance: kiln_html::Appearance,
+    ) {
+        let shared = self.shared.clone();
+        let client = shared.environment_of(&thread_id);
+        self.shared.handle.spawn(async move {
+            let result = match client {
+                None => Err("The environment is not available.".to_owned()),
+                Some(client) => match client
+                    .fetch_html_render(&attachment_id, &kiln_html::reference::file_name(&title))
+                    .await
+                {
+                    Ok(bytes) => {
+                        draw_html_render(String::from_utf8_lossy(&bytes).into_owned(), appearance)
+                            .await
+                            .map(Arc::<[u8]>::from)
+                    }
+                    Err(error) => Err(error.to_string()),
+                },
+            };
+            shared.broadcast(Update::AttachmentLoaded {
+                attachment_id: crate::model::html_render_key(&attachment_id, appearance),
+                result,
+            });
+        });
+    }
+
+    /// Opens a page `html_render` showed in the browser, served sandboxed by its environment.
+    fn open_html_render(&self, thread_id: ThreadId, attachment_id: String, title: String) {
+        let shared = self.shared.clone();
+        let client = shared.environment_of(&thread_id);
+        self.shared.handle.spawn(async move {
+            let result = match client {
+                None => Err("The environment is not available.".to_owned()),
+                Some(client) => client
+                    .html_render_url(&attachment_id, &kiln_html::reference::file_name(&title))
+                    .await
+                    .map_err(|error| error.to_string()),
+            };
+            shared.broadcast(Update::OpenUrl(result));
+        });
+    }
+
     /// Fetches an image a message names by path, as a `media-file` asset of its thread's
     /// environment (the same way for a local or a remote one).
     fn load_markdown_image(&self, thread_id: ThreadId, source: String) {
@@ -1567,6 +1616,29 @@ async fn discard_all(
     }
 }
 
+/// A picture of a published page (it already carries T3's bootstrap): drawn at the reply
+/// column's width in the app's appearance, at twice the pixels for a sharp card.
+pub async fn draw_html_render(
+    html: String,
+    appearance: kiln_html::Appearance,
+) -> Result<Vec<u8>, String> {
+    use kiln_html::Renderer as _;
+    kiln_html::chrome::ChromeRenderer::system()
+        .capture(kiln_html::CaptureRequest {
+            html,
+            width: kiln_html::reference::HTML_RENDER_COLUMN_WIDTH,
+            appearance,
+            url_fragment: kiln_html::theme::theme_fragment(
+                appearance,
+                kiln_html::theme::DEFAULT_FONTS,
+            ),
+            scale: 2.0,
+        })
+        .await
+        .map(|capture| capture.png)
+        .map_err(|error| error.to_string())
+}
+
 /// Maps one thread command to protocol commands and dispatches them in order.
 async fn run_command(shared: &Arc<Shared>, command: Command) {
     let thread_id = match &command {
@@ -1622,6 +1694,8 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::UpdateProject { .. }
         | Command::LoadArchived { .. }
         | Command::LoadMarkdownImage { .. }
+        | Command::LoadHtmlRender { .. }
+        | Command::OpenHtmlRender { .. }
         | Command::DeleteProject { .. }
         | Command::BrowseDirectory { .. }
         | Command::RemoveEnvironment { .. }
@@ -1885,6 +1959,17 @@ impl Backend for ClientBackend {
             Command::LoadMarkdownImage { thread_id, source } => {
                 self.load_markdown_image(thread_id, source)
             }
+            Command::LoadHtmlRender {
+                thread_id,
+                attachment_id,
+                title,
+                appearance,
+            } => self.load_html_render(thread_id, attachment_id, title, appearance),
+            Command::OpenHtmlRender {
+                thread_id,
+                attachment_id,
+                title,
+            } => self.open_html_render(thread_id, attachment_id, title),
             command @ (Command::RenameProject { .. }
             | Command::SetProjectArchived { .. }
             | Command::SetProjectPinned { .. }

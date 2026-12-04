@@ -2,7 +2,7 @@
 //! recording permission: `GPUI Window::render_to_image`.
 //!
 //!   cargo run -p kiln-app --example screenshot -- out.png [--pair LINK] [--select TITLE]
-//!       [--dialog] [--wait SECS] [--dark] [--no-embedded-server] [--demo]
+//!       [--dialog] [--wait SECS] [--settle SECS] [--dark] [--no-embedded-server] [--demo]
 //!       [--terminal SCRIPT] [--palette [QUERY]] [--settings] [--settings-section SLUG] [--scheduled [form]] [--diff]
 //!       [--list-mode merged|byMachine|byProject] [--open-shelves]
 //!       [--revert N] [--turn-diff N]
@@ -12,6 +12,8 @@
 //!       [--import PATH [--import-steps N]]
 //! `--import PATH` opens the import wizard on a T3 data folder; `--import-steps N` presses
 //! Continue N times (2 s apart) before the capture.
+//! `--settle SECS` waits that long after opening the thread before the shot (default 3; an
+//! `html_render` card needs headless Chrome to draw its page).
 //! `--attach` puts a generated image and a text file in the composer; `--send-attached` also
 //! sends them (with `--demo`, so the transcript shows them as sent).
 //! `--compose TEXT` types TEXT in the composer (`@ma` and `/` open the suggestion popup); `--queue`
@@ -95,6 +97,7 @@ fn main() {
     // Never the app's real port: a screenshot must not collide with a running kiln-server.
     options.port = 0;
     let (mut select, mut dialog, mut wait, mut dark) = (None, false, 4u64, false);
+    let mut settle = 3u64;
     let (mut demo, mut terminal, mut diff) = (false, None::<String>, false);
     let (mut tasks, mut select_thread) = (false, None::<String>);
     let mut open_task = None::<String>;
@@ -120,6 +123,7 @@ fn main() {
             "--select" => select = args.next(),
             "--dialog" => dialog = true,
             "--wait" => wait = args.next().and_then(|s| s.parse().ok()).unwrap_or(wait),
+            "--settle" => settle = args.next().and_then(|s| s.parse().ok()).unwrap_or(settle),
             "--dark" => dark = true,
             "--demo" => demo = true,
             "--diff" => diff = true,
@@ -339,7 +343,9 @@ fn main() {
                         view.update(cx, |ws, cx| ws.import_continue_for_screenshot(cx))
                     });
                 }
-                cx.background_executor().timer(Duration::from_secs(3)).await;
+                cx.background_executor()
+                    .timer(Duration::from_secs(settle))
+                    .await;
                 if search_open {
                     // Open the first message hit, as a click would, and let the list settle on it.
                     let _ = window.update(cx, |_, window, cx| {

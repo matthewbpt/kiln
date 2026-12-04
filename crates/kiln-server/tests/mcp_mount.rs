@@ -62,7 +62,8 @@ async fn the_mcp_router_serves_beside_the_built_in_routes() {
         .await
         .unwrap();
     // 20 orchestration tools, the three link tools (Linked environments is on), the seven pull
-    // request tools, the eight issue tools, `request_secret` and `send_to_user`.
+    // request tools, the eight issue tools, `request_secret`, `send_to_user`, `html_render` and
+    // `html_preview`.
     // `t3_background_wait` shows only to sessions whose provider can wait (this grant has no
     // `background-wait`).
     let names: Vec<&str> = tools["result"]["tools"]
@@ -71,8 +72,9 @@ async fn the_mcp_router_serves_beside_the_built_in_routes() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names.len(), 40);
+    assert_eq!(names.len(), 42);
     assert!(names.contains(&"request_secret") && names.contains(&"send_to_user"));
+    assert!(names.contains(&"html_render") && names.contains(&"html_preview"));
     assert!(!names.contains(&"t3_background_wait"));
 
     // The environment's own auth does not apply to `/mcp`, and `/mcp` tokens do not apply to it.

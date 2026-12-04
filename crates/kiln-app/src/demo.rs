@@ -16,6 +16,31 @@ mod files;
 
 /// In-memory backend with seeded demo data and a scripted fake agent.
 /// Async work runs on the tokio runtime behind `handle`.
+/// The page the demo's `html_render` card shows: a one-series bar chart in T3's theme variables.
+const DEMO_CHART_HTML: &str = r#"<!doctype html><html><head><style>
+.chart{position:relative}
+h3{margin:0 0 2px;font-size:14px;font-weight:600}
+p.sub{margin:0 0 12px;color:var(--muted-foreground);font-size:12px}
+.plot{position:relative;height:200px;display:flex;align-items:flex-end;gap:2px;border-bottom:1px solid var(--border)}
+.grid{position:absolute;left:36px;right:0;border-top:1px solid var(--border);opacity:.6}
+.grid span{position:absolute;right:100%;margin-right:6px;transform:translateY(-50%);font-size:11px;color:var(--muted-foreground)}
+.bars{display:flex;align-items:flex-end;gap:8px;width:100%;height:100%;margin-left:36px}
+.bar{flex:1;background:var(--chart-1);border-radius:4px 4px 0 0;position:relative}
+.bar:hover{filter:brightness(1.15)}
+.bar b{position:absolute;bottom:100%;left:50%;transform:translateX(-50%);margin-bottom:4px;font-size:11px;font-weight:600;white-space:nowrap}
+.labels{display:flex;gap:8px;margin-left:36px;margin-top:6px}
+.labels span{flex:1;text-align:center;font-size:11px;color:var(--muted-foreground)}
+</style></head><body><div class="chart">
+<h3>Weekly test runs</h3><p class="sub">Workspace test runs per week, last 8 weeks</p>
+<div class="plot" id="plot"></div><div class="labels" id="labels"></div>
+</div><script>
+const data=[["W1",42],["W2",55],["W3",48],["W4",71],["W5",66],["W6",83],["W7",79],["W8",97]];
+const max=100,plot=document.getElementById("plot"),labels=document.getElementById("labels");
+for(const v of [0,25,50,75,100]){const g=document.createElement("div");g.className="grid";g.style.bottom=(v/max*100)+"%";g.innerHTML="<span>"+v+"</span>";plot.appendChild(g);}
+const bars=document.createElement("div");bars.className="bars";plot.appendChild(bars);
+data.forEach(([w,v],i)=>{const b=document.createElement("div");b.className="bar";b.style.height=(v/max*100)+"%";b.title=w+": "+v+" runs";if(i===data.length-1)b.innerHTML="<b>"+v+"</b>";bars.appendChild(b);const l=document.createElement("span");l.textContent=w;labels.appendChild(l);});
+</script></body></html>"#;
+
 pub struct DemoBackend {
     handle: Handle,
     inner: Arc<Mutex<DemoInner>>,
@@ -860,6 +885,25 @@ impl Backend for DemoBackend {
                         result,
                     });
             }
+            // The demo's page is drawn with this machine's headless Chrome, as the app draws one.
+            Command::LoadHtmlRender {
+                attachment_id,
+                appearance,
+                ..
+            } => {
+                let inner = self.inner.clone();
+                self.handle.spawn(async move {
+                    let html = kiln_html::theme::inject_bootstrap(DEMO_CHART_HTML);
+                    let result = crate::client::draw_html_render(html, appearance)
+                        .await
+                        .map(std::sync::Arc::<[u8]>::from);
+                    inner.lock().unwrap().broadcast(Update::AttachmentLoaded {
+                        attachment_id: crate::model::html_render_key(&attachment_id, appearance),
+                        result,
+                    });
+                });
+            }
+            Command::OpenHtmlRender { .. } => {}
             Command::LoadIssue { link, .. } => {
                 let status = demo_issue_status(&link);
                 self.inner.lock().unwrap().broadcast(Update::IssueLoaded {
@@ -2071,6 +2115,15 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
                     secret: true,
                 }],
                 status: SecretCardStatus::Pending,
+            }),
+        ),
+        item(
+            "g8",
+            ItemKind::HtmlRender(kiln_html::HtmlRenderReference {
+                attachment_id: "demo-weekly-test-runs-html".into(),
+                title: "Weekly test runs".into(),
+                height: 280,
+                heights: None,
             }),
         ),
     ];
