@@ -689,6 +689,59 @@ signed client_id). Its label is the `T3 Code · …` name, and it appears in B's
    `"The user linked X with auto access. Pass environmentId <id> to act there."`.
    This wake path is the same one other background notifications use.
 
+Details that matter for compatibility (all implemented in Kiln, LINK1: `kiln-domain`
+`decide/link.rs`, `kiln-server` `peer/link_requests.rs`, `kiln-app` `ui/link_card.rs`):
+
+- **Order of checks in `request`:** a thread caller is required; Linked environments must be on
+  (`capability_denied`, `LINKED_ENVIRONMENTS_OFF`; the tool is also hidden from `tools/list` while
+  off); `url` and `environmentId` together are `invalid_request` ("Pass either environmentId or
+  url, not both. Pass neither to let the user pick the machine."); an unexpired link to the named
+  `environmentId` answers `{status:"linked", environmentId, label, access}` at once (and, with a
+  `clientRequestId`, closes that request's still-pending card as linked without waking anyone);
+  a retry with the same `clientRequestId` returns the card's current outcome (`resultOf`); there
+  must be an active run with a root node (`parent_not_active`, "Asking to link an environment
+  requires an active run owned by this MCP provider session.").
+- **Card id** `turn-item:link-request:<enc thread>:<enc requestNamespace>:<enc key>` where the key
+  is the `clientRequestId` or a fresh UUID. **Command ids**:
+  `command:mcp:<enc ns>:link-pending:<enc key>` to open it, `link-request:<card>:<linkStatus>` to
+  answer, `link-request:<card>:linked-on-retry` to close it on a retry.
+- **`link_request.record`** (internal: `orchestration.dispatchCommand` refuses it as an unknown
+  variant) carries `{threadId, runId, nodeId, turnItemId, url?, reason, environmentId?, label?,
+  hint?, requestedAccess?, linkStatus, linkedEnvironmentId?, linkedLabel?, linkedAccess?,
+  failure?, answeringTurnItemIds?, wake?: {messageId, text, notification}}`. A new card needs its
+  run's current root and a live run; an answer may land after the run ended. An answered card
+  stays answered (the command records nothing). The item's `status` is `waiting` / `completed`
+  (linked) / `failed` / `cancelled` (declined or cancelled); its `title` is `label ?? url ??
+  "Link an environment"`. A **linked** answer also cancels older pending cards that asked for the
+  same machine and access (`askedForLinkedMachine`: same `requestedAccess`, and the same
+  `environmentId`, or the same `url`, or a non-empty `hint` equal to the linked label), except
+  cards in `answeringTurnItemIds`. The wake is dispatched as a `message.dispatch`
+  (`queue_after_active`, `createdBy: agent`, `creationSource: server`, the same `commandId`) in the
+  same commit, never into an archived or deleted thread.
+- **`thread.stop`, `thread.settle`, `thread.archive`** cancel the thread's pending link cards
+  without waking anyone (`closePendingLinkRequests`).
+- **Answer (`peerLinks.answerRequest`, `access:write`):** errors are
+  `{_tag:"PeerLinkRequestError", reason: load_failed|not_found|already_answered|record_failed}`.
+  A link the other environment refuses is not an error: the card closes `failed` with the link
+  error's message. A `link` answer with an `environmentId` to a card that has both `url` and
+  `environmentId` fails ("This request is from before an update. Ask for the link again.").
+  `use-existing` needs an unexpired link ("That environment is no longer linked here, or its link
+  expired. Link it again.").
+- **Wake texts** (`outcomeNotice`; `target = url ?? environmentId ?? "a machine"`):
+  linked `"The user linked <label> with <access> access. Pass environmentId <id> to act there."`
+  (summary `Linked <label>`, outcome `completed`); failed `"Linking <target> failed: <failure>.
+  Call t3_environment_link again if the user still wants it."` (`Could not link <target>`,
+  `failed`); declined/cancelled `"The user declined to link <target>."` (`Declined to link
+  <target>`, `cancelled`). The wake message id is `message:link-request:<card>`.
+- **T3's card** (`apps/web/src/components/chat/LinkRequestCard.tsx`) heads "Link a machine to this
+  environment" / "Link {target} to this environment" with the reason, Decline and "Choose
+  machine…"/"Review link…", which opens a two-step wizard (machine, access) with an address field
+  (`https://machine.tailnet.ts.net`), a pairing code field and "Use this link" for an existing
+  link. Kiln's card does the same in one panel above the composer: existing unexpired links
+  (preselected by `environmentId`, else by a hint that matches a label; none when the agent named
+  an address) or "Another machine" with address, masked pairing code and access, then Link / Use
+  this link / Decline.
+
 ### 3.5 Forwarded MCP calls (`PeerForwarding.ts`, `PeerMcpClient.ts`)
 
 `McpToolAccess.routed` hands a call that names another environment to `PeerForwarding.call`
@@ -870,6 +923,102 @@ peer-link session.
 - **On B**, the thread shows `delegatedFrom` (the remote parent, with a way back), and messages
   from A carry the `T3-Sender-Thread` name.
 - `@`-mentions can reference threads on linked machines.
+
+### 3.11 Kiln-only extensions (LINK1): linking both ways, discovery, access requests
+
+**None of this is T3 wire.** Every route and RPC here is new and namespaced `kiln`; a real T3 peer
+answers 404 / unknown method and Kiln degrades to T3's one-way behaviour. Nothing T3 sends or
+expects changed.
+
+T3 itself offers "Also link … back" only from a client connected to **both** machines with
+`access:write` sessions (`packages/client-runtime/src/linkBatch.ts` `linkBackOffer`: the client
+mints a code on the source with its own session and calls `peerLinks.link` on the target). Kiln
+adds a server-to-server path for the common case where the client only knows one side.
+
+#### Link both ways
+
+- **On A:** `kiln.peerLinks.linkBack {environmentId, access}` (`access:write`, and the caller must
+  hold `access`'s scopes, as `peerLinks.pairLink`). A mints a one-use link pairing code for itself
+  at `access` (the reverse direction: what B's agents may do on A), then `POST
+  /api/kiln/peer-link/link-back` on B with the link's bearer token and
+  `{environmentId, label, port, pairingCode, access}`. The minted code is revoked afterwards
+  whether or not B used it. Result: `{type:"linked", link}` (B's link to A, as B stored it) or
+  `{type:"unsupported", reason: disabled|unknown_link|link_access|unreachable|storage|version|refused, message}`.
+  The forward link stands either way.
+- **On B:** the route admits only the bearer of a link session (no `Origin`), only while Linked
+  environments is on (`403 linked_environments_off`), and only for a **full-access** link
+  (`403 not_a_full_access_link`). B links to `http://<request source address>:<port>` with
+  `expectedEnvironmentId` = the id A gave, so only an address that answers as that environment is
+  kept, and all of `PeerLinks.link`'s checks apply (http only on loopback/tailnet, descriptor
+  capabilities, not self). A link B already holds to that environment is returned unchanged,
+  never replaced. Failures are `422 {error:"link_failed", linkError}`.
+- **Why full access:** a link below full access is fenced and may not change B's links (§3.6);
+  the same rule T3 uses for minting pairing codes over a link (`POST /api/peer-link/client-pairing`).
+  A full-access link's agents could already link B anywhere themselves, so this adds no power.
+- **404 / 405** (T3, or an older Kiln): "The other machine doesn't support linking back; link it
+  from there."
+- **App:** Settings → Connections → Link has a *Link both ways* toggle with the reverse access;
+  after `peerLinks.link` succeeds the app calls `kiln.peerLinks.linkBack` and shows the outcome
+  under the links. It does **not** also add each side to the other's saved environments: a saved
+  environment needs a client credential with scopes on the other machine, which T3 hands out only
+  through an explicit "Connect to interact" (`peerLinks.pairClient`, full-access links). Doing it
+  silently would give this app's user a client session on B that nobody asked for.
+
+#### Discovery (`kiln-client::discovery`)
+
+- **Sources:** Tailscale peers from `tailscale status --json` (online peers, first IPv4 Tailscale
+  address, else the MagicDNS name; the CLI is behind a seam, never run in tests), and hosts from
+  `~/.ssh/config` plus `~/.ssh/known_hosts`, read as T3's desktop app reads them for SSH
+  environments (`packages/ssh/src/config.ts`: `Host` aliases without patterns, `HostName` with
+  `%h`, `Include` with `~` and globs relative to `~/.ssh`, a `Match` block making later values
+  uncertain; known hosts not already named by an alias, skipping hashed entries and patterns).
+- **Probe:** `GET /.well-known/t3/environment` on ports 3773 and 3774 of each host, 1.5 s timeout,
+  all at once, no redirects. A machine that also answers `GET /api/kiln/peer-link/access-requests`
+  (below) is Kiln; otherwise T3. One row per environment id (Tailscale first), this machine left
+  out. The app marks rows Linked (this computer's server has a link) or Saved (an environment this
+  app connects to). mDNS is not used (deferred).
+
+#### Access requests
+
+- `GET /api/kiln/peer-link/access-requests` → `{kiln: true, acceptsAccessRequests}` (setting and
+  Linked environments both on). Unauthenticated; says nothing else.
+- `POST /api/kiln/peer-link/access-requests` `{environmentId, label, requestedAccess}` →
+  `{requestId, pollToken, expiresAt}`. Refusals: `403 origin_not_allowed` (any `Origin` header),
+  `403 access_requests_off`, `403 source_not_allowed`, `400 invalid_request`, `429 rate_limited`,
+  `429 too_many_pending`.
+- `GET /api/kiln/peer-link/access-requests/<id>` with `authorization: Bearer <pollToken>` →
+  `{status: pending|denied|expired|collected}` or, once, `{status:"approved", pairingCode,
+  access}`. Unknown id or wrong token: `404`. Responses are `no-store`.
+- WebSocket RPCs: `kiln.accessRequests.subscribe` (`access:read`, stream of `{enabled, incoming,
+  outgoing}`), `.setEnabled {enabled}`, `.answer {requestId, approve, access?}` (approving at an
+  access needs its scopes), `.request {url, environmentId?, access}` (A sends and follows the
+  request; on approval it calls `PeerLinks.link` with `expectedEnvironmentId` = the id discovery
+  saw, so the code is only spent on that environment).
+- **Design: polling, not a callback.** B never connects to A and A exposes no new route; only the
+  holder of the 256-bit poll token can collect the code, once.
+- **Limits:** off by default (`<home>/access-requests.json`); Linked environments must be on;
+  sources limited to loopback, private LAN (`10/8`, `172.16/12`, `192.168/16`, `169.254/16`,
+  `fc00::/7`, `fe80::/10`) and Tailscale (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`); 5 requests per
+  source address per 10 minutes; at most 5 waiting; each expires after 5 minutes (the minted code
+  has the same TTL); labels and ids are trimmed to 80 characters. Turning the setting off denies
+  what is waiting. Never auto-approved.
+- **App:** a prompt over the window for the oldest waiting request (label and id *as claimed*,
+  source address and Tailscale node name, access picker starting at the requested access, Approve
+  / Deny), and Settings → Sharing & access → *Allow access requests* with the same list.
+  *Request access* appears on found Kiln machines that accept requests, at the link form's access.
+
+#### Threat model (access requests and link-back)
+
+| Threat | Mitigation |
+| ------ | ---------- |
+| Anyone on the internet spams prompts or probes for machines | Off by default; only loopback/LAN/tailnet sources; per-address rate limit; at most 5 waiting; the GET reveals only "Kiln, accepting or not". |
+| A web page in the user's browser POSTs a request (CSRF to `localhost`/LAN) | Any `Origin` header is refused; the request is JSON and still needs the user's approval. |
+| A requester lies about its label or environment id | The prompt labels them as claimed and shows the source address and Tailscale node name (the network's word); the user picks the access; nothing is approved automatically. |
+| Someone else collects the pairing code | The code is only returned to the holder of the poll token, once, and expires with the request. On plain-http LAN it travels unencrypted (as T3's pairing does): prefer Tailscale; A can only link over http to loopback or tailnet addresses anyway (`peerOrigin`). |
+| An approved request links the wrong machine on A's side | A links with `expectedEnvironmentId` = the id it discovered, so the code is only used against an address that answers as that environment. |
+| A compromised link uses link-back to plant a link on B | Only full-access links (which already control B) may ask; B never replaces an existing link; B probes the address and requires the claimed environment id; the new link is listed in B's Settings and can be forgotten. |
+| Link-back leaves a usable code on A | A revokes the minted code after B answers, used or not. |
+| A huge or malformed request | Fields are length-limited and parsed strictly; failures are `400`. |
 
 ---
 

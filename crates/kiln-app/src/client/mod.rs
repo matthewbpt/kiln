@@ -1997,7 +1997,7 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
             shared.report_failure(&thread_id, "Could not answer the link request", error);
         }
         // A new link shows in Settings.
-        refresh_links(&shared, shared.local_client()).await;
+        refresh_links(shared, shared.local_client()).await;
         return;
     }
     if let Command::LoadDiff { scope, request, .. } = &command {
