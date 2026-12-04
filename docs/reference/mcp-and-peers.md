@@ -1011,8 +1011,9 @@ one-line explanation, its access and status, Kiln/T3, and reachability.
   `%h`, `Include` with `~` and globs relative to `~/.ssh`, a `Match` block making later values
   uncertain; known hosts not already named by an alias, skipping hashed entries and patterns).
 - **Probe:** `GET /.well-known/t3/environment` on ports 3773 and 3774 of each host, 1.5 s timeout,
-  all at once, no redirects. A machine that also answers `GET /api/kiln/peer-link/access-requests`
-  (below) is Kiln; otherwise T3. One row per environment id (Tailscale first), this machine left
+  all at once, no redirects. A machine whose `GET /api/kiln/peer-link/access-requests`
+  (below) answers Kiln's `{kiln: true}` is Kiln; otherwise T3 (a current real T3 answers that
+  path with its web app's page, `200 text/html`, not `404`). One row per environment id (Tailscale first), this machine left
   out. The app marks rows Linked (this computer's server has a link) or Saved (an environment this
   app connects to). mDNS is not used (deferred).
 

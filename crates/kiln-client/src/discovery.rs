@@ -471,7 +471,12 @@ pub async fn probe(
         .send()
         .await
     {
-        Ok(response) if response.status().is_success() => response.json::<Value>().await.ok(),
+        // A real T3 may answer any path (its web app), so only Kiln's own answer counts.
+        Ok(response) if response.status().is_success() => response
+            .json::<Value>()
+            .await
+            .ok()
+            .filter(|k| k["kiln"] == true),
         _ => None,
     };
     let accepts = kiln
