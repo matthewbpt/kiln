@@ -96,8 +96,8 @@ pub struct ServerOptions {
     /// Linked environments (`settings.linkedEnvironmentsEnabled`): links to other environments
     /// and from them. On by default here; upstream ships it off while in beta.
     pub linked_environments: bool,
-    /// Serves Kiln-only peer-link extensions (linking back). Off only to stand in for a real T3
-    /// peer in tests.
+    /// Serves Kiln-only peer-link extensions (linking back, and advertises remote worktree tasks).
+    /// Off only to stand in for a real T3 peer in tests.
     pub kiln_peer_extensions: bool,
     /// How long an access request waits for the user (Kiln-only).
     pub access_request_ttl: Duration,
@@ -202,8 +202,15 @@ impl App {
             providers: ProviderRegistry::new(&options.providers, &options.home),
         });
         let links = peer::LinksFlag::new(options.linked_environments);
+        let mut served = environment::descriptor(&environment_id, &label, &options.version);
+        if !options.kiln_peer_extensions {
+            served
+                .capabilities
+                .other
+                .remove(kiln_mcp::forward::KILN_REMOTE_WORKTREE_TASKS);
+        }
         let state = ServerState {
-            descriptor: environment::descriptor(&environment_id, &label, &options.version),
+            descriptor: served,
             auth: std::sync::RwLock::new(environment::auth_descriptor(is_loopback_host(
                 &options.host,
             ))),

@@ -117,6 +117,9 @@ pub struct ResolvedPeerLink {
     pub client_pairing: bool,
     /// And a link pairing code (`capabilities.linkPairingForLink`).
     pub pairing_for_link: bool,
+    /// Kiln-only: runs a delegated task in a worktree of its own
+    /// (`capabilities.kilnRemoteWorktreeTasks`, LINK2).
+    pub remote_worktree_tasks: bool,
 }
 
 /// Whether a peer holds a linked agent to its limits and keeps its work within its link.
@@ -777,6 +780,7 @@ impl PeerLinks {
             serves_threads,
             client_pairing,
             pairing_for_link,
+            remote_worktree_tasks: flag(kiln_mcp::forward::KILN_REMOTE_WORKTREE_TASKS),
         })
     }
 

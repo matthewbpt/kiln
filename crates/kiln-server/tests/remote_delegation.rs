@@ -319,7 +319,7 @@ async fn a_waiting_delegation_returns_the_remote_result_itself() {
 }
 
 #[tokio::test]
-async fn delegating_to_an_environment_that_is_not_linked_or_with_a_worktree_is_refused() {
+async fn delegating_to_an_environment_that_is_not_linked_is_refused() {
     let mut a = Env::start("project-a").await;
     let b = Env::start("project-b").await;
     a.fake.script(|ctx| hold_at(ctx, "parent", "parent done"));
@@ -336,25 +336,6 @@ async fn delegating_to_an_environment_that_is_not_linked_or_with_a_worktree_is_r
     assert_eq!(
         unknown["message"],
         "This environment is not linked to nope. t3_environment_links lists the linked ones."
-    );
-    let b_env = link(&mut a, &b, McpClientAccess::Auto).await["environmentId"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let worktree = agent
-        .tool(
-            "delegate_task",
-            json!({"task": "x", "isolation": "worktree", "target": {"environmentId": b_env}}),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(worktree["code"], "invalid_request");
-    assert!(
-        worktree["message"]
-            .as_str()
-            .unwrap()
-            .contains("isolation \"worktree\" is not supported"),
-        "{worktree}"
     );
     // Nothing was started there.
     assert!(b.fake.turns().is_empty());

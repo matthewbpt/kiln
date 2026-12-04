@@ -87,6 +87,8 @@ pub fn descriptor(
                 "linkClientPairing",
                 "linkPairingForLink",
                 "attachmentUploads",
+                // Kiln-only (LINK2): delegated tasks in a worktree of their own.
+                kiln_mcp::forward::KILN_REMOTE_WORKTREE_TASKS,
             ]
             .into_iter()
             .map(|flag| (flag.to_owned(), serde_json::Value::Bool(true)))

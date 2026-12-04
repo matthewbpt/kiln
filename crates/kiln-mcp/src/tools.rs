@@ -493,6 +493,18 @@ impl Tool {
                 }
             }
         }
+        // Kiln-only (LINK2): accepted but not advertised. A Kiln sends it to a linked Kiln that
+        // advertises `kilnRemoteWorktreeTasks`; T3's own validation refuses it as unknown.
+        let kiln_isolation = match self.id {
+            ToolId::ThreadLaunch => match arguments.remove(forward::KILN_ISOLATION_FIELD) {
+                None => None,
+                Some(Value::String(isolation)) if isolation == "worktree" => {
+                    Some(Value::String(isolation))
+                }
+                Some(_) => return Err(invalid("\"kilnIsolation\" must be \"worktree\".".into())),
+            },
+            _ => None,
+        };
         let unknown: Vec<String> = arguments
             .keys()
             .filter(|k| !self.accepted_arguments.contains(k))
@@ -513,6 +525,9 @@ impl Tool {
             &arguments_value,
         ) {
             return Err(invalid(reason));
+        }
+        if let Some(isolation) = kiln_isolation {
+            arguments.insert(forward::KILN_ISOLATION_FIELD.into(), isolation);
         }
         // `environmentId` is routing. The handler never sees it, so it cannot leak into what
         // it writes. Another environment is a linked one: the call is checked here, then runs

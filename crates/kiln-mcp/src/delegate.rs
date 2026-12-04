@@ -63,31 +63,26 @@ pub(crate) fn refuse_remote_target(
 
 /// A task for another environment runs there as a thread of its own, which the server records
 /// and follows (`RemoteDelegation`). What the tool checks first is the rules of forwarding:
-/// links on, no chaining from fenced work, and no worktree, which needs a commit the other
-/// machine may not have.
+/// links on and no chaining from fenced work. Whether the peer can give the task a worktree
+/// (Kiln-only, LINK2) is the server's to ask.
 pub(crate) fn check_remote_target(
     forwarder: Option<&dyn PeerForwarder>,
     caller: &CallerContext,
     target: Option<&TaskTarget>,
-    isolation: Isolation,
 ) -> Result<(), McpFailure> {
-    let Some(environment) = target
+    if target
         .and_then(|target| target.environment_id.as_deref())
         .filter(|environment| *environment != caller.environment_id.as_str())
-    else {
+        .is_none()
+    {
         return Ok(());
-    };
+    }
     if !forwarder.is_some_and(|f| f.enabled()) {
         return Err(McpFailure::capability_denied(
             crate::forward::LINKED_ENVIRONMENTS_OFF,
         ));
     }
     crate::fence::assert_not_linked(caller, "use this environment's links")?;
-    if isolation == Isolation::Worktree {
-        return Err(McpFailure::invalid_request(format!(
-            "A task in a linked environment runs in that project's checkout; isolation \"worktree\" is not supported there. Omit isolation, or use t3_thread_launch with environmentId ({environment}) and a worktree workspaceStrategy."
-        )));
-    }
     Ok(())
 }
 
@@ -110,12 +105,7 @@ pub(crate) async fn delegate_task(
         Ok(modes) => modes,
         Err(denied) => return Ok(Err(denied)),
     };
-    if let Err(refused) = check_remote_target(
-        forwarder,
-        caller,
-        wire.target.as_ref(),
-        wire.isolation.unwrap_or(Isolation::Shared),
-    ) {
+    if let Err(refused) = check_remote_target(forwarder, caller, wire.target.as_ref()) {
         return Ok(Err(refused));
     }
     let mode = wire.mode.unwrap_or(DelegateMode::Async);
