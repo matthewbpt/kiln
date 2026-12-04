@@ -17,10 +17,44 @@ use serde_json::Value;
 use crate::ServerState;
 use crate::rpc::{Registry, RpcResult};
 
-/// `server.updateSettings` (`providerInstanceMutation` is not supported: no provider settings).
+/// `server.updateSettings`.
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct UpdateSettingsInput {
     patch: Value,
+    provider_instance_mutation: Option<Value>,
+}
+
+/// `requiredScopesForServerSettingsPatch`, and `providers:manage` for a provider instance
+/// mutation (`RpcAuthorization.ts`).
+fn update_settings_scopes(input: &UpdateSettingsInput) -> Vec<AuthScope> {
+    let (mut providers, mut access, mut settings) = (false, false, false);
+    for (key, value) in input.patch.as_object().into_iter().flatten() {
+        if value.is_null() {
+            continue;
+        }
+        match key.as_str() {
+            "requireConnectDeviceApproval" | "enablePreviewTunnel" => access = true,
+            "providers" | "providerInstances" | "usageLimitSources" | "textGenerators"
+            | "secretProviders" => providers = true,
+            _ => settings = true,
+        }
+    }
+    if input.provider_instance_mutation.is_some() && !providers && !access && !settings {
+        return vec![AuthScope::ProvidersManage];
+    }
+    providers |= input.provider_instance_mutation.is_some();
+    let mut scopes = Vec::new();
+    if settings || (!providers && !access) {
+        scopes.push(AuthScope::SettingsWrite);
+    }
+    if providers {
+        scopes.push(AuthScope::ProvidersManage);
+    }
+    if access {
+        scopes.push(AuthScope::AccessWrite);
+    }
+    scopes
 }
 
 /// Payload for methods that take "any non-null" (clients send `{}`).
@@ -48,7 +82,7 @@ pub(crate) fn register(registry: &mut Registry, state: Arc<ServerState>) {
         },
     );
 
-    // Providers are detected at startup; a refresh re-asks them for their models.
+    // Settings → Providers' refresh: look for the binaries again, re-ask them for their models.
     let refresh_state = state.clone();
     registry.register_unary(
         "server.refreshProviders",
@@ -63,6 +97,8 @@ pub(crate) fn register(registry: &mut Registry, state: Arc<ServerState>) {
                         .probe_usage(std::path::PathBuf::from(&state.cwd))
                         .await;
                 } else {
+                    // A CLI installed (or moved) since is found again.
+                    providers.reconfigure();
                     providers
                         .probe_models(std::path::PathBuf::from(&state.cwd))
                         .await;
@@ -77,16 +113,27 @@ pub(crate) fn register(registry: &mut Registry, state: Arc<ServerState>) {
     );
 
     // T3's Settings switches (Labs → Linked environments, …): patch, save, tell subscribers.
+    // With `providerInstanceMutation`, Settings → Providers: the registry follows at once, so
+    // the next new thread already runs with the change.
     let settings_state = state.clone();
     registry.register_unary(
         "server.updateSettings",
-        AuthScope::SettingsWrite,
-        move |_, input: UpdateSettingsInput| {
+        AuthScope::OrchestrationRead,
+        move |ctx, input: UpdateSettingsInput| {
             let state = settings_state.clone();
             async move {
-                state.settings.update(&input.patch).map_err(|error| {
-                    crate::rpc::RpcError::Fail(error.to_wire(state.settings.path()))
-                })
+                ctx.require_scopes(&update_settings_scopes(&input))?;
+                let settings = state
+                    .settings
+                    .update_with(&input.patch, input.provider_instance_mutation.as_ref())
+                    .map_err(|error| {
+                        crate::rpc::RpcError::Fail(error.to_wire(state.settings.path()))
+                    })?;
+                crate::providers::follow_settings_change(
+                    &state.orchestrator,
+                    std::path::PathBuf::from(&state.cwd),
+                );
+                Ok(settings)
             }
         },
     );
@@ -250,4 +297,37 @@ fn project_name(cwd: &str) -> String {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| cwd.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn scopes(input: Value) -> Vec<AuthScope> {
+        update_settings_scopes(&serde_json::from_value(input).unwrap())
+    }
+
+    #[test]
+    fn update_settings_needs_t3s_scopes() {
+        let mutation = json!({"operation": "remove", "instanceId": "codex"});
+        assert_eq!(
+            scopes(json!({"patch": {}, "providerInstanceMutation": mutation})),
+            [AuthScope::ProvidersManage]
+        );
+        assert_eq!(
+            scopes(json!({"patch": {"linkedEnvironmentsEnabled": true},
+                          "providerInstanceMutation": mutation})),
+            [AuthScope::SettingsWrite, AuthScope::ProvidersManage]
+        );
+        assert_eq!(
+            scopes(json!({"patch": {"providerInstances": {}}})),
+            [AuthScope::ProvidersManage]
+        );
+        assert_eq!(scopes(json!({"patch": {}})), [AuthScope::SettingsWrite]);
+        assert_eq!(
+            scopes(json!({"patch": {"enablePreviewTunnel": true}})),
+            [AuthScope::AccessWrite]
+        );
+    }
 }

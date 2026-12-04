@@ -18,8 +18,7 @@ async fn a_real_claude_turn_completes_with_an_assistant_message_and_a_checkpoint
     let instance = kiln_providers::claude::ClaudeDriver
         .create(InstanceConfig {
             instance_id: "claudeAgent".into(),
-            binary_path: None,
-            env: Vec::new(),
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -110,8 +109,7 @@ async fn a_real_claude_thread_forgets_a_reverted_turn() {
     let instance = kiln_providers::claude::ClaudeDriver
         .create(InstanceConfig {
             instance_id: "claudeAgent".into(),
-            binary_path: None,
-            env: Vec::new(),
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -245,8 +243,7 @@ async fn live_server() -> (Harness, support::rpc::Rpc, tempfile::TempDir) {
     let instance = kiln_providers::claude::ClaudeDriver
         .create(InstanceConfig {
             instance_id: "claudeAgent".into(),
-            binary_path: None,
-            env: Vec::new(),
+            ..Default::default()
         })
         .await
         .unwrap();

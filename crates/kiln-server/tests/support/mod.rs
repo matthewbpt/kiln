@@ -159,6 +159,37 @@ impl Harness {
         Self::start_fake_in_with(home, fake, |_| {}).await
     }
 
+    /// A server whose providers are fake drivers of `kinds`, configured by the settings
+    /// (`providerInstances`) as the real ones are.
+    pub async fn start_fake_drivers(
+        fake: &fake_provider::FakeProvider,
+        kinds: &[&'static str],
+    ) -> Self {
+        Self::start_fake_drivers_in(tempfile::tempdir().unwrap(), fake, kinds).await
+    }
+
+    /// Like [`Self::start_fake_drivers`] on an existing home.
+    pub async fn start_fake_drivers_in(
+        home: tempfile::TempDir,
+        fake: &fake_provider::FakeProvider,
+        kinds: &[&'static str],
+    ) -> Self {
+        let mut options = options(home.path());
+        options.providers = kiln_server::providers::ProviderSetup::Drivers(
+            kinds.iter().map(|kind| fake.driver_spec(kind)).collect(),
+        );
+        let app = App::open(options).unwrap();
+        let registry = app.default_registry();
+        let server = app.serve(registry).await.unwrap();
+        let base = format!("http://{}", server.local_addr());
+        Harness {
+            home,
+            server,
+            base,
+            http: reqwest::Client::new(),
+        }
+    }
+
     /// Like [`Self::start_fake_in`], with `tweak` applied to the options first.
     pub async fn start_fake_in_with(
         home: tempfile::TempDir,

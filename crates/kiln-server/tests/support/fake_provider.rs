@@ -42,6 +42,8 @@ struct State {
     /// What a turn with no queued script plays (a plain reply when unset).
     fallback: Option<Arc<Script>>,
     opened: Vec<OpenSessionInput>,
+    /// What the instance that opened each session was made with (by a [`FakeDriver`]).
+    opened_with: Vec<Option<InstanceConfig>>,
     turns: Vec<TurnCtx>,
     steers: Vec<(String, String)>,
     interrupts: Vec<String>,
@@ -154,13 +156,54 @@ impl FakeProvider {
         Arc::new(FakeInstance {
             id: instance_id.to_owned(),
             provider: self.clone(),
+            config: None,
         })
+    }
+
+    /// A driver of `kind` whose instances are this fake, made with the settings' config.
+    pub fn driver_spec(&self, kind: &'static str) -> kiln_server::providers::DriverSpec {
+        kiln_server::providers::DriverSpec {
+            driver: Arc::new(FakeDriver {
+                provider: self.clone(),
+                kind,
+            }),
+            display_name: "Fake".into(),
+            default_binary: "fake-cli".into(),
+            models: Self::models(),
+            locate: false,
+        }
+    }
+
+    /// The config each opened session's instance was made with (`None`: not by a driver).
+    pub fn opened_with(&self) -> Vec<Option<InstanceConfig>> {
+        self.inner.state.lock().unwrap().opened_with.clone()
+    }
+}
+
+/// Makes fake instances from the instance settings, as a real driver would.
+pub struct FakeDriver {
+    provider: FakeProvider,
+    kind: &'static str,
+}
+
+#[async_trait]
+impl ProviderDriver for FakeDriver {
+    fn kind(&self) -> &'static str {
+        self.kind
+    }
+    async fn create(&self, config: InstanceConfig) -> Result<Arc<dyn ProviderInstance>> {
+        Ok(Arc::new(FakeInstance {
+            id: config.instance_id.clone(),
+            provider: self.provider.clone(),
+            config: Some(config),
+        }))
     }
 }
 
 struct FakeInstance {
     id: String,
     provider: FakeProvider,
+    config: Option<InstanceConfig>,
 }
 
 #[async_trait]
@@ -171,6 +214,7 @@ impl ProviderInstance for FakeInstance {
     fn adapter(&self) -> Arc<dyn ProviderAdapter> {
         Arc::new(FakeAdapter {
             provider: self.provider.clone(),
+            config: self.config.clone(),
         })
     }
     async fn list_models(&self, _cwd: PathBuf) -> Result<Vec<ProviderModel>> {
@@ -210,6 +254,7 @@ impl ProviderInstance for FakeInstance {
 
 struct FakeAdapter {
     provider: FakeProvider,
+    config: Option<InstanceConfig>,
 }
 
 #[async_trait]
@@ -231,6 +276,7 @@ impl ProviderAdapter for FakeAdapter {
                 return Err(ProviderError::Spawn(message));
             }
             state.opened.push(input.clone());
+            state.opened_with.push(self.config.clone());
         }
         let native = input.native_thread.id().to_owned();
         let _ = events.send(ProviderEvent::SessionUpdated {

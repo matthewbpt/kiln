@@ -2,8 +2,11 @@
 //! `userdata/settings.json`) changes them, and `server.updateSettings`, which patches the file and
 //! tells every `subscribeServerConfig` subscriber (`settingsUpdated`).
 //!
-//! Only `linkedEnvironmentsEnabled` acts on the running server here (it is the shared
-//! [`LinksFlag`]); the rest are kept and reported for the clients that read them.
+//! `linkedEnvironmentsEnabled` acts on the running server here (it is the shared [`LinksFlag`]);
+//! `providerInstances` is read by the provider registry, which follows [`ServerSettings::subscribe`]
+//! (see [`crate::provider_settings`]: whole-map patches, `providerInstanceMutation`, sensitive
+//! values kept out of the file and out of what clients see). The rest are kept and reported for
+//! the clients that read them.
 //!
 //! Kiln adds `sharedBuildFolderEnabled` ([`crate::build_dir`]) so its Settings can switch it.
 //! T3 clients decode settings with Effect Schema, which ignores keys it does not know.
@@ -16,6 +19,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 
 use crate::peer::LinksFlag;
+use crate::provider_settings::{self, Mutation};
 
 const FILE: &str = "settings.json";
 const LINKED_ENVIRONMENTS: &str = "linkedEnvironmentsEnabled";
@@ -40,18 +44,25 @@ pub struct ServerSettings {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SettingsError {
     pub operation: &'static str,
-    pub detail: String,
+    pub detail: Option<String>,
+    pub provider_instance_id: Option<String>,
 }
 
 impl SettingsError {
     pub fn to_wire(&self, path: &Path) -> Value {
-        json!({
+        let mut wire = json!({
             "_tag": "ServerSettingsError",
             "settingsPath": path.display().to_string(),
             "operation": self.operation,
+        });
+        if let Some(id) = &self.provider_instance_id {
+            wire["providerInstanceId"] = json!(id);
+        }
+        if let Some(detail) = &self.detail {
             // T3's `cause` is a defect, encoded as Effect does.
-            "cause": {"name": "Error", "message": self.detail},
-        })
+            wire["cause"] = json!({"name": "Error", "message": detail});
+        }
+        wire
     }
 }
 
@@ -97,7 +108,13 @@ impl ServerSettings {
             }
         }
         settings[LINKED_ENVIRONMENTS] = Value::Bool(self.links.get());
+        provider_settings::redact(&mut settings[provider_settings::KEY]);
         settings
+    }
+
+    /// `providerInstances` as saved, sensitive values redacted (as [`Self::current`] has it).
+    pub fn provider_instances(&self) -> Value {
+        self.current()[provider_settings::KEY].clone()
     }
 
     /// Each change of [`Self::current`], starting with the current settings.
@@ -107,9 +124,24 @@ impl ServerSettings {
 
     /// Applies `patch` (a deep partial of the settings), saves it, and returns the settings.
     pub fn update(&self, patch: &Value) -> Result<Value, SettingsError> {
+        self.update_with(patch, None)
+    }
+
+    /// `updateProviderInstance` when `mutation` (a `ProviderInstanceMutation`) is given: the
+    /// patch, then the mutation. `create` of an id that exists is refused
+    /// (`create-provider-instance`).
+    pub fn update_with(
+        &self,
+        patch: &Value,
+        mutation: Option<&Value>,
+    ) -> Result<Value, SettingsError> {
         let Value::Object(patch) = patch else {
             return Err(normalize("the patch is not an object"));
         };
+        let mutation = mutation
+            .map(Mutation::parse)
+            .transpose()
+            .map_err(normalize)?;
         let defaults = defaults();
         for (key, value) in patch {
             match defaults.get(key) {
@@ -118,18 +150,62 @@ impl ServerSettings {
                 None => return Err(normalize(format!("{key} is not a setting"))),
             }
         }
+        if let Some(instances) = patch.get(provider_settings::KEY) {
+            provider_settings::check_instances(instances).map_err(normalize)?;
+        }
         {
             let _guard = self.write.lock().unwrap();
             let mut file = match read_file(&self.path) {
                 Value::Object(file) => file,
                 _ => Map::new(),
             };
+            let previous = file
+                .get(provider_settings::KEY)
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            if let Some(Mutation::Create { instance_id, .. }) = &mutation
+                && previous.get(instance_id).is_some()
+            {
+                return Err(SettingsError {
+                    operation: "create-provider-instance",
+                    detail: None,
+                    provider_instance_id: Some(instance_id.clone()),
+                });
+            }
             for (key, value) in patch {
                 match (file.get_mut(key), value) {
-                    (Some(Value::Object(old)), Value::Object(new)) => merge(old, new),
+                    // Whole maps, so a driver's config is never half merged (T3).
+                    (Some(Value::Object(old)), Value::Object(new))
+                        if key != provider_settings::KEY =>
+                    {
+                        merge(old, new)
+                    }
                     _ => {
                         file.insert(key.clone(), value.clone());
                     }
+                }
+            }
+            if let Some(mutation) = &mutation {
+                let instances = file
+                    .entry(provider_settings::KEY)
+                    .or_insert_with(|| json!({}));
+                if !instances.is_object() {
+                    *instances = json!({});
+                }
+                if let Value::Object(instances) = instances {
+                    mutation.apply(instances);
+                }
+            }
+            if mutation.is_some() || patch.contains_key(provider_settings::KEY) {
+                let secrets = self.path.with_file_name("secrets");
+                if let Some(next) = file.get_mut(provider_settings::KEY) {
+                    provider_settings::store_secrets(&secrets, &previous, next).map_err(
+                        |error| SettingsError {
+                            operation: "write-secret",
+                            detail: Some(error.to_string()),
+                            provider_instance_id: None,
+                        },
+                    )?;
                 }
             }
             let text = serde_json::to_string_pretty(&Value::Object(file)).map_err(write_error)?;
@@ -179,14 +255,16 @@ fn merge(old: &mut Map<String, Value>, new: &Map<String, Value>) {
 fn normalize(detail: impl Into<String>) -> SettingsError {
     SettingsError {
         operation: "normalize",
-        detail: detail.into(),
+        detail: Some(detail.into()),
+        provider_instance_id: None,
     }
 }
 
 fn write_error(error: impl std::fmt::Display) -> SettingsError {
     SettingsError {
         operation: "write-file",
-        detail: error.to_string(),
+        detail: Some(error.to_string()),
+        provider_instance_id: None,
     }
 }
 

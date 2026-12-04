@@ -30,13 +30,15 @@ pub trait ProviderDriver: Send + Sync {
 }
 
 /// Per-instance settings, e.g. "Claude (work account)".
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct InstanceConfig {
     pub instance_id: String,
     /// The provider binary; `None` uses the driver's default name on `PATH`.
     pub binary_path: Option<PathBuf>,
     /// Extra environment for every process this instance starts.
     pub env: Vec<(String, String)>,
+    /// Extra CLI arguments for each session's process (T3's `launchArgs`, already split).
+    pub launch_args: Vec<String>,
 }
 
 /// One configured provider instance.

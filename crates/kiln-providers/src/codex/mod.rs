@@ -241,7 +241,13 @@ impl ProviderDriver for CodexDriver {
                 .clone()
                 .unwrap_or_else(|| PathBuf::from("codex")),
             env: config.env.clone(),
-            launch_args: launch_args_from_env(),
+            // The instance's own arguments, then the environment's (`codexLaunchArgs.ts`).
+            launch_args: config
+                .launch_args
+                .iter()
+                .cloned()
+                .chain(launch_args_from_env())
+                .collect(),
         };
         Ok(Arc::new(CodexInstance {
             id: config.instance_id,

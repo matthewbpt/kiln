@@ -34,6 +34,8 @@ pub struct ClaudeAdapterConfig {
     pub binary_path: PathBuf,
     /// Extra environment for every `claude` process.
     pub env: Vec<(String, String)>,
+    /// The instance's `launchArgs`, appended to each session's command line.
+    pub launch_args: Vec<String>,
 }
 
 impl Default for ClaudeAdapterConfig {
@@ -41,6 +43,7 @@ impl Default for ClaudeAdapterConfig {
         Self {
             binary_path: PathBuf::from("claude"),
             env: Vec::new(),
+            launch_args: Vec::new(),
         }
     }
 }
@@ -193,7 +196,8 @@ impl ProviderAdapter for ClaudeAdapter {
                 last_error: None,
             },
         });
-        let spec = args::launch_spec(&self.config.binary_path, &input, &self.config.env);
+        let mut spec = args::launch_spec(&self.config.binary_path, &input, &self.config.env);
+        spec.args.extend(self.config.launch_args.iter().cloned());
         let launched_with_bypass = args::launches_with_bypass(&input);
         let transport = self.launcher.launch(spec).await?;
         let session =
@@ -219,6 +223,7 @@ impl ProviderDriver for ClaudeDriver {
                 .clone()
                 .unwrap_or_else(|| PathBuf::from("claude")),
             env: config.env.clone(),
+            launch_args: config.launch_args.clone(),
         };
         Ok(Arc::new(ClaudeInstance {
             id: config.instance_id,
