@@ -1471,18 +1471,13 @@ impl AppState {
             .iter()
             .find(|r| r.request_id == request_id)
             .map(|r| r.parts);
-        let parts = match asked {
-            Some(asked) => {
-                let narrow = |asked: Option<LinkAccess>, chosen: Option<LinkAccess>| {
-                    Some(asked?.min(chosen?))
-                };
-                AccessParts {
-                    environment: narrow(asked.environment, parts.environment),
-                    link: narrow(asked.link, parts.link),
-                    link_back: narrow(asked.link_back, parts.link_back),
-                }
-            }
-            None => return None,
+        let asked = asked?;
+        let narrow =
+            |asked: Option<LinkAccess>, chosen: Option<LinkAccess>| Some(asked?.min(chosen?));
+        let parts = AccessParts {
+            environment: narrow(asked.environment, parts.environment),
+            link: narrow(asked.link, parts.link),
+            link_back: narrow(asked.link_back, parts.link_back),
         };
         // Nothing granted is a no.
         let approve = approve && !parts.is_empty();
