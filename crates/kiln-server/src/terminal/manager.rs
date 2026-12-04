@@ -53,35 +53,6 @@ pub struct ManagerOptions {
     pub kill_grace: Duration,
     /// Exited or failed sessions kept for reattaching.
     pub max_inactive: usize,
-    /// Variables a shell started in a cwd gets unless its environment already has them (the
-    /// shared build folder's `CARGO_TARGET_DIR`).
-    pub cwd_env: CwdEnv,
-}
-
-/// [`ManagerOptions::cwd_env`]: the extra variables for a shell started in a cwd.
-#[derive(Clone, Default)]
-pub struct CwdEnv(Option<Arc<CwdEnvFn>>);
-
-type CwdEnvFn = dyn Fn(&Path) -> Vec<(String, String)> + Send + Sync;
-
-impl CwdEnv {
-    pub fn new(f: impl Fn(&Path) -> Vec<(String, String)> + Send + Sync + 'static) -> Self {
-        Self(Some(Arc::new(f)))
-    }
-
-    fn get(&self, cwd: &Path) -> Vec<(String, String)> {
-        self.0.as_ref().map(|f| f(cwd)).unwrap_or_default()
-    }
-}
-
-impl std::fmt::Debug for CwdEnv {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(if self.0.is_some() {
-            "CwdEnv(..)"
-        } else {
-            "CwdEnv(none)"
-        })
-    }
 }
 
 impl Default for ManagerOptions {
@@ -92,7 +63,6 @@ impl Default for ManagerOptions {
             history_bytes: DEFAULT_BYTE_LIMIT,
             kill_grace: Duration::from_secs(1),
             max_inactive: 128,
-            cwd_env: CwdEnv::default(),
         }
     }
 }
@@ -908,7 +878,6 @@ impl Inner {
             &self.options.base_env,
             session.runtime_env.as_ref(),
             &session.thread_id,
-            &self.options.cwd_env.get(Path::new(&session.cwd)),
         );
         let candidates = shell_candidates(&self.options.base_env, session.runtime_env.as_ref());
         let mut attempted = Vec::new();
@@ -1370,7 +1339,6 @@ fn spawn_env(
     base: &[(String, String)],
     runtime: Option<&BTreeMap<String, String>>,
     thread_id: &str,
-    defaults: &[(String, String)],
 ) -> Vec<(String, String)> {
     let mut env: BTreeMap<String, String> = BTreeMap::new();
     for (key, value) in base {
@@ -1392,9 +1360,6 @@ fn spawn_env(
         env.extend(runtime.clone());
     }
     env.insert("T3CODE_THREAD_ID".into(), thread_id.to_owned());
-    for (key, value) in defaults {
-        env.entry(key.clone()).or_insert_with(|| value.clone());
-    }
     env.entry("TERM".into())
         .or_insert_with(|| "xterm-256color".into());
     env.entry("COLORTERM".into())
@@ -1503,26 +1468,12 @@ mod tests {
             ("T3CODE_HOME".to_owned(), "x".to_owned()),
             ("TMUX".to_owned(), "x".to_owned()),
         ];
-        let env: BTreeMap<_, _> = spawn_env(&base, None, "thread-1", &[])
-            .into_iter()
-            .collect();
+        let env: BTreeMap<_, _> = spawn_env(&base, None, "thread-1").into_iter().collect();
         assert_eq!(env["PATH"], "/usr/bin");
         assert_eq!(env["TERM_PROGRAM"], "t3code");
         assert_eq!(env["TERM"], "xterm-256color");
         assert_eq!(env["fish_features"], "no-query-term");
         assert!(!env.contains_key("TMUX"));
         assert!(!env.contains_key("T3CODE_HOME"));
-    }
-
-    #[test]
-    fn cwd_defaults_fill_gaps_and_never_override() {
-        let defaults = [("CARGO_TARGET_DIR".to_owned(), "/shared".to_owned())];
-        let env: BTreeMap<_, _> = spawn_env(&[], None, "t", &defaults).into_iter().collect();
-        assert_eq!(env["CARGO_TARGET_DIR"], "/shared");
-        let runtime = BTreeMap::from([("CARGO_TARGET_DIR".to_owned(), "/mine".to_owned())]);
-        let env: BTreeMap<_, _> = spawn_env(&[], Some(&runtime), "t", &defaults)
-            .into_iter()
-            .collect();
-        assert_eq!(env["CARGO_TARGET_DIR"], "/mine");
     }
 }

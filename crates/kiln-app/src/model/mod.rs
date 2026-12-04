@@ -201,12 +201,6 @@ pub enum Update {
     LinkedEnvironmentsSetting(bool),
     /// This computer's server's usage-limit settings (Settings → Threads), as its config reports.
     LimitRecoverySettings(LimitRecoverySettings),
-    /// This computer's server's `sharedBuildFolderEnabled` (Settings → Threads), as its config
-    /// reports it.
-    SharedBuildFolderSetting(bool),
-    /// The bytes this computer's shared build folders take (an answer to
-    /// [`Command::MeasureBuildCache`] or [`Command::ClearBuildCache`]).
-    BuildCacheSize(u64),
     /// The answer to a [`Command::CreatePairingLink`].
     PairingLinkCreated(Result<CreatedPairing, String>),
     /// The machines a [`Command::DiscoverMachines`] found.
@@ -721,15 +715,6 @@ pub enum Command {
         setting: LimitRecoverySetting,
         enabled: bool,
     },
-    /// Turn the shared build folder on or off on this computer's server
-    /// (`server.updateSettings`); confirmed by [`Update::SharedBuildFolderSetting`].
-    SetSharedBuildFolder {
-        enabled: bool,
-    },
-    /// Measure this computer's shared build folders; answered by [`Update::BuildCacheSize`].
-    MeasureBuildCache,
-    /// Delete this computer's shared build folders; answered by [`Update::BuildCacheSize`].
-    ClearBuildCache,
     /// Make a one-time pairing link for `base_url` (one of the server's addresses); answered by
     /// [`Update::PairingLinkCreated`].
     CreatePairingLink {
@@ -937,10 +922,6 @@ pub struct AppState {
     access_requests: AccessRequests,
     /// The local server's usage-limit settings; `None` until it reports.
     limit_recovery_settings: Option<LimitRecoverySettings>,
-    /// The local server's `sharedBuildFolderEnabled`; `None` until it reports.
-    shared_build_folder: Option<bool>,
-    /// The size of this computer's shared build folders; `None` until measured.
-    build_cache_bytes: Option<u64>,
     scheduled: ScheduledTasks,
     created_pairing: Option<Result<CreatedPairing, String>>,
     /// Threads the user confirmed deleting, until the server reports them gone.
@@ -1251,8 +1232,6 @@ impl AppState {
             Update::LimitRecoverySettings(settings) => {
                 self.limit_recovery_settings = Some(settings)
             }
-            Update::SharedBuildFolderSetting(on) => self.shared_build_folder = Some(on),
-            Update::BuildCacheSize(bytes) => self.build_cache_bytes = Some(bytes),
             Update::PairingLinkCreated(result) => self.created_pairing = Some(result),
             Update::MachinesDiscovered(machines) => {
                 self.available_machines = machines;
@@ -1475,28 +1454,6 @@ impl AppState {
     /// Settings → Threads → Usage limits: `None` until this computer's server reports.
     pub fn limit_recovery_settings(&self) -> Option<LimitRecoverySettings> {
         self.limit_recovery_settings
-    }
-
-    /// Settings → Threads → Build folder: `None` until this computer's server reports.
-    pub fn shared_build_folder(&self) -> Option<bool> {
-        self.shared_build_folder
-    }
-
-    /// Flips the switch at once and asks the server to change the setting.
-    pub fn set_shared_build_folder(&mut self, enabled: bool) -> Command {
-        self.shared_build_folder = Some(enabled);
-        Command::SetSharedBuildFolder { enabled }
-    }
-
-    /// The shared build folders' size, once measured.
-    pub fn build_cache_bytes(&self) -> Option<u64> {
-        self.build_cache_bytes
-    }
-
-    /// The clear button's label: with the size once it is known.
-    pub fn build_cache_label(&self) -> Option<String> {
-        self.build_cache_bytes
-            .map(|bytes| format!("Clear build cache ({})", files::format_bytes(bytes)))
     }
 
     /// Flips one usage-limit switch at once and asks the server to change the setting.

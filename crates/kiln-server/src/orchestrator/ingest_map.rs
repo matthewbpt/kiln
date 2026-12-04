@@ -967,7 +967,6 @@ mod tests {
                 append_system_prompt: None,
                 title: None,
                 resume_session_at: None,
-                env: Vec::new(),
             })
             .await
             .unwrap();

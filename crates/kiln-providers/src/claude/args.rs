@@ -137,7 +137,6 @@ pub fn launch_spec(
         ("CLAUDE_CODE_ENTRYPOINT".to_string(), "sdk-ts".to_string()),
         ("T3CODE_THREAD_ID".to_string(), input.thread_id.clone()),
     ];
-    env.extend(input.env.iter().cloned());
     env.extend(instance_env.iter().cloned());
     LaunchSpec {
         program: binary.to_path_buf(),

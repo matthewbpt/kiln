@@ -316,18 +316,14 @@ async fn flattens_temporary_branch_when_a_plain_prefix_branch_exists() {
     assert!(is_temporary_worktree_branch(&created.branch, "kiln"));
 }
 
-/// DISK1: a worktree's own build output goes with it, and a shared build folder elsewhere
-/// (`CARGO_TARGET_DIR`) is never touched by removal.
+/// Removing a worktree takes its own build output (`target/`) with it.
 #[tokio::test]
-async fn removing_a_worktree_takes_its_build_output_and_leaves_the_shared_folder() {
+async fn removing_a_worktree_takes_its_build_output() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = init_repo(tmp.path());
     std::fs::write(repo.join(".gitignore"), "/target\n").unwrap();
     git(&repo, &["add", ".gitignore"]);
     git(&repo, &["commit", "-qm", "ignore target"]);
-    let shared = tmp.path().join("home/build/myrepo-0123456789abcdef");
-    std::fs::create_dir_all(shared.join("debug")).unwrap();
-    std::fs::write(shared.join("debug/dep.rlib"), "x").unwrap();
     let make = |name: &'static str| {
         let worktrees = tmp.path().join(name);
         let repo = repo.clone();
@@ -365,6 +361,4 @@ async fn removing_a_worktree_takes_its_build_output_and_leaves_the_shared_folder
     );
     remove_worktree(&repo, &untracked.path, true).await.unwrap();
     assert!(!untracked.path.exists());
-
-    assert!(shared.join("debug/dep.rlib").is_file());
 }

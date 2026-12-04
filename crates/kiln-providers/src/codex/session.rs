@@ -58,7 +58,6 @@ impl CodexSession {
             model: &input.model_selection.model,
             mcp: input.mcp.as_ref(),
             stdio_mcp_servers: &stdio_mcp_servers,
-            env: &input.env,
         });
         let (method, response_key) = match &input.native_thread {
             NativeThread::Start(_) => ("thread/start", "thread"),

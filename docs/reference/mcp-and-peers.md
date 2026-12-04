@@ -1030,10 +1030,9 @@ Kiln runs the task in a worktree of its own when the other machine is a Kiln:
   (default branch: `refs/remotes/<remote>/HEAD`, else `main`/`master` there), so the worktree
   branches from a freshly fetched default branch on a new `kiln/…` branch, as `t3_thread_launch`
   would by hand. A project with no remote branches from its checkout's `HEAD`. Everything a local
-  worktree thread gets follows: the worktree under that machine's `<home>/worktrees`, setup
-  scripts, and the shared build folder (DISK1). The parent's local commits are **not** there: the
-  task starts from the remote's origin, so push first if the task needs them. A caller-chosen base
-  is not offered (deferred).
+  worktree thread gets follows: the worktree under that machine's `<home>/worktrees` and setup
+  scripts. The parent's local commits are **not** there: the task starts from the remote's origin,
+  so push first if the task needs them. A caller-chosen base is not offered (deferred).
 - **Here.** Nothing else changes: the task is recorded with `remoteChild`, followed, listed by
   `task_status`, shown as a subagent card, completes and wakes the parent exactly once, and
   `task_cancel` stops the thread there. `target.projectId` resolves as before.

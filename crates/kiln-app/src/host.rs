@@ -67,11 +67,6 @@ pub struct ServerControl {
 }
 
 impl ServerControl {
-    /// The server's home (`KILN_HOME`).
-    pub fn home(&self) -> &std::path::Path {
-        &self.home
-    }
-
     /// Settles where the server runs and starts it if it is ours to start. Fails only when the home
     /// cannot be opened; a server that could not start is reported as [`Hosting::Stopped`] with the
     /// reason.

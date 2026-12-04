@@ -47,7 +47,6 @@ pub fn session_input(
         append_system_prompt: Some("T3 runtime instructions".into()),
         title: None,
         resume_session_at: None,
-        env: Vec::new(),
     }
 }
 
