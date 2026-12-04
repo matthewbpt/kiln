@@ -127,25 +127,34 @@ async fn a_patch_that_is_not_settings_fails_as_t3s_does() {
     assert_eq!(error["operation"], "normalize");
 }
 
-/// DISK1: Kiln's shared build folder switch is a server setting, on by default, that Settings
-/// can turn off.
+/// A `settings.json` written by a Kiln that had a setting this one has not (DISK1's
+/// `sharedBuildFolderEnabled`, withdrawn in DISK1R) still loads: unknown keys are ignored, as
+/// T3 does, and the known ones beside them still apply.
 #[tokio::test]
-async fn the_shared_build_folder_is_a_setting_on_by_default() {
+async fn a_settings_file_with_an_unknown_key_still_loads() {
     let harness = Harness::start().await;
+    std::fs::write(
+        harness.home.path().join("settings.json"),
+        r#"{"sharedBuildFolderEnabled": false, "fastWorktreeCheckout": true}"#,
+    )
+    .unwrap();
     let mut rpc = harness.rpc().await;
     let config = rpc.ok("server.getConfig", json!({})).await;
-    assert_eq!(config["settings"]["sharedBuildFolderEnabled"], true);
-    assert!(kiln_server::server_settings::shared_build_folder_enabled(
-        harness.home.path()
-    ));
-    let settings = rpc
+    let settings = &config["settings"];
+    assert_eq!(settings["fastWorktreeCheckout"], true);
+    assert!(
+        settings.get("sharedBuildFolderEnabled").is_none(),
+        "{settings}"
+    );
+    assert!(
+        ws_schema_validator("ServerSettings").is_valid(settings),
+        "{settings}"
+    );
+    let updated = rpc
         .ok(
             "server.updateSettings",
-            json!({"patch": {"sharedBuildFolderEnabled": false}}),
+            json!({"patch": {"fastWorktreeCheckout": false}}),
         )
         .await;
-    assert_eq!(settings["sharedBuildFolderEnabled"], false);
-    assert!(!kiln_server::server_settings::shared_build_folder_enabled(
-        harness.home.path()
-    ));
+    assert_eq!(updated["fastWorktreeCheckout"], false);
 }

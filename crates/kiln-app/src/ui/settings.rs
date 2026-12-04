@@ -179,7 +179,6 @@ impl Workspace {
         // The links may have changed since the list was last read (they expire, or answer).
         self.backend.execute(Command::RefreshLinks);
         self.backend.execute(Command::RefreshNetworkAccess);
-        self.backend.execute(Command::MeasureBuildCache);
         self.refresh_archived();
         cx.notify();
     }
@@ -669,94 +668,6 @@ impl Workspace {
             ))
             .child(div().flex().child(default_picker))
             .child(self.render_usage_limit_settings(cx))
-            .child(self.render_build_folder_settings(cx))
-            .into_any_element()
-    }
-
-    /// Kiln's Threads → Build folder: worktrees of a repository share one Rust build folder
-    /// (`sharedBuildFolderEnabled` on this computer's server), and a button clears it.
-    fn render_build_folder_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let tokens = *cx.tokens();
-        let enabled = self.state.shared_build_folder();
-        let bytes = self.state.build_cache_bytes();
-        let label = self
-            .state
-            .build_cache_label()
-            .unwrap_or_else(|| "Clear build cache".to_owned());
-        let row = div()
-            .id("settings-shared-build-folder")
-            .test_support()
-            .flex()
-            .items_start()
-            .gap_4()
-            .px_4()
-            .py_3()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child("Shared build folder"),
-                    )
-                    .child(hint(
-                        "Agents, terminals and scripts in a worktree build Rust into one folder per repository (CARGO_TARGET_DIR) instead of a target folder in each worktree. A target dir you already set wins.",
-                        &tokens,
-                    )),
-            )
-            .child(
-                Switch::new("settings-shared-build-folder-switch")
-                    .checked(enabled.unwrap_or(false))
-                    .disabled(enabled.is_none())
-                    .on_click(cx.listener(|this, on: &bool, _, cx| {
-                        let command = this.state.set_shared_build_folder(*on);
-                        this.backend.execute(command);
-                        cx.notify();
-                    })),
-            );
-        let clear = div()
-            .flex()
-            .items_center()
-            .gap_4()
-            .px_4()
-            .py_3()
-            .border_t_1()
-            .border_color(tokens.border)
-            .child(div().flex_1().min_w_0().child(hint(
-                "Deletes the shared build folders. The next build in a worktree starts from scratch.",
-                &tokens,
-            )))
-            .child(
-                Button::new("settings-clear-build-cache")
-                    .outline()
-                    .small()
-                    .label(label)
-                    .disabled(bytes == Some(0))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.backend.execute(Command::ClearBuildCache);
-                        cx.notify();
-                    })),
-            );
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .pt_4()
-            .child(heading("Build folder", &tokens))
-            .child(
-                div()
-                    .rounded_xl()
-                    .border_1()
-                    .border_color(tokens.border)
-                    .bg(tokens.card)
-                    .child(row)
-                    .child(clear),
-            )
             .into_any_element()
     }
 

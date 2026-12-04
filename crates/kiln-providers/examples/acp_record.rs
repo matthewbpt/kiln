@@ -82,7 +82,6 @@ async fn main() {
         append_system_prompt: Some("You are being driven by a recording harness.".into()),
         title: None,
         resume_session_at: None,
-        env: Vec::new(),
     };
     let (session, mut events) = adapter.open_session(input).await.expect("session opens");
     session

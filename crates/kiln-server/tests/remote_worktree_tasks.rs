@@ -144,22 +144,6 @@ async fn a_worktree_task_on_a_linked_kiln_runs_in_a_new_worktree_from_origin_and
     assert!(branch.starts_with("kiln/"), "{branch}");
     // The project's own checkout is untouched.
     assert_eq!(git(&clone, &["rev-parse", "--abbrev-ref", "HEAD"]), "main");
-    // Its agent builds into B's shared build folder (DISK1), as a local worktree task's does.
-    let preset = std::env::var_os("CARGO_TARGET_DIR").is_some()
-        || std::env::var_os("CARGO_BUILD_TARGET_DIR").is_some();
-    if !preset {
-        let session = b.fake.opened().last().unwrap().env.clone();
-        let target = session
-            .iter()
-            .find(|(k, _)| k == "CARGO_TARGET_DIR")
-            .map(|(_, v)| v.clone())
-            .expect("CARGO_TARGET_DIR");
-        assert!(
-            Path::new(&target).starts_with(b.harness.home.path().join("build")),
-            "{target}"
-        );
-    }
-
     // The task lists as remote and running or done, then wakes the parent exactly once.
     let listed = agent
         .tool("task_status", json!({"taskId": task["taskId"]}))
