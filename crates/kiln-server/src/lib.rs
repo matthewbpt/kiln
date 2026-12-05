@@ -46,6 +46,7 @@ pub mod server_settings;
 mod session;
 mod sessions;
 pub mod settings_store;
+pub mod settle_scripts;
 pub mod settlement;
 pub mod terminal;
 mod thread_search;
@@ -110,6 +111,8 @@ pub struct ServerOptions {
     pub text_generation: Option<Arc<dyn git_actions::text::TextGeneration>>,
     /// What scheduled tasks read time and their zone from. `None`: the system's.
     pub scheduler: Option<scheduled_tasks::SchedulerOptions>,
+    /// How long one settle script holds the server-wide settle slot before the next may start.
+    pub settle_script_slot_timeout: Duration,
 }
 
 impl ServerOptions {
@@ -132,6 +135,7 @@ impl ServerOptions {
             source_control: None,
             text_generation: None,
             scheduler: None,
+            settle_script_slot_timeout: settle_scripts::SLOT_TIMEOUT,
         }
     }
 }
@@ -404,6 +408,12 @@ impl App {
         workers.push(settlement::spawn(
             orchestrator.clone(),
             self.state.home.clone(),
+            self.state.shutdown.clone(),
+        ));
+        workers.push(settle_scripts::spawn(
+            orchestrator.clone(),
+            self.state.terminals.clone(),
+            self.options.settle_script_slot_timeout,
             self.state.shutdown.clone(),
         ));
         workers.push(providers::spawn_settings_follower(
