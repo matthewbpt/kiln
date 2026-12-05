@@ -1,5 +1,6 @@
 //! Main pane: thread header, virtualized transcript, composer.
 
+use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{Icon, IconName, Sizable as _, spinner::Spinner};
@@ -263,20 +264,24 @@ impl Workspace {
                                     })),
                             )
                     }))
-                    .when(self.state.transcript(&thread.id).items().is_empty(), |d| {
-                        d.child(
-                            div()
-                                .id("empty-transcript")
-                                .test_support()
-                                .absolute()
-                                .inset_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_color(tokens.muted_foreground)
-                                .child("Send a message to get started"),
-                        )
-                    }),
+                    .when(
+                        self.rows.is_empty()
+                            && self.state.transcript(&thread.id).items().is_empty(),
+                        |d| {
+                            d.child(
+                                div()
+                                    .id("empty-transcript")
+                                    .test_support()
+                                    .absolute()
+                                    .inset_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(tokens.muted_foreground)
+                                    .child("Send a message to get started"),
+                            )
+                        },
+                    ),
             )
             .child(self.render_composer(window, cx))
             .children(self.render_terminal_dock(cx))
@@ -321,6 +326,10 @@ impl Workspace {
         let items = self.state.transcript(&thread).items();
         let item = match &row {
             TimelineRow::Item(item) => items.get(*item).cloned(),
+            TimelineRow::Thinking => return pad(reasoning_line("Thinking", true, &tokens)),
+            TimelineRow::Reasoning { label, active, .. } => {
+                return pad(reasoning_line(label, *active, &tokens));
+            }
             TimelineRow::TurnFold {
                 key,
                 label,
@@ -1007,7 +1016,9 @@ impl Workspace {
                     .into_any_element()
             }
             // Tool calls show as timeline rows (`render_tool_line`), never as bare items.
-            ItemKind::ToolCall { .. } | ItemKind::Interrupted => div().into_any_element(),
+            ItemKind::ToolCall { .. } | ItemKind::Reasoning { .. } | ItemKind::Interrupted => {
+                div().into_any_element()
+            }
             ItemKind::Task(card) => self.render_task_card(card, tokens, cx),
             ItemKind::Approval { summary, state, .. } => {
                 let (label, color) = match state {
@@ -1419,6 +1430,29 @@ pub(super) fn chip(icon: IconName, label: impl Into<SharedString>, tokens: &Toke
         .border_color(tokens.border)
         .child(Icon::new(icon).xsmall())
         .child(div().truncate().child(label.into()))
+}
+
+fn reasoning_line(label: &str, active: bool, tokens: &Tokens) -> AnyElement {
+    let icon = if active {
+        Spinner::new()
+            .xsmall()
+            .color(tokens.muted_foreground)
+            .into_any_element()
+    } else {
+        Icon::new(AssetIcon::Brain)
+            .xsmall()
+            .text_color(tokens.muted_foreground)
+            .into_any_element()
+    };
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .text_sm()
+        .text_color(tokens.muted_foreground)
+        .child(div().flex_none().child(icon))
+        .child(div().min_w_0().truncate().child(label.to_owned()))
+        .into_any_element()
 }
 
 pub(super) fn status_pill(status: ThreadStatus, tokens: &Tokens) -> impl IntoElement {

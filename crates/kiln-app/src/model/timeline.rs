@@ -17,7 +17,8 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 
-use super::types::{ItemId, ItemKind, ToolCallKind, ToolStatus, TranscriptItem};
+use super::LinkCardStatus;
+use super::types::{ItemId, ItemKind, SecretCardStatus, ToolCallKind, ToolStatus, TranscriptItem};
 
 pub mod tools;
 
@@ -29,6 +30,8 @@ pub struct TimelineInput<'a> {
     pub items: &'a [TranscriptItem],
     /// A turn is going (or waiting on the user): the latest turn stays open.
     pub working: bool,
+    /// The agent can make progress without user input.
+    pub show_activity: bool,
     /// Folds the user opened, by [`TimelineRow::TurnFold::key`].
     pub expanded_turns: &'a HashSet<String>,
     /// Tool groups the user opened, by [`TimelineRow::WorkGroup::anchor`].
@@ -44,6 +47,14 @@ pub struct TimelineInput<'a> {
 pub enum TimelineRow {
     /// A transcript item as it is, by index.
     Item(usize),
+    /// The provider's reasoning preview.
+    Reasoning {
+        ix: usize,
+        label: String,
+        active: bool,
+    },
+    /// The turn is active during a pause in visible output.
+    Thinking,
     /// "Worked for 23s": the folded work of a finished turn.
     TurnFold {
         key: String,
@@ -59,7 +70,7 @@ pub enum TimelineRow {
         summary: String,
         lines: Vec<WorkLine>,
         expanded: bool,
-        /// A call is still running in the running turn: the summary says what it is doing.
+        /// The summary shows a running tool or the latest command in the active turn.
         live: bool,
         /// A call failed.
         failed: bool,
@@ -77,9 +88,11 @@ impl TimelineRow {
     /// The transcript items the row shows.
     pub fn item_indices(&self) -> Vec<usize> {
         match self {
-            Self::Item(ix) | Self::Tool(WorkLine { ix, .. }) => vec![*ix],
+            Self::Item(ix) | Self::Reasoning { ix, .. } | Self::Tool(WorkLine { ix, .. }) => {
+                vec![*ix]
+            }
             Self::WorkGroup { lines, .. } => lines.iter().map(|line| line.ix).collect(),
-            Self::TurnFold { .. } => Vec::new(),
+            Self::Thinking | Self::TurnFold { .. } => Vec::new(),
         }
     }
 }
@@ -102,6 +115,7 @@ fn starts_response(item: &TranscriptItem) -> bool {
 fn in_turn(item: &TranscriptItem) -> bool {
     match &item.kind {
         ItemKind::AssistantMessage { .. }
+        | ItemKind::Reasoning { .. }
         | ItemKind::ToolCall { .. }
         | ItemKind::Plan { .. }
         | ItemKind::Approval { .. }
@@ -252,7 +266,10 @@ pub fn timeline_rows(input: &TimelineInput<'_>) -> Vec<TimelineRow> {
     let shown: Vec<usize> = (0..items.len())
         .filter(|&ix| {
             let item = &items[ix];
-            if matches!(item.kind, ItemKind::Interrupted) {
+            if matches!(item.kind, ItemKind::Interrupted)
+                || matches!(&item.kind, ItemKind::Reasoning { text, streaming }
+                    if text.trim().is_empty() && !(*streaming && input.show_activity && ix + 1 == items.len()))
+            {
                 return false;
             }
             let ItemKind::ToolCall { call, status, .. } = &item.kind else {
@@ -444,6 +461,25 @@ pub fn timeline_rows(input: &TimelineInput<'_>) -> Vec<TimelineRow> {
             pos += 1;
             continue;
         }
+        if let ItemKind::Reasoning { text, streaming } = &item.kind {
+            let active = *streaming && input.show_activity && pos + 1 == shown.len();
+            // Codex can append multiple summary sections to the same reasoning item.
+            let label = text
+                .lines()
+                .rev()
+                .map(str::trim)
+                .find_map(|line| line.strip_prefix("**")?.strip_suffix("**"))
+                .filter(|heading| !heading.trim().is_empty())
+                .or_else(|| text.trim().lines().next())
+                .unwrap_or("Thinking");
+            rows.push(TimelineRow::Reasoning {
+                ix,
+                label: label.to_owned(),
+                active,
+            });
+            pos += 1;
+            continue;
+        }
         if tool_entry(item).is_none() {
             rows.push(TimelineRow::Item(ix));
             pos += 1;
@@ -475,9 +511,22 @@ pub fn timeline_rows(input: &TimelineInput<'_>) -> Vec<TimelineRow> {
             .iter()
             .filter_map(|&ix| tool_entry(&items[ix]))
             .collect();
-        let live = input.working
-            && pos >= latest_start
-            && entries.iter().any(|e| e.status == ToolStatus::Running);
+        let live_entry = if input.working && pos >= latest_start {
+            entries
+                .iter()
+                .rposition(|entry| entry.status == ToolStatus::Running)
+                .or_else(|| {
+                    // T3 keeps a quick command visible as live activity until more work arrives.
+                    let last = entries.last()?;
+                    (input.show_activity
+                        && end == shown.len()
+                        && last.status == ToolStatus::Completed
+                        && matches!(last.call, ToolCallKind::Command { .. }))
+                    .then_some(entries.len() - 1)
+                })
+        } else {
+            None
+        };
         let lines: Vec<WorkLine> = members
             .iter()
             .map(|&ix| WorkLine {
@@ -487,14 +536,10 @@ pub fn timeline_rows(input: &TimelineInput<'_>) -> Vec<TimelineRow> {
                 }),
             })
             .collect();
-        if live {
-            let running = entries
-                .iter()
-                .rposition(|e| e.status == ToolStatus::Running)
-                .unwrap_or(entries.len() - 1);
+        if let Some(activity) = live_entry {
             let anchor = item.id.clone();
             rows.push(TimelineRow::WorkGroup {
-                summary: line_label(&items[members[running]], |e| {
+                summary: line_label(&items[members[activity]], |e| {
                     tools::live_label(e, input.root, input.thread_title)
                 }),
                 expanded: input.expanded_groups.contains(&anchor),
@@ -522,6 +567,24 @@ pub fn timeline_rows(input: &TimelineInput<'_>) -> Vec<TimelineRow> {
             });
         }
         pos = end;
+    }
+    if input.show_activity {
+        let show_thinking = match rows.last() {
+            Some(TimelineRow::Reasoning { active, .. }) => !active,
+            Some(TimelineRow::WorkGroup { live, .. }) => !live,
+            Some(TimelineRow::Item(ix)) => match &items[*ix].kind {
+                ItemKind::AssistantMessage { streaming, .. }
+                | ItemKind::ProposedPlan { streaming, .. } => !streaming,
+                ItemKind::Task(card) => !card.status.is_active(),
+                ItemKind::SecretRequest(card) => card.status != SecretCardStatus::Pending,
+                ItemKind::LinkRequest(card) => card.status != LinkCardStatus::Pending,
+                _ => true,
+            },
+            _ => true,
+        };
+        if show_thinking {
+            rows.push(TimelineRow::Thinking);
+        }
     }
     rows
 }

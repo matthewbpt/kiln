@@ -1698,6 +1698,7 @@ impl AppState {
         timeline::timeline_rows(&timeline::TimelineInput {
             items: self.transcript(id).items(),
             working,
+            show_activity: self.is_working(id),
             expanded_turns: self.expanded_turns.get(id).unwrap_or(&no_turns),
             expanded_groups: &self.expanded_groups,
             root: root.as_deref(),

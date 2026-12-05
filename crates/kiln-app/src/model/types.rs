@@ -532,6 +532,10 @@ pub enum ItemKind {
         markdown: String,
         streaming: bool,
     },
+    Reasoning {
+        text: String,
+        streaming: bool,
+    },
     ToolCall {
         name: String,
         summary: String,

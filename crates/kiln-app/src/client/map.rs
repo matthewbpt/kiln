@@ -984,7 +984,7 @@ fn usage_limit_notice_rows(projection: &wire::ThreadProjection) -> std::collecti
 }
 
 /// The thread's timeline as transcript items, in timeline order. Turn item kinds without a view
-/// (reasoning, checkpoints, bookkeeping) are skipped.
+/// (such as bookkeeping) are skipped.
 ///
 /// Messages are keyed by their *message id*, not the turn item id: that is the id the composer
 /// picked for a sent message, so the server's echo replaces the optimistic item in place.
@@ -1142,6 +1142,13 @@ fn transcript_item(
                 },
             )
         }
+        B::Reasoning(r) => (
+            item.id.as_str(),
+            ItemKind::Reasoning {
+                text: r.text.clone(),
+                streaming: r.streaming,
+            },
+        ),
         B::ProposedPlan(p) => (
             item.id.as_str(),
             ItemKind::ProposedPlan {
