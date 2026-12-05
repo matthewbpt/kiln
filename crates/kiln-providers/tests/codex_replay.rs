@@ -288,6 +288,72 @@ async fn full_access_approves_commands_without_asking() {
     session.close().await;
 }
 
+// The granular recording exercises the real startup and turn frames, but uses no MCP
+// tools. Insert the Chrome approval from CodexAdapterV2.test.ts before turn completion.
+fn elicitation_replay(
+    edit: impl FnOnce(&mut Value),
+    expected: Value,
+) -> kiln_providers::codex::replay::CodexReplay {
+    let source = include_str!("fixtures/codex/tool_call_restricted_granular.ndjson");
+    let (startup, rest) = source.split_once("\n").unwrap();
+    let mut entries = vec![startup.to_owned()];
+    let mut lines = rest.lines();
+    for line in lines.by_ref() {
+        entries.push(line.to_owned());
+        if line.contains(r#""label":"turn/started""#) {
+            break;
+        }
+    }
+    let completed = lines
+        .find(|line| line.contains(r#""label":"turn/completed""#))
+        .unwrap();
+    let frame: Value = serde_json::from_str(completed).unwrap();
+    let mut params = json!({
+        "threadId": frame["frame"]["params"]["threadId"],
+        "turnId": frame["frame"]["params"]["turn"]["id"],
+        "serverName": "browser",
+        "mode": "form",
+        "message": "Allow ChatGPT to use Google Chrome?",
+        "requestedSchema": {
+            "type": "object",
+            "properties": {"approval": {"type": "string", "enum": ["once", "always"]}},
+            "required": ["approval"]
+        }
+    });
+    edit(&mut params);
+    entries.extend([
+        json!({"type": "emit_inbound", "frame": {
+            "id": 0, "method": "mcpServer/elicitation/request", "params": params
+        }})
+        .to_string(),
+        json!({"type": "expect_outbound", "frame": {"id": 0, "result": expected}}).to_string(),
+        completed.to_owned(),
+        lines.next().unwrap().to_owned(),
+    ]);
+    kiln_providers::codex::replay::CodexReplay::parse(&entries.join("\n"), WORKSPACE).unwrap()
+}
+
+#[tokio::test]
+async fn full_access_accepts_mcp_elicitations_without_asking() {
+    let replay = elicitation_replay(
+        |_| {},
+        json!({"action": "accept", "content": {"approval": "once"}}),
+    );
+    let (session, mut events) = codex::open(&replay, RuntimeMode::FullAccess).await;
+    session
+        .start_turn(turn("turn-1", "msg-1", &replay.prompts()[0]))
+        .await
+        .unwrap();
+    let seen = collect_turn(&mut events).await;
+    replay.script.finished().await.unwrap();
+    assert!(
+        !seen
+            .iter()
+            .any(|e| matches!(e, ProviderEvent::RuntimeRequestUpdated { .. }))
+    );
+    session.close().await;
+}
+
 #[tokio::test]
 async fn file_changes_carry_the_diff_and_operations() {
     let replay = codex::replay("tool_call_restricted_granular");

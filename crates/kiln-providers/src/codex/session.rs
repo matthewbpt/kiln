@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
+use super::elicitation;
 use super::policy::{ThreadParams, thread_params, turn_policy, turn_start_params};
 use super::server::{AppServer, Routed};
 use super::turn::{ActiveTurn, Events, RequestAction, RequestPolicy};
@@ -484,6 +485,15 @@ impl Actor {
         let mut out = Vec::new();
         let full_access = self.runtime_policy.runtime_mode == RuntimeMode::FullAccess;
         let action = match self.turn.as_mut() {
+            Some(turn)
+                if method == elicitation::METHOD
+                    && full_access
+                    && params["turnId"].as_str() == Some(turn.native_turn_id.as_str()) =>
+            {
+                RequestAction::Reply(
+                    elicitation::accept(params).unwrap_or_else(|| json!({"action": "cancel"})),
+                )
+            }
             Some(turn) if params["turnId"].as_str() == Some(turn.native_turn_id.as_str()) => {
                 let mut policy = RequestPolicy {
                     full_access,
