@@ -152,7 +152,7 @@ pub(crate) fn spawn_workers(
 /// Startup recovery: requeue replay-safe effects that were running, retire the process-bound
 /// ones (running or still waiting: their provider session died with the process), interrupt
 /// every run whose provider turn died with the old process (which also cancels the requests it
-/// was waiting on), and replay delegation settlement the old process did not get to.
+/// was waiting on), and start replaying delegation settlement the old process did not get to.
 pub(crate) async fn recover(orchestrator: &Orchestrator) {
     match orchestrator
         .blocking(|store| store.reconcile_outbox(REPLAY_SAFE_EFFECT_TYPES))
@@ -186,7 +186,10 @@ pub(crate) async fn recover(orchestrator: &Orchestrator) {
         }
     }
     // Results that landed just before the old process died, and the wakes they should cause.
-    orchestrator.settle_delegations_after_restart().await;
+    // Not awaited: settling takes the same thread locks live commits do, so it may run alongside
+    // the first requests, and a home that crashed with many children running need not wait.
+    let orchestrator = orchestrator.clone();
+    tokio::spawn(async move { orchestrator.settle_delegations_after_restart().await });
 }
 
 /// A provider session's record, as attached to a thread.
