@@ -1210,7 +1210,51 @@ impl Workspace {
                     })
                     .into_any_element()
             }
-            ItemKind::Error { message } => div()
+            // A usage limit is a warning that says when to retry, without the provider's
+            // message (T3's `TimelineWorkEntryRow`).
+            ItemKind::Error {
+                usage_limit: Some(limit),
+                ..
+            } => {
+                let now = chrono::Utc::now();
+                let zone = iana_time_zone::get_timezone().unwrap_or_else(|_| "local".to_owned());
+                div()
+                    .id(SharedString::from(format!(
+                        "usage-limit-row-{}",
+                        item.id.as_str()
+                    )))
+                    .test_support()
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(tokens.warning.opacity(0.3))
+                    .bg(tokens.warning_surface)
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(tokens.warning_foreground)
+                    .child(Icon::new(IconName::CircleAlert).small())
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(crate::model::usage::usage_limit_row_label(
+                                limit.reset_at,
+                                now,
+                                super::usage::local_offset(now),
+                                &zone,
+                            )),
+                    )
+                    .into_any_element()
+            }
+            ItemKind::Error { message, .. } => div()
+                .id(SharedString::from(format!(
+                    "error-row-{}",
+                    item.id.as_str()
+                )))
+                .test_support()
                 .flex()
                 .items_start()
                 .gap_2()

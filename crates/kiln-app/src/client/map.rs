@@ -10,6 +10,7 @@ use kiln_protocol::project as wire_project;
 use serde_json::Value;
 
 use crate::model::REFS_PAGE_SIZE;
+use crate::model::background::{BackgroundKind, BackgroundTask};
 use crate::model::diff::DiffRequest;
 use crate::model::projects::comparable;
 use crate::model::question::answers_to_json;
@@ -22,7 +23,8 @@ use crate::model::{
     PullRequestState, Question, QuestionOption, QuestionState, RefList, RequestId, RevertPoint,
     RuntimeMode, SecretAnswer, SecretCard, SecretCardField, SecretCardStatus, SessionStatus,
     SubagentStatus, TaskCard, ThreadActivity, ThreadCheckpoints, ThreadId, ThreadPullRequests,
-    ThreadShell, ToolCallKind, ToolStatus, TranscriptItem, TurnChanges, TurnRef, WorkspacePlan,
+    ThreadShell, ToolCallKind, ToolStatus, TranscriptItem, TurnChanges, TurnRef, UsageLimitHit,
+    WorkspacePlan,
 };
 use crate::model::{
     DelegatedFrom, Lineage, QueuedMessage, RemoteTask, SendMode, Task, TaskStatus, ThreadQueue,
@@ -652,7 +654,334 @@ fn background_work_holds_completion(tasks: &[wire::PendingBackgroundTask]) -> bo
     })
 }
 
+// ---- background work ---------------------------------------------------------------------
+
+/// The background work a thread's agent left running (T3's `deriveThreadPendingBackgroundTasks`).
+///
+/// Work outlives the run that started it: it is listed once the latest run that is not live has
+/// settled, while a later run's own items stay its foreground work. The provider's roster is not
+/// tied to a run, so it drops entries naming a live run's item. Each task then reads its turn
+/// item for its start, command, running output and progress (`backgroundWorkNowItem`).
+///
+/// Not ported: pull-request watches (T3 lists them as monitors), a usage-limited run presented
+/// as the latest (`usageLimitRunPresentedAsLatest`), and `latestUnheldRun` passing over a queued
+/// message's run that a steer cancelled before it started.
+pub fn background_work(projection: &wire::ThreadProjection) -> Vec<BackgroundTask> {
+    use std::collections::HashSet;
+    use wire::RunStatus as R;
+    let live = |status: R| matches!(status, R::Queued | R::Preparing | R::Starting | R::Running);
+    let live_runs: HashSet<&str> = projection
+        .runs
+        .iter()
+        .filter(|run| live(run.status))
+        .map(|run| run.id.as_str())
+        .collect();
+    let rolled_back: HashSet<&str> = projection
+        .runs
+        .iter()
+        .filter(|run| run.status == R::RolledBack)
+        .map(|run| run.id.as_str())
+        .collect();
+    let in_live_run = |item: &wire::KnownTurnItem| {
+        item.run_id
+            .as_ref()
+            .is_some_and(|run| live_runs.contains(run.as_str()))
+    };
+    let items: Vec<&wire::KnownTurnItem> = projection
+        .turn_items
+        .iter()
+        .filter_map(|item| item.known())
+        .collect();
+    let latest = projection
+        .runs
+        .iter()
+        .filter(|run| !live(run.status))
+        .max_by_key(|run| run.ordinal);
+    // `SETTLED_FOR_BACKGROUND_WAIT_RUN_STATUSES`.
+    if !latest.is_some_and(|run| {
+        matches!(
+            run.status,
+            R::Cancelled | R::Completed | R::Failed | R::Interrupted | R::Waiting
+        )
+    }) {
+        return Vec::new();
+    }
+    let native_key = |item: &wire::KnownTurnItem| -> String {
+        item.native_item_ref
+            .as_ref()
+            .and_then(|r| r.native_id.clone())
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| item.id.as_str().to_owned())
+    };
+    let foreground: HashSet<String> = items
+        .iter()
+        .filter(|item| in_live_run(item))
+        .filter_map(|item| item.native_item_ref.as_ref()?.native_id.clone())
+        .collect();
+
+    // Each task with the child thread a subagent runs in.
+    let mut tasks: Vec<(BackgroundTask, Option<String>)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let roster = projection
+        .provider_threads
+        .iter()
+        .filter(|thread| {
+            projection
+                .thread
+                .active_provider_thread_id
+                .as_ref()
+                .is_none_or(|active| *active == thread.id)
+        })
+        .flat_map(|thread| thread.pending_background_tasks.iter().flatten());
+    for task in roster {
+        if task.task_id.is_empty()
+            || foreground.contains(&task.task_id)
+            || !seen.insert(task.task_id.clone())
+        {
+            continue;
+        }
+        let key = task.native_item_id.clone().unwrap_or(task.task_id.clone());
+        let item = items
+            .iter()
+            .rev()
+            .copied()
+            .find(|item| match &task.item_id {
+                Some(id) => item.id == *id,
+                None => native_key(item) == key,
+            });
+        let mut entry = background_task(
+            task.task_id.clone(),
+            background_kind(task.kind),
+            task.description.clone(),
+            item,
+        );
+        entry.awaited = task.awaited == Some(true);
+        if task.command.is_some() {
+            entry.command = task.command.clone();
+        }
+        let child = task
+            .child_thread_id
+            .as_ref()
+            .map(|id| id.as_str().to_owned());
+        tasks.push((entry, child));
+    }
+    for item in items.iter().copied() {
+        let background = match &item.body {
+            wire::TurnItemBody::CommandExecution(_) | wire::TurnItemBody::Subagent(_) => true,
+            // A persistent tool (a server it keeps up) is not waited on.
+            wire::TurnItemBody::DynamicTool(tool) => tool.input["persistent"] != true,
+            _ => false,
+        };
+        let active = matches!(
+            item.status,
+            wire::ItemStatus::Pending | wire::ItemStatus::Running | wire::ItemStatus::Waiting
+        );
+        let rolled = item
+            .run_id
+            .as_ref()
+            .is_some_and(|run| rolled_back.contains(run.as_str()));
+        if !background || !active || rolled || in_live_run(item) {
+            continue;
+        }
+        let task_id = native_key(item);
+        if !seen.insert(task_id.clone()) {
+            continue;
+        }
+        let (kind, child) = match &item.body {
+            wire::TurnItemBody::Subagent(s) => (
+                BackgroundKind::Subagent,
+                s.child_thread_id.as_ref().map(|id| id.as_str().to_owned()),
+            ),
+            wire::TurnItemBody::CommandExecution(c) if c.monitor == Some(true) => {
+                (BackgroundKind::Monitor, None)
+            }
+            wire::TurnItemBody::CommandExecution(_) => (BackgroundKind::Command, None),
+            _ => (BackgroundKind::BackgroundTask, None),
+        };
+        tasks.push((
+            background_task(task_id, kind, item_description(item), Some(item)),
+            child,
+        ));
+    }
+    // Follow-ups can share a child thread; the list counts agents, not messages.
+    let mut children: HashSet<String> = HashSet::new();
+    tasks
+        .into_iter()
+        .filter(|(task, child)| {
+            task.kind != BackgroundKind::Subagent
+                || child
+                    .as_ref()
+                    .is_none_or(|child| children.insert(child.clone()))
+        })
+        .map(|(task, _)| task)
+        .collect()
+}
+
+fn background_kind(kind: wire::PendingBackgroundTaskKind) -> BackgroundKind {
+    use wire::PendingBackgroundTaskKind as K;
+    match kind {
+        K::Subagent => BackgroundKind::Subagent,
+        K::Command => BackgroundKind::Command,
+        K::Monitor => BackgroundKind::Monitor,
+        K::BackgroundTask => BackgroundKind::BackgroundTask,
+    }
+}
+
+/// `descriptionFromTurnItem`: its title, a command's input, a tool's name or a subagent's prompt.
+fn item_description(item: &wire::KnownTurnItem) -> Option<String> {
+    let trimmed = |text: &str| Some(text.trim().to_owned()).filter(|text| !text.is_empty());
+    if let Some(title) = item.title.as_deref().and_then(trimmed) {
+        return Some(title);
+    }
+    match &item.body {
+        wire::TurnItemBody::CommandExecution(c) => trimmed(&c.input),
+        wire::TurnItemBody::DynamicTool(t) => t.tool_name.as_deref().and_then(trimmed),
+        wire::TurnItemBody::Subagent(s) => trimmed(&s.prompt),
+        _ => None,
+    }
+}
+
+/// A task with what its turn item says about it.
+fn background_task(
+    task_id: String,
+    kind: BackgroundKind,
+    description: Option<String>,
+    item: Option<&wire::KnownTurnItem>,
+) -> BackgroundTask {
+    let command = item.and_then(|item| match &item.body {
+        wire::TurnItemBody::CommandExecution(c) => Some(c),
+        _ => None,
+    });
+    BackgroundTask {
+        task_id,
+        kind,
+        description: description
+            .map(|text| text.trim().to_owned())
+            .filter(|text| !text.is_empty()),
+        awaited: false,
+        command: command.map(|c| c.input.clone()),
+        started_at: item.and_then(|item| item.started_at).map(at),
+        output: command
+            .filter(|_| item.is_some_and(|item| item.status == wire::ItemStatus::Running))
+            .and_then(|c| c.output.clone()),
+        activity: item.and_then(|item| match &item.body {
+            wire::TurnItemBody::Subagent(s) => {
+                s.progress.clone().map(|text| (text, at(item.updated_at)))
+            }
+            _ => None,
+        }),
+    }
+}
+
 // ---- transcript -------------------------------------------------------------------------
+
+/// Claude Code's own limit messages, such as "You've hit your 5-hour limit · resets 7:10am"
+/// (T3's `PROVIDER_LIMIT_NOTICE`).
+static PROVIDER_LIMIT_NOTICE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(
+        r"(?i)^(?:You[’']ve hit your (?:(?:5-hour|session|weekly|usage) )?limit|You[’']re out of extra usage|Claude AI usage limit reached)(?: · resets (?:[1-9]|1[0-2])(?::[0-5]\d)?(?:am|pm)(?: \([A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+)*\))?)?\.?$",
+    )
+    .expect("a valid pattern")
+});
+
+/// T3's `deriveUsageLimitNoticeRows`: while the latest run's usage limit holds the thread (the
+/// banner above the composer says so), the rows that repeat it: the run's limit failures, Claude's
+/// pause notices and its own limit message. Empty once another run executes.
+///
+/// Beyond T3: a failure row Kiln's adapters wrote as `completed` before BG1 is hidden too.
+fn usage_limit_notice_rows(projection: &wire::ThreadProjection) -> std::collections::HashSet<&str> {
+    let mut hidden = std::collections::HashSet::new();
+    let Some(run) = projection
+        .runs
+        .iter()
+        .filter(|run| run.status != wire::RunStatus::Queued)
+        .max_by_key(|run| run.ordinal)
+        .filter(|run| run.status == wire::RunStatus::Failed)
+    else {
+        return hidden;
+    };
+    let items: Vec<&wire::KnownTurnItem> = projection
+        .turn_items
+        .iter()
+        .filter_map(|item| item.known())
+        .filter(|item| item.run_id.as_ref() == Some(&run.id))
+        .collect();
+    fn root_failure<'a>(
+        run: &wire::Run,
+        item: &'a wire::KnownTurnItem,
+    ) -> Option<&'a wire::ErrorItem> {
+        match &item.body {
+            wire::TurnItemBody::Error(error)
+                if item.node_id == run.root_node_id
+                    && matches!(
+                        item.status,
+                        wire::ItemStatus::Failed | wire::ItemStatus::Completed
+                    ) =>
+            {
+                Some(error)
+            }
+            _ => None,
+        }
+    }
+    // `latestRootProviderFailure`: the run failed on a usage limit.
+    let Some(latest) = items
+        .iter()
+        .filter(|item| root_failure(run, item).is_some())
+        .max_by_key(|item| item.ordinal)
+    else {
+        return hidden;
+    };
+    if root_failure(run, latest).map(|error| error.failure.class)
+        != Some(wire::ProviderFailureClass::UsageLimit)
+    {
+        return hidden;
+    }
+    for item in &items {
+        if root_failure(run, item)
+            .is_some_and(|error| error.failure.class == wire::ProviderFailureClass::UsageLimit)
+        {
+            hidden.insert(item.id.as_str());
+        }
+    }
+    let Some(turn) = latest.provider_turn_id.as_ref() else {
+        return hidden;
+    };
+    let prefix = format!("usage-limit:{}:", turn.as_str());
+    let mut provider_notice: Option<&wire::KnownTurnItem> = None;
+    for item in items
+        .iter()
+        .filter(|item| item.provider_turn_id.as_ref() == Some(turn))
+    {
+        match &item.body {
+            wire::TurnItemBody::SystemNotice(_)
+                if item.node_id == run.root_node_id
+                    && item.parent_item_id.is_none()
+                    && item.native_item_ref.as_ref().is_some_and(|r| {
+                        r.driver.as_str() == "claudeAgent"
+                            && r.native_id
+                                .as_deref()
+                                .is_some_and(|id| id.starts_with(&prefix))
+                    }) =>
+            {
+                hidden.insert(item.id.as_str());
+            }
+            wire::TurnItemBody::AssistantMessage(_)
+                if item.parent_item_id.is_none()
+                    && provider_notice.is_none_or(|notice| item.ordinal > notice.ordinal) =>
+            {
+                provider_notice = Some(item);
+            }
+            _ => {}
+        }
+    }
+    if let Some(notice) = provider_notice
+        && let wire::TurnItemBody::AssistantMessage(message) = &notice.body
+        && PROVIDER_LIMIT_NOTICE.is_match(message.text.trim())
+    {
+        hidden.insert(notice.id.as_str());
+    }
+    hidden
+}
 
 /// The thread's timeline as transcript items, in timeline order. Turn item kinds without a view
 /// (reasoning, checkpoints, bookkeeping) are skipped.
@@ -670,8 +999,10 @@ pub fn transcript(projection: &wire::ThreadProjection) -> Vec<TranscriptItem> {
         .filter(|run| run.status == wire::RunStatus::Queued)
         .map(|run| run.user_message_id.as_str())
         .collect();
+    let limit_rows = usage_limit_notice_rows(projection);
     rows.into_iter()
         .filter_map(|row| row.item.known())
+        .filter(|item| !limit_rows.contains(item.id.as_str()))
         .filter(|item| {
             !matches!(&item.body, wire::TurnItemBody::UserMessage(m) if queued.contains(m.message_id.as_str()))
         })
@@ -1113,6 +1444,17 @@ fn transcript_item(
             item.id.as_str(),
             ItemKind::Error {
                 message: e.failure.message.clone(),
+                usage_limit: (e.failure.class == wire::ProviderFailureClass::UsageLimit).then(
+                    || UsageLimitHit {
+                        reset_at: e
+                            .failure
+                            .reset_at
+                            .clone()
+                            .flatten()
+                            .and_then(|at| at.parse::<kiln_protocol::time::Timestamp>().ok())
+                            .map(|at| at.as_datetime()),
+                    },
+                ),
             },
         ),
         B::SystemNotice(n) => {
@@ -1124,6 +1466,7 @@ fn transcript_item(
                 item.id.as_str(),
                 ItemKind::Error {
                     message: n.message.clone(),
+                    usage_limit: None,
                 },
             )
         }

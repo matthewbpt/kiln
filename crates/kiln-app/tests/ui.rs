@@ -4643,6 +4643,109 @@ mod composer_f2 {
         });
     }
 
+    /// BG1: while a usage limit holds the thread, one `Usage limit reached` banner says so above
+    /// the composer (the rows repeating it are hidden; see `map::transcript`). Later, in history,
+    /// the limit is one warning row saying when to retry: no red copy.
+    #[gpui_kit::test]
+    fn a_usage_limit_shows_one_banner_then_one_warning_row(cx: &mut TestAppContext) {
+        use kiln_app::model::{ItemKind, TranscriptItem, TurnRef, UsageLimitHit};
+        let (window, workspace, _commands, tx) = open_composer(cx);
+        let thread = ThreadId::new("t-relay");
+        let mut shell = cx.read(|cx| workspace.read(cx).state().thread(&thread).cloned().unwrap());
+        let reset = Utc::now() + chrono::Duration::hours(2);
+        shell.activity.usage_limited = true;
+        shell.activity.run_active = false;
+        shell.activity.usage_limit_reset_at = Some(reset);
+        tx.try_send(Update::ThreadUpserted(shell.clone())).unwrap();
+        cx.run_until_parked();
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find_all("usage-limit-banner").len(), 1);
+        });
+
+        // A later run went through: the limit is history.
+        shell.activity.usage_limited = false;
+        tx.try_send(Update::ThreadUpserted(shell)).unwrap();
+        tx.try_send(Update::ItemUpserted {
+            thread_id: thread.clone(),
+            item: TranscriptItem {
+                turn: TurnRef {
+                    run_id: Some("run-limit".into()),
+                    updated_at: None,
+                },
+                id: ItemId::new("limit-1"),
+                created_at: Utc::now(),
+                kind: ItemKind::Error {
+                    message: "Claude API rate limit reached. Try again later.".into(),
+                    usage_limit: Some(UsageLimitHit {
+                        reset_at: Some(reset),
+                    }),
+                },
+            },
+        })
+        .unwrap();
+        cx.run_until_parked();
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("usage-limit-banner").is_none());
+            assert_eq!(window.find_all("usage-limit-row-limit-1").len(), 1);
+            assert!(
+                window.try_find("error-row-limit-1").is_none(),
+                "no red copy of the limit"
+            );
+        });
+    }
+
+    /// BG1: T3's background-work line above the composer: what runs, for how long, and in
+    /// Details each command with the end of its output. It goes once the work ends.
+    #[gpui_kit::test]
+    fn background_commands_show_above_the_composer_until_they_end(cx: &mut TestAppContext) {
+        use kiln_app::model::background::{BackgroundKind, BackgroundTask};
+        let (window, _workspace, _commands, tx) = open_composer(cx);
+        let thread = ThreadId::new("t-relay");
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("background-work").is_none());
+        });
+        let dev = BackgroundTask {
+            task_id: "bg-dev".into(),
+            kind: BackgroundKind::Command,
+            description: Some("npm run dev".into()),
+            awaited: false,
+            command: Some("npm run dev".into()),
+            started_at: Some(Utc::now() - chrono::Duration::seconds(5)),
+            output: Some("ready on :3000\n".into()),
+            activity: None,
+        };
+        tx.try_send(Update::BackgroundWorkLoaded {
+            thread_id: thread.clone(),
+            tasks: vec![dev],
+        })
+        .unwrap();
+        cx.run_until_parked();
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("background-work").is_some());
+            assert!(window.try_find("background-work-elapsed").is_some());
+            assert!(window.try_find("background-detail-bg-dev").is_none());
+            window.click("background-work-details", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("background-detail-bg-dev").is_some());
+            assert!(window.try_find("background-output-bg-dev").is_some());
+        });
+        // The command ended: T3 drops the line at once.
+        tx.try_send(Update::BackgroundWorkLoaded {
+            thread_id: thread,
+            tasks: vec![],
+        })
+        .unwrap();
+        cx.run_until_parked();
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("background-work").is_none());
+        });
+    }
+
     fn queued(run: &str, text: &str) -> QueuedMessage {
         QueuedMessage {
             run_id: run.into(),

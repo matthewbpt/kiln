@@ -8,6 +8,7 @@
 
 pub mod archived;
 pub mod attachments;
+pub mod background;
 pub mod catalog;
 pub mod checkpoints;
 pub mod composer_menu;
@@ -146,6 +147,11 @@ pub enum Update {
     ContextLoaded {
         thread_id: ThreadId,
         context: Option<usage::ContextWindow>,
+    },
+    /// The background work a thread's agent left running, from its projection, as of now.
+    BackgroundWorkLoaded {
+        thread_id: ThreadId,
+        tasks: Vec<background::BackgroundTask>,
     },
     /// The environment's providers and models (its server config changed).
     ProvidersUpdated {
@@ -883,6 +889,10 @@ pub struct AppState {
     task_details: HashMap<ThreadId, String>,
     /// Each thread's context-window fill, from its projection (see [`usage`]).
     contexts: HashMap<ThreadId, usage::ContextWindow>,
+    /// The background work each thread's agent left running (see [`background`]).
+    background: HashMap<ThreadId, Vec<background::BackgroundTask>>,
+    /// The thread whose background work shows its Details.
+    background_details: Option<ThreadId>,
     /// The thread whose limits strip is open above the composer (`/usage-limits`).
     usage_strip: Option<ThreadId>,
     selected: Option<ThreadId>,
@@ -1200,6 +1210,9 @@ impl AppState {
             }
             Update::TasksLoaded { thread_id, tasks } => self.set_tasks(thread_id, tasks),
             Update::ContextLoaded { thread_id, context } => self.set_context(thread_id, context),
+            Update::BackgroundWorkLoaded { thread_id, tasks } => {
+                self.set_background_work(thread_id, tasks)
+            }
             Update::OpenUrl(Ok(url)) => out.open_url = Some(url),
             Update::OpenUrl(Err(error)) => out.action_error = Some(error),
             Update::AttachmentLoaded {
@@ -1339,6 +1352,10 @@ impl AppState {
         self.files.forget_thread(id);
         self.transcripts.remove(id);
         self.tasks.remove(id);
+        self.background.remove(id);
+        if self.background_details.as_ref() == Some(id) {
+            self.background_details = None;
+        }
         self.drafts.remove(id);
         self.composer_overrides.remove(id);
         self.pending_send.remove(id);

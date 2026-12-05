@@ -333,6 +333,33 @@ fn a_compaction_is_a_notice_with_t3s_label() {
     );
 }
 
+/// A usage-limit failure carries its reset, so the row can say when to retry (T3's
+/// `TimelineWorkEntryRow`); any other failure is a plain error.
+#[test]
+fn a_usage_limit_failure_is_a_usage_limit_row_with_its_reset() {
+    let error = |class: &str| match &transcript(&projection_with_row(json!({
+        "type": "error", "status": "failed", "title": "Usage limit reached",
+        "failure": {"class": class, "message": "Claude API rate limit reached. Try again later.",
+            "code": "api_error_429", "retryable": true, "resetAt": "2026-11-29T05:20:00.000Z"}
+    })))[..]
+    {
+        [
+            TranscriptItem {
+                kind: ItemKind::Error { usage_limit, .. },
+                ..
+            },
+        ] => *usage_limit,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        error("usage_limit"),
+        Some(UsageLimitHit {
+            reset_at: Some("2026-11-29T05:20:00Z".parse().unwrap())
+        })
+    );
+    assert_eq!(error("provider_error"), None);
+}
+
 #[test]
 fn a_notification_is_a_notice_with_its_summary() {
     let items = transcript(&projection_with_row(json!({
@@ -2744,4 +2771,343 @@ fn answering_a_link_card_calls_peer_links_answer_request() {
         }
     );
     assert!(!debug.contains("SECRET-CODE"), "{debug}");
+}
+
+// ---- background work (BG1) ----------------------------------------------------------------
+
+/// A projection with `runs` (ordinal, status), `items` (JSON bodies merged over a command item
+/// of the fixture) and the active provider thread's background roster.
+fn background_projection(
+    runs: &[(u64, &str)],
+    items: Vec<Value>,
+    roster: Value,
+) -> wire::ThreadProjection {
+    let mut value = serde_json::to_value(&projections()[0]).unwrap();
+    let run = value["runs"][0].clone();
+    value["runs"] = runs
+        .iter()
+        .map(|(ordinal, status)| {
+            let mut run = run.clone();
+            run["id"] = json!(format!("run-{ordinal}"));
+            run["ordinal"] = json!(ordinal);
+            run["status"] = json!(status);
+            run
+        })
+        .collect();
+    let template = value["turnItems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "command_execution")
+        .unwrap()
+        .clone();
+    value["turnItems"] = items
+        .into_iter()
+        .map(|body| {
+            let mut item = template.clone();
+            let object = item.as_object_mut().unwrap();
+            for key in ["input", "output", "exitCode"] {
+                object.remove(key);
+            }
+            object.extend(body.as_object().unwrap().clone());
+            item
+        })
+        .collect();
+    let mut provider_thread = value["providerThreads"][0].clone();
+    provider_thread["pendingBackgroundTasks"] = roster;
+    value["thread"]["activeProviderThreadId"] = provider_thread["id"].clone();
+    value["providerThreads"] = json!([provider_thread]);
+    serde_json::from_value(value).unwrap()
+}
+
+/// T3's fixture item: `run-{ordinal}`'s running item, named by its native id.
+fn background_item(ordinal: u64, kind: &str, native_id: &str, input: &str) -> Value {
+    json!({
+        "id": format!("item-{native_id}"), "type": kind, "status": "running", "title": null,
+        "runId": format!("run-{ordinal}"),
+        "nativeItemRef": {"driver": "claudeAgent", "nativeId": native_id, "strength": "strong"},
+        "input": input, "startedAt": "2026-12-05T10:00:00.000Z",
+        // Subagent fields (ignored by other kinds).
+        "subagentId": format!("node-{native_id}"), "origin": "provider_native",
+        "driver": "claudeAgent", "providerInstanceId": "claudeAgent", "childThreadId": null,
+        "prompt": "", "result": null, "toolName": null,
+    })
+}
+
+fn background_ids(projection: &wire::ThreadProjection) -> Vec<(String, BackgroundKind)> {
+    background_work(projection)
+        .into_iter()
+        .map(|task| (task.task_id, task.kind))
+        .collect()
+}
+
+#[test]
+fn an_earlier_runs_background_shell_stays_listed_while_a_follow_up_runs_a_foreground_command() {
+    for follow_up in ["queued", "preparing", "running"] {
+        let projection = background_projection(
+            &[(1, "completed"), (2, follow_up)],
+            vec![
+                background_item(1, "command_execution", "shell-1", "sleep 600"),
+                background_item(2, "command_execution", "shell-2", "sleep 15"),
+            ],
+            json!([]),
+        );
+        let tasks = background_work(&projection);
+        assert_eq!(tasks.len(), 1, "{follow_up}");
+        assert_eq!(tasks[0].task_id, "shell-1");
+        assert_eq!(tasks[0].kind, BackgroundKind::Command);
+        assert_eq!(tasks[0].description.as_deref(), Some("sleep 600"));
+    }
+}
+
+#[test]
+fn a_live_runs_child_on_the_provider_roster_is_not_background() {
+    let mut child_1 = background_item(1, "subagent", "child-session-1", "");
+    child_1["prompt"] = json!("child 1");
+    let mut child_2 = background_item(2, "subagent", "child-session-2", "");
+    child_2["prompt"] = json!("child 2");
+    let projection = background_projection(
+        &[(1, "completed"), (2, "running")],
+        vec![child_1, child_2],
+        json!([
+            {"taskId": "child-session-1", "kind": "subagent"},
+            {"taskId": "child-session-2", "kind": "subagent"},
+        ]),
+    );
+    assert_eq!(
+        background_ids(&projection),
+        [("child-session-1".to_owned(), BackgroundKind::Subagent)]
+    );
+}
+
+#[test]
+fn an_earlier_runs_roster_only_monitor_stays_while_a_follow_up_runs() {
+    let mut launch = background_item(1, "dynamic_tool", "toolu-monitor", "");
+    launch["status"] = json!("completed");
+    let projection = background_projection(
+        &[(1, "completed"), (2, "running")],
+        vec![
+            launch,
+            background_item(2, "command_execution", "shell-2", "sleep 15"),
+        ],
+        json!([{"taskId": "b1htjkjev", "kind": "monitor"}]),
+    );
+    assert_eq!(
+        background_ids(&projection),
+        [("b1htjkjev".to_owned(), BackgroundKind::Monitor)]
+    );
+}
+
+#[test]
+fn the_roster_stays_while_a_follow_up_only_waits_in_the_queue() {
+    let projection = background_projection(
+        &[(1, "waiting"), (2, "queued")],
+        vec![],
+        json!([{"taskId": "task-1", "kind": "background_task"}]),
+    );
+    assert_eq!(
+        background_ids(&projection),
+        [("task-1".to_owned(), BackgroundKind::BackgroundTask)]
+    );
+}
+
+#[test]
+fn nothing_is_background_before_any_run_settles() {
+    let projection = background_projection(
+        &[(1, "running")],
+        vec![background_item(
+            1,
+            "command_execution",
+            "shell-1",
+            "sleep 600",
+        )],
+        json!([{"taskId": "bg-1", "kind": "command"}]),
+    );
+    assert!(background_work(&projection).is_empty());
+}
+
+/// A roster task finds the turn item that started it (by native id): its start for the elapsed
+/// time, its command, and its output while it runs (`backgroundWorkNowItem`,
+/// `BackgroundWorkDetails`).
+#[test]
+fn a_roster_task_reads_its_start_command_and_running_output_from_its_item() {
+    let mut launch = background_item(1, "command_execution", "toolu-dev", "npm run dev");
+    launch["output"] = json!("ready on :3000\n");
+    let projection = background_projection(
+        &[(1, "completed")],
+        vec![launch.clone()],
+        json!([{"taskId": "toolu-dev", "kind": "command", "description": " npm run dev ",
+            "awaited": true}]),
+    );
+    let tasks = background_work(&projection);
+    assert_eq!(
+        tasks,
+        [BackgroundTask {
+            task_id: "toolu-dev".into(),
+            kind: BackgroundKind::Command,
+            description: Some("npm run dev".into()),
+            awaited: true,
+            command: Some("npm run dev".into()),
+            started_at: Some("2026-12-05T10:00:00Z".parse().unwrap()),
+            output: Some("ready on :3000\n".into()),
+            activity: None,
+        }]
+    );
+
+    // Once its item finished, T3 streams no output for it.
+    launch["status"] = json!("completed");
+    let projection = background_projection(
+        &[(1, "completed")],
+        vec![launch],
+        json!([{"taskId": "bg-dev", "kind": "command", "nativeItemId": "toolu-dev"}]),
+    );
+    assert_eq!(background_work(&projection)[0].output, None);
+}
+
+#[test]
+fn a_subagent_carries_its_progress() {
+    let mut child = background_item(1, "subagent", "child-1", "");
+    child["prompt"] = json!("Review the diff");
+    child["progress"] = json!("Reading src/lib.rs");
+    child["updatedAt"] = json!("2026-12-05T10:02:00.000Z");
+    let projection = background_projection(&[(1, "completed")], vec![child], json!([]));
+    let tasks = background_work(&projection);
+    assert_eq!(tasks[0].description.as_deref(), Some("Review the diff"));
+    assert_eq!(
+        tasks[0].activity,
+        Some((
+            "Reading src/lib.rs".into(),
+            "2026-12-05T10:02:00Z".parse().unwrap()
+        ))
+    );
+}
+
+// ---- usage-limit rows (BG1) -------------------------------------------------------------------
+
+/// A thread whose `runs` (ordinal, status) have root nodes `root-{n}`, and whose timeline is
+/// `items` (bodies merged over a fixture item; `ordinal` orders them).
+fn limit_projection(runs: &[(u64, &str)], items: Vec<Value>) -> wire::ThreadProjection {
+    let mut value = serde_json::to_value(&projections()[0]).unwrap();
+    let run = value["runs"][0].clone();
+    value["runs"] = runs
+        .iter()
+        .map(|(ordinal, status)| {
+            let mut run = run.clone();
+            run["id"] = json!(format!("run-{ordinal}"));
+            run["ordinal"] = json!(ordinal);
+            run["status"] = json!(status);
+            run["rootNodeId"] = json!(format!("root-{ordinal}"));
+            run
+        })
+        .collect();
+    let template = value["turnItems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "command_execution")
+        .unwrap()
+        .clone();
+    let items: Vec<Value> = items
+        .into_iter()
+        .map(|body| {
+            let mut item = template.clone();
+            let object = item.as_object_mut().unwrap();
+            for key in ["input", "output", "exitCode"] {
+                object.remove(key);
+            }
+            object.insert("parentItemId".into(), Value::Null);
+            object.insert("nativeItemRef".into(), Value::Null);
+            object.extend(body.as_object().unwrap().clone());
+            item
+        })
+        .collect();
+    value["visibleTurnItems"] = items
+        .iter()
+        .enumerate()
+        .map(|(position, item)| {
+            json!({"position": position, "visibility": "local",
+                "sourceThreadId": item["threadId"], "sourceItemId": item["id"], "item": item})
+        })
+        .collect();
+    value["turnItems"] = json!(items);
+    serde_json::from_value(value).unwrap()
+}
+
+fn limit_rows(run: u64, turn: &str) -> Vec<Value> {
+    let base = |id: &str, ordinal: u64| {
+        json!({"id": id, "runId": format!("run-{run}"), "nodeId": format!("root-{run}"),
+            "providerTurnId": turn, "ordinal": ordinal, "status": "completed", "title": null})
+    };
+    let merge = |mut a: Value, b: Value| {
+        a.as_object_mut()
+            .unwrap()
+            .extend(b.as_object().unwrap().clone());
+        a
+    };
+    let failure = json!({"class": "usage_limit", "code": "api_error_429", "retryable": true,
+        "message": "Claude API rate limit reached. Try again later.",
+        "resetAt": "2026-11-29T05:20:00.000Z"});
+    vec![
+        merge(
+            base("progress", run * 10),
+            json!({"type": "assistant_message", "messageId": "m-progress",
+                "text": "Looking at the tests.", "streaming": false}),
+        ),
+        merge(
+            base("notice", run * 10 + 1),
+            json!({"type": "system_notice", "message": "Claude usage limit reached.",
+                "nativeItemRef": {"driver": "claudeAgent",
+                    "nativeId": format!("usage-limit:{turn}:five_hour:1795911600"), "strength": "weak"}}),
+        ),
+        merge(
+            base("hit", run * 10 + 2),
+            json!({"type": "assistant_message", "messageId": "m-hit",
+                "text": "You've hit your 5-hour limit · resets 6:20am (Europe/Berlin)",
+                "streaming": false}),
+        ),
+        // A Kiln thread from before BG1 holds the failure twice.
+        merge(
+            base("adapter-error", run * 10 + 3),
+            json!({"type": "error", "failure": failure}),
+        ),
+        merge(
+            base("run-error", run * 10 + 4),
+            json!({"type": "error", "status": "failed", "title": "Usage limit reached",
+                "failure": failure}),
+        ),
+    ]
+}
+
+fn ids(items: &[TranscriptItem]) -> Vec<&str> {
+    items.iter().map(|item| item.id.as_str()).collect()
+}
+
+/// T3's `deriveUsageLimitNoticeRows`: while a run's usage limit holds the thread, the banner
+/// above the composer says so, and the rows repeating it (the run's limit failures, Claude's pause
+/// notices and its own limit message) are hidden. They return once another run executes.
+#[test]
+fn a_held_usage_limit_hides_the_rows_that_repeat_it() {
+    let projection = limit_projection(&[(1, "failed")], limit_rows(1, "turn-1"));
+    let items = transcript(&projection);
+    // T3 hides `failed` rows; the `completed` copy only Kiln wrote before BG1 goes too.
+    assert_eq!(ids(&items), ["m-progress"]);
+
+    let mut later = limit_rows(1, "turn-1");
+    later.push(
+        json!({"id": "next", "type": "assistant_message", "runId": "run-2",
+        "nodeId": "root-2", "providerTurnId": "turn-2", "ordinal": 30, "status": "completed",
+        "title": null, "messageId": "m-next", "text": "Done.", "streaming": false}),
+    );
+    let projection = limit_projection(&[(1, "failed"), (2, "completed")], later);
+    assert_eq!(
+        ids(&transcript(&projection)),
+        [
+            "m-progress",
+            "notice",
+            "m-hit",
+            "adapter-error",
+            "run-error",
+            "m-next"
+        ]
+    );
 }

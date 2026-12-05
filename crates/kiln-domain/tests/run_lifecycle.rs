@@ -314,6 +314,35 @@ fn queue_runs_one_at_a_time_in_order() {
     assert_eq!(h.run_status(3), RunStatus::Starting);
 }
 
+/// T3's `makeProviderFailureTurnItem`: a failed turn leaves one `error` row, `failed`, titled by
+/// its class. (BG1: the adapters published a second copy, so a usage limit showed twice.)
+#[test]
+fn a_failed_turn_leaves_one_failure_item_titled_as_t3_titles_it() {
+    for (class, title) in [
+        ("usage_limit", "Usage limit reached"),
+        ("provider_error", "Provider error"),
+    ] {
+        let mut h = running_thread();
+        let failure = serde_json::from_value(json!({
+            "class": class, "message": "Claude API rate limit reached. Try again later.",
+            "code": "api_error_429", "retryable": true
+        }))
+        .unwrap();
+        h.ingest(turn_ended(1, TurnOutcome::Failed(failure)))
+            .unwrap();
+        let errors: Vec<_> = h
+            .turn_items()
+            .into_iter()
+            .filter(|item| matches!(item.body, TurnItemBody::Error(_)))
+            .collect();
+        assert_eq!(errors.len(), 1, "{class}");
+        assert_eq!(errors[0].status, ItemStatus::Failed);
+        assert_eq!(errors[0].title.as_deref(), Some(title));
+        // T3 finds the turn's limit notices by the failure's provider turn.
+        assert!(errors[0].provider_turn_id.is_some(), "{class}");
+    }
+}
+
 #[test]
 fn a_failed_turn_holds_the_queue_and_the_shell_shows_the_error() {
     let mut h = running_thread();

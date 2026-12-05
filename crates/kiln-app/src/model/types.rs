@@ -541,6 +541,8 @@ pub enum ItemKind {
     },
     Error {
         message: String,
+        /// A usage-limit failure, which T3 shows as a warning saying when to retry.
+        usage_limit: Option<UsageLimitHit>,
     },
     /// What a turn changed in the workspace (T3's `checkpoint` turn item): the files, and the
     /// way to open that turn's diff.
@@ -572,6 +574,13 @@ pub enum ItemKind {
     /// HTML, so the card draws a picture of the page taken with headless Chrome, and opens the
     /// live page in the browser. Never folded into its turn, as T3 keeps it above the reply.
     HtmlRender(kiln_html::HtmlRenderReference),
+}
+
+/// A run stopped on a usage limit (`failure.class == "usage_limit"`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UsageLimitHit {
+    /// When the limit lifts, if the provider said.
+    pub reset_at: Option<DateTime<Utc>>,
 }
 
 /// The private card `request_secret` shows (`secret_request`). It never holds the value: what

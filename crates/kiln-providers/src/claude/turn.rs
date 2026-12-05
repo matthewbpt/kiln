@@ -764,18 +764,7 @@ impl ActiveTurn {
         for steer in std::mem::take(&mut self.steers) {
             out.push(self.steer_event(&steer.message_id, steer_status));
         }
-        if let Some(failure) = &failure {
-            let item = self.item(
-                format!("{}:error", self.turn_id),
-                None,
-                None,
-                ItemStatus::Completed,
-                TurnItemKind::Error {
-                    failure: failure.clone(),
-                },
-            );
-            self.publish(item, out);
-        }
+        // The run's failure item is made from the terminal (T3's `terminal-failure`).
         TurnTerminal {
             provider_turn_id: self.turn_id.clone(),
             native_thread_id: self.native_thread_id.clone(),

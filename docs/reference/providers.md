@@ -110,6 +110,12 @@ thread is owned by another process, so the caller must not fall back).
 | `turn.terminal` (success) | `providerThreadId`, `providerTurnId`, `runOrdinal`, `status: completed/interrupted/cancelled`, `failure: null`, `reason?`, `threadDisposition: reusable/broken`, `promptDropped?`, `retainedRuntimeRequestIds?` |
 | `turn.terminal` (failed) | the same, plus `failureItemOrdinal`, `failureItemId?`, `status: "failed"`, `failure: ProviderFailure`, `retry?`, `retryStartedAt?`, `childTurnsContinue?` |
 
+A failed turn's `error` item is made from the terminal, not by the adapter (`ProviderEventIngestor` →
+`makeProviderFailureTurnItem`): one row per failed turn, `status: failed`, titled "Usage limit reached"
+for `usage_limit`, else "Provider error". Kiln's adapters publish no error item of their own at the end of
+a turn; the domain writes the run's single failure item when the run ends (`ingest::turn_completed`,
+BG1). Before BG1 both did, so every failure showed twice.
+
 The payload types are in `packages/contracts/src/orchestrationV2.ts`. **These are what reach the
 mobile app through projections**, so Rust serde must match them exactly, including optional-key
 vs `null` semantics.
