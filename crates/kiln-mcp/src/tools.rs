@@ -11,7 +11,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 
 use crate::access::{self, Access, Visibility};
-use crate::api::{T3Api, ToolResult};
+use crate::api::{ForwardedSend, T3Api, ToolResult};
 use crate::caller::{CallerContext, Capability};
 use crate::delegate;
 use crate::error::McpFailure;
@@ -556,9 +556,23 @@ impl Tool {
                     return Ok(Err(denied));
                 }
             }
-            return Ok(
-                forward::forward(api, forwarder, caller, self.name, &target, arguments).await,
-            );
+            let send = (self.id == ToolId::ThreadSend).then(|| ForwardedSend {
+                message: arguments
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                client_request_id: arguments
+                    .get("clientRequestId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            });
+            let result =
+                forward::forward(api, forwarder, caller, self.name, &target, arguments).await;
+            return Ok(match (result, send) {
+                (Ok(sent), Some(send)) => api.thread_sent_there(caller, &target, send, sent).await,
+                (result, _) => result,
+            });
         }
         if let Err(denied) = access::check(caller, self.access, self.capability) {
             return Ok(Err(denied));

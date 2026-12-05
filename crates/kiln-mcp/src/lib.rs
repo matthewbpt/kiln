@@ -35,7 +35,7 @@ pub mod tools;
 pub use access::{
     Access, Visibility, assert_target_within_limits, resolve_interaction_mode, resolve_runtime_mode,
 };
-pub use api::{T3Api, ToolResult};
+pub use api::{ForwardedSend, T3Api, ToolResult};
 pub use caller::{CallerContext, Capability, ClientCaller, Modes, ThreadCaller};
 pub use clock::{Clock, SystemClock};
 pub use error::{FailureCode, McpFailure};

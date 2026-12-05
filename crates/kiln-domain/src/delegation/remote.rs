@@ -17,6 +17,7 @@ use kiln_protocol::time::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use super::completion::{Finished, record_result};
+use super::follow_up::follow_up_owner_run;
 use super::{app_owned_task, is_terminal};
 use crate::build::run_item;
 use crate::ctx::{Ctx, Meta, Origin};
@@ -77,11 +78,26 @@ pub fn remote_request(
     if parent.thread.deleted_at.is_some() {
         return Err(Rejection::ThreadDeleted(parent.thread.id.clone()));
     }
+    // A follow-up to a finished task there binds as one to a child here does: to the parent's
+    // latest run, even one that ended (`followUpOwnerRun`).
+    let follows_up = parent.subagents.iter().any(|task| {
+        task.result.is_some()
+            && RemoteTaskChild::of(task).is_some_and(|child| {
+                child.environment_id == request.remote_child.environment_id
+                    && child.thread_id == request.remote_child.thread_id
+            })
+    });
     let run = parent
         .runs
         .iter()
         .find(|run| run.id == request.parent_run_id)
-        .filter(|run| is_active(run))
+        .filter(|run| {
+            if follows_up {
+                follow_up_owner_run(&parent.runs).is_some_and(|owner| owner.id == run.id)
+            } else {
+                is_active(run)
+            }
+        })
         .ok_or_else(|| Rejection::ParentNotActive(request.parent_run_id.clone()))?;
     let root = run
         .root_node_id

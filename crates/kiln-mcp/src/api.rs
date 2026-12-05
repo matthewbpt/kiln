@@ -17,6 +17,14 @@ use crate::input::*;
 
 pub type ToolResult = Result<Value, McpFailure>;
 
+/// What a forwarded `t3_thread_send` asked for, as the caller wrote it (before forwarding scoped
+/// its `clientRequestId`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ForwardedSend {
+    pub message: String,
+    pub client_request_id: Option<String>,
+}
+
 #[async_trait]
 pub trait T3Api: Send + Sync + 'static {
     async fn orchestrator_capabilities(
@@ -177,6 +185,21 @@ pub trait T3Api: Send + Sync + 'static {
         _input: ThreadOrganizeInput,
     ) -> ToolResult {
         Err(unsupported("Organizing threads"))
+    }
+
+    /// Runs after a `t3_thread_send` was forwarded to `environment_id` and answered `sent`
+    /// (T3's `McpToolAccess.afterForwarding`): the thread's parent is here, so only this side can
+    /// make the send a task. A send that started or queued a run on a thread whose task here has
+    /// finished records a follow-up task (`RemoteDelegation.followUp`) and returns `sent` with its
+    /// `taskId`. `sent` is returned unchanged otherwise.
+    async fn thread_sent_there(
+        &self,
+        _caller: &CallerContext,
+        _environment_id: &str,
+        _sent_message: ForwardedSend,
+        sent: Value,
+    ) -> ToolResult {
+        Ok(sent)
     }
 
     /// The calling thread's title, sent with calls forwarded to a linked environment

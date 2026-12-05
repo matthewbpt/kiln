@@ -235,7 +235,12 @@ impl OrchestratorApi {
             .find(|t| &t.id == task_id)
             .ok_or_else(not_found)?;
         if let Some(remote) = kiln_domain::RemoteTaskChild::of(task) {
-            let link = self.link(remote.thread_id.as_str(), remote_title(task, &remote));
+            // T3: `formatThreadLink(task.remoteChild, …)`: the thread is on that machine.
+            let link = kiln_protocol::thread_link::format_thread_link(
+                remote.environment_id.as_str(),
+                remote.thread_id.as_str(),
+                Some(remote_title(task, &remote)),
+            );
             return Ok(crate::peer::remote_task_json(task, &remote, &link));
         }
         let child_id = task.child_thread_id.clone().ok_or_else(not_found)?;
@@ -822,6 +827,19 @@ impl T3Api for OrchestratorApi {
             "runId": latest.map(|r| &r.id),
             "status": latest.map(|r| run_status_name(r.status)),
         }))
+    }
+
+    async fn thread_sent_there(
+        &self,
+        caller: &CallerContext,
+        environment_id: &str,
+        send: kiln_mcp::ForwardedSend,
+        sent: Value,
+    ) -> ToolResult {
+        match &self.remote {
+            Some(remote) => remote.follow_up(caller, environment_id, send, sent).await,
+            None => Ok(sent),
+        }
     }
 
     async fn thread_title(&self, caller: &CallerContext) -> Option<String> {

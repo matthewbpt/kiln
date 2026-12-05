@@ -194,3 +194,66 @@ fn a_settled_only_remote_task_leaves_delivery_to_the_blocking_wait() {
         Some("result")
     );
 }
+
+/// TASK1 (`delegated_task.remote.request` for a follow-up, T3 `Orchestrator.ts:10705-10716`): a
+/// task sent to a remote thread whose task already finished binds to the parent's latest run
+/// (`followUpOwnerRun`), even after that run ended, as a local follow-up does. A fresh task
+/// still needs an active run.
+#[test]
+fn a_follow_up_to_a_finished_remote_task_binds_to_the_parents_latest_run() {
+    let mut h = parent();
+    record(&mut h, CompletionWake::Always);
+    complete(&mut h, ItemStatus::Failed, "usage limit");
+    parent_finishes(&mut h);
+    // The wake reads the result and ends: the parent is idle, its latest run completed.
+    h.ingest(turn_started(2)).unwrap();
+    h.ingest(turn_ended(2, TurnOutcome::Completed)).unwrap();
+    h.ingest(capture_landed(2)).unwrap();
+    let latest = h.projection().runs.last().unwrap().clone();
+    assert!(
+        h.projection()
+            .runs
+            .iter()
+            .all(|r| !matches!(r.status, RunStatus::Running | RunStatus::Starting)),
+        "{:?}",
+        h.projection().runs.iter().map(|r| r.status).collect::<Vec<_>>()
+    );
+
+    let selection = h.projection().thread.model_selection.clone();
+    let fresh = |command: &str, remote_thread: &str| RemoteTaskRequest {
+        command_id: CommandId::from(command),
+        parent_run_id: latest.id.clone(),
+        parent_node_id: latest.root_node_id.clone().unwrap(),
+        task: "Continue where you left off.".into(),
+        title: None,
+        driver: "remote".into(),
+        model_selection: selection.clone(),
+        remote_child: RemoteTaskChild {
+            environment_id: "env-b".into(),
+            thread_id: remote_thread.into(),
+            label: "Machine B".into(),
+            title: None,
+            run_id: Some("run-b-2".into()),
+        },
+        completion_wake: Some(CompletionWake::Always),
+    };
+    // Not a follow-up: another thread there needs a live run.
+    let other = fresh("c-other", "thread-c");
+    let now = h.now();
+    let projection = h.projection().clone();
+    assert!(remote_request(&projection, &other, &h.caps, now, &mut h.ids).is_err());
+
+    let follow_up = fresh("c-follow-up", "thread-b");
+    let plan = remote_request(&projection, &follow_up, &h.caps, now, &mut h.ids).unwrap();
+    h.commit(&plan);
+    let task = h
+        .projection()
+        .subagents
+        .iter()
+        .find(|t| t.id == ids::delegated_task_node(&CommandId::from("c-follow-up")))
+        .unwrap();
+    assert_eq!(task.status, ItemStatus::Running);
+    assert_eq!(task.run_id.as_ref(), Some(&latest.id));
+    // The first task keeps its result.
+    assert_eq!(h.projection().subagents[0].status, ItemStatus::Failed);
+}
