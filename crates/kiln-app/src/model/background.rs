@@ -8,6 +8,7 @@
 
 use chrono::{DateTime, Utc};
 
+use super::ThreadId;
 use super::timeline::tools::command_display;
 
 /// What kind of work a task is (`OrchestrationV2PendingBackgroundTask.kind`).
@@ -97,6 +98,44 @@ pub struct BackgroundWorkNow {
     /// Every task is a command or monitor (a terminal icon; otherwise a dashed circle).
     pub commands_only: bool,
     pub details: Vec<BackgroundDetail>,
+}
+
+impl super::AppState {
+    pub(super) fn set_background_work(&mut self, thread: ThreadId, tasks: Vec<BackgroundTask>) {
+        if tasks.is_empty() {
+            self.background.remove(&thread);
+            if self.background_details.as_ref() == Some(&thread) {
+                self.background_details = None;
+            }
+        } else {
+            self.background.insert(thread, tasks);
+        }
+    }
+
+    /// The background-work line of `thread`, when its agent left work running. As in T3, a task
+    /// that ends leaves the line at once.
+    pub fn background_work(&self, thread: &ThreadId) -> Option<BackgroundWorkNow> {
+        present(self.background.get(thread)?)
+    }
+
+    pub fn background_details_open(&self, thread: &ThreadId) -> bool {
+        self.background_details.as_ref() == Some(thread)
+    }
+
+    pub fn toggle_background_details(&mut self, thread: &ThreadId) {
+        self.background_details = if self.background_details_open(thread) {
+            None
+        } else {
+            Some(thread.clone())
+        };
+    }
+
+    /// When the open thread's elapsed time next changes (it counts seconds).
+    pub fn background_tick(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        let thread = self.selected.as_ref()?;
+        self.background_work(thread)?.started_at?;
+        Some(now + chrono::Duration::seconds(1))
+    }
 }
 
 /// Lines of output Details keeps from the end of a command's output.

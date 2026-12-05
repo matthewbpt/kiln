@@ -4679,6 +4679,56 @@ mod composer_f2 {
         });
     }
 
+    /// BG1: T3's background-work line above the composer: what runs, for how long, and in
+    /// Details each command with the end of its output. It goes once the work ends.
+    #[gpui_kit::test]
+    fn background_commands_show_above_the_composer_until_they_end(cx: &mut TestAppContext) {
+        use kiln_app::model::background::{BackgroundKind, BackgroundTask};
+        let (window, _workspace, _commands, tx) = open_composer(cx);
+        let thread = ThreadId::new("t-relay");
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("background-work").is_none());
+        });
+        let dev = BackgroundTask {
+            task_id: "bg-dev".into(),
+            kind: BackgroundKind::Command,
+            description: Some("npm run dev".into()),
+            awaited: false,
+            command: Some("npm run dev".into()),
+            started_at: Some(Utc::now() - chrono::Duration::seconds(5)),
+            output: Some("ready on :3000\n".into()),
+            activity: None,
+        };
+        tx.try_send(Update::BackgroundWorkLoaded {
+            thread_id: thread.clone(),
+            tasks: vec![dev],
+        })
+        .unwrap();
+        cx.run_until_parked();
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("background-work").is_some());
+            assert!(window.try_find("background-work-elapsed").is_some());
+            assert!(window.try_find("background-detail-bg-dev").is_none());
+            window.click("background-work-details", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("background-detail-bg-dev").is_some());
+            assert!(window.try_find("background-output-bg-dev").is_some());
+        });
+        // The command ended: T3 drops the line at once.
+        tx.try_send(Update::BackgroundWorkLoaded {
+            thread_id: thread,
+            tasks: vec![],
+        })
+        .unwrap();
+        cx.run_until_parked();
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("background-work").is_none());
+        });
+    }
+
     fn queued(run: &str, text: &str) -> QueuedMessage {
         QueuedMessage {
             run_id: run.into(),

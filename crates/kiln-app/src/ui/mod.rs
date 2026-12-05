@@ -6,6 +6,7 @@ mod archived;
 mod attachments;
 mod available;
 mod backdrop;
+mod background;
 mod branch_picker;
 mod composer;
 mod composer_menu;
@@ -238,6 +239,7 @@ pub struct Workspace {
     _updates: Task<()>,
     /// Wakes the sidebar when a snooze ends or a thread's time in Working runs out.
     _clock: Task<()>,
+    _background_ticker: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -291,6 +293,24 @@ impl Workspace {
                 if applied.is_err() {
                     break;
                 }
+            }
+        });
+
+        // The elapsed time of the open thread's background work counts seconds (T3's
+        // `tickTextContent`); nothing redraws while there is none.
+        let background_ticker = cx.spawn(async move |this, cx| {
+            loop {
+                let ticking = this.update(cx, |this, cx| {
+                    if this.state.background_tick(Utc::now()).is_some() {
+                        cx.notify();
+                    }
+                });
+                if ticking.is_err() {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(1))
+                    .await;
             }
         });
 
@@ -414,6 +434,7 @@ impl Workspace {
             _notification_clicks: clicks,
             _updates: updates,
             _clock: clock,
+            _background_ticker: background_ticker,
             _subscriptions: subscriptions,
         };
         for update in initial {

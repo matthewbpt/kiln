@@ -140,6 +140,7 @@ impl Workspace {
             .and_then(|id| self.usage_chip(&id, cx));
         let usage_strip = self.render_usage_strip(cx);
         let usage_banner = self.render_usage_limit_banner(cx);
+        let background_work = self.render_background_work(cx);
         let queue = self.render_queue(cx);
         let editing_banner = self.render_queue_editing(cx);
         let menu = self.render_composer_menu(cx);
@@ -227,6 +228,7 @@ impl Workspace {
             .when_some(self.render_link_card(window, cx), |d, c| d.child(c))
             .when_some(self.render_approval_card(&tokens, cx), |d, c| d.child(c))
             .when_some(queue, |d, q| d.child(q))
+            .when_some(background_work, |d, b| d.child(b))
             .when_some(usage_banner, |d, b| d.child(b))
             .when_some(usage_strip, |d, s| d.child(s))
             .child(card)

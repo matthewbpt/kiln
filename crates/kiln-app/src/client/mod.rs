@@ -781,6 +781,7 @@ async fn mirror_thread(shared: Arc<Shared>, thread_id: ThreadId, subscription: T
     let mut tasks: Option<Vec<Task>> = None;
     let mut queue: Option<crate::model::ThreadQueue> = None;
     let mut context: Option<Option<crate::model::usage::ContextWindow>> = None;
+    let mut background: Option<Vec<crate::model::background::BackgroundTask>> = None;
     loop {
         let next_checkpoints = state.read().projection.as_ref().map(map::checkpoints);
         if let Some(next) = next_checkpoints
@@ -826,6 +827,16 @@ async fn mirror_thread(shared: Arc<Shared>, thread_id: ThreadId, subscription: T
             shared.broadcast(Update::ContextLoaded {
                 thread_id: thread_id.clone(),
                 context: next_context,
+            });
+        }
+        let next_background = state.read().projection.as_ref().map(map::background_work);
+        if let Some(next_background) = next_background
+            && background.as_ref() != Some(&next_background)
+        {
+            background = Some(next_background.clone());
+            shared.broadcast(Update::BackgroundWorkLoaded {
+                thread_id: thread_id.clone(),
+                tasks: next_background,
             });
         }
         let next_queue = state.read().projection.as_ref().map(map::queue);
