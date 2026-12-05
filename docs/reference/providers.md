@@ -19,6 +19,7 @@ server should do the same while staying wire-compatible with the T3 mobile app.
 5. [Injecting T3's MCP server](#5-how-t3-injects-its-own-mcp-server)
 6. [Model manifest and catalogs](#6-model-manifest-model-lists-and-options)
 7. [Recommended Rust design and replay tests](#7-recommended-rust-design)
+8. [Provider instance settings (PROV1)](#8-provider-instance-settings-prov1)
 
 ---
 
@@ -955,3 +956,73 @@ the same NDJSON format with protocol `claude-cli.stream-json`, `codex.app-server
 - ACP `session/cancel` kills Antigravity's running commands, so only an explicit Stop sends it.
 - Never write to `~/.t3/userdata`. A Rust server needs its own state dir, but it may read the live
   install's `model-manifest.json` for comparison.
+
+---
+
+## 8. Provider instance settings (PROV1)
+
+**What T3 does.** Contracts: `packages/contracts/src/providerInstance.ts` (`ProviderInstanceId` /
+`ProviderDriverKind` slugs `^[a-zA-Z][a-zA-Z0-9_-]*$` ≤ 64; `ProviderInstanceConfig` =
+`{driver, displayName?, accentColor?, environment?, enabled?, usageAccess?, config?}`; environment
+rows `{name ^[a-zA-Z_][a-zA-Z0-9_]*$, value, sensitive, valueRedacted?, secret?}`;
+`ProviderInstanceMutation` = `create | upsert | remove`), `settings.ts` (`providerInstances` map in
+`ServerSettings`, replaced whole by a patch; driver configs `ClaudeSettings` / `CodexSettings` /
+`AntigravitySettings`: `binaryPath`, `homePath`, `launchArgs`, `customModels`, …;
+`resolveProviderInstanceEnabled`, `DEFAULT_DISABLED_PROVIDER_DRIVERS`), `rpc.ts`
+(`server.updateSettings {patch, providerInstanceMutation?}`). Server: `apps/server/src/ws.ts`
+(`updateProviderInstance`), `serverSettings.ts` (`applyProviderInstanceMutation`, `create` of an
+existing id → `ServerSettingsError{operation: "create-provider-instance", providerInstanceId}`,
+`redactServerSettingsForClient`, `persistSettingsSecrets`), `settingsSecrets.ts` (secret names
+`provider-env-<b64url id>-<b64url name>`), `auth/RpcAuthorization.ts` (a mutation needs
+`providers:manage`), `provider/ClaudeProvider.ts` (`--version` health check, disabled / not found /
+signed-out snapshots, `claudeAuthStatus`), `provider-core/src/server/snapshotProbe.ts`
+(`buildServerProvider`: disabled → `status: "disabled"`). Web: `components/settings/
+ProviderSettingsPanel.tsx`, `ProviderInstanceCard.tsx`, `ProviderModelsSection.tsx`,
+`AddProviderInstanceDialog.tsx`, `providerStatus.ts` (`getProviderSummary`),
+`client-runtime/src/providerInstanceIds.ts` (`deriveInstanceId`).
+
+**What Kiln does.**
+
+- `kiln-server/src/provider_settings.rs`: T3's checks, the mutation, sensitive values moved to
+  `<home>/secrets/provider-env-….bin` (0600) with the row left `{value: "", valueRedacted: true}`
+  in `settings.json` and towards clients, a redacted row sent back keeps its value, removed rows'
+  secrets deleted. `resolve` lists each driver's default instance (id = driver kind) then that
+  driver's extra instances in file order, with `enabled` as T3 resolves it (Antigravity starts
+  off, as in T3), the binary, the environment (secrets read back; `homePath` →
+  `CLAUDE_CONFIG_DIR` / `CODEX_HOME`), `launchArgs` split like a shell (Claude: appended to each
+  session's command line; Codex: before `T3CODE_CODEX_LAUNCH_ARGS`) and `customModels`. Kiln's
+  earlier `providers.<driver>.{binaryPath, enabled}` still configures a default instance that has
+  no entry.
+- `settings_store.rs`: `update_with(patch, mutation)`; `methods.rs`: `server.updateSettings`
+  takes `providerInstanceMutation` with T3's scopes (`settings:write` / `providers:manage` /
+  `access:write` by key), then reconfigures the registry at once.
+- `providers.rs`: `ProviderRegistry` is built from the settings (`ProviderSetup::Detect` real
+  drivers, `Drivers` for tests, `Explicit` fixed lists) and `reconfigure`d on every settings
+  change and on `server.refreshProviders`. An instance whose binary / env / args are unchanged
+  keeps its adapter; otherwise a new adapter is made, which only **new sessions** use: a thread's
+  open session keeps the one it was opened with. `thread.create` (and MCP delegation) refuse a
+  disabled instance (`Provider instance <id> is disabled.`). `ServerProvider` per instance:
+  disabled → `enabled: false, installed: false, status: "disabled"`, message
+  `<Name> is disabled in Kiln settings.`; binary missing → `installed: false, status: "error"`,
+  `<Name> CLI (`<bin>`) was not found on PATH.`; `--version` (20 s) gives `version`, a failing
+  CLI `status: "error"`; Claude's `initialize` `account` gives `auth` (T3's rules and labels,
+  `kiln-providers/src/claude/auth.rs`), signed out → `status: "error"` with T3's message;
+  `displayName`, `accentColor`, custom models (`isCustom: true`) after the reported ones.
+- App: Settings → Providers (`model/providers.rs`, `ui/settings_providers.rs`), first in the
+  Agents group as in T3: list + editor, T3's wording; edits are `upsert`s of the whole instance,
+  Add provider a `create` with T3's derived id, delete a `remove`; it configures this computer's
+  server.
+- Import (`import/settings.rs`): T3's instances are copied, without sensitive rows or secret
+  config fields (listed as skipped).
+
+**Deferred:** secret references to secret providers (1Password, …: kept, not resolved); Codex
+`shadowHomePath` and managed setup, Claude `autoCompactWindow` / `idleCompaction` per instance,
+Antigravity `authMethod` / `apiKey` / GCP fields (kept in `config`, not applied); `usageAccess`;
+accent colour picker; hidden models / model order / favourites (`providerModelPreferences`);
+provider updates (`versionAdvisory`, update / reinstall buttons); in-app sign-in
+(`ProviderAuthenticationSection`, `setup.canAuthenticate`); Codex and Antigravity auth probes;
+project-level overrides (`projectSettingsOverrides.providerInstances`); managed policies;
+drivers Kiln has no adapter for (Cursor, Grok, OpenCode, ACP registry, …: their instances are
+kept and shown as "not available in this build"); configuring a *remote* environment's providers
+from the app (T3 clients can configure Kiln, and the protocol lets Kiln's client configure a T3
+server, but the page edits this computer's server only).

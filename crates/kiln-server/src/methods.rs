@@ -29,10 +29,14 @@ struct UpdateSettingsInput {
 /// mutation (`RpcAuthorization.ts`).
 fn update_settings_scopes(input: &UpdateSettingsInput) -> Vec<AuthScope> {
     let (mut providers, mut access, mut settings) = (false, false, false);
-    for (key, value) in input.patch.as_object().into_iter().flatten() {
-        if value.is_null() {
-            continue;
-        }
+    // (T3 skips keys left `undefined`; on the wire those are absent, so every key counts.)
+    for key in input
+        .patch
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(k, _)| k)
+    {
         match key.as_str() {
             "requireConnectDeviceApproval" | "enablePreviewTunnel" => access = true,
             "providers" | "providerInstances" | "usageLimitSources" | "textGenerators"

@@ -533,6 +533,7 @@ impl Backend for DemoBackend {
         let _ = tx.try_send(Update::LinkedEnvironmentsSetting(inner.linked_environments));
         let _ = tx.try_send(Update::LimitRecoverySettings(inner.limit_recovery));
         let _ = tx.try_send(Update::SharedBuildFolderSetting(inner.shared_build_folder));
+        let _ = tx.try_send(Update::ProviderSettings(demo_provider_settings()));
         inner.subscribers.push(tx);
         rx
     }
@@ -2825,4 +2826,46 @@ mod tests {
             ItemKind::Error { .. }
         ));
     }
+}
+
+/// Settings → Providers in the demo: Claude signed in, a second Claude with its own config dir
+/// and a secret, Codex missing and Antigravity off.
+fn demo_provider_settings() -> crate::model::providers::ProviderSettings {
+    let now = Utc::now().to_rfc3339();
+    let models = serde_json::json!([
+        {"slug": "claude-sonnet-5-5", "name": "Claude Sonnet 5.5", "isCustom": false, "isDefault": true},
+        {"slug": "claude-opus-5-5", "name": "Claude Opus 5.5", "isCustom": false}
+    ]);
+    crate::model::providers::ProviderSettings::from_config(
+        &serde_json::json!({"providerInstances": {
+            "claudeAgent_work": {"driver": "claudeAgent", "displayName": "Claude (work)",
+                "environment": [
+                    {"name": "ANTHROPIC_API_KEY", "value": "", "sensitive": true, "valueRedacted": true},
+                    {"name": "DISABLE_TELEMETRY", "value": "1", "sensitive": false}],
+                "config": {"homePath": "~/.claude-work", "launchArgs": "--chrome",
+                           "customModels": ["claude-next"]}},
+            "antigravity": {"driver": "antigravity", "enabled": false}}}),
+        &[
+            serde_json::json!({"instanceId": "claudeAgent", "driver": "claudeAgent",
+                "displayName": "Claude", "enabled": true, "installed": true,
+                "version": "2.1.332", "status": "ready", "checkedAt": now,
+                "auth": {"status": "authenticated", "email": "dev@example.com",
+                         "label": "Claude Max Subscription"},
+                "models": models}),
+            serde_json::json!({"instanceId": "claudeAgent_work", "driver": "claudeAgent",
+                "displayName": "Claude (work)", "enabled": true, "installed": true,
+                "version": "2.1.332", "status": "ready", "checkedAt": now,
+                "auth": {"status": "authenticated", "type": "apiKey", "label": "Claude API Key"},
+                "models": [models[0], {"slug": "claude-next", "name": "claude-next", "isCustom": true}]}),
+            serde_json::json!({"instanceId": "codex", "driver": "codex", "displayName": "Codex",
+                "enabled": true, "installed": false, "version": null, "status": "error",
+                "checkedAt": now, "auth": {"status": "unknown"},
+                "message": "Codex CLI (`codex`) was not found on PATH.", "models": []}),
+            serde_json::json!({"instanceId": "antigravity", "driver": "antigravity",
+                "displayName": "Antigravity", "enabled": false, "installed": false,
+                "version": null, "status": "disabled", "checkedAt": now,
+                "auth": {"status": "unknown"},
+                "message": "Antigravity is disabled in Kiln settings.", "models": []}),
+        ],
+    )
 }

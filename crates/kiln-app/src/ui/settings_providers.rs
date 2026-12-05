@@ -193,19 +193,19 @@ impl Workspace {
                         .to_owned(),
                 )
         });
-        subscriptions.push(cx.subscribe_in(
-            &display_name,
-            window,
-            |this, input, event: &InputEvent, _, cx| {
+        subscriptions.push(cx.subscribe_in(&display_name, window, {
+            let id = id.to_owned();
+            move |this, input, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
                     let value = input.read(cx).value().to_string();
-                    this.commit_provider_text("displayName", &value, cx);
+                    this.commit_provider_text(&id, "displayName", &value, cx);
                 }
-            },
-        ));
+            }
+        }));
         let mut fields = Vec::new();
         for field in runtime_fields(&driver) {
             let key = field.key;
+            let field_id = id.to_owned();
             let input = cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder(field.placeholder)
@@ -217,7 +217,7 @@ impl Workspace {
                 move |this, input, event: &InputEvent, _, cx| {
                     if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
                         let value = input.read(cx).value().to_string();
-                        this.commit_provider_text(key, &value, cx);
+                        this.commit_provider_text(&field_id, key, &value, cx);
                     }
                 },
             ));
@@ -267,27 +267,30 @@ impl Workspace {
     }
 
     /// A text field left (Enter or blur): saved when it differs from what the server holds.
-    fn commit_provider_text(&mut self, key: &'static str, value: &str, cx: &mut Context<Self>) {
-        let Some(id) = self.providers_ui().inputs_for.clone() else {
-            return;
-        };
+    fn commit_provider_text(
+        &mut self,
+        id: &str,
+        key: &'static str,
+        value: &str,
+        cx: &mut Context<Self>,
+    ) {
         let Some(settings) = self.state.provider_settings().cloned() else {
             return;
         };
         let mutation = if key == "displayName" {
-            let saved = settings.instance(&id)["displayName"]
+            let saved = settings.instance(id)["displayName"]
                 .as_str()
                 .unwrap_or_default()
                 .to_owned();
             if saved == value.trim() {
                 return;
             }
-            settings.set_display_name(&id, value)
+            settings.set_display_name(id, value)
         } else {
-            if settings.config_field(&id, key) == value.trim() {
+            if settings.config_field(id, key) == value.trim() {
                 return;
             }
-            settings.set_config_field(&id, key, value)
+            settings.set_config_field(id, key, value)
         };
         self.provider_mutation(mutation, cx);
     }

@@ -9,6 +9,12 @@ connect to them.
 Claude Code, Codex and Antigravity run as providers. A Tokio server, a GPUI desktop app and libghostty
 terminals; macOS and Linux.
 
+Settings → Providers configures them as T3 does: switch each on or off, set its binary path, config
+directory, launch arguments, environment variables (values of sensitive ones are kept in
+`~/.kiln/secrets` and never shown again) and custom models, or add a second instance (say a Claude
+with a work config directory). Changes apply to new threads at once; running ones keep theirs.
+Antigravity starts off until you switch it on. T3 clients connected to Kiln can do the same.
+
 ## Running the app
 
 ```sh
