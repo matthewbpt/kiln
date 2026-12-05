@@ -1987,16 +1987,9 @@ pub fn live_label(
     root: Option<&str>,
     thread_title: &dyn Fn(&str) -> Option<String>,
 ) -> String {
-    if let ToolCallKind::Command { command } = entry.call
-        && !command.trim().is_empty()
-    {
-        return match (command_program(command), outcome(entry)) {
-            (Some(program), Outcome::Unfinished) => format!("Running {program}"),
-            (Some(program), Outcome::Failed) => format!("Failed {program}"),
-            (Some(program), Outcome::Completed) => format!("Ran {program}"),
-            (None, Outcome::Unfinished) => "Running command".to_owned(),
-            (None, _) => "Ran command".to_owned(),
-        };
+    if let ToolCallKind::Command { command } = entry.call {
+        let program = command_program(command).unwrap_or_else(|| "command".to_owned());
+        return format!("Running {program}");
     }
     entry_label(entry, root, thread_title)
 }

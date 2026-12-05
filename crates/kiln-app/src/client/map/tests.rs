@@ -193,6 +193,7 @@ fn kinds(items: &[TranscriptItem]) -> Vec<&'static str> {
         .map(|i| match &i.kind {
             ItemKind::UserMessage { .. } => "user",
             ItemKind::AssistantMessage { .. } => "assistant",
+            ItemKind::Reasoning { .. } => "reasoning",
             ItemKind::ToolCall { .. } => "tool",
             ItemKind::Approval { .. } => "approval",
             ItemKind::Question { .. } => "question",
@@ -211,7 +212,7 @@ fn kinds(items: &[TranscriptItem]) -> Vec<&'static str> {
 }
 
 #[test]
-fn a_real_timeline_maps_to_messages_and_tool_calls_and_hides_reasoning() {
+fn a_real_timeline_maps_messages_tools_and_reasoning_to_the_transcript() {
     let projection = &projections()[0];
     let items = transcript(projection);
     let visible: Vec<_> = projection
@@ -223,8 +224,21 @@ fn a_real_timeline_maps_to_messages_and_tool_calls_and_hides_reasoning() {
         .iter()
         .filter(|i| matches!(i.body, wire::TurnItemBody::Reasoning(_)))
         .count();
-    assert!(reasoning > 0, "the fixture has reasoning rows to skip");
-    assert!(items.len() < visible.len());
+    assert!(reasoning > 0, "the fixture has reasoning rows");
+    for item in visible {
+        if let wire::TurnItemBody::Reasoning(body) = &item.body
+            && (!body.text.trim().is_empty() || body.streaming)
+        {
+            let mapped = items
+                .iter()
+                .find(|entry| entry.id.as_str() == item.id.as_str());
+            assert!(matches!(
+                mapped.map(|entry| &entry.kind),
+                Some(ItemKind::Reasoning { text, streaming })
+                    if text == &body.text && *streaming == body.streaming
+            ));
+        }
+    }
     let k = kinds(&items);
     assert_eq!(k[0], "user");
     assert!(k.contains(&"assistant") && k.contains(&"tool"));

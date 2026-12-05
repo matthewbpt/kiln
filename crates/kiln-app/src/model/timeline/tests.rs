@@ -110,6 +110,7 @@ fn no_title(_: &str) -> Option<String> {
 
 struct Rows {
     working: bool,
+    show_activity: bool,
     expanded_turns: HashSet<String>,
     expanded_groups: HashSet<ItemId>,
 }
@@ -118,6 +119,7 @@ impl Rows {
     fn settled() -> Self {
         Self {
             working: false,
+            show_activity: false,
             expanded_turns: HashSet::new(),
             expanded_groups: HashSet::new(),
         }
@@ -126,6 +128,7 @@ impl Rows {
     fn working() -> Self {
         Self {
             working: true,
+            show_activity: true,
             ..Self::settled()
         }
     }
@@ -139,6 +142,7 @@ impl Rows {
         timeline_rows(&TimelineInput {
             items,
             working: self.working,
+            show_activity: self.show_activity,
             expanded_turns: &self.expanded_turns,
             expanded_groups: &self.expanded_groups,
             root: Some("/repo"),
@@ -152,6 +156,8 @@ fn names(items: &[TranscriptItem], rows: &[TimelineRow]) -> Vec<String> {
     rows.iter()
         .map(|row| match row {
             TimelineRow::Item(ix) => items[*ix].id.as_str().to_owned(),
+            TimelineRow::Reasoning { label, .. } => format!("reasoning:{label}"),
+            TimelineRow::Thinking => "thinking".to_owned(),
             TimelineRow::TurnFold { label, .. } => format!("fold:{label}"),
             TimelineRow::Tool(WorkLine { label, .. }) => format!("tool:{label}"),
             TimelineRow::WorkGroup { summary, .. } => format!("group:{summary}"),
@@ -215,7 +221,8 @@ fn the_running_turn_stays_open() {
             "user-1",
             "assistant-first",
             "tool:cargo test",
-            "assistant-final"
+            "assistant-final",
+            "thinking"
         ]
     );
 }
@@ -233,7 +240,7 @@ fn an_earlier_turn_folds_while_the_latest_one_runs() {
             "fold:Worked for 22s",
             "assistant-final",
             "user-2",
-            "tool:ls"
+            "group:Running ls"
         ]
     );
 }
@@ -565,7 +572,11 @@ fn consecutive_calls_group_under_one_summary_that_opens_into_lines() {
     let rows = Rows::working().of(&items);
     assert_eq!(
         names(&items, &rows),
-        ["user-1", "group:Ran 2 commands and read 1 thread"]
+        [
+            "user-1",
+            "group:Ran 2 commands and read 1 thread",
+            "thinking"
+        ]
     );
     let TimelineRow::WorkGroup {
         anchor,
@@ -612,6 +623,103 @@ fn a_running_call_shows_what_the_group_is_doing() {
 }
 
 #[test]
+fn live_codex_activity_shows_the_summary_and_keeps_a_fast_command_visible() {
+    let mut items = vec![
+        user("user-1", 0),
+        tool(
+            "older-command",
+            "turn-1",
+            1,
+            ToolCallKind::Command {
+                command: "cargo test".into(),
+            },
+            ToolStatus::Running,
+        ),
+        assistant("update", "turn-1", 2, 2),
+        other(
+            "summary",
+            Some("turn-1"),
+            3,
+            ItemKind::Reasoning {
+                text: "**Reading the tests**\n\n**Inserting delayed-send fixture**\n\nChecking the test setup.".into(),
+                streaming: false,
+            },
+        ),
+        command("fast-command", "turn-1", 4, "rg delayed_send"),
+    ];
+    let rows = Rows::working().of(&items);
+    assert_eq!(
+        names(&items, &rows),
+        [
+            "user-1",
+            "group:Running cargo",
+            "update",
+            "reasoning:Inserting delayed-send fixture",
+            "group:Running rg",
+        ]
+    );
+    items.push(assistant("final", "turn-1", 5, 6));
+    let rows = Rows::settled().turn_open("turn-1").of(&items);
+    assert!(matches!(&rows[rows.len() - 2], TimelineRow::Tool(_)));
+}
+
+#[test]
+fn thinking_stays_visible_during_a_quiet_turn() {
+    let items = [user("user-1", 0), assistant("update", "turn-1", 1, 2)];
+    assert_eq!(
+        names(&items, &Rows::working().of(&items)),
+        ["user-1", "update", "thinking"]
+    );
+    assert!(!Rows::settled().of(&items).contains(&TimelineRow::Thinking));
+    let waiting = Rows {
+        show_activity: false,
+        ..Rows::working()
+    };
+    assert!(!waiting.of(&items).contains(&TimelineRow::Thinking));
+}
+
+#[test]
+fn a_streamed_reasoning_preview_takes_over_then_yields_to_thinking() {
+    let mut items = [
+        user("user-1", 0),
+        other(
+            "summary",
+            Some("turn-1"),
+            1,
+            ItemKind::Reasoning {
+                text: String::new(),
+                streaming: true,
+            },
+        ),
+    ];
+    let working = Rows::working();
+    assert_eq!(
+        names(&items, &working.of(&items)),
+        ["user-1", "reasoning:Thinking"]
+    );
+    items[1].kind = ItemKind::Reasoning {
+        text: "**Checking final suite results**".into(),
+        streaming: true,
+    };
+    assert_eq!(
+        names(&items, &working.of(&items)),
+        ["user-1", "reasoning:Checking final suite results"]
+    );
+    items[1].kind = ItemKind::Reasoning {
+        text: "**Checking final suite results**".into(),
+        streaming: false,
+    };
+    assert_eq!(
+        names(&items, &working.of(&items)),
+        [
+            "user-1",
+            "reasoning:Checking final suite results",
+            "thinking"
+        ]
+    );
+}
+
+#[test]
 fn a_lone_call_shows_its_own_line() {
     let items = vec![
         user("user-1", 0),
@@ -626,7 +734,10 @@ fn a_lone_call_shows_its_own_line() {
         ),
     ];
     let rows = Rows::working().of(&items);
-    assert_eq!(names(&items, &rows), ["user-1", "tool:Changed 1 file"]);
+    assert_eq!(
+        names(&items, &rows),
+        ["user-1", "tool:Changed 1 file", "thinking"]
+    );
 }
 
 #[test]
