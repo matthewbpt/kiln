@@ -81,6 +81,10 @@ pub struct Task {
     pub native: bool,
     /// The machine it runs on; filled in by [`AppState::tasks`].
     pub machine: Option<String>,
+    /// A later task on the same thread as an earlier one: the parent sent to its finished child
+    /// again, which T3 records as a fresh task (`recordSubagentFollowup`,
+    /// `RemoteDelegation.followUp`). Filled in by [`AppState::tasks`].
+    pub follow_up: bool,
     pub remote: Option<RemoteTask>,
     pub started_at: Option<DateTime<Utc>>,
     /// The result, or how far it got.
@@ -115,11 +119,48 @@ impl Task {
             },
             native: false,
             machine: None,
+            follow_up: false,
             remote: None,
             started_at: Some(shell.created_at),
             summary: None,
             detail: None,
         }
+    }
+}
+
+/// The thread a task works in, here or on another machine.
+fn task_thread(task: &Task) -> Option<(&str, &str)> {
+    match (&task.child, &task.remote) {
+        (Some(child), _) => Some(("", child.as_str())),
+        (None, Some(remote)) => Some((&remote.environment_id, &remote.thread_id)),
+        (None, None) => None,
+    }
+}
+
+/// Marks every task but the first on each thread as a follow-up.
+fn mark_follow_ups(tasks: &mut [Task]) {
+    let mut first: std::collections::HashMap<(String, String), (Option<DateTime<Utc>>, String)> =
+        std::collections::HashMap::new();
+    for task in tasks.iter() {
+        let Some((env, thread)) = task_thread(task) else {
+            continue;
+        };
+        let candidate = (task.started_at, task.id.clone());
+        first
+            .entry((env.to_owned(), thread.to_owned()))
+            .and_modify(|earliest| {
+                if candidate < *earliest {
+                    *earliest = candidate.clone();
+                }
+            })
+            .or_insert(candidate);
+    }
+    for task in tasks.iter_mut() {
+        task.follow_up = task_thread(task).is_some_and(|(env, thread)| {
+            first
+                .get(&(env.to_owned(), thread.to_owned()))
+                .is_some_and(|(_, id)| id != &task.id)
+        });
     }
 }
 
@@ -160,6 +201,7 @@ impl AppState {
         for task in &mut tasks {
             task.machine = self.task_machine(task);
         }
+        mark_follow_ups(&mut tasks);
         tasks.sort_by(|a, b| {
             b.status
                 .is_active()
@@ -319,6 +361,23 @@ pub fn detail_preview(
     }
     let cut: String = compact.chars().take(280).collect();
     Some(format!("{}…", cut.trim_end()))
+}
+
+/// The line a follow-up row shows: that it is one, and the first line of what was sent.
+pub fn follow_up_label(task: &Task) -> Option<String> {
+    if !task.follow_up {
+        return None;
+    }
+    let sent = task
+        .detail
+        .as_ref()
+        .and_then(|d| d.prompt.trim().lines().next())
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    Some(match sent {
+        Some(line) => format!("Follow-up: {line}"),
+        None => "Follow-up".to_owned(),
+    })
 }
 
 /// How long a task ran, or has been running: "45s", "3m 12s", "1h 5m".

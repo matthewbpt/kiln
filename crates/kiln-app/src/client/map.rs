@@ -394,6 +394,7 @@ pub fn tasks(projection: &wire::ThreadProjection) -> Vec<Task> {
                 status: task_status(subagent.status),
                 native: subagent.origin == wire::SubagentOrigin::ProviderNative,
                 machine: None,
+                follow_up: false,
                 remote,
                 started_at: subagent.started_at.map(at),
                 summary: subagent
