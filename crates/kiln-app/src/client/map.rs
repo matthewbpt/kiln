@@ -10,6 +10,7 @@ use kiln_protocol::project as wire_project;
 use serde_json::Value;
 
 use crate::model::REFS_PAGE_SIZE;
+use crate::model::background::{BackgroundKind, BackgroundTask};
 use crate::model::diff::DiffRequest;
 use crate::model::projects::comparable;
 use crate::model::question::answers_to_json;
@@ -651,6 +652,227 @@ fn background_work_holds_completion(tasks: &[wire::PendingBackgroundTask]) -> bo
     tasks.iter().any(|task| {
         task.awaited == Some(true) || matches!(task.kind, K::Subagent | K::BackgroundTask)
     })
+}
+
+// ---- background work ---------------------------------------------------------------------
+
+/// The background work a thread's agent left running (T3's `deriveThreadPendingBackgroundTasks`).
+///
+/// Work outlives the run that started it: it is listed once the latest run that is not live has
+/// settled, while a later run's own items stay its foreground work. The provider's roster is not
+/// tied to a run, so it drops entries naming a live run's item. Each task then reads its turn
+/// item for its start, command, running output and progress (`backgroundWorkNowItem`).
+///
+/// Not ported: pull-request watches (T3 lists them as monitors) and a usage-limited run presented
+/// as the latest (`usageLimitRunPresentedAsLatest`).
+pub fn background_work(projection: &wire::ThreadProjection) -> Vec<BackgroundTask> {
+    use std::collections::HashSet;
+    use wire::RunStatus as R;
+    let live = |status: R| matches!(status, R::Queued | R::Preparing | R::Starting | R::Running);
+    let live_runs: HashSet<&str> = projection
+        .runs
+        .iter()
+        .filter(|run| live(run.status))
+        .map(|run| run.id.as_str())
+        .collect();
+    let rolled_back: HashSet<&str> = projection
+        .runs
+        .iter()
+        .filter(|run| run.status == R::RolledBack)
+        .map(|run| run.id.as_str())
+        .collect();
+    let in_live_run = |item: &wire::KnownTurnItem| {
+        item.run_id
+            .as_ref()
+            .is_some_and(|run| live_runs.contains(run.as_str()))
+    };
+    let items: Vec<&wire::KnownTurnItem> = projection
+        .turn_items
+        .iter()
+        .filter_map(|item| item.known())
+        .collect();
+    let latest = projection
+        .runs
+        .iter()
+        .filter(|run| !live(run.status))
+        .max_by_key(|run| run.ordinal);
+    // `SETTLED_FOR_BACKGROUND_WAIT_RUN_STATUSES`.
+    if !latest.is_some_and(|run| {
+        matches!(
+            run.status,
+            R::Cancelled | R::Completed | R::Failed | R::Interrupted | R::Waiting
+        )
+    }) {
+        return Vec::new();
+    }
+    let native_key = |item: &wire::KnownTurnItem| -> String {
+        item.native_item_ref
+            .as_ref()
+            .and_then(|r| r.native_id.clone())
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| item.id.as_str().to_owned())
+    };
+    let foreground: HashSet<String> = items
+        .iter()
+        .filter(|item| in_live_run(item))
+        .filter_map(|item| item.native_item_ref.as_ref()?.native_id.clone())
+        .collect();
+
+    let mut tasks: Vec<BackgroundTask> = Vec::new();
+    let mut child_threads: Vec<(String, Option<String>)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let roster = projection
+        .provider_threads
+        .iter()
+        .filter(|thread| {
+            projection
+                .thread
+                .active_provider_thread_id
+                .as_ref()
+                .is_none_or(|active| *active == thread.id)
+        })
+        .flat_map(|thread| thread.pending_background_tasks.iter().flatten());
+    for task in roster {
+        if task.task_id.is_empty()
+            || foreground.contains(&task.task_id)
+            || !seen.insert(task.task_id.clone())
+        {
+            continue;
+        }
+        let key = task.native_item_id.clone().unwrap_or(task.task_id.clone());
+        let item = items
+            .iter()
+            .rev()
+            .copied()
+            .find(|item| match &task.item_id {
+                Some(id) => item.id == *id,
+                None => native_key(item) == key,
+            });
+        let mut entry = background_task(
+            task.task_id.clone(),
+            background_kind(task.kind),
+            task.description.clone(),
+            item,
+        );
+        entry.awaited = task.awaited == Some(true);
+        if task.command.is_some() {
+            entry.command = task.command.clone();
+        }
+        child_threads.push((
+            entry.task_id.clone(),
+            task.child_thread_id
+                .as_ref()
+                .map(|id| id.as_str().to_owned()),
+        ));
+        tasks.push(entry);
+    }
+    for item in items.iter().copied() {
+        let background = match &item.body {
+            wire::TurnItemBody::CommandExecution(_) | wire::TurnItemBody::Subagent(_) => true,
+            // A persistent tool (a server it keeps up) is not waited on.
+            wire::TurnItemBody::DynamicTool(tool) => tool.input["persistent"] != true,
+            _ => false,
+        };
+        let active = matches!(
+            item.status,
+            wire::ItemStatus::Pending | wire::ItemStatus::Running | wire::ItemStatus::Waiting
+        );
+        let rolled = item
+            .run_id
+            .as_ref()
+            .is_some_and(|run| rolled_back.contains(run.as_str()));
+        if !background || !active || rolled || in_live_run(item) {
+            continue;
+        }
+        let task_id = native_key(item);
+        if !seen.insert(task_id.clone()) {
+            continue;
+        }
+        let (kind, child) = match &item.body {
+            wire::TurnItemBody::Subagent(s) => (
+                BackgroundKind::Subagent,
+                s.child_thread_id.as_ref().map(|id| id.as_str().to_owned()),
+            ),
+            wire::TurnItemBody::CommandExecution(c) if c.monitor == Some(true) => {
+                (BackgroundKind::Monitor, None)
+            }
+            wire::TurnItemBody::CommandExecution(_) => (BackgroundKind::Command, None),
+            _ => (BackgroundKind::BackgroundTask, None),
+        };
+        child_threads.push((task_id.clone(), child));
+        tasks.push(background_task(
+            task_id,
+            kind,
+            item_description(item),
+            Some(item),
+        ));
+    }
+    // Follow-ups can share a child thread; the list counts agents, not messages.
+    let mut children: HashSet<String> = HashSet::new();
+    tasks.retain(|task| {
+        let child = child_threads
+            .iter()
+            .find(|(id, _)| *id == task.task_id)
+            .and_then(|(_, child)| child.clone());
+        task.kind != BackgroundKind::Subagent || child.is_none_or(|child| children.insert(child))
+    });
+    tasks
+}
+
+fn background_kind(kind: wire::PendingBackgroundTaskKind) -> BackgroundKind {
+    use wire::PendingBackgroundTaskKind as K;
+    match kind {
+        K::Subagent => BackgroundKind::Subagent,
+        K::Command => BackgroundKind::Command,
+        K::Monitor => BackgroundKind::Monitor,
+        K::BackgroundTask => BackgroundKind::BackgroundTask,
+    }
+}
+
+/// `descriptionFromTurnItem`: its title, a command's input, a tool's name or a subagent's prompt.
+fn item_description(item: &wire::KnownTurnItem) -> Option<String> {
+    let trimmed = |text: &str| Some(text.trim().to_owned()).filter(|text| !text.is_empty());
+    if let Some(title) = item.title.as_deref().and_then(trimmed) {
+        return Some(title);
+    }
+    match &item.body {
+        wire::TurnItemBody::CommandExecution(c) => trimmed(&c.input),
+        wire::TurnItemBody::DynamicTool(t) => t.tool_name.as_deref().and_then(trimmed),
+        wire::TurnItemBody::Subagent(s) => trimmed(&s.prompt),
+        _ => None,
+    }
+}
+
+/// A task with what its turn item says about it.
+fn background_task(
+    task_id: String,
+    kind: BackgroundKind,
+    description: Option<String>,
+    item: Option<&wire::KnownTurnItem>,
+) -> BackgroundTask {
+    let command = item.and_then(|item| match &item.body {
+        wire::TurnItemBody::CommandExecution(c) => Some(c),
+        _ => None,
+    });
+    BackgroundTask {
+        task_id,
+        kind,
+        description: description
+            .map(|text| text.trim().to_owned())
+            .filter(|text| !text.is_empty()),
+        awaited: false,
+        command: command.map(|c| c.input.clone()),
+        started_at: item.and_then(|item| item.started_at).map(at),
+        output: command
+            .filter(|_| item.is_some_and(|item| item.status == wire::ItemStatus::Running))
+            .and_then(|c| c.output.clone()),
+        activity: item.and_then(|item| match &item.body {
+            wire::TurnItemBody::Subagent(s) => {
+                s.progress.clone().map(|text| (text, at(item.updated_at)))
+            }
+            _ => None,
+        }),
+    }
 }
 
 // ---- transcript -------------------------------------------------------------------------

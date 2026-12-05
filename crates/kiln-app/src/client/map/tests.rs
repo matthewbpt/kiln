@@ -2772,3 +2772,212 @@ fn answering_a_link_card_calls_peer_links_answer_request() {
     );
     assert!(!debug.contains("SECRET-CODE"), "{debug}");
 }
+
+// ---- background work (BG1) ----------------------------------------------------------------
+
+/// A projection with `runs` (ordinal, status), `items` (JSON bodies merged over a command item
+/// of the fixture) and the active provider thread's background roster.
+fn background_projection(
+    runs: &[(u64, &str)],
+    items: Vec<Value>,
+    roster: Value,
+) -> wire::ThreadProjection {
+    let mut value = serde_json::to_value(&projections()[0]).unwrap();
+    let run = value["runs"][0].clone();
+    value["runs"] = runs
+        .iter()
+        .map(|(ordinal, status)| {
+            let mut run = run.clone();
+            run["id"] = json!(format!("run-{ordinal}"));
+            run["ordinal"] = json!(ordinal);
+            run["status"] = json!(status);
+            run
+        })
+        .collect();
+    let template = value["turnItems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "command_execution")
+        .unwrap()
+        .clone();
+    value["turnItems"] = items
+        .into_iter()
+        .map(|body| {
+            let mut item = template.clone();
+            let object = item.as_object_mut().unwrap();
+            for key in ["input", "output", "exitCode"] {
+                object.remove(key);
+            }
+            object.extend(body.as_object().unwrap().clone());
+            item
+        })
+        .collect();
+    let mut provider_thread = value["providerThreads"][0].clone();
+    provider_thread["pendingBackgroundTasks"] = roster;
+    value["thread"]["activeProviderThreadId"] = provider_thread["id"].clone();
+    value["providerThreads"] = json!([provider_thread]);
+    serde_json::from_value(value).unwrap()
+}
+
+/// T3's fixture item: `run-{ordinal}`'s running item, named by its native id.
+fn background_item(ordinal: u64, kind: &str, native_id: &str, input: &str) -> Value {
+    json!({
+        "id": format!("item-{native_id}"), "type": kind, "status": "running", "title": null,
+        "runId": format!("run-{ordinal}"),
+        "nativeItemRef": {"driver": "claudeAgent", "nativeId": native_id, "strength": "strong"},
+        "input": input, "startedAt": "2026-12-05T10:00:00.000Z",
+        // Subagent fields (ignored by other kinds).
+        "subagentId": format!("node-{native_id}"), "origin": "provider_native",
+        "driver": "claudeAgent", "providerInstanceId": "claudeAgent", "childThreadId": null,
+        "prompt": "", "result": null, "toolName": null,
+    })
+}
+
+fn background_ids(projection: &wire::ThreadProjection) -> Vec<(String, BackgroundKind)> {
+    background_work(projection)
+        .into_iter()
+        .map(|task| (task.task_id, task.kind))
+        .collect()
+}
+
+#[test]
+fn an_earlier_runs_background_shell_stays_listed_while_a_follow_up_runs_a_foreground_command() {
+    for follow_up in ["queued", "preparing", "running"] {
+        let projection = background_projection(
+            &[(1, "completed"), (2, follow_up)],
+            vec![
+                background_item(1, "command_execution", "shell-1", "sleep 600"),
+                background_item(2, "command_execution", "shell-2", "sleep 15"),
+            ],
+            json!([]),
+        );
+        let tasks = background_work(&projection);
+        assert_eq!(tasks.len(), 1, "{follow_up}");
+        assert_eq!(tasks[0].task_id, "shell-1");
+        assert_eq!(tasks[0].kind, BackgroundKind::Command);
+        assert_eq!(tasks[0].description.as_deref(), Some("sleep 600"));
+    }
+}
+
+#[test]
+fn a_live_runs_child_on_the_provider_roster_is_not_background() {
+    let mut child_1 = background_item(1, "subagent", "child-session-1", "");
+    child_1["prompt"] = json!("child 1");
+    let mut child_2 = background_item(2, "subagent", "child-session-2", "");
+    child_2["prompt"] = json!("child 2");
+    let projection = background_projection(
+        &[(1, "completed"), (2, "running")],
+        vec![child_1, child_2],
+        json!([
+            {"taskId": "child-session-1", "kind": "subagent"},
+            {"taskId": "child-session-2", "kind": "subagent"},
+        ]),
+    );
+    assert_eq!(
+        background_ids(&projection),
+        [("child-session-1".to_owned(), BackgroundKind::Subagent)]
+    );
+}
+
+#[test]
+fn an_earlier_runs_roster_only_monitor_stays_while_a_follow_up_runs() {
+    let mut launch = background_item(1, "dynamic_tool", "toolu-monitor", "");
+    launch["status"] = json!("completed");
+    let projection = background_projection(
+        &[(1, "completed"), (2, "running")],
+        vec![
+            launch,
+            background_item(2, "command_execution", "shell-2", "sleep 15"),
+        ],
+        json!([{"taskId": "b1htjkjev", "kind": "monitor"}]),
+    );
+    assert_eq!(
+        background_ids(&projection),
+        [("b1htjkjev".to_owned(), BackgroundKind::Monitor)]
+    );
+}
+
+#[test]
+fn the_roster_stays_while_a_follow_up_only_waits_in_the_queue() {
+    let projection = background_projection(
+        &[(1, "waiting"), (2, "queued")],
+        vec![],
+        json!([{"taskId": "task-1", "kind": "background_task"}]),
+    );
+    assert_eq!(
+        background_ids(&projection),
+        [("task-1".to_owned(), BackgroundKind::BackgroundTask)]
+    );
+}
+
+#[test]
+fn nothing_is_background_before_any_run_settles() {
+    let projection = background_projection(
+        &[(1, "running")],
+        vec![background_item(
+            1,
+            "command_execution",
+            "shell-1",
+            "sleep 600",
+        )],
+        json!([{"taskId": "bg-1", "kind": "command"}]),
+    );
+    assert!(background_work(&projection).is_empty());
+}
+
+/// A roster task finds the turn item that started it (by native id): its start for the elapsed
+/// time, its command, and its output while it runs (`backgroundWorkNowItem`,
+/// `BackgroundWorkDetails`).
+#[test]
+fn a_roster_task_reads_its_start_command_and_running_output_from_its_item() {
+    let mut launch = background_item(1, "command_execution", "toolu-dev", "npm run dev");
+    launch["output"] = json!("ready on :3000\n");
+    let projection = background_projection(
+        &[(1, "completed")],
+        vec![launch.clone()],
+        json!([{"taskId": "toolu-dev", "kind": "command", "description": " npm run dev ",
+            "awaited": true}]),
+    );
+    let tasks = background_work(&projection);
+    assert_eq!(
+        tasks,
+        [BackgroundTask {
+            task_id: "toolu-dev".into(),
+            kind: BackgroundKind::Command,
+            description: Some("npm run dev".into()),
+            awaited: true,
+            command: Some("npm run dev".into()),
+            started_at: Some("2026-12-05T10:00:00Z".parse().unwrap()),
+            output: Some("ready on :3000\n".into()),
+            activity: None,
+        }]
+    );
+
+    // Once its item finished, T3 streams no output for it.
+    launch["status"] = json!("completed");
+    let projection = background_projection(
+        &[(1, "completed")],
+        vec![launch],
+        json!([{"taskId": "bg-dev", "kind": "command", "nativeItemId": "toolu-dev"}]),
+    );
+    assert_eq!(background_work(&projection)[0].output, None);
+}
+
+#[test]
+fn a_subagent_carries_its_progress() {
+    let mut child = background_item(1, "subagent", "child-1", "");
+    child["prompt"] = json!("Review the diff");
+    child["progress"] = json!("Reading src/lib.rs");
+    child["updatedAt"] = json!("2026-12-05T10:02:00.000Z");
+    let projection = background_projection(&[(1, "completed")], vec![child], json!([]));
+    let tasks = background_work(&projection);
+    assert_eq!(tasks[0].description.as_deref(), Some("Review the diff"));
+    assert_eq!(
+        tasks[0].activity,
+        Some((
+            "Reading src/lib.rs".into(),
+            "2026-12-05T10:02:00Z".parse().unwrap()
+        ))
+    );
+}
