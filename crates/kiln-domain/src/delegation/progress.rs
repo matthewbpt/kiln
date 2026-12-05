@@ -109,13 +109,18 @@ pub(crate) fn task_view<'a>(
     })
 }
 
-/// The run that settles a child: the latest one that ran (`resultRun`).
+/// The run that settles a child: the latest one that ran (`resultRun`). A run that ended before
+/// it started counts only when it is the first: T3's `ordinal === 1` on the whole child. In a
+/// follow-up task's view ([`task_view`]) the first is the follow-up's own run, which T3 settles
+/// by (`delegatedTaskResultRun` keeps a run that failed before it started), so a follow-up whose
+/// provider never started still gets its result.
 pub(crate) fn result_run(child: &ThreadProjection) -> Option<&Run> {
+    let first = child.runs.iter().map(|run| run.ordinal).min();
     child
         .runs
         .iter()
         .filter(|run| terminal_run(run) && run.status != RunStatus::RolledBack)
-        .filter(|run| run.started_at.is_some() || run.ordinal == 1)
+        .filter(|run| run.started_at.is_some() || Some(run.ordinal) == first)
         .max_by_key(|run| {
             (
                 run.completed_at
