@@ -561,12 +561,29 @@ Server to client requests (`:6384-6910`):
 | `item/commandExecution/requestApproval {threadId, turnId, itemId, approvalId?, command, reason, networkApprovalContext, …}` | `command` | `{decision: "accept"\|"acceptForSession"\|"decline"\|"cancel"}`. Under full access T3 auto-accepts (`:6394-6405`), and `acceptAlways` is sent as `acceptForSession` |
 | `item/fileChange/requestApproval` | `file-change` | same decision shape |
 | `item/permissions/requestApproval` | `permission` | scope `session` or `turn` (`:773-780`) |
-| `mcpServer/elicitation/request` | `mcp-elicitation` | `CodexMcpElicitation.ts` |
+| `mcpServer/elicitation/request` | `mcp-elicitation` | `{action: "accept"\|"decline"\|"cancel", content?, _meta?}` (`CodexMcpElicitation.ts`) |
 | `item/tool/requestUserInput {itemId, questions}` | `user_input` | `{answers: {...}}` (`:6852-6906`) |
 | legacy `execCommandApproval`, `applyPatchApproval` | command, file-change | v1 shapes |
 | `item/tool/call` (dynamic tools), `account/chatgptAuthTokens/refresh` | | managed auth only |
 
-Nothing is answered until the user responds. The request waits on a `Deferred`, the same as Claude.
+MCP elicitation routing follows `CodexAdapterV2.ts:6602-6710`. Use the native `turnId` when
+present. When it is null or omitted, use the active turn on `threadId`. Without a matching
+turn, or when the form cannot be accepted, return `{action: "cancel"}` in a JSON-RPC result
+and log a warning. URL-mode requests also cancel.
+
+Full access accepts answerable forms immediately. T3 still prompts for its own MCP tools
+when `t3-code` or `t3-code-direct` has recorded a pending approval with the same thread
+and message. Kiln has no equivalent MCP registry and applies the ordinary full-access
+rule to those server names. Other runtime modes open a live `mcp-elicitation` approval.
+The `approval_request` item carries the message as `prompt`, the app name and options.
+The form's native request and item reference is `mcp-elicitation:<serverName>`.
+
+An accept reply fills the form with its one-time choices, persistence flags and defaults.
+Where the schema and metadata support persistence, the approval options include session
+or permanent approval and the reply adds `_meta.persist` (`session` or `always`). Decline
+and cancel reply with the action alone. When Codex reports `serverRequest/resolved`, the
+adapter releases the pending request without replying again. Turn settlement cancels any
+remaining approval.
 
 ---
 
