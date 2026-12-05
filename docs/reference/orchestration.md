@@ -1091,15 +1091,30 @@ order: project override, then environment setting, then `t3.json`, then the buil
   `worktreeKeepWhen` is `any-local-files` (`node_modules/` excepted). **Kiln:** `remove_worktree`
   runs `git worktree remove [--force]` directly, with the same outcome for `target/`
   (`kiln-git/tests/worktree.rs`); Kiln has no storage-cleanup pass yet.
-- **Settle scripts:** a project script with `runOnSettle` runs when a thread settles. It gets a
-  terminal id `settle-<id>-<8 hex>`, and `stopOnSettle` scripts are stopped
-  (`ProjectSetupScriptRunner.ts:505-509`; `ThreadSettlementService.ts:59`). It runs only in the
-  thread's own worktree (`ThreadSettlementService.ts` `runSettleScript` / `cleanUpSettledThread`):
-  a thread with `worktreePath: null` (the main checkout) skips it, as does a child (subagent, fork,
-  side chat) sharing its parent's worktree, a thread no longer settled or deleted, and a worktree
-  that no longer exists (logged). One settle script runs at a time. This is where a project puts
-  its own build cleanup (this repository's `t3.json`: `cargo clean`). **Kiln:** no settle runner
-  yet; `kiln-git` `settle_project_script` picks the script but nothing runs it.
+- **Settle scripts:** a project script with `runOnSettle` runs when a thread settles (by hand,
+  auto-settle or settle-on-merge: all `thread.settled`). Settling first closes the thread's
+  terminals opened with `stopOnSettle` (`terminals.closeOnSettle`, `terminal/Manager.ts:4244`;
+  a session's flag defaults to `false` and a later open that names it replaces it). The script
+  gets a terminal id `settle-<scriptId>-<8 hex>` (`ProjectSetupScriptRunner.ts:505-509`: the
+  *script's* id, fresh per settle). It runs only in the thread's own worktree
+  (`ThreadSettlementService.ts` `runSettleScript` / `cleanUpSettledThread`): a thread with
+  `worktreePath: null` (the main checkout) skips it, as does a child (subagent, fork, side chat)
+  whose parent has the same `worktreePath`, a thread no longer settled or deleted by the time its
+  turn comes, a worktree that no longer exists (logged when the project has a settle script), and
+  a settlement whose script already ran (keyed on `settledAt`: a repeated `thread.settled` with
+  the same `settledAt` does not run it again). One settle script runs at a time server-wide
+  (`Semaphore(1)`); the wait for one is bounded by `SETTLE_SCRIPT_SLOT_TIMEOUT` (5 minutes,
+  `ThreadSettlementService.ts:59`), after which the script keeps running but the next may start.
+  This is where a project puts its own build cleanup (this repository's `t3.json`: `cargo
+  clean`). **Kiln:** `kiln-server/src/settle_scripts.rs` (SETTLE1). Scripts run as Kiln's setup
+  scripts do, as a child process (`kiln_git::scripts::run_project_script`) in the worktree with
+  `T3CODE_PROJECT_ROOT` / `T3CODE_WORKTREE_PATH`, not in a PTY terminal; the terminal id only
+  labels the run in logs. The scripts are the project's own, else `t3.json`'s. The slot is a FIFO
+  queue with one runner, so scripts run in settlement order. A thread whose `worktreePath`
+  changed between settling and its turn is skipped. The terminal manager keeps `stopOnSettle`
+  per session and closes those on settle. Not yet: T3's `closeIdle` on settle (closing idle
+  shells, needs a subprocess inspector) and `PendingSettleScripts` (storage cleanup keeping a
+  queued script's worktree; Kiln has no storage cleanup).
 
 ### 5.3 Checkpoints: hidden git refs
 
