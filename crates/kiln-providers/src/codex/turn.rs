@@ -15,7 +15,7 @@ use crate::events::{
     TurnStatus, TurnTerminal, UserInputOption, UserInputQuestion,
 };
 use crate::pending::PendingRequests;
-use crate::provider::{RuntimeRequestResponse, TurnMessage};
+use crate::provider::{RuntimeMode, RuntimeRequestResponse, TurnMessage};
 
 pub(crate) type Events = Vec<ProviderEvent>;
 
@@ -60,6 +60,7 @@ struct PendingCodexRequest {
 pub(crate) struct ActiveTurn {
     pub turn_id: String,
     pub native_turn_id: String,
+    pub runtime_mode: RuntimeMode,
     native_thread_id: String,
     model: Option<String>,
     items: HashMap<String, TurnItem>,
@@ -80,6 +81,7 @@ impl ActiveTurn {
         turn_id: &str,
         native_turn_id: &str,
         native_thread_id: &str,
+        runtime_mode: RuntimeMode,
         model: Option<String>,
         message: &TurnMessage,
         out: &mut Events,
@@ -88,6 +90,7 @@ impl ActiveTurn {
             turn_id: turn_id.to_string(),
             native_turn_id: native_turn_id.to_string(),
             native_thread_id: native_thread_id.to_string(),
+            runtime_mode,
             model,
             items: HashMap::new(),
             order: Vec::new(),
@@ -756,7 +759,7 @@ impl ActiveTurn {
         prompt: Option<String>,
         out: &mut Events,
     ) {
-        let (unique_ref, native_item, app_name, options) = match &responder {
+        let (request_id, native_item, app_name, options) = match &responder {
             Responder::Elicitation(elicitation) => {
                 let (app_name, options) = elicitation.describe(params);
                 // Codex reuses the native form reference for every call to this server.
@@ -770,15 +773,14 @@ impl ActiveTurn {
                 None,
             ),
         };
-        let item_id = if unique_ref == native_ref {
+        let item_id = if request_id == native_ref {
             format!(
                 "{}:request",
                 params["itemId"].as_str().unwrap_or(native_ref)
             )
         } else {
-            format!("{unique_ref}:request")
+            format!("{request_id}:request")
         };
-        let request_id = unique_ref.as_str();
         let entry = PendingCodexRequest {
             rpc_id: rpc_id.clone(),
             responder,
@@ -787,13 +789,13 @@ impl ActiveTurn {
             native_ref: if kind == RequestKind::McpElicitation {
                 native_ref.to_owned()
             } else {
-                unique_ref.clone()
+                request_id.clone()
             },
             permissions: params["permissions"].clone(),
             native_question_ids: Vec::new(),
         };
         out.push(self.request_event(
-            request_id,
+            &request_id,
             &entry,
             RuntimeRequestStatus::Pending,
             None,
@@ -813,7 +815,7 @@ impl ActiveTurn {
             },
         );
         self.publish(item, out);
-        self.pending.insert(unique_ref, entry);
+        self.pending.insert(request_id, entry);
     }
 
     fn open_user_input(
@@ -1364,6 +1366,7 @@ mod tests {
             "turn-1",
             "native-turn",
             "thread",
+            RuntimeMode::ApprovalRequired,
             None,
             &TurnMessage {
                 message_id: "m".into(),

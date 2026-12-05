@@ -237,6 +237,16 @@ impl Actor {
                     Some(command) => self.on_command(command).await,
                     // The session handle was closed.
                     None => {
+                        routed.close();
+                        self.server.unregister(&self.native_thread_id);
+                        while let Ok(message) = routed.try_recv() {
+                            if let Routed::Request { id, method, .. } = message
+                                && method == elicitation::METHOD
+                            {
+                                tracing::warn!("cancelled an MCP elicitation while closing a Codex session");
+                                let _ = self.server.peer.respond(id, elicitation::cancel()).await;
+                            }
+                        }
                         self.on_closed().await;
                         return;
                     }
@@ -270,7 +280,6 @@ impl Actor {
             out.push(ProviderEvent::TurnTerminal(terminal));
             self.emit(out);
         }
-        self.server.unregister(&self.native_thread_id);
         self.session_status(SessionStatus::Stopped, None);
     }
 
@@ -367,6 +376,7 @@ impl Actor {
             &input.provider_turn_id,
             native_turn_id,
             &self.native_thread_id,
+            self.runtime_policy.runtime_mode,
             Some(self.model_selection.model.clone()).filter(|m| !m.is_empty()),
             &input.message,
             &mut out,
@@ -543,7 +553,7 @@ impl Actor {
         };
 
         // Kiln has no registry of MCP tool calls waiting on a person's approval.
-        if self.runtime_policy.runtime_mode == RuntimeMode::FullAccess {
+        if turn.runtime_mode == RuntimeMode::FullAccess {
             return Some(result);
         }
         turn.open_elicitation(id, params, elicitation, out);

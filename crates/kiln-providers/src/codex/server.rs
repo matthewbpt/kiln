@@ -228,8 +228,8 @@ async fn route(
                 match routes.threads.get_mut(&thread) {
                     Some(route) => {
                         // This notification can arrive before the actor receives the start reply.
-                        if let Some(turn_id) = turn_started {
-                            route.active_turn_id = Some(turn_id);
+                        if route.active_turn_id.is_none() {
+                            route.active_turn_id = turn_started;
                         }
                         let _ = route.sender.send(routed);
                     }

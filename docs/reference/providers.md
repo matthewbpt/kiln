@@ -478,8 +478,8 @@ Verified live against `claude` 2.1.333 (Haiku) and T3's recordings
 - Env: `CODEX_INTERNAL_ORIGINATOR_OVERRIDE="T3 Code"` and an expanded `CODEX_HOME`
   (`apps/server/src/provider/CodexProvider.ts:610-640`).
 - There is **one shared app-server per instance**, serving every Codex thread. Each frame is
-  routed by `threadId` (`CodexAdapterV2.ts:1849`). Per-thread identity therefore goes in
-  per-thread config, not in the process env (§3.3).
+  routed by `threadId` (`CodexAdapterV2.ts:1849`), with elicitations using `turnId` when supplied
+  (§3.3). The process shares its environment, so set per-thread identity in per-thread config.
 
 ### 3.2 Wire protocol
 
@@ -571,7 +571,7 @@ present. When it is null or omitted, use the active turn on `threadId`. Without 
 turn, or when the form cannot be accepted, return `{action: "cancel"}` in a JSON-RPC result
 and log a warning. URL-mode requests also cancel.
 
-Full access accepts answerable forms immediately. T3 still prompts for its own MCP tools
+Turns started in full access accept answerable forms immediately. T3 still prompts for its own MCP tools
 when `t3-code` or `t3-code-direct` has recorded a pending approval with the same thread
 and message. Kiln has no equivalent MCP registry and applies the ordinary full-access
 rule to those server names. Other runtime modes open a live `mcp-elicitation` approval.
@@ -881,7 +881,8 @@ Shared building blocks:
 - **Item id allocation**: T3 derives app ids deterministically from native ids (`IdAllocator.ts`).
   Port this so replay output is stable.
 - **Codex**: one `CodexAppServer` actor per instance owns the process and routes frames by
-  `threadId` to per-thread session handles. That gives `supportsMultipleProviderThreadsPerSession`.
+  `threadId` to per-thread session handles. Elicitations with a native turn ID are routed by that
+  ID. That gives `supportsMultipleProviderThreadsPerSession`.
 - **Claude**: one actor per thread. It must wait for the `initialize` control response before
   writing the first user line, and must buffer frames until the prompt echo (T3 holds root frames;
   `--replay-user-messages` can make echoes explicit: **UNVERIFIED** value for this).
