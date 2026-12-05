@@ -338,6 +338,8 @@ fn a_failed_turn_leaves_one_failure_item_titled_as_t3_titles_it() {
         assert_eq!(errors.len(), 1, "{class}");
         assert_eq!(errors[0].status, ItemStatus::Failed);
         assert_eq!(errors[0].title.as_deref(), Some(title));
+        // T3 finds the turn's limit notices by the failure's provider turn.
+        assert!(errors[0].provider_turn_id.is_some(), "{class}");
     }
 }
 

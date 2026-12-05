@@ -479,6 +479,7 @@ fn turn_completed(ctx: &mut Ctx, run_id: &RunId, outcome: &TurnOutcome) -> Resul
         .expect("an active run has a root node");
 
     // The provider turn, if one began.
+    let provider_turn_id = running_turn(&ctx.projection, &run).map(|turn| turn.id.clone());
     if let Some(mut turn) = running_turn(&ctx.projection, &run).cloned() {
         turn.status = end.turn;
         turn.completed_at = Some(now);
@@ -556,7 +557,9 @@ fn turn_completed(ctx: &mut Ctx, run_id: &RunId, outcome: &TurnOutcome) -> Resul
                     retry: None,
                 }),
             );
-            // `makeProviderFailureTurnItem`: the turn's single failure row, titled by class.
+            // `makeProviderFailureTurnItem`: the turn's single failure row, titled by class, on
+            // the turn that failed.
+            item.provider_turn_id = provider_turn_id;
             item.title = Some(
                 if failure.class == ProviderFailureClass::UsageLimit {
                     "Usage limit reached"
