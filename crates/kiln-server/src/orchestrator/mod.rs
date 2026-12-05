@@ -318,35 +318,40 @@ impl Orchestrator {
 
     /// Delegation bookkeeping after a thread's runs changed: a finished child records its result
     /// on the parent (which wakes it), and a finished wake settles the tasks it delivered.
+    ///
+    /// Takes the parent's lock and then the thread's, as dispatching does, so each projection is
+    /// read once and re-read only after this commits to it.
     async fn settle_delegation(&self, thread_id: &ThreadId) {
-        let Ok(Some(thread)) = self.projection(thread_id).await else {
+        let id = thread_id.clone();
+        let Ok(parent_id) = self.blocking(move |store| store.parent_thread(&id)).await else {
             return;
         };
-        if let Some(parent_id) = thread.thread.lineage.parent_thread_id.clone() {
-            let _guard = self.lock_thread(parent_id.as_str()).await;
-            let parent = self.projection(&parent_id).await;
-            let child = self.projection(thread_id).await;
-            if let (Ok(Some(parent)), Ok(Some(child))) = (parent, child) {
-                let caps = self.caps_of(&parent).await;
-                match kiln_domain::child_settled(&parent, &child, &caps, self.now(), &mut UuidIds) {
-                    Ok(plan) if !plan.events.is_empty() || !plan.effects.is_empty() => {
-                        if let Err(error) =
-                            self.commit(Self::plan_commit(plan, &parent_id, None)).await
-                        {
-                            tracing::warn!(%parent_id, %error, "recording a delegated result failed");
-                        }
+        let parent_guard = match &parent_id {
+            Some(parent_id) => Some(self.lock_thread(parent_id.as_str()).await),
+            None => None,
+        };
+        let _guard = self.lock_thread(thread_id.as_str()).await;
+        let Ok(Some(mut thread)) = self.projection(thread_id).await else {
+            return;
+        };
+        if let Some(parent_id) = parent_id
+            && let Ok(Some(parent)) = self.projection(&parent_id).await
+        {
+            let caps = self.caps_of(&parent).await;
+            match kiln_domain::child_settled(&parent, &thread, &caps, self.now(), &mut UuidIds) {
+                Ok(plan) if !plan.events.is_empty() || !plan.effects.is_empty() => {
+                    if let Err(error) = self.commit(Self::plan_commit(plan, &parent_id, None)).await
+                    {
+                        tracing::warn!(%parent_id, %error, "recording a delegated result failed");
                     }
-                    Ok(_) => {}
-                    Err(rejection) => {
-                        tracing::warn!(%parent_id, %rejection, "delegated result rejected")
-                    }
+                }
+                Ok(_) => {}
+                Err(rejection) => {
+                    tracing::warn!(%parent_id, %rejection, "delegated result rejected")
                 }
             }
         }
-        let _guard = self.lock_thread(thread_id.as_str()).await;
-        let Ok(Some(thread)) = self.projection(thread_id).await else {
-            return;
-        };
+        drop(parent_guard);
         let caps = self.caps_of(&thread).await;
         let wakes: Vec<_> = thread
             .runs
@@ -360,15 +365,16 @@ impl Orchestrator {
             .map(|run| run.id.clone())
             .collect();
         for run_id in wakes {
-            let Ok(Some(current)) = self.projection(thread_id).await else {
-                return;
-            };
-            match kiln_domain::wake_settled(&current, &run_id, &caps, self.now(), &mut UuidIds) {
+            match kiln_domain::wake_settled(&thread, &run_id, &caps, self.now(), &mut UuidIds) {
                 Ok(plan) if !plan.events.is_empty() || !plan.effects.is_empty() => {
                     if let Err(error) = self.commit(Self::plan_commit(plan, thread_id, None)).await
                     {
                         tracing::warn!(%thread_id, %error, "settling a wake failed");
                     }
+                    let Ok(Some(current)) = self.projection(thread_id).await else {
+                        return;
+                    };
+                    thread = current;
                 }
                 Ok(_) => {}
                 Err(rejection) => tracing::warn!(%thread_id, %rejection, "wake settle rejected"),
@@ -376,21 +382,18 @@ impl Orchestrator {
         }
     }
 
-    /// Replays delegation bookkeeping for every delegated task, after a restart. Settling runs
-    /// off a commit, so a process that died between a run ending and that follow-up left the
-    /// parent never told (or a finished wake's tasks never marked delivered). Both steps are
-    /// idempotent, so this just offers every delegation thread to them once.
+    /// Replays delegation bookkeeping after a restart. Settling runs off a commit, so a process
+    /// that died between a run ending and that follow-up left the parent never told (or a
+    /// finished wake's tasks never marked delivered). Both steps are idempotent; only threads
+    /// the store says may still have work are offered to them, so a home full of delivered
+    /// delegations reads none of them in full.
     pub(crate) async fn settle_delegations_after_restart(&self) {
-        let Ok(snapshot) = self.blocking(|store| store.shell_snapshot()).await else {
+        let Ok(mut threads) = self
+            .blocking(|store| store.threads_awaiting_settlement())
+            .await
+        else {
             return;
         };
-        let mut threads = std::collections::BTreeSet::new();
-        for thread in snapshot.threads.iter().chain(&snapshot.archived_threads) {
-            if let Some(parent) = &thread.lineage.parent_thread_id {
-                threads.insert(thread.id.clone());
-                threads.insert(parent.clone());
-            }
-        }
         // A parent whose delegated tasks are all remote has no local child to lead it here.
         if let Ok(parents) = self
             .blocking(|store| store.threads_with_finished_remote_tasks())
@@ -398,6 +401,7 @@ impl Orchestrator {
         {
             threads.extend(parents);
         }
+        let threads: std::collections::BTreeSet<_> = threads.into_iter().collect();
         for thread_id in threads {
             self.settle_delegation(&thread_id).await;
         }

@@ -14,6 +14,7 @@
 //! not see the writer's data.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use chrono::{DateTime, Utc};
@@ -36,6 +37,9 @@ struct Inner {
     writer: Mutex<Connection>,
     readers: Mutex<Vec<Connection>>,
     clock: Arc<dyn Clock>,
+    /// Full thread projections read since opening: the costly read, counted so startup's
+    /// tests can prove it reads none it does not need.
+    projection_loads: AtomicU64,
 }
 
 impl std::fmt::Debug for Store {
@@ -74,8 +78,18 @@ impl Store {
                 writer: Mutex::new(writer),
                 readers: Mutex::new(Vec::new()),
                 clock,
+                projection_loads: AtomicU64::new(0),
             }),
         })
+    }
+
+    /// How many full thread projections this store has read since it was opened.
+    pub fn projection_loads(&self) -> u64 {
+        self.inner.projection_loads.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn count_projection_load(&self) {
+        self.inner.projection_loads.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn now(&self) -> DateTime<Utc> {

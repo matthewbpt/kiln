@@ -388,3 +388,65 @@ async fn a_remote_task_delivered_as_the_server_died_is_marked_delivered_on_the_n
     );
     assert_eq!(settled["runs"][1]["status"], "completed");
 }
+
+#[tokio::test]
+async fn a_restart_does_not_read_delegations_that_were_already_delivered() {
+    let fake = FakeProvider::new();
+    let harness = Harness::start_fake(&fake).await;
+    let repo = init_repo();
+    let mut rpc = harness.rpc().await;
+    project(&mut rpc, repo.path()).await;
+    fake.script(|ctx| hold_at(ctx, "parent", "parent done"));
+    let launched = rpc
+        .ok(
+            "orchestration.launchThread",
+            json!({"commandId": "l", "projectId": "project-1", "title": "Parent",
+                   "modelSelection": {"instanceId": "claudeAgent", "model": "fake-model"},
+                   "runtimeMode": "full-access", "interactionMode": "default",
+                   "workspaceStrategy": {"type": "root"},
+                   "initialMessage": {"text": "parent task", "attachments": []}}),
+        )
+        .await;
+    let parent = launched["threadId"].as_str().unwrap().to_owned();
+    wait_for(&mut rpc, &parent, |p| p["runs"][0]["status"] == "running").await;
+    let config = fake.opened()[0].mcp.clone().unwrap();
+    let mut mcp = support::mcp::Mcp::connect(&config.endpoint, &config.authorization_header).await;
+    for n in 0..3 {
+        mcp.tool(
+            "delegate_task",
+            json!({"task": format!("child work {n}"), "mode": "async"}),
+        )
+        .await
+        .expect("delegate");
+    }
+    wait_for(&mut rpc, &parent, |p| {
+        p["subagents"].as_array().is_some_and(|tasks| {
+            tasks.len() == 3 && tasks.iter().all(|task| task["result"].is_string())
+        })
+    })
+    .await;
+    fake.release("parent");
+    wait_for(&mut rpc, &parent, |p| {
+        p["subagents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|task| task["completionDelivery"]["state"] == "delivered")
+            && p["runs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|run| run["status"] == "completed")
+    })
+    .await;
+    drop(mcp);
+    drop(rpc);
+    let home = harness.stop().await;
+
+    // Every task is settled and delivered: a restart has nothing to replay, so it reads none of
+    // the threads in full.
+    let fake = FakeProvider::new();
+    let harness = Harness::start_fake_in(home, &fake).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(harness.server.orchestrator().store().projection_loads(), 0);
+}
