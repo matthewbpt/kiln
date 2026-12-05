@@ -29,8 +29,7 @@ pub use decide::{SHARED_WORKSPACE_RESTORE_MESSAGE, decide};
 pub use delegation::{
     RemoteTaskChild, RemoteTaskRequest, TaskSnapshot, TaskStatus, WAKE_INLINE_BYTES, WorkState,
     child_settled, completion_notification, follow_up_owner_run, remote_complete, remote_request,
-    subagent_follow_up,
-    task_snapshot, wake_settled, wake_text, work_state,
+    subagent_follow_up, task_snapshot, wake_settled, wake_text, work_state,
 };
 pub use effect::{Effect, PendingEffect, TitleKind};
 pub use ids::{IdSource, SequentialIds};

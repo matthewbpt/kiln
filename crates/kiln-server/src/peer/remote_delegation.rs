@@ -482,7 +482,11 @@ impl RemoteDelegation {
             },
             completion_wake: Some(kiln_protocol::orchestration::CompletionWake::Always),
         };
-        if let Err(error) = self.orchestrator.record_remote_task(&parent_id, record).await {
+        if let Err(error) = self
+            .orchestrator
+            .record_remote_task(&parent_id, record)
+            .await
+        {
             tracing::warn!(parent = %parent_id, %error, "recording a remote follow-up failed");
             return Err(McpFailure::orchestration_error(
                 if send.client_request_id.is_none() {

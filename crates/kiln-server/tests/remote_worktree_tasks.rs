@@ -257,8 +257,7 @@ async fn a_peer_without_remote_worktree_tasks_refuses_them_clearly() {
 /// reply carries its `taskId`, the panel's row works, and its completion wakes the parent once.
 /// Its links name the machine the thread runs on, not this one.
 #[tokio::test]
-async fn a_send_to_a_failed_remote_worktree_task_records_a_follow_up_that_wakes_the_parent_once()
-{
+async fn a_send_to_a_failed_remote_worktree_task_records_a_follow_up_that_wakes_the_parent_once() {
     let mut a = Env::start("project-a").await;
     let mut b = Env::start("project-b").await;
     let (_dir, clone, _) = repo_with_origin();
@@ -302,7 +301,8 @@ async fn a_send_to_a_failed_remote_worktree_task_records_a_follow_up_that_wakes_
     );
 
     // The parent sends to its finished remote child: a fresh task, as for a local child.
-    b.fake.script(|ctx| hold_at(ctx, "resumed", "resumed result"));
+    b.fake
+        .script(|ctx| hold_at(ctx, "resumed", "resumed result"));
     let sent = agent
         .tool(
             "t3_thread_send",

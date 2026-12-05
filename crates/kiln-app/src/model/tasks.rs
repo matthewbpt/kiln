@@ -137,30 +137,21 @@ fn task_thread(task: &Task) -> Option<(&str, &str)> {
     }
 }
 
-/// Marks every task but the first on each thread as a follow-up.
+/// Marks every task but the first (earliest started) on each thread as a follow-up.
 fn mark_follow_ups(tasks: &mut [Task]) {
-    let mut first: std::collections::HashMap<(String, String), (Option<DateTime<Utc>>, String)> =
-        std::collections::HashMap::new();
-    for task in tasks.iter() {
-        let Some((env, thread)) = task_thread(task) else {
-            continue;
-        };
-        let candidate = (task.started_at, task.id.clone());
-        first
-            .entry((env.to_owned(), thread.to_owned()))
-            .and_modify(|earliest| {
-                if candidate < *earliest {
-                    *earliest = candidate.clone();
-                }
+    let earlier = |a: &Task, b: &Task| (a.started_at, &a.id) < (b.started_at, &b.id);
+    let follow_ups: Vec<bool> = tasks
+        .iter()
+        .map(|task| {
+            task_thread(task).is_some_and(|thread| {
+                tasks
+                    .iter()
+                    .any(|other| task_thread(other) == Some(thread) && earlier(other, task))
             })
-            .or_insert(candidate);
-    }
-    for task in tasks.iter_mut() {
-        task.follow_up = task_thread(task).is_some_and(|(env, thread)| {
-            first
-                .get(&(env.to_owned(), thread.to_owned()))
-                .is_some_and(|(_, id)| id != &task.id)
-        });
+        })
+        .collect();
+    for (task, follow_up) in tasks.iter_mut().zip(follow_ups) {
+        task.follow_up = follow_up;
     }
 }
 

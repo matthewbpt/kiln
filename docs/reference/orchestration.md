@@ -204,7 +204,11 @@ plus children found by lineage in the shell list that the projection has not rep
 Clicking a row selects the child thread in the main view; the child's header shows a way back to
 its parent (`task_parent`), and the sidebar highlights the parent's row. Left out: opening a
 `remoteChild` task (its thread lives on another machine; T3 reads it through the relay) and
-Subagent rows without a `childThreadId` (listed, not clickable).
+Subagent rows without a `childThreadId` (listed, not clickable). A send to a finished child makes
+a second task on the same thread (`recordSubagentFollowup`, or `RemoteDelegation.followUp` for a
+`remoteChild`), so one title can list twice, say Failed on a usage limit and then Done. Every task
+but the earliest on a thread is a follow-up (TASK1): its row reads "Follow-up: <first line sent>"
+and is named by its own id (`task-<node id>`), while the first keeps `task-<child thread id>`.
 
 **Opening a task (F8).** What T3 does for a click on a task row (`ThreadRelationshipsControl.tsx`
 `RemoteSubagentRow`, `V2LifecycleRow.tsx` `SubagentTimelineLink`, `useLinkedThreadOpener` in

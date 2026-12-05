@@ -216,7 +216,11 @@ fn a_follow_up_to_a_finished_remote_task_binds_to_the_parents_latest_run() {
             .iter()
             .all(|r| !matches!(r.status, RunStatus::Running | RunStatus::Starting)),
         "{:?}",
-        h.projection().runs.iter().map(|r| r.status).collect::<Vec<_>>()
+        h.projection()
+            .runs
+            .iter()
+            .map(|r| r.status)
+            .collect::<Vec<_>>()
     );
 
     let selection = h.projection().thread.model_selection.clone();
