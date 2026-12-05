@@ -55,15 +55,34 @@ impl SwitchableListener {
         // Try the new host while still holding the old socket: once it is closed, anything can
         // take the port (an ephemeral bind or outbound connection elsewhere), and then the old
         // address cannot be listened on again either. So a host that cannot be bound at all
-        // (not an address of this machine) fails here without touching the old socket.
-        match TcpListener::bind((host, old.port())).await {
-            Ok(listener) => {
-                let addr = listener.local_addr()?;
-                self.listener = Some(listener);
-                return Ok(addr);
+        // (not an address of this machine) fails here without touching the old socket. The
+        // addresses are tried in resolution order, as `TcpListener::bind` would, but the first
+        // one in use stops the search so a name like `localhost` cannot settle on `::1` just
+        // because the old socket holds `127.0.0.1`.
+        let mut last_error = None;
+        for addr in tokio::net::lookup_host((host, old.port())).await? {
+            match TcpListener::bind(addr).await {
+                Ok(listener) => {
+                    let addr = listener.local_addr()?;
+                    self.listener = Some(listener);
+                    return Ok(addr);
+                }
+                Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
+                    last_error = Some(error);
+                    break;
+                }
+                Err(error) => last_error = Some(error),
             }
-            Err(error) if error.kind() != io::ErrorKind::AddrInUse => return Err(error),
-            Err(_) => {}
+        }
+        match last_error {
+            Some(error) if error.kind() == io::ErrorKind::AddrInUse => {}
+            Some(error) => return Err(error),
+            None => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    format!("{host} resolved to no address"),
+                ));
+            }
         }
         // In use, most likely by the old socket itself: the same host again, or loopback and
         // wildcard on one port, which conflict on Linux. Then the old socket has to go first.
@@ -175,5 +194,14 @@ mod tests {
             matches!(accepted, Ok(Ok(_))),
             "the connection queued before the failed switch is still there"
         );
+    }
+
+    /// The same host again is in use by the old socket itself: that one is released first.
+    #[tokio::test]
+    async fn the_same_host_again_releases_the_old_socket_and_listens_there() {
+        let (mut listener, _handle) = switchable(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let addr = axum::serve::Listener::local_addr(&listener).unwrap();
+        assert_eq!(listener.switch("127.0.0.1").await.unwrap(), addr);
+        assert!(TcpStream::connect(addr).await.is_ok());
     }
 }
