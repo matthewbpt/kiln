@@ -684,7 +684,7 @@ impl ActiveTurn {
                     native_ref,
                     prompt,
                     out,
-                )
+                );
             }
             "item/fileChange/requestApproval" => {
                 if let Some(action) = auto_approve(policy, RequestKind::FileChange, true) {
@@ -703,7 +703,7 @@ impl ActiveTurn {
                     native_ref,
                     prompt,
                     out,
-                )
+                );
             }
             "item/permissions/requestApproval" => {
                 let kind = permission_request_kind(&params["permissions"]);
@@ -717,11 +717,12 @@ impl ActiveTurn {
                     native_ref,
                     prompt,
                     out,
-                )
+                );
             }
-            "item/tool/requestUserInput" => self.open_user_input(rpc_id, params, out),
-            _ => RequestAction::Unsupported,
+            "item/tool/requestUserInput" => return self.open_user_input(rpc_id, params, out),
+            _ => return RequestAction::Unsupported,
         }
+        RequestAction::Wait
     }
 
     pub(super) fn open_elicitation(
@@ -730,7 +731,7 @@ impl ActiveTurn {
         params: &Value,
         elicitation: Elicitation,
         out: &mut Events,
-    ) -> RequestAction {
+    ) {
         let server_name = params["serverName"].as_str().unwrap_or_default();
         let native_ref = format!("mcp-elicitation:{server_name}");
         self.open_approval(
@@ -741,7 +742,7 @@ impl ActiveTurn {
             &native_ref,
             params["message"].as_str().map(String::from),
             out,
-        )
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -754,7 +755,7 @@ impl ActiveTurn {
         native_ref: &str,
         prompt: Option<String>,
         out: &mut Events,
-    ) -> RequestAction {
+    ) {
         let (unique_ref, native_item, app_name, options) = match &responder {
             Responder::Elicitation(elicitation) => {
                 let (app_name, options) = elicitation.describe(params);
@@ -813,7 +814,6 @@ impl ActiveTurn {
         );
         self.publish(item, out);
         self.pending.insert(unique_ref, entry);
-        RequestAction::Wait
     }
 
     fn open_user_input(

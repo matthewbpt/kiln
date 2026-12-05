@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use super::elicitation;
 use super::usage::usage_windows;
 use crate::error::{ProviderError, Result};
 use crate::events::UsageWindow;
@@ -221,16 +222,22 @@ async fn route(
                 let route = thread_of(&method, &params).and_then(|thread| {
                     routes.lock().expect("routes").threads.get(&thread).cloned()
                 });
-                match route {
-                    Some(route) => {
-                        let _ = route.send(Routed::Request { id, method, params });
-                    }
-                    None => {
-                        tracing::debug!(method, "refusing a Codex request nobody owns");
-                        let _ = peer
-                            .respond_error(id, -32601, "No T3 session owns this request.")
-                            .await;
-                    }
+                let routed = Routed::Request {
+                    id: id.clone(),
+                    method: method.clone(),
+                    params,
+                };
+                if route.is_some_and(|route| route.send(routed).is_ok()) {
+                    continue;
+                }
+                if method == elicitation::METHOD {
+                    tracing::warn!("cancelled an MCP elicitation without a Codex session");
+                    let _ = peer.respond(id, elicitation::cancel()).await;
+                } else {
+                    tracing::debug!(method, "refusing a Codex request nobody owns");
+                    let _ = peer
+                        .respond_error(id, -32601, "No T3 session owns this request.")
+                        .await;
                 }
             }
         }
