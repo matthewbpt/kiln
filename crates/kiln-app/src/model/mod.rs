@@ -8,6 +8,7 @@
 
 pub mod archived;
 pub mod attachments;
+pub mod background;
 pub mod catalog;
 pub mod checkpoints;
 pub mod composer_menu;
