@@ -549,6 +549,7 @@ async fn watch_environment(shared: Arc<Shared>, client: Arc<EnvironmentClient>) 
     let mut linked_setting: Option<bool> = None;
     let mut limit_settings: Option<crate::model::LimitRecoverySettings> = None;
     let mut build_folder_setting: Option<bool> = None;
+    let mut provider_state: Option<crate::model::providers::ProviderSettings> = None;
     loop {
         let label = match kind {
             EnvironmentKind::Local => LOCAL_LABEL.to_owned(),
@@ -606,6 +607,14 @@ async fn watch_environment(shared: Arc<Shared>, client: Arc<EnvironmentClient>) 
             build_folder_setting = Some(on);
             shared.broadcast(Update::SharedBuildFolderSetting(on));
         }
+        // Settings → Providers shows its provider instances.
+        if kind == EnvironmentKind::Local
+            && let Some(settings) = provider_settings(&client)
+            && provider_state.as_ref() != Some(&settings)
+        {
+            provider_state = Some(settings.clone());
+            shared.broadcast(Update::ProviderSettings(settings));
+        }
         shared.ensure_subscription();
         tokio::select! {
             more = connection.changed() => if !more { break },
@@ -620,6 +629,19 @@ fn limit_recovery_settings(
     client: &EnvironmentClient,
 ) -> Option<crate::model::LimitRecoverySettings> {
     crate::model::LimitRecoverySettings::from_settings(&client.config().read().as_ref()?.settings)
+}
+
+/// Settings → Providers: an environment's provider instances and statuses, once its config is
+/// known.
+fn provider_settings(
+    client: &EnvironmentClient,
+) -> Option<crate::model::providers::ProviderSettings> {
+    let config = client.config().read();
+    let config = config.as_ref()?;
+    Some(crate::model::providers::ProviderSettings::from_config(
+        &config.settings,
+        &config.providers,
+    ))
 }
 
 /// `config.settings.sharedBuildFolderEnabled` of an environment (Kiln servers only).
@@ -966,6 +988,62 @@ impl ClientBackend {
                 if let Some(held) = shared_build_folder_setting(&client) {
                     shared.broadcast(Update::SharedBuildFolderSetting(held));
                 }
+            }
+        });
+    }
+
+    /// Settings → Providers: `server.updateSettings` with a `providerInstanceMutation` on this
+    /// computer's server, as T3's Providers page sends it. Its config stream brings the change
+    /// back (settings and provider statuses).
+    fn mutate_provider_instance(&self, mutation: serde_json::Value) {
+        let shared = self.shared.clone();
+        let client = self.local_client();
+        self.shared.handle.spawn(async move {
+            let Some(client) = client else {
+                shared.broadcast(Update::ActionFailed {
+                    message:
+                        "Could not change the provider: this computer's server is not connected"
+                            .into(),
+                });
+                return;
+            };
+            let payload = serde_json::json!({"patch": {}, "providerInstanceMutation": mutation});
+            if let Err(error) = client.call("server.updateSettings", payload).await {
+                shared.broadcast(Update::ActionFailed {
+                    message: format!("Could not change the provider: {error}"),
+                });
+                if let Some(held) = provider_settings(&client) {
+                    shared.broadcast(Update::ProviderSettings(held));
+                }
+            }
+        });
+    }
+
+    /// Settings → Providers' refresh: the server looks for the CLIs again and re-checks them.
+    fn refresh_providers(&self) {
+        let shared = self.shared.clone();
+        let client = self.local_client();
+        self.shared.handle.spawn(async move {
+            let Some(client) = client else {
+                return;
+            };
+            match client
+                .call("server.refreshProviders", serde_json::json!({}))
+                .await
+            {
+                // The answer's statuses also arrive on the config stream; send them now so the
+                // page's "Checked" time moves even when nothing else changed.
+                Ok(answer) => {
+                    if let (Some(mut held), Some(providers)) =
+                        (provider_settings(&client), answer["providers"].as_array())
+                    {
+                        held.providers = providers.clone();
+                        shared.broadcast(Update::ProviderSettings(held));
+                    }
+                }
+                Err(error) => shared.broadcast(Update::ActionFailed {
+                    message: format!("Could not refresh providers: {error}"),
+                }),
             }
         });
     }
@@ -1954,6 +2032,8 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::SetLinkedEnvironments { .. }
         | Command::SetLimitRecoverySetting { .. }
         | Command::SetSharedBuildFolder { .. }
+        | Command::MutateProviderInstance { .. }
+        | Command::RefreshProviders
         | Command::MeasureBuildCache
         | Command::ClearBuildCache
         | Command::CreatePairingLink { .. }
@@ -2122,6 +2202,8 @@ impl Backend for ClientBackend {
                 self.set_limit_recovery_setting(setting, enabled)
             }
             Command::SetSharedBuildFolder { enabled } => self.set_shared_build_folder(enabled),
+            Command::MutateProviderInstance { mutation } => self.mutate_provider_instance(mutation),
+            Command::RefreshProviders => self.refresh_providers(),
             Command::MeasureBuildCache => self.build_cache(false),
             Command::ClearBuildCache => self.build_cache(true),
             command @ (Command::RefreshNetworkAccess

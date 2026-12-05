@@ -1,0 +1,1212 @@
+//! Settings → Providers, after T3's `ProviderSettingsPanel` and `ProviderInstanceCard`: the
+//! provider list (status dot, name, version, status line, enable switch) beside the selected
+//! instance's editor (Status, Display name, Runtime, Environment, Models), "Add provider", delete
+//! for extra instances, and the refresh that checks the CLIs again. Every edit goes to this
+//! computer's server at once as a `providerInstanceMutation` ([`crate::model::providers`]).
+
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{Icon, IconName};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use super::Workspace;
+use crate::model::Command;
+use crate::model::providers::{
+    self, DRIVERS, ProviderRow, ProviderSettings, StatusKey, derive_instance_id, looks_secret,
+    runtime_fields,
+};
+use crate::theme::{self, ActiveTokens as _};
+
+/// The page's own state: which instance is selected and the inputs of its editor.
+pub(super) struct ProvidersUi {
+    selected: Option<String>,
+    /// The instance the inputs below were made for.
+    inputs_for: Option<String>,
+    display_name: Option<Entity<InputState>>,
+    fields: Vec<(&'static str, Entity<InputState>)>,
+    var_name: Option<Entity<InputState>>,
+    var_value: Option<Entity<InputState>>,
+    model_slug: Option<Entity<InputState>>,
+    add: Option<AddForm>,
+    confirm_delete: bool,
+    error: Option<String>,
+    refreshing: bool,
+    _subscriptions: Vec<Subscription>,
+}
+
+struct AddForm {
+    driver: &'static str,
+    label: Entity<InputState>,
+    error: Option<String>,
+    _subscription: Subscription,
+}
+
+impl ProvidersUi {
+    pub(super) fn new() -> Self {
+        ProvidersUi {
+            selected: None,
+            inputs_for: None,
+            display_name: None,
+            fields: Vec::new(),
+            var_name: None,
+            var_value: None,
+            model_slug: None,
+            add: None,
+            confirm_delete: false,
+            error: None,
+            refreshing: false,
+            _subscriptions: Vec::new(),
+        }
+    }
+}
+
+fn dot_color(status: StatusKey, tokens: &theme::Tokens) -> Hsla {
+    match status {
+        StatusKey::Ready => tokens.success,
+        StatusKey::Error => tokens.error,
+        StatusKey::Warning => tokens.warning,
+        StatusKey::Neutral => tokens.muted_foreground,
+        StatusKey::Disabled => tokens.muted_foreground.opacity(0.5),
+    }
+}
+
+/// "Checked 5m ago", as T3's `ProviderLastChecked`.
+fn checked_label(checked_at: Option<&str>) -> String {
+    let Some(at) = checked_at.and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()) else {
+        return "Checked unavailable".into();
+    };
+    let seconds = (chrono::Utc::now() - at.with_timezone(&chrono::Utc))
+        .num_seconds()
+        .max(0);
+    match seconds {
+        0..60 => "Checked just now".into(),
+        60..3600 => format!("Checked {}m ago", seconds / 60),
+        3600..86400 => format!("Checked {}h ago", seconds / 3600),
+        _ => format!("Checked {}d ago", seconds / 86400),
+    }
+}
+
+fn section_title(title: impl Into<SharedString>) -> Div {
+    div()
+        .text_sm()
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(title.into())
+}
+
+fn card(tokens: &theme::Tokens) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .rounded_xl()
+        .border_1()
+        .border_color(tokens.border)
+        .bg(tokens.card)
+}
+
+/// A settings row: title and description on the left, a control on the right (or below).
+fn settings_row(
+    title: impl Into<SharedString>,
+    description: Option<SharedString>,
+    control: Option<AnyElement>,
+    tokens: &theme::Tokens,
+) -> Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_3()
+        .px_4()
+        .py_3()
+        .border_t_1()
+        .border_color(tokens.border)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w(px(200.))
+                .gap_1()
+                .child(div().text_sm().child(title.into()))
+                .children(
+                    description
+                        .map(|d| div().text_xs().text_color(tokens.muted_foreground).child(d)),
+                ),
+        )
+        .children(control)
+}
+
+impl Workspace {
+    fn providers_ui(&mut self) -> &mut ProvidersUi {
+        self.providers_ui.get_or_insert_with(ProvidersUi::new)
+    }
+
+    fn provider_mutation(&mut self, mutation: serde_json::Value, cx: &mut Context<Self>) {
+        self.backend
+            .execute(Command::MutateProviderInstance { mutation });
+        cx.notify();
+    }
+
+    /// The selected row's id: the one picked, else the first.
+    fn selected_provider(&self, rows: &[ProviderRow]) -> Option<String> {
+        let picked = self
+            .providers_ui
+            .as_ref()
+            .and_then(|ui| ui.selected.clone());
+        picked
+            .filter(|id| rows.iter().any(|r| &r.instance_id == id))
+            .or_else(|| rows.first().map(|r| r.instance_id.clone()))
+    }
+
+    pub(super) fn select_provider(&mut self, id: &str, cx: &mut Context<Self>) {
+        let ui = self.providers_ui();
+        ui.selected = Some(id.to_owned());
+        ui.add = None;
+        ui.confirm_delete = false;
+        ui.error = None;
+        cx.notify();
+    }
+
+    /// Makes the editor's inputs for `id` (once per selection), filled with what is saved.
+    fn ensure_provider_inputs(
+        &mut self,
+        id: &str,
+        settings: &ProviderSettings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.providers_ui().inputs_for.as_deref() == Some(id) {
+            return;
+        }
+        let instance = settings.instance(id);
+        let driver = instance["driver"].as_str().unwrap_or_default().to_owned();
+        let mut subscriptions = Vec::new();
+        let display_name = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(providers::driver_label(&driver).unwrap_or("Instance label"))
+                .default_value(
+                    instance["displayName"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                )
+        });
+        subscriptions.push(cx.subscribe_in(
+            &display_name,
+            window,
+            |this, input, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    let value = input.read(cx).value().to_string();
+                    this.commit_provider_text("displayName", &value, cx);
+                }
+            },
+        ));
+        let mut fields = Vec::new();
+        for field in runtime_fields(&driver) {
+            let key = field.key;
+            let input = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(field.placeholder)
+                    .default_value(settings.config_field(id, key))
+            });
+            subscriptions.push(cx.subscribe_in(
+                &input,
+                window,
+                move |this, input, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                        let value = input.read(cx).value().to_string();
+                        this.commit_provider_text(key, &value, cx);
+                    }
+                },
+            ));
+            fields.push((key, input));
+        }
+        let var_name = cx.new(|cx| InputState::new(window, cx).placeholder("NAME"));
+        let var_value = cx.new(|cx| InputState::new(window, cx).placeholder("Value"));
+        // A name that looks secret masks its value as it is typed.
+        let value_for_mask = var_value.clone();
+        subscriptions.push(cx.subscribe_in(
+            &var_name,
+            window,
+            move |_, input, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let secret = looks_secret(&input.read(cx).value());
+                    value_for_mask.update(cx, |value, cx| value.set_masked(secret, window, cx));
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &var_value,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.add_provider_variable(window, cx);
+                }
+            },
+        ));
+        let model_slug = cx.new(|cx| InputState::new(window, cx).placeholder("Model slug"));
+        subscriptions.push(cx.subscribe_in(
+            &model_slug,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.add_provider_model(window, cx);
+                }
+            },
+        ));
+        let ui = self.providers_ui();
+        ui.inputs_for = Some(id.to_owned());
+        ui.display_name = Some(display_name);
+        ui.fields = fields;
+        ui.var_name = Some(var_name);
+        ui.var_value = Some(var_value);
+        ui.model_slug = Some(model_slug);
+        ui._subscriptions = subscriptions;
+    }
+
+    /// A text field left (Enter or blur): saved when it differs from what the server holds.
+    fn commit_provider_text(&mut self, key: &'static str, value: &str, cx: &mut Context<Self>) {
+        let Some(id) = self.providers_ui().inputs_for.clone() else {
+            return;
+        };
+        let Some(settings) = self.state.provider_settings().cloned() else {
+            return;
+        };
+        let mutation = if key == "displayName" {
+            let saved = settings.instance(&id)["displayName"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            if saved == value.trim() {
+                return;
+            }
+            settings.set_display_name(&id, value)
+        } else {
+            if settings.config_field(&id, key) == value.trim() {
+                return;
+            }
+            settings.set_config_field(&id, key, value)
+        };
+        self.provider_mutation(mutation, cx);
+    }
+
+    fn add_provider_variable(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(id), Some(name), Some(value)) = (
+            self.providers_ui().inputs_for.clone(),
+            self.providers_ui().var_name.clone(),
+            self.providers_ui().var_value.clone(),
+        ) else {
+            return;
+        };
+        let Some(settings) = self.state.provider_settings().cloned() else {
+            return;
+        };
+        let typed_name = name.read(cx).value().to_string();
+        let typed_value = value.read(cx).value().to_string();
+        match settings.set_variable(&id, &typed_name, &typed_value) {
+            Ok(mutation) => {
+                self.providers_ui().error = None;
+                name.update(cx, |i, cx| i.set_value("", window, cx));
+                value.update(cx, |i, cx| {
+                    i.set_value("", window, cx);
+                    i.set_masked(false, window, cx);
+                });
+                self.provider_mutation(mutation, cx);
+            }
+            Err(message) => {
+                self.providers_ui().error = Some(message);
+                cx.notify();
+            }
+        }
+    }
+
+    fn add_provider_model(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(id), Some(slug)) = (
+            self.providers_ui().inputs_for.clone(),
+            self.providers_ui().model_slug.clone(),
+        ) else {
+            return;
+        };
+        let Some(settings) = self.state.provider_settings().cloned() else {
+            return;
+        };
+        let typed = slug.read(cx).value().to_string();
+        match settings.add_custom_model(&id, &typed) {
+            Ok(mutation) => {
+                self.providers_ui().error = None;
+                slug.update(cx, |i, cx| i.set_value("", window, cx));
+                self.provider_mutation(mutation, cx);
+            }
+            Err(message) => {
+                self.providers_ui().error = Some(message);
+                cx.notify();
+            }
+        }
+    }
+
+    fn open_add_provider(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let label = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. Work"));
+        let subscription =
+            cx.subscribe_in(
+                &label,
+                window,
+                |this, _, event: &InputEvent, _, cx| match event {
+                    InputEvent::PressEnter { .. } => this.submit_add_provider(cx),
+                    InputEvent::Change => cx.notify(),
+                    _ => {}
+                },
+            );
+        label.update(cx, |input, cx| input.focus(window, cx));
+        let ui = self.providers_ui();
+        ui.add = Some(AddForm {
+            driver: DRIVERS[0].0,
+            label,
+            error: None,
+            _subscription: subscription,
+        });
+        ui.confirm_delete = false;
+        cx.notify();
+    }
+
+    fn submit_add_provider(&mut self, cx: &mut Context<Self>) {
+        let Some(settings) = self.state.provider_settings().cloned() else {
+            return;
+        };
+        let Some(form) = self.providers_ui().add.as_ref() else {
+            return;
+        };
+        let label = form.label.read(cx).value().to_string();
+        match settings.create(form.driver, &label) {
+            Ok((id, mutation)) => {
+                let ui = self.providers_ui();
+                ui.add = None;
+                ui.selected = Some(id);
+                self.provider_mutation(mutation, cx);
+            }
+            Err(error) => {
+                if let Some(form) = self.providers_ui().add.as_mut() {
+                    form.error = Some(error);
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    /// Test hook: focuses one of the selected instance's inputs (`displayName`, a Runtime key,
+    /// `varName`, `varValue`, `modelSlug`, `addLabel`).
+    pub fn focus_provider_input(&mut self, which: &str, window: &mut Window, cx: &mut App) {
+        let Some(ui) = self.providers_ui.as_ref() else {
+            return;
+        };
+        let input = match which {
+            "displayName" => ui.display_name.clone(),
+            "varName" => ui.var_name.clone(),
+            "varValue" => ui.var_value.clone(),
+            "modelSlug" => ui.model_slug.clone(),
+            "addLabel" => ui.add.as_ref().map(|a| a.label.clone()),
+            key => ui
+                .fields
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, i)| i.clone()),
+        };
+        if let Some(input) = input {
+            input.update(cx, |input, cx| input.focus(window, cx));
+        }
+    }
+
+    pub(super) fn settings_providers(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let tokens = *cx.tokens();
+        let Some(settings) = self.state.provider_settings().cloned() else {
+            return div()
+                .id("settings-providers")
+                .test_support()
+                .text_sm()
+                .text_color(tokens.muted_foreground)
+                .child("Waiting for this computer's server…")
+                .into_any_element();
+        };
+        let rows = settings.rows();
+        let selected = self.selected_provider(&rows);
+        if let Some(id) = &selected {
+            self.ensure_provider_inputs(id, &settings, window, cx);
+        }
+        let refreshing = self.providers_ui().refreshing;
+        let adding = self.providers_ui().add.is_some();
+
+        let header = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(section_title("Providers"))
+            .child(
+                Button::new("providers-add-icon")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Plus)
+                    .tooltip("Add provider")
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.open_add_provider(window, cx)),
+                    ),
+            )
+            .child(div().flex_1())
+            .child(
+                Button::new("providers-refresh")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Redo)
+                    .tooltip("Refresh provider status")
+                    .label(if refreshing {
+                        "Refreshing providers".to_owned()
+                    } else {
+                        checked_label(settings.checked_at())
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.providers_ui().refreshing = true;
+                        this.backend.execute(Command::RefreshProviders);
+                        cx.notify();
+                    })),
+            );
+
+        let mut list = div()
+            .id("providers-list")
+            .flex()
+            .flex_col()
+            .w(px(272.))
+            .flex_none()
+            .border_r_1()
+            .border_color(tokens.border);
+        for row in &rows {
+            list = list.child(self.render_provider_row(
+                row,
+                !adding && selected.as_deref() == Some(&row.instance_id),
+                &tokens,
+                cx,
+            ));
+        }
+        list = list.child(
+            div()
+                .id("providers-add")
+                .test_support()
+                .flex()
+                .items_center()
+                .gap_3()
+                .px_4()
+                .py_3()
+                .cursor_pointer()
+                .text_sm()
+                .text_color(tokens.muted_foreground)
+                .hover(|d| d.text_color(tokens.foreground))
+                .on_click(cx.listener(|this, _, window, cx| this.open_add_provider(window, cx)))
+                .child(Icon::new(IconName::Plus).small())
+                .child("Add provider"),
+        );
+
+        let detail = if adding {
+            self.render_add_provider(&settings, &tokens, cx)
+                .into_any_element()
+        } else if let Some(id) = &selected {
+            self.render_provider_editor(id, &settings, &rows, &tokens, cx)
+                .into_any_element()
+        } else {
+            div()
+                .p_6()
+                .text_sm()
+                .text_color(tokens.muted_foreground)
+                .child("No providers.")
+                .into_any_element()
+        };
+
+        div()
+            .id("settings-providers")
+            .test_support()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(header)
+            .child(
+                card(&tokens)
+                    .flex_row()
+                    .overflow_hidden()
+                    .child(list)
+                    .child(div().flex_1().min_w_0().child(detail)),
+            )
+            .into_any_element()
+    }
+
+    fn render_provider_row(
+        &self,
+        row: &ProviderRow,
+        selected: bool,
+        tokens: &theme::Tokens,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let id = row.instance_id.clone();
+        let switch_id = row.instance_id.clone();
+        let needs_attention = matches!(row.status, StatusKey::Error | StatusKey::Warning);
+        let status_line = match (&row.detail, needs_attention) {
+            (Some(detail), true) => format!("{} · {detail}", row.headline),
+            _ => row.headline.clone(),
+        };
+        div()
+            .id(SharedString::from(format!(
+                "provider-row-{}",
+                row.instance_id
+            )))
+            .test_support()
+            .flex()
+            .items_start()
+            .gap_3()
+            .px_4()
+            .py_3()
+            .border_b_1()
+            .border_color(tokens.border)
+            .cursor_pointer()
+            .when(selected, |d| d.bg(tokens.muted))
+            .when(!selected, |d| d.hover(|d| d.bg(tokens.muted.opacity(0.5))))
+            .on_click(cx.listener(move |this, _, _, cx| this.select_provider(&id, cx)))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .when(!row.enabled && !selected, |d| d.opacity(0.6))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .truncate()
+                                    .child(row.name.clone()),
+                            )
+                            .children(row.version_label.clone().map(|v| {
+                                div()
+                                    .text_xs()
+                                    .font_family("monospace")
+                                    .text_color(tokens.muted_foreground)
+                                    .child(v)
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap_1p5()
+                            .text_xs()
+                            .text_color(tokens.muted_foreground)
+                            .child(
+                                div()
+                                    .mt(px(5.))
+                                    .size(px(6.))
+                                    .flex_none()
+                                    .rounded_full()
+                                    .bg(dot_color(row.status, tokens)),
+                            )
+                            .child(div().line_clamp(2).child(status_line)),
+                    ),
+            )
+            .when(row.supported, |d| {
+                d.child(
+                    Switch::new(SharedString::from(format!("provider-enable-{switch_id}")))
+                        .checked(row.enabled)
+                        .tooltip(format!("Enable {}", row.name))
+                        .on_click(cx.listener(move |this, on: &bool, _, cx| {
+                            if let Some(settings) = this.state.provider_settings() {
+                                let mutation = settings.set_enabled(&switch_id, *on);
+                                this.provider_mutation(mutation, cx);
+                            }
+                        })),
+                )
+            })
+    }
+
+    fn render_provider_editor(
+        &self,
+        id: &str,
+        settings: &ProviderSettings,
+        rows: &[ProviderRow],
+        tokens: &theme::Tokens,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let ui = self
+            .providers_ui
+            .as_ref()
+            .expect("made by settings_providers");
+        let row = rows
+            .iter()
+            .find(|r| r.instance_id == id)
+            .expect("the selected row exists");
+        let provider = settings.provider(id);
+
+        // Header: name, version, delete.
+        let delete_id = id.to_owned();
+        let header = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_4()
+            .py_3()
+            .child(section_title(row.name.clone()))
+            .child(div().flex_1())
+            .children(row.version_label.clone().map(|v| {
+                div()
+                    .text_xs()
+                    .font_family("monospace")
+                    .text_color(tokens.muted_foreground)
+                    .child(v)
+            }))
+            .when(row.removable, |d| {
+                d.child(
+                    Button::new("provider-delete")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Delete)
+                        .tooltip(format!("Delete instance {id}"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.providers_ui().confirm_delete = true;
+                            cx.notify();
+                        })),
+                )
+            });
+        let confirm = ui.confirm_delete.then(|| {
+            div()
+                .id("provider-delete-confirm")
+                .test_support()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .mx_4()
+                .mb_3()
+                .p_3()
+                .rounded_lg()
+                .bg(tokens.error_surface)
+                .text_sm()
+                .child(format!("Delete instance '{}'?", id))
+                .child(div().text_xs().child(
+                    "Its saved settings, including any custom binary path, will be removed.",
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            Button::new("provider-delete-yes")
+                                .danger()
+                                .small()
+                                .label("Delete")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let ui = this.providers_ui();
+                                    ui.confirm_delete = false;
+                                    ui.selected = None;
+                                    this.provider_mutation(
+                                        ProviderSettings::remove(&delete_id),
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            Button::new("provider-delete-no")
+                                .small()
+                                .label("Cancel")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.providers_ui().confirm_delete = false;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+        });
+
+        // Status and display name.
+        let mut status = div().flex().flex_col().gap_1().child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .text_sm()
+                .child(
+                    div()
+                        .size(px(6.))
+                        .rounded_full()
+                        .bg(dot_color(row.status, tokens)),
+                )
+                .child(row.headline.clone()),
+        );
+        if let Some(detail) = &row.detail {
+            status = status.child(
+                div()
+                    .text_xs()
+                    .text_color(tokens.muted_foreground)
+                    .child(detail.clone()),
+            );
+        }
+        if let Some(email) = provider.and_then(|p| p["auth"]["email"].as_str()) {
+            status = status.child(
+                div()
+                    .text_xs()
+                    .text_color(tokens.muted_foreground)
+                    .child(format!("Signed in as {email}")),
+            );
+        }
+        let identity = card(tokens)
+            .border_0()
+            .child(row_with_status(status, tokens))
+            .when_some(ui.display_name.clone(), |d, input| {
+                d.child(settings_row(
+                    "Display name",
+                    None,
+                    Some(
+                        div()
+                            .id("provider-display-name")
+                            .test_support()
+                            .w(px(224.))
+                            .child(Input::new(&input).small())
+                            .into_any_element(),
+                    ),
+                    tokens,
+                ))
+            });
+
+        let mut runtime = div().flex().flex_col();
+        if row.supported {
+            for field in runtime_fields(&row.driver) {
+                if let Some((_, input)) = ui.fields.iter().find(|(k, _)| *k == field.key) {
+                    runtime = runtime.child(settings_row(
+                        field.title,
+                        Some(field.description.into()),
+                        Some(
+                            div()
+                                .id(SharedString::from(format!("provider-field-{}", field.key)))
+                                .test_support()
+                                .w(px(260.))
+                                .child(Input::new(input).small())
+                                .into_any_element(),
+                        ),
+                        tokens,
+                    ));
+                }
+            }
+        } else {
+            runtime = runtime.child(settings_row(
+                "Driver",
+                Some(
+                    format!(
+                        "This instance uses {}, which is not available in this build. Its configuration is preserved.",
+                        row.driver
+                    )
+                    .into(),
+                ),
+                None,
+                tokens,
+            ));
+        }
+
+        // Environment.
+        let mut variables = div().flex().flex_col();
+        for variable in settings.environment(id) {
+            let remove_id = id.to_owned();
+            let toggle_id = id.to_owned();
+            let name = variable.name.clone();
+            let toggle_name = variable.name.clone();
+            let sensitive = variable.sensitive;
+            let shown = if variable.sensitive {
+                if variable.saved {
+                    "••••••".to_owned()
+                } else {
+                    "Not set".to_owned()
+                }
+            } else {
+                variable.value.clone()
+            };
+            variables = variables.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "provider-env-{}",
+                        variable.name
+                    )))
+                    .test_support()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_4()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(tokens.border)
+                    .text_sm()
+                    .child(
+                        div()
+                            .font_family("monospace")
+                            .w(px(200.))
+                            .truncate()
+                            .child(variable.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family("monospace")
+                            .text_color(tokens.muted_foreground)
+                            .child(shown),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!(
+                            "provider-env-sensitive-{}",
+                            variable.name
+                        )))
+                        .ghost()
+                        .xsmall()
+                        .label(if sensitive {
+                            "Sensitive, stored separately"
+                        } else {
+                            "Plain text"
+                        })
+                        .tooltip(format!(
+                            "Mark environment variable {} as sensitive",
+                            variable.name
+                        ))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(settings) = this.state.provider_settings() {
+                                let mutation = settings.set_variable_sensitive(
+                                    &toggle_id,
+                                    &toggle_name,
+                                    !sensitive,
+                                );
+                                this.provider_mutation(mutation, cx);
+                            }
+                        })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!(
+                            "provider-env-remove-{}",
+                            variable.name
+                        )))
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Close)
+                        .tooltip(format!("Remove environment variable {}", variable.name))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(settings) = this.state.provider_settings() {
+                                let mutation = settings.remove_variable(&remove_id, &name);
+                                this.provider_mutation(mutation, cx);
+                            }
+                        })),
+                    ),
+            );
+        }
+        let add_variable = match (ui.var_name.clone(), ui.var_value.clone()) {
+            (Some(name), Some(value)) => Some(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_4()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(tokens.border)
+                    .child(div().w(px(200.)).child(Input::new(&name).small()))
+                    .child(div().flex_1().child(Input::new(&value).small()))
+                    .child(
+                        Button::new("provider-env-add")
+                            .small()
+                            .outline()
+                            .label("Add variable")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.add_provider_variable(window, cx)
+                            })),
+                    ),
+            ),
+            _ => None,
+        };
+        let environment = card(tokens)
+            .border_0()
+            .child(
+                div()
+                    .px_4()
+                    .py_3()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_sm().child("Variables"))
+                    .child(div().text_xs().text_color(tokens.muted_foreground).child(
+                        "Sensitive values are stored separately and never returned to the app.",
+                    )),
+            )
+            .child(variables)
+            .children(add_variable);
+
+        // Models.
+        let custom: Vec<String> = settings
+            .custom_models(id)
+            .into_iter()
+            .map(|(slug, _)| slug)
+            .collect();
+        let mut models = div().flex().flex_col();
+        for model in provider
+            .and_then(|p| p["models"].as_array())
+            .into_iter()
+            .flatten()
+        {
+            let slug = model["slug"].as_str().unwrap_or_default().to_owned();
+            let is_custom = custom.contains(&slug);
+            let remove_id = id.to_owned();
+            let remove_slug = slug.clone();
+            models = models.child(
+                div()
+                    .id(SharedString::from(format!("provider-model-{slug}")))
+                    .test_support()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_4()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(tokens.border)
+                    .text_sm()
+                    .child(model["name"].as_str().unwrap_or(&slug).to_owned())
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_family("monospace")
+                            .text_color(tokens.muted_foreground)
+                            .child(slug.clone()),
+                    )
+                    .when(is_custom, |d| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .px_1()
+                                .rounded_sm()
+                                .bg(tokens.muted)
+                                .child("custom"),
+                        )
+                    })
+                    .child(div().flex_1())
+                    .when(is_custom, |d| {
+                        d.child(
+                            Button::new(SharedString::from(format!(
+                                "provider-model-remove-{slug}"
+                            )))
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Close)
+                            .tooltip("Remove custom model")
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    if let Some(settings) = this.state.provider_settings() {
+                                        let mutation =
+                                            settings.remove_custom_model(&remove_id, &remove_slug);
+                                        this.provider_mutation(mutation, cx);
+                                    }
+                                },
+                            )),
+                        )
+                    }),
+            );
+        }
+        let models_card = card(tokens)
+            .border_0()
+            .child(
+                div()
+                    .px_4()
+                    .py_3()
+                    .text_xs()
+                    .text_color(tokens.muted_foreground)
+                    .child("Model preferences and custom models are saved on the selected environment and shared across connected devices."),
+            )
+            .child(models)
+            .when_some(ui.model_slug.clone(), |d, slug| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_4()
+                        .py_2()
+                        .border_t_1()
+                        .border_color(tokens.border)
+                        .child(div().flex_1().child(Input::new(&slug).small()))
+                        .child(
+                            Button::new("provider-model-add")
+                                .small()
+                                .outline()
+                                .label("Add custom model")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.add_provider_model(window, cx)
+                                })),
+                        ),
+                )
+            });
+
+        div()
+            .id("provider-editor")
+            .test_support()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .pb_4()
+            .child(header)
+            .children(confirm)
+            .children(ui.error.clone().map(|error| {
+                div()
+                    .id("provider-error")
+                    .test_support()
+                    .mx_4()
+                    .text_xs()
+                    .text_color(tokens.error)
+                    .child(error)
+            }))
+            .child(identity)
+            .child(div().px_4().child(section_title("Runtime")))
+            .child(card(tokens).border_0().child(runtime))
+            .child(div().px_4().child(section_title("Environment")))
+            .child(environment)
+            .when(row.supported, |d| {
+                d.child(div().px_4().child(section_title("Models")))
+                    .child(models_card)
+            })
+    }
+
+    fn render_add_provider(
+        &self,
+        settings: &ProviderSettings,
+        tokens: &theme::Tokens,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let form = self
+            .providers_ui
+            .as_ref()
+            .and_then(|ui| ui.add.as_ref())
+            .expect("adding");
+        let label = form.label.read(cx).value().to_string();
+        let ids = settings.ids();
+        let preview = derive_instance_id(form.driver, &label, ids.iter().map(String::as_str));
+        let mut drivers = div().flex().gap_2();
+        for (driver, driver_label) in DRIVERS {
+            let button = Button::new(SharedString::from(format!("provider-add-driver-{driver}")))
+                .small()
+                .label(driver_label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(form) = this.providers_ui().add.as_mut() {
+                        form.driver = driver;
+                    }
+                    cx.notify();
+                }));
+            drivers = drivers.child(if driver == form.driver {
+                button.primary()
+            } else {
+                button.outline()
+            });
+        }
+        div()
+            .id("provider-add-form")
+            .test_support()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .child(section_title("Add provider"))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_sm().child("Provider"))
+                    .child(drivers),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_sm().child("Label"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(tokens.muted_foreground)
+                            .child("Shown in the provider list."),
+                    )
+                    .child(div().w(px(260.)).child(Input::new(&form.label).small())),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_sm().child("Instance ID"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(tokens.muted_foreground)
+                            .child("Letters, digits, '-', or '_'."),
+                    )
+                    .child(
+                        div()
+                            .id("provider-add-instance-id")
+                            .test_support()
+                            .text_sm()
+                            .font_family("monospace")
+                            .child(preview),
+                    ),
+            )
+            .children(form.error.clone().map(|error| {
+                div()
+                    .id("provider-add-error")
+                    .test_support()
+                    .text_xs()
+                    .text_color(tokens.error)
+                    .child(error)
+            }))
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        Button::new("provider-add-cancel")
+                            .small()
+                            .label("Cancel")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.providers_ui().add = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("provider-add-submit")
+                            .small()
+                            .primary()
+                            .label("Add instance")
+                            .on_click(cx.listener(|this, _, _, cx| this.submit_add_provider(cx))),
+                    ),
+            )
+    }
+
+    /// The refresh finished (its answer arrived): the label shows the time again.
+    pub(super) fn providers_refreshed(&mut self) {
+        if let Some(ui) = self.providers_ui.as_mut() {
+            ui.refreshing = false;
+        }
+    }
+}
+
+/// The Status row: T3 gives it its own row with the status as the control.
+fn row_with_status(status: Div, tokens: &theme::Tokens) -> Div {
+    div()
+        .flex()
+        .gap_3()
+        .px_4()
+        .py_3()
+        .border_t_1()
+        .border_color(tokens.border)
+        .child(div().w(px(120.)).text_sm().child("Status"))
+        .child(div().flex_1().min_w_0().child(status))
+}

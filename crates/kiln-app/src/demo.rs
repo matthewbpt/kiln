@@ -544,6 +544,8 @@ impl Backend for DemoBackend {
                 inner.linked_environments = enabled;
                 inner.broadcast(Update::LinkedEnvironmentsSetting(enabled));
             }
+            // The demo has no server whose providers could change.
+            Command::MutateProviderInstance { .. } | Command::RefreshProviders => {}
             Command::SetSharedBuildFolder { enabled } => {
                 let mut inner = self.inner.lock().unwrap();
                 inner.shared_build_folder = enabled;

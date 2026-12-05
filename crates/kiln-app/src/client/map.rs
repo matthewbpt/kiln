@@ -1775,6 +1775,8 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
         | Command::SetLinkedEnvironments { .. }
         | Command::SetLimitRecoverySetting { .. }
         | Command::SetSharedBuildFolder { .. }
+        | Command::MutateProviderInstance { .. }
+        | Command::RefreshProviders
         | Command::MeasureBuildCache
         | Command::ClearBuildCache
         | Command::CreatePairingLink { .. }

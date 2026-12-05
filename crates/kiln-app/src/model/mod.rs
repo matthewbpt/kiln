@@ -30,6 +30,7 @@ pub mod palette;
 pub mod path_links;
 pub mod prefs;
 pub mod projects;
+pub mod providers;
 pub mod pull_requests;
 pub mod question;
 pub mod queue;
@@ -316,6 +317,8 @@ pub enum Update {
         thread_id: ThreadId,
         message: String,
     },
+    /// This computer's server's provider instances and their statuses (Settings → Providers).
+    ProviderSettings(providers::ProviderSettings),
 }
 
 /// An intent for the backend, produced by [`AppState`] methods.
@@ -778,6 +781,13 @@ pub enum Command {
     },
     /// "Allow access requests" on this computer's server.
     SetAccessRequestsEnabled(bool),
+    /// Settings → Providers: `server.updateSettings` with this `providerInstanceMutation` on
+    /// this computer's server; its config confirms (a failure is an [`Update::ActionFailed`]).
+    MutateProviderInstance {
+        mutation: serde_json::Value,
+    },
+    /// Settings → Providers' refresh (`server.refreshProviders` on this computer's server).
+    RefreshProviders,
 }
 
 /// One edit of a project's settings.
@@ -959,6 +969,8 @@ pub struct AppState {
     last_base_branch: HashMap<String, String>,
     /// Each thread folder's git status and the action running in it.
     git: HashMap<ThreadId, ThreadGit>,
+    /// Settings → Providers: the local server's provider instances; `None` until it reports.
+    provider_settings: Option<providers::ProviderSettings>,
 }
 
 fn fallback_catalog() -> &'static Catalog {
@@ -1252,6 +1264,7 @@ impl AppState {
                 self.limit_recovery_settings = Some(settings)
             }
             Update::SharedBuildFolderSetting(on) => self.shared_build_folder = Some(on),
+            Update::ProviderSettings(settings) => self.provider_settings = Some(settings),
             Update::BuildCacheSize(bytes) => self.build_cache_bytes = Some(bytes),
             Update::PairingLinkCreated(result) => self.created_pairing = Some(result),
             Update::MachinesDiscovered(machines) => {
@@ -1475,6 +1488,11 @@ impl AppState {
     /// Settings → Threads → Usage limits: `None` until this computer's server reports.
     pub fn limit_recovery_settings(&self) -> Option<LimitRecoverySettings> {
         self.limit_recovery_settings
+    }
+
+    /// Settings → Providers: `None` until this computer's server reports.
+    pub fn provider_settings(&self) -> Option<&providers::ProviderSettings> {
+        self.provider_settings.as_ref()
     }
 
     /// Settings → Threads → Build folder: `None` until this computer's server reports.

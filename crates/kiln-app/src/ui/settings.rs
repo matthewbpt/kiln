@@ -342,7 +342,7 @@ impl Workspace {
 
     pub(super) fn render_settings(
         &mut self,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let tokens = *cx.tokens();
@@ -351,6 +351,7 @@ impl Workspace {
             SettingsSection::General => self.settings_general(cx),
             SettingsSection::Appearance => self.settings_appearance(cx),
             SettingsSection::Chat => self.render_follow_up_setting(cx).into_any_element(),
+            SettingsSection::Providers => self.settings_providers(window, cx),
             SettingsSection::Threads => self.settings_threads(cx),
             SettingsSection::ScheduledTasks => self.render_scheduled_section(cx).into_any_element(),
             SettingsSection::Environments => self.settings_environments(cx),
@@ -1339,6 +1340,7 @@ fn section_icon(section: SettingsSection) -> Glyph {
         SettingsSection::General => Glyph::Settings2,
         SettingsSection::Appearance => Glyph::Palette,
         SettingsSection::Chat => Glyph::MessageSquareText,
+        SettingsSection::Providers => Glyph::Bot,
         SettingsSection::Threads => Glyph::MessagesSquare,
         SettingsSection::ScheduledTasks => Glyph::CalendarClock,
         SettingsSection::Environments => Glyph::Server,
