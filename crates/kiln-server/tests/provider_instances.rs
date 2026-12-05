@@ -386,3 +386,29 @@ async fn an_extra_instance_shows_up_and_is_selectable() {
         )]
     );
 }
+
+#[tokio::test]
+async fn the_sign_in_a_probe_reads_is_reported() {
+    let fake = FakeProvider::new();
+    let harness = Harness::start_fake_drivers(&fake, &["claudeAgent"]).await;
+    let mut rpc = harness.rpc().await;
+    fake.set_auth(json!({"status": "unauthenticated"}));
+    let refreshed = rpc.ok("server.refreshProviders", json!({})).await;
+    let claude = provider(&refreshed["providers"], "claudeAgent");
+    assert_eq!(claude["auth"], json!({"status": "unauthenticated"}));
+    assert_eq!(claude["status"], "error");
+    assert_eq!(
+        claude["message"],
+        "Claude Code is not authenticated. Run `claude auth login` and try again."
+    );
+    fake.set_auth(
+        json!({"status": "authenticated", "email": "dev@example.com",
+                         "type": "pro", "label": "Claude Pro Subscription"}),
+    );
+    let refreshed = rpc.ok("server.refreshProviders", json!({})).await;
+    let claude = provider(&refreshed["providers"], "claudeAgent");
+    assert_eq!(claude["status"], "ready");
+    assert_eq!(claude["auth"]["label"], "Claude Pro Subscription");
+    assert!(claude.get("message").is_none());
+    assert!(ws_schema_validator("ServerProvider").is_valid(claude));
+}

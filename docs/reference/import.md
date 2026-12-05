@@ -142,8 +142,14 @@ that cannot truncate its history.
 The file that was there before is kept once as `settings.json.before-import`.
 
 - **Mapped:** `sidebarAutoSettleAfterDays`, `sidebarAutoSettleOnMerge`,
-  `sidebarAutoSettleKeepPullRequests`, `autoResumeLimitedThreads` and `snoozeLimitedThreads`. For the built-in drivers (`claudeAgent`, `codex`,
-  `antigravity`), `providerInstances.<driver>.enabled` maps to `providers.<driver>.enabled`.
+  `sidebarAutoSettleKeepPullRequests`, `autoResumeLimitedThreads` and `snoozeLimitedThreads`.
+  `providerInstances` (PROV1): each instance is copied under its own id (replacing ours of that
+  id): enabled, display name, accent colour, plain environment variables and the driver `config`
+  (binary path, home path, launch arguments, custom models). Sensitive environment rows and
+  secret-looking config fields (`apiKey`, …) are left out and listed as skipped, per row
+  (`providerInstances.<id>.environment.<NAME>`); T3 keeps their values in its secret store,
+  which is never read. Instances of drivers Kiln cannot run are kept, as T3 keeps them. A
+  default instance keeps Kiln's earlier `providers.<driver>.binaryPath`.
   `defaultModelSelection` goes to the app's preferences (`defaultModel`).
 - **Never imported:** any key that looks like a credential (`secret`, `token`, `credential`,
   `password`, `apiKey`). Auth, secrets and pairing data are never read at all.

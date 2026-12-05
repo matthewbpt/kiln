@@ -172,6 +172,8 @@ pub(crate) struct ProviderRegistry {
     composer: RwLock<HashMap<String, ComposerCatalog>>,
     /// What each instance's account allowance looks like (`ServerProvider.usageLimits`).
     usage: RwLock<HashMap<String, UsageLimits>>,
+    /// Each instance's sign-in, from its last probe (`ServerProvider.auth`).
+    auth: RwLock<HashMap<String, Value>>,
     /// Bumped whenever what `server_providers` reports changes.
     changes: tokio::sync::watch::Sender<u64>,
 }
@@ -212,6 +214,7 @@ impl ProviderRegistry {
             models: RwLock::new(models),
             composer: RwLock::new(HashMap::new()),
             usage: RwLock::new(HashMap::new()),
+            auth: RwLock::new(HashMap::new()),
             changes: tokio::sync::watch::channel(0).0,
         };
         registry.reconfigure();
@@ -364,6 +367,7 @@ impl ProviderRegistry {
                         None => models.remove(&entry.instance_id),
                     };
                     self.composer.write().unwrap().remove(&entry.instance_id);
+                    self.auth.write().unwrap().remove(&entry.instance_id);
                 }
             }
             *entries = next;
@@ -493,6 +497,13 @@ impl ProviderRegistry {
                             &kiln_protocol::time::Timestamp::from(chrono::Utc::now()).to_string(),
                         );
                     }
+                    if let Some(auth) = probe.auth {
+                        let mut known = self.auth.write().unwrap();
+                        if known.get(&spec.instance_id) != Some(&auth) {
+                            known.insert(spec.instance_id.clone(), auth);
+                            changed = true;
+                        }
+                    }
                     let found = (probe.slash_commands, probe.skills);
                     let mut composer = self.composer.write().unwrap();
                     if composer.get(&spec.instance_id) != Some(&found) {
@@ -559,6 +570,13 @@ impl ProviderRegistry {
                         .can_rollback_thread
                 });
                 let installed = entry.spec.is_some();
+                let auth = self
+                    .auth
+                    .read()
+                    .unwrap()
+                    .get(&entry.instance_id)
+                    .cloned()
+                    .unwrap_or_else(|| json!({"status": "unknown"}));
                 let (status, message) = if !entry.enabled {
                     (
                         "disabled",
@@ -580,6 +598,8 @@ impl ProviderRegistry {
                     )
                 } else if let Some(failure) = &entry.failure {
                     ("error", Some(failure.clone()))
+                } else if auth["status"] == "unauthenticated" {
+                    ("error", Some(signed_out_message(&entry.driver, &entry.display_name)))
                 } else {
                     ("ready", None)
                 };
@@ -592,7 +612,7 @@ impl ProviderRegistry {
                     "installed": entry.enabled && installed,
                     "version": entry.version,
                     "status": status,
-                    "auth": {"status": "unknown"},
+                    "auth": auth,
                     "checkedAt": checked_at,
                     "supportedRuntimeModes": ["approval-required", "auto-accept-edits", "auto", "full-access"],
                     "showInteractionModeToggle": true,
@@ -745,6 +765,16 @@ fn same_entries(a: &[Entry], b: &[Entry]) -> bool {
                 && a.version == b.version
                 && a.failure == b.failure
         })
+}
+
+/// What a signed-out instance says (T3's wording for Claude).
+fn signed_out_message(driver: &str, display_name: &str) -> String {
+    match driver {
+        driver_kind::CLAUDE_AGENT => {
+            "Claude Code is not authenticated. Run `claude auth login` and try again.".into()
+        }
+        _ => format!("{display_name} is not signed in."),
+    }
 }
 
 /// `<binary> --version` (T3's health check): the version it prints, or why it did not run.

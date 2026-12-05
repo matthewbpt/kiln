@@ -52,6 +52,8 @@ struct State {
     fail_open: VecDeque<String>,
     /// What the next probes report about the account's allowance.
     usage: Option<kiln_providers::models::UsageProbe>,
+    /// What the next probes report about the sign-in (`ServerProviderAuth`).
+    auth: Option<serde_json::Value>,
     /// Background tasks the sessions say are running (`await_background_tasks`).
     background: Vec<String>,
 }
@@ -117,6 +119,10 @@ impl FakeProvider {
     }
 
     /// The allowance probes will find from now on.
+    pub fn set_auth(&self, auth: serde_json::Value) {
+        self.inner.state.lock().unwrap().auth = Some(auth);
+    }
+
     pub fn set_usage(&self, usage: kiln_providers::models::UsageProbe) {
         self.inner.state.lock().unwrap().usage = Some(usage);
     }
@@ -222,6 +228,10 @@ impl ProviderInstance for FakeInstance {
     }
     async fn probe(&self, _cwd: PathBuf) -> Result<kiln_providers::models::ProviderProbe> {
         use kiln_providers::models::{ProviderSkill, ProviderSlashCommand, SlashCommandInput};
+        let (usage, auth) = {
+            let state = self.provider.inner.state.lock().unwrap();
+            (state.usage.clone(), state.auth.clone())
+        };
         Ok(kiln_providers::models::ProviderProbe {
             models: FakeProvider::models(),
             slash_commands: vec![
@@ -247,7 +257,8 @@ impl ProviderInstance for FakeInstance {
                 user_invocation_only: Some(true),
                 user_invocable: None,
             }],
-            usage: self.provider.inner.state.lock().unwrap().usage.clone(),
+            usage,
+            auth,
         })
     }
 }

@@ -2,6 +2,7 @@
 //! and speaks its control protocol directly (no Agent SDK). See providers.md §2.
 
 pub mod args;
+mod auth;
 pub mod models;
 pub mod replay;
 mod session;
@@ -142,6 +143,7 @@ impl ClaudeAdapter {
                             models: models::reported_models(&response["response"]),
                             slash_commands: skills::reported_slash_commands(&response["response"]),
                             skills: self.skills(&cwd),
+                            auth: Some(auth::from_initialize(&response["response"]["account"])),
                             usage: Self::usage_of(&mut transport).await,
                         }),
                         _ => Err(ProviderError::Protocol(

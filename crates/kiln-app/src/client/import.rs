@@ -268,6 +268,22 @@ async fn run_inner(
             && let Err(error) = write_home_settings(&home, &mapped.merged)
         {
             finished.error = Some(format!("Writing settings.json: {error}"));
+        } else if written
+            .applied
+            .iter()
+            .any(|line| line.key.starts_with(kiln_server::provider_settings::KEY))
+            && let Some(local) = shared
+                .local_environment_id
+                .as_deref()
+                .and_then(|id| shared.registry.get(id))
+        {
+            // The embedded server reads its provider instances again (as Check again does).
+            if let Err(error) = local
+                .call("server.refreshProviders", serde_json::json!({}))
+                .await
+            {
+                tracing::warn!(%error, "refreshing providers after the import failed");
+            }
         }
         finished.server_settings = Some(written);
         finished.default_model = mapped.default_model_selection;

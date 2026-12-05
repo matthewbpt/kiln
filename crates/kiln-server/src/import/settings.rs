@@ -32,8 +32,43 @@ const SHARED_KEYS: &[&str] = &[
     "snoozeLimitedThreads",
 ];
 
-/// The drivers `providers.<driver>.enabled` is read for (`providers.rs`).
-const DRIVERS: &[&str] = &["claudeAgent", "codex", "antigravity"];
+/// One of T3's provider instances, without its credentials: sensitive environment rows
+/// (their values live in T3's secret store, which is never read) and secret config fields.
+/// Each thing left out is listed in `report`.
+fn import_instance(id: &str, instance: &Value, report: &mut SettingsReport) -> Value {
+    let mut instance = instance.clone();
+    if let Some(environment) = instance
+        .get_mut("environment")
+        .and_then(Value::as_array_mut)
+    {
+        environment.retain(|variable| {
+            let secret = variable["sensitive"] == true
+                || variable.get("secret").is_some()
+                || variable["valueRedacted"] == true;
+            if secret {
+                report.skipped(
+                    format!(
+                        "providerInstances.{id}.environment.{}",
+                        variable["name"].as_str().unwrap_or("?")
+                    ),
+                    "never imported (credentials)",
+                );
+            }
+            !secret
+        });
+    }
+    if let Some(config) = instance.get_mut("config").and_then(Value::as_object_mut) {
+        let secret_keys: Vec<String> = config.keys().filter(|k| is_secret(k)).cloned().collect();
+        for key in secret_keys {
+            config.remove(&key);
+            report.skipped(
+                format!("providerInstances.{id}.config.{key}"),
+                "never imported (credentials)",
+            );
+        }
+    }
+    instance
+}
 
 pub struct ServerSettingsImport {
     /// `existing` with the mapped keys set.
@@ -59,35 +94,43 @@ pub fn map_server_settings(source: &Value, existing: &Value) -> ServerSettingsIm
         } else if SHARED_KEYS.contains(&key.as_str()) {
             merged[key.as_str()] = value.clone();
             report.applied(key, "same setting here");
-        } else if key == "providerInstances" {
-            let mut any = false;
-            for driver in DRIVERS {
-                let Some(enabled) = value
-                    .get(*driver)
-                    .and_then(|instance| instance.get("enabled"))
-                    .and_then(Value::as_bool)
-                else {
-                    continue;
-                };
-                if !merged["providers"].is_object() {
-                    merged["providers"] = json!({});
-                }
-                if !merged["providers"][*driver].is_object() {
-                    merged["providers"][*driver] = json!({});
-                }
-                merged["providers"][*driver]["enabled"] = json!(enabled);
-                report.applied(
-                    format!("providerInstances.{driver}.enabled"),
-                    if enabled {
-                        "provider enabled"
-                    } else {
-                        "provider disabled"
-                    },
-                );
-                any = true;
+        } else if key == crate::provider_settings::KEY {
+            let Some(instances) = value.as_object() else {
+                report.skipped(key, "not an object");
+                continue;
+            };
+            if !merged[key.as_str()].is_object() {
+                merged[key.as_str()] = json!({});
             }
-            if !any {
-                report.skipped(key, "no built-in provider's enabled flag in it");
+            for (id, instance) in instances {
+                let path = format!("{key}.{id}");
+                if !crate::provider_settings::is_slug(id)
+                    || crate::provider_settings::check_instance(instance).is_err()
+                {
+                    report.skipped(path, "not a provider instance this server can read");
+                    continue;
+                }
+                let mut imported = import_instance(id, instance, &mut report);
+                // Kiln's earlier `providers.<driver>.binaryPath` stays the default instance's.
+                let driver = imported["driver"].as_str().unwrap_or_default().to_owned();
+                if *id == driver
+                    && imported["config"]["binaryPath"].is_null()
+                    && let Some(binary) = merged["providers"][driver.as_str()]["binaryPath"]
+                        .as_str()
+                        .map(str::to_owned)
+                {
+                    if !imported["config"].is_object() {
+                        imported["config"] = json!({});
+                    }
+                    imported["config"]["binaryPath"] = json!(binary);
+                }
+                let note = if crate::provider_settings::driver_info(&driver).is_some() {
+                    "same provider instance here"
+                } else {
+                    "kept; this server cannot run this provider yet"
+                };
+                merged[key.as_str()][id.as_str()] = imported;
+                report.applied(path, note);
             }
         } else if key == "defaultModelSelection" {
             if value.is_object() {
@@ -139,7 +182,16 @@ mod tests {
             "providerInstances": {
                 "codex": {"driver": "codex", "enabled": false},
                 "claudeAgent": {"driver": "claudeAgent", "enabled": true},
-                "custom": {"driver": "claudeAgent", "enabled": true},
+                "claudeAgent_work": {"driver": "claudeAgent", "displayName": "Work",
+                    "environment": [
+                        {"name": "ANTHROPIC_API_KEY", "value": "", "sensitive": true,
+                         "valueRedacted": true},
+                        {"name": "INLINE_KEY", "value": "sk-inline", "sensitive": true},
+                        {"name": "PLAIN", "value": "1", "sensitive": false}],
+                    "config": {"homePath": "~/.claude-work", "launchArgs": "--chrome"}},
+                "antigravity": {"driver": "antigravity", "enabled": true,
+                    "config": {"authMethod": "gemini-api-key", "apiKey": "sk-gem"}},
+                "bad id": {"driver": "claudeAgent"},
             },
             "defaultModelSelection": {"instanceId": "claudeAgent", "model": "claude-opus-5-5"},
             "worktreesDirectory": "/Users/a/wt",
@@ -149,9 +201,22 @@ mod tests {
         let existing = json!({"providers": {"codex": {"binaryPath": "/bin/codex"}}, "keep": 1});
         let out = map_server_settings(&source, &existing);
         assert_eq!(out.merged["sidebarAutoSettleAfterDays"], 7);
-        assert_eq!(out.merged["providers"]["codex"]["enabled"], false);
-        assert_eq!(out.merged["providers"]["codex"]["binaryPath"], "/bin/codex");
-        assert_eq!(out.merged["providers"]["claudeAgent"]["enabled"], true);
+        let instances = &out.merged["providerInstances"];
+        assert_eq!(instances["codex"]["enabled"], false);
+        // Kiln's earlier binary path is kept for the default instance.
+        assert_eq!(instances["codex"]["config"]["binaryPath"], "/bin/codex");
+        assert_eq!(instances["claudeAgent"]["enabled"], true);
+        let work = &instances["claudeAgent_work"];
+        assert_eq!(work["displayName"], "Work");
+        assert_eq!(work["config"]["homePath"], "~/.claude-work");
+        assert_eq!(
+            work["environment"],
+            json!([{"name": "PLAIN", "value": "1", "sensitive": false}])
+        );
+        assert_eq!(
+            instances["antigravity"]["config"],
+            json!({"authMethod": "gemini-api-key"})
+        );
         assert_eq!(out.merged["keep"], 1);
         assert_eq!(
             out.default_model_selection.unwrap()["model"],
@@ -160,10 +225,20 @@ mod tests {
         let skipped: Vec<&str> = out.report.skipped.iter().map(|l| l.key.as_str()).collect();
         assert_eq!(
             skipped,
-            ["worktreesDirectory", "cloudSpeechCredentials", "someToken"]
+            [
+                "providerInstances.claudeAgent_work.environment.ANTHROPIC_API_KEY",
+                "providerInstances.claudeAgent_work.environment.INLINE_KEY",
+                "providerInstances.antigravity.config.apiKey",
+                "providerInstances.bad id",
+                "worktreesDirectory",
+                "cloudSpeechCredentials",
+                "someToken"
+            ]
         );
         // Credentials are not copied under any key.
-        assert!(!out.merged.to_string().contains("sk-secret"));
+        for secret in ["sk-secret", "sk-inline", "sk-gem"] {
+            assert!(!out.merged.to_string().contains(secret), "{secret}");
+        }
     }
 
     /// ORC6: a user who had T3 resume (or snooze) limited threads keeps that here.

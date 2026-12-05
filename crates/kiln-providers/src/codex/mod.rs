@@ -290,6 +290,7 @@ impl ProviderInstance for CodexInstance {
             slash_commands: Vec::new(),
             skills,
             usage,
+            auth: None,
         })
     }
 }
