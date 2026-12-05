@@ -22,7 +22,8 @@ use crate::model::{
     PullRequestState, Question, QuestionOption, QuestionState, RefList, RequestId, RevertPoint,
     RuntimeMode, SecretAnswer, SecretCard, SecretCardField, SecretCardStatus, SessionStatus,
     SubagentStatus, TaskCard, ThreadActivity, ThreadCheckpoints, ThreadId, ThreadPullRequests,
-    ThreadShell, ToolCallKind, ToolStatus, TranscriptItem, TurnChanges, TurnRef, WorkspacePlan,
+    ThreadShell, ToolCallKind, ToolStatus, TranscriptItem, TurnChanges, TurnRef, UsageLimitHit,
+    WorkspacePlan,
 };
 use crate::model::{
     DelegatedFrom, Lineage, QueuedMessage, RemoteTask, SendMode, Task, TaskStatus, ThreadQueue,
@@ -1113,6 +1114,17 @@ fn transcript_item(
             item.id.as_str(),
             ItemKind::Error {
                 message: e.failure.message.clone(),
+                usage_limit: (e.failure.class == wire::ProviderFailureClass::UsageLimit).then(
+                    || UsageLimitHit {
+                        reset_at: e
+                            .failure
+                            .reset_at
+                            .clone()
+                            .flatten()
+                            .and_then(|at| at.parse::<kiln_protocol::time::Timestamp>().ok())
+                            .map(|at| at.as_datetime()),
+                    },
+                ),
             },
         ),
         B::SystemNotice(n) => {
@@ -1124,6 +1136,7 @@ fn transcript_item(
                 item.id.as_str(),
                 ItemKind::Error {
                     message: n.message.clone(),
+                    usage_limit: None,
                 },
             )
         }

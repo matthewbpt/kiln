@@ -9,6 +9,7 @@ name = "kiln"
 path = "src/main.rs"
 
 [dependencies]
+iana-time-zone.workspace = true
 image = { version = "0.25", default-features = false, features = ["png"] }
 kiln-protocol = { path = "../kiln-protocol" }
 kiln-search = { path = "../kiln-search" }

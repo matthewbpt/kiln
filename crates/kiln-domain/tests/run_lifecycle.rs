@@ -318,14 +318,18 @@ fn queue_runs_one_at_a_time_in_order() {
 /// its class. (BG1: the adapters published a second copy, so a usage limit showed twice.)
 #[test]
 fn a_failed_turn_leaves_one_failure_item_titled_as_t3_titles_it() {
-    for (class, title) in [("usage_limit", "Usage limit reached"), ("provider_error", "Provider error")] {
+    for (class, title) in [
+        ("usage_limit", "Usage limit reached"),
+        ("provider_error", "Provider error"),
+    ] {
         let mut h = running_thread();
         let failure = serde_json::from_value(json!({
             "class": class, "message": "Claude API rate limit reached. Try again later.",
             "code": "api_error_429", "retryable": true
         }))
         .unwrap();
-        h.ingest(turn_ended(1, TurnOutcome::Failed(failure))).unwrap();
+        h.ingest(turn_ended(1, TurnOutcome::Failed(failure)))
+            .unwrap();
         let errors: Vec<_> = h
             .turn_items()
             .into_iter()

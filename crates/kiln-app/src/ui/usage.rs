@@ -18,7 +18,7 @@ use crate::model::usage::{
 };
 use crate::theme::{ActiveTokens as _, Tokens};
 
-fn local_offset(now: DateTime<Utc>) -> chrono::FixedOffset {
+pub(super) fn local_offset(now: DateTime<Utc>) -> chrono::FixedOffset {
     now.with_timezone(&Local).offset().fix()
 }
 

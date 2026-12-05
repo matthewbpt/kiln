@@ -4636,6 +4636,49 @@ mod composer_f2 {
         });
     }
 
+    /// BG1: a usage limit shows once in the conversation, as T3's warning row saying when to
+    /// retry, with the `Usage limit reached` banner above the composer; no red error copy.
+    #[gpui_kit::test]
+    fn a_usage_limit_shows_one_warning_row_and_one_banner(cx: &mut TestAppContext) {
+        use kiln_app::model::{ItemKind, TranscriptItem, TurnRef, UsageLimitHit};
+        let (window, workspace, _commands, tx) = open_composer(cx);
+        let thread = ThreadId::new("t-relay");
+        let mut shell = cx.read(|cx| workspace.read(cx).state().thread(&thread).cloned().unwrap());
+        let reset = Utc::now() + chrono::Duration::hours(2);
+        shell.activity.usage_limited = true;
+        shell.activity.run_active = false;
+        shell.activity.usage_limit_reset_at = Some(reset);
+        tx.try_send(Update::ThreadUpserted(shell)).unwrap();
+        tx.try_send(Update::ItemUpserted {
+            thread_id: thread.clone(),
+            item: TranscriptItem {
+                turn: TurnRef {
+                    run_id: Some("run-limit".into()),
+                    updated_at: None,
+                },
+                id: ItemId::new("limit-1"),
+                created_at: Utc::now(),
+                kind: ItemKind::Error {
+                    message: "Claude API rate limit reached. Try again later.".into(),
+                    usage_limit: Some(UsageLimitHit {
+                        reset_at: Some(reset),
+                    }),
+                },
+            },
+        })
+        .unwrap();
+        cx.run_until_parked();
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find_all("usage-limit-banner").len(), 1);
+            assert_eq!(window.find_all("usage-limit-row-limit-1").len(), 1);
+            assert!(
+                window.try_find("error-row-limit-1").is_none(),
+                "no red copy of the limit"
+            );
+        });
+    }
+
     fn queued(run: &str, text: &str) -> QueuedMessage {
         QueuedMessage {
             run_id: run.into(),

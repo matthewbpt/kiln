@@ -4442,6 +4442,7 @@ dependencies = [
  "chrono",
  "gpui-kit",
  "gpui-pre-platform",
+ "iana-time-zone",
  "if-addrs",
  "image",
  "jsonschema",

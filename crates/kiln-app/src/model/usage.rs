@@ -157,21 +157,37 @@ pub fn resume_detail(
     now: DateTime<Utc>,
     offset: chrono::FixedOffset,
 ) -> Option<String> {
-    if resumes_at <= now {
-        return None;
-    }
-    let (at, today) = (
-        resumes_at.with_timezone(&offset),
-        now.with_timezone(&offset),
-    );
+    (resumes_at > now).then(|| format!("Resumes {}", upcoming_time(resumes_at, now, offset)))
+}
+
+/// T3's `formatUpcomingTimestamp`: `12:50 PM`, `tomorrow at 8:05 AM`, `12/9 6:20 AM`, or with the
+/// year once it differs. An earlier day shows its date.
+fn upcoming_time(at: DateTime<Utc>, now: DateTime<Utc>, offset: chrono::FixedOffset) -> String {
+    let (at, today) = (at.with_timezone(&offset), now.with_timezone(&offset));
     let time = at.format("%-I:%M %p");
-    let days = (at.date_naive() - today.date_naive()).num_days();
-    Some(match days {
-        0 => format!("Resumes {time}"),
-        1 => format!("Resumes tomorrow at {time}"),
-        _ if at.year() == today.year() => format!("Resumes {} {time}", at.format("%-m/%-d")),
-        _ => format!("Resumes {} {time}", at.format("%-m/%-d/%Y")),
-    })
+    match (at.date_naive() - today.date_naive()).num_days() {
+        0 => time.to_string(),
+        1 => format!("tomorrow at {time}"),
+        _ if at.year() == today.year() => format!("{} {time}", at.format("%-m/%-d")),
+        _ => format!("{} {time}", at.format("%-m/%-d/%Y")),
+    }
+}
+
+/// A usage-limit failure row in the conversation (`TimelineWorkEntryRow`): the reset in the
+/// viewer's time, with the zone named so it is unambiguous.
+pub fn usage_limit_row_label(
+    reset_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    offset: chrono::FixedOffset,
+    zone: &str,
+) -> String {
+    match reset_at {
+        Some(at) => format!(
+            "Usage limit reached. Retry after {} ({zone}).",
+            upcoming_time(at, now, offset)
+        ),
+        None => "Usage limit reached.".to_owned(),
+    }
 }
 
 /// `formatDuration`: `2d 3h`, `4h 5m` or `7m`.
@@ -383,6 +399,30 @@ mod tests {
             limit_reached_detail(None, now, utc),
             "Reset time unavailable; retry manually"
         );
+    }
+
+    /// T3's usage-limit failure row (`TimelineWorkEntryRow`): the reset in the viewer's zone,
+    /// named, and no provider message under it.
+    #[test]
+    fn a_usage_limit_failure_row_says_when_to_retry() {
+        let plus_one = chrono::FixedOffset::east_opt(3600).unwrap();
+        let now = at("2026-12-02T10:00:00Z");
+        let row = |reset: Option<&str>| {
+            usage_limit_row_label(reset.map(at), now, plus_one, "Europe/Berlin")
+        };
+        assert_eq!(
+            row(Some("2026-12-02T12:20:00Z")),
+            "Usage limit reached. Retry after 1:20 PM (Europe/Berlin)."
+        );
+        assert_eq!(
+            row(Some("2026-12-03T05:20:00Z")),
+            "Usage limit reached. Retry after tomorrow at 6:20 AM (Europe/Berlin)."
+        );
+        assert_eq!(
+            row(Some("2026-12-09T05:20:00Z")),
+            "Usage limit reached. Retry after 12/9 6:20 AM (Europe/Berlin)."
+        );
+        assert_eq!(row(None), "Usage limit reached.");
     }
 
     #[test]

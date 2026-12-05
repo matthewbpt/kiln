@@ -772,6 +772,7 @@ impl Backend for DemoBackend {
                         created_at: Utc::now(),
                         kind: ItemKind::Error {
                             message: "Turn interrupted by user.".into(),
+                            usage_limit: None,
                         },
                     },
                 });
@@ -2048,6 +2049,7 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
             ItemKind::Error {
                 message: "Provider exited with status 1: authentication expired. Run `codex login` and retry."
                     .into(),
+                usage_limit: None,
             },
         ),
     ];

@@ -333,6 +333,33 @@ fn a_compaction_is_a_notice_with_t3s_label() {
     );
 }
 
+/// A usage-limit failure carries its reset, so the row can say when to retry (T3's
+/// `TimelineWorkEntryRow`); any other failure is a plain error.
+#[test]
+fn a_usage_limit_failure_is_a_usage_limit_row_with_its_reset() {
+    let error = |class: &str| match &transcript(&projection_with_row(json!({
+        "type": "error", "status": "failed", "title": "Usage limit reached",
+        "failure": {"class": class, "message": "Claude API rate limit reached. Try again later.",
+            "code": "api_error_429", "retryable": true, "resetAt": "2026-11-29T05:20:00.000Z"}
+    })))[..]
+    {
+        [
+            TranscriptItem {
+                kind: ItemKind::Error { usage_limit, .. },
+                ..
+            },
+        ] => *usage_limit,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        error("usage_limit"),
+        Some(UsageLimitHit {
+            reset_at: Some("2026-11-29T05:20:00Z".parse().unwrap())
+        })
+    );
+    assert_eq!(error("provider_error"), None);
+}
+
 #[test]
 fn a_notification_is_a_notice_with_its_summary() {
     let items = transcript(&projection_with_row(json!({

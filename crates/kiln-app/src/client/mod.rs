@@ -474,6 +474,7 @@ impl Shared {
                 created_at: Utc::now(),
                 kind: ItemKind::Error {
                     message: format!("{what}: {error}"),
+                    usage_limit: None,
                 },
             },
         });

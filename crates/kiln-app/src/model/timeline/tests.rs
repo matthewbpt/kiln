@@ -264,6 +264,7 @@ fn a_failed_turn_stays_open_with_every_step_on_its_own() {
             3,
             ItemKind::Error {
                 message: "boom".into(),
+                usage_limit: None,
             },
         ),
     ];
