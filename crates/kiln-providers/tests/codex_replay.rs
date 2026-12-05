@@ -355,6 +355,79 @@ async fn full_access_accepts_mcp_elicitations_without_asking() {
 }
 
 #[tokio::test]
+async fn mcp_elicitation_prompts_and_returns_the_selected_decision() {
+    for (decision, expected) in [
+        (
+            ApprovalDecision::Accept,
+            json!({"action": "accept", "content": {"approval": "once"}}),
+        ),
+        (ApprovalDecision::Decline, json!({"action": "decline"})),
+        (
+            ApprovalDecision::AcceptAlways,
+            json!({"action": "accept", "_meta": {"persist": "always"}, "content": {"approval": "always"}}),
+        ),
+    ] {
+        let replay = elicitation_replay(|_| {}, expected);
+        let (session, mut events) = codex::open(&replay, RuntimeMode::ApprovalRequired).await;
+        session
+            .start_turn(turn("turn-1", "msg-1", &replay.prompts()[0]))
+            .await
+            .unwrap();
+        let before = collect_until(&mut events, |event| {
+            matches!(event, ProviderEvent::TurnItemUpdated { turn_item } if turn_item.id == "turn-1:mcp-elicitation:browser:0:request")
+                || matches!(event, ProviderEvent::TurnTerminal(_))
+        })
+        .await;
+        let item = last_item(&before, "turn-1:mcp-elicitation:browser:0:request");
+        assert_eq!(item["type"], "approval_request");
+        assert_eq!(item["status"], "waiting");
+        assert_eq!(item["requestKind"], "mcp-elicitation");
+        assert_eq!(item["nativeItemRef"], "mcp-elicitation:browser");
+        assert_eq!(item["prompt"], "Allow ChatGPT to use Google Chrome?");
+        assert_eq!(item["appName"], "Google Chrome");
+        assert_eq!(
+            item["options"],
+            json!([
+                {"decision": "cancel", "label": "Cancel"},
+                {"decision": "decline", "label": "Decline"},
+                {"decision": "acceptAlways", "label": "Always allow"},
+                {"decision": "accept", "label": "Approve"}
+            ])
+        );
+        let request = before
+            .iter()
+            .map(json_of)
+            .find(|event| event["type"] == "runtime_request.updated")
+            .unwrap();
+        assert_eq!(
+            request["runtimeRequest"],
+            json!({
+                "id": item["requestId"],
+                "providerTurnId": "turn-1",
+                "nativeRequestRef": "mcp-elicitation:browser",
+                "kind": "mcp-elicitation",
+                "status": "pending"
+            })
+        );
+        session
+            .respond_to_runtime_request(RuntimeRequestResponse {
+                request_id: item["requestId"].as_str().unwrap().into(),
+                decision: Some(decision),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let after = collect_turn(&mut events).await;
+        assert_eq!(
+            last_item(&after, "turn-1:mcp-elicitation:browser:0:request")["status"],
+            "completed"
+        );
+        replay.script.finished().await.unwrap();
+        session.close().await;
+    }
+}
+
+#[tokio::test]
 async fn file_changes_carry_the_diff_and_operations() {
     let replay = codex::replay("tool_call_restricted_granular");
     let (session, mut events) = codex::open(&replay, RuntimeMode::FullAccess).await;

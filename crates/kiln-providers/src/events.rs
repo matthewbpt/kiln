@@ -250,6 +250,10 @@ pub enum TurnItemKind {
         /// Why the provider is asking, in its own words.
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        app_name: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        options: Option<Vec<ApprovalOption>>,
     },
     UserInputRequest {
         request_id: String,
@@ -316,6 +320,13 @@ pub enum RequestKind {
     Permission,
     #[serde(rename = "user_input")]
     UserInput,
+}
+
+/// A decision offered by a provider's approval prompt.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ApprovalOption {
+    pub decision: ApprovalDecision,
+    pub label: String,
 }
 
 /// `OrchestrationV2UserInputQuestion`.

@@ -446,7 +446,8 @@ impl Actor {
         if matches!(
             response.decision,
             Some(ApprovalDecision::AcceptForSession | ApprovalDecision::AcceptAlways)
-        ) && !self.allowance.contains(&kind)
+        ) && kind != RequestKind::McpElicitation
+            && !self.allowance.contains(&kind)
         {
             self.allowance.push(kind);
         }
@@ -487,12 +488,19 @@ impl Actor {
         let action = match self.turn.as_mut() {
             Some(turn)
                 if method == elicitation::METHOD
-                    && full_access
                     && params["turnId"].as_str() == Some(turn.native_turn_id.as_str()) =>
             {
-                RequestAction::Reply(
-                    elicitation::accept(params).unwrap_or_else(|| json!({"action": "cancel"})),
-                )
+                match elicitation::Elicitation::parse(params) {
+                    Some(elicitation) => {
+                        let acceptance = elicitation.response(ApprovalDecision::Accept);
+                        if full_access || acceptance["action"] != "accept" {
+                            RequestAction::Reply(acceptance)
+                        } else {
+                            turn.open_elicitation(&id, params, elicitation, &mut out)
+                        }
+                    }
+                    None => RequestAction::Reply(elicitation::cancel()),
+                }
             }
             Some(turn) if params["turnId"].as_str() == Some(turn.native_turn_id.as_str()) => {
                 let mut policy = RequestPolicy {

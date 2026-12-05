@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 use serde_json::{Map, Value, json};
 
+use super::elicitation::Elicitation;
 use crate::error::{ProviderError, Result};
 use crate::events::{
     ApprovalDecision, FailureClass, FileChangeEntry, InputIntent, ItemStatus, PlanStep,
@@ -36,11 +37,11 @@ pub(crate) enum RequestAction {
     Unsupported,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum Responder {
     Command,
     FileChange,
     Permissions,
+    Elicitation(Elicitation),
     UserInput,
 }
 
@@ -723,6 +724,26 @@ impl ActiveTurn {
         }
     }
 
+    pub(super) fn open_elicitation(
+        &mut self,
+        rpc_id: &Value,
+        params: &Value,
+        elicitation: Elicitation,
+        out: &mut Events,
+    ) -> RequestAction {
+        let server_name = params["serverName"].as_str().unwrap_or_default();
+        let native_ref = format!("mcp-elicitation:{server_name}");
+        self.open_approval(
+            rpc_id,
+            params,
+            Responder::Elicitation(elicitation),
+            RequestKind::McpElicitation,
+            &native_ref,
+            params["message"].as_str().map(String::from),
+            out,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn open_approval(
         &mut self,
@@ -734,7 +755,20 @@ impl ActiveTurn {
         prompt: Option<String>,
         out: &mut Events,
     ) -> RequestAction {
-        let unique_ref = self.unique_request_id(native_ref, rpc_id);
+        let (unique_ref, native_item, app_name, options) = match &responder {
+            Responder::Elicitation(elicitation) => {
+                let (app_name, options) = elicitation.describe(params);
+                // Codex reuses the native form reference for every call to this server.
+                let id = format!("{}:{native_ref}:{rpc_id}", self.turn_id);
+                (id, Some(native_ref), Some(app_name), Some(options))
+            }
+            _ => (
+                self.unique_request_id(native_ref, rpc_id),
+                params["itemId"].as_str(),
+                None,
+                None,
+            ),
+        };
         let item_id = if unique_ref == native_ref {
             format!(
                 "{}:request",
@@ -743,18 +777,22 @@ impl ActiveTurn {
         } else {
             format!("{unique_ref}:request")
         };
-        let native_ref = unique_ref.as_str();
+        let request_id = unique_ref.as_str();
         let entry = PendingCodexRequest {
             rpc_id: rpc_id.clone(),
             responder,
             kind,
             item_id: item_id.clone(),
-            native_ref: native_ref.to_string(),
+            native_ref: if kind == RequestKind::McpElicitation {
+                native_ref.to_owned()
+            } else {
+                unique_ref.clone()
+            },
             permissions: params["permissions"].clone(),
             native_question_ids: Vec::new(),
         };
         out.push(self.request_event(
-            native_ref,
+            request_id,
             &entry,
             RuntimeRequestStatus::Pending,
             None,
@@ -762,17 +800,19 @@ impl ActiveTurn {
         ));
         let item = self.item(
             item_id,
-            params["itemId"].as_str(),
+            native_item,
             ItemStatus::Waiting,
             TurnItemKind::ApprovalRequest {
-                request_id: native_ref.to_string(),
+                request_id: request_id.to_owned(),
                 request_kind: kind,
                 prompt,
                 reason: params["reason"].as_str().map(String::from),
+                app_name,
+                options,
             },
         );
         self.publish(item, out);
-        self.pending.insert(native_ref.to_string(), entry);
+        self.pending.insert(unique_ref, entry);
         RequestAction::Wait
     }
 
@@ -912,7 +952,7 @@ impl ActiveTurn {
             .take(&response.request_id)
             .ok_or_else(|| ProviderError::UnknownRuntimeRequest(response.request_id.clone()))?;
         let decision = response.decision.unwrap_or(ApprovalDecision::Decline);
-        let result = match entry.responder {
+        let result = match &entry.responder {
             Responder::Command | Responder::FileChange => {
                 json!({"decision": decision_name(decision)})
             }
@@ -932,6 +972,7 @@ impl ActiveTurn {
                     json!({"permissions": {}, "scope": "turn"})
                 }
             }
+            Responder::Elicitation(elicitation) => elicitation.response(decision),
             Responder::UserInput => {
                 let mut answers = Map::new();
                 for (id, value) in response.answers.iter().flatten() {
