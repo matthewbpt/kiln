@@ -239,7 +239,7 @@ impl Actor {
                     None => {
                         routed.close();
                         self.server.unregister(&self.native_thread_id);
-                        while let Ok(message) = routed.try_recv() {
+                        while let Some(message) = routed.recv().await {
                             if let Routed::Request { id, method, .. } = message
                                 && method == elicitation::METHOD
                             {

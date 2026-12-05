@@ -1401,16 +1401,19 @@ fn transcript_item(
                     wire::ProviderRequestKind::McpElicitation => "MCP request".to_owned(),
                     wire::ProviderRequestKind::Permission => "Permission request".to_owned(),
                 });
+            let is_mcp = a.request_kind == wire::ProviderRequestKind::McpElicitation;
             (
                 item.id.as_str(),
                 ItemKind::Approval {
                     request_id: RequestId::new(a.request_id.as_str()),
                     summary,
                     detail: a.reason.clone().unwrap_or_default(),
-                    app_name: a.app_name.clone(),
+                    app_name: a.app_name.as_ref().filter(|_| is_mcp).cloned(),
                     options: a
                         .options
-                        .iter()
+                        .as_deref()
+                        .filter(|_| is_mcp)
+                        .into_iter()
                         .flatten()
                         .map(|option| ApprovalOption {
                             decision: match option.decision {
