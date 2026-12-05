@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
+use super::elicitation;
 use super::policy::{ThreadParams, thread_params, turn_policy, turn_start_params};
 use super::server::{AppServer, Routed};
 use super::turn::{ActiveTurn, Events, RequestAction, RequestPolicy};
@@ -236,6 +237,16 @@ impl Actor {
                     Some(command) => self.on_command(command).await,
                     // The session handle was closed.
                     None => {
+                        routed.close();
+                        self.server.unregister(&self.native_thread_id);
+                        while let Some(message) = routed.recv().await {
+                            if let Routed::Request { id, method, .. } = message
+                                && method == elicitation::METHOD
+                            {
+                                tracing::warn!("cancelled an MCP elicitation while closing a Codex session");
+                                let _ = self.server.peer.respond(id, elicitation::cancel()).await;
+                            }
+                        }
                         self.on_closed().await;
                         return;
                     }
@@ -269,7 +280,6 @@ impl Actor {
             out.push(ProviderEvent::TurnTerminal(terminal));
             self.emit(out);
         }
-        self.server.unregister(&self.native_thread_id);
         self.session_status(SessionStatus::Stopped, None);
     }
 
@@ -359,11 +369,14 @@ impl Actor {
             .ok_or_else(|| ProviderError::Protocol("turn/start returned no turn id".into()))?;
         // Sent with the first turn only; Codex keeps it for the thread.
         self.instructions = None;
+        self.server
+            .set_active_turn(&self.native_thread_id, Some(native_turn_id));
         let mut out = Vec::new();
         self.turn = Some(ActiveTurn::start(
             &input.provider_turn_id,
             native_turn_id,
             &self.native_thread_id,
+            self.runtime_policy.runtime_mode,
             Some(self.model_selection.model.clone()).filter(|m| !m.is_empty()),
             &input.message,
             &mut out,
@@ -445,7 +458,8 @@ impl Actor {
         if matches!(
             response.decision,
             Some(ApprovalDecision::AcceptForSession | ApprovalDecision::AcceptAlways)
-        ) && !self.allowance.contains(&kind)
+        ) && kind != RequestKind::McpElicitation
+            && !self.allowance.contains(&kind)
         {
             self.allowance.push(kind);
         }
@@ -466,6 +480,7 @@ impl Actor {
                     .and_then(|turn| turn.on_notification(&method, &params, &mut out));
                 if let Some(terminal) = terminal {
                     self.turn = None;
+                    self.server.set_active_turn(&self.native_thread_id, None);
                     out.push(ProviderEvent::TurnTerminal(terminal));
                 }
                 self.emit(out);
@@ -482,6 +497,15 @@ impl Actor {
 
     async fn on_request(&mut self, id: Value, method: &str, params: &Value) {
         let mut out = Vec::new();
+        if method == elicitation::METHOD {
+            let result = self.on_elicitation(&id, params, &mut out);
+            self.emit(out);
+            if let Some(result) = result {
+                let _ = self.server.peer.respond(id, result).await;
+            }
+            return;
+        }
+
         let full_access = self.runtime_policy.runtime_mode == RuntimeMode::FullAccess;
         let action = match self.turn.as_mut() {
             Some(turn) if params["turnId"].as_str() == Some(turn.native_turn_id.as_str()) => {
@@ -490,9 +514,6 @@ impl Actor {
                     allowance: &mut self.allowance,
                 };
                 turn.on_request(&id, method, params, &mut policy, &mut out)
-            }
-            _ if method == "mcpServer/elicitation/request" => {
-                RequestAction::Reply(json!({"action": "decline"}))
             }
             _ => RequestAction::Unsupported,
         };
@@ -507,6 +528,36 @@ impl Actor {
                     .await
             }
         };
+    }
+
+    /// An elicitation either returns an MCP result or opens a request for the person.
+    fn on_elicitation(&mut self, id: &Value, params: &Value, out: &mut Events) -> Option<Value> {
+        let server_name = &params["serverName"];
+        let acceptance = elicitation::Elicitation::parse(params).and_then(|elicitation| {
+            let result = elicitation.response(ApprovalDecision::Accept);
+            (result["action"] == "accept").then_some((elicitation, result))
+        });
+        let Some((elicitation, result)) = acceptance else {
+            tracing::warn!(%server_name, mode = %params["mode"], "cancelled an unsupported MCP elicitation");
+            return Some(elicitation::cancel());
+        };
+        let Some(turn) = self.turn.as_mut().filter(|turn| {
+            if params["turnId"].is_null() {
+                params["threadId"].as_str() == Some(&self.native_thread_id)
+            } else {
+                params["turnId"].as_str() == Some(&turn.native_turn_id)
+            }
+        }) else {
+            tracing::warn!(%server_name, "cancelled an MCP elicitation without an active Codex turn");
+            return Some(elicitation::cancel());
+        };
+
+        // Kiln has no registry of MCP tool calls waiting on a person's approval.
+        if turn.runtime_mode == RuntimeMode::FullAccess {
+            return Some(result);
+        }
+        turn.open_elicitation(id, params, elicitation, out);
+        None
     }
 
     fn on_exit(&mut self) {
@@ -555,4 +606,56 @@ async fn codex_input(message: &TurnMessage) -> Result<Value> {
         ));
     }
     Ok(Value::Array(items))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codex::{CodexAdapter, replay::CodexReplay};
+
+    #[tokio::test]
+    async fn an_elicitation_without_an_active_turn_gets_a_result_envelope() {
+        let fixture =
+            include_str!("../../tests/fixtures/codex/tool_call_restricted_granular.ndjson");
+        let mut lines: Vec<_> = fixture.lines().take(4).collect();
+        lines.push(
+            r#"{"type":"expect_outbound","frame":{"id":"mcp-1","result":{"action":"cancel"}}}"#,
+        );
+        let cwd = std::env::temp_dir();
+        let replay = CodexReplay::parse(&lines.join("\n"), cwd.to_str().unwrap()).unwrap();
+        let adapter = CodexAdapter::new(Default::default(), Arc::new(replay.script.clone()));
+        let server = adapter.server(&cwd).await.unwrap();
+        let mut actor = Actor {
+            server,
+            native_thread_id: "native-thread".into(),
+            cwd: cwd.display().to_string(),
+            model_selection: ModelSelection::new(replay.model()),
+            runtime_policy: RuntimePolicy {
+                runtime_mode: RuntimeMode::FullAccess,
+                interaction_mode: crate::provider::InteractionMode::Default,
+            },
+            additional_directories: Vec::new(),
+            instructions: None,
+            title: None,
+            events: mpsc::unbounded_channel().0,
+            turn: None,
+            allowance: Vec::new(),
+        };
+        actor
+            .on_request(
+                json!("mcp-1"),
+                "mcpServer/elicitation/request",
+                &json!({
+                    "threadId": "native-thread", "turnId": null, "serverName": "t3-code",
+                    "mode": "form", "message": "Approve the read?",
+                    "requestedSchema": {"type": "object", "properties": {}}
+                }),
+            )
+            .await;
+        replay.script.finished().await.unwrap();
+        assert_eq!(
+            replay.script.outbound_frames().last().unwrap(),
+            &json!({"id": "mcp-1", "result": {"action": "cancel"}}),
+        );
+    }
 }

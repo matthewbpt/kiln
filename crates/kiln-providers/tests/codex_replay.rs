@@ -4,7 +4,9 @@
 
 mod support;
 
-use kiln_providers::events::{ApprovalDecision, ProviderEvent, TurnStatus};
+use kiln_providers::events::{
+    ApprovalDecision, ProviderEvent, RequestKind, TurnItemKind, TurnStatus,
+};
 use kiln_providers::provider::{
     InteractionMode, NativeThread, ProviderAdapter, RuntimeMode, RuntimeRequestResponse,
     SteerInput, TurnMessage,
@@ -286,6 +288,389 @@ async fn full_access_approves_commands_without_asking() {
             .any(|l| l.starts_with("request "))
     );
     session.close().await;
+}
+
+fn elicitation_replay(
+    edit: impl FnOnce(&mut Value),
+    expected: Value,
+) -> kiln_providers::codex::replay::CodexReplay {
+    elicitation_transcript(edit, |entries, _| {
+        entries.push(
+            json!({"type": "expect_outbound", "frame": {"id": 0, "result": expected}}).to_string(),
+        );
+    })
+}
+
+// The granular recording exercises the real startup and turn frames, but uses no MCP
+// tools. Insert the Chrome approval from CodexAdapterV2.test.ts before turn completion.
+fn elicitation_transcript(
+    edit: impl FnOnce(&mut Value),
+    after_request: impl FnOnce(&mut Vec<String>, &mut Value),
+) -> kiln_providers::codex::replay::CodexReplay {
+    let source = include_str!("fixtures/codex/tool_call_restricted_granular.ndjson");
+    let (startup, rest) = source.split_once("\n").unwrap();
+    let mut entries = vec![startup.to_owned()];
+    let mut lines = rest.lines();
+    for line in lines.by_ref() {
+        entries.push(line.to_owned());
+        if line.contains(r#""label":"turn/started""#) {
+            break;
+        }
+    }
+    let completed = lines
+        .find(|line| line.contains(r#""label":"turn/completed""#))
+        .unwrap();
+    let mut completion: Value = serde_json::from_str(completed).unwrap();
+    let mut params = json!({
+        "threadId": completion["frame"]["params"]["threadId"],
+        "turnId": completion["frame"]["params"]["turn"]["id"],
+        "serverName": "browser",
+        "mode": "form",
+        "message": "Allow ChatGPT to use Google Chrome?",
+        "requestedSchema": {
+            "type": "object",
+            "properties": {"approval": {"type": "string", "enum": ["once", "always"]}},
+            "required": ["approval"]
+        }
+    });
+    edit(&mut params);
+    entries.push(
+        json!({"type": "emit_inbound", "frame": {
+            "id": 0, "method": "mcpServer/elicitation/request", "params": params
+        }})
+        .to_string(),
+    );
+    after_request(&mut entries, &mut completion);
+    entries.push(completion.to_string());
+    entries.push(lines.next().unwrap().to_owned());
+    kiln_providers::codex::replay::CodexReplay::parse(&entries.join("\n"), WORKSPACE).unwrap()
+}
+
+#[tokio::test]
+async fn full_access_accepts_mcp_elicitations_without_asking() {
+    let replay = elicitation_replay(
+        |_| {},
+        json!({"action": "accept", "content": {"approval": "once"}}),
+    );
+    let (session, mut events) = codex::open(&replay, RuntimeMode::FullAccess).await;
+    session
+        .start_turn(turn("turn-1", "msg-1", &replay.prompts()[0]))
+        .await
+        .unwrap();
+    let seen = collect_turn(&mut events).await;
+    replay.script.finished().await.unwrap();
+    assert!(
+        !seen
+            .iter()
+            .any(|e| matches!(e, ProviderEvent::RuntimeRequestUpdated { .. }))
+    );
+    session.close().await;
+}
+
+#[tokio::test]
+async fn mcp_elicitation_prompts_and_returns_the_selected_decision() {
+    for (decision, expected) in [
+        (
+            ApprovalDecision::Accept,
+            json!({"action": "accept", "content": {"approval": "once"}}),
+        ),
+        (ApprovalDecision::Decline, json!({"action": "decline"})),
+        (
+            ApprovalDecision::AcceptAlways,
+            json!({"action": "accept", "_meta": {"persist": "always"}, "content": {"approval": "always"}}),
+        ),
+    ] {
+        let replay = elicitation_replay(|_| {}, expected);
+        let (session, mut events) = codex::open(&replay, RuntimeMode::ApprovalRequired).await;
+        session
+            .start_turn(turn("turn-1", "msg-1", &replay.prompts()[0]))
+            .await
+            .unwrap();
+        let before = collect_until(&mut events, |event| {
+            matches!(
+                event,
+                ProviderEvent::TurnItemUpdated { turn_item }
+                    if matches!(turn_item.kind, TurnItemKind::ApprovalRequest {
+                        request_kind: RequestKind::McpElicitation, ..
+                    })
+            ) || matches!(event, ProviderEvent::TurnTerminal(_))
+        })
+        .await;
+        let item = &json_of(before.last().unwrap())["turnItem"];
+        let item_id = item["id"].as_str().expect("an approval item");
+        assert_eq!(item["type"], "approval_request");
+        assert_eq!(item["status"], "waiting");
+        assert_eq!(item["requestKind"], "mcp-elicitation");
+        assert_eq!(item["nativeItemRef"], "mcp-elicitation:browser");
+        assert_eq!(item["prompt"], "Allow ChatGPT to use Google Chrome?");
+        assert_eq!(item["appName"], "Google Chrome");
+        assert_eq!(
+            item["options"],
+            json!([
+                {"decision": "cancel", "label": "Cancel"},
+                {"decision": "decline", "label": "Decline"},
+                {"decision": "acceptAlways", "label": "Always allow"},
+                {"decision": "accept", "label": "Approve"}
+            ])
+        );
+        let request = before
+            .iter()
+            .map(json_of)
+            .find(|event| event["type"] == "runtime_request.updated")
+            .unwrap();
+        assert_eq!(
+            request["runtimeRequest"],
+            json!({
+                "id": item["requestId"],
+                "providerTurnId": "turn-1",
+                "nativeRequestRef": "mcp-elicitation:browser",
+                "kind": "mcp-elicitation",
+                "status": "pending"
+            })
+        );
+        session
+            .respond_to_runtime_request(RuntimeRequestResponse {
+                request_id: item["requestId"].as_str().unwrap().into(),
+                decision: Some(decision),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let after = collect_turn(&mut events).await;
+        assert_eq!(last_item(&after, item_id)["status"], "completed");
+        replay.script.finished().await.unwrap();
+        session.close().await;
+    }
+}
+
+#[tokio::test]
+async fn mcp_elicitations_without_a_matching_turn_or_supported_form_cancel() {
+    for edit in [
+        (|params: &mut Value| params["turnId"] = json!("different-turn")) as fn(&mut Value),
+        |params| {
+            params["threadId"] = json!("unregistered-thread");
+            params["turnId"] = json!("different-turn");
+        },
+        |params| {
+            params.as_object_mut().unwrap().remove("requestedSchema");
+            params["mode"] = json!("url");
+            params["elicitationId"] = json!("browser-login");
+            params["url"] = json!("https://example.com");
+        },
+        |params| params["requestedSchema"]["required"] = json!(["unknown"]),
+    ] {
+        let replay = elicitation_replay(edit, json!({"action": "cancel"}));
+        let (session, mut events) = codex::open(&replay, RuntimeMode::FullAccess).await;
+        session
+            .start_turn(turn("turn-1", "msg-1", &replay.prompts()[0]))
+            .await
+            .unwrap();
+        let seen = collect_turn(&mut events).await;
+        replay.script.finished().await.unwrap();
+        assert!(
+            !seen
+                .iter()
+                .any(|e| matches!(e, ProviderEvent::RuntimeRequestUpdated { .. }))
+        );
+        session.close().await;
+    }
+}
+
+#[tokio::test]
+async fn an_explicit_turn_id_routes_an_elicitation_to_its_owner() {
+    let replay = elicitation_replay(
+        |params| params["threadId"] = json!("unregistered-thread"),
+        json!({"action": "accept", "content": {"approval": "once"}}),
+    );
+    let (session, mut events) = codex::open(&replay, RuntimeMode::FullAccess).await;
+    session
+        .start_turn(turn("turn-1", "msg-1", &replay.prompts()[0]))
+        .await
+        .unwrap();
+    collect_turn(&mut events).await;
+    replay.script.finished().await.unwrap();
+    session.close().await;
+}
+
+#[tokio::test]
+async fn a_thread_scoped_elicitation_uses_the_active_turn() {
+    for turn_id in [Some(Value::Null), None] {
+        let replay = elicitation_replay(
+            |params| {
+                if let Some(turn_id) = turn_id {
+                    params["turnId"] = turn_id;
+                } else {
+                    params.as_object_mut().unwrap().remove("turnId");
+                }
+            },
+            json!({"action": "accept", "content": {"approval": "once"}}),
+        );
+        let (session, mut events) = codex::open(&replay, RuntimeMode::FullAccess).await;
+        session
+            .start_turn(turn("turn-1", "msg-1", &replay.prompts()[0]))
+            .await
+            .unwrap();
+        collect_turn(&mut events).await;
+        replay.script.finished().await.unwrap();
+        session.close().await;
+    }
+}
+
+#[tokio::test]
+async fn turn_settlement_cancels_pending_mcp_elicitations() {
+    for interrupt in [false, true] {
+        let replay = elicitation_transcript(
+            |_| {},
+            |entries, completion| {
+                if interrupt {
+                    let params = &completion["frame"]["params"];
+                    entries.extend([
+                        json!({"type": "expect_outbound", "frame": {
+                            "id": 7, "method": "turn/interrupt",
+                            "params": {"threadId": params["threadId"], "turnId": params["turn"]["id"]}
+                        }}).to_string(),
+                        json!({"type": "emit_inbound", "frame": {"id": 7, "result": {}}}).to_string(),
+                        // Like T3, Kiln lets Codex settle a withdrawn native request.
+                        json!({"type": "emit_inbound", "frame": {
+                            "method": "serverRequest/resolved",
+                            "params": {"threadId": params["threadId"], "requestId": 0}
+                        }}).to_string(),
+                    ]);
+                    completion["frame"]["params"]["turn"]["status"] = json!("interrupted");
+                }
+            },
+        );
+        let (session, mut events) = codex::open(&replay, RuntimeMode::ApprovalRequired).await;
+        session
+            .start_turn(turn("turn-1", "msg-1", &replay.prompts()[0]))
+            .await
+            .unwrap();
+        let before = collect_until(&mut events, |e| {
+            matches!(e, ProviderEvent::RuntimeRequestUpdated { .. })
+        })
+        .await;
+        let request_id = json_of(before.last().unwrap())["runtimeRequest"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        if interrupt {
+            session.interrupt_turn("turn-1").await.unwrap();
+        }
+        let after = collect_turn(&mut events).await;
+        assert!(after.iter().map(json_of).any(|event| {
+            event["runtimeRequest"]["id"] == request_id
+                && event["runtimeRequest"]["status"] == "cancelled"
+        }));
+        let status = if interrupt {
+            TurnStatus::Interrupted
+        } else {
+            TurnStatus::Completed
+        };
+        assert!(
+            matches!(after.last(), Some(ProviderEvent::TurnTerminal(terminal)) if terminal.status == status)
+        );
+        replay.script.finished().await.unwrap();
+        assert!(
+            !replay
+                .script
+                .outbound_frames()
+                .iter()
+                .any(|frame| frame["id"] == 0)
+        );
+        session.close().await;
+    }
+}
+
+#[tokio::test]
+async fn an_active_turn_keeps_its_original_approval_policy() {
+    let replay = elicitation_transcript(
+        |_| {},
+        |entries, _| {
+            let frame = entries.last_mut().unwrap();
+            let mut inbound: Value = serde_json::from_str(frame).unwrap();
+            inbound["afterMs"] = json!(100);
+            *frame = inbound.to_string();
+            entries.push(
+                json!({"type": "expect_outbound", "frame": {"id": 0, "result": {"action": "decline"}}})
+                    .to_string(),
+            );
+        },
+    );
+    let (session, mut events) = codex::open(&replay, RuntimeMode::ApprovalRequired).await;
+    session
+        .start_turn(turn("turn-1", "msg-1", &replay.prompts()[0]))
+        .await
+        .unwrap();
+    session
+        .apply_runtime_policy(support::policy(RuntimeMode::FullAccess))
+        .await
+        .unwrap();
+    let seen = collect_until(&mut events, |event| {
+        matches!(
+            event,
+            ProviderEvent::RuntimeRequestUpdated { .. } | ProviderEvent::TurnTerminal(_)
+        )
+    })
+    .await;
+    let Some(ProviderEvent::RuntimeRequestUpdated { runtime_request }) = seen.last() else {
+        panic!("the approval-required turn did not ask for approval");
+    };
+    session
+        .respond_to_runtime_request(RuntimeRequestResponse {
+            request_id: runtime_request.id.clone(),
+            decision: Some(ApprovalDecision::Decline),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    collect_turn(&mut events).await;
+    replay.script.finished().await.unwrap();
+    session.close().await;
+}
+
+#[tokio::test]
+async fn closing_a_session_cancels_an_elicitation_arriving_during_interrupt() {
+    let source = include_str!("fixtures/codex/tool_call_restricted_granular.ndjson");
+    let mut entries: Vec<_> = source
+        .lines()
+        .take_while(|line| !line.contains(r#""label":"turn/started""#))
+        .collect();
+    let turn_started: Value = serde_json::from_str(
+        source
+            .lines()
+            .find(|line| line.contains(r#""label":"turn/started""#))
+            .unwrap(),
+    )
+    .unwrap();
+    let params = &turn_started["frame"]["params"];
+    let thread_id = &params["threadId"];
+    let turn_id = &params["turn"]["id"];
+    let close = [
+        json!({"type": "expect_outbound", "frame": {
+            "id": 7, "method": "turn/interrupt", "params": {"threadId": thread_id, "turnId": turn_id}
+        }}).to_string(),
+        json!({"type": "emit_inbound", "frame": {
+            "id": 0, "method": "mcpServer/elicitation/request", "params": {
+                "threadId": thread_id, "turnId": turn_id, "serverName": "t3-code",
+                "mode": "form", "message": "Approve the read?",
+                "requestedSchema": {"type": "object", "properties": {}}
+            }
+        }}).to_string(),
+        json!({"type": "expect_outbound", "frame": {"id": 0, "result": {"action": "cancel"}}}).to_string(),
+        json!({"type": "emit_inbound", "frame": {"id": 7, "result": {}}}).to_string(),
+    ];
+    entries.extend(close.iter().map(String::as_str));
+    let replay =
+        kiln_providers::codex::replay::CodexReplay::parse(&entries.join("\n"), WORKSPACE).unwrap();
+    let (session, _events) = codex::open(&replay, RuntimeMode::FullAccess).await;
+    session
+        .start_turn(turn("turn-1", "msg-1", &replay.prompts()[0]))
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), session.close())
+        .await
+        .expect("Codex received a cancel result and answered the interrupt");
+    replay.script.finished().await.unwrap();
 }
 
 #[tokio::test]

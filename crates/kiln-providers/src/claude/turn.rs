@@ -870,6 +870,8 @@ impl ActiveTurn {
                     request_kind: kind,
                     prompt: Some(prompt),
                     reason: None,
+                    app_name: None,
+                    options: None,
                 },
             )
         };

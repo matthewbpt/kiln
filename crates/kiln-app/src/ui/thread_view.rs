@@ -1012,12 +1012,13 @@ impl Workspace {
             ItemKind::Approval { summary, state, .. } => {
                 let (label, color) = match state {
                     ApprovalState::Pending => ("Waiting for approval", tokens.warning_foreground),
-                    ApprovalState::Resolved(ApprovalDecision::Approve) => {
+                    ApprovalState::Resolved(decision) if decision.is_approved() => {
                         ("Approved", tokens.success_foreground)
                     }
-                    ApprovalState::Resolved(ApprovalDecision::Deny) => {
-                        ("Denied", tokens.error_foreground)
+                    ApprovalState::Resolved(ApprovalDecision::Cancel) => {
+                        ("Cancelled", tokens.muted_foreground)
                     }
+                    ApprovalState::Resolved(_) => ("Denied", tokens.error_foreground),
                 };
                 div()
                     .flex()

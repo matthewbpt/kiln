@@ -612,6 +612,8 @@ pub fn approval_then_reply(ctx: &TurnCtx, request_id: &str, text: &str) -> Vec<S
                     request_kind: RequestKind::Command,
                     prompt: Some("rm -rf build".into()),
                     reason: None,
+                    app_name: None,
+                    options: None,
                 },
             },
         }),

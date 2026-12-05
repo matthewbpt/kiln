@@ -15,11 +15,11 @@ use crate::model::diff::DiffRequest;
 use crate::model::projects::comparable;
 use crate::model::question::answers_to_json;
 use crate::model::{
-    ApprovalDecision, ApprovalState, ArchivedSnapshot, BadgeKind, ChangedFile, Command,
-    ConnectionState, DefaultWorkspace, DirectoryEntry, DirectoryListing, EntryKind, Environment,
-    EnvironmentId, EnvironmentKind, FileBody, FileEntry, GitRef, ItemId, ItemKind, ModelSelection,
-    NoticeTone, PendingRequest, PlanStep, PlanStepStatus, Project, ProjectChange, ProjectId,
-    ProjectScript, ProjectSettings, ProviderKind, PullRequestBadge, PullRequestRef,
+    ApprovalDecision, ApprovalOption, ApprovalState, ArchivedSnapshot, BadgeKind, ChangedFile,
+    Command, ConnectionState, DefaultWorkspace, DirectoryEntry, DirectoryListing, EntryKind,
+    Environment, EnvironmentId, EnvironmentKind, FileBody, FileEntry, GitRef, ItemId, ItemKind,
+    ModelSelection, NoticeTone, PendingRequest, PlanStep, PlanStepStatus, Project, ProjectChange,
+    ProjectId, ProjectScript, ProjectSettings, ProviderKind, PullRequestBadge, PullRequestRef,
     PullRequestState, Question, QuestionOption, QuestionState, RefList, RequestId, RevertPoint,
     RuntimeMode, SecretAnswer, SecretCard, SecretCardField, SecretCardStatus, SessionStatus,
     SubagentStatus, TaskCard, ThreadActivity, ThreadCheckpoints, ThreadId, ThreadPullRequests,
@@ -1375,6 +1375,7 @@ fn transcript_item(
                         | wire::ApprovalDecision::AcceptForSession
                         | wire::ApprovalDecision::AcceptAlways,
                     ) => ApprovalDecision::Approve,
+                    Some(wire::ApprovalDecision::Cancel) => ApprovalDecision::Cancel,
                     _ => ApprovalDecision::Deny,
                 }),
                 // No request record: trust the item's own status.
@@ -1400,12 +1401,35 @@ fn transcript_item(
                     wire::ProviderRequestKind::McpElicitation => "MCP request".to_owned(),
                     wire::ProviderRequestKind::Permission => "Permission request".to_owned(),
                 });
+            let is_mcp = a.request_kind == wire::ProviderRequestKind::McpElicitation;
             (
                 item.id.as_str(),
                 ItemKind::Approval {
                     request_id: RequestId::new(a.request_id.as_str()),
                     summary,
                     detail: a.reason.clone().unwrap_or_default(),
+                    app_name: a.app_name.as_ref().filter(|_| is_mcp).cloned(),
+                    options: a
+                        .options
+                        .as_deref()
+                        .filter(|_| is_mcp)
+                        .into_iter()
+                        .flatten()
+                        .map(|option| ApprovalOption {
+                            decision: match option.decision {
+                                wire::ApprovalDecision::Accept => ApprovalDecision::Approve,
+                                wire::ApprovalDecision::AcceptForSession => {
+                                    ApprovalDecision::ApproveForSession
+                                }
+                                wire::ApprovalDecision::AcceptAlways => {
+                                    ApprovalDecision::ApproveAlways
+                                }
+                                wire::ApprovalDecision::Decline => ApprovalDecision::Deny,
+                                wire::ApprovalDecision::Cancel => ApprovalDecision::Cancel,
+                            },
+                            label: option.label.clone(),
+                        })
+                        .collect(),
                     state,
                 },
             )
@@ -1914,7 +1938,10 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
             request_id: wire_ids::RuntimeRequestId::new(request_id.as_str()),
             decision: Some(match decision {
                 ApprovalDecision::Approve => wire::ApprovalDecision::Accept,
+                ApprovalDecision::ApproveForSession => wire::ApprovalDecision::AcceptForSession,
+                ApprovalDecision::ApproveAlways => wire::ApprovalDecision::AcceptAlways,
                 ApprovalDecision::Deny => wire::ApprovalDecision::Decline,
+                ApprovalDecision::Cancel => wire::ApprovalDecision::Cancel,
             }),
             feedback: None,
             answers: None,

@@ -81,6 +81,8 @@ fn approval(id: &str, request: &str) -> TranscriptItem {
             request_id: RequestId::new(request),
             summary: "Run `cargo test`".into(),
             detail: String::new(),
+            app_name: None,
+            options: Vec::new(),
             state: ApprovalState::Pending,
         },
     )

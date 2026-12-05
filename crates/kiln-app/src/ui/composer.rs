@@ -244,12 +244,44 @@ impl Workspace {
             request_id,
             summary,
             detail,
+            app_name,
+            options,
             ..
         } = &item.kind
         else {
             return None;
         };
-        let (approve_id, deny_id) = (request_id.clone(), request_id.clone());
+        let default_options = [
+            ("Deny", ApprovalDecision::Deny),
+            ("Approve", ApprovalDecision::Approve),
+        ];
+        let buttons = default_options
+            .into_iter()
+            .filter(|_| options.is_empty())
+            .chain(
+                options
+                    .iter()
+                    .map(|option| (option.label.as_str(), option.decision)),
+            )
+            .enumerate()
+            .map(|(index, (label, decision))| {
+                let request = request_id.clone();
+                Button::new(("approval-choice", index))
+                    .small()
+                    .label(label.to_owned())
+                    .when(decision == ApprovalDecision::Approve, |button| {
+                        button.primary()
+                    })
+                    .when(decision != ApprovalDecision::Approve, |button| {
+                        button.outline()
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let cmd = this.state.respond_to_approval(&request, decision);
+                        this.after_local_transcript_edit();
+                        this.execute(cmd);
+                        cx.notify();
+                    }))
+            });
         Some(
             div()
                 .id("approval-card")
@@ -272,44 +304,21 @@ impl Workspace {
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(tokens.warning_foreground)
                         .child(Icon::new(IconName::TriangleAlert).small())
-                        .child("Approval required"),
+                        .child(
+                            app_name
+                                .clone()
+                                .unwrap_or_else(|| "Approval required".into()),
+                        ),
                 )
                 .child(div().text_sm().child(summary.clone()))
                 .when(!detail.is_empty(), |d| d.child(code_block(detail, tokens)))
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .justify_end()
                         .gap_2()
-                        .child(
-                            Button::new("deny")
-                                .outline()
-                                .small()
-                                .label("Deny")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let cmd = this
-                                        .state
-                                        .respond_to_approval(&deny_id, ApprovalDecision::Deny);
-                                    this.after_local_transcript_edit();
-                                    this.execute(cmd);
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("approve")
-                                .primary()
-                                .small()
-                                .label("Approve")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let cmd = this.state.respond_to_approval(
-                                        &approve_id,
-                                        ApprovalDecision::Approve,
-                                    );
-                                    this.after_local_transcript_edit();
-                                    this.execute(cmd);
-                                    cx.notify();
-                                })),
-                        ),
+                        .children(buttons),
                 ),
         )
     }

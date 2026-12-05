@@ -478,8 +478,8 @@ Verified live against `claude` 2.1.333 (Haiku) and T3's recordings
 - Env: `CODEX_INTERNAL_ORIGINATOR_OVERRIDE="T3 Code"` and an expanded `CODEX_HOME`
   (`apps/server/src/provider/CodexProvider.ts:610-640`).
 - There is **one shared app-server per instance**, serving every Codex thread. Each frame is
-  routed by `threadId` (`CodexAdapterV2.ts:1849`). Per-thread identity therefore goes in
-  per-thread config, not in the process env (§3.3).
+  routed by `threadId` (`CodexAdapterV2.ts:1849`), with elicitations using `turnId` when supplied
+  (§3.3). The process shares its environment, so set per-thread identity in per-thread config.
 
 ### 3.2 Wire protocol
 
@@ -561,12 +561,29 @@ Server to client requests (`:6384-6910`):
 | `item/commandExecution/requestApproval {threadId, turnId, itemId, approvalId?, command, reason, networkApprovalContext, …}` | `command` | `{decision: "accept"\|"acceptForSession"\|"decline"\|"cancel"}`. Under full access T3 auto-accepts (`:6394-6405`), and `acceptAlways` is sent as `acceptForSession` |
 | `item/fileChange/requestApproval` | `file-change` | same decision shape |
 | `item/permissions/requestApproval` | `permission` | scope `session` or `turn` (`:773-780`) |
-| `mcpServer/elicitation/request` | `mcp-elicitation` | `CodexMcpElicitation.ts` |
+| `mcpServer/elicitation/request` | `mcp-elicitation` | `{action: "accept"\|"decline"\|"cancel", content?, _meta?}` (`CodexMcpElicitation.ts`) |
 | `item/tool/requestUserInput {itemId, questions}` | `user_input` | `{answers: {...}}` (`:6852-6906`) |
 | legacy `execCommandApproval`, `applyPatchApproval` | command, file-change | v1 shapes |
 | `item/tool/call` (dynamic tools), `account/chatgptAuthTokens/refresh` | | managed auth only |
 
-Nothing is answered until the user responds. The request waits on a `Deferred`, the same as Claude.
+MCP elicitation routing follows `CodexAdapterV2.ts:6602-6710`. Use the native `turnId` when
+present. When it is null or omitted, use the active turn on `threadId`. Without a matching
+turn, or when the form cannot be accepted, return `{action: "cancel"}` in a JSON-RPC result
+and log a warning. URL-mode requests also cancel.
+
+Turns started in full access accept answerable forms immediately. T3 still prompts for its own MCP tools
+when `t3-code` or `t3-code-direct` has recorded a pending approval with the same thread
+and message. Kiln has no equivalent MCP registry and applies the ordinary full-access
+rule to those server names. Other runtime modes open a live `mcp-elicitation` approval.
+The `approval_request` item carries the message as `prompt`, the app name and options.
+The form's native request and item reference is `mcp-elicitation:<serverName>`.
+
+An accept reply fills the form with its one-time choices, persistence flags and defaults.
+Where the schema and metadata support persistence, the approval options include session
+or permanent approval and the reply adds `_meta.persist` (`session` or `always`). Decline
+and cancel reply with the action alone. When Codex reports `serverRequest/resolved`, the
+adapter releases the pending request without replying again. Turn settlement cancels any
+remaining approval.
 
 ---
 
@@ -864,7 +881,8 @@ Shared building blocks:
 - **Item id allocation**: T3 derives app ids deterministically from native ids (`IdAllocator.ts`).
   Port this so replay output is stable.
 - **Codex**: one `CodexAppServer` actor per instance owns the process and routes frames by
-  `threadId` to per-thread session handles. That gives `supportsMultipleProviderThreadsPerSession`.
+  `threadId` to per-thread session handles. Elicitations with a native turn ID are routed by that
+  ID. That gives `supportsMultipleProviderThreadsPerSession`.
 - **Claude**: one actor per thread. It must wait for the `initialize` control response before
   writing the first user line, and must buffer frames until the prompt echo (T3 holds root frames;
   `--replay-user-messages` can make echoes explicit: **UNVERIFIED** value for this).

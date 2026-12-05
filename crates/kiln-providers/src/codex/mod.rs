@@ -1,6 +1,7 @@
 //! Codex driver: one `codex app-server` per provider instance, serving many threads over
 //! newline-delimited JSON-RPC. See providers.md §3.
 
+mod elicitation;
 pub mod models;
 pub mod policy;
 pub mod replay;
