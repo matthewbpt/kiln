@@ -612,17 +612,7 @@ impl ActiveTurn {
         for (request_id, entry) in self.pending.drain() {
             self.cancel_request(&request_id, &entry, out);
         }
-        if let Some(failure) = &failure {
-            let item = self.item(
-                format!("{}:error", self.turn_id),
-                None,
-                ItemStatus::Completed,
-                TurnItemKind::Error {
-                    failure: failure.clone(),
-                },
-            );
-            self.publish(item, out);
-        }
+        // The run's failure item is made from the terminal (T3's `terminal-failure`).
         TurnTerminal {
             provider_turn_id: self.turn_id.clone(),
             native_thread_id: self.native_thread_id.clone(),

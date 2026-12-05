@@ -531,10 +531,9 @@ async fn authentication_error_result_fails_the_turn_and_the_next_one_recovers() 
     assert_eq!(failure.unwrap().message, AUTH_FAILURE_MESSAGE);
     let first = describe_all(&first);
     assert_eq!(
-        first[first.len() - 3..],
+        first[first.len() - 2..],
         [
             "item assistant_message 7f28a402-6d4c-491e-abbb-2b3c231a06f0:text:0 completed: Failed to authenticate. API Error: 401 Invalid authentication credentials",
-            "item error turn-1:error completed: provider_error api_error_401",
             "terminal turn-1 failed provider_error api_error_401",
         ]
     );
@@ -562,9 +561,8 @@ async fn rate_limited_result_is_a_usage_limit_failure() {
         lines.last().unwrap(),
         "terminal turn-1 failed usage_limit api_error_429"
     );
-    assert!(
-        lines.contains(&"item error turn-1:error completed: usage_limit api_error_429".to_string())
-    );
+    // The run's single failure item is made from the terminal, not by the adapter.
+    assert!(!lines.iter().any(|line| line.starts_with("item error")));
     session.close().await;
 }
 

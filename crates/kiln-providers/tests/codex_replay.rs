@@ -594,9 +594,13 @@ async fn a_usage_limit_failure_is_classified() {
         terminal["failure"],
         json!({"class": "usage_limit", "message": "Try again at 4:15 PM.", "code": "usageLimitExceeded", "retryable": null})
     );
-    let error = last_item(&seen, "turn-1:error");
-    assert_eq!(error["type"], "error");
-    assert_eq!(error["failure"]["class"], "usage_limit");
+    // The run's failure item comes from the terminal (T3's `terminal-failure`), so the adapter
+    // publishes none of its own: two would show the failure twice.
+    assert!(
+        !seen.iter().map(json_of).any(|e| e["type"] == "turn_item.updated"
+            && e["turnItem"]["type"] == "error"),
+        "the adapter published its own error item"
+    );
     assert_eq!(terminal["threadDisposition"], "reusable");
     session.close().await;
 }

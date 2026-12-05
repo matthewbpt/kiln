@@ -545,7 +545,7 @@ fn turn_completed(ctx: &mut Ctx, run_id: &RunId, outcome: &TurnOutcome) -> Resul
 
     match outcome {
         TurnOutcome::Failed(failure) => {
-            let item = run_item(
+            let mut item = run_item(
                 &run,
                 run_signal_turn_item(&run.id, "failure"),
                 next_turn_item_ordinal(&ctx.projection, &run),
@@ -555,6 +555,15 @@ fn turn_completed(ctx: &mut Ctx, run_id: &RunId, outcome: &TurnOutcome) -> Resul
                     failure: failure.clone(),
                     retry: None,
                 }),
+            );
+            // `makeProviderFailureTurnItem`: the turn's single failure row, titled by class.
+            item.title = Some(
+                if failure.class == ProviderFailureClass::UsageLimit {
+                    "Usage limit reached"
+                } else {
+                    "Provider error"
+                }
+                .to_owned(),
             );
             ctx.emit(meta.clone(), EventBody::TurnItemUpdated(item.into()));
         }
