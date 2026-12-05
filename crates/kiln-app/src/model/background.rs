@@ -74,6 +74,13 @@ pub struct BackgroundTask {
     pub activity: Option<(String, DateTime<Utc>)>,
 }
 
+impl BackgroundTask {
+    /// `backgroundWorkHoldsCompletion`: the agent waits on it, so the thread is not done.
+    fn holds_thread(&self) -> bool {
+        self.awaited || self.kind.holds()
+    }
+}
+
 /// One task in Details (`BackgroundWorkDetails`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct BackgroundDetail {
@@ -146,7 +153,7 @@ pub fn present(tasks: &[BackgroundTask]) -> Option<BackgroundWorkNow> {
     if tasks.is_empty() {
         return None;
     }
-    let waiting = tasks.iter().any(|task| task.awaited || task.kind.holds());
+    let waiting = tasks.iter().any(BackgroundTask::holds_thread);
     let mut rows: Vec<(&BackgroundTask, String)> =
         tasks.iter().map(|task| (task, label(task))).collect();
     rows.sort_by_key(|(task, _)| task.kind.order());
@@ -232,7 +239,10 @@ fn label(task: &BackgroundTask) -> String {
         .as_deref()
         .map(|description| match task.kind {
             BackgroundKind::Command | BackgroundKind::Monitor => command_display(description),
-            _ => description.trim().to_owned(),
+            BackgroundKind::Subagent => super::tasks::display_title(description.trim())
+                .trim()
+                .to_owned(),
+            BackgroundKind::BackgroundTask => description.trim().to_owned(),
         });
     match label {
         Some(label) if !label.is_empty() => label,
@@ -260,15 +270,12 @@ fn detail(task: &BackgroundTask) -> BackgroundDetail {
             description.to_owned()
         }
         (_, Some(_)) => "Command".to_owned(),
-        _ => {
-            let noun = task.kind.singular();
-            noun.to_owned()
-        }
+        _ => task.kind.singular().to_owned(),
     };
     BackgroundDetail {
         task_id: task.task_id.clone(),
         title,
-        status: if task.awaited || task.kind.holds() {
+        status: if task.holds_thread() {
             "Waiting"
         } else {
             "Running"
@@ -357,6 +364,13 @@ mod tests {
             title(BackgroundKind::BackgroundTask),
             "Waiting on a background task"
         );
+    }
+
+    /// `formatSubagentDisplayTitle`.
+    #[test]
+    fn a_subagent_is_named_as_its_card_is() {
+        let now = present(&[task("a", Subagent, Some("Subagent: Fix the tests"))]).unwrap();
+        assert_eq!(now.title, "Waiting · Fix the tests");
     }
 
     #[test]

@@ -1353,6 +1353,9 @@ impl AppState {
         self.transcripts.remove(id);
         self.tasks.remove(id);
         self.background.remove(id);
+        if self.background_details.as_ref() == Some(id) {
+            self.background_details = None;
+        }
         self.drafts.remove(id);
         self.composer_overrides.remove(id);
         self.pending_send.remove(id);

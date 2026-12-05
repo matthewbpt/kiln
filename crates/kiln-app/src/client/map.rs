@@ -663,8 +663,9 @@ fn background_work_holds_completion(tasks: &[wire::PendingBackgroundTask]) -> bo
 /// tied to a run, so it drops entries naming a live run's item. Each task then reads its turn
 /// item for its start, command, running output and progress (`backgroundWorkNowItem`).
 ///
-/// Not ported: pull-request watches (T3 lists them as monitors) and a usage-limited run presented
-/// as the latest (`usageLimitRunPresentedAsLatest`).
+/// Not ported: pull-request watches (T3 lists them as monitors), a usage-limited run presented
+/// as the latest (`usageLimitRunPresentedAsLatest`), and `latestUnheldRun` passing over a queued
+/// message's run that a steer cancelled before it started.
 pub fn background_work(projection: &wire::ThreadProjection) -> Vec<BackgroundTask> {
     use std::collections::HashSet;
     use wire::RunStatus as R;
@@ -718,8 +719,8 @@ pub fn background_work(projection: &wire::ThreadProjection) -> Vec<BackgroundTas
         .filter_map(|item| item.native_item_ref.as_ref()?.native_id.clone())
         .collect();
 
-    let mut tasks: Vec<BackgroundTask> = Vec::new();
-    let mut child_threads: Vec<(String, Option<String>)> = Vec::new();
+    // Each task with the child thread a subagent runs in.
+    let mut tasks: Vec<(BackgroundTask, Option<String>)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let roster = projection
         .provider_threads
@@ -758,13 +759,11 @@ pub fn background_work(projection: &wire::ThreadProjection) -> Vec<BackgroundTas
         if task.command.is_some() {
             entry.command = task.command.clone();
         }
-        child_threads.push((
-            entry.task_id.clone(),
-            task.child_thread_id
-                .as_ref()
-                .map(|id| id.as_str().to_owned()),
-        ));
-        tasks.push(entry);
+        let child = task
+            .child_thread_id
+            .as_ref()
+            .map(|id| id.as_str().to_owned());
+        tasks.push((entry, child));
     }
     for item in items.iter().copied() {
         let background = match &item.body {
@@ -799,24 +798,23 @@ pub fn background_work(projection: &wire::ThreadProjection) -> Vec<BackgroundTas
             wire::TurnItemBody::CommandExecution(_) => (BackgroundKind::Command, None),
             _ => (BackgroundKind::BackgroundTask, None),
         };
-        child_threads.push((task_id.clone(), child));
-        tasks.push(background_task(
-            task_id,
-            kind,
-            item_description(item),
-            Some(item),
+        tasks.push((
+            background_task(task_id, kind, item_description(item), Some(item)),
+            child,
         ));
     }
     // Follow-ups can share a child thread; the list counts agents, not messages.
     let mut children: HashSet<String> = HashSet::new();
-    tasks.retain(|task| {
-        let child = child_threads
-            .iter()
-            .find(|(id, _)| *id == task.task_id)
-            .and_then(|(_, child)| child.clone());
-        task.kind != BackgroundKind::Subagent || child.is_none_or(|child| children.insert(child))
-    });
     tasks
+        .into_iter()
+        .filter(|(task, child)| {
+            task.kind != BackgroundKind::Subagent
+                || child
+                    .as_ref()
+                    .is_none_or(|child| children.insert(child.clone()))
+        })
+        .map(|(task, _)| task)
+        .collect()
 }
 
 fn background_kind(kind: wire::PendingBackgroundTaskKind) -> BackgroundKind {
