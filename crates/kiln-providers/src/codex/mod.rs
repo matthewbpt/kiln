@@ -5,6 +5,7 @@ mod elicitation;
 pub mod models;
 pub mod policy;
 pub mod replay;
+mod reset;
 mod server;
 mod session;
 mod turn;

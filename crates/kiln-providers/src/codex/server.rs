@@ -10,6 +10,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use super::elicitation;
+use super::reset::merge_rate_limits;
 use super::usage::usage_windows;
 use crate::error::{ProviderError, Result};
 use crate::events::UsageWindow;
@@ -52,6 +53,8 @@ struct Routes {
     unclaimed: HashMap<String, Vec<Routed>>,
     /// Threads whose session closed; their late traffic is dropped, not buffered.
     released: HashSet<String>,
+    /// The account's main allowance, merged from every `account/rateLimits/updated`.
+    rate_limits: Option<Value>,
 }
 
 pub(crate) struct AppServer {
@@ -130,6 +133,17 @@ impl AppServer {
             .map_err(|_| ProviderError::SessionClosed)
     }
 
+    /// The latest main-allowance snapshot Codex has pushed or we have read.
+    pub fn rate_limits(&self) -> Option<Value> {
+        self.routes.lock().expect("routes").rate_limits.clone()
+    }
+
+    /// Folds a snapshot (a notification's or a read's) into the stored one.
+    pub fn merge_rate_limits(&self, update: &Value) {
+        let mut routes = self.routes.lock().expect("routes");
+        routes.rate_limits = merge_rate_limits(routes.rate_limits.as_ref(), update);
+    }
+
     pub fn is_closed(&self) -> bool {
         self.peer.is_closed()
     }
@@ -204,6 +218,11 @@ async fn route(
         match message {
             Inbound::Notification { method, params } => {
                 if method == "account/rateLimits/updated" {
+                    {
+                        let mut routes = routes.lock().expect("routes");
+                        routes.rate_limits =
+                            merge_rate_limits(routes.rate_limits.as_ref(), &params["rateLimits"]);
+                    }
                     let windows = usage_windows(&params["rateLimits"]);
                     if !windows.is_empty() {
                         let routes = routes.lock().expect("routes");

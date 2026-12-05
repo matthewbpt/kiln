@@ -35,6 +35,9 @@ pub(crate) struct EventMapper {
     provider_session_id: ProviderSessionId,
     /// Provider turn id → the run it executes.
     runs: HashMap<String, RunId>,
+    /// Finished turns that failed on a usage limit with no known reset: their reset may still
+    /// be reported (`UsageLimitResetKnown`).
+    unreset_limits: HashMap<String, RunId>,
     first_seen: HashMap<String, Timestamp>,
     requests: HashMap<String, PendingRequest>,
     opened: HashSet<String>,
@@ -53,6 +56,7 @@ impl EventMapper {
             driver,
             provider_session_id,
             runs: HashMap::new(),
+            unreset_limits: HashMap::new(),
             first_seen: HashMap::new(),
             requests: HashMap::new(),
             opened: HashSet::new(),
@@ -137,6 +141,15 @@ impl EventMapper {
                 let Some(run_id) = self.runs.remove(&terminal.provider_turn_id) else {
                     return vec![];
                 };
+                if let Some(failure) = &terminal.failure
+                    && failure.class == kiln_providers::events::FailureClass::UsageLimit
+                    && failure.reset_at.is_none()
+                {
+                    // Only the latest limited turn can still be backfilled.
+                    self.unreset_limits.clear();
+                    self.unreset_limits
+                        .insert(terminal.provider_turn_id.clone(), run_id.clone());
+                }
                 let outcome = match terminal.status {
                     TurnStatus::Completed => TurnOutcome::Completed,
                     TurnStatus::Interrupted => TurnOutcome::Interrupted,
@@ -170,6 +183,13 @@ impl EventMapper {
                 inputs.push(ProviderInput::TurnCompleted { run_id, outcome });
                 inputs
             }
+            ProviderEvent::UsageLimitResetKnown {
+                provider_turn_id,
+                reset_at,
+            } => match self.unreset_limits.remove(&provider_turn_id) {
+                Some(run_id) => vec![ProviderInput::FailureResetKnown { run_id, reset_at }],
+                None => vec![],
+            },
             // Already known when the turn was started, owned by the domain, or not stored.
             ProviderEvent::SessionUpdated { session } => self.session_update(session, now),
             ProviderEvent::TurnUpdated { turn } => {
@@ -697,6 +717,46 @@ mod tests {
                 .map(terminal("turn-1", TurnStatus::Completed), now())
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_reset_reported_after_a_limited_terminal_reaches_its_run_once() {
+        use kiln_providers::events::{FailureClass, ProviderFailure};
+        let mut mapper = mapper();
+        let terminal = |reset_at: Option<&str>| {
+            ProviderEvent::TurnTerminal(TurnTerminal {
+                provider_turn_id: "turn-1".into(),
+                native_thread_id: "n".into(),
+                status: TurnStatus::Failed,
+                failure: Some(ProviderFailure {
+                    class: FailureClass::UsageLimit,
+                    message: "You've hit your usage limit.".into(),
+                    code: Some("usageLimitExceeded".into()),
+                    retryable: None,
+                    reset_at: reset_at.map(String::from),
+                }),
+                thread_disposition: ThreadDisposition::Reusable,
+                usage: None,
+                native_turn_id: None,
+            })
+        };
+        let reset = || ProviderEvent::UsageLimitResetKnown {
+            provider_turn_id: "turn-1".into(),
+            reset_at: "2033-05-18T03:33:20.000Z".into(),
+        };
+        mapper.map(terminal(None), now());
+        let inputs = mapper.map(reset(), now());
+        let [ProviderInput::FailureResetKnown { run_id, reset_at }] = &inputs[..] else {
+            panic!("{inputs:?}");
+        };
+        assert_eq!(run_id.as_str(), "run-1");
+        assert_eq!(reset_at, "2033-05-18T03:33:20.000Z");
+        assert!(mapper.map(reset(), now()).is_empty());
+
+        // A limit that already carries its reset has nothing to backfill.
+        let mut mapper = self::mapper();
+        mapper.map(terminal(Some("2033-05-18T03:33:20.000Z")), now());
+        assert!(mapper.map(reset(), now()).is_empty());
     }
 
     /// Every kind an adapter can emit, in its usual statuses. Each must decode into a wire item

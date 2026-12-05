@@ -216,6 +216,21 @@ providerIds?, usedPercent 0..100, resetsAt?, windowDurationMins?}` (`:8-19`). Up
 - Codex: notification `account/rateLimits/updated` (`CodexAdapterV2.ts:5396`) and request
   `account/rateLimits/read`. `primary`/`secondary` become 5-hour/weekly windows, or monthly for
   Free/Go plans (`apps/server/src/provider/codexUsageLimits.ts:59-68`).
+- Codex usage-limit `resetAt` (`failureResetAt`, `CodexAdapterV2.ts:1435`; Kiln `codex::reset`, wired in
+  `codex::session` `usage_limit_reset`): null for ChatGPT sharing caps
+  (`subscription_sharing_usage_limit_exceeded`, `..._workplace_individual_usage_limit_exceeded`, or the
+  "has reached their Subscription Sharing usage limit" prose). Otherwise the latest `resetsAt` of the
+  exhausted (>=100%) windows of the session's merged snapshot (`mergeCodexRateLimits`: partial updates,
+  model-specific `limitId`s ignored), null if any exhausted window lacks one. With no usable snapshot the
+  terminal first reads `account/rateLimits/read` (10 s; `rateLimitsByLimitId.codex` else `rateLimits`), then
+  falls back to the failure text ("Try again at 3:37 PM." / "try again at Nov 11th, 2026 3:37 PM.", read in
+  Codex's `TZ` else the local zone, plus one minute because Codex drops seconds, later instant of a repeated
+  DST hour, null if already past). ISO with milliseconds. A reset still unknown at the terminal is
+  backfilled: T3 re-emits the limited failure item when a later `account/rateLimits/updated` yields one;
+  Kiln's adapter emits `usage_limit_reset.updated {providerTurnId, resetAt}`, the server mapper turns it into
+  `ProviderInput::FailureResetKnown`, and the domain re-emits the run's `failure` item with `resetAt`
+  (only for a usage-limit failure with no reset yet), so the shell's `usageLimitResetAt` and ORC6 recovery
+  follow. Cleared when the session starts its next turn.
 - Antigravity: `apps/server/src/provider/Drivers/antigravityUsageReader.ts` (not studied in detail; **UNVERIFIED**).
 
 ---

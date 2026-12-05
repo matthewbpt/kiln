@@ -75,6 +75,11 @@ pub enum ProviderInput {
         request_id: CommandId,
         message: String,
     },
+    /// The reset of a usage limit became known after its turn ended (a later rate-limit update;
+    /// T3 re-emits the limited failure item with `resetAt`). Fills the run's failure item, so the
+    /// thread's `usageLimitResetAt` and recovery follow. A failure that is not an unreset usage
+    /// limit is left alone.
+    FailureResetKnown { run_id: RunId, reset_at: String },
     /// The background work the thread's provider session still runs past its turns, in full
     /// (the active provider thread's `pendingBackgroundTasks`). Not tied to a run.
     BackgroundTasks {
@@ -155,6 +160,9 @@ pub fn ingest(
             message,
         } => rollback_failed(&mut ctx, request_id, message)?,
         ProviderInput::BackgroundTasks { tasks } => background_tasks(&mut ctx, tasks),
+        ProviderInput::FailureResetKnown { run_id, reset_at } => {
+            failure_reset_known(&mut ctx, run_id, reset_at)?
+        }
     }
     Ok(ctx.finish())
 }
@@ -774,6 +782,34 @@ fn rollback_failed(ctx: &mut Ctx, request_id: &CommandId, message: &str) -> Resu
         kiln_protocol::orchestration::ThreadChange::MetadataUpdated,
         |thread| thread.rollback_failure = Some(Some(failure)),
     );
+    Ok(())
+}
+
+fn failure_reset_known(ctx: &mut Ctx, run_id: &RunId, reset_at: &str) -> Result<(), Rejection> {
+    let run = find_run(ctx, run_id)?;
+    let failure_id = run_signal_turn_item(&run.id, "failure");
+    let Some(mut item) = ctx
+        .projection
+        .turn_items
+        .iter()
+        .filter_map(|item| item.known())
+        .find(|item| item.id == failure_id)
+        .cloned()
+    else {
+        return Ok(());
+    };
+    let TurnItemBody::Error(error) = &mut item.body else {
+        return Ok(());
+    };
+    if error.failure.class != ProviderFailureClass::UsageLimit
+        || error.failure.reset_at.clone().flatten().is_some()
+    {
+        return Ok(());
+    }
+    error.failure.reset_at = Some(Some(reset_at.to_owned()));
+    item.updated_at = ctx.now;
+    let meta = provider_meta(ctx, &run);
+    ctx.emit(meta, EventBody::TurnItemUpdated(item.into()));
     Ok(())
 }
 

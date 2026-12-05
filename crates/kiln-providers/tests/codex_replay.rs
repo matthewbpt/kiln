@@ -962,23 +962,46 @@ async fn interrupting_mid_command_also_ends_its_process() {
     session.close().await;
 }
 
-#[tokio::test]
-async fn a_usage_limit_failure_is_classified() {
-    let replay = codex::replay("usage_limit");
-    let (session, mut events) = codex::open(&replay, RuntimeMode::FullAccess).await;
+/// `usage_limit.ndjson` with `before_error` frames inserted ahead of the failure, and
+/// `after_completed` (what the adapter asks once the turn failed) after `turn/completed`; the
+/// failure's detail text is replaced.
+fn limit_replay(
+    before_error: Vec<Value>,
+    after_completed: Vec<Value>,
+    detail: &str,
+) -> kiln_providers::codex::replay::CodexReplay {
+    let source =
+        include_str!("fixtures/codex/usage_limit.ndjson").replace("Try again at 4:15 PM.", detail);
+    let mut entries = Vec::new();
+    for line in source.lines() {
+        if line.contains(r#""label":"error""#) {
+            entries.extend(before_error.iter().map(Value::to_string));
+        }
+        entries.push(line.to_owned());
+        if line.contains(r#""label":"turn/completed""#) {
+            entries.extend(after_completed.iter().map(Value::to_string));
+        }
+    }
+    kiln_providers::codex::replay::CodexReplay::parse(&entries.join("\n"), WORKSPACE).unwrap()
+}
+
+fn rate_limits_read(result: Value) -> Vec<Value> {
+    vec![
+        json!({"type": "expect_outbound", "label": "account/rateLimits/read",
+            "frame": {"id": 7, "method": "account/rateLimits/read", "params": {}}}),
+        json!({"type": "emit_inbound", "label": "account/rateLimits/read",
+            "frame": {"id": 7, "result": result}}),
+    ]
+}
+
+async fn limit_terminal(replay: &kiln_providers::codex::replay::CodexReplay) -> Value {
+    let (session, mut events) = codex::open(replay, RuntimeMode::FullAccess).await;
     session
         .start_turn(turn("turn-1", "msg-1", &replay.prompts()[0]))
         .await
         .unwrap();
     let seen = collect_turn(&mut events).await;
     replay.script.finished().await.unwrap();
-
-    let terminal = json_of(seen.last().unwrap());
-    assert_eq!(terminal["status"], "failed");
-    assert_eq!(
-        terminal["failure"],
-        json!({"class": "usage_limit", "message": "Try again at 4:15 PM.", "code": "usageLimitExceeded", "retryable": null})
-    );
     // The run's failure item comes from the terminal (T3's `terminal-failure`), so the adapter
     // publishes none of its own: two would show the failure twice.
     assert!(
@@ -988,8 +1011,128 @@ async fn a_usage_limit_failure_is_classified() {
             .any(|e| e["type"] == "turn_item.updated" && e["turnItem"]["type"] == "error"),
         "the adapter published its own error item"
     );
+    let terminal = json_of(seen.last().unwrap());
+    assert_eq!(terminal["status"], "failed");
     assert_eq!(terminal["threadDisposition"], "reusable");
     session.close().await;
+    terminal["failure"].clone()
+}
+
+#[tokio::test]
+async fn a_usage_limit_failure_is_classified() {
+    // Nothing exhausted and no reset text: the reset stays unknown.
+    let replay = limit_replay(
+        vec![],
+        rate_limits_read(json!({"rateLimits": {"primary": {"usedPercent": 10}}})),
+        "Try again later.",
+    );
+    assert_eq!(
+        limit_terminal(&replay).await,
+        json!({"class": "usage_limit", "message": "Try again later.", "code": "usageLimitExceeded", "retryable": null})
+    );
+}
+
+#[tokio::test]
+async fn a_pushed_rate_limit_snapshot_supplies_the_reset() {
+    let replay = limit_replay(
+        vec![
+            json!({"type": "emit_inbound", "label": "account/rateLimits/updated",
+            "frame": {"method": "account/rateLimits/updated", "params": {"rateLimits": {
+                "limitId": "codex",
+                "primary": {"usedPercent": 100, "windowDurationMins": 300, "resetsAt": 2000000000},
+                "secondary": {"usedPercent": 100, "windowDurationMins": 10080, "resetsAt": 2000100000},
+            }}}}),
+        ],
+        vec![],
+        "Try again at 4:15 PM.",
+    );
+    let failure = limit_terminal(&replay).await;
+    assert_eq!(failure["resetAt"], "2033-05-19T07:20:00.000Z");
+}
+
+#[tokio::test]
+async fn a_usage_limit_with_no_snapshot_reads_the_account_for_its_reset() {
+    let replay = limit_replay(
+        vec![],
+        rate_limits_read(json!({
+            "rateLimits": {"primary": {"usedPercent": 1}},
+            "rateLimitsByLimitId": {"codex": {
+                "limitId": "codex",
+                "primary": {"usedPercent": 100, "windowDurationMins": 300, "resetsAt": 2000000000},
+            }},
+        })),
+        "Try again later.",
+    );
+    let failure = limit_terminal(&replay).await;
+    assert_eq!(failure["resetAt"], "2033-05-18T03:33:20.000Z");
+}
+
+#[tokio::test]
+async fn a_usage_limit_falls_back_to_the_reset_in_its_message() {
+    let replay = limit_replay(
+        vec![],
+        rate_limits_read(json!({"rateLimits": {}})),
+        "Upgrade, or try again at Dec 1st, 2099 12:05 AM.",
+    );
+    let failure = limit_terminal(&replay).await;
+    // Codex's local zone decides the exact instant; the date is within a day of Dec 1st.
+    let reset = failure["resetAt"].as_str().unwrap();
+    assert!(
+        reset.starts_with("2099-11-30T") || reset.starts_with("2099-12-01T"),
+        "{reset}"
+    );
+}
+
+#[tokio::test]
+async fn a_reset_reported_after_the_terminal_is_backfilled() {
+    let mut after = rate_limits_read(json!({"rateLimits": {"primary": {"usedPercent": 10}}}));
+    after.push(
+        json!({"type": "emit_inbound", "label": "account/rateLimits/updated",
+        "frame": {"method": "account/rateLimits/updated", "params": {"rateLimits": {
+            "limitId": "codex",
+            "primary": {"usedPercent": 100, "windowDurationMins": 300, "resetsAt": 2000000000},
+        }}}}),
+    );
+    let replay = limit_replay(vec![], after, "Try again later.");
+    let (session, mut events) = codex::open(&replay, RuntimeMode::FullAccess).await;
+    session
+        .start_turn(turn("turn-1", "msg-1", &replay.prompts()[0]))
+        .await
+        .unwrap();
+    let seen = collect_turn(&mut events).await;
+    let terminal = json_of(seen.last().unwrap());
+    assert!(terminal["failure"].get("resetAt").is_none(), "{terminal}");
+    let later = collect_until(&mut events, |e| {
+        matches!(e, ProviderEvent::UsageLimitResetKnown { .. })
+    })
+    .await;
+    assert_eq!(
+        json_of(later.last().unwrap()),
+        json!({
+            "type": "usage_limit_reset.updated",
+            "providerTurnId": "turn-1",
+            "resetAt": "2033-05-18T03:33:20.000Z",
+        })
+    );
+    session.close().await;
+}
+
+#[tokio::test]
+async fn a_sharing_cap_has_no_reset_and_triggers_no_read() {
+    let replay = limit_replay(
+        vec![
+            json!({"type": "emit_inbound", "label": "account/rateLimits/updated",
+            "frame": {"method": "account/rateLimits/updated", "params": {"rateLimits": {
+                "primary": {"usedPercent": 100, "resetsAt": 2000000000},
+            }}}}),
+        ],
+        vec![],
+        "subscription_sharing_usage_limit_exceeded. Try again at Dec 1st, 2099 12:05 AM.",
+    );
+    let failure = limit_terminal(&replay).await;
+    assert_eq!(failure["class"], "usage_limit");
+    assert_eq!(failure["code"], "subscription_sharing_usage_limit_exceeded");
+    assert!(failure.get("resetAt").is_none(), "{failure}");
 }
 
 #[tokio::test]
