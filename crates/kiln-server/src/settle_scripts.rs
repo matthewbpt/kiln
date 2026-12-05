@@ -77,16 +77,26 @@ pub fn spawn(
             let batch = tokio::select! {
                 received = events.recv() => match received {
                     Ok(batch) => batch,
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Lagged(missed)) => {
+                        tracing::warn!(missed, "settle scripts missed events; some settlements may not run theirs");
+                        continue;
+                    }
                     Err(broadcast::error::RecvError::Closed) => return,
                 },
                 _ = shutdown.wait_for(|stop| *stop) => return,
             };
             for logged in batch.iter() {
-                if let NewEvent::Thread(event) = &logged.event
-                    && let EventBody::ThreadChanged(ThreadChange::Settled, thread) = &event.body
-                {
-                    scripts.clean_up_settled_thread(&thread.id).await;
+                let NewEvent::Thread(event) = &logged.event else {
+                    continue;
+                };
+                match &event.body {
+                    EventBody::ThreadChanged(ThreadChange::Settled, thread) => {
+                        scripts.clean_up_settled_thread(&thread.id).await;
+                    }
+                    EventBody::ThreadChanged(ThreadChange::Deleted, thread) => {
+                        scripts.inner.ran_at.lock().unwrap().remove(&thread.id);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -183,34 +193,42 @@ impl SettleScripts {
             );
             return;
         }
+        // Each settle gets a fresh id: an earlier settle's script may still be running. T3 names
+        // the script's terminal so; here it labels the run in logs.
+        let run_label = format!(
+            "settle-{}-{}",
+            script.id,
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        );
+        let context = kiln_git::scripts::ScriptContext {
+            project_root: &root,
+            worktree_path: Some(Path::new(worktree)),
+            extra_env: Default::default(),
+        };
+        let child = match kiln_git::scripts::start_project_script(&script, &context) {
+            Ok(child) => child,
+            // Not this settlement's run: a re-emitted settlement tries again.
+            Err(error) => {
+                tracing::warn!(thread = %thread_id, run_label, %error, "settle script could not start");
+                return;
+            }
+        };
         self.inner
             .ran_at
             .lock()
             .unwrap()
             .insert(thread_id.clone(), settled_at);
-        // Each settle gets a fresh id: an earlier settle's script may still be running.
-        let terminal_id = format!(
-            "settle-{}-{}",
-            script.id,
-            &uuid::Uuid::new_v4().simple().to_string()[..8]
-        );
-        let worktree = PathBuf::from(worktree);
         let run = {
-            let (thread_id, terminal_id) = (thread_id.clone(), terminal_id.clone());
+            let (thread_id, run_label) = (thread_id.clone(), run_label.clone());
             tokio::spawn(async move {
-                let context = kiln_git::scripts::ScriptContext {
-                    project_root: &root,
-                    worktree_path: Some(&worktree),
-                    extra_env: Default::default(),
-                };
-                match kiln_git::scripts::run_project_script(&script, &context).await {
+                match kiln_git::scripts::wait_project_script(child).await {
                     Ok(run) if run.exit_code == Some(0) => {}
                     Ok(run) => tracing::warn!(
-                        thread = %thread_id, terminal_id, exit_code = ?run.exit_code,
+                        thread = %thread_id, run_label, exit_code = ?run.exit_code,
                         output = %run.output, "settle script failed"
                     ),
                     Err(error) => tracing::warn!(
-                        thread = %thread_id, terminal_id, %error, "settle script could not run"
+                        thread = %thread_id, run_label, %error, "settle script failed"
                     ),
                 }
             })
@@ -221,7 +239,7 @@ impl SettleScripts {
             .is_err()
         {
             tracing::warn!(
-                thread = %thread_id, terminal_id,
+                thread = %thread_id, run_label,
                 "settle script still running; starting the next one"
             );
         }

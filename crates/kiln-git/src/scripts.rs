@@ -96,16 +96,32 @@ pub struct ScriptRun {
     pub output: String,
 }
 
-/// Run `script` to completion and collect its output.
-pub async fn run_project_script(
+/// Start `script`, collecting its output; [`wait_project_script`] finishes it. An error means
+/// it never started (no shell, or its cwd cannot be entered).
+pub fn start_project_script(
     script: &ProjectScript,
     ctx: &ScriptContext<'_>,
-) -> Result<ScriptRun> {
-    let out = project_script_command(script, ctx).output().await?;
+) -> Result<tokio::process::Child> {
+    let mut cmd = project_script_command(script, ctx);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    Ok(cmd.spawn()?)
+}
+
+/// Wait for a script [`start_project_script`] started.
+pub async fn wait_project_script(child: tokio::process::Child) -> Result<ScriptRun> {
+    let out = child.wait_with_output().await?;
     let mut output = String::from_utf8_lossy(&out.stdout).into_owned();
     output.push_str(&String::from_utf8_lossy(&out.stderr));
     Ok(ScriptRun {
         exit_code: out.status.code(),
         output,
     })
+}
+
+/// Run `script` to completion and collect its output.
+pub async fn run_project_script(
+    script: &ProjectScript,
+    ctx: &ScriptContext<'_>,
+) -> Result<ScriptRun> {
+    wait_project_script(start_project_script(script, ctx)?).await
 }

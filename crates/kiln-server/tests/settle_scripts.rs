@@ -459,3 +459,30 @@ async fn a_child_thread_sharing_its_parents_worktree_runs_no_script() {
     fake.release("parent");
     harness.stop().await;
 }
+
+/// T3's "retries the settle script on a re-emitted settlement after a failed start": a script
+/// that could not start does not count as this settlement's run.
+#[tokio::test]
+async fn a_script_that_failed_to_start_runs_when_the_settlement_is_re_emitted() {
+    use std::os::unix::fs::PermissionsExt;
+    let fake = FakeProvider::new();
+    let harness = Harness::start_fake(&fake).await;
+    let repo = init_repo();
+    let worktree = add_worktree(repo.path(), "work");
+    let mut rpc = rpc_setup(&harness, repo.path()).await;
+    create_thread(&mut rpc, "t", Some(&worktree)).await;
+    let at = "2026-01-01T00:00:00.000Z";
+    let settle_at = |command: &str| json!({"type": "thread.settle", "commandId": command, "threadId": "t", "settledAt": at});
+    // The shell cannot enter the worktree, so the script cannot start.
+    std::fs::set_permissions(&worktree, std::fs::Permissions::from_mode(0o000)).unwrap();
+    rpc.ok("orchestration.dispatchCommand", settle_at("s1"))
+        .await;
+    probe(&mut rpc, repo.path(), "probe").await;
+    std::fs::set_permissions(&worktree, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(runs_in(&worktree), 0);
+
+    rpc.ok("orchestration.dispatchCommand", settle_at("s2"))
+        .await;
+    until(|| runs_in(&worktree) == 1).await;
+    harness.stop().await;
+}
