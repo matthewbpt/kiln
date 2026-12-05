@@ -297,8 +297,15 @@ fn the_terminal_drawer_toggles_runs_a_shell_and_takes_typed_input(cx: &mut TestA
         screen(cx, &workspace)
     );
 
-    // Toggling again hides the drawer but keeps the terminal alive.
-    step(cx, &|window, cx| window.press("secondary-j", cx));
+    // Toggling again hides the drawer but keeps the terminal alive. The terminal has focus, and
+    // on Linux a plain ctrl-<letter> belongs to the shell there (ctrl-j is a line feed), so the
+    // toggle is ctrl-shift-j (see `keymap.rs`); ⌘J needs no such detour on macOS.
+    let toggle_in_terminal = if cfg!(target_os = "macos") {
+        "cmd-j"
+    } else {
+        "ctrl-shift-j"
+    };
+    step(cx, &|window, cx| window.press(toggle_in_terminal, cx));
     assert!(!workspace.read_with(cx, |ws, _| ws.terminal_open()));
     assert_eq!(workspace.read_with(cx, |ws, _| ws.terminal_count()), 1);
     step(cx, &|window, cx| window.press("secondary-j", cx));
