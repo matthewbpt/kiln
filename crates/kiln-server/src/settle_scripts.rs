@@ -16,7 +16,7 @@ use kiln_protocol::ids::ThreadId;
 use kiln_protocol::orchestration::{EventBody, SettledOverride, ThreadChange, ThreadShell};
 use kiln_protocol::time::Timestamp;
 use kiln_store::NewEvent;
-use tokio::sync::{Semaphore, broadcast, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::orchestrator::Orchestrator;
 use crate::terminal::TerminalManager;
@@ -32,8 +32,9 @@ struct SettleScripts {
 struct Inner {
     orchestrator: Orchestrator,
     terminals: TerminalManager,
-    /// One settle script at a time: a script may clean up across the repository.
-    slot: Semaphore,
+    /// Settle scripts wait here, in settlement order, for the one runner: a script may clean up
+    /// across the repository, so only one runs at a time (T3's `Semaphore(1)`).
+    queue: mpsc::UnboundedSender<(ThreadId, String)>,
     slot_timeout: Duration,
     /// The settlement each thread last ran its script for.
     ran_at: Mutex<HashMap<ThreadId, Timestamp>>,
@@ -47,15 +48,30 @@ pub fn spawn(
     mut shutdown: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     let mut events = orchestrator.subscribe();
+    let (queue, mut queued) = mpsc::unbounded_channel();
     let scripts = SettleScripts {
         inner: Arc::new(Inner {
             orchestrator,
             terminals,
-            slot: Semaphore::new(1),
+            queue,
             slot_timeout,
             ran_at: Mutex::new(HashMap::new()),
         }),
     };
+    let runner = scripts.clone();
+    let mut stopping = shutdown.clone();
+    tokio::spawn(async move {
+        loop {
+            let (thread_id, worktree) = tokio::select! {
+                next = queued.recv() => match next {
+                    Some(next) => next,
+                    None => return,
+                },
+                _ = stopping.wait_for(|stop| *stop) => return,
+            };
+            runner.run_settle_script(&thread_id, &worktree).await;
+        }
+    });
     tokio::spawn(async move {
         loop {
             let batch = tokio::select! {
@@ -108,17 +124,10 @@ impl SettleScripts {
         let Some(worktree) = settled.worktree_path else {
             return;
         };
-        let scripts = self.clone();
-        let thread_id = thread_id.clone();
-        tokio::spawn(async move {
-            let Ok(_slot) = scripts.inner.slot.acquire().await else {
-                return;
-            };
-            scripts.run_settle_script(&thread_id, &worktree).await;
-        });
+        let _ = self.inner.queue.send((thread_id.clone(), worktree));
     }
 
-    /// `runSettleScript`, with the slot held: the thread may have re-engaged, moved or gone
+    /// `runSettleScript`, on the runner: the thread may have re-engaged, moved or gone
     /// while queued, so everything is read again.
     async fn run_settle_script(&self, thread_id: &ThreadId, worktree: &str) {
         let Some(thread) = self.thread(thread_id).await.filter(is_settled) else {
