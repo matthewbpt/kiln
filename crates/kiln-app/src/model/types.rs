@@ -473,7 +473,25 @@ pub enum ToolStatus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ApprovalDecision {
     Approve,
+    ApproveForSession,
+    ApproveAlways,
     Deny,
+    Cancel,
+}
+
+impl ApprovalDecision {
+    pub fn is_approved(self) -> bool {
+        matches!(
+            self,
+            Self::Approve | Self::ApproveForSession | Self::ApproveAlways
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApprovalOption {
+    pub decision: ApprovalDecision,
+    pub label: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -526,6 +544,8 @@ pub enum ItemKind {
         request_id: RequestId,
         summary: String,
         detail: String,
+        app_name: Option<String>,
+        options: Vec<ApprovalOption>,
         state: ApprovalState,
     },
     /// The agent asks the user one or more questions (`user_input_request`).

@@ -792,7 +792,7 @@ impl Backend for DemoBackend {
                     let inner = self.inner.clone();
                     let tid = thread_id.clone();
                     let task = self.handle.spawn(async move {
-                        if decision == ApprovalDecision::Approve {
+                        if decision.is_approved() {
                             finish_turn(&inner, &tid, &prompt).await;
                         } else {
                             let mut g = inner.lock().unwrap();
@@ -1537,6 +1537,8 @@ async fn fake_turn(
                     request_id: request,
                     summary: "Run command: cargo test --workspace".into(),
                     detail: "$ cargo test --workspace".into(),
+                    app_name: None,
+                    options: Vec::new(),
                     state: ApprovalState::Pending,
                 },
             },
@@ -1958,6 +1960,8 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
                 request_id: RequestId::new("req-demo"),
                 summary: "Run command: cargo test -p kiln-app".into(),
                 detail: "$ cargo test -p kiln-app".into(),
+                app_name: None,
+                options: Vec::new(),
                 state: ApprovalState::Pending,
             },
         ),

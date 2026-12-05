@@ -646,6 +646,7 @@ fn a_pending_runtime_request_is_a_pending_approval() {
         summary,
         detail,
         state,
+        ..
     } = &item.kind
     else {
         panic!("{item:?}")
@@ -654,6 +655,52 @@ fn a_pending_runtime_request_is_a_pending_approval() {
     assert_eq!(summary, "Run `cargo test`?");
     assert_eq!(detail, "It touches the network");
     assert_eq!(*state, ApprovalState::Pending);
+}
+
+#[test]
+fn an_mcp_approval_keeps_the_app_name_and_offered_choices() {
+    let mut value = serde_json::to_value(approval_projection("pending", None)).unwrap();
+    let item = &mut value["visibleTurnItems"][0]["item"];
+    item["requestKind"] = json!("mcp-elicitation");
+    item["appName"] = json!("Google Chrome");
+    item["options"] = json!([
+        {"decision": "cancel", "label": "Cancel"},
+        {"decision": "decline", "label": "Decline"},
+        {"decision": "acceptAlways", "label": "Always allow"},
+        {"decision": "accept", "label": "Approve"}
+    ]);
+    value["runtimeRequests"][0]["kind"] = json!("mcp-elicitation");
+    let projection = serde_json::from_value(value).unwrap();
+    let transcript = transcript(&projection);
+    let ItemKind::Approval {
+        app_name, options, ..
+    } = &transcript[0].kind
+    else {
+        panic!("no approval item: {transcript:?}");
+    };
+    assert_eq!(app_name.as_deref(), Some("Google Chrome"));
+    assert_eq!(
+        options
+            .iter()
+            .map(|option| option.label.as_str())
+            .collect::<Vec<_>>(),
+        ["Cancel", "Decline", "Always allow", "Approve"]
+    );
+    for (option, decision) in options
+        .iter()
+        .zip(["cancel", "decline", "acceptAlways", "accept"])
+    {
+        let response = dispatch_command(
+            &Command::RespondToApproval {
+                thread_id: ThreadId::new("thread"),
+                request_id: RequestId::new("req-1"),
+                decision: option.decision,
+            },
+            &ThreadFacts::default(),
+        )
+        .unwrap();
+        assert_eq!(as_json(&response)["decision"], decision);
+    }
 }
 
 #[test]
