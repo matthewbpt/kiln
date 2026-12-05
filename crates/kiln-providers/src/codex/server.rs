@@ -40,9 +40,14 @@ pub(crate) enum Routed {
     Closed,
 }
 
+struct ThreadRoute {
+    sender: mpsc::UnboundedSender<Routed>,
+    active_turn_id: Option<String>,
+}
+
 #[derive(Default)]
 struct Routes {
-    threads: HashMap<String, mpsc::UnboundedSender<Routed>>,
+    threads: HashMap<String, ThreadRoute>,
     /// Notifications that arrived for a thread before its session registered.
     unclaimed: HashMap<String, Vec<Routed>>,
     /// Threads whose session closed; their late traffic is dropped, not buffered.
@@ -149,8 +154,21 @@ impl AppServer {
         if self.peer.is_closed() {
             let _ = tx.send(Routed::Closed);
         }
-        routes.threads.insert(thread_id.to_string(), tx);
+        routes.threads.insert(
+            thread_id.to_string(),
+            ThreadRoute {
+                sender: tx,
+                active_turn_id: None,
+            },
+        );
         rx
+    }
+
+    pub fn set_active_turn(&self, thread_id: &str, turn_id: Option<&str>) {
+        let mut routes = self.routes.lock().expect("routes");
+        if let Some(route) = routes.threads.get_mut(thread_id) {
+            route.active_turn_id = turn_id.map(str::to_owned);
+        }
     }
 
     pub fn unregister(&self, thread_id: &str) {
@@ -190,7 +208,7 @@ async fn route(
                     if !windows.is_empty() {
                         let routes = routes.lock().expect("routes");
                         for route in routes.threads.values() {
-                            let _ = route.send(Routed::Usage(windows.clone()));
+                            let _ = route.sender.send(Routed::Usage(windows.clone()));
                         }
                     }
                     continue;
@@ -200,12 +218,22 @@ async fn route(
                     continue;
                 };
                 let mut routes = routes.lock().expect("routes");
+                let turn_started = if method == "turn/started" {
+                    params["turn"]["id"].as_str().map(str::to_owned)
+                } else {
+                    None
+                };
                 let routed = Routed::Notification { method, params };
-                match routes.threads.get(&thread) {
+                let released = routes.released.contains(&thread);
+                match routes.threads.get_mut(&thread) {
                     Some(route) => {
-                        let _ = route.send(routed);
+                        // This notification can arrive before the actor receives the start reply.
+                        if let Some(turn_id) = turn_started {
+                            route.active_turn_id = Some(turn_id);
+                        }
+                        let _ = route.sender.send(routed);
                     }
-                    None if routes.released.contains(&thread) => {}
+                    None if released => {}
                     None => {
                         if routes.unclaimed.len() < UNCLAIMED_THREADS
                             || routes.unclaimed.contains_key(&thread)
@@ -219,9 +247,25 @@ async fn route(
                 }
             }
             Inbound::Request { id, method, params } => {
-                let route = thread_of(&method, &params).and_then(|thread| {
-                    routes.lock().expect("routes").threads.get(&thread).cloned()
-                });
+                let route = {
+                    let routes = routes.lock().expect("routes");
+                    let by_turn = if method == elicitation::METHOD {
+                        params["turnId"].as_str().and_then(|turn_id| {
+                            routes
+                                .threads
+                                .values()
+                                .find(|route| route.active_turn_id.as_deref() == Some(turn_id))
+                        })
+                    } else {
+                        None
+                    };
+                    by_turn
+                        .or_else(|| {
+                            thread_of(&method, &params)
+                                .and_then(|thread| routes.threads.get(&thread))
+                        })
+                        .map(|route| route.sender.clone())
+                };
                 let routed = Routed::Request {
                     id: id.clone(),
                     method: method.clone(),
@@ -245,7 +289,7 @@ async fn route(
     // The process is gone: tell every session.
     let mut routes = routes.lock().expect("routes");
     for (_, route) in routes.threads.drain() {
-        let _ = route.send(Routed::Closed);
+        let _ = route.sender.send(Routed::Closed);
     }
     routes.unclaimed.clear();
 }

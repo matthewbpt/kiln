@@ -360,6 +360,8 @@ impl Actor {
             .ok_or_else(|| ProviderError::Protocol("turn/start returned no turn id".into()))?;
         // Sent with the first turn only; Codex keeps it for the thread.
         self.instructions = None;
+        self.server
+            .set_active_turn(&self.native_thread_id, Some(native_turn_id));
         let mut out = Vec::new();
         self.turn = Some(ActiveTurn::start(
             &input.provider_turn_id,
@@ -468,6 +470,7 @@ impl Actor {
                     .and_then(|turn| turn.on_notification(&method, &params, &mut out));
                 if let Some(terminal) = terminal {
                     self.turn = None;
+                    self.server.set_active_turn(&self.native_thread_id, None);
                     out.push(ProviderEvent::TurnTerminal(terminal));
                 }
                 self.emit(out);
@@ -529,9 +532,11 @@ impl Actor {
             return Some(elicitation::cancel());
         };
         let Some(turn) = self.turn.as_mut().filter(|turn| {
-            params["threadId"].as_str() == Some(&self.native_thread_id)
-                && (params["turnId"].is_null()
-                    || params["turnId"].as_str() == Some(&turn.native_turn_id))
+            if params["turnId"].is_null() {
+                params["threadId"].as_str() == Some(&self.native_thread_id)
+            } else {
+                params["turnId"].as_str() == Some(&turn.native_turn_id)
+            }
         }) else {
             tracing::warn!(%server_name, "cancelled an MCP elicitation without an active Codex turn");
             return Some(elicitation::cancel());

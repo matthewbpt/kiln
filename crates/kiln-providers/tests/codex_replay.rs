@@ -442,7 +442,10 @@ async fn mcp_elicitation_prompts_and_returns_the_selected_decision() {
 async fn mcp_elicitations_without_a_matching_turn_or_supported_form_cancel() {
     for edit in [
         (|params: &mut Value| params["turnId"] = json!("different-turn")) as fn(&mut Value),
-        |params| params["threadId"] = json!("unregistered-thread"),
+        |params| {
+            params["threadId"] = json!("unregistered-thread");
+            params["turnId"] = json!("different-turn");
+        },
         |params| {
             params.as_object_mut().unwrap().remove("requestedSchema");
             params["mode"] = json!("url");
@@ -466,6 +469,22 @@ async fn mcp_elicitations_without_a_matching_turn_or_supported_form_cancel() {
         );
         session.close().await;
     }
+}
+
+#[tokio::test]
+async fn an_explicit_turn_id_routes_an_elicitation_to_its_owner() {
+    let replay = elicitation_replay(
+        |params| params["threadId"] = json!("unregistered-thread"),
+        json!({"action": "accept", "content": {"approval": "once"}}),
+    );
+    let (session, mut events) = codex::open(&replay, RuntimeMode::FullAccess).await;
+    session
+        .start_turn(turn("turn-1", "msg-1", &replay.prompts()[0]))
+        .await
+        .unwrap();
+    collect_turn(&mut events).await;
+    replay.script.finished().await.unwrap();
+    session.close().await;
 }
 
 #[tokio::test]
