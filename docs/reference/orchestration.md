@@ -1109,9 +1109,9 @@ order: project override, then environment setting, then `t3.json`, then the buil
   clean`). **Kiln:** `kiln-server/src/settle_scripts.rs` (SETTLE1). Scripts run as Kiln's setup
   scripts do, as a child process (`kiln_git::scripts::run_project_script`) in the worktree with
   `T3CODE_PROJECT_ROOT` / `T3CODE_WORKTREE_PATH`, not in a PTY terminal; the terminal id only
-  labels the run in logs. The scripts are the project's own, else `t3.json`'s. The slot is a FIFO
+  labels the run in logs. The scripts are the project's own, else `t3.json`'s (Kiln ids them `t3-json-<n>`). A script that could not start (T3: `runForThread` failed) does not count as the settlement's run, so a re-emitted `thread.settled` with the same `settledAt` tries again. The slot is a FIFO
   queue with one runner, so scripts run in settlement order. A thread whose `worktreePath`
-  changed between settling and its turn is skipped. The terminal manager keeps `stopOnSettle`
+  changed between settling and its turn is skipped (T3 reads the path only once the slot is held and would run in the new one; the ticket asked for the skip). The terminal manager keeps `stopOnSettle`
   per session and closes those on settle. Not yet: T3's `closeIdle` on settle (closing idle
   shells, needs a subprocess inspector) and `PendingSettleScripts` (storage cleanup keeping a
   queued script's worktree; Kiln has no storage cleanup).
