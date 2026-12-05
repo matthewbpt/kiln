@@ -388,12 +388,14 @@ impl Orchestrator {
     /// the store says may still have work are offered to them, so a home full of delivered
     /// delegations reads none of them in full.
     pub(crate) async fn settle_delegations_after_restart(&self) {
-        let Ok(mut threads) = self
+        let mut threads = std::collections::BTreeSet::new();
+        match self
             .blocking(|store| store.threads_awaiting_settlement())
             .await
-        else {
-            return;
-        };
+        {
+            Ok(awaiting) => threads.extend(awaiting),
+            Err(error) => tracing::warn!(%error, "could not list delegations to settle"),
+        }
         // A parent whose delegated tasks are all remote has no local child to lead it here.
         if let Ok(parents) = self
             .blocking(|store| store.threads_with_finished_remote_tasks())
@@ -401,7 +403,6 @@ impl Orchestrator {
         {
             threads.extend(parents);
         }
-        let threads: std::collections::BTreeSet<_> = threads.into_iter().collect();
         for thread_id in threads {
             self.settle_delegation(&thread_id).await;
         }

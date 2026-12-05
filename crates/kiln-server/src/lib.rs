@@ -361,7 +361,7 @@ impl App {
         // Learn up front whether scratch threads are possible; configs read the answer.
         let _ = orchestrator.scratch_workspace_root().await;
         // Settled before the first request can start a run for recovery to interrupt.
-        effects::recover(&orchestrator).await;
+        let settling = effects::recover(&orchestrator).await;
         let mcp = kiln_mcp::McpServer::new(
             std::sync::Arc::new(
                 crate::mcp_api::OrchestratorApi::new(orchestrator.clone())
@@ -405,6 +405,7 @@ impl App {
             self.state.shutdown.clone(),
             self.options.effect_workers.max(1),
         );
+        workers.push(settling);
         workers.push(settlement::spawn(
             orchestrator.clone(),
             self.state.home.clone(),

@@ -447,6 +447,8 @@ async fn a_restart_does_not_read_delegations_that_were_already_delivered() {
     // the threads in full.
     let fake = FakeProvider::new();
     let harness = Harness::start_fake_in(home, &fake).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(harness.server.orchestrator().store().projection_loads(), 0);
+    let store = harness.server.orchestrator().store().clone();
+    // Stopping waits for the restart's settlement replay to finish.
+    harness.stop().await;
+    assert_eq!(store.projection_loads(), 0);
 }

@@ -659,20 +659,25 @@ impl Store {
 
     /// The threads delegation settlement may still have work on, without reading any thread in
     /// full: children of a local delegated task that has no result recorded yet (or is not
-    /// terminal), and threads with a delegated-completion wake still claimed by a cohort run.
-    /// Every other thread's settlement is a no-op, so a restart need offer only these.
+    /// terminal), and threads with a delegated-completion wake still claimed by a cohort run;
+    /// deleted threads left out. Every other thread's settlement is a no-op, so a restart need
+    /// offer only these.
     pub fn threads_awaiting_settlement(&self) -> Result<Vec<ThreadId>> {
         self.read(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT json_extract(payload_json, '$.childThreadId') FROM projection_subagents
-                 WHERE json_extract(payload_json, '$.origin') = 'app_owned'
-                   AND json_extract(payload_json, '$.childThreadId') IS NOT NULL
-                   AND (json_extract(payload_json, '$.result') IS NULL
-                        OR json_extract(payload_json, '$.status')
-                           NOT IN ('completed', 'failed', 'cancelled', 'interrupted'))
-                 UNION
-                 SELECT thread_id FROM projection_runs
-                 WHERE json_extract(payload_json, '$.delegatedCompletion.delivery') IS NOT NULL
+                "SELECT candidate FROM (
+                   SELECT json_extract(payload_json, '$.childThreadId') AS candidate
+                   FROM projection_subagents
+                   WHERE json_extract(payload_json, '$.origin') = 'app_owned'
+                     AND json_extract(payload_json, '$.childThreadId') IS NOT NULL
+                     AND (json_extract(payload_json, '$.result') IS NULL
+                          OR json_extract(payload_json, '$.status')
+                             NOT IN ('completed', 'failed', 'cancelled', 'interrupted'))
+                   UNION
+                   SELECT thread_id FROM projection_runs
+                   WHERE json_extract(payload_json, '$.delegatedCompletion.delivery') IS NOT NULL
+                 )
+                 JOIN projection_threads ON thread_id = candidate AND deleted_at IS NULL
                  ORDER BY 1",
             )?;
             let mut rows = stmt.query([])?;
