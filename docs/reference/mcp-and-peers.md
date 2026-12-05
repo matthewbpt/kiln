@@ -926,7 +926,7 @@ peer-link session.
   from A carry the `T3-Sender-Thread` name.
 - `@`-mentions can reference threads on linked machines.
 
-### 3.11 Kiln-only extensions (LINK1, LINK2): linking both ways, discovery, access requests, remote worktree tasks
+### 3.11 Kiln-only extensions (LINK1–LINK3): machines, linking both ways, discovery, access requests, remote worktree tasks
 
 **None of this is T3 wire.** Every route and RPC here is new and namespaced `kiln`; a real T3 peer
 answers 404 / unknown method and Kiln degrades to T3's one-way behaviour. Nothing T3 sends or
@@ -936,6 +936,42 @@ T3 itself offers "Also link … back" only from a client connected to **both** m
 `access:write` sessions (`packages/client-runtime/src/linkBatch.ts` `linkBackOffer`: the client
 mints a code on the source with its own session and calls `peerLinks.link` on the target). Kiln
 adds a server-to-server path for the common case where the client only knows one side.
+
+#### Machines: environments and links (LINK3, app only)
+
+Two different things connect machines, and the app keeps them apart in plain words:
+
+- An **environment** ("In this app"): this app connects to that machine's server as a client
+  (pairing link or code, `oauth/token`), so its projects and threads appear in this app. Nothing
+  changes on either server's links.
+- A **link**: server to server (§3.1), so agents on one machine can use the other. One-way; the
+  two directions are two links, each with its own access: "Agents here can use it" (this
+  computer's server → it) and "Its agents can use this machine" (it → this computer).
+
+Settings → Connections shows one **Machines** list, a row per environment id, merging the saved
+environments, the links this computer's server holds (`peerLinks.list`), the links each saved
+environment holds (its `peerLinks.list`, read with this app's session there when it has
+`access:read`: that is how "Its agents can use this machine" is known; for a machine not in this
+app it is shown as not known), and found machines. Each row has a switch per part with a
+one-line explanation, its access and status, Kiln/T3, and reachability.
+
+- **Turning a link on directly** is T3's `linkWithMintedCode`
+  (`packages/client-runtime/src/linkBatch.ts`, minting in `state/peerPairingCode.ts`): with this
+  app's session on the machine linked **to**, `POST /api/auth/pairing-token {label: "T3 Code link",
+  access, purpose: "peer-link"}` (needs `access:write`, and its descriptor's
+  `peerLinkPairingCodes`; the answer must be a peer-link code at that access), then `peerLinks.link`
+  on the other with the addresses the app has for it (`directEndpoints`, this computer's network
+  addresses, the app's own base URL; loopback last), `expectedEnvironmentId` and `expectedLabel`.
+  Only T3 wire, so it works with T3 machines (`kiln-client::peer_links`). Offered when the app is
+  connected to both with `access:write` (from `GET /api/auth/session`), as T3's `linkBackOffer`.
+  Otherwise the row says why and offers an access request (found Kiln) or a link code.
+- **Turning off** asks first: "Agents here can use it" → `peerLinks.unlink` here; "Its agents can
+  use this machine" → `peerLinks.unlink {environmentId: <this computer>}` on it through the app's
+  session there; "In this app" → remove the saved environment.
+- **Live:** the lists are read when Settings opens, when an environment connects, after each
+  change the app makes, and whenever an access request settles (a sent one is answered or
+  finished; one here is answered, collected, or linked back): the app re-reads links, every
+  machine's links and scopes, and devices.
 
 #### Link both ways
 
@@ -959,7 +995,7 @@ adds a server-to-server path for the common case where the client only knows one
   A full-access link's agents could already link B anywhere themselves, so this adds no power.
 - **404 / 405** (T3, or an older Kiln): "The other machine doesn't support linking back; link it
   from there."
-- **App:** Settings → Connections → Link has a *Link both ways* toggle with the reverse access;
+- **App:** Settings → Connections → Link with a code has a *Link both ways* toggle with the reverse access;
   after `peerLinks.link` succeeds the app calls `kiln.peerLinks.linkBack` and shows the outcome
   under the links. It does **not** also add each side to the other's saved environments: a saved
   environment needs a client credential with scopes on the other machine, which T3 hands out only
@@ -975,27 +1011,57 @@ adds a server-to-server path for the common case where the client only knows one
   `%h`, `Include` with `~` and globs relative to `~/.ssh`, a `Match` block making later values
   uncertain; known hosts not already named by an alias, skipping hashed entries and patterns).
 - **Probe:** `GET /.well-known/t3/environment` on ports 3773 and 3774 of each host, 1.5 s timeout,
-  all at once, no redirects. A machine that also answers `GET /api/kiln/peer-link/access-requests`
-  (below) is Kiln; otherwise T3. One row per environment id (Tailscale first), this machine left
+  all at once, no redirects. A machine whose `GET /api/kiln/peer-link/access-requests`
+  (below) answers Kiln's `{kiln: true}` is Kiln; otherwise T3 (a current real T3 answers that
+  path with its web app's page, `200 text/html`, not `404`). One row per environment id (Tailscale first), this machine left
   out. The app marks rows Linked (this computer's server has a link) or Saved (an environment this
   app connects to). mDNS is not used (deferred).
 
 #### Access requests
 
-- `GET /api/kiln/peer-link/access-requests` → `{kiln: true, acceptsAccessRequests}` (setting and
-  Linked environments both on). Unauthenticated; says nothing else.
-- `POST /api/kiln/peer-link/access-requests` `{environmentId, label, requestedAccess}` →
-  `{requestId, pollToken, expiresAt}`. Refusals: `403 origin_not_allowed` (any `Origin` header),
+- `GET /api/kiln/peer-link/access-requests` → `{kiln: true, acceptsAccessRequests, version: 2}`
+  (setting and Linked environments both on; LINK1 Kilns omit `version`, meaning 1).
+  Unauthenticated; says nothing else.
+- `POST /api/kiln/peer-link/access-requests` `{environmentId, label, requestedAccess, version?: 2,
+  parts?}` → `{requestId, pollToken, expiresAt}`. Version 2 `parts` (named from the requester A's
+  side, each `{access}`, at least one): `environment` (show B in A's app), `link` (A → B),
+  `linkBack` (B → A). Without `version: 2` + `parts` the request is the link at
+  `requestedAccess` (version 1). Refusals: `403 origin_not_allowed` (any `Origin` header),
   `403 access_requests_off`, `403 source_not_allowed`, `400 invalid_request`, `429 rate_limited`,
   `429 too_many_pending`.
 - `GET /api/kiln/peer-link/access-requests/<id>` with `authorization: Bearer <pollToken>` →
-  `{status: pending|denied|expired|collected}` or, once, `{status:"approved", pairingCode,
-  access}`. Unknown id or wrong token: `404`. Responses are `no-store`.
+  `{status: pending|denied|expired|collected}` or, once, `{status:"approved", parts (granted),
+  pairingCode?, access? (the link), client?: {credential, access, expiresAt}, linkBack?:
+  {access}}`. Unknown id or wrong token: `404`. Responses are `no-store`.
+- **Granting** (B): each part at most as asked (unticked → not granted; access never raised; an
+  answer granting nothing is a denial). `link` mints a one-use peer-link code at its access.
+  `environment` mints a one-use client pairing credential (request TTL) with scopes by access:
+  read-only → `orchestration:read, diagnostics:read, terminal:read, filesystem:read`; full access →
+  T3's standard set; anything between → those plus `orchestration:operate, terminal:operate,
+  filesystem:write, preview:operate, source-control:write` (no settings or access scopes).
+  `linkBack` records a one-use **allowance** for that request. The answering session must hold the
+  scopes it hands out.
+- **On A:** the link as before; the client pairing is kept (not in the snapshot) until the
+  session that sent the request calls `kiln.accessRequests.collect {requestId}` → `{environmentId,
+  label, url, credential, access, expiresAt}` (once), and the app pairs with it as Add environment
+  would; `linkBack` runs link-back (below) over the new (or existing) link at the granted access,
+  even below full access. The outgoing entry carries `parts: {<part>: {status:
+  pending|done|ready|collected|denied|failed|unsupported, message?}}` and `status: linked` (the
+  link was made), `approved` (something else was), `denied`, `expired` or `failed`.
+- **Old versions:** A reads the `GET` first. A version 1 Kiln gets a version 1 request for the
+  link only (other parts `unsupported`; with no link asked for A refuses up front). A version 1 A
+  asking a version 2 B is a link request as before, and its answer keeps `pairingCode` / `access`.
 - WebSocket RPCs: `kiln.accessRequests.subscribe` (`access:read`, stream of `{enabled, incoming,
-  outgoing}`), `.setEnabled {enabled}`, `.answer {requestId, approve, access?}` (approving at an
-  access needs its scopes), `.request {url, environmentId?, access}` (A sends and follows the
+  outgoing}`; incoming entries carry `parts`, `granted`, `collected`, `linkedBack`),
+  `.setEnabled {enabled}`, `.answer {requestId, approve, parts? | access?}` (approving needs the
+  scopes handed out), `.request {url, environmentId?, parts? | access}` (A sends and follows the
   request; on approval it calls `PeerLinks.link` with `expectedEnvironmentId` = the id discovery
-  saw, so the code is only spent on that environment).
+  saw, so the code is only spent on that environment), `.collect {requestId}` (`access:write`,
+  the asking session only).
+- **Link-back under an approval:** B's link-back route admits a link session below full access
+  only for an approved request's allowance whose environment id and source address match the
+  link-back request, at no more than the approved access; the allowance is spent once used and
+  lapses after twice the request TTL.
 - **Design: polling, not a callback.** B never connects to A and A exposes no new route; only the
   holder of the 256-bit poll token can collect the code, once.
 - **Limits:** off by default (`<home>/access-requests.json`); Linked environments must be on;
@@ -1005,9 +1071,13 @@ adds a server-to-server path for the common case where the client only knows one
   has the same TTL); labels and ids are trimmed to 80 characters. Turning the setting off denies
   what is waiting. Never auto-approved.
 - **App:** a prompt over the window for the oldest waiting request (label and id *as claimed*,
-  source address and Tailscale node name, access picker starting at the requested access, Approve
-  / Deny), and Settings → Sharing & access → *Allow access requests* with the same list.
-  *Request access* appears on found Kiln machines that accept requests, at the link form's access.
+  source address and Tailscale node name, then one checkbox per part asked — "Show this machine in
+  its app", "Let its agents use this machine", "Let agents here use it" — each with an access
+  picker starting at, and never above, what was asked; Approve / Deny), and Settings → Sharing &
+  access → *Allow access requests* with the same list. *Request access…* on a found Kiln that
+  takes requests opens a form with "Show it in this app", "Agents here can use it" and "Its agents
+  can use this machine" (the last needs the link this way, asked now or already there), each with
+  an access.
 
 #### Remote worktree tasks (LINK2)
 
@@ -1058,6 +1128,10 @@ Kiln runs the task in a worktree of its own when the other machine is a Kiln:
 | An approved request links the wrong machine on A's side | A links with `expectedEnvironmentId` = the id it discovered, so the code is only used against an address that answers as that environment. |
 | A compromised link uses link-back to plant a link on B | Only full-access links (which already control B) may ask; B never replaces an existing link; B probes the address and requires the claimed environment id; the new link is listed in B's Settings and can be forgotten. |
 | Link-back leaves a usable code on A | A revokes the minted code after B answers, used or not. |
+| A requester gains more than the user here meant | Every part is listed separately and can be unticked or lowered; nothing beyond what was asked is granted; the answering session must hold what it hands out. A client pairing below full access carries no settings or access scopes. |
+| Someone else collects the client pairing on A | It never appears in the snapshot; only the session that sent the request can collect it, once; it expires with the request. |
+| A different link session uses an approved link-back allowance | The allowance is bound to the request's environment id and source address, spent once, capped at the approved access, and lapses with the request; B still probes the address for that environment id. Anything else below full access is refused as before. |
+| Toggles in the app link machines nobody asked for | Direct linking needs a click on that row and this app's own `access:write` sessions on both machines (T3's `linkBackOffer` rule); turning off asks first. |
 | A huge or malformed request | Fields are length-limited and parsed strictly; failures are `400`. |
 
 ---

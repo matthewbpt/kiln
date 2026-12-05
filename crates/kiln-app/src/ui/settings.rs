@@ -21,14 +21,14 @@ use super::{
 use crate::model::LimitRecoverySetting;
 use crate::model::settings_nav::{NAV_GROUPS, NavKey, SettingsSection};
 use crate::model::{
-    Command, ConnectionState, EnvironmentId, EnvironmentKind, LinkAccess, LinkStatus,
-    LinkedEnvironment, ModelSelection, Preferences, SidebarListMode, ThemePreference,
+    Command, EnvironmentId, EnvironmentKind, LinkAccess, ModelSelection, Preferences,
+    SidebarListMode, ThemePreference,
 };
 use crate::theme::{self, ActiveTokens as _};
 
 pub(super) struct RenameState {
-    environment: EnvironmentId,
-    input: Entity<InputState>,
+    pub(super) environment: EnvironmentId,
+    pub(super) input: Entity<InputState>,
     _subscription: Subscription,
 }
 
@@ -255,13 +255,6 @@ impl Workspace {
         self.settings_link.as_ref().map(|form| form.target.clone())
     }
 
-    /// The access the link form is set to: what an access request asks for.
-    pub(super) fn settings_link_access(&self) -> LinkAccess {
-        self.settings_link
-            .as_ref()
-            .map_or_else(LinkAccess::default, |form| form.access)
-    }
-
     /// The backend's answer to [`Command::LinkEnvironment`].
     pub(super) fn finish_link_environment(&mut self, result: Result<Option<String>, String>) {
         let Some(form) = &mut self.settings_link else {
@@ -276,12 +269,6 @@ impl Workspace {
             }
             Err(message) => form.error = Some(message),
         }
-    }
-
-    fn unlink_environment(&mut self, id: &str, cx: &mut Context<Self>) {
-        let command = self.state.unlink_environment(id);
-        self.backend.execute(command);
-        cx.notify();
     }
 
     pub(super) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -304,7 +291,7 @@ impl Workspace {
         self.open_settings(window, cx);
     }
 
-    fn start_rename(
+    pub(super) fn start_rename(
         &mut self,
         id: &EnvironmentId,
         label: &str,
@@ -748,25 +735,17 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// Environments (T3's Connections page): the machines this app connects to, adding and
-    /// importing them, and the links this computer's server holds to others.
+    /// Connections (T3's Connections page): one Machines list (see [`super::machines`]): the
+    /// machines this app connects to, the links either way, and those found nearby; then
+    /// linking with a pairing code, as T3 does.
     fn settings_environments(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let tokens = *cx.tokens();
-        let mut environments = div().flex().flex_col().gap_1();
-        for env in self.state.environments().to_vec() {
-            environments = environments.child(self.render_environment_row(&env, cx));
-        }
-
-        let mut links = div().flex().flex_col().gap_1();
-        for link in self.state.linked_environments().to_vec() {
-            links = links.child(self.render_link_row(&link, cx));
-        }
-        if self.state.linked_environments().is_empty() {
-            links = links.child(hint(
-                "No linked environments. Link one so agents here can work on another machine.",
-                &tokens,
-            ));
-        }
+        let this_computer = self
+            .state
+            .environments()
+            .iter()
+            .find(|e| e.kind == EnvironmentKind::Local)
+            .cloned();
         // Off, nothing links: say where it is turned on.
         let off_notice = (self.state.linked_environments_enabled() == Some(false)).then(|| {
             div()
@@ -794,10 +773,6 @@ impl Workspace {
                         .child("."),
                 )
         });
-        let available = self
-            .settings_link
-            .is_some()
-            .then(|| self.render_available(super::available::PickInto::LinkForm, cx));
         let link_form = self.settings_link.as_ref().map(|form| {
             let link_back = form.link_back;
             let back_toggle = Button::new("settings-link-back")
@@ -888,7 +863,7 @@ impl Workspace {
                 .flex_col()
                 .gap_2()
                 .child(hint(
-                    "Link another machine: paste the link code from its Sharing & access (or `kiln-server environment link-code`), and choose what its agents may do here.",
+                    "Agents here can use another machine: paste a link code from its Sharing & access (or `kiln-server environment link-code`), and choose what agents here may do there. Works with T3 Code machines too.",
                     &tokens,
                 ))
                 .child(
@@ -905,7 +880,6 @@ impl Workspace {
                 )
                 .child(access_row)
                 .child(link_back_row)
-                .children(available)
                 .when_some(form.error.clone(), |d, error| {
                     d.child(
                         div()
@@ -931,6 +905,7 @@ impl Workspace {
                 )
         });
 
+        let machines = self.render_machines(cx);
         div()
             .flex()
             .flex_col()
@@ -940,35 +915,24 @@ impl Workspace {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(heading("Environments", &tokens))
-                    .child(environments)
-                    .child(
+                    .child(heading("Machines", &tokens))
+                    .children(this_computer.map(|env| {
                         div()
-                            .flex()
-                            .gap_2()
-                            .child(
-                                Button::new("settings-add-environment")
-                                    .outline()
-                                    .small()
-                                    .icon(IconName::Plus)
-                                    .label("Add environment…")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.settings_open = false;
-                                        this.open_add_environment(window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("settings-import")
-                                    .outline()
-                                    .small()
-                                    .icon(IconName::ArrowDown)
-                                    .label("Import from T3 Code…")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.settings_open = false;
-                                        this.open_import_wizard(window, cx);
-                                    })),
-                            ),
-                    ),
+                            .id(SharedString::from(format!(
+                                "settings-env-{}",
+                                env.id.as_str()
+                            )))
+                            .test_support()
+                            .text_xs()
+                            .text_color(tokens.muted_foreground)
+                            .child(format!(
+                                "This computer: {} · {}",
+                                env.label,
+                                env.connection.label()
+                            ))
+                    }))
+                    .children(off_notice)
+                    .child(machines),
             )
             .child(
                 div()
@@ -977,9 +941,7 @@ impl Workspace {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(heading("Linked environments", &tokens))
-                    .children(off_notice)
-                    .child(links)
+                    .child(heading("Link with a code", &tokens))
                     .children(self.settings_link_notice.clone().map(|notice| {
                         div()
                             .id("settings-link-notice")
@@ -1090,95 +1052,6 @@ impl Workspace {
             )
             .into_any_element()
     }
-
-    /// One environment: its status dot, name, and (when remote) rename / reconnect / remove.
-    fn render_environment_row(
-        &self,
-        env: &crate::model::Environment,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let tokens = *cx.tokens();
-        let local = env.kind == EnvironmentKind::Local;
-        let dot = match env.connection {
-            ConnectionState::Connected => tokens.success,
-            ConnectionState::Connecting | ConnectionState::Backoff => tokens.warning,
-            ConnectionState::AuthFailed => tokens.error,
-            ConnectionState::Disconnected => tokens.muted_foreground,
-        };
-        let renaming = self
-            .settings_rename
-            .as_ref()
-            .filter(|r| r.environment == env.id)
-            .map(|r| r.input.clone());
-        let (rename_id, reconnect_id, remove_id) = (env.id.clone(), env.id.clone(), env.id.clone());
-        let label = env.label.clone();
-        let key = env.id.as_str().to_owned();
-        div()
-            .id(SharedString::from(format!("settings-env-{key}")))
-            .test_support()
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_3()
-            .py_2()
-            .rounded_lg()
-            .border_1()
-            .border_color(tokens.border)
-            .child(div().flex_none().size(px(8.)).rounded_full().bg(dot))
-            .child(match renaming {
-                Some(input) => div().flex_1().child(Input::new(&input)).into_any_element(),
-                None => div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .child(div().truncate().child(env.label.clone()))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(tokens.muted_foreground)
-                            .child(format!(
-                                "{} · {}",
-                                if local { "This computer" } else { "Remote" },
-                                env.connection.label()
-                            )),
-                    )
-                    .into_any_element(),
-            })
-            .when(!local, |d| {
-                d.child(
-                    Button::new(SharedString::from(format!("rename-{key}")))
-                        .ghost()
-                        .small()
-                        .label("Rename")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.start_rename(&rename_id, &label, window, cx)
-                        })),
-                )
-                .child(
-                    Button::new(SharedString::from(format!("reconnect-{key}")))
-                        .ghost()
-                        .small()
-                        .label("Reconnect")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.execute(Some(Command::ReconnectEnvironment {
-                                environment_id: reconnect_id.clone(),
-                            }));
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    Button::new(SharedString::from(format!("remove-{key}")))
-                        .ghost()
-                        .small()
-                        .danger()
-                        .label("Remove")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.remove_environment(&remove_id, cx);
-                        })),
-                )
-            })
-    }
 }
 
 /// A section's small uppercase heading.
@@ -1256,58 +1129,5 @@ fn section_icon(section: SettingsSection) -> Glyph {
         SettingsSection::Access => Glyph::ShieldCheck,
         SettingsSection::Labs => Glyph::FlaskConical,
         SettingsSection::Archive => Glyph::Archive,
-    }
-}
-
-impl Workspace {
-    /// One link: its status dot, name, what it may do and how it answers, and Unlink.
-    fn render_link_row(
-        &self,
-        link: &LinkedEnvironment,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let tokens = *cx.tokens();
-        let dot = match link.status {
-            LinkStatus::Reachable => tokens.success,
-            LinkStatus::Unreachable => tokens.warning,
-            LinkStatus::Expired => tokens.error,
-        };
-        let id = link.environment_id.clone();
-        div()
-            .id(SharedString::from(format!("settings-link-{id}")))
-            .test_support()
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_3()
-            .py_2()
-            .rounded_lg()
-            .border_1()
-            .border_color(tokens.border)
-            .child(div().flex_none().size(px(8.)).rounded_full().bg(dot))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .child(div().truncate().child(link.label.clone()))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(tokens.muted_foreground)
-                            .child(link.detail()),
-                    ),
-            )
-            .child(
-                Button::new(SharedString::from(format!("unlink-{id}")))
-                    .ghost()
-                    .small()
-                    .danger()
-                    .label("Unlink")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.unlink_environment(&id, cx);
-                    })),
-            )
     }
 }

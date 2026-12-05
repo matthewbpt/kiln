@@ -95,7 +95,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let tokens = *cx.tokens();
-        let available = self.render_available(super::available::PickInto::AddEnvironment, cx);
+        let available = self.render_available(cx);
         let dialog = self.add_environment.as_ref().expect("dialog is open");
         let label = |text: &'static str| {
             div()

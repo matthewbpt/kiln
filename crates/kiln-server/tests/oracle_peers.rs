@@ -576,9 +576,11 @@ async fn linking_back_from_a_real_t3_degrades_to_a_one_way_link() {
     assert_eq!(back["reason"], "version", "{back}");
     let listed = rpc.ok("peerLinks.list", json!({})).await;
     assert_eq!(listed["links"][0]["environmentId"], linked["environmentId"]);
-    // Nor does it take access requests: discovery would show it as T3.
+    // Nor does it take access requests: whatever it answers there (404, or its web app's page)
+    // is not Kiln's `{kiln: true}`, so discovery shows it as T3.
     let info = reqwest::get(format!("{url}/api/kiln/peer-link/access-requests"))
         .await
         .unwrap();
-    assert_eq!(info.status(), 404);
+    let body: Value = info.json().await.unwrap_or(Value::Null);
+    assert_ne!(body["kiln"], true, "{body}");
 }

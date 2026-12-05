@@ -905,8 +905,8 @@ fn settings_change_the_theme_the_default_model_and_manage_environments(cx: &mut 
         assert!(window.try_find("reconnect-env-devbox").is_some());
         assert!(window.try_find("reconnect-env-local").is_none());
         window.click("reconnect-env-devbox", cx);
-        // Removing asks first.
-        window.click("remove-env-devbox", cx);
+        // Removing (turning "In this app" off) asks first.
+        window.click("machine-toggle-in-app-env-devbox", cx);
         window.render_frame(cx);
         assert!(window.try_find("confirm-dialog").is_some());
         window.click("confirm-accept", cx);
@@ -937,7 +937,9 @@ fn settings_change_the_theme_the_default_model_and_manage_environments(cx: &mut 
 }
 
 #[gpui_kit::test]
-fn settings_list_the_linked_environments_and_unlink_one(cx: &mut TestAppContext) {
+fn the_machines_list_merges_environments_and_links_and_forgets_a_link_once_confirmed(
+    cx: &mut TestAppContext,
+) {
     use kiln_app::model::{LinkAccess, LinkStatus, LinkedEnvironment};
     let link = |id: &str, label: &str, status| LinkedEnvironment {
         environment_id: id.to_owned(),
@@ -948,7 +950,7 @@ fn settings_list_the_linked_environments_and_unlink_one(cx: &mut TestAppContext)
         expires_at: None,
         last_error: None,
     };
-    let (window, _workspace, commands, _, pushed) = open_with_hooks(cx);
+    let (window, _workspace, commands, _, pushed) = open_sized(cx, size(px(1200.), px(1600.)));
     let step = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
         cx.update_window(window.into(), |_, window, cx| f(window, cx))
             .unwrap();
@@ -959,43 +961,259 @@ fn settings_list_the_linked_environments_and_unlink_one(cx: &mut TestAppContext)
         window.render_frame(cx);
         window.click("settings-nav-connections", cx);
         window.render_frame(cx);
-        assert!(window.try_find("settings-linked-environments").is_some());
-        assert!(window.try_find("settings-link-env-b").is_none(), "none yet");
+        assert!(window.try_find("settings-machines").is_some());
+        // The saved environment is a machine "in this app"; this computer is not listed.
+        assert!(window.try_find("machine-env-devbox").is_some());
+        assert!(window.try_find("machine-env-local").is_none());
+        assert!(window.try_find("machine-env-b").is_none(), "none yet");
     });
 
-    // What the server reports is listed; an unreachable one still is.
+    // A link to a machine not in this app gets its own row; a link to the saved one joins its
+    // row.
     let tx = pushed.borrow().clone().unwrap();
     tx.try_send(Update::LinksLoaded(vec![
         link("env-b", "Yoga", LinkStatus::Reachable),
-        link("env-c", "Box", LinkStatus::Unreachable),
+        link("env-devbox", "devbox", LinkStatus::Unreachable),
     ]))
     .unwrap();
     cx.run_until_parked();
     step(cx, &|window, cx| {
         window.render_frame(cx);
-        assert!(window.try_find("settings-link-env-b").is_some());
-        assert!(window.try_find("settings-link-env-c").is_some());
-        window.click("unlink-env-b", cx);
+        assert!(window.try_find("machine-env-b").is_some());
+        assert!(window.try_find("machine-on-uses-it-env-b").is_some());
+        assert!(window.try_find("machine-on-in-app-env-b").is_none());
+        assert!(window.try_find("machine-on-uses-it-env-devbox").is_some());
+        assert!(window.try_find("machine-on-in-app-env-devbox").is_some());
+        // Turning "Agents here can use it" off asks first.
+        window.click("machine-toggle-uses-it-env-b", cx);
         window.render_frame(cx);
-        assert!(
-            window.try_find("settings-link-env-b").is_none(),
-            "gone at once"
-        );
-        assert!(window.try_find("settings-link-env-c").is_some());
+        assert!(window.try_find("confirm-dialog").is_some());
+        window.click("confirm-accept", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("machine-env-b").is_none(), "gone at once");
+        assert!(window.try_find("machine-env-devbox").is_some());
     });
+    let unlinked: Vec<_> = commands
+        .borrow()
+        .iter()
+        .filter(|c| matches!(c, Command::UnlinkEnvironment { .. }))
+        .cloned()
+        .collect();
     assert_eq!(
-        commands.borrow().clone(),
+        unlinked,
+        vec![Command::UnlinkEnvironment {
+            linked_environment_id: "env-b".into()
+        }]
+    );
+}
+
+#[gpui_kit::test]
+fn an_approved_request_shows_its_link_in_open_settings_without_reopening(cx: &mut TestAppContext) {
+    use kiln_app::model::{
+        AccessRequests, LinkAccess, LinkStatus, LinkedEnvironment, OutgoingAccessRequest,
+    };
+    let (window, _workspace, commands, _, pushed) = open_sized(cx, size(px(1200.), px(1600.)));
+    let step = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+        cx.update_window(window.into(), |_, window, cx| f(window, cx))
+            .unwrap();
+    };
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        window.click("open-settings", cx);
+        window.render_frame(cx);
+        window.click("settings-nav-connections", cx);
+        window.render_frame(cx);
+    });
+    let outgoing = |status: &str| OutgoingAccessRequest {
+        request_id: "o1".into(),
+        url: "http://100.64.0.5:3774".into(),
+        environment_id: Some("env-yoga".into()),
+        label: Some("Yoga".into()),
+        status: status.into(),
+        message: None,
+        parts: Default::default(),
+    };
+    let tx = pushed.borrow().clone().unwrap();
+    tx.try_send(Update::AccessRequestsChanged(AccessRequests {
+        outgoing: vec![outgoing("pending")],
+        ..AccessRequests::default()
+    }))
+    .unwrap();
+    cx.run_until_parked();
+    commands.borrow_mut().clear();
+    // The other machine approved while Settings is open: the links are read again...
+    tx.try_send(Update::AccessRequestsChanged(AccessRequests {
+        outgoing: vec![outgoing("linked")],
+        ..AccessRequests::default()
+    }))
+    .unwrap();
+    cx.run_until_parked();
+    assert!(
+        commands.borrow().contains(&Command::RefreshLinks),
+        "{:?}",
+        commands.borrow()
+    );
+    // ...and the answer shows at once.
+    tx.try_send(Update::LinksLoaded(vec![LinkedEnvironment {
+        environment_id: "env-yoga".into(),
+        label: "Yoga".into(),
+        urls: vec![],
+        access: LinkAccess::Auto,
+        status: LinkStatus::Reachable,
+        expires_at: None,
+        last_error: None,
+    }]))
+    .unwrap();
+    cx.run_until_parked();
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("machine-on-uses-it-env-yoga").is_some());
+    });
+}
+
+#[gpui_kit::test]
+fn with_sessions_on_both_machines_a_toggle_links_directly_and_without_one_it_says_why(
+    cx: &mut TestAppContext,
+) {
+    use kiln_app::model::{EnvironmentAccess, EnvironmentId, LinkAccess, LinkDirection};
+    let (window, _workspace, commands, _, pushed) = open_sized(cx, size(px(1200.), px(1600.)));
+    let step = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+        cx.update_window(window.into(), |_, window, cx| f(window, cx))
+            .unwrap();
+    };
+    let tx = pushed.borrow().clone().unwrap();
+    let access = |scopes: &[&str]| EnvironmentAccess {
+        scopes: Some(scopes.iter().map(|s| s.to_string()).collect()),
+        links: Some(vec![]),
+        links_enabled: Some(true),
+        kiln: Some(false),
+    };
+    tx.try_send(Update::MachineAccess {
+        environment_id: EnvironmentId::new("env-devbox"),
+        access: access(&["orchestration:read", "access:read", "access:write"]),
+    })
+    .unwrap();
+    cx.run_until_parked();
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        window.click("open-settings", cx);
+        window.render_frame(cx);
+        window.click("settings-nav-connections", cx);
+        window.render_frame(cx);
+        // Known not linked back: "Its agents can use this machine" is off, and can be turned on.
+        assert!(
+            window
+                .try_find("machine-on-used-by-it-env-devbox")
+                .is_none()
+        );
+        window.click("machine-toggle-used-by-it-env-devbox", cx);
+        window.render_frame(cx);
+        window.click("machine-link-access-auto", cx);
+        window.render_frame(cx);
+        window.click("machine-link-confirm", cx);
+        window.render_frame(cx);
+    });
+    let linked: Vec<_> = commands
+        .borrow()
+        .iter()
+        .filter(|c| matches!(c, Command::LinkMachine { .. }))
+        .cloned()
+        .collect();
+    assert_eq!(
+        linked,
+        vec![Command::LinkMachine {
+            environment_id: "env-devbox".into(),
+            direction: LinkDirection::ItToHere,
+            access: LinkAccess::Auto,
+        }]
+    );
+
+    // A session there that may only read: the toggle says why instead.
+    tx.try_send(Update::MachineAccess {
+        environment_id: EnvironmentId::new("env-devbox"),
+        access: access(&["orchestration:read"]),
+    })
+    .unwrap();
+    cx.run_until_parked();
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        window.click("machine-toggle-uses-it-env-devbox", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("machine-notice-env-devbox").is_some());
+        assert!(window.try_find("machine-link-confirm").is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn a_found_kiln_is_asked_for_the_app_and_links_with_one_request(cx: &mut TestAppContext) {
+    use kiln_app::model::{AccessParts, AvailableMachine, LinkAccess};
+    let (window, _workspace, commands, _, pushed) = open_sized(cx, size(px(1200.), px(1600.)));
+    let step = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+        cx.update_window(window.into(), |_, window, cx| f(window, cx))
+            .unwrap();
+    };
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        window.click("open-settings", cx);
+        window.render_frame(cx);
+        window.click("settings-nav-connections", cx);
+        window.render_frame(cx);
+        window.click("machines-discover", cx);
+        window.render_frame(cx);
+    });
+    let tx = pushed.borrow().clone().unwrap();
+    let machine = |id: &str, kiln: bool| AvailableMachine {
+        url: format!("http://100.64.0.5:{}", if kiln { 3774 } else { 3773 }),
+        environment_id: id.into(),
+        label: id.into(),
+        kiln,
+        accepts_access_requests: kiln,
+        found: "Tailscale · linux-box".into(),
+    };
+    tx.try_send(Update::MachinesDiscovered(vec![
+        machine("env-kiln", true),
+        machine("env-t3", false),
+    ]))
+    .unwrap();
+    cx.run_until_parked();
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("machine-env-kiln").is_some());
+        assert!(window.try_find("machine-env-t3").is_some());
+        // T3 takes no requests: add or link it with a code.
+        assert!(window.try_find("machine-request-env-t3").is_none());
+        window.click("machine-request-env-kiln", cx);
+        window.render_frame(cx);
+        // All three are offered; the link back only with the link.
+        window.click("request-part-in-app", cx);
+        window.click("request-part-uses-it", cx);
+        window.render_frame(cx);
+        window.click("request-access-uses-it-full-access", cx);
+        window.click("request-part-used-by-it", cx);
+        window.render_frame(cx);
+        window.click("request-access-used-by-it-read-only", cx);
+        window.render_frame(cx);
+        window.click("request-send", cx);
+        window.render_frame(cx);
+    });
+    let sent: Vec<_> = commands
+        .borrow()
+        .iter()
+        .filter(|c| matches!(c, Command::DiscoverMachines | Command::RequestAccess { .. }))
+        .cloned()
+        .collect();
+    assert_eq!(
+        sent,
         vec![
-            Command::RefreshLinks,
-            Command::RefreshNetworkAccess,
-            Command::LoadArchived {
-                environment_id: kiln_app::model::EnvironmentId::new("env-local")
-            },
-            Command::LoadArchived {
-                environment_id: kiln_app::model::EnvironmentId::new("env-devbox")
-            },
-            Command::UnlinkEnvironment {
-                linked_environment_id: "env-b".into()
+            Command::DiscoverMachines,
+            Command::RequestAccess {
+                url: "http://100.64.0.5:3774".into(),
+                environment_id: "env-kiln".into(),
+                parts: AccessParts {
+                    environment: Some(LinkAccess::Auto),
+                    link: Some(LinkAccess::FullAccess),
+                    link_back: Some(LinkAccess::ReadOnly),
+                },
             },
         ]
     );
@@ -4635,13 +4853,13 @@ fn a_dialog_takes_the_scroll_wheel_and_the_conversation_behind_stays_put(cx: &mu
         window.click("settings-nav-connections", cx);
         window.render_frame(cx);
         let (row_top, nav_top) = (
-            top_of(window, "settings-linked-environments"),
+            top_of(window, "settings-machines"),
             top_of(window, "settings-nav-general"),
         );
         window.scroll("settings-content", wheel(-200.), cx);
         window.render_frame(cx);
         assert!(
-            top_of(window, "settings-linked-environments") < row_top,
+            top_of(window, "settings-machines") < row_top,
             "the section scrolls"
         );
         assert_eq!(top_of(window, "settings-nav-general"), nav_top);
@@ -4841,7 +5059,7 @@ fn an_entry_point_opens_settings_at_its_section(cx: &mut TestAppContext) {
         });
         window.render_frame(cx);
         assert!(window.try_find("settings-import").is_some());
-        assert!(window.try_find("settings-linked-environments").is_some());
+        assert!(window.try_find("settings-machines").is_some());
         // Labs' description links back to the Environments section, as T3's links to Connections.
         window.click("settings-nav-labs", cx);
         window.render_frame(cx);
@@ -5193,73 +5411,10 @@ fn linking_both_ways_asks_the_other_machine_to_link_back_and_shows_how_it_went(
 }
 
 #[gpui_kit::test]
-fn found_machines_are_listed_in_the_link_form_and_a_kiln_one_takes_an_access_request(
+fn an_access_request_prompts_part_by_part_and_is_approved_as_narrowed_here(
     cx: &mut TestAppContext,
 ) {
-    use kiln_app::model::{AvailableMachine, LinkAccess};
-    let (window, _workspace, commands, _, pushed) = open_sized(cx, size(px(1200.), px(1600.)));
-    let step = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
-        cx.update_window(window.into(), |_, window, cx| f(window, cx))
-            .unwrap();
-    };
-    step(cx, &|window, cx| {
-        window.render_frame(cx);
-        window.click("open-settings", cx);
-        window.render_frame(cx);
-        window.click("settings-nav-connections", cx);
-        window.render_frame(cx);
-        assert!(window.try_find("link-available").is_some());
-        window.click("link-discover", cx);
-        window.render_frame(cx);
-    });
-    let tx = pushed.borrow().clone().unwrap();
-    let machine = |id: &str, kiln: bool| AvailableMachine {
-        url: format!("http://100.64.0.5:{}", if kiln { 3774 } else { 3773 }),
-        environment_id: id.into(),
-        label: id.into(),
-        kiln,
-        accepts_access_requests: kiln,
-        found: "Tailscale · linux-box".into(),
-    };
-    tx.try_send(Update::MachinesDiscovered(vec![
-        machine("env-kiln", true),
-        machine("env-t3", false),
-    ]))
-    .unwrap();
-    cx.run_until_parked();
-    step(cx, &|window, cx| {
-        window.render_frame(cx);
-        assert!(window.try_find("link-available-env-kiln").is_some());
-        assert!(window.try_find("link-available-env-t3").is_some());
-        // T3 takes no requests: link it with a code.
-        assert!(window.try_find("link-request-env-t3").is_none());
-        window.click("link-access-auto", cx);
-        window.render_frame(cx);
-        window.click("link-request-env-kiln", cx);
-        window.render_frame(cx);
-    });
-    let sent: Vec<_> = commands
-        .borrow()
-        .iter()
-        .filter(|c| matches!(c, Command::DiscoverMachines | Command::RequestAccess { .. }))
-        .cloned()
-        .collect();
-    assert_eq!(
-        sent,
-        vec![
-            Command::DiscoverMachines,
-            Command::RequestAccess {
-                url: "http://100.64.0.5:3774".into(),
-                environment_id: "env-kiln".into(),
-                access: LinkAccess::Auto,
-            },
-        ]
-    );
-}
-
-#[gpui_kit::test]
-fn an_access_request_prompts_and_is_approved_at_the_access_chosen_here(cx: &mut TestAppContext) {
-    use kiln_app::model::{AccessRequests, IncomingAccessRequest, LinkAccess};
+    use kiln_app::model::{AccessParts, AccessRequests, IncomingAccessRequest, LinkAccess};
     let (window, _workspace, commands, _, pushed) = open_sized(cx, size(px(1200.), px(1000.)));
     let step = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
         cx.update_window(window.into(), |_, window, cx| f(window, cx))
@@ -5277,17 +5432,28 @@ fn an_access_request_prompts_and_is_approved_at_the_access_chosen_here(cx: &mut 
             environment_id: "env-mac".into(),
             label: "MacBook".into(),
             requested_access: LinkAccess::FullAccess,
+            parts: AccessParts {
+                environment: Some(LinkAccess::FullAccess),
+                link: Some(LinkAccess::FullAccess),
+                link_back: Some(LinkAccess::Auto),
+            },
             source_address: "100.64.0.1".into(),
             tailscale_node: Some("macbook".into()),
         }],
-        outgoing: vec![],
+        ..AccessRequests::default()
     }))
     .unwrap();
     cx.run_until_parked();
     step(cx, &|window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("access-request-prompt").is_some());
-        window.click("access-request-access-read-only", cx);
+        // Each part asked for, with its own checkbox and access.
+        assert!(window.try_find("access-request-part-in-app").is_some());
+        assert!(window.try_find("access-request-part-used-by-it").is_some());
+        // Not shown in its app; its agents only read here; the link back as asked.
+        window.click("access-request-part-in-app", cx);
+        window.render_frame(cx);
+        window.click("access-request-access-uses-it-read-only", cx);
         window.render_frame(cx);
         window.click("access-request-approve", cx);
         window.render_frame(cx);
@@ -5321,7 +5487,11 @@ fn an_access_request_prompts_and_is_approved_at_the_access_chosen_here(cx: &mut 
             Command::AnswerAccessRequest {
                 request_id: "r1".into(),
                 approve: true,
-                access: LinkAccess::ReadOnly,
+                parts: AccessParts {
+                    environment: None,
+                    link: Some(LinkAccess::ReadOnly),
+                    link_back: Some(LinkAccess::Auto),
+                },
             },
             Command::SetAccessRequestsEnabled(false),
         ]

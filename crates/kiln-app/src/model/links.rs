@@ -23,8 +23,8 @@ impl LinkStatus {
 }
 
 /// What the linked machine's agents may do on this one, and so what a link here is made at:
-/// `AuthMcpClientAccess`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+/// `AuthMcpClientAccess`. Ordered from least to most.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub enum LinkAccess {
     ReadOnly,
     #[default]

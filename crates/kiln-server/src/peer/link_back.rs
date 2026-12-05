@@ -7,7 +7,9 @@
 //!   must hold the scopes of `access`, as `peerLinks.pairLink`).
 //! - **On B**, `POST /api/kiln/peer-link/link-back` admits only the bearer of a link session
 //!   (A's own token), with full access (a lower link is fenced from changing B's links), while
-//!   Linked environments is on. B links to the address the request came from at the port A names,
+//!   Linked environments is on. A lower link is admitted once when B's user approved exactly
+//!   this in an access request from A (same environment id and source address, at no more than
+//!   the access approved; see `access_requests`). B links to the address the request came from at the port A names,
 //!   and keeps only an address that answers as the environment A says it is. A link B already
 //!   holds to A is never replaced.
 //! - A peer without the route (real T3, or an older Kiln) answers 404: the link stays one-way and
@@ -41,6 +43,7 @@ pub(crate) struct LinkBackRoutes {
     pub state: Arc<ServerState>,
     pub enabled: LinksFlag,
     pub links: Arc<PeerLinks>,
+    pub requests: Arc<super::AccessRequests>,
 }
 
 pub(crate) fn router(routes: LinkBackRoutes) -> Router {
@@ -85,10 +88,6 @@ async fn link_back(
     if !routes.enabled.get() {
         return thread_routes::refusal(StatusCode::FORBIDDEN, "linked_environments_off");
     }
-    // A link below full access is fenced: its callers may not change this machine's links.
-    if client.access != McpClientAccess::FullAccess {
-        return thread_routes::refusal(StatusCode::FORBIDDEN, "not_a_full_access_link");
-    }
     let Ok(request) = serde_json::from_slice::<Request>(&body) else {
         return thread_routes::refusal(StatusCode::BAD_REQUEST, "invalid_request");
     };
@@ -96,6 +95,23 @@ async fn link_back(
     else {
         return thread_routes::refusal(StatusCode::BAD_REQUEST, "no_source_address");
     };
+    // A link below full access is fenced: its callers may not change this machine's links,
+    // unless the user here approved this very link back in an access request.
+    let mut approved = None;
+    if client.access != McpClientAccess::FullAccess {
+        match routes
+            .requests
+            .link_back_allowance(&request.environment_id, peer.ip())
+        {
+            Some((id, allowed))
+                if super::access_requests::rank(request.access)
+                    <= super::access_requests::rank(allowed) =>
+            {
+                approved = Some(id)
+            }
+            _ => return thread_routes::refusal(StatusCode::FORBIDDEN, "not_a_full_access_link"),
+        }
+    }
     let respond = |link: &kiln_protocol::peer::PeerLink| {
         let mut response = Json(json!({"link": link})).into_response();
         response
@@ -121,7 +137,12 @@ async fn link_back(
             .map(str::to_owned),
     };
     match routes.links.link(&input).await {
-        Ok(link) => respond(&link),
+        Ok(link) => {
+            if let Some(id) = approved {
+                routes.requests.linked_back(&id);
+            }
+            respond(&link)
+        }
         Err(error) => (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(json!({"error": "link_failed", "linkError": error.to_json()})),
@@ -145,6 +166,18 @@ pub(crate) async fn ask(
     environment_id: &str,
     access: McpClientAccess,
 ) -> Value {
+    ask_with(state, links, environment_id, access, false).await
+}
+
+/// [`ask`]; `approved`: B's user approved this link back in an access request, so B admits it
+/// over a link below full access.
+pub(crate) async fn ask_with(
+    state: &ServerState,
+    links: &PeerLinks,
+    environment_id: &str,
+    access: McpClientAccess,
+    approved: bool,
+) -> Value {
     if !links.enabled() {
         return unsupported("disabled", kiln_mcp::forward::LINKED_ENVIRONMENTS_OFF);
     }
@@ -155,7 +188,7 @@ pub(crate) async fn ask(
         );
     };
     let label = link.label.clone();
-    if link.access != McpClientAccess::FullAccess {
+    if link.access != McpClientAccess::FullAccess && !approved {
         return unsupported(
             "link_access",
             format!(

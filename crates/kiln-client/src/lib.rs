@@ -51,6 +51,7 @@ pub mod import;
 pub mod linked;
 pub mod observable;
 pub mod pairing;
+pub mod peer_links;
 pub mod reducer;
 pub mod registry;
 pub mod scheduled;
