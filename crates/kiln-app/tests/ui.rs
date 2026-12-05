@@ -4636,10 +4636,11 @@ mod composer_f2 {
         });
     }
 
-    /// BG1: a usage limit shows once in the conversation, as T3's warning row saying when to
-    /// retry, with the `Usage limit reached` banner above the composer; no red error copy.
+    /// BG1: while a usage limit holds the thread, one `Usage limit reached` banner says so above
+    /// the composer (the rows repeating it are hidden; see `map::transcript`). Later, in history,
+    /// the limit is one warning row saying when to retry: no red copy.
     #[gpui_kit::test]
-    fn a_usage_limit_shows_one_warning_row_and_one_banner(cx: &mut TestAppContext) {
+    fn a_usage_limit_shows_one_banner_then_one_warning_row(cx: &mut TestAppContext) {
         use kiln_app::model::{ItemKind, TranscriptItem, TurnRef, UsageLimitHit};
         let (window, workspace, _commands, tx) = open_composer(cx);
         let thread = ThreadId::new("t-relay");
@@ -4648,6 +4649,15 @@ mod composer_f2 {
         shell.activity.usage_limited = true;
         shell.activity.run_active = false;
         shell.activity.usage_limit_reset_at = Some(reset);
+        tx.try_send(Update::ThreadUpserted(shell.clone())).unwrap();
+        cx.run_until_parked();
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find_all("usage-limit-banner").len(), 1);
+        });
+
+        // A later run went through: the limit is history.
+        shell.activity.usage_limited = false;
         tx.try_send(Update::ThreadUpserted(shell)).unwrap();
         tx.try_send(Update::ItemUpserted {
             thread_id: thread.clone(),
@@ -4670,7 +4680,7 @@ mod composer_f2 {
         cx.run_until_parked();
         step_in(cx, window, &|window, cx| {
             window.render_frame(cx);
-            assert_eq!(window.find_all("usage-limit-banner").len(), 1);
+            assert!(window.try_find("usage-limit-banner").is_none());
             assert_eq!(window.find_all("usage-limit-row-limit-1").len(), 1);
             assert!(
                 window.try_find("error-row-limit-1").is_none(),

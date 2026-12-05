@@ -877,6 +877,114 @@ fn background_task(
 
 // ---- transcript -------------------------------------------------------------------------
 
+/// Claude Code's own limit messages, such as "You've hit your 5-hour limit · resets 7:10am"
+/// (T3's `PROVIDER_LIMIT_NOTICE`).
+static PROVIDER_LIMIT_NOTICE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(
+        r"(?i)^(?:You[’']ve hit your (?:(?:5-hour|session|weekly|usage) )?limit|You[’']re out of extra usage|Claude AI usage limit reached)(?: · resets (?:[1-9]|1[0-2])(?::[0-5]\d)?(?:am|pm)(?: \([A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+)*\))?)?\.?$",
+    )
+    .expect("a valid pattern")
+});
+
+/// T3's `deriveUsageLimitNoticeRows`: while the latest run's usage limit holds the thread (the
+/// banner above the composer says so), the rows that repeat it: the run's limit failures, Claude's
+/// pause notices and its own limit message. Empty once another run executes.
+///
+/// Beyond T3: a failure row Kiln's adapters wrote as `completed` before BG1 is hidden too.
+fn usage_limit_notice_rows(projection: &wire::ThreadProjection) -> std::collections::HashSet<&str> {
+    let mut hidden = std::collections::HashSet::new();
+    let Some(run) = projection
+        .runs
+        .iter()
+        .filter(|run| run.status != wire::RunStatus::Queued)
+        .max_by_key(|run| run.ordinal)
+        .filter(|run| run.status == wire::RunStatus::Failed)
+    else {
+        return hidden;
+    };
+    let items: Vec<&wire::KnownTurnItem> = projection
+        .turn_items
+        .iter()
+        .filter_map(|item| item.known())
+        .filter(|item| item.run_id.as_ref() == Some(&run.id))
+        .collect();
+    fn root_failure<'a>(
+        run: &wire::Run,
+        item: &'a wire::KnownTurnItem,
+    ) -> Option<&'a wire::ErrorItem> {
+        match &item.body {
+            wire::TurnItemBody::Error(error)
+                if item.node_id == run.root_node_id
+                    && matches!(
+                        item.status,
+                        wire::ItemStatus::Failed | wire::ItemStatus::Completed
+                    ) =>
+            {
+                Some(error)
+            }
+            _ => None,
+        }
+    }
+    // `latestRootProviderFailure`: the run failed on a usage limit.
+    let Some(latest) = items
+        .iter()
+        .filter(|item| root_failure(run, item).is_some())
+        .max_by_key(|item| item.ordinal)
+    else {
+        return hidden;
+    };
+    if root_failure(run, latest).map(|error| error.failure.class)
+        != Some(wire::ProviderFailureClass::UsageLimit)
+    {
+        return hidden;
+    }
+    for item in &items {
+        if root_failure(run, item)
+            .is_some_and(|error| error.failure.class == wire::ProviderFailureClass::UsageLimit)
+        {
+            hidden.insert(item.id.as_str());
+        }
+    }
+    let Some(turn) = latest.provider_turn_id.as_ref() else {
+        return hidden;
+    };
+    let prefix = format!("usage-limit:{}:", turn.as_str());
+    let mut provider_notice: Option<&wire::KnownTurnItem> = None;
+    for item in items
+        .iter()
+        .filter(|item| item.provider_turn_id.as_ref() == Some(turn))
+    {
+        match &item.body {
+            wire::TurnItemBody::SystemNotice(_)
+                if item.node_id == run.root_node_id
+                    && item.parent_item_id.is_none()
+                    && item.native_item_ref.as_ref().is_some_and(|r| {
+                        r.driver.as_str() == "claudeAgent"
+                            && r.native_id
+                                .as_deref()
+                                .is_some_and(|id| id.starts_with(&prefix))
+                    }) =>
+            {
+                hidden.insert(item.id.as_str());
+            }
+            wire::TurnItemBody::AssistantMessage(_)
+                if item.parent_item_id.is_none()
+                    && provider_notice.is_none_or(|notice| item.ordinal > notice.ordinal) =>
+            {
+                provider_notice = Some(item);
+            }
+            _ => {}
+        }
+    }
+    if let Some(notice) = provider_notice
+        && let wire::TurnItemBody::AssistantMessage(message) = &notice.body
+        && PROVIDER_LIMIT_NOTICE.is_match(message.text.trim())
+    {
+        hidden.insert(notice.id.as_str());
+    }
+    hidden
+}
+
 /// The thread's timeline as transcript items, in timeline order. Turn item kinds without a view
 /// (reasoning, checkpoints, bookkeeping) are skipped.
 ///
@@ -893,8 +1001,10 @@ pub fn transcript(projection: &wire::ThreadProjection) -> Vec<TranscriptItem> {
         .filter(|run| run.status == wire::RunStatus::Queued)
         .map(|run| run.user_message_id.as_str())
         .collect();
+    let limit_rows = usage_limit_notice_rows(projection);
     rows.into_iter()
         .filter_map(|row| row.item.known())
+        .filter(|item| !limit_rows.contains(item.id.as_str()))
         .filter(|item| {
             !matches!(&item.body, wire::TurnItemBody::UserMessage(m) if queued.contains(m.message_id.as_str()))
         })

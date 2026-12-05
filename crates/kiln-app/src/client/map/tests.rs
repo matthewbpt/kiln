@@ -2981,3 +2981,133 @@ fn a_subagent_carries_its_progress() {
         ))
     );
 }
+
+// ---- usage-limit rows (BG1) -------------------------------------------------------------------
+
+/// A thread whose `runs` (ordinal, status) have root nodes `root-{n}`, and whose timeline is
+/// `items` (bodies merged over a fixture item; `ordinal` orders them).
+fn limit_projection(runs: &[(u64, &str)], items: Vec<Value>) -> wire::ThreadProjection {
+    let mut value = serde_json::to_value(&projections()[0]).unwrap();
+    let run = value["runs"][0].clone();
+    value["runs"] = runs
+        .iter()
+        .map(|(ordinal, status)| {
+            let mut run = run.clone();
+            run["id"] = json!(format!("run-{ordinal}"));
+            run["ordinal"] = json!(ordinal);
+            run["status"] = json!(status);
+            run["rootNodeId"] = json!(format!("root-{ordinal}"));
+            run
+        })
+        .collect();
+    let template = value["turnItems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "command_execution")
+        .unwrap()
+        .clone();
+    let items: Vec<Value> = items
+        .into_iter()
+        .map(|body| {
+            let mut item = template.clone();
+            let object = item.as_object_mut().unwrap();
+            for key in ["input", "output", "exitCode"] {
+                object.remove(key);
+            }
+            object.insert("parentItemId".into(), Value::Null);
+            object.insert("nativeItemRef".into(), Value::Null);
+            object.extend(body.as_object().unwrap().clone());
+            item
+        })
+        .collect();
+    value["visibleTurnItems"] = items
+        .iter()
+        .enumerate()
+        .map(|(position, item)| {
+            json!({"position": position, "visibility": "local",
+                "sourceThreadId": item["threadId"], "sourceItemId": item["id"], "item": item})
+        })
+        .collect();
+    value["turnItems"] = json!(items);
+    serde_json::from_value(value).unwrap()
+}
+
+fn limit_rows(run: u64, turn: &str) -> Vec<Value> {
+    let base = |id: &str, ordinal: u64| {
+        json!({"id": id, "runId": format!("run-{run}"), "nodeId": format!("root-{run}"),
+            "providerTurnId": turn, "ordinal": ordinal, "status": "completed", "title": null})
+    };
+    let merge = |mut a: Value, b: Value| {
+        a.as_object_mut()
+            .unwrap()
+            .extend(b.as_object().unwrap().clone());
+        a
+    };
+    let failure = json!({"class": "usage_limit", "code": "api_error_429", "retryable": true,
+        "message": "Claude API rate limit reached. Try again later.",
+        "resetAt": "2026-11-29T05:20:00.000Z"});
+    vec![
+        merge(
+            base("progress", run * 10),
+            json!({"type": "assistant_message", "messageId": "m-progress",
+                "text": "Looking at the tests.", "streaming": false}),
+        ),
+        merge(
+            base("notice", run * 10 + 1),
+            json!({"type": "system_notice", "message": "Claude usage limit reached.",
+                "nativeItemRef": {"driver": "claudeAgent",
+                    "nativeId": format!("usage-limit:{turn}:five_hour:1795911600"), "strength": "weak"}}),
+        ),
+        merge(
+            base("hit", run * 10 + 2),
+            json!({"type": "assistant_message", "messageId": "m-hit",
+                "text": "You've hit your 5-hour limit · resets 6:20am (Europe/Berlin)",
+                "streaming": false}),
+        ),
+        // A Kiln thread from before BG1 holds the failure twice.
+        merge(
+            base("adapter-error", run * 10 + 3),
+            json!({"type": "error", "failure": failure}),
+        ),
+        merge(
+            base("run-error", run * 10 + 4),
+            json!({"type": "error", "status": "failed", "title": "Usage limit reached",
+                "failure": failure}),
+        ),
+    ]
+}
+
+fn ids(items: &[TranscriptItem]) -> Vec<&str> {
+    items.iter().map(|item| item.id.as_str()).collect()
+}
+
+/// T3's `deriveUsageLimitNoticeRows`: while a run's usage limit holds the thread, the banner
+/// above the composer says so, and the rows repeating it (the run's limit failures, Claude's pause
+/// notices and its own limit message) are hidden. They return once another run executes.
+#[test]
+fn a_held_usage_limit_hides_the_rows_that_repeat_it() {
+    let projection = limit_projection(&[(1, "failed")], limit_rows(1, "turn-1"));
+    let items = transcript(&projection);
+    // T3 hides `failed` rows; the `completed` copy only Kiln wrote before BG1 goes too.
+    assert_eq!(ids(&items), ["m-progress"]);
+
+    let mut later = limit_rows(1, "turn-1");
+    later.push(
+        json!({"id": "next", "type": "assistant_message", "runId": "run-2",
+        "nodeId": "root-2", "providerTurnId": "turn-2", "ordinal": 30, "status": "completed",
+        "title": null, "messageId": "m-next", "text": "Done.", "streaming": false}),
+    );
+    let projection = limit_projection(&[(1, "failed"), (2, "completed")], later);
+    assert_eq!(
+        ids(&transcript(&projection)),
+        [
+            "m-progress",
+            "notice",
+            "m-hit",
+            "adapter-error",
+            "run-error",
+            "m-next"
+        ]
+    );
+}
