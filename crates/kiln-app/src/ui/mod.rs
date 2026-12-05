@@ -35,6 +35,7 @@ mod right_panel;
 mod scheduled_tasks;
 mod secret_card;
 mod settings;
+mod settings_providers;
 mod sidebar;
 mod tasks_panel;
 mod terminal_dock;
@@ -198,6 +199,8 @@ pub struct Workspace {
     /// The Scheduled tasks page, when open.
     scheduled: Option<scheduled_tasks::ScheduledUi>,
     settings_rename: Option<settings::RenameState>,
+    /// Settings → Providers' selection and editor inputs, once shown.
+    providers_ui: Option<settings_providers::ProvidersUi>,
     settings_link: Option<settings::LinkForm>,
     network_ui: network::NetworkUi,
     preferences_path: Option<std::path::PathBuf>,
@@ -385,6 +388,7 @@ impl Workspace {
             settings_focus: cx.focus_handle(),
             scheduled: None,
             settings_rename: None,
+            providers_ui: None,
             settings_link: None,
             network_ui: Default::default(),
             preferences_path: None,
@@ -501,6 +505,9 @@ impl Workspace {
             return;
         }
         let is_snapshot = matches!(update, Update::Snapshot(_));
+        if matches!(update, Update::ProviderSettings(_)) {
+            self.providers_refreshed();
+        }
         let mut outcome = self.state.apply(update);
         for load in self.state.take_attachment_loads() {
             self.backend.execute(load);

@@ -1775,6 +1775,8 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
         | Command::SetRemoteAccess { .. }
         | Command::SetLinkedEnvironments { .. }
         | Command::SetLimitRecoverySetting { .. }
+        | Command::MutateProviderInstance { .. }
+        | Command::RefreshProviders
         | Command::CreatePairingLink { .. }
         | Command::RevokeDevice { .. }
         | Command::RevokePairingLink { .. }

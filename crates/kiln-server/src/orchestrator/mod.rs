@@ -546,11 +546,9 @@ impl Orchestrator {
             ),
         };
         if projection.is_none() && command.command_type() == "thread.create" {
-            if self.inner.providers.get(&instance_id).is_none() {
-                // Not recorded: the client may retry once the instance exists.
-                return Err(DispatchError::Rejected(format!(
-                    "Provider instance {instance_id} is not available."
-                )));
+            if let Err(unavailable) = self.inner.providers.usable(&instance_id) {
+                // Not recorded: the client may retry once the instance exists (or is enabled).
+                return Err(DispatchError::Rejected(unavailable.message(&instance_id)));
             }
             let id: kiln_protocol::ids::ProjectId = project_id.as_str().into();
             if self

@@ -35,6 +35,7 @@ icon_assets!(
         Sparkles,
         X,
         // Settings' nav (T3's section icons).
+        Bot,
         MessageSquareText,
         MessagesSquare,
         CalendarClock,

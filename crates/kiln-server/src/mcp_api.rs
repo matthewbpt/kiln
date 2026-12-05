@@ -730,7 +730,8 @@ impl T3Api for OrchestratorApi {
                         .inner
                         .providers
                         .specs()
-                        .first()
+                        .into_iter()
+                        .next()
                         .ok_or_else(|| {
                             McpFailure::new(
                                 kiln_mcp::FailureCode::ProviderUnavailable,
@@ -1233,10 +1234,10 @@ impl T3Api for OrchestratorApi {
             .provider_instance_id
             .clone()
             .unwrap_or_else(|| parent.thread.provider_instance_id.to_string());
-        if self.orchestrator.inner.providers.get(&instance).is_none() {
+        if let Err(unavailable) = self.orchestrator.inner.providers.usable(&instance) {
             return Err(McpFailure::new(
                 FailureCode::ProviderUnavailable,
-                format!("Provider instance {instance} is not available."),
+                unavailable.message(&instance),
             ));
         }
         let model = target.model.clone().unwrap_or_else(|| {

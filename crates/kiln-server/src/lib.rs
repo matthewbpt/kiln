@@ -34,6 +34,7 @@ pub mod oauth;
 mod orchestration_rpc;
 pub mod orchestrator;
 pub mod peer;
+pub mod provider_settings;
 pub mod providers;
 pub mod pull_requests;
 mod repository_identity;
@@ -403,6 +404,12 @@ impl App {
         workers.push(settlement::spawn(
             orchestrator.clone(),
             self.state.home.clone(),
+            self.state.shutdown.clone(),
+        ));
+        workers.push(providers::spawn_settings_follower(
+            orchestrator.clone(),
+            self.state.settings.subscribe(),
+            PathBuf::from(&self.state.cwd),
             self.state.shutdown.clone(),
         ));
         workers.push(limit_recovery::spawn(

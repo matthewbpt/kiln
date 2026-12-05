@@ -5090,7 +5090,11 @@ fn settings_show_one_section_at_a_time_picked_from_the_nav(cx: &mut TestAppConte
         assert!(window.try_find("settings-follow-up").is_some(), "Chat");
         window.press("down", cx);
         window.render_frame(cx);
+        assert!(window.try_find("settings-providers").is_some(), "Providers");
+        window.press("down", cx);
+        window.render_frame(cx);
         assert!(window.try_find("default-model").is_some(), "Threads");
+        window.press("up", cx);
         window.press("up", cx);
         window.render_frame(cx);
         assert!(
@@ -5554,6 +5558,146 @@ fn an_access_request_prompts_part_by_part_and_is_approved_as_narrowed_here(
                 },
             },
             Command::SetAccessRequestsEnabled(false),
+        ]
+    );
+}
+
+/// PROV1: Settings → Providers lists this computer's server's provider instances and edits them
+/// as T3's page does, each change a `providerInstanceMutation`.
+fn provider_settings() -> kiln_app::model::providers::ProviderSettings {
+    let provider = |id: &str, name: &str| {
+        serde_json::json!({"instanceId": id, "driver": "claudeAgent", "displayName": name,
+            "enabled": true, "installed": true, "version": "2.1.332", "status": "ready",
+            "auth": {"status": "authenticated", "label": "Claude Max Subscription"},
+            "checkedAt": Utc::now().to_rfc3339(),
+            "models": [{"slug": "claude-sonnet-5-5", "name": "Claude Sonnet 5.5", "isCustom": false}]})
+    };
+    kiln_app::model::providers::ProviderSettings::from_config(
+        &serde_json::json!({"providerInstances": {
+            "claudeAgent_work": {"driver": "claudeAgent", "displayName": "Work",
+                "environment": [{"name": "ANTHROPIC_API_KEY", "value": "", "sensitive": true,
+                                 "valueRedacted": true}]}}}),
+        &[
+            provider("claudeAgent", "Claude"),
+            provider("claudeAgent_work", "Work"),
+        ],
+    )
+}
+
+fn mutations(commands: &RefCell<Vec<Command>>) -> Vec<serde_json::Value> {
+    commands
+        .borrow()
+        .iter()
+        .filter_map(|c| match c {
+            Command::MutateProviderInstance { mutation } => Some(mutation.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[gpui_kit::test]
+fn the_providers_page_lists_instances_and_switches_refreshes_and_deletes(cx: &mut TestAppContext) {
+    let (window, _workspace, commands, _, pushed) = open_with_hooks(cx);
+    let tx = pushed.borrow().clone().unwrap();
+    tx.try_send(Update::ProviderSettings(provider_settings()))
+        .unwrap();
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.click("open-settings", cx);
+        window.render_frame(cx);
+        window.click("settings-nav-providers", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("provider-row-claudeAgent").is_some());
+        assert!(window.try_find("provider-row-claudeAgent_work").is_some());
+        // The default instance is selected: its Runtime fields, no delete.
+        assert!(window.try_find("provider-field-binaryPath").is_some());
+        assert!(window.try_find("provider-delete").is_none());
+        commands.borrow_mut().clear();
+        window.click("provider-enable-claudeAgent", cx);
+        window.render_frame(cx);
+        window.click("providers-refresh", cx);
+        window.render_frame(cx);
+    });
+    assert_eq!(
+        mutations(&commands),
+        [
+            serde_json::json!({"operation": "upsert", "instanceId": "claudeAgent",
+                            "instance": {"driver": "claudeAgent", "enabled": false}})
+        ]
+    );
+    assert!(commands.borrow().contains(&Command::RefreshProviders));
+
+    step_in(cx, window, &|window, cx| {
+        window.click("provider-row-claudeAgent_work", cx);
+        window.render_frame(cx);
+        // The saved secret shows only that it is saved.
+        assert!(window.try_find("provider-env-ANTHROPIC_API_KEY").is_some());
+        commands.borrow_mut().clear();
+        window.click("provider-delete", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("provider-delete-confirm").is_some());
+        window.click("provider-delete-yes", cx);
+        window.render_frame(cx);
+    });
+    assert_eq!(
+        mutations(&commands),
+        [serde_json::json!({"operation": "remove", "instanceId": "claudeAgent_work"})]
+    );
+}
+
+#[gpui_kit::test]
+fn the_providers_page_adds_an_instance_and_saves_typed_fields(cx: &mut TestAppContext) {
+    let (window, workspace, commands, _, pushed) = open_with_hooks(cx);
+    let tx = pushed.borrow().clone().unwrap();
+    tx.try_send(Update::ProviderSettings(provider_settings()))
+        .unwrap();
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.click("open-settings", cx);
+        window.render_frame(cx);
+        window.click("settings-nav-providers", cx);
+        window.render_frame(cx);
+        workspace.update(cx, |w, cx| w.focus_provider_input("binaryPath", window, cx));
+        window.input("/opt/claude", cx);
+    });
+    step_in(cx, window, &|window, cx| window.press("enter", cx));
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        workspace.update(cx, |w, cx| w.focus_provider_input("varName", window, cx));
+        window.input("GITHUB_TOKEN", cx);
+    });
+    step_in(cx, window, &|window, cx| {
+        workspace.update(cx, |w, cx| w.focus_provider_input("varValue", window, cx));
+        window.input("ghp_x", cx);
+    });
+    step_in(cx, window, &|window, cx| window.press("enter", cx));
+    let sent = mutations(&commands);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_eq!(sent[0]["instance"]["config"]["binaryPath"], "/opt/claude");
+    assert_eq!(
+        sent[1]["instance"]["environment"],
+        serde_json::json!([{"name": "GITHUB_TOKEN", "value": "ghp_x", "sensitive": true}])
+    );
+
+    commands.borrow_mut().clear();
+    step_in(cx, window, &|window, cx| {
+        window.click("providers-add", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("provider-add-form").is_some());
+        window.input("Personal", cx);
+    });
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.click("provider-add-submit", cx);
+        window.render_frame(cx);
+    });
+    assert_eq!(
+        mutations(&commands),
+        [
+            serde_json::json!({"operation": "create", "instanceId": "claudeAgent_personal",
+            "instance": {"driver": "claudeAgent", "enabled": true, "displayName": "Personal"}})
         ]
     );
 }

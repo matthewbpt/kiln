@@ -1,13 +1,20 @@
 //! Provider instances: which agents this server can run, their models, and how they appear in
 //! the server config snapshot (`providers`).
 //!
-//! `ProviderSetup::Detect` enables Claude, Codex and Antigravity when their binaries are on
-//! `PATH` (or named in `<home>/settings.json` under `providers.<driver>.binaryPath`, and
-//! switched off with `providers.<driver>.enabled: false`). Tests pass `Explicit` specs.
+//! The instances come from the settings (`providerInstances`, see [`crate::provider_settings`]):
+//! each driver's default instance, plus any extra ones (a second Claude with its own config dir,
+//! …). [`ProviderRegistry::reconfigure`] re-reads them whenever the settings change: an instance
+//! whose binary, environment or arguments changed gets a new adapter, which new sessions use;
+//! sessions already running keep the one they were opened with. Disabled instances and ones
+//! whose binary is missing are reported (`enabled: false` / `installed: false`) but run nothing.
+//!
+//! `ProviderSetup::Detect` uses the real drivers (binaries looked up on `PATH`), `Drivers` the
+//! given ones (tests pass fakes), and `Explicit` a fixed list that ignores the settings.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use kiln_providers::models::{
     ProviderModel, ProviderProbe, ProviderSkill, ProviderSlashCommand, UsageProbe,
@@ -15,6 +22,8 @@ use kiln_providers::models::{
 };
 use kiln_providers::provider::{InstanceConfig, ProviderDriver, ProviderInstance, driver_kind};
 use serde_json::{Value, json};
+
+use crate::provider_settings::{self, ResolvedInstance};
 
 /// One configured provider instance.
 #[derive(Clone)]
@@ -37,16 +46,83 @@ impl std::fmt::Debug for ProviderInstanceSpec {
     }
 }
 
+/// A driver this server can run instances of.
+#[derive(Clone)]
+pub struct DriverSpec {
+    pub driver: Arc<dyn ProviderDriver>,
+    pub display_name: String,
+    /// The binary an instance runs when its settings name none.
+    pub default_binary: String,
+    /// Shown until the provider reports its own.
+    pub models: Vec<ProviderModel>,
+    /// Look the binary up (on `PATH`, or at its path) and ask its `--version`. Off for fakes,
+    /// which are always installed.
+    pub locate: bool,
+}
+
+impl std::fmt::Debug for DriverSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DriverSpec")
+            .field("driver", &self.driver.kind())
+            .finish()
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub enum ProviderSetup {
-    /// Look for the known binaries.
+    /// The real drivers, configured by the settings.
     #[default]
     Detect,
+    /// These drivers, configured by the settings.
+    Drivers(Vec<DriverSpec>),
+    /// These instances, whatever the settings say.
     Explicit(Vec<ProviderInstanceSpec>),
 }
 
 /// What an instance's composer completes: its slash commands and skills.
 type ComposerCatalog = (Vec<ProviderSlashCommand>, Vec<ProviderSkill>);
+
+/// One instance as the registry holds it.
+#[derive(Clone)]
+struct Entry {
+    instance_id: String,
+    driver: String,
+    display_name: String,
+    accent_color: Option<String>,
+    enabled: bool,
+    /// What the adapter was made with (`None` for `Explicit` instances).
+    config: Option<InstanceConfig>,
+    /// `None` when the binary was not found.
+    spec: Option<ProviderInstanceSpec>,
+    custom_models: Vec<(String, Option<String>)>,
+    /// From the last `--version` check: the version, and why the binary did not run.
+    version: Option<String>,
+    failure: Option<String>,
+    /// The binary the settings or the driver name, for messages.
+    binary: String,
+}
+
+impl Entry {
+    fn usable(&self) -> Option<&ProviderInstanceSpec> {
+        self.spec.as_ref().filter(|_| self.enabled)
+    }
+}
+
+/// Why an instance cannot start new work.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Unavailable {
+    Unknown,
+    Disabled,
+}
+
+impl Unavailable {
+    pub fn message(&self, instance_id: &str) -> String {
+        match self {
+            Unavailable::Unknown => format!("Provider instance {instance_id} is not available."),
+            Unavailable::Disabled => format!("Provider instance {instance_id} is disabled."),
+        }
+    }
+}
 
 /// `ServerProviderUsageLimits`: windows kept as wire values, in `makeUsageLimits` order.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -87,33 +163,62 @@ impl UsageLimits {
 }
 
 pub(crate) struct ProviderRegistry {
-    specs: Vec<ProviderInstanceSpec>,
+    home: PathBuf,
+    /// `None` for `Explicit` setups, whose instances never change.
+    drivers: Option<Vec<DriverSpec>>,
+    entries: RwLock<Vec<Entry>>,
     models: RwLock<HashMap<String, Vec<ProviderModel>>>,
     /// What each instance's composer completes, from its last probe: slash commands and skills.
     composer: RwLock<HashMap<String, ComposerCatalog>>,
     /// What each instance's account allowance looks like (`ServerProvider.usageLimits`).
     usage: RwLock<HashMap<String, UsageLimits>>,
+    /// Each instance's sign-in, from its last probe (`ServerProvider.auth`).
+    auth: RwLock<HashMap<String, Value>>,
     /// Bumped whenever what `server_providers` reports changes.
     changes: tokio::sync::watch::Sender<u64>,
 }
 
 impl ProviderRegistry {
     pub fn new(setup: &ProviderSetup, home: &Path) -> Self {
-        let specs = match setup {
-            ProviderSetup::Explicit(specs) => specs.clone(),
-            ProviderSetup::Detect => detect(home),
+        let (drivers, entries) = match setup {
+            ProviderSetup::Explicit(specs) => (
+                None,
+                specs
+                    .iter()
+                    .map(|spec| Entry {
+                        instance_id: spec.instance_id.clone(),
+                        driver: spec.driver.clone(),
+                        display_name: spec.display_name.clone(),
+                        accent_color: None,
+                        enabled: true,
+                        config: None,
+                        spec: Some(spec.clone()),
+                        custom_models: Vec::new(),
+                        version: spec.version.clone(),
+                        failure: None,
+                        binary: String::new(),
+                    })
+                    .collect(),
+            ),
+            ProviderSetup::Drivers(drivers) => (Some(drivers.clone()), Vec::new()),
+            ProviderSetup::Detect => (Some(real_drivers()), Vec::new()),
         };
-        let models = specs
+        let models = entries
             .iter()
-            .map(|spec| (spec.instance_id.clone(), spec.models.clone()))
+            .filter_map(|e| Some((e.instance_id.clone(), e.spec.as_ref()?.models.clone())))
             .collect();
-        ProviderRegistry {
-            specs,
+        let registry = ProviderRegistry {
+            home: home.to_path_buf(),
+            drivers,
+            entries: RwLock::new(entries),
             models: RwLock::new(models),
             composer: RwLock::new(HashMap::new()),
             usage: RwLock::new(HashMap::new()),
+            auth: RwLock::new(HashMap::new()),
             changes: tokio::sync::watch::channel(0).0,
-        }
+        };
+        registry.reconfigure();
+        registry
     }
 
     /// Fires when provider statuses (models, usage limits) change.
@@ -221,21 +326,125 @@ impl ProviderRegistry {
         self.changes.send_modify(|revision| *revision += 1);
     }
 
-    pub fn get(&self, instance_id: &str) -> Option<&ProviderInstanceSpec> {
-        self.specs.iter().find(|s| s.instance_id == instance_id)
+    /// Re-reads the provider instance settings. Instances whose adapter settings (binary,
+    /// environment, arguments) are unchanged keep their adapter and what was learnt of them;
+    /// the others get a new one, which only new sessions use. Returns whether anything changed.
+    pub fn reconfigure(&self) -> bool {
+        let Some(drivers) = &self.drivers else {
+            return false;
+        };
+        let kinds: Vec<&str> = drivers.iter().map(|d| d.driver.kind()).collect();
+        let resolved = provider_settings::resolve(&self.home, &kinds);
+        let previous: HashMap<String, Entry> = self
+            .entries
+            .read()
+            .unwrap()
+            .iter()
+            .map(|e| (e.instance_id.clone(), e.clone()))
+            .collect();
+        let mut next = Vec::new();
+        for instance in resolved {
+            let Some(driver) = drivers.iter().find(|d| d.driver.kind() == instance.driver) else {
+                continue;
+            };
+            next.push(entry_for(
+                driver,
+                instance.clone(),
+                previous.get(&instance.instance_id),
+            ));
+        }
+        let changed = {
+            let mut entries = self.entries.write().unwrap();
+            let changed = !same_entries(&entries, &next);
+            let mut models = self.models.write().unwrap();
+            for entry in &next {
+                let renewed = previous.get(&entry.instance_id).is_none_or(|old| {
+                    old.config != entry.config || old.spec.is_some() != entry.spec.is_some()
+                });
+                if renewed {
+                    match &entry.spec {
+                        Some(spec) => models.insert(entry.instance_id.clone(), spec.models.clone()),
+                        None => models.remove(&entry.instance_id),
+                    };
+                    self.composer.write().unwrap().remove(&entry.instance_id);
+                    self.auth.write().unwrap().remove(&entry.instance_id);
+                }
+            }
+            *entries = next;
+            changed
+        };
+        if changed {
+            self.changes.send_modify(|revision| *revision += 1);
+        }
+        changed
     }
 
-    pub fn specs(&self) -> &[ProviderInstanceSpec] {
-        &self.specs
+    /// The instance, if it has an adapter (also when it is disabled: threads already on it
+    /// still need its driver and capabilities).
+    pub fn get(&self, instance_id: &str) -> Option<ProviderInstanceSpec> {
+        self.entries
+            .read()
+            .unwrap()
+            .iter()
+            .find(|e| e.instance_id == instance_id)?
+            .spec
+            .clone()
     }
 
+    /// The instance, if new work may start on it.
+    pub fn usable(&self, instance_id: &str) -> Result<ProviderInstanceSpec, Unavailable> {
+        let entries = self.entries.read().unwrap();
+        let entry = entries
+            .iter()
+            .find(|e| e.instance_id == instance_id)
+            .ok_or(Unavailable::Unknown)?;
+        if !entry.enabled {
+            return Err(Unavailable::Disabled);
+        }
+        entry.spec.clone().ok_or(Unavailable::Unknown)
+    }
+
+    /// The instances new work may start on, in order.
+    pub fn specs(&self) -> Vec<ProviderInstanceSpec> {
+        self.entries
+            .read()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e.usable().cloned())
+            .collect()
+    }
+
+    /// The instance's models: what it reported (or its driver's defaults), then its custom ones.
     pub fn models(&self, instance_id: &str) -> Vec<ProviderModel> {
-        self.models
+        let mut models = self
+            .models
             .read()
             .unwrap()
             .get(instance_id)
             .cloned()
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let custom = self
+            .entries
+            .read()
+            .unwrap()
+            .iter()
+            .find(|e| e.instance_id == instance_id)
+            .map(|e| e.custom_models.clone())
+            .unwrap_or_default();
+        for (slug, name) in custom {
+            if models.iter().any(|m| m.slug == slug) {
+                continue;
+            }
+            models.push(ProviderModel {
+                name: name.unwrap_or_else(|| slug.clone()),
+                slug,
+                short_name: None,
+                is_custom: true,
+                is_default: None,
+                capabilities: None,
+            });
+        }
+        models
     }
 
     /// The provider's first model, when a client names none.
@@ -248,10 +457,30 @@ impl ProviderRegistry {
             .map(|m| m.slug.clone())
     }
 
-    /// Asks each provider what it offers (models, slash commands, skills) and keeps what answers.
+    /// Checks each enabled instance's binary (`--version`) and asks it what it offers (models,
+    /// slash commands, skills), keeping what answers.
     pub async fn probe_models(&self, cwd: PathBuf) {
         let mut changed = false;
-        for spec in &self.specs {
+        let entries: Vec<Entry> = self.entries.read().unwrap().clone();
+        for entry in entries.iter().filter(|e| e.enabled) {
+            if let Some(config) = &entry.config
+                && self.locates(&entry.driver)
+            {
+                let (version, failure) = check_version(config, &cwd).await;
+                let mut current = self.entries.write().unwrap();
+                if let Some(slot) = current
+                    .iter_mut()
+                    .find(|e| e.instance_id == entry.instance_id && e.config == entry.config)
+                    && (slot.version != version || slot.failure != failure)
+                {
+                    slot.version = version;
+                    slot.failure = failure;
+                    changed = true;
+                }
+            }
+            let Some(spec) = entry.usable() else {
+                continue;
+            };
             match spec.instance.probe(cwd.clone()).await {
                 Ok(probe) => {
                     if !probe.models.is_empty() {
@@ -267,6 +496,13 @@ impl ProviderRegistry {
                             usage,
                             &kiln_protocol::time::Timestamp::from(chrono::Utc::now()).to_string(),
                         );
+                    }
+                    if let Some(auth) = probe.auth {
+                        let mut known = self.auth.write().unwrap();
+                        if known.get(&spec.instance_id) != Some(&auth) {
+                            known.insert(spec.instance_id.clone(), auth);
+                            changed = true;
+                        }
                     }
                     let found = (probe.slash_commands, probe.skills);
                     let mut composer = self.composer.write().unwrap();
@@ -285,9 +521,16 @@ impl ProviderRegistry {
         }
     }
 
+    fn locates(&self, driver: &str) -> bool {
+        self.drivers
+            .iter()
+            .flatten()
+            .any(|d| d.driver.kind() == driver && d.locate)
+    }
+
     /// Re-reads each account's allowance and nothing else (`refreshProviders` with `limitsOnly`).
     pub async fn probe_usage(&self, cwd: PathBuf) {
-        for spec in &self.specs {
+        for spec in self.specs() {
             match spec.instance.probe(cwd.clone()).await {
                 Ok(ProviderProbe {
                     usage: Some(usage), ..
@@ -304,46 +547,281 @@ impl ProviderRegistry {
         }
     }
 
-    /// `ServerProvider` entries for the config snapshot.
+    /// `ServerProvider` entries for the config snapshot: every instance, as T3's
+    /// `buildServerProvider` reports it (a disabled one is `status: "disabled"`, one whose
+    /// binary is missing `installed: false`).
     pub fn server_providers(&self, home: &Path, checked_at: &str) -> Vec<Value> {
-        self.specs
+        let entries = self.entries.read().unwrap().clone();
+        entries
             .iter()
-            .map(|spec| {
-                let capabilities = spec.instance.adapter().capabilities().clone();
+            .map(|entry| {
                 let (slash_commands, skills) = self
                     .composer
                     .read()
                     .unwrap()
-                    .get(&spec.instance_id)
+                    .get(&entry.instance_id)
                     .map(|(commands, skills)| (json!(commands), json!(skills)))
                     .unwrap_or_else(|| (json!([]), json!([])));
+                let can_rollback = entry.spec.as_ref().is_some_and(|spec| {
+                    spec.instance
+                        .adapter()
+                        .capabilities()
+                        .threads
+                        .can_rollback_thread
+                });
+                let installed = entry.spec.is_some();
+                let auth = self
+                    .auth
+                    .read()
+                    .unwrap()
+                    .get(&entry.instance_id)
+                    .cloned()
+                    .unwrap_or_else(|| json!({"status": "unknown"}));
+                let (status, message) = if !entry.enabled {
+                    (
+                        "disabled",
+                        Some(format!("{} is disabled in Kiln settings.", entry.display_name)),
+                    )
+                } else if !installed {
+                    (
+                        "error",
+                        Some(format!(
+                            "{} CLI (`{}`) was not found{}.",
+                            entry.display_name,
+                            entry.binary,
+                            if entry.binary.contains('/') {
+                                ""
+                            } else {
+                                " on PATH"
+                            }
+                        )),
+                    )
+                } else if let Some(failure) = &entry.failure {
+                    ("error", Some(failure.clone()))
+                } else if auth["status"] == "unauthenticated" {
+                    ("error", Some(signed_out_message(&entry.driver, &entry.display_name)))
+                } else {
+                    ("ready", None)
+                };
                 let mut provider = json!({
-                    "instanceId": spec.instance_id,
-                    "driver": spec.driver,
-                    "displayName": spec.display_name,
-                    "enabled": true,
-                    "installed": true,
-                    "version": spec.version,
-                    "status": "ready",
-                    "auth": {"status": "unknown"},
+                    "instanceId": entry.instance_id,
+                    "driver": entry.driver,
+                    "displayName": entry.display_name,
+                    // T3 reports a disabled instance as not installed (it is not checked).
+                    "enabled": entry.enabled,
+                    "installed": entry.enabled && installed,
+                    "version": entry.version,
+                    "status": status,
+                    "auth": auth,
                     "checkedAt": checked_at,
                     "supportedRuntimeModes": ["approval-required", "auto-accept-edits", "auto", "full-access"],
                     "showInteractionModeToggle": true,
-                    "supportsConversationRollback": capabilities.threads.can_rollback_thread,
+                    "supportsConversationRollback": can_rollback,
                     "runtimePaths": {"homePath": home.display().to_string(), "shadowHomePath": null},
-                    "models": self.models(&spec.instance_id).iter()
+                    "models": self.models(&entry.instance_id).iter()
                         .map(|m| serde_json::to_value(m).unwrap_or(Value::Null))
                         .collect::<Vec<_>>(),
                     "slashCommands": slash_commands,
                     "skills": skills,
                 });
-                if let Some(usage) = self.usage.read().unwrap().get(&spec.instance_id) {
+                if let Some(color) = &entry.accent_color {
+                    provider["accentColor"] = json!(color);
+                }
+                if let Some(message) = message {
+                    provider["message"] = json!(message);
+                }
+                if let Some(usage) = self.usage.read().unwrap().get(&entry.instance_id) {
                     provider["usageLimits"] = usage.to_value();
                 }
                 provider
             })
             .collect()
     }
+}
+
+/// Applies changed provider instance settings to the registry; a changed instance is checked
+/// (and asked for its models) in the background.
+pub(crate) fn follow_settings_change(
+    orchestrator: &crate::orchestrator::Orchestrator,
+    cwd: PathBuf,
+) {
+    if orchestrator.inner.providers.reconfigure() {
+        let orchestrator = orchestrator.clone();
+        tokio::spawn(async move { orchestrator.inner.providers.probe_models(cwd).await });
+    }
+}
+
+/// Follows every settings change (the import writes settings too), for as long as the server runs.
+pub(crate) fn spawn_settings_follower(
+    orchestrator: crate::orchestrator::Orchestrator,
+    mut settings: tokio::sync::watch::Receiver<Value>,
+    cwd: PathBuf,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        settings.mark_unchanged();
+        loop {
+            tokio::select! {
+                changed = settings.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    follow_settings_change(&orchestrator, cwd.clone());
+                }
+                _ = shutdown.changed() => return,
+            }
+        }
+    })
+}
+
+/// The registry entry for `instance`: the previous one's adapter when nothing it was made with
+/// changed, else a new adapter (none when the binary is missing).
+fn entry_for(driver: &DriverSpec, instance: ResolvedInstance, previous: Option<&Entry>) -> Entry {
+    let binary = instance
+        .binary_path
+        .clone()
+        .unwrap_or_else(|| driver.default_binary.clone());
+    let located = if driver.locate {
+        locate(&binary)
+    } else {
+        Some(PathBuf::from(&binary))
+    };
+    let display_name = instance
+        .display_name
+        .clone()
+        .unwrap_or_else(|| driver.display_name.clone());
+    let config = InstanceConfig {
+        instance_id: instance.instance_id.clone(),
+        binary_path: Some(located.clone().unwrap_or_else(|| PathBuf::from(&binary))),
+        env: instance.env.clone(),
+        launch_args: instance.launch_args.clone(),
+    };
+    let reuse = previous.filter(|p| p.config.as_ref() == Some(&config) && p.spec.is_some());
+    let (spec, version, failure) = match (reuse, located) {
+        (Some(previous), _) => {
+            let mut spec = previous.spec.clone().expect("checked");
+            spec.display_name = display_name.clone();
+            (
+                Some(spec),
+                previous.version.clone(),
+                previous.failure.clone(),
+            )
+        }
+        (None, None) => (None, None, None),
+        (None, Some(_)) => {
+            // Creating an instance only builds its adapter; nothing is spawned.
+            match futures::executor::block_on(driver.driver.create(config.clone())) {
+                Ok(created) => (
+                    Some(ProviderInstanceSpec {
+                        instance_id: instance.instance_id.clone(),
+                        driver: instance.driver.clone(),
+                        display_name: display_name.clone(),
+                        instance: created,
+                        models: driver.models.clone(),
+                        version: None,
+                    }),
+                    None,
+                    None,
+                ),
+                Err(error) => (None, None, Some(error.to_string())),
+            }
+        }
+    };
+    if previous.is_none() {
+        match &spec {
+            Some(_) => tracing::info!(instance = %instance.instance_id, binary, "provider found"),
+            None => tracing::info!(
+                instance = %instance.instance_id,
+                "provider not found: no {binary} on PATH"
+            ),
+        }
+    }
+    Entry {
+        instance_id: instance.instance_id,
+        driver: instance.driver,
+        display_name,
+        accent_color: instance.accent_color,
+        enabled: instance.enabled,
+        config: Some(config),
+        spec,
+        custom_models: instance.custom_models,
+        version,
+        failure,
+        binary,
+    }
+}
+
+fn same_entries(a: &[Entry], b: &[Entry]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(a, b)| {
+            a.instance_id == b.instance_id
+                && a.driver == b.driver
+                && a.display_name == b.display_name
+                && a.accent_color == b.accent_color
+                && a.enabled == b.enabled
+                && a.config == b.config
+                && a.spec.is_some() == b.spec.is_some()
+                && a.custom_models == b.custom_models
+                && a.version == b.version
+                && a.failure == b.failure
+        })
+}
+
+/// What a signed-out instance says (T3's wording for Claude).
+fn signed_out_message(driver: &str, display_name: &str) -> String {
+    match driver {
+        driver_kind::CLAUDE_AGENT => {
+            "Claude Code is not authenticated. Run `claude auth login` and try again.".into()
+        }
+        _ => format!("{display_name} is not signed in."),
+    }
+}
+
+/// `<binary> --version` (T3's health check): the version it prints, or why it did not run.
+async fn check_version(config: &InstanceConfig, cwd: &Path) -> (Option<String>, Option<String>) {
+    let Some(binary) = &config.binary_path else {
+        return (None, None);
+    };
+    let mut command = tokio::process::Command::new(binary);
+    command
+        .arg("--version")
+        .envs(config.env.iter().cloned())
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    match tokio::time::timeout(Duration::from_secs(20), command.output()).await {
+        Err(_) => (
+            None,
+            Some("The CLI is installed but failed to run. Timed out while running command.".into()),
+        ),
+        Ok(Err(error)) => (None, Some(format!("The CLI failed to start: {error}."))),
+        Ok(Ok(output)) => {
+            let text = String::from_utf8_lossy(&output.stdout);
+            let version = parse_version(&text);
+            if output.status.success() {
+                (version, None)
+            } else {
+                (
+                    version,
+                    Some("The CLI is installed but failed to run.".into()),
+                )
+            }
+        }
+    }
+}
+
+/// The first word that looks like a version (`2.1.332 (Claude Code)`, `codex-cli 0.5.0`).
+fn parse_version(text: &str) -> Option<String> {
+    text.split(|c: char| c.is_whitespace() || c == ',' || c == '(' || c == ')')
+        .map(|word| word.trim_start_matches('v'))
+        .find(|word| {
+            word.starts_with(|c: char| c.is_ascii_digit())
+                && word.contains('.')
+                && word
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+' | '_'))
+        })
+        .map(str::to_owned)
 }
 
 /// `/usage-limits` (`USAGE_LIMITS_COMMAND`): offered, for clients that opt in, by each available
@@ -415,95 +893,50 @@ fn model(slug: &str, name: &str, default: bool) -> ProviderModel {
     }
 }
 
-fn which(binary: &str) -> Option<PathBuf> {
+/// Where `binary` is: the path itself when it names one, else the first match on `PATH`.
+fn locate(binary: &str) -> Option<PathBuf> {
+    if binary.contains('/') {
+        let path = PathBuf::from(binary);
+        return path.is_file().then_some(path);
+    }
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
         .map(|dir| dir.join(binary))
         .find(|candidate| candidate.is_file())
 }
 
-struct Known {
-    driver: &'static str,
-    binary: &'static str,
-    display_name: &'static str,
-    models: Vec<ProviderModel>,
-}
-
-fn known() -> Vec<Known> {
-    vec![
-        Known {
-            driver: driver_kind::CLAUDE_AGENT,
-            binary: "claude",
-            display_name: "Claude",
-            models: vec![
-                model("claude-sonnet-5-5", "Claude Sonnet 5.5", true),
-                model("claude-opus-5-5", "Claude Opus 5.5", false),
-                model("claude-haiku-5-5", "Claude Haiku 5.5", false),
-            ],
-        },
-        Known {
-            driver: driver_kind::CODEX,
-            binary: "codex",
-            display_name: "Codex",
-            models: vec![model("gpt-5.4", "GPT-5.4", true)],
-        },
-        Known {
-            driver: driver_kind::ANTIGRAVITY,
-            binary: "agy",
-            display_name: "Antigravity",
-            models: Vec::new(),
-        },
-    ]
-}
-
-fn detect(home: &Path) -> Vec<ProviderInstanceSpec> {
-    let settings: Value = std::fs::read(home.join("settings.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or(Value::Null);
-    let mut specs = Vec::new();
-    for known in known() {
-        let configured = &settings["providers"][known.driver];
-        if configured["enabled"] == json!(false) {
-            continue;
-        }
-        let binary = configured["binaryPath"]
-            .as_str()
-            .map(PathBuf::from)
-            .or_else(|| which(known.binary));
-        let Some(binary) = binary else {
-            tracing::info!(
-                driver = known.driver,
-                "provider not found: no {} on PATH",
-                known.binary
-            );
-            continue;
-        };
-        tracing::info!(driver = known.driver, binary = %binary.display(), "provider found");
-        let driver: Arc<dyn ProviderDriver> = match known.driver {
-            driver_kind::CLAUDE_AGENT => Arc::new(kiln_providers::claude::ClaudeDriver),
-            driver_kind::CODEX => Arc::new(kiln_providers::codex::CodexDriver),
-            _ => Arc::new(kiln_providers::antigravity::AntigravityDriver),
-        };
-        let config = InstanceConfig {
-            instance_id: known.driver.to_owned(),
-            binary_path: Some(binary),
-            env: Vec::new(),
-        };
-        // Creating an instance only builds its adapter; nothing is spawned.
-        let Ok(instance) = futures::executor::block_on(driver.create(config)) else {
-            continue;
-        };
-        specs.push(ProviderInstanceSpec {
-            instance_id: known.driver.to_owned(),
-            driver: known.driver.to_owned(),
-            display_name: known.display_name.to_owned(),
-            instance,
-            models: known.models,
-            version: None,
-        });
-    }
-    specs
+/// Claude, Codex and Antigravity, with the models shown before they report their own.
+fn real_drivers() -> Vec<DriverSpec> {
+    provider_settings::DRIVERS
+        .iter()
+        .map(|info| {
+            let (driver, models): (Arc<dyn ProviderDriver>, Vec<ProviderModel>) = match info.kind {
+                driver_kind::CLAUDE_AGENT => (
+                    Arc::new(kiln_providers::claude::ClaudeDriver),
+                    vec![
+                        model("claude-sonnet-5-5", "Claude Sonnet 5.5", true),
+                        model("claude-opus-5-5", "Claude Opus 5.5", false),
+                        model("claude-haiku-5-5", "Claude Haiku 5.5", false),
+                    ],
+                ),
+                driver_kind::CODEX => (
+                    Arc::new(kiln_providers::codex::CodexDriver),
+                    vec![model("gpt-5.4", "GPT-5.4", true)],
+                ),
+                _ => (
+                    Arc::new(kiln_providers::antigravity::AntigravityDriver),
+                    Vec::new(),
+                ),
+            };
+            DriverSpec {
+                driver,
+                display_name: info.display_name.to_owned(),
+                default_binary: info.binary.to_owned(),
+                models,
+                locate: true,
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]

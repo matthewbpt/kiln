@@ -9,6 +9,7 @@ pub enum SettingsSection {
     General,
     Appearance,
     Chat,
+    Providers,
     Threads,
     ScheduledTasks,
     Environments,
@@ -37,7 +38,7 @@ pub const NAV_GROUPS: [NavGroup; 4] = {
         NavGroup {
             heading: "Agents",
             heading_hidden: false,
-            sections: &[Threads, ScheduledTasks],
+            sections: &[Providers, Threads, ScheduledTasks],
         },
         NavGroup {
             heading: "Connections",
@@ -54,12 +55,13 @@ pub const NAV_GROUPS: [NavGroup; 4] = {
 
 impl SettingsSection {
     /// Every section in nav order.
-    pub const ALL: [SettingsSection; 9] = {
+    pub const ALL: [SettingsSection; 10] = {
         use SettingsSection::*;
         [
             General,
             Appearance,
             Chat,
+            Providers,
             Threads,
             ScheduledTasks,
             Environments,
@@ -75,6 +77,7 @@ impl SettingsSection {
             Self::General => "General",
             Self::Appearance => "Appearance",
             Self::Chat => "Chat",
+            Self::Providers => "Providers",
             Self::Threads => "Threads",
             Self::ScheduledTasks => "Scheduled tasks",
             Self::Environments => "Environments",
@@ -90,6 +93,7 @@ impl SettingsSection {
             Self::General => "general",
             Self::Appearance => "appearance",
             Self::Chat => "chat",
+            Self::Providers => "providers",
             Self::Threads => "threads",
             Self::ScheduledTasks => "scheduled-tasks",
             Self::Environments => "connections",
@@ -171,7 +175,11 @@ mod tests {
             labels,
             vec![
                 ("Preferences", true, vec!["General", "Appearance", "Chat"]),
-                ("Agents", false, vec!["Threads", "Scheduled tasks"]),
+                (
+                    "Agents",
+                    false,
+                    vec!["Providers", "Threads", "Scheduled tasks"]
+                ),
                 (
                     "Connections",
                     false,
@@ -222,7 +230,7 @@ mod tests {
         nav.key(NavKey::Down);
         nav.key(NavKey::Down);
         nav.key(NavKey::Down);
-        assert_eq!(nav.selected(), Threads, "crosses into the next group");
+        assert_eq!(nav.selected(), Providers, "crosses into the next group");
         nav.key(NavKey::End);
         assert_eq!(nav.selected(), Archive);
         nav.key(NavKey::Down);

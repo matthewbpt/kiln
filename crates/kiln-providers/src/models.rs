@@ -154,6 +154,9 @@ pub struct ProviderProbe {
     pub skills: Vec<ProviderSkill>,
     /// The account's allowance, when the provider can be asked without a model call.
     pub usage: Option<UsageProbe>,
+    /// The sign-in, as `ServerProviderAuth` (`{status, type?, label?, email?}`), when the
+    /// provider tells.
+    pub auth: Option<serde_json::Value>,
 }
 
 /// `ServerProviderUsageLimits` as a probe reads it: windows, or why there are none.
