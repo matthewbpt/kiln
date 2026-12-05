@@ -260,39 +260,56 @@ impl Orchestrator {
     }
 }
 
-/// The script that runs when a worktree is created: the project's own, or `t3.json`'s.
-pub(crate) async fn setup_script(
+/// The project's scripts: its own, or `t3.json`'s when it has none (ids `t3-json-<n>`).
+pub(crate) async fn project_scripts(
     root: &Path,
     project: &kiln_protocol::orchestration::ProjectShell,
-) -> Option<ProjectScript> {
+) -> Vec<ProjectScript> {
     let stored: Vec<ProjectScript> = project
         .scripts
         .iter()
         .filter_map(|s| serde_json::to_value(s).ok())
         .filter_map(|v| serde_json::from_value(v).ok())
         .collect();
-    if let Some(script) = kiln_git::scripts::setup_project_script(&stored) {
-        return Some(script.clone());
-    }
     if !stored.is_empty() {
-        return None;
+        return stored;
     }
-    let file = kiln_git::project_file::load_t3_project_file(root).await?;
-    file.scripts?
+    let Some(file) = kiln_git::project_file::load_t3_project_file(root).await else {
+        return Vec::new();
+    };
+    file.scripts
+        .unwrap_or_default()
         .into_iter()
-        .find(|s| s.run_on_worktree_create == Some(true))
-        .map(|s| ProjectScript {
-            id: "setup".into(),
+        .enumerate()
+        .map(|(index, s)| ProjectScript {
+            id: format!("t3-json-{}", index + 1),
             name: s.name,
             command: s.command,
             icon: s.icon.unwrap_or_default(),
-            run_on_worktree_create: true,
+            run_on_worktree_create: s.run_on_worktree_create == Some(true),
             run_on_settle: s.run_on_settle,
             stop_on_settle: s.stop_on_settle,
             r#async: s.r#async,
             preview_url: s.preview_url,
             auto_open_preview: s.auto_open_preview,
         })
+        .collect()
+}
+
+/// The script that runs when a worktree is created: the project's own, or `t3.json`'s.
+pub(crate) async fn setup_script(
+    root: &Path,
+    project: &kiln_protocol::orchestration::ProjectShell,
+) -> Option<ProjectScript> {
+    kiln_git::scripts::setup_project_script(&project_scripts(root, project).await).cloned()
+}
+
+/// The script that runs when a thread settles: the project's own, or `t3.json`'s.
+pub(crate) async fn settle_script(
+    root: &Path,
+    project: &kiln_protocol::orchestration::ProjectShell,
+) -> Option<ProjectScript> {
+    kiln_git::scripts::settle_project_script(&project_scripts(root, project).await).cloned()
 }
 
 async fn run_setup_script(

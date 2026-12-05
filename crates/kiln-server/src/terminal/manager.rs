@@ -131,6 +131,8 @@ struct Session {
     has_running_subprocess: bool,
     child_label: Option<String>,
     paste: Option<Paste>,
+    /// Closed when its thread settles (`stopOnSettle`, a project script's dev server, say).
+    stop_on_settle: bool,
 }
 
 fn now() -> String {
@@ -263,6 +265,7 @@ impl TerminalManager {
                 cols: shared_or(grid, input.cols, |g| g.cols),
                 rows: shared_or(grid, input.rows, |g| g.rows),
                 env: normalized_env(&input.env),
+                stop_on_settle: input.stop_on_settle,
             },
         )?;
         let session = &state.sessions[&key];
@@ -581,6 +584,20 @@ impl TerminalManager {
         Ok(())
     }
 
+    /// `closeOnSettle`: closes the thread's `stopOnSettle` terminals.
+    pub fn close_on_settle(&self, thread_id: &str) {
+        let mut state = self.lock();
+        let keys: Vec<Key> = state
+            .sessions
+            .iter()
+            .filter(|((thread, _), session)| thread == thread_id && session.stop_on_settle)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in keys {
+            self.inner.close_session(&mut state, &key);
+        }
+    }
+
     /// Hangs up every shell. Called when the server stops.
     pub fn shutdown(&self) {
         let mut state = self.lock();
@@ -695,6 +712,8 @@ struct OpenRequest {
     cols: Option<u16>,
     rows: Option<u16>,
     env: Option<BTreeMap<String, String>>,
+    /// `None` keeps a running session's flag (a new one defaults to `false`), as T3.
+    stop_on_settle: Option<bool>,
 }
 
 impl OpenRequest {
@@ -708,6 +727,7 @@ impl OpenRequest {
             cols: shared_or(grid, input.cols, |g| g.cols),
             rows: shared_or(grid, input.rows, |g| g.rows),
             env: normalized_env(&input.env),
+            stop_on_settle: input.stop_on_settle,
         }
     }
 }
@@ -755,6 +775,7 @@ impl Inner {
                     has_running_subprocess: false,
                     child_label: None,
                     paste: None,
+                    stop_on_settle: request.stop_on_settle.unwrap_or(false),
                 },
             );
             self.start_session(state, &key);
@@ -763,6 +784,9 @@ impl Inner {
         }
 
         let session = state.sessions.get_mut(&key).expect("checked");
+        if let Some(stop) = request.stop_on_settle {
+            session.stop_on_settle = stop;
+        }
         let target_cols = request.cols.unwrap_or(session.cols);
         let target_rows = request.rows.unwrap_or(session.rows);
         let next_worktree = match &request.worktree_path {
