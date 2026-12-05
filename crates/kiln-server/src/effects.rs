@@ -152,8 +152,9 @@ pub(crate) fn spawn_workers(
 /// Startup recovery: requeue replay-safe effects that were running, retire the process-bound
 /// ones (running or still waiting: their provider session died with the process), interrupt
 /// every run whose provider turn died with the old process (which also cancels the requests it
-/// was waiting on), and replay delegation settlement the old process did not get to.
-pub(crate) async fn recover(orchestrator: &Orchestrator) {
+/// was waiting on), and start replaying delegation settlement the old process did not get to:
+/// the returned task, which a shutdown awaits with the other workers.
+pub(crate) async fn recover(orchestrator: &Orchestrator) -> tokio::task::JoinHandle<()> {
     match orchestrator
         .blocking(|store| store.reconcile_outbox(REPLAY_SAFE_EFFECT_TYPES))
         .await
@@ -165,10 +166,23 @@ pub(crate) async fn recover(orchestrator: &Orchestrator) {
         ),
         Err(error) => tracing::error!(%error, "outbox reconciliation failed"),
     }
-    let Ok(snapshot) = orchestrator.blocking(|store| store.shell_snapshot()).await else {
-        return;
-    };
-    for thread in snapshot.threads {
+    match orchestrator.blocking(|store| store.shell_snapshot()).await {
+        Ok(snapshot) => interrupt_orphaned_runs(orchestrator, snapshot.threads).await,
+        Err(error) => tracing::error!(%error, "could not list threads to interrupt their runs"),
+    }
+    // Results that landed just before the old process died, and the wakes they should cause.
+    // Not awaited: settling takes the same thread locks live commits do, so it may run alongside
+    // the first requests, and a home that crashed with many children running need not wait.
+    let orchestrator = orchestrator.clone();
+    tokio::spawn(async move { orchestrator.settle_delegations_after_restart().await })
+}
+
+/// Ends each thread's active run: its provider turn died with the old process.
+async fn interrupt_orphaned_runs(
+    orchestrator: &Orchestrator,
+    threads: Vec<kiln_protocol::orchestration::ThreadShell>,
+) {
+    for thread in threads {
         let Some(run_id) = thread.active_run_id else {
             continue;
         };
@@ -185,8 +199,6 @@ pub(crate) async fn recover(orchestrator: &Orchestrator) {
             }
         }
     }
-    // Results that landed just before the old process died, and the wakes they should cause.
-    orchestrator.settle_delegations_after_restart().await;
 }
 
 /// A provider session's record, as attached to a thread.

@@ -579,6 +579,7 @@ impl Store {
     /// The full snapshot of one thread (`None` if it was never created). A soft-deleted thread
     /// still has one; its `deletedAt` is set.
     pub fn thread_projection(&self, thread_id: &ThreadId) -> Result<Option<ThreadProjection>> {
+        self.count_projection_load();
         self.read(|conn| {
             let tx = conn.transaction()?;
             load_projection(&tx, thread_id.as_str())
@@ -588,6 +589,7 @@ impl Store {
     /// A thread's projection and the log sequence it is consistent with, read in one
     /// transaction (the `snapshotSequence` of a thread stream's snapshot).
     pub fn thread_snapshot(&self, thread_id: &ThreadId) -> Result<(u64, Option<ThreadProjection>)> {
+        self.count_projection_load();
         self.read(|conn| {
             let tx = conn.transaction()?;
             let head = crate::log::head(&tx)?;
@@ -629,6 +631,54 @@ impl Store {
                    AND COALESCE(json_extract(payload_json, '$.completionDelivery.state'), '')
                        NOT IN ('delivered', 'disposed')
                  ORDER BY thread_id",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push(ThreadId::new(row.get::<_, String>(0)?));
+            }
+            Ok(out)
+        })
+    }
+
+    /// The thread `thread_id` was delegated from, deleted or not, without reading it in full.
+    /// Lineage never changes once a thread exists.
+    pub fn parent_thread(&self, thread_id: &ThreadId) -> Result<Option<ThreadId>> {
+        self.read(|conn| {
+            let parent: Option<Option<String>> = conn
+                .query_row(
+                    "SELECT json_extract(payload_json, '$.lineage.parentThreadId')
+                     FROM projection_threads WHERE thread_id = ?1",
+                    params![thread_id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(parent.flatten().map(ThreadId::new))
+        })
+    }
+
+    /// The threads delegation settlement may still have work on, without reading any thread in
+    /// full: children of a local delegated task that has no result recorded yet (or is not
+    /// terminal), and threads with a delegated-completion wake still claimed by a cohort run;
+    /// deleted threads left out. Every other thread's settlement is a no-op, so a restart need
+    /// offer only these.
+    pub fn threads_awaiting_settlement(&self) -> Result<Vec<ThreadId>> {
+        self.read(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT candidate FROM (
+                   SELECT json_extract(payload_json, '$.childThreadId') AS candidate
+                   FROM projection_subagents
+                   WHERE json_extract(payload_json, '$.origin') = 'app_owned'
+                     AND json_extract(payload_json, '$.childThreadId') IS NOT NULL
+                     AND (json_extract(payload_json, '$.result') IS NULL
+                          OR json_extract(payload_json, '$.status')
+                             NOT IN ('completed', 'failed', 'cancelled', 'interrupted'))
+                   UNION
+                   SELECT thread_id FROM projection_runs
+                   WHERE json_extract(payload_json, '$.delegatedCompletion.delivery') IS NOT NULL
+                 )
+                 JOIN projection_threads ON thread_id = candidate AND deleted_at IS NULL
+                 ORDER BY 1",
             )?;
             let mut rows = stmt.query([])?;
             let mut out = Vec::new();
