@@ -89,6 +89,7 @@ fn task(id: &str, child: Option<&str>, status: TaskStatus) -> Task {
         status,
         native: false,
         machine: None,
+        follow_up: false,
         remote: None,
         started_at: Some(t(1)),
         summary: None,
@@ -686,5 +687,61 @@ fn elapsed_time_runs_until_the_task_ended() {
         elapsed_label(&row, t(30)).as_deref(),
         Some("2m 0s"),
         "stops at its end"
+    );
+}
+
+/// TASK1, from the live Tasks panel: "HTML1" and "SET1" each listed twice (one Failed on the
+/// usage limit, one Done), and "LINK1" twice. They are follow-ups: the parent sent to the
+/// finished child again, which T3 records as a fresh task on the same child. The later rows are
+/// marked as follow-ups of the first, so two rows with one title read as two runs of one task.
+#[test]
+fn a_follow_up_sent_to_the_same_child_is_marked_as_one() {
+    let mut s = world(vec![thread("p", "app"), child("c-html", "app", "p")]);
+    let mut first = task("n-html", Some("c-html"), TaskStatus::Failed);
+    first.title = "HTML1".into();
+    first.started_at = Some(t(1));
+    let mut again = task("n-html-send", Some("c-html"), TaskStatus::Done);
+    again.title = "HTML1".into();
+    again.started_at = Some(t(5));
+    let mut remote_first = task("n-prov", None, TaskStatus::Failed);
+    remote_first.remote = Some(RemoteTask {
+        environment_id: "yoga".into(),
+        thread_id: "far-1".into(),
+        label: Some("Yoga".into()),
+    });
+    remote_first.started_at = Some(t(2));
+    let mut remote_again = remote_first.clone();
+    remote_again.id = "n-prov-send".into();
+    remote_again.status = TaskStatus::Working;
+    remote_again.started_at = Some(t(6));
+    let other = task("n-other", Some("c-other"), TaskStatus::Done);
+    load(
+        &mut s,
+        "p",
+        vec![first, again, remote_first, remote_again, other],
+    );
+
+    let tasks = s.tasks(&ThreadId::new("p"));
+    let follow_up = |id: &str| tasks.iter().find(|t| t.id == id).unwrap().follow_up;
+    assert!(!follow_up("n-html"));
+    assert!(follow_up("n-html-send"));
+    assert!(!follow_up("n-prov"));
+    assert!(follow_up("n-prov-send"));
+    assert!(!follow_up("n-other"));
+}
+
+#[test]
+fn a_follow_up_says_what_was_sent_on_one_line() {
+    let mut t = task("n", Some("c"), TaskStatus::Working);
+    assert_eq!(follow_up_label(&t), None);
+    t.follow_up = true;
+    assert_eq!(follow_up_label(&t).as_deref(), Some("Follow-up"));
+    t.detail = Some(TaskDetail {
+        prompt: "  Continue where you left off.\nThe limit has reset.".into(),
+        ..Default::default()
+    });
+    assert_eq!(
+        follow_up_label(&t).as_deref(),
+        Some("Follow-up: Continue where you left off.")
     );
 }

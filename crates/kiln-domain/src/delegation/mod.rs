@@ -25,7 +25,7 @@ mod wake;
 
 pub use completion::child_settled;
 pub(crate) use delivery::{acknowledge, dispose, wake_policy};
-pub use follow_up::subagent_follow_up;
+pub use follow_up::{follow_up_owner_run, subagent_follow_up};
 pub use notice::completion_notification;
 pub use progress::{TaskSnapshot, TaskStatus, WorkState, task_snapshot, work_state};
 pub use remote::{RemoteTaskChild, RemoteTaskRequest, remote_complete, remote_request};

@@ -838,7 +838,7 @@ Threads started by a link may not use the receiving environment's own links
 7. **On restart**, `start()` re-follows every open remote task (`1068-1092`).
 8. **Follow-ups and cancel.**
    - `t3_thread_send` to the remote child, followed by `followUp` (`467-556`), records a new
-     task (`delegated_task.remote.request`, `495`).
+     task (`delegated_task.remote.request`, `495`). Kiln does the same (TASK1, §5.1).
    - `task_cancel` becomes `cancel`, which forwards `t3_thread_interrupt {stop:true}` to the peer
      and records `delegated_task.remote.stop`.
 
@@ -1318,7 +1318,10 @@ id, retries once on `404`, and parses JSON or SSE `data:` lines.
   `stopped` cohort on the owner reopens (`reopenedAfterStop`). A run the child queues for itself
   (or a restart continuation) inherits `delegatedTaskId` (`continuedTaskId`, `build::new_run`).
   Each task settles from its own runs (`task_view` = `delegatedTaskRuns`; the original sees the
-  whole child), so `child_settled`, `task_status` and `task_cancel` work on a follow-up id.
+  whole child), so `child_settled`, `task_status` and `task_cancel` work on a follow-up id. In a
+  follow-up's view a run that ended before it started (the provider never launched) still settles
+  the task when it is the view's first run, as T3's `delegatedTaskResultRun` keeps it; the whole
+  child's `ordinal === 1` rule alone left such a follow-up Working forever (TASK1).
   `t3_thread_send` returns the run's `delegatedTaskId` as `taskId`, omitted when absent (as T3).
 - `T3Api` (`kiln-mcp`): the wait loop lives in the tool layer (`delegate.rs`), so an implementation
   only provides `delegate_task`, `task_status` (read + acknowledge), `task_wait`,
@@ -1447,8 +1450,22 @@ id, retries once on `404`, and parses JSON or SSE `data:` lines.
 - **`task_status` / `task_cancel`.** `read_task` builds a remote task's JSON from the row alone
   (`remoteChild` instead of `childThreadId`; fits `delegate_task`'s `outputSchema`). Cancel disposes
   the delivery (so no wake), forwards `t3_thread_interrupt {stop:true}`, and ends the task as
-  `cancelled`. **Not built:** the stop owed to a peer that was unreachable (`stoppedThere`,
-  `stopCount`; a failed stop is only logged), and follow-ups to a finished remote task.
+  `cancelled`. A remote task's `link` names the machine it runs on
+  (`t3-thread://v2/<remoteChild.environmentId>/<threadId>`, T3's
+  `formatThreadLink(task.remoteChild, …)`, `OrchestratorMcpService.ts:2270`), never this one.
+  **Not built:** the stop owed to a peer that was unreachable (`stoppedThere`, `stopCount`; a
+  failed stop is only logged).
+- **Follow-ups to a finished remote task (TASK1, `RemoteDelegation.followUp`, `467-556`).** A
+  forwarded `t3_thread_send` runs `T3Api::thread_sent_there` afterwards (T3's
+  `McpToolAccess.afterForwarding`, `handlers.ts:177-194`). When the caller is a thread, the
+  delivery is `started` or `queued`, and a task of the caller's names that thread there and has a
+  result, `RemoteDelegation::follow_up` records `delegated_task.remote.request` with command id
+  `command:remote-followup:<parent>:<environment>:<messageId>` (a retried send records once), the
+  finished task's title, driver, instance and model, `remoteChild {environmentId, threadId, label,
+  runId: sent.runId}`, `completionWake: always`, follows it, and returns the reply with `taskId`.
+  The domain binds it to `followUpOwnerRun` (the parent's latest active run, else the last that
+  ran) instead of requiring an active run (`Orchestrator.ts:10705-10716`). A record that fails
+  answers `orchestration_error` with T3's "The message was sent, but its task was not recorded; …".
 - **`t3_thread_interrupt`** was missing from our MCP server (it is in the reference source, not in
   the 0.1.13 oracle, so the oracle tests skip it). Definition from `orchestratorMcp.ts`; the handler
   checks target modes and the link fence like `t3_thread_send`; `stop` dispatches `thread.stop`.

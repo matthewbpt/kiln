@@ -1117,6 +1117,52 @@ fn a_finished_follow_up_records_its_result_and_wakes_the_parent() {
     assert!(world.settle_child().unwrap().events.is_empty());
 }
 
+/// TASK1, from the live data: limit recovery sent "Continue where you left off." to a child the
+/// usage limit had stopped, making a follow-up task, and the provider process then failed to
+/// start, so the follow-up's only run failed with no `startedAt`. The task stayed Working for
+/// hours ("Running 9h 47m") and never woke the parent.
+#[test]
+fn a_follow_up_whose_run_fails_before_it_starts_settles_as_failed() {
+    let mut world = interrupted_child();
+    world.send_to_child(parent_sends(
+        FOLLOW_UP_COMMAND,
+        "Continue where you left off.",
+        "start_immediately",
+    ));
+    child_turn_ends(
+        &mut world,
+        2,
+        TurnOutcome::Failed(kiln_protocol::orchestration::ProviderFailure {
+            class: kiln_protocol::orchestration::ProviderFailureClass::ProviderError,
+            message: "failed to start the provider process: claude: No such file or directory"
+                .into(),
+            code: None,
+            retryable: None,
+            reset_at: None,
+            verification_url: None,
+        }),
+    );
+    assert!(child_run(&world, 2).started_at.is_none());
+
+    world.settle_child().unwrap();
+
+    let task = subagent(&world, &follow_up_id());
+    assert_eq!(task.status, ItemStatus::Failed);
+    assert!(
+        task.result
+            .as_deref()
+            .is_some_and(|r| r.contains("failed to start the provider process")),
+        "{:?}",
+        task.result
+    );
+    let snapshot =
+        kiln_domain::task_snapshot(world.parent(), world.child(), &follow_up_id()).unwrap();
+    assert_eq!(snapshot.work_state, WorkState::ResultAvailable);
+    assert_eq!(snapshot.status, kiln_domain::TaskStatus::Failed);
+    // The parent is woken for it, once.
+    assert!(world.settle_child().unwrap().events.is_empty());
+}
+
 #[test]
 fn a_follow_up_after_the_wake_was_delivered_wakes_the_parent_again() {
     let mut world = interrupted_child();

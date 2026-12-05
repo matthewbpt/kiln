@@ -15,6 +15,7 @@ use super::diff_panel::centered;
 use super::right_panel::TOOLBAR_HEIGHT;
 use crate::model::{
     PanelView, RemoteOpening, Task, TaskStatus, ThreadId, detail_preview, elapsed_label,
+    follow_up_label,
 };
 use crate::theme::Tokens;
 
@@ -184,13 +185,14 @@ impl Workspace {
             (false, Some(_)) => Some("Runs on another machine"),
             _ => None,
         };
+        let follow_up = follow_up_label(task);
+        // A follow-up shares its thread with the task before it, so it is named by its own id.
+        let row_id = match (&task.child, task.follow_up) {
+            (Some(child), false) => child.as_str(),
+            _ => task.id.as_str(),
+        };
         div()
-            .id(SharedString::from(format!(
-                "task-{}",
-                task.child
-                    .as_ref()
-                    .map_or(task.id.as_str(), ThreadId::as_str)
-            )))
+            .id(SharedString::from(format!("task-{row_id}")))
             .test_support()
             .flex()
             .flex_col()
@@ -237,6 +239,17 @@ impl Workspace {
                     .text_color(tokens.muted_foreground)
                     .child(detail),
             )
+            .when_some(follow_up, |d, label| {
+                d.child(
+                    div()
+                        .id(SharedString::from(format!("task-follow-up-{}", task.id)))
+                        .test_support()
+                        .truncate()
+                        .text_xs()
+                        .text_color(tokens.muted_foreground)
+                        .child(label),
+                )
+            })
             .when_some(kind, |d, kind| {
                 d.child(
                     div()

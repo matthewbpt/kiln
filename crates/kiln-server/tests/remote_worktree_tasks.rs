@@ -251,3 +251,134 @@ async fn a_peer_without_remote_worktree_tasks_refuses_them_clearly() {
     assert!(b.fake.turns().is_empty());
     a.fake.release("parent");
 }
+
+/// TASK1: the remote worktree task fails on the usage limit there; the parent sends to the
+/// thread there, which records a follow-up task here (T3's `RemoteDelegation.followUp`): the
+/// reply carries its `taskId`, the panel's row works, and its completion wakes the parent once.
+/// Its links name the machine the thread runs on, not this one.
+#[tokio::test]
+async fn a_send_to_a_failed_remote_worktree_task_records_a_follow_up_that_wakes_the_parent_once() {
+    let mut a = Env::start("project-a").await;
+    let mut b = Env::start("project-b").await;
+    let (_dir, clone, _) = repo_with_origin();
+    add_project(&mut b, "project-origin", &clone).await;
+    let b_env = link(&mut a, &b, McpClientAccess::FullAccess).await["environmentId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    a.fake.script(|ctx| hold_at(ctx, "parent", "parent done"));
+    let (mut agent, parent) = a.agent_thread("project-a", "full-access").await;
+    a.until(&parent, running).await;
+
+    b.fake
+        .script(|ctx| usage_limited(ctx, "2099-01-01T00:00:00.000Z"));
+    let task = agent
+        .tool(
+            "delegate_task",
+            json!({"task": "build PROV1", "title": "PROV1", "isolation": "worktree",
+                   "target": {"environmentId": b_env, "projectId": "project-origin"}}),
+        )
+        .await
+        .expect("delegate");
+    let remote = task["remoteChild"]["threadId"].as_str().unwrap().to_owned();
+    let remote_link = format!("t3-thread://v2/{b_env}/{remote}");
+    assert!(
+        task["link"].as_str().unwrap().contains(&remote_link),
+        "{}",
+        task["link"]
+    );
+    a.until(&parent, |p| p["subagents"][0]["status"] == "failed")
+        .await;
+    let failed = agent
+        .tool("task_status", json!({"taskId": task["taskId"]}))
+        .await
+        .unwrap();
+    assert_eq!(failed["status"], "failed");
+    assert!(
+        failed["link"].as_str().unwrap().contains(&remote_link),
+        "{}",
+        failed["link"]
+    );
+
+    // The parent sends to its finished remote child: a fresh task, as for a local child.
+    b.fake
+        .script(|ctx| hold_at(ctx, "resumed", "resumed result"));
+    let sent = agent
+        .tool(
+            "t3_thread_send",
+            json!({"environmentId": b_env, "threadId": remote, "message": "Continue where you left off."}),
+        )
+        .await
+        .expect("send");
+    let follow_up = sent["taskId"].as_str().expect("taskId").to_owned();
+    assert_ne!(follow_up, task["taskId"].as_str().unwrap());
+    let projection = a
+        .until(&parent, |p| p["subagents"].as_array().unwrap().len() == 2)
+        .await;
+    let row = projection["subagents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == follow_up)
+        .unwrap()
+        .clone();
+    assert_eq!(row["status"], "running");
+    assert_eq!(row["remoteChild"]["threadId"], remote);
+    assert_eq!(row["remoteChild"]["environmentId"], b_env);
+    assert_eq!(row["prompt"], "Continue where you left off.");
+    let working = agent
+        .tool("task_status", json!({"taskId": follow_up}))
+        .await
+        .unwrap();
+    assert_eq!(working["workState"], "working", "{working}");
+    assert!(
+        working["link"].as_str().unwrap().contains(&remote_link),
+        "{}",
+        working["link"]
+    );
+    // The first task keeps its result.
+    let first = agent
+        .tool("task_status", json!({"taskId": task["taskId"]}))
+        .await
+        .unwrap();
+    assert_eq!(first["status"], "failed");
+
+    b.fake.release("resumed");
+    a.until(&parent, |p| {
+        p["subagents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["id"] == follow_up && t["result"] == "resumed result")
+    })
+    .await;
+    a.fake.script(|ctx| reply(ctx, "noted"));
+    a.fake.release("parent");
+    // The first task's wake was dropped when the agent read that result (`task_status`), so
+    // the follow-up's wake is the one that runs.
+    let settled = |p: &Value| {
+        let runs = p["runs"].as_array().unwrap();
+        runs.len() >= 2
+            && runs
+                .iter()
+                .all(|r| ["completed", "cancelled"].contains(&r["status"].as_str().unwrap()))
+    };
+    a.until(&parent, settled).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let projection = a.projection(&parent).await;
+    assert!(settled(&projection), "{}", projection["runs"]);
+    let wakes: Vec<String> = a
+        .fake
+        .turns()
+        .iter()
+        .map(|t| t.text.clone())
+        .filter(|t| t.contains("resumed result"))
+        .collect();
+    assert_eq!(wakes.len(), 1, "{wakes:?}");
+    let done = agent
+        .tool("task_status", json!({"taskId": follow_up}))
+        .await
+        .unwrap();
+    assert_eq!(done["status"], "completed");
+    assert_eq!(done["summary"], "resumed result");
+}

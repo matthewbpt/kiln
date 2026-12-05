@@ -2521,6 +2521,7 @@ pub fn demo_tasks() -> Vec<Task> {
             status: TaskStatus::Done,
             native: true,
             machine: None,
+            follow_up: false,
             remote: None,
             started_at: Some(Utc::now() - chrono::Duration::minutes(9)),
             summary: Some("Three call sites, all in ui/sidebar.rs".into()),
@@ -2547,6 +2548,7 @@ pub fn demo_tasks() -> Vec<Task> {
             status: TaskStatus::Working,
             native: false,
             machine: None,
+            follow_up: false,
             remote: Some(RemoteTask {
                 environment_id: "env-devbox".into(),
                 thread_id: "far-bench".into(),
@@ -2566,6 +2568,7 @@ pub fn demo_tasks() -> Vec<Task> {
             status: TaskStatus::Working,
             native: false,
             machine: None,
+            follow_up: false,
             remote: Some(RemoteTask {
                 environment_id: "env-offline".into(),
                 thread_id: "far-profile".into(),

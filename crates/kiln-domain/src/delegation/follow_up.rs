@@ -296,7 +296,7 @@ fn started_run(
 
 /// The parent run a follow-up binds to: the latest active one, else the last that ran
 /// (`followUpOwnerRun`).
-fn follow_up_owner_run(runs: &[Run]) -> Option<&Run> {
+pub fn follow_up_owner_run(runs: &[Run]) -> Option<&Run> {
     runs.iter()
         .filter(|run| is_active(run))
         .max_by_key(|run| run.ordinal)

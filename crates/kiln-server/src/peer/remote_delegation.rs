@@ -12,8 +12,11 @@
 //! `kilnRemoteWorktreeTasks`; it starts the thread there in a new worktree from that project's
 //! default branch on its origin. Any other peer refuses it here, as T3 does.
 //!
-//! Not built: follow-ups to a finished remote task (`t3_thread_send` then `followUp`), and the
-//! stop a cancel owes a peer that was unreachable when it was asked (`stoppedThere`/`stopCount`).
+//! A `t3_thread_send` from the parent to the thread of a finished task there records a follow-up
+//! task here ([`RemoteDelegation::follow_up`]), followed and waking the parent like the first.
+//!
+//! Not built: the stop a cancel owes a peer that was unreachable when it was asked
+//! (`stoppedThere`/`stopCount`).
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -402,6 +405,101 @@ impl RemoteDelegation {
         let task_id = kiln_protocol::ids::delegated_task_node(&command_id);
         self.follow(parent.thread.id.clone(), task_id.clone());
         Ok(task_id)
+    }
+
+    /// After `t3_thread_send` to `environment` answered `sent` (`RemoteDelegation.followUp`): a
+    /// send from a thread here that started or queued a run on a thread there whose task here has
+    /// finished records a new task for that run, as a send to a finished local child does, and
+    /// follows it. Returns `sent`, with the task's `taskId` when one was recorded. A steer joins
+    /// a run that is already some task's, or no one's, so it records nothing.
+    pub(crate) async fn follow_up(
+        self: &Arc<Self>,
+        caller: &CallerContext,
+        environment: &str,
+        send: kiln_mcp::ForwardedSend,
+        mut sent: Value,
+    ) -> ToolResult {
+        let Some(thread) = &caller.thread else {
+            return Ok(sent);
+        };
+        if !matches!(sent["delivery"].as_str(), Some("started" | "queued")) {
+            return Ok(sent);
+        }
+        let (Some(remote_thread), Some(message_id)) =
+            (sent["threadId"].as_str(), sent["messageId"].as_str())
+        else {
+            return Ok(sent);
+        };
+        let parent_id = thread.thread_id.clone();
+        let Ok(Some(parent)) = self.orchestrator.projection(&parent_id).await else {
+            return Ok(sent);
+        };
+        let is_there = |child: &RemoteTaskChild| {
+            child.environment_id.as_str() == environment
+                && child.thread_id.as_str() == remote_thread
+        };
+        let Some((finished, child)) = parent.subagents.iter().find_map(|task| {
+            let child = RemoteTaskChild::of(task).filter(is_there)?;
+            task.result.is_some().then_some((task, child))
+        }) else {
+            return Ok(sent);
+        };
+        // Bound as a follow-up is: the caller's own run may have ended (a background caller).
+        let (Some(parent_run), Some(model)) = (
+            kiln_domain::follow_up_owner_run(&parent.runs),
+            finished.model.clone(),
+        ) else {
+            return Ok(sent);
+        };
+        let Some(parent_node) = parent_run.root_node_id.clone() else {
+            return Ok(sent);
+        };
+        // The message id there is the send's, so a retry that reached the same send records once.
+        let command_id = CommandId::new(format!(
+            "command:remote-followup:{}:{}:{}",
+            encode_part(parent_id.as_str()),
+            encode_part(environment),
+            encode_part(message_id)
+        ));
+        let record = RemoteTaskRequest {
+            command_id: command_id.clone(),
+            parent_run_id: parent_run.id.clone(),
+            parent_node_id: parent_node,
+            task: send.message,
+            title: finished.title.clone(),
+            driver: finished.driver.clone(),
+            model_selection: ModelSelection {
+                instance_id: finished.provider_instance_id.clone(),
+                model,
+                options: None,
+            },
+            remote_child: RemoteTaskChild {
+                environment_id: environment.into(),
+                thread_id: remote_thread.into(),
+                label: child.label,
+                title: None,
+                run_id: sent["runId"].as_str().map(RunId::from),
+            },
+            completion_wake: Some(kiln_protocol::orchestration::CompletionWake::Always),
+        };
+        if let Err(error) = self
+            .orchestrator
+            .record_remote_task(&parent_id, record)
+            .await
+        {
+            tracing::warn!(parent = %parent_id, %error, "recording a remote follow-up failed");
+            return Err(McpFailure::orchestration_error(
+                if send.client_request_id.is_none() {
+                    "The message was sent, but its task was not recorded; read the thread for its answer instead of sending it again."
+                } else {
+                    "The message was sent, but its task was not recorded; send it again with the same clientRequestId to record it."
+                },
+            ));
+        }
+        let task_id = kiln_protocol::ids::delegated_task_node(&command_id);
+        self.follow(parent_id, task_id.clone());
+        sent["taskId"] = json!(task_id);
+        Ok(sent)
     }
 
     /// Stops a task that has no result yet: its wake is disposed, its thread there is stopped,

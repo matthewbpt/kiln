@@ -3276,6 +3276,66 @@ fn the_tasks_view_lists_the_threads_tasks_and_opens_one_with_a_way_back(cx: &mut
     .unwrap();
 }
 
+/// TASK1: a task the parent sent to again lists twice (as HTML1 and SET1 did after a usage-limit
+/// failure): the later row is its own row, marked as a follow-up with what was sent, and both
+/// open the same thread.
+#[gpui_kit::test]
+fn a_follow_up_task_has_its_own_row_marked_as_a_follow_up(cx: &mut TestAppContext) {
+    use kiln_app::model::{Task, TaskDetail, TaskStatus};
+    let (window, workspace, _, _, pushed) = open_with_hooks(cx);
+    let tx = pushed.borrow().clone().unwrap();
+    let row = |id: &str, status: TaskStatus, minutes: i64, prompt: &str| Task {
+        id: id.into(),
+        title: "HTML1: html preview".into(),
+        child: Some(ThreadId::new("t-task-layout")),
+        provider: None,
+        model: Some("claude-sonnet-5-5".into()),
+        status,
+        native: false,
+        machine: None,
+        follow_up: false,
+        remote: None,
+        started_at: Some(Utc::now() - chrono::Duration::minutes(minutes)),
+        summary: None,
+        detail: Some(TaskDetail {
+            prompt: prompt.into(),
+            ..Default::default()
+        }),
+    };
+    tx.try_send(Update::TasksLoaded {
+        thread_id: ThreadId::new("t-sidebar"),
+        tasks: vec![
+            row("node-html", TaskStatus::Failed, 30, "Build HTML1"),
+            row(
+                "node-html-send",
+                TaskStatus::Working,
+                5,
+                "Continue where you left off.\nThe limit has reset.",
+            ),
+        ],
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("toggle-tasks", cx);
+        window.render_frame(cx);
+        // The first keeps the child's row id; the follow-up has its own, and says what it is.
+        assert!(window.try_find("task-t-task-layout").is_some());
+        assert!(window.try_find("task-node-html-send").is_some());
+        assert!(window.try_find("task-follow-up-node-html-send").is_some());
+        assert!(window.try_find("task-follow-up-node-html").is_none());
+
+        window.click("task-node-html-send", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            workspace.read(cx).state().selected(),
+            Some(&ThreadId::new("t-task-layout"))
+        );
+    })
+    .unwrap();
+}
+
 #[gpui_kit::test]
 fn a_task_on_another_machine_opens_read_only_through_the_link_and_a_failed_read_says_why(
     cx: &mut TestAppContext,

@@ -96,6 +96,7 @@ pub use scheduled::{
 pub use sidebar::{GroupKey, SidebarGroup, SidebarList, SidebarRow, SidebarShelf};
 pub use tasks::{
     RemoteTask, Task, TaskDetail, TaskStatus, detail_preview, display_title, elapsed_label,
+    follow_up_label,
 };
 pub use transcript::{Transcript, TranscriptChange};
 pub use types::*;
