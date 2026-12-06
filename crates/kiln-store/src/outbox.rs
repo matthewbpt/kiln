@@ -13,7 +13,7 @@
 //!
 //! Deferred: upstream's separate lane for `thread-title.generate`, and pruning of settled rows.
 
-use chrono::Duration;
+use chrono::{DateTime, Duration, Utc};
 use kiln_protocol::ids::{CommandId, ThreadId};
 use kiln_protocol::time::Timestamp;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
@@ -128,6 +128,52 @@ pub struct ReconcileReport {
     pub cancelled: u64,
 }
 
+/// What [`Store::claim_effect`] found.
+#[derive(Clone, Debug, PartialEq)]
+pub enum EffectClaim {
+    Claimed(EffectRecord),
+    /// Nothing is claimable now. `next_due_in` is how long until the earliest waiting effect's
+    /// `available_at` or running effect's lease passes; `None` when nothing will come due by
+    /// itself, so only a wake (a new effect, a lane freed by a settle or cancel) brings work.
+    Idle {
+        next_due_in: Option<Duration>,
+    },
+}
+
+/// Whether some running effect's lease has run out.
+const EXPIRED_LEASE_EXISTS: &str = "SELECT EXISTS (SELECT 1 FROM effect_outbox WHERE status = 'running' AND lease_expires_at <= ?1)";
+
+/// The oldest claimable effect: due, and nothing older pending or anything running on its thread.
+const CLAIMABLE: &str = "SELECT e.effect_id FROM effect_outbox e
+     WHERE e.status = 'pending' AND e.available_at <= ?1
+       AND NOT EXISTS (
+         SELECT 1 FROM effect_outbox o
+         WHERE o.thread_id = e.thread_id AND o.rowid <> e.rowid
+           AND (o.status = 'running' OR (o.status = 'pending' AND o.rowid < e.rowid)))
+     ORDER BY e.rowid LIMIT 1";
+
+/// The earliest instant after `?1` at which a pending effect becomes available or a running
+/// effect's lease expires. Instants at or before `?1` were already weighed by the claim: such an
+/// effect was claimable, or it waits on its lane, which a settle (that worker loops on), a wake
+/// or a lease expiry (counted here) frees.
+const NEXT_DUE: &str = "SELECT MIN(due) FROM (
+       SELECT MIN(available_at) AS due FROM effect_outbox WHERE status = 'pending' AND available_at > ?1
+       UNION ALL
+       SELECT MIN(lease_expires_at) FROM effect_outbox WHERE status = 'running' AND lease_expires_at > ?1)";
+
+fn next_due_in(conn: &Connection, now: DateTime<Utc>, now_text: &str) -> Result<Option<Duration>> {
+    let due: Option<String> = conn
+        .prepare_cached(NEXT_DUE)?
+        .query_row(params![now_text], |row| row.get(0))?;
+    due.map(|due| {
+        let due: Timestamp = due
+            .parse()
+            .map_err(|e| StoreError::Corrupt(format!("next due: {e}")))?;
+        Ok(due.as_datetime() - now)
+    })
+    .transpose()
+}
+
 const COLUMNS: &str = "effect_id, command_id, thread_id, effect_type, payload_json, status, attempt_count, available_at, last_error";
 
 fn record(row: &Row<'_>) -> Result<EffectRecord> {
@@ -201,50 +247,75 @@ impl Store {
 
     /// Claims the oldest claimable effect for `worker`, holding it for `lease`.
     pub fn claim_next_effect(&self, worker: &str, lease: Duration) -> Result<Option<EffectRecord>> {
+        Ok(match self.claim_effect(worker, lease)? {
+            EffectClaim::Claimed(record) => Some(record),
+            EffectClaim::Idle { .. } => None,
+        })
+    }
+
+    /// Claims the oldest claimable effect for `worker`, holding it for `lease`, or says how long
+    /// until one may become claimable without a wake.
+    ///
+    /// A read decides first whether there is anything to do (a claimable effect or an expired
+    /// lease), so an idle outbox never takes the write lock. The write transaction checks again:
+    /// the read is only a fast path, and another worker may have claimed in between.
+    pub fn claim_effect(&self, worker: &str, lease: Duration) -> Result<EffectClaim> {
+        self.count_outbox_claim_check();
         let now = self.now();
         let (now_text, expires) = (stamp(now), stamp(now + lease));
+        let idle = self.read(|conn| {
+            let tx = conn.transaction()?;
+            let busy = tx
+                .prepare_cached(EXPIRED_LEASE_EXISTS)?
+                .query_row(params![now_text], |row| row.get::<_, bool>(0))?
+                || tx
+                    .prepare_cached(CLAIMABLE)?
+                    .query_row(params![now_text], |row| row.get::<_, String>(0))
+                    .optional()?
+                    .is_some();
+            if busy {
+                return Ok(None);
+            }
+            Ok(Some(next_due_in(&tx, now, &now_text)?))
+        })?;
+        if let Some(next_due_in) = idle {
+            return Ok(EffectClaim::Idle { next_due_in });
+        }
+        self.count_outbox_claim_transaction();
         self.write(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             // A lease that ran out belonged to a worker that vanished: that attempt failed.
-            tx.execute(
+            tx.prepare_cached(
                 "UPDATE effect_outbox SET status = 'failed', completed_at = ?1, updated_at = ?1, lease_owner = NULL, lease_expires_at = NULL, last_error = 'lease expired'
                  WHERE status = 'running' AND lease_expires_at <= ?1 AND attempt_count >= ?2",
-                params![now_text, MAX_ATTEMPTS],
-            )?;
-            tx.execute(
+            )?
+            .execute(params![now_text, MAX_ATTEMPTS])?;
+            tx.prepare_cached(
                 "UPDATE effect_outbox SET status = 'pending', lease_owner = NULL, lease_expires_at = NULL, updated_at = ?1
                  WHERE status = 'running' AND lease_expires_at <= ?1",
-                params![now_text],
-            )?;
+            )?
+            .execute(params![now_text])?;
             let id: Option<String> = tx
-                .query_row(
-                    "SELECT e.effect_id FROM effect_outbox e
-                     WHERE e.status = 'pending' AND e.available_at <= ?1
-                       AND NOT EXISTS (
-                         SELECT 1 FROM effect_outbox o
-                         WHERE o.thread_id = e.thread_id AND o.rowid <> e.rowid
-                           AND (o.status = 'running' OR (o.status = 'pending' AND o.rowid < e.rowid)))
-                     ORDER BY e.rowid LIMIT 1",
-                    params![now_text],
-                    |row| row.get(0),
-                )
+                .prepare_cached(CLAIMABLE)?
+                .query_row(params![now_text], |row| row.get(0))
                 .optional()?;
             let Some(id) = id else {
+                let next_due_in = next_due_in(&tx, now, &now_text)?;
                 // Keep the lease releases above even when nothing is claimable.
                 tx.commit()?;
-                return Ok(None);
+                return Ok(EffectClaim::Idle { next_due_in });
             };
-            tx.execute(
+            tx.prepare_cached(
                 "UPDATE effect_outbox SET status = 'running', attempt_count = attempt_count + 1, lease_owner = ?1, lease_expires_at = ?2, updated_at = ?3 WHERE effect_id = ?4",
-                params![worker, expires, now_text, id],
-            )?;
-            let claimed = tx.query_row(
-                &format!("SELECT {COLUMNS} FROM effect_outbox WHERE effect_id = ?1"),
-                params![id],
-                |row| Ok(record(row)),
-            )??;
+            )?
+            .execute(params![worker, expires, now_text, id])?;
+            let claimed = tx
+                .prepare_cached(&format!(
+                    "SELECT {COLUMNS} FROM effect_outbox WHERE effect_id = ?1"
+                ))?
+                .query_row(params![id], |row| Ok(record(row)))??;
             tx.commit()?;
-            Ok(Some(claimed))
+            Ok(EffectClaim::Claimed(claimed))
         })
     }
 

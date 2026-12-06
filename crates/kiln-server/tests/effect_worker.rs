@@ -7,8 +7,9 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use chrono::Duration;
 use kiln_server::effects::{EffectHandler, EffectWorker};
-use kiln_store::{EffectRecord, EffectStatus, MAX_ATTEMPTS, ManualClock, NewEffect, Store};
+use kiln_store::{Clock, EffectRecord, EffectStatus, MAX_ATTEMPTS, ManualClock, NewEffect, Store};
 use serde_json::json;
+use tokio::sync::{Notify, watch};
 
 #[derive(Default)]
 struct Recorder {
@@ -116,4 +117,130 @@ async fn an_effect_that_never_succeeds_is_given_up_on_after_the_attempt_limit() 
         EffectStatus::Failed
     );
     assert_eq!(*recorder.exhausted.lock().unwrap(), ["a1"]);
+}
+
+/// Wall time that follows tokio's (paused) clock, so a worker's timers and the store's view of
+/// `available_at` and leases move together.
+struct TokioClock {
+    start: tokio::time::Instant,
+    wall: chrono::DateTime<chrono::Utc>,
+}
+
+impl Clock for TokioClock {
+    fn now(&self) -> chrono::DateTime<chrono::Utc> {
+        self.wall + Duration::from_std(self.start.elapsed()).unwrap()
+    }
+}
+
+struct Running {
+    store: Store,
+    recorder: Arc<Recorder>,
+    wake: Arc<Notify>,
+    _shutdown: watch::Sender<bool>,
+    _dir: tempfile::TempDir,
+}
+
+/// `workers` workers running against a store on tokio's clock (call under paused time).
+fn running(workers: usize, recorder: Recorder) -> Running {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(TokioClock {
+        start: tokio::time::Instant::now(),
+        wall: "2026-11-29T12:00:00.000Z".parse().unwrap(),
+    });
+    let store = Store::open_with_clock(dir.path().join("t3.sqlite"), clock).unwrap();
+    let recorder = Arc::new(recorder);
+    let wake = Arc::new(Notify::new());
+    let (shutdown, watching) = watch::channel(false);
+    for n in 0..workers {
+        let worker = Arc::new(EffectWorker::new(
+            store.clone(),
+            recorder.clone(),
+            format!("worker-{n}"),
+        ));
+        tokio::spawn(worker.run(wake.clone(), watching.clone()));
+    }
+    Running {
+        store,
+        recorder,
+        wake,
+        _shutdown: shutdown,
+        _dir: dir,
+    }
+}
+
+impl Running {
+    fn ran(&self) -> Vec<String> {
+        self.recorder.ran.lock().unwrap().clone()
+    }
+
+    /// Waits (in tokio time) until `count` effects have run; how long that took.
+    async fn until_ran(&self, count: usize) -> std::time::Duration {
+        let started = tokio::time::Instant::now();
+        while self.ran().len() < count {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            assert!(started.elapsed() < std::time::Duration::from_secs(600));
+        }
+        started.elapsed()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_workers_rarely_look_at_the_outbox_and_never_take_the_write_lock() {
+    let r = running(4, Recorder::default());
+    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+    // Four workers over a minute: at most one look each per few seconds, never a write.
+    let checks = r.store.outbox_claim_checks();
+    assert!(checks <= 4 * 15, "{checks} looks while idle");
+    assert_eq!(r.store.outbox_claim_transactions(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wake_promptly_runs_newly_enqueued_effects() {
+    let r = running(4, Recorder::default());
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    enqueue(&r.store, "a1", "thread-a");
+    enqueue(&r.store, "b1", "thread-b");
+    r.wake.notify_waiters();
+    let took = r.until_ran(2).await;
+    assert!(took < std::time::Duration::from_millis(20), "took {took:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retry_runs_when_its_backoff_ends_without_a_wake() {
+    let recorder = Recorder::default();
+    recorder.failures.lock().unwrap().insert("a1".into(), 1);
+    let r = running(2, recorder);
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    enqueue(&r.store, "a1", "thread-a");
+    r.wake.notify_waiters();
+    r.until_ran(1).await;
+    // The 100ms backoff, not a poll interval and not a wake, brings the retry.
+    let took = r.until_ran(2).await;
+    assert!(
+        took >= std::time::Duration::from_millis(90),
+        "took {took:?}"
+    );
+    assert!(
+        took < std::time::Duration::from_millis(150),
+        "took {took:?}"
+    );
+    assert_eq!(r.ran(), ["a1", "a1"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_expired_lease_is_recovered_without_a_wake() {
+    let r = running(1, Recorder::default());
+    // A worker of a process that vanished holds it (a lease off the safety net's 5s beat).
+    // Claimed before this test first yields, so the running worker cannot take it first.
+    enqueue(&r.store, "a1", "thread-a");
+    r.store
+        .claim_next_effect("vanished", Duration::seconds(122))
+        .unwrap()
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(121)).await;
+    assert!(r.ran().is_empty());
+    let took = r.until_ran(1).await;
+    assert!(took <= std::time::Duration::from_secs(2), "took {took:?}");
+    let a1 = r.store.effect("a1").unwrap().unwrap();
+    assert_eq!((a1.status, a1.attempt_count), (EffectStatus::Succeeded, 2));
 }

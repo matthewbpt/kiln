@@ -24,8 +24,9 @@ pub use db::Store;
 pub use error::{Result, StoreError};
 pub use event::{AggregateKind, LoggedEvent, NewEvent, ProjectEvent, ProjectEventBody};
 pub use outbox::{
-    EffectCancel, EffectRecord, EffectStatus, MAX_ATTEMPTS, NewEffect, PROCESS_BOUND_EFFECT_TYPES,
-    REPLAY_SAFE_EFFECT_TYPES, ReconcileReport, RetryOutcome, retry_delay,
+    EffectCancel, EffectClaim, EffectRecord, EffectStatus, MAX_ATTEMPTS, NewEffect,
+    PROCESS_BOUND_EFFECT_TYPES, REPLAY_SAFE_EFFECT_TYPES, ReconcileReport, RetryOutcome,
+    retry_delay,
 };
 pub use resume::{
     PruneReport, SHELL_REPLAY_MAX_BYTES, SHELL_REPLAY_MAX_EVENTS, ShellResume,

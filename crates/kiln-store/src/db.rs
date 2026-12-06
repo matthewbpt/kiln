@@ -40,6 +40,10 @@ struct Inner {
     /// Full thread projections read since opening: the costly read, counted so startup's
     /// tests can prove it reads none it does not need.
     projection_loads: AtomicU64,
+    /// Outbox claims attempted, and those that took the write lock: counted so tests can prove
+    /// an idle outbox is looked at rarely and only ever read.
+    outbox_claim_checks: AtomicU64,
+    outbox_claim_transactions: AtomicU64,
 }
 
 impl std::fmt::Debug for Store {
@@ -79,6 +83,8 @@ impl Store {
                 readers: Mutex::new(Vec::new()),
                 clock,
                 projection_loads: AtomicU64::new(0),
+                outbox_claim_checks: AtomicU64::new(0),
+                outbox_claim_transactions: AtomicU64::new(0),
             }),
         })
     }
@@ -90,6 +96,28 @@ impl Store {
 
     pub(crate) fn count_projection_load(&self) {
         self.inner.projection_loads.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// How many outbox claims have been attempted since this store was opened.
+    pub fn outbox_claim_checks(&self) -> u64 {
+        self.inner.outbox_claim_checks.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn count_outbox_claim_check(&self) {
+        self.inner
+            .outbox_claim_checks
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// How many outbox claims have opened a write transaction since this store was opened.
+    pub fn outbox_claim_transactions(&self) -> u64 {
+        self.inner.outbox_claim_transactions.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn count_outbox_claim_transaction(&self) {
+        self.inner
+            .outbox_claim_transactions
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn now(&self) -> DateTime<Utc> {
