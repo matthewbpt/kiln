@@ -26,6 +26,7 @@ pub(crate) struct OrchestratorApi {
     pub(crate) orchestrator: Orchestrator,
     /// Tasks for linked environments; without it such a task is refused.
     remote: Option<Arc<RemoteDelegation>>,
+    settings: Option<tokio::sync::watch::Receiver<Value>>,
     /// Reads a pull request as a watch starts; without it a watch is recorded unread.
     pub(crate) pull_requests: Option<crate::pull_requests::PullRequestSync>,
     /// Reads and writes issues; without it the issue tools are unsupported.
@@ -39,10 +40,16 @@ impl OrchestratorApi {
         OrchestratorApi {
             orchestrator,
             remote: None,
+            settings: None,
             pull_requests: None,
             issues: None,
             link_requests: None,
         }
+    }
+
+    pub fn with_settings(mut self, settings: tokio::sync::watch::Receiver<Value>) -> Self {
+        self.settings = Some(settings);
+        self
     }
 
     pub fn with_issues(mut self, issues: crate::issues::IssueService) -> Self {
@@ -416,13 +423,11 @@ impl T3Api for OrchestratorApi {
             None => None,
         };
         let terms = crate::capability_models::search_terms(input.search.as_deref());
-        let settings = crate::settings_store::read_file(
-            &self
-                .orchestrator
-                .inner
-                .home
-                .join(crate::settings_store::FILE),
-        );
+        let settings = self
+            .settings
+            .as_ref()
+            .map(|settings| settings.borrow().clone())
+            .unwrap_or_default();
         let favorites = settings["favorites"]
             .as_array()
             .map(Vec::as_slice)

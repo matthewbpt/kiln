@@ -270,7 +270,9 @@ Description: "List providers, models, options, and runtime modes for `delegate_t
   non-alphanumerics, e.g. `codex`, `claude`) selects it; every other word must appear in a model's slug or name, and
   at most 8 matches are listed. A provider the words don't name is still returned, with no models. Without model
   words, `codex`/`claudeAgent`/`muse`/`grok` list every model; others the first 8 plus pinned ones (custom,
-  inherited, favourite). `label` is omitted when it equals the slug ignoring case; `omittedModels` counts the rest.
+  inherited, favourite). Hidden models are skipped unless custom, preference order applies before
+  search and limits, and legacy models appear when pinned or when a model search matches them.
+  Options report descriptor IDs, allowed values and available defaults. `label` is omitted when it equals the slug ignoring case; `omittedModels` counts the rest.
 
 #### `delegate_task` — `actsAsCaller`, thread-only, not forwardable (`tools.ts:89`)
 

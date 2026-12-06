@@ -155,8 +155,19 @@ async fn an_agent_launches_reads_and_messages_threads_through_mcp() {
         .expect("searched caps");
     assert_eq!(
         searched["providers"][0]["models"],
-        json!([{"id": "fake-model", "label": "Fake model", "favorite": true}])
+        json!([{"id": "fake-model", "label": "Fake model", "favorite": true, "options": [{"id": "effort", "values": ["high"]}]}])
     );
+
+    let updated = rpc.ok("server.updateSettings", json!({"patch": {
+        "setModelFavorites": [{"provider": "claudeAgent", "model": "fake-model", "favorite": false}],
+        "providerModelPreferences": {"claudeAgent": {"hiddenModels": ["fake-model"]}}
+    }})).await;
+    assert_eq!(updated["favorites"], json!([]));
+    let hidden = mcp
+        .tool("orchestrator_capabilities", json!({"search": "fake-model"}))
+        .await
+        .unwrap();
+    assert_eq!(hidden["providers"][0]["models"], json!([]));
 
     // Another thread's token cannot be forged: a wrong bearer is refused.
     let bad = reqwest::Client::new()
@@ -208,11 +219,20 @@ async fn a_delegated_task_runs_in_a_child_thread_and_wakes_the_parent_with_its_r
     })
     .await;
 
+    let capabilities = mcp
+        .tool("orchestrator_capabilities", json!({}))
+        .await
+        .unwrap();
+    let option = &capabilities["providers"][0]["models"][0]["options"][0];
+    assert_eq!(option["id"], "effort");
+    assert_eq!(option["values"], json!(["high"]));
+
     fake.script(|ctx| reply(ctx, "child result"));
     let task = mcp
         .tool(
             "delegate_task",
-            json!({"task": "do the child work", "mode": "async"}),
+            json!({"task": "do the child work", "mode": "async",
+                "target": {"options": {(option["id"].as_str().unwrap()): option["values"][0]}}}),
         )
         .await
         .expect("delegate");
@@ -234,6 +254,15 @@ async fn a_delegated_task_runs_in_a_child_thread_and_wakes_the_parent_with_its_r
             .is_string()
     })
     .await;
+    let opened = fake.opened();
+    let child_session = opened
+        .iter()
+        .find(|session| session.thread_id == child)
+        .unwrap();
+    assert_eq!(
+        child_session.model_selection.text_option("effort"),
+        Some("high")
+    );
     fake.script(|ctx| reply(ctx, "noted"));
     fake.release("parent");
 

@@ -158,12 +158,18 @@ pub(crate) fn list_capability_models<'m>(
     } else {
         LISTED_MODEL_LIMIT
     };
-    let listed: Vec<&ProviderModel> = models
+    let mut current = 0;
+    let listed: Vec<_> = models
         .iter()
         .copied()
-        .enumerate()
-        .filter(|(index, m)| *index < limit || is_pinned(m))
-        .map(|(_, m)| m)
+        .filter(|model| {
+            if model.is_legacy == Some(true) {
+                return is_pinned(model);
+            }
+            let visible = current < limit;
+            current += 1;
+            visible || is_pinned(model)
+        })
         .collect();
     let omitted = models.len() - listed.len();
     (listed, omitted)
@@ -179,6 +185,7 @@ mod tests {
             name: name.to_owned(),
             short_name: None,
             is_custom: false,
+            is_legacy: None,
             is_default: None,
             capabilities: None,
         }

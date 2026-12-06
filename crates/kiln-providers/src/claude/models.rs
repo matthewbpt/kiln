@@ -69,6 +69,7 @@ pub fn reported_models(initialize_response: &Value) -> Vec<ProviderModel> {
                 name: name.to_string(),
                 short_name: None,
                 is_custom: false,
+                is_legacy: None,
                 is_default: None,
                 capabilities: Some(ModelCapabilities { option_descriptors }),
             })

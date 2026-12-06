@@ -26,6 +26,7 @@ fn listed_model(model: &Value) -> Option<ProviderModel> {
         name: name.to_string(),
         short_name: None,
         is_custom: false,
+        is_legacy: None,
         is_default: model["isDefault"].as_bool().filter(|d| *d),
         capabilities: Some(ModelCapabilities {
             option_descriptors: option_descriptors(model),

@@ -18,7 +18,7 @@ use tokio::sync::watch;
 use crate::peer::LinksFlag;
 use crate::provider_settings::{self, Mutation};
 
-pub(crate) const FILE: &str = "settings.json";
+const FILE: &str = "settings.json";
 const LINKED_ENVIRONMENTS: &str = "linkedEnvironmentsEnabled";
 
 /// The settings of one server.
@@ -134,6 +134,22 @@ impl ServerSettings {
             .map_err(normalize)?;
         let defaults = default_server_settings();
         for (key, value) in patch {
+            if key == "setModelFavorites" {
+                if !value.as_array().is_some_and(|changes| {
+                    changes.iter().all(|change| {
+                        change["provider"]
+                            .as_str()
+                            .is_some_and(|id| !id.trim().is_empty())
+                            && change["model"]
+                                .as_str()
+                                .is_some_and(|id| !id.trim().is_empty())
+                            && change["favorite"].is_boolean()
+                    })
+                }) {
+                    return Err(normalize("invalid setModelFavorites"));
+                }
+                continue;
+            }
             match defaults.get(key) {
                 Some(default) if same_kind(default, value) => {}
                 Some(_) => return Err(normalize(format!("{key} has the wrong type"))),
@@ -162,7 +178,10 @@ impl ServerSettings {
                     provider_instance_id: Some(instance_id.clone()),
                 });
             }
-            for (key, value) in patch {
+            for (key, value) in patch
+                .iter()
+                .filter(|(key, _)| key.as_str() != "setModelFavorites")
+            {
                 match (file.get_mut(key), value) {
                     // Whole maps, so a driver's config is never half merged (T3).
                     (Some(Value::Object(old)), Value::Object(new))
@@ -174,6 +193,29 @@ impl ServerSettings {
                         file.insert(key.clone(), value.clone());
                     }
                 }
+            }
+            if let Some(changes) = patch.get("setModelFavorites").and_then(Value::as_array) {
+                let mut favorites = file
+                    .get("favorites")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                for change in changes {
+                    let matches = |favorite: &Value| {
+                        favorite["provider"] == change["provider"]
+                            && favorite["model"] == change["model"]
+                    };
+                    if change["favorite"] == true {
+                        if !favorites.iter().any(matches) {
+                            favorites.push(
+                                json!({"provider": change["provider"], "model": change["model"]}),
+                            );
+                        }
+                    } else {
+                        favorites.retain(|favorite| !matches(favorite));
+                    }
+                }
+                file.insert("favorites".into(), Value::Array(favorites));
             }
             if let Some(mutation) = &mutation {
                 let instances = file
@@ -203,14 +245,14 @@ impl ServerSettings {
             if let Some(on) = patch.get(LINKED_ENVIRONMENTS).and_then(Value::as_bool) {
                 self.links.set(on);
             }
+            let current = self.current();
+            self.changes.send_replace(current.clone());
+            Ok(current)
         }
-        let current = self.current();
-        self.changes.send_replace(current.clone());
-        Ok(current)
     }
 }
 
-pub(crate) fn read_file(path: &Path) -> Value {
+fn read_file(path: &Path) -> Value {
     std::fs::read_to_string(path)
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
