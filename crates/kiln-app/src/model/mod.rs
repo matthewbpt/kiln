@@ -6,6 +6,8 @@
 //! update local state optimistically and return the [`Command`] the UI forwards
 //! to the backend. Nothing in here touches GPUI, so it is unit-tested directly.
 
+use std::sync::Arc;
+
 pub mod archived;
 pub mod attachments;
 pub mod background;
@@ -109,7 +111,7 @@ pub struct Snapshot {
     pub environments: Vec<Environment>,
     pub projects: Vec<Project>,
     pub threads: Vec<ThreadShell>,
-    pub transcripts: Vec<(ThreadId, Vec<TranscriptItem>)>,
+    pub transcripts: Vec<(ThreadId, Vec<Arc<TranscriptItem>>)>,
     pub catalogs: Vec<(EnvironmentId, Catalog)>,
     pub checkpoints: Vec<(ThreadId, ThreadCheckpoints)>,
 }
@@ -131,11 +133,11 @@ pub enum Update {
     /// Replaces a whole transcript (first load of a thread, or a re-ordering).
     TranscriptLoaded {
         thread_id: ThreadId,
-        items: Vec<TranscriptItem>,
+        items: Vec<Arc<TranscriptItem>>,
     },
     ItemUpserted {
         thread_id: ThreadId,
-        item: TranscriptItem,
+        item: Arc<TranscriptItem>,
     },
     /// The subagents a thread's projection lists (delegated tasks and native subagents), as of
     /// now: replaces what was held for the thread.
@@ -1214,8 +1216,8 @@ impl AppState {
                 else {
                     unreachable!("an upsert inserts or updates")
                 };
-                let kind = transcript.items()[ix].kind.clone();
-                self.want_previews(&thread_id, &kind);
+                let item = Arc::clone(&transcript.items()[ix]);
+                self.want_previews(&thread_id, &item.kind);
                 self.sync_pending_approval(&thread_id);
                 out.transcript_changes.push((thread_id, change));
             }
@@ -2600,15 +2602,20 @@ impl AppState {
 
     pub fn pending_question(&self) -> Option<&TranscriptItem> {
         let id = self.selected.as_ref()?;
-        self.transcripts.get(id)?.items().iter().find(|i| {
-            matches!(
-                i.kind,
-                ItemKind::Question {
-                    state: QuestionState::Pending,
-                    ..
-                }
-            )
-        })
+        self.transcripts
+            .get(id)?
+            .items()
+            .iter()
+            .map(Arc::as_ref)
+            .find(|i| {
+                matches!(
+                    i.kind,
+                    ItemKind::Question {
+                        state: QuestionState::Pending,
+                        ..
+                    }
+                )
+            })
     }
 
     pub fn question_draft(
@@ -2750,6 +2757,7 @@ impl AppState {
             .get(id)?
             .items()
             .iter()
+            .map(Arc::as_ref)
             .find(|i| i.is_pending_approval())
     }
 

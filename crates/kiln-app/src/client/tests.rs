@@ -105,11 +105,11 @@ fn archived_threads_arrive_flagged() {
 
 // ---- transcript diffs --------------------------------------------------------------------
 
-fn items() -> Vec<TranscriptItem> {
+fn items() -> Vec<Arc<TranscriptItem>> {
     let snapshot = fixture("thread_snapshots.json").remove(0);
     let projection: wire::ThreadProjection =
         serde_json::from_value(snapshot["projection"].clone()).unwrap();
-    map::transcript(&projection)
+    map::shared_transcript(&projection)
 }
 
 fn tid() -> ThreadId {
@@ -118,8 +118,8 @@ fn tid() -> ThreadId {
 
 #[test]
 fn the_first_projection_loads_the_whole_transcript() {
-    let next = items();
-    let updates = transcript_updates(&tid(), None, &next);
+    let mut next = items();
+    let updates = transcript_updates(&tid(), None, &mut next);
     assert!(
         matches!(&updates[..], [Update::TranscriptLoaded { items, .. }] if items.len() == next.len())
     );
@@ -131,13 +131,16 @@ fn streamed_changes_become_item_upserts() {
     let mut next = prev.clone();
     // The last item changes in place and a new one is appended.
     if let ItemKind::AssistantMessage { markdown, .. }
-    | ItemKind::UserMessage { text: markdown, .. } = &mut next.last_mut().unwrap().kind
+    | ItemKind::UserMessage { text: markdown, .. } =
+        &mut Arc::make_mut(next.last_mut().unwrap()).kind
     {
         markdown.push_str(" more");
-    } else if let ItemKind::ToolCall { detail, .. } = &mut next.last_mut().unwrap().kind {
+    } else if let ItemKind::ToolCall { detail, .. } =
+        &mut Arc::make_mut(next.last_mut().unwrap()).kind
+    {
         detail.push_str(" more");
     }
-    next.push(TranscriptItem {
+    next.push(Arc::new(TranscriptItem {
         turn: Default::default(),
         id: ItemId::new("new"),
         created_at: Utc.timestamp_opt(1_800_000_000, 0).unwrap(),
@@ -145,8 +148,8 @@ fn streamed_changes_become_item_upserts() {
             text: "hi".into(),
             attachments: Vec::new(),
         },
-    });
-    let updates = transcript_updates(&tid(), Some(&prev), &next);
+    }));
+    let updates = transcript_updates(&tid(), Some(&prev), &mut next);
     let upserted: Vec<_> = updates
         .iter()
         .map(|u| match u {
@@ -163,16 +166,56 @@ fn streamed_changes_become_item_upserts() {
 #[test]
 fn an_unchanged_projection_sends_nothing_and_a_reordering_reloads() {
     let prev = items();
-    assert!(transcript_updates(&tid(), Some(&prev), &prev).is_empty());
+    assert!(transcript_updates(&tid(), Some(&prev), &mut prev.clone()).is_empty());
     let mut reordered = prev.clone();
     reordered.swap(0, 1);
     assert!(matches!(
-        &transcript_updates(&tid(), Some(&prev), &reordered)[..],
+        &transcript_updates(&tid(), Some(&prev), &mut reordered)[..],
         [Update::TranscriptLoaded { .. }]
     ));
-    let shorter = &prev[..prev.len() - 1];
+    let mut shorter = prev[..prev.len() - 1].to_vec();
     assert!(matches!(
-        &transcript_updates(&tid(), Some(&prev), shorter)[..],
+        &transcript_updates(&tid(), Some(&prev), &mut shorter)[..],
         [Update::TranscriptLoaded { .. }]
     ));
+}
+
+#[test]
+fn broadcasts_and_reloads_share_unchanged_transcript_items() {
+    let (first_tx, first_rx) = async_channel::unbounded();
+    let (second_tx, second_rx) = async_channel::unbounded();
+    let mut hub = Hub {
+        subscribers: vec![first_tx, second_tx],
+        ..Hub::default()
+    };
+    let mut prev = items();
+    for update in transcript_updates(&tid(), None, &mut prev) {
+        hub.broadcast(update);
+    }
+    let loaded = |receiver: &async_channel::Receiver<Update>| {
+        let Update::TranscriptLoaded { items, .. } = receiver.try_recv().unwrap() else {
+            panic!("expected a transcript load");
+        };
+        items
+    };
+    let first = loaded(&first_rx);
+    let second = loaded(&second_rx);
+    assert!(Arc::ptr_eq(&first[0], &second[0]));
+
+    // Independently mapped items have the same values but different allocations.
+    let mut next = items();
+    next.swap(0, 1);
+    for update in transcript_updates(&tid(), Some(&prev), &mut next) {
+        hub.broadcast(update);
+    }
+    let reloaded = loaded(&first_rx);
+    assert!(Arc::ptr_eq(&first[0], &reloaded[1]));
+    assert!(Arc::ptr_eq(&reloaded[1], &loaded(&second_rx)[1]));
+
+    let mut model = crate::model::AppState::default();
+    model.apply(Update::TranscriptLoaded {
+        thread_id: tid(),
+        items: reloaded,
+    });
+    assert!(Arc::ptr_eq(&first[0], &model.transcript(&tid()).items()[1]));
 }

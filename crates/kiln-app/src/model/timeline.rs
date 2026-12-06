@@ -13,6 +13,8 @@
 //!
 //! Pure: rows refer to transcript items by index, and carry their labels.
 
+use std::sync::Arc;
+
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
@@ -27,7 +29,7 @@ mod tests;
 
 /// What the rows are built from.
 pub struct TimelineInput<'a> {
-    pub items: &'a [TranscriptItem],
+    pub items: &'a [Arc<TranscriptItem>],
     /// A turn is going (or waiting on the user): the latest turn stays open.
     pub working: bool,
     /// The agent can make progress without user input.
@@ -415,7 +417,7 @@ pub fn timeline_rows(input: &TimelineInput<'_>) -> Vec<TimelineRow> {
         let start = segment.start.unwrap_or(first.created_at);
         let end = [
             terminal.map(|t| item_end(&items[shown[segment.members[t]]])),
-            last.map(item_end),
+            last.map(|item| item_end(item)),
         ]
         .into_iter()
         .flatten()

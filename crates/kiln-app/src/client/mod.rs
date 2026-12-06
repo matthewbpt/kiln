@@ -101,31 +101,46 @@ impl EnvMirror {
     }
 }
 
-/// The updates that bring a transcript the UI holds (`prev`) to `next`. The first load and any
-/// re-ordering replace the transcript; otherwise only new and changed items go out.
-pub fn transcript_updates(
+/// Diff the mapped transcript and retain shared items wherever their values are unchanged.
+fn transcript_updates(
     thread_id: &ThreadId,
-    prev: Option<&[TranscriptItem]>,
-    next: &[TranscriptItem],
+    prev: Option<&[Arc<TranscriptItem>]>,
+    next: &mut [Arc<TranscriptItem>],
 ) -> Vec<Update> {
     let appended_only = prev.is_some_and(|prev| {
-        prev.len() <= next.len() && prev.iter().zip(next).all(|(a, b)| a.id == b.id)
+        prev.len() <= next.len() && prev.iter().zip(next.iter()).all(|(a, b)| a.id == b.id)
     });
+    let prev_items = prev.unwrap_or_default();
     if !appended_only {
+        if !prev_items.is_empty() {
+            let by_id: HashMap<_, _> = prev_items.iter().map(|item| (&item.id, item)).collect();
+            for item in next.iter_mut() {
+                if let Some(&previous) = by_id.get(&item.id)
+                    && previous == item
+                {
+                    *item = Arc::clone(previous);
+                }
+            }
+        }
         return vec![Update::TranscriptLoaded {
             thread_id: thread_id.clone(),
             items: next.to_vec(),
         }];
     }
-    let prev = prev.unwrap_or_default();
-    next.iter()
-        .enumerate()
-        .filter(|(ix, item)| prev.get(*ix) != Some(item))
-        .map(|(_, item)| Update::ItemUpserted {
-            thread_id: thread_id.clone(),
-            item: item.clone(),
-        })
-        .collect()
+    let mut updates = Vec::new();
+    for (index, item) in next.iter_mut().enumerate() {
+        if let Some(previous) = prev_items.get(index)
+            && previous == item
+        {
+            *item = Arc::clone(previous);
+        } else {
+            updates.push(Update::ItemUpserted {
+                thread_id: thread_id.clone(),
+                item: Arc::clone(item),
+            });
+        }
+    }
+    updates
 }
 
 // ---- the backend -----------------------------------------------------------------------
@@ -468,7 +483,7 @@ impl Shared {
         tracing::warn!(thread = thread_id.as_str(), "{what}: {error}");
         self.broadcast(Update::ItemUpserted {
             thread_id: thread_id.clone(),
-            item: TranscriptItem {
+            item: Arc::new(TranscriptItem {
                 turn: Default::default(),
                 id: ItemId::new(format!("error-{}", uuid::Uuid::new_v4())),
                 created_at: Utc::now(),
@@ -476,7 +491,7 @@ impl Shared {
                     message: format!("{what}: {error}"),
                     usage_limit: None,
                 },
-            },
+            }),
         });
         // Re-assert the server's view so a failed send does not leave the thread "running".
         let known = self
@@ -774,7 +789,7 @@ async fn read_machine_access(shared: &Arc<Shared>, client: &Arc<EnvironmentClien
 async fn mirror_thread(shared: Arc<Shared>, thread_id: ThreadId, subscription: ThreadSubscription) {
     let state = subscription.state().clone();
     let mut changes = state.subscribe();
-    let mut prev: Option<Vec<TranscriptItem>> = None;
+    let mut prev: Option<Vec<Arc<TranscriptItem>>> = None;
     let mut checkpoints: Option<ThreadCheckpoints> = None;
     // A failure that was already there when the thread opened is old news.
     let mut told_failure: Option<Option<String>> = None;
@@ -849,9 +864,9 @@ async fn mirror_thread(shared: Arc<Shared>, thread_id: ThreadId, subscription: T
                 queue: next_queue,
             });
         }
-        let next = state.read().projection.as_ref().map(map::transcript);
-        if let Some(next) = next {
-            for update in transcript_updates(&thread_id, prev.as_deref(), &next) {
+        let next = state.read().projection.as_ref().map(map::shared_transcript);
+        if let Some(mut next) = next {
+            for update in transcript_updates(&thread_id, prev.as_deref(), &mut next) {
                 shared.broadcast(update);
             }
             prev = Some(next);
@@ -871,7 +886,7 @@ async fn mirror_linked(
 ) {
     let state = subscription.state().clone();
     let mut changes = state.subscribe();
-    let mut prev: Option<Vec<TranscriptItem>> = None;
+    let mut prev: Option<Vec<Arc<TranscriptItem>>> = None;
     let mut told: Option<crate::model::LinkedRead> = None;
     loop {
         let read = map::linked_read(&state.read());
@@ -882,9 +897,9 @@ async fn mirror_linked(
                 read,
             });
         }
-        let next = state.read().projection.as_ref().map(map::transcript);
-        if let Some(next) = next {
-            for update in transcript_updates(&thread_id, prev.as_deref(), &next) {
+        let next = state.read().projection.as_ref().map(map::shared_transcript);
+        if let Some(mut next) = next {
+            for update in transcript_updates(&thread_id, prev.as_deref(), &mut next) {
                 shared.broadcast(update);
             }
             prev = Some(next);

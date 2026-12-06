@@ -1,5 +1,7 @@
 //! Main pane: thread header, virtualized transcript, composer.
 
+use std::sync::Arc;
+
 use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::text::TextView;
@@ -352,7 +354,7 @@ impl Workspace {
                 live,
                 failed,
             } => {
-                let lines: Vec<(TranscriptItem, String)> = lines
+                let lines: Vec<(Arc<TranscriptItem>, String)> = lines
                     .iter()
                     .filter_map(|line| Some((items.get(line.ix)?.clone(), line.label.clone())))
                     .collect();
@@ -547,7 +549,7 @@ impl Workspace {
         &self,
         anchor: &ItemId,
         summary: &str,
-        lines: &[(TranscriptItem, String)],
+        lines: &[(Arc<TranscriptItem>, String)],
         expanded: bool,
         live: bool,
         failed: bool,

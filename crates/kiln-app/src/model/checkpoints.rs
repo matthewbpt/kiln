@@ -128,7 +128,7 @@ mod tests {
             threads: vec![shell(worktree)],
             transcripts: vec![(
                 ThreadId::new("t1"),
-                vec![TranscriptItem {
+                vec![std::sync::Arc::new(TranscriptItem {
                     turn: Default::default(),
                     id: ItemId::new("m1"),
                     created_at: Utc.timestamp_opt(1_790_000_000, 0).unwrap(),
@@ -136,7 +136,7 @@ mod tests {
                         text: "fix the build".into(),
                         attachments: Vec::new(),
                     },
-                }],
+                })],
             )],
             ..Default::default()
         }));

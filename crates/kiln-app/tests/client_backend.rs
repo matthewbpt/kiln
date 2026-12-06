@@ -1076,15 +1076,13 @@ fn message_with_attachments(
     move |update| match update {
         Update::ItemUpserted {
             thread_id,
-            item:
-                TranscriptItem {
-                    id,
-                    kind: ItemKind::UserMessage { attachments, .. },
-                    ..
-                },
-        } if *thread_id == thread && *id == item && !attachments.is_empty() => {
-            Some(attachments.clone())
-        }
+            item: incoming,
+        } if *thread_id == thread && incoming.id == item => match &incoming.kind {
+            ItemKind::UserMessage { attachments, .. } if !attachments.is_empty() => {
+                Some(attachments.clone())
+            }
+            _ => None,
+        },
         // A thread opened after its first message arrives as a whole transcript.
         Update::TranscriptLoaded { thread_id, items } if *thread_id == thread => {
             items.iter().find_map(|i| match &i.kind {
