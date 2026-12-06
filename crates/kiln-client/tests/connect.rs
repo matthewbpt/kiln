@@ -112,3 +112,61 @@ async fn a_different_environment_at_the_address_is_refused() {
         "{error:?}"
     );
 }
+
+#[tokio::test]
+async fn embedded_rpc_reaches_ready_and_closes_on_server_shutdown() {
+    let mut server = TestServer::start().await;
+    let http = reqwest::Client::new();
+    let target =
+        PairingTarget::from_host_and_code(&server.addr.to_string(), &server.pairing_code())
+            .unwrap();
+    let record = pair(&http, &target, &ClientIdentity::default())
+        .await
+        .unwrap();
+    let running = server.server.take().unwrap();
+    let endpoint = running.embedded_rpc();
+    let (incoming, outgoing) = endpoint.open(&record.token).unwrap();
+    let session = kiln_client::session::RpcSession::start_embedded(incoming, outgoing);
+    let connection = kiln_client::connection::establish_session(
+        session,
+        &record.environment_id,
+        &Observable::new(None),
+    )
+    .await
+    .unwrap();
+    let probe = connection
+        .session
+        .call("server.probe", serde_json::json!({}))
+        .await
+        .unwrap();
+    assert!(probe.get("serverTime").is_some());
+
+    let calls = (0..512).map(|_| {
+        connection
+            .session
+            .call("unknown.method", serde_json::Value::Null)
+    });
+    let results = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        futures::future::join_all(calls),
+    )
+    .await
+    .expect("the client must keep draining responses while sending requests");
+    assert!(
+        results
+            .into_iter()
+            .all(|result| matches!(result, Err(kiln_client::session::RpcError::Die(_))))
+    );
+
+    running.shutdown().await;
+    assert_eq!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            connection.session.closed()
+        )
+        .await
+        .unwrap(),
+        kiln_client::session::SessionClosed::Remote
+    );
+    assert!(endpoint.open(&record.token).is_err());
+}

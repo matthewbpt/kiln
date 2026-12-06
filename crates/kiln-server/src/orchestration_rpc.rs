@@ -6,6 +6,7 @@ use kiln_protocol::ids::ThreadId;
 use kiln_protocol::orchestration::{
     Actor, Command, DispatchCommandResult, SubscribeShellInput, SubscribeThreadInput,
 };
+use kiln_protocol::rpc::StreamItem;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -47,17 +48,19 @@ pub(crate) fn register(registry: &mut Registry, orchestrator: &Orchestrator) {
     );
 
     let o = orchestrator.clone();
-    registry.register_stream(
+    registry.register_projection_stream(
         "orchestration.subscribeShell",
         AuthScope::OrchestrationRead,
         move |_, input: SubscribeShellInput| shell_stream(o.clone(), input),
+        StreamItem::Shell,
     );
 
     let o = orchestrator.clone();
-    registry.register_stream(
+    registry.register_projection_stream(
         "orchestration.subscribeThread",
         AuthScope::OrchestrationRead,
         move |_, input: SubscribeThreadInput| thread_stream(o.clone(), input),
+        StreamItem::Thread,
     );
 
     let o = orchestrator.clone();

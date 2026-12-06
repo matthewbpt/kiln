@@ -14,7 +14,7 @@ use crate::access::AccessState;
 use crate::linked::{LinkedThreadState, ReadError};
 use crate::observable::Observable;
 use crate::scheduled::ScheduledTasksState;
-use crate::session::{RpcError, RpcSession};
+use crate::session::{RpcError, RpcSession, decode_stream_item};
 use crate::shell::{Applied, ShellState};
 use crate::thread::ThreadState;
 use kiln_protocol::auth::AuthAccessStreamEvent;
@@ -22,7 +22,7 @@ use kiln_protocol::orchestration::{ShellStreamItem, ThreadStreamItem};
 
 /// A projection fed by one stream method.
 pub(crate) trait Projection: Send + Sync + 'static {
-    type Item: DeserializeOwned;
+    type Item: DeserializeOwned + 'static;
     const TAG: &'static str;
     /// The payload that (re)opens the stream, resuming from the cursor when there is one.
     fn request(&self) -> Value;
@@ -193,9 +193,9 @@ pub(crate) fn spawn_with<P: Projection>(
             // server refused may have left us out of step.
             let mut invalidate_cursor = false;
             let mut restart_from_scratch = false;
-            while let Some(item) = stream.next().await {
+            while let Some(item) = stream.next_item().await {
                 let applied = match item {
-                    Ok(value) => serde_json::from_value::<P::Item>(value).map_err(|error| {
+                    Ok(value) => decode_stream_item::<P::Item>(value).map_err(|error| {
                         invalidate_cursor = true;
                         format!("undecodable {} item: {error}", P::TAG)
                     }),

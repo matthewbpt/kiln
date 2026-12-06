@@ -426,6 +426,7 @@ async fn a_kiln_server_already_on_the_port_is_used_not_fought() {
     let host = launched.host.clone().unwrap();
     let status = host.status();
     assert_eq!(status.hosting, Hosting::Attached);
+    assert!(host.embedded_rpc().await.is_none());
     assert_eq!(status.port, port);
     assert!(status.notice.unwrap().contains("already running"));
     assert!(
