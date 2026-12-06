@@ -3,6 +3,7 @@
 //! name becomes the title, a folder that already is a project opens that project instead, and
 //! the new project is opened with a fresh thread once the server reports it.
 
+use super::sidebar::project_group_key;
 use super::{
     AppState, Command, ConnectionState, DraftTarget, EnvironmentId, EnvironmentKind, Project,
     ProjectId,
@@ -23,6 +24,12 @@ pub enum AddProject {
     },
     /// Send this command. The project opens (with a new-thread draft) once the server reports it.
     Creating(Command),
+}
+
+pub(super) struct PendingProjectWorkspace {
+    pub(super) workspace_id: String,
+    /// The key assigned on the first report if repository identity was still unknown.
+    title_key: Option<String>,
 }
 
 impl AppState {
@@ -99,6 +106,15 @@ impl AppState {
 
         let project_id = ProjectId::new(uuid::Uuid::new_v4().to_string());
         self.pending_project = Some(project_id.clone());
+        if let Some(id) = self.active_workspace().map(str::to_owned) {
+            self.pending_project_workspaces.insert(
+                (environment_id.clone(), project_id.clone()),
+                PendingProjectWorkspace {
+                    workspace_id: id,
+                    title_key: None,
+                },
+            );
+        }
         Ok(AddProject::Creating(Command::CreateProject {
             environment_id: environment_id.clone(),
             project_id,
@@ -134,6 +150,61 @@ impl AppState {
         } else {
             None
         }
+    }
+
+    /// The server may normalize the root, but echoes the id we sent with the create.
+    fn assign_created_project(&mut self, project: &Project) -> bool {
+        if self.pending_project_workspaces.is_empty() {
+            return false;
+        }
+        let key = (project.environment_id.clone(), project.id.clone());
+        let Some(mut pending) = self.pending_project_workspaces.remove(&key) else {
+            return false;
+        };
+        // A move or unassignment since the title was reported takes precedence.
+        if pending.title_key.as_ref().is_some_and(|title_key| {
+            self.project_workspace(title_key) != Some(pending.workspace_id.as_str())
+        }) {
+            return false;
+        }
+        let group_key = project_group_key(project);
+        let changed = (pending.title_key.is_none() || project.repository_key.is_some())
+            && self.assign_project_workspace(&group_key, Some(&pending.workspace_id));
+        if project.repository_key.is_none() {
+            pending.title_key = Some(group_key);
+            self.pending_project_workspaces.insert(key, pending);
+        }
+        changed
+    }
+
+    pub(super) fn refresh_snapshot_project_workspaces(&mut self, projects: &[Project]) -> bool {
+        let mut changed = false;
+        for project in projects {
+            changed |= self.assign_created_project(project);
+        }
+        let updates = projects.iter().filter_map(|next| {
+            self.projects
+                .iter()
+                .find(|previous| previous.id == next.id)
+                .map(|previous| (previous, next))
+        });
+        changed
+            | self
+                .workspace_preferences
+                .rekey_title_memberships(updates, projects)
+    }
+
+    pub(super) fn upsert_project(&mut self, project: Project) -> bool {
+        let changed = self.assign_created_project(&project);
+        let Some(index) = self.projects.iter().position(|p| p.id == project.id) else {
+            self.projects.push(project);
+            return changed;
+        };
+        let previous = std::mem::replace(&mut self.projects[index], project);
+        changed
+            | self
+                .workspace_preferences
+                .rekey_title_memberships([(&previous, &self.projects[index])], &self.projects)
     }
 }
 

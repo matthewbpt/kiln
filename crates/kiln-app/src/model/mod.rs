@@ -49,6 +49,7 @@ pub mod timeline;
 mod transcript;
 mod types;
 pub mod usage;
+mod workspaces;
 
 #[cfg(test)]
 mod tests;
@@ -88,7 +89,10 @@ pub use machines::{EnvironmentAccess, LinkDirection, Machine, MachinePart, Rever
 pub use manage::{Confirmation, ConfirmedAction};
 pub use network::{CreatedPairing, NetworkAccess};
 pub use notifications::{Alert, NotificationMode, NotificationSettings};
-pub use prefs::{Confirmations, Preferences, SidebarListMode, ThemePreference};
+pub use prefs::{
+    Confirmations, Preferences, ProjectWorkspace, SidebarListMode, ThemePreference,
+    WorkspacePreferences,
+};
 pub use projects::AddProject;
 pub use pull_requests::{
     BadgeKind, PullRequestBadge, PullRequestRef, PullRequestState, ThreadPullRequests,
@@ -850,6 +854,8 @@ pub struct ApplyOutcome {
     pub turns_changed: Vec<ThreadId>,
     /// The project a [`Command::CreateProject`] made has arrived: open it.
     pub added_project: Option<ProjectId>,
+    /// Project workspace assignments changed and should be saved.
+    pub workspace_membership_changed: bool,
     /// Set by [`Update::ProjectCreateFailed`]: the message to show.
     pub add_project_error: Option<String>,
     /// Set by [`Update::ActionFailed`]: the message to show.
@@ -919,6 +925,7 @@ pub struct AppState {
     collapsed: HashSet<GroupKey>,
     show_archived: bool,
     list_mode: SidebarListMode,
+    workspace_preferences: WorkspacePreferences,
     /// The Working and Settled shelves, closed unless the user opens them.
     working_expanded: bool,
     snoozed_expanded: bool,
@@ -996,6 +1003,9 @@ pub struct AppState {
     deleting: HashSet<ThreadId>,
     /// A project we asked the server to create and will open once it shows up.
     pending_project: Option<ProjectId>,
+    /// Workspaces captured at creation, independent of which project the dialog will open.
+    pending_project_workspaces:
+        HashMap<(EnvironmentId, ProjectId), projects::PendingProjectWorkspace>,
     /// The new-thread page, while it is up (no thread is selected then).
     new_draft: Option<NewThreadDraft>,
     /// What each environment's archived threads look like (the archived browser).
@@ -1024,6 +1034,8 @@ impl AppState {
         let mut out = ApplyOutcome::default();
         match update {
             Update::Snapshot(snapshot) => {
+                out.workspace_membership_changed =
+                    self.refresh_snapshot_project_workspaces(&snapshot.projects);
                 self.environments = snapshot.environments;
                 self.projects = snapshot.projects;
                 // The reads of linked threads are this client's own, not the backend's.
@@ -1085,6 +1097,8 @@ impl AppState {
             Update::EnvironmentRemoved(id) => {
                 self.forget_linked_via(&id);
                 self.environments.retain(|e| e.id != id);
+                self.pending_project_workspaces
+                    .retain(|(environment, _), _| *environment != id);
                 self.catalogs.remove(&id);
                 self.scheduled.forget(&id);
                 let gone: Vec<ProjectId> = self
@@ -1099,16 +1113,15 @@ impl AppState {
                 self.drop_orphaned_draft();
             }
             Update::ProjectUpserted(project) => {
-                match self.projects.iter_mut().find(|p| p.id == project.id) {
-                    Some(existing) => *existing = project,
-                    None => self.projects.push(project),
-                }
+                out.workspace_membership_changed = self.upsert_project(project);
                 out.added_project = self.take_pending_project_if_present();
             }
             Update::ProjectCreateFailed {
                 project_id,
                 message,
             } => {
+                self.pending_project_workspaces
+                    .retain(|(_, pending), _| *pending != project_id);
                 // A refusal for a project we are no longer waiting on (cancelled, replaced) is stale.
                 if self.pending_project.as_ref() == Some(&project_id) {
                     self.pending_project = None;
@@ -1350,6 +1363,8 @@ impl AppState {
     }
 
     fn remove_project(&mut self, id: &ProjectId) {
+        self.pending_project_workspaces
+            .retain(|(_, pending), _| pending != id);
         self.projects.retain(|p| &p.id != id);
         let gone: Vec<ThreadId> = self
             .threads

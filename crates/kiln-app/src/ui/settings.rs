@@ -63,6 +63,7 @@ impl Workspace {
         self.preferences_path = Some(path);
         self.state.set_default_model(prefs.default_model);
         self.state.set_list_mode(prefs.sidebar_mode);
+        self.state.restore_workspace_preferences(prefs.workspaces);
         self.state.set_confirmations(prefs.confirmations);
         self.state.set_notification_settings(prefs.notifications);
         self.state.set_follow_up(prefs.follow_up);
@@ -103,7 +104,20 @@ impl Workspace {
                 .iter()
                 .map(|(project, model)| (project.as_str().to_owned(), model.clone()))
                 .collect(),
+            workspaces: self.state.workspace_preferences().clone(),
         }
+    }
+
+    /// Applies a workspace edit and saves it with the other UI preferences.
+    pub fn edit_workspaces<R>(
+        &mut self,
+        edit: impl FnOnce(&mut crate::model::AppState) -> R,
+        cx: &mut Context<Self>,
+    ) -> R {
+        let result = edit(&mut self.state);
+        self.save_preferences(cx);
+        cx.notify();
+        result
     }
 
     pub fn set_theme_preference(

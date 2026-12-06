@@ -874,6 +874,79 @@ fn every_row_id(list: &SidebarList<'_>) -> Vec<String> {
 }
 
 #[test]
+fn workspace_filters_all_sidebar_sections_and_navigation_across_machines() {
+    let rows = |project| {
+        let mut pinned = thread(&format!("{project}-pinned"), project);
+        pinned.activity.pinned_at = Some(t(1));
+        let mut snoozed = thread(&format!("{project}-snoozed"), project);
+        snoozed.activity.snoozed_until = Some(Utc::now() + chrono::TimeDelta::days(1));
+        [
+            thread(&format!("{project}-main"), project),
+            pinned,
+            working(&format!("{project}-working"), project, 1),
+            snoozed,
+            settled(&format!("{project}-settled"), project, 1),
+        ]
+    };
+    let mut s = world(
+        rows("app-mac")
+            .into_iter()
+            .chain(rows("docs"))
+            .chain([thread("app-yoga-main", "app-yoga")])
+            .collect(),
+    );
+    s.apply(Update::ProjectUpserted(Project {
+        archived: true,
+        ..project("notes", "yoga", "notes", None)
+    }));
+    s.toggle_working_expanded();
+    s.toggle_snoozed_expanded();
+    s.toggle_settled_expanded();
+    let selected = ThreadId::new("docs-main");
+    s.select(&selected);
+    let work = s.create_workspace("Work").unwrap();
+    s.assign_project_workspace("repo:github.com/acme/app", Some(&work));
+
+    for mode in SidebarListMode::ALL {
+        s.set_list_mode(mode);
+        let all_order = s.navigation_order();
+        assert_eq!(all_order.len(), 11);
+        s.set_active_workspace(Some(&work));
+        let list = s.sidebar_list();
+        assert_eq!(row_ids(&list.pinned), ["app-mac-pinned"], "{mode:?}");
+        assert_eq!(row_ids(&list.working.rows), ["app-mac-working"], "{mode:?}");
+        assert_eq!(row_ids(&list.snoozed.rows), ["app-mac-snoozed"], "{mode:?}");
+        assert_eq!(row_ids(&list.settled.rows), ["app-mac-settled"], "{mode:?}");
+        assert_eq!(list.archived_hidden, 0, "{mode:?}");
+        assert!(list.groups.iter().all(|group| group.archived_projects == 0));
+        let mut projects: Vec<_> = list
+            .groups
+            .iter()
+            .flat_map(|group| group.projects.iter().map(|p| p.id.as_str()))
+            .collect();
+        projects.sort_unstable();
+        assert_eq!(projects, ["app-mac", "app-yoga"], "{mode:?}");
+        let mut visible: Vec<_> = s.navigation_order().into_iter().map(|id| id.0).collect();
+        visible.sort_unstable();
+        assert_eq!(
+            visible,
+            [
+                "app-mac-main",
+                "app-mac-pinned",
+                "app-mac-settled",
+                "app-mac-snoozed",
+                "app-mac-working",
+                "app-yoga-main",
+            ],
+            "{mode:?}"
+        );
+        assert_eq!(s.selected(), Some(&selected));
+        s.set_active_workspace(None);
+        assert_eq!(s.navigation_order(), all_order, "{mode:?}");
+    }
+}
+
+#[test]
 fn delegated_children_are_in_no_list_mode() {
     let mut s = world(vec![
         finished("parent", "app-mac", 1, 5),

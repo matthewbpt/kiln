@@ -1208,6 +1208,56 @@ fn the_linked_environments_switch_shows_the_local_servers_setting_and_changes_it
     assert_eq!(state.linked_environments_enabled(), Some(false));
 }
 
+#[test]
+fn workspace_edits_are_ordered_and_deleting_one_unassigns_its_projects() {
+    let mut s = state();
+    assert_eq!(s.active_workspace(), None);
+    assert!(s.create_workspace("  ").is_err());
+    let work = s.create_workspace(" Work ").unwrap();
+    let personal = s.create_workspace("Personal").unwrap();
+    assert!(s.rename_workspace(&work, "Office").unwrap());
+    assert!(s.reorder_workspace(&personal, 0));
+    assert_eq!(
+        s.workspaces()
+            .iter()
+            .map(|w| w.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Personal", "Office"]
+    );
+
+    assert!(s.assign_project_workspace("title:a", Some(&personal)));
+    assert!(s.assign_project_workspace("title:a", Some(&work)));
+    assert!(s.assign_project_workspace("title:b", Some(&work)));
+    assert!(s.assign_project_workspace("title:b", None));
+    assert!(!s.assign_project_workspace("title:a", Some("missing")));
+    assert_eq!(s.project_workspace("title:a"), Some(work.as_str()));
+    assert_eq!(s.workspace_project_count(&work), 1);
+    assert_eq!(s.workspace_project_count(&personal), 0);
+    assert!(s.set_active_workspace(Some(&work)));
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ui-preferences.json");
+    Preferences {
+        workspaces: s.workspace_preferences().clone(),
+        ..Default::default()
+    }
+    .save(&path)
+    .unwrap();
+    let mut reopened = state();
+    reopened.restore_workspace_preferences(Preferences::load(&path).workspaces);
+    assert_eq!(reopened.workspaces(), s.workspaces());
+    assert_eq!(reopened.active_workspace(), Some(work.as_str()));
+    assert_eq!(reopened.project_workspace("title:a"), Some(work.as_str()));
+
+    assert!(reopened.delete_workspace(&work));
+    assert_eq!(reopened.active_workspace(), None);
+    assert_eq!(reopened.project_workspace("title:a"), None);
+    assert!(reopened.project(&ProjectId::new("a")).is_some());
+
+    assert!(s.set_active_workspace(Some("missing")));
+    assert_eq!(s.active_workspace(), None);
+}
+
 // ---- add project ---------------------------------------------------------------------------
 
 /// A connected local environment with nothing in it: a fresh install.
@@ -1242,6 +1292,98 @@ fn a_fresh_install_has_no_projects_so_a_new_thread_has_nowhere_to_go() {
     assert!(!s.has_projects());
     assert_eq!(s.new_thread_choices(), vec![]);
     assert_eq!(s.add_project_target(), Some(local()));
+}
+
+#[test]
+fn only_locally_requested_projects_join_the_workspace_active_when_added() {
+    let mut s = fresh();
+    let work = s.create_workspace("Work").unwrap();
+    let personal = s.create_workspace("Personal").unwrap();
+    s.set_active_workspace(Some(&work));
+    let (project_id, ..) = creating(s.add_project(&local(), "~/projects/app"));
+    s.forget_pending_project();
+
+    s.set_active_workspace(Some(&personal));
+    let (next_id, ..) = creating(s.add_project(&local(), "/src/notes"));
+    let external = Project {
+        workspace_root: "/home/me/projects/app".into(),
+        ..project("external", "local")
+    };
+    let out = s.apply(Update::ProjectUpserted(external.clone()));
+    assert!(!out.workspace_membership_changed);
+    assert_eq!(s.project_workspace("title:external"), None);
+
+    let created = Project {
+        id: project_id,
+        repository_key: Some("example.org/team/app".into()),
+        ..external
+    };
+    let out = s.apply(Update::ProjectUpserted(created.clone()));
+    assert!(out.workspace_membership_changed);
+    assert_eq!(out.added_project, None);
+    assert_eq!(
+        s.project_workspace("repo:example.org/team/app"),
+        Some(work.as_str())
+    );
+    assert!(
+        !s.apply(Update::ProjectUpserted(created.clone()))
+            .workspace_membership_changed
+    );
+
+    let out = s.apply(Update::Snapshot(Snapshot {
+        environments: vec![env("local", EnvironmentKind::Local)],
+        projects: vec![
+            created,
+            Project {
+                id: next_id.clone(),
+                ..project("notes", "local")
+            },
+        ],
+        ..Default::default()
+    }));
+    assert!(out.workspace_membership_changed);
+    assert_eq!(out.added_project, Some(next_id));
+    assert_eq!(s.project_workspace("title:notes"), Some(personal.as_str()));
+}
+
+#[test]
+fn workspace_membership_follows_repository_identity_reported_after_create() {
+    let mut s = fresh();
+    let work = s.create_workspace("Work").unwrap();
+    let personal = s.create_workspace("Personal").unwrap();
+    let repo = "repo:example.org/team/app";
+    s.assign_project_workspace(repo, Some(&personal));
+    s.set_active_workspace(Some(&work));
+    let (project_id, ..) = creating(s.add_project(&local(), "/src/app"));
+    let app = Project {
+        id: project_id,
+        ..project("app", "local")
+    };
+    s.apply(Update::ProjectUpserted(app.clone()));
+    assert_eq!(s.project_workspace("title:app"), Some(work.as_str()));
+
+    let out = s.apply(Update::ProjectUpserted(Project {
+        repository_key: Some("example.org/team/app".into()),
+        ..app
+    }));
+    assert!(out.workspace_membership_changed);
+    assert_eq!(s.project_workspace(repo), Some(work.as_str()));
+    assert_eq!(s.project_workspace("title:app"), None);
+    assert_eq!(s.workspace_project_count(&work), 1);
+}
+
+#[test]
+fn renaming_a_project_with_a_title_key_keeps_its_workspace() {
+    let mut s = state();
+    let work = s.create_workspace("Work").unwrap();
+    s.assign_project_workspace("title:a", Some(&work));
+    let out = s.apply(Update::ProjectUpserted(Project {
+        name: "Renamed".into(),
+        ..project("a", "local")
+    }));
+    assert!(out.workspace_membership_changed);
+    assert_eq!(s.project_workspace("title:renamed"), Some(work.as_str()));
+    assert_eq!(s.project_workspace("title:a"), None);
 }
 
 #[test]
