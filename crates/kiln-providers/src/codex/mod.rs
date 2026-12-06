@@ -5,6 +5,7 @@ mod elicitation;
 pub mod models;
 pub mod policy;
 pub mod replay;
+mod reset;
 mod server;
 mod session;
 mod turn;
@@ -143,10 +144,7 @@ impl CodexAdapter {
             )
             .await
             .ok()?;
-        let snapshot = reply["rateLimitsByLimitId"]["codex"]
-            .as_object()
-            .map(|_| &reply["rateLimitsByLimitId"]["codex"])
-            .unwrap_or(&reply["rateLimits"]);
+        let snapshot = reset::snapshot_of_read(&reply);
         Some(UsageProbe::Windows {
             windows: usage::usage_windows(snapshot),
             zero_spend_cap: false,

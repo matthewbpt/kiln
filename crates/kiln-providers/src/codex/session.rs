@@ -10,11 +10,13 @@ use tokio::task::JoinHandle;
 
 use super::elicitation;
 use super::policy::{ThreadParams, thread_params, turn_policy, turn_start_params};
+use super::reset::{is_sharing_cap_code, message_reset_at, usage_limit_reset_at};
 use super::server::{AppServer, Routed};
 use super::turn::{ActiveTurn, Events, RequestAction, RequestPolicy};
 use crate::error::{ProviderError, Result};
 use crate::events::{
-    ApprovalDecision, ProviderEvent, ProviderSessionState, RequestKind, SessionStatus, SteerStatus,
+    ApprovalDecision, FailureClass, ProviderEvent, ProviderFailure, ProviderSessionState,
+    RequestKind, SessionStatus, SteerStatus,
 };
 use crate::jsonrpc::CallError;
 use crate::models::{ModelSelection, ProviderModel};
@@ -26,9 +28,19 @@ use base64::Engine as _;
 
 /// Session setup and turn start answer promptly; silence this long means a wedged app-server.
 const REQUEST_DEADLINE: Duration = Duration::from_secs(120);
+/// `readUsageLimitReset`: the terminal waits this long for the account's allowance.
+const USAGE_READ_DEADLINE: Duration = Duration::from_secs(10);
 /// Steering and stopping must not hold the session up for long: nothing else is handled
 /// while the actor waits for the answer.
 const CONTROL_DEADLINE: Duration = Duration::from_secs(20);
+
+/// A reset from a stale snapshot (an exhausted window that already lifted) is no reset.
+fn in_future(reset: Option<String>) -> Option<String> {
+    reset.filter(|at| {
+        at.parse::<chrono::DateTime<chrono::Utc>>()
+            .is_ok_and(|at| at > chrono::Utc::now())
+    })
+}
 
 pub(crate) struct CodexSession {
     native_thread_id: String,
@@ -88,6 +100,7 @@ impl CodexSession {
             title: input.title.clone(),
             events,
             turn: None,
+            unreset_limit: None,
             allowance: Vec::new(),
         };
         actor.session_status(SessionStatus::Ready, None);
@@ -210,6 +223,8 @@ async fn read_config(server: &AppServer, cwd: &str) -> Value {
 
 struct Actor {
     server: Arc<AppServer>,
+    /// The provider turn that last failed on a usage limit whose reset is still unknown.
+    unreset_limit: Option<String>,
     native_thread_id: String,
     cwd: String,
     model_selection: ModelSelection,
@@ -317,6 +332,7 @@ impl Actor {
     async fn on_command(&mut self, command: Command) {
         match command {
             Command::StartTurn(input, reply) => {
+                self.unreset_limit = None;
                 let _ = reply.send(self.start_turn(input).await);
             }
             Command::Steer(input, reply) => {
@@ -478,7 +494,19 @@ impl Actor {
                     .turn
                     .as_mut()
                     .and_then(|turn| turn.on_notification(&method, &params, &mut out));
-                if let Some(terminal) = terminal {
+                if let Some(mut terminal) = terminal {
+                    if let Some(failure) = terminal.failure.as_mut()
+                        && failure.class == FailureClass::UsageLimit
+                        && failure.reset_at.is_none()
+                    {
+                        failure.reset_at = self.usage_limit_reset(failure).await;
+                    }
+                    self.unreset_limit = terminal
+                        .failure
+                        .as_ref()
+                        .filter(|f| f.class == FailureClass::UsageLimit && f.reset_at.is_none())
+                        .filter(|f| !is_sharing_cap_code(f.code.as_deref()))
+                        .map(|_| terminal.provider_turn_id.clone());
                     self.turn = None;
                     self.server.set_active_turn(&self.native_thread_id, None);
                     out.push(ProviderEvent::TurnTerminal(terminal));
@@ -487,12 +515,49 @@ impl Actor {
             }
             Routed::Request { id, method, params } => self.on_request(id, &method, &params).await,
             Routed::Usage(windows) => {
-                let _ = self
-                    .events
-                    .send(ProviderEvent::UsageLimitsUpdated { windows });
+                if !windows.is_empty() {
+                    let _ = self
+                        .events
+                        .send(ProviderEvent::UsageLimitsUpdated { windows });
+                }
+                // A run's first request can 429 before Codex pushes its allowance; the reset
+                // arrives in a later update (`limitedTurnItems` backfill).
+                if let Some(reset_at) = self.unreset_limit.as_ref().and_then(|_| {
+                    in_future(usage_limit_reset_at(self.server.rate_limits().as_ref()))
+                }) && let Some(provider_turn_id) = self.unreset_limit.take()
+                {
+                    let _ = self.events.send(ProviderEvent::UsageLimitResetKnown {
+                        provider_turn_id,
+                        reset_at,
+                    });
+                }
             }
             Routed::Closed => {}
         }
+    }
+
+    /// When the limit behind a usage-limit failure lifts (`failureResetAt` + `readUsageLimitReset`):
+    /// the pushed snapshot, else a fresh read (a run's first request can 429 before Codex pushes
+    /// one), else the reset time in the failure text.
+    async fn usage_limit_reset(&self, failure: &ProviderFailure) -> Option<String> {
+        if is_sharing_cap_code(failure.code.as_deref()) {
+            return None;
+        }
+        let failed_at = chrono::Utc::now();
+        let snapshot_reset = || in_future(usage_limit_reset_at(self.server.rate_limits().as_ref()));
+        if let Some(reset) = snapshot_reset() {
+            return Some(reset);
+        }
+        if let Err(error) = self.server.read_rate_limits(USAGE_READ_DEADLINE).await {
+            tracing::warn!(%error, "could not read the usage limit's reset");
+        }
+        snapshot_reset().or_else(|| {
+            in_future(message_reset_at(
+                &failure.message,
+                failed_at,
+                &self.server.zone,
+            ))
+        })
     }
 
     async fn on_request(&mut self, id: Value, method: &str, params: &Value) {
@@ -639,6 +704,7 @@ mod tests {
             title: None,
             events: mpsc::unbounded_channel().0,
             turn: None,
+            unreset_limit: None,
             allowance: Vec::new(),
         };
         actor

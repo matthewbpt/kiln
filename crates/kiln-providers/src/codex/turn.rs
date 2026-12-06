@@ -1282,13 +1282,6 @@ pub(crate) fn failure_from_error(error: &Value) -> ProviderFailure {
                 | "httpConnectionFailed"
         )
     ) && detail.is_some_and(|d| d["httpStatusCode"].is_null());
-    let class = if usage_limit {
-        FailureClass::UsageLimit
-    } else if transport {
-        FailureClass::TransportError
-    } else {
-        FailureClass::ProviderError
-    };
     let message = error["additionalDetails"]
         .as_str()
         .map(str::trim)
@@ -1296,6 +1289,17 @@ pub(crate) fn failure_from_error(error: &Value) -> ProviderFailure {
         .or(error["message"].as_str())
         .unwrap_or("Codex reported an error.")
         .to_string();
+    // A ChatGPT sharing cap arrives under its own code, with no reset in the allowance snapshot.
+    let sharing_cap = super::reset::sharing_cap_code(error, &message);
+    let usage_limit = usage_limit || sharing_cap.is_some();
+    let code = sharing_cap.map(String::from).or(code);
+    let class = if usage_limit {
+        FailureClass::UsageLimit
+    } else if transport {
+        FailureClass::TransportError
+    } else {
+        FailureClass::ProviderError
+    };
     ProviderFailure {
         class,
         message,
@@ -1330,6 +1334,35 @@ mod tests {
                 json!({"message": "m", "codexErrorInfo": {"responseTooManyFailedAttempts": {"httpStatusCode": 500}}})
             ),
             FailureClass::ProviderError
+        );
+    }
+
+    #[test]
+    fn sharing_caps_are_usage_limits_under_their_own_code() {
+        let failure = failure_from_error(&json!({
+            "message": "m",
+            "additionalDetails": "subscription_sharing_workplace_individual_usage_limit_exceeded",
+        }));
+        assert_eq!(failure.class, FailureClass::UsageLimit);
+        assert_eq!(
+            failure.code.as_deref(),
+            Some("subscription_sharing_workplace_individual_usage_limit_exceeded")
+        );
+        let structured = failure_from_error(&json!({
+            "message": "m",
+            "codexErrorInfo": "usageLimitExceeded",
+            "code": "subscription_sharing_usage_limit_exceeded",
+        }));
+        assert_eq!(
+            structured.code.as_deref(),
+            Some("subscription_sharing_usage_limit_exceeded")
+        );
+        let prose = failure_from_error(&json!({
+            "message": "A user has reached their Subscription Sharing usage limit.",
+        }));
+        assert_eq!(
+            prose.code.as_deref(),
+            Some("subscription_sharing_usage_limit_exceeded")
         );
     }
 

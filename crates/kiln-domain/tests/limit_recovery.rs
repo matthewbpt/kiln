@@ -5,8 +5,8 @@ mod support;
 
 use chrono::Duration;
 use kiln_domain::{
-    LIMIT_RESUME_TEXT, LimitRecoveryPrefs, Rejection, TurnOutcome, limit_recovery_command,
-    limit_recovery_wake_at,
+    LIMIT_RESUME_TEXT, LimitRecoveryPrefs, ProviderInput, Rejection, TurnOutcome,
+    limit_recovery_command, limit_recovery_wake_at,
 };
 use kiln_protocol::orchestration::{Actor, Command, CreationSource, ProviderFailure, RunStatus};
 use kiln_protocol::time::Timestamp;
@@ -446,4 +446,98 @@ fn the_resume_goes_ahead_of_the_held_queue_and_leaves_it_to_the_user() {
         .find(|run| run.id == run_id(2))
         .unwrap();
     assert_eq!(queued.status, RunStatus::Starting);
+}
+
+/// A usage limit as Codex's adapter reports it (`failure_from_error`): its own code, no `retryable`.
+fn codex_limit(reset_at: Option<&str>) -> ProviderFailure {
+    serde_json::from_value(json!({
+        "class": "usage_limit", "message": "You've hit your usage limit.",
+        "code": "usageLimitExceeded", "retryable": null, "resetAt": reset_at,
+    }))
+    .unwrap()
+}
+
+#[test]
+fn a_codex_usage_limit_with_a_reset_arms_and_resumes() {
+    let mut h = running_thread();
+    let reset = Timestamp::new(h.now().as_datetime() + Duration::hours(3));
+    h.ingest(turn_ended(
+        1,
+        TurnOutcome::Failed(codex_limit(Some(&reset.to_string()))),
+    ))
+    .unwrap();
+    assert_eq!(
+        h.shell().usage_limit_reset_at.flatten(),
+        Some(reset.to_string())
+    );
+    let now = h.now();
+    let arm = sweep(&mut h, AUTO, now).expect("arms");
+    assert_eq!(arm.command_type(), "thread.metadata.update");
+    let resume = sweep(&mut h, AUTO, at(reset, Duration::seconds(5))).expect("resumes");
+    assert_eq!(resume.command_type(), "message.dispatch");
+}
+
+#[test]
+fn a_reset_that_arrives_after_the_run_ended_arms_recovery() {
+    let mut h = running_thread();
+    h.ingest(turn_ended(1, TurnOutcome::Failed(codex_limit(None))))
+        .unwrap();
+    let now = h.now();
+    assert_eq!(limit_recovery_command(&h.shell(), AUTO, now), None);
+    assert_eq!(h.shell().usage_limit_reset_at.flatten(), None);
+
+    let reset = Timestamp::new(now.as_datetime() + Duration::hours(3));
+    h.ingest(ProviderInput::FailureResetKnown {
+        run_id: run_id(1),
+        reset_at: reset.to_string(),
+    })
+    .unwrap();
+    assert_eq!(
+        h.shell().usage_limit_reset_at.flatten(),
+        Some(reset.to_string())
+    );
+    let now = h.now();
+    let arm = sweep(&mut h, AUTO, now).expect("arms once the reset is known");
+    assert_eq!(arm.command_type(), "thread.metadata.update");
+    assert_eq!(
+        h.projection()
+            .thread
+            .limit_recovery
+            .clone()
+            .flatten()
+            .map(|r| r.reset_at),
+        Some(reset.to_string())
+    );
+
+    // A reset already known is not replaced by a later one.
+    let later = Timestamp::new(reset.as_datetime() + Duration::hours(1));
+    h.ingest(ProviderInput::FailureResetKnown {
+        run_id: run_id(1),
+        reset_at: later.to_string(),
+    })
+    .unwrap();
+    assert_eq!(
+        h.shell().usage_limit_reset_at.flatten(),
+        Some(reset.to_string())
+    );
+}
+
+#[test]
+fn a_late_reset_changes_nothing_for_a_failure_that_is_not_a_usage_limit() {
+    let mut h = running_thread();
+    let failure = serde_json::from_value(json!({
+        "class": "provider_error", "message": "boom", "retryable": null,
+    }))
+    .unwrap();
+    h.ingest(turn_ended(1, TurnOutcome::Failed(failure)))
+        .unwrap();
+    let reset = Timestamp::new(h.now().as_datetime() + Duration::hours(3));
+    let plan = h
+        .ingest(ProviderInput::FailureResetKnown {
+            run_id: run_id(1),
+            reset_at: reset.to_string(),
+        })
+        .unwrap();
+    assert!(plan.events.is_empty());
+    assert_eq!(h.shell().usage_limit_reset_at.flatten(), None);
 }

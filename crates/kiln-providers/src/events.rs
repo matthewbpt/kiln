@@ -38,6 +38,13 @@ pub enum ProviderEvent {
     /// to a turn; consumers merge the windows into the instance's usage snapshot by `id`.
     #[serde(rename = "usage_limits.updated")]
     UsageLimitsUpdated { windows: Vec<UsageWindow> },
+    /// The reset of the usage limit a finished turn failed on became known afterwards (T3 re-emits
+    /// the limited failure item with `resetAt`). `reset_at` is ISO 8601.
+    #[serde(rename = "usage_limit_reset.updated", rename_all = "camelCase")]
+    UsageLimitResetKnown {
+        provider_turn_id: String,
+        reset_at: String,
+    },
     /// The provider began a turn on its own between turns (background work it ran reported
     /// back). The orchestrator starts a run for it with
     /// [`ProviderSession::start_wake_turn`](crate::provider::ProviderSession::start_wake_turn),

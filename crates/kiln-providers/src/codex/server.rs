@@ -10,6 +10,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use super::elicitation;
+use super::reset::{Zone, merge_rate_limits, snapshot_of_read};
 use super::usage::usage_windows;
 use crate::error::{ProviderError, Result};
 use crate::events::UsageWindow;
@@ -52,10 +53,25 @@ struct Routes {
     unclaimed: HashMap<String, Vec<Routed>>,
     /// Threads whose session closed; their late traffic is dropped, not buffered.
     released: HashSet<String>,
+    /// The account's main allowance, merged from every `account/rateLimits/updated`.
+    rate_limits: Option<Value>,
+    rate_limit_revision: u64,
+}
+
+impl Routes {
+    fn update_rate_limits(&mut self, update: &Value) -> bool {
+        let Some(snapshot) = merge_rate_limits(self.rate_limits.as_ref(), update) else {
+            return false;
+        };
+        self.rate_limits = Some(snapshot);
+        self.rate_limit_revision += 1;
+        true
+    }
 }
 
 pub(crate) struct AppServer {
     pub peer: JsonRpcPeer,
+    pub zone: Zone,
     routes: Arc<Mutex<Routes>>,
     router: JoinHandle<()>,
 }
@@ -70,12 +86,25 @@ impl Drop for AppServer {
 impl AppServer {
     /// Launches the process and completes the `initialize` / `initialized` handshake.
     pub async fn start(launcher: &dyn Launcher, spec: LaunchSpec) -> Result<Arc<Self>> {
+        let tz = spec
+            .env
+            .iter()
+            .rev()
+            .find_map(|(key, value)| (key == "TZ").then(|| value.clone()))
+            .or_else(|| {
+                if spec.env_remove.iter().any(|key| key == "TZ") {
+                    None
+                } else {
+                    std::env::var("TZ").ok()
+                }
+            });
         let transport = launcher.launch(spec).await?;
         let (peer, inbound) = JsonRpcPeer::start(transport);
         let routes = Arc::new(Mutex::new(Routes::default()));
         let router = tokio::spawn(route(peer.clone(), inbound, routes.clone()));
         let server = Arc::new(Self {
             peer,
+            zone: Zone::from_env(tz.as_deref()),
             routes,
             router,
         });
@@ -128,6 +157,26 @@ impl AppServer {
             .notify("initialized", Value::Null)
             .await
             .map_err(|_| ProviderError::SessionClosed)
+    }
+
+    /// The latest main-allowance snapshot Codex has pushed or we have read.
+    pub fn rate_limits(&self) -> Option<Value> {
+        self.routes.lock().expect("routes").rate_limits.clone()
+    }
+
+    /// Reads the allowance when no usable snapshot is cached. A push received during the
+    /// request takes precedence over its reply.
+    pub async fn read_rate_limits(&self, timeout: Duration) -> std::result::Result<(), CallError> {
+        let revision = self.routes.lock().expect("routes").rate_limit_revision;
+        let reply = self
+            .peer
+            .request_with_timeout("account/rateLimits/read", json!({}), timeout)
+            .await?;
+        let mut routes = self.routes.lock().expect("routes");
+        if routes.rate_limit_revision == revision {
+            routes.update_rate_limits(snapshot_of_read(&reply));
+        }
+        Ok(())
     }
 
     pub fn is_closed(&self) -> bool {
@@ -204,9 +253,10 @@ async fn route(
         match message {
             Inbound::Notification { method, params } => {
                 if method == "account/rateLimits/updated" {
-                    let windows = usage_windows(&params["rateLimits"]);
-                    if !windows.is_empty() {
-                        let routes = routes.lock().expect("routes");
+                    let mut routes = routes.lock().expect("routes");
+                    let update = &params["rateLimits"];
+                    if routes.update_rate_limits(update) {
+                        let windows = usage_windows(update);
                         for route in routes.threads.values() {
                             let _ = route.sender.send(Routed::Usage(windows.clone()));
                         }
