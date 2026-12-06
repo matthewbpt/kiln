@@ -18,7 +18,7 @@ use tokio::sync::watch;
 use crate::peer::LinksFlag;
 use crate::provider_settings::{self, Mutation};
 
-const FILE: &str = "settings.json";
+pub(crate) const FILE: &str = "settings.json";
 const LINKED_ENVIRONMENTS: &str = "linkedEnvironmentsEnabled";
 
 /// The settings of one server.
@@ -210,7 +210,7 @@ impl ServerSettings {
     }
 }
 
-fn read_file(path: &Path) -> Value {
+pub(crate) fn read_file(path: &Path) -> Value {
     std::fs::read_to_string(path)
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())

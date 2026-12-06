@@ -130,6 +130,16 @@ async fn an_agent_launches_reads_and_messages_threads_through_mcp() {
         .expect("worktrees");
     assert_eq!(refs["isRepo"], true);
     assert_eq!(refs["refs"][0]["name"], "main");
+    let preferences = json!({
+        "favorites": [{"provider": "claudeAgent", "model": "fake-model"}],
+        "providerModelPreferences": {"claudeAgent": {"hiddenModels": [], "modelOrder": ["fake-model"]}}
+    });
+    rpc.ok("server.updateSettings", json!({"patch": preferences}))
+        .await;
+    let config_settings = rpc.ok("server.getConfig", json!({})).await;
+    for key in ["favorites", "providerModelPreferences"] {
+        assert_eq!(config_settings["settings"][key], preferences[key]);
+    }
     let caps = mcp
         .tool("orchestrator_capabilities", json!({}))
         .await
@@ -145,7 +155,7 @@ async fn an_agent_launches_reads_and_messages_threads_through_mcp() {
         .expect("searched caps");
     assert_eq!(
         searched["providers"][0]["models"],
-        json!([{"id": "fake-model", "label": "Fake model"}])
+        json!([{"id": "fake-model", "label": "Fake model", "favorite": true}])
     );
 
     // Another thread's token cannot be forged: a wrong bearer is refused.
