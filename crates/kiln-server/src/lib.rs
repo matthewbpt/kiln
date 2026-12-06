@@ -378,7 +378,8 @@ impl App {
             std::sync::Arc::new(self.state.attachments.clone()),
         )));
         let mcp = self.peer.attach(mcp);
-        let mut router = http::router(self.state.clone(), registry)
+        let registry = Arc::new(registry);
+        let mut router = http::router(self.state.clone(), registry.clone())
             .merge(self.peer.routes())
             .merge(attachments::routes(self.state.attachments.clone()))
             .merge(mcp.router());
@@ -450,6 +451,7 @@ impl App {
         Ok(RunningServer {
             addr: std::sync::Mutex::new(addr),
             rebinder,
+            registry,
             state: self.state.clone(),
             shutdown: self.shutdown,
             task,
@@ -466,6 +468,7 @@ impl App {
 pub struct RunningServer {
     addr: std::sync::Mutex<SocketAddr>,
     rebinder: listener::RebindHandle,
+    registry: Arc<Registry>,
     state: Arc<ServerState>,
     shutdown: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
@@ -477,7 +480,60 @@ pub struct RunningServer {
     scheduled_tasks: scheduled_tasks::ScheduledTaskService,
 }
 
+/// An RPC endpoint available only to code holding a handle to the running server.
+#[derive(Clone)]
+pub struct EmbeddedRpc {
+    state: Arc<ServerState>,
+    registry: Arc<Registry>,
+}
+
+pub type EmbeddedChannels = (
+    tokio::sync::mpsc::Receiver<kiln_protocol::rpc::EmbeddedMessage>,
+    tokio::sync::mpsc::UnboundedSender<kiln_protocol::rpc::ClientMessage>,
+);
+
+#[derive(Debug, thiserror::Error)]
+pub enum EmbeddedOpenError {
+    #[error("server is shutting down")]
+    ServerStopped,
+    #[error(transparent)]
+    Auth(#[from] auth::AuthError),
+}
+
+impl EmbeddedRpc {
+    /// Reuses the desktop's HTTP session identity, without issuing a WebSocket ticket.
+    ///
+    /// The request channel is deliberately unbounded. Only the trusted desktop client in this
+    /// process may hold its sender. The reply channel is bounded to 64 messages, so a slow reader
+    /// still applies backpressure to the server. Never expose this endpoint to untrusted callers.
+    pub fn open(&self, token: &str) -> Result<EmbeddedChannels, EmbeddedOpenError> {
+        if self.state.shutdown.has_changed().is_err() || *self.state.shutdown.borrow() {
+            return Err(EmbeddedOpenError::ServerStopped);
+        }
+        let revoked = self.state.connections.subscribe_revocations();
+        let session = Arc::new(self.state.auth_store.authenticate_access_token(token)?);
+        self.state.auth_store.record_connection(&session.id);
+        let connected = self.state.connections.connect(&session.id);
+        let (outgoing, requests) = tokio::sync::mpsc::unbounded_channel();
+        let (replies, incoming) = tokio::sync::mpsc::channel(64);
+        let registry = self.registry.clone();
+        let shutdown = self.state.shutdown.clone();
+        tokio::spawn(async move {
+            session::run_embedded(requests, replies, registry, session, shutdown, revoked).await;
+            drop(connected);
+        });
+        Ok((incoming, outgoing))
+    }
+}
+
 impl RunningServer {
+    pub fn embedded_rpc(&self) -> EmbeddedRpc {
+        EmbeddedRpc {
+            state: self.state.clone(),
+            registry: self.registry.clone(),
+        }
+    }
+
     pub fn local_addr(&self) -> SocketAddr {
         *self.addr.lock().unwrap()
     }

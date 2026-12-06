@@ -1,4 +1,4 @@
-//! One RPC session over an already-open socket: request ids, unary calls, streams with `Ack` per
+//! One RPC session over WebSocket or in-process channels: request ids, unary calls, streams with `Ack` per
 //! consumed chunk, interrupts, keepalive and frame-part reassembly (`docs/reference/protocol.md`
 //! §2). Knows nothing about HTTP, auth or what the methods mean.
 //!
@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use kiln_protocol::rpc::{
-    Cause, ClientMessage, Exit, FramePartJoiner, Request, RequestId, ServerMessage, encode_frame,
+    Cause, ClientMessage, EmbeddedMessage, Exit, FramePartJoiner, Request, RequestId,
+    ServerMessage, StreamItem, encode_frame,
 };
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -39,6 +40,28 @@ impl Default for SessionConfig {
 pub struct SocketIo {
     pub incoming: mpsc::Receiver<String>,
     pub outgoing: mpsc::Sender<String>,
+}
+
+enum Transport {
+    Socket(SocketIo),
+    Embedded {
+        incoming: mpsc::Receiver<EmbeddedMessage>,
+        outgoing: mpsc::UnboundedSender<ClientMessage>,
+    },
+}
+
+enum Sender {
+    Socket(mpsc::Sender<String>),
+    Embedded(mpsc::UnboundedSender<ClientMessage>),
+}
+
+impl Sender {
+    async fn send(&self, message: ClientMessage) -> Result<(), ()> {
+        match self {
+            Self::Socket(sender) => sender.send(encode_frame(&message)).await.map_err(|_| ()),
+            Self::Embedded(sender) => sender.send(message).map_err(|_| ()),
+        }
+    }
 }
 
 /// Why a session ended.
@@ -87,7 +110,7 @@ pub enum RpcError {
 
 /// What a request's `Exit` or chunks decoded to.
 enum StreamEvent {
-    Chunk(Vec<Value>),
+    Chunk(Vec<StreamItem>),
     End(Result<(), RpcError>),
 }
 
@@ -125,6 +148,22 @@ pub struct RpcSession {
 impl RpcSession {
     /// Starts the session task on `io`.
     pub fn start(io: SocketIo, config: SessionConfig) -> RpcSession {
+        Self::start_transport(Transport::Socket(io), config)
+    }
+
+    /// Starts a session on in-process channels. Requests are queued without waiting so the
+    /// session can keep draining the bounded reply channel while the server sends replies.
+    pub fn start_embedded(
+        incoming: mpsc::Receiver<EmbeddedMessage>,
+        outgoing: mpsc::UnboundedSender<ClientMessage>,
+    ) -> Self {
+        Self::start_transport(
+            Transport::Embedded { incoming, outgoing },
+            SessionConfig::default(),
+        )
+    }
+
+    fn start_transport(io: Transport, config: SessionConfig) -> Self {
         let (commands, command_rx) = mpsc::unbounded_channel();
         let (closed_tx, closed) = watch::channel(None);
         tokio::spawn(run(io, config, command_rx, closed_tx));
@@ -230,7 +269,7 @@ impl Drop for InterruptOnDrop {
 pub struct RpcStream {
     id: u64,
     events: mpsc::UnboundedReceiver<StreamEvent>,
-    buffered: VecDeque<Value>,
+    buffered: VecDeque<StreamItem>,
     commands: mpsc::UnboundedSender<Command>,
     session: RpcSession,
     finished: bool,
@@ -239,6 +278,19 @@ pub struct RpcStream {
 impl RpcStream {
     /// The next item. `None` when the stream ended cleanly; an `Err` ends it too.
     pub async fn next(&mut self) -> Option<Result<Value, RpcError>> {
+        self.next_item().await.map(|item| {
+            item.and_then(|item| {
+                match item {
+                    StreamItem::Value(value) => return Ok(value),
+                    StreamItem::Shell(item) => serde_json::to_value(item),
+                    StreamItem::Thread(item) => serde_json::to_value(item),
+                }
+                .map_err(|error| RpcError::Die(Value::String(error.to_string())))
+            })
+        })
+    }
+
+    pub(crate) async fn next_item(&mut self) -> Option<Result<StreamItem, RpcError>> {
         loop {
             if let Some(value) = self.buffered.pop_front() {
                 return Some(Ok(value));
@@ -300,16 +352,22 @@ fn cause_to_error(cause: Vec<Cause>) -> RpcError {
     }
 }
 
+enum Received {
+    Frame(String),
+    Embedded(EmbeddedMessage),
+}
+
 async fn run(
-    io: SocketIo,
+    mut io: Transport,
     config: SessionConfig,
     mut commands: mpsc::UnboundedReceiver<Command>,
     closed: watch::Sender<Option<SessionClosed>>,
 ) {
-    let SocketIo {
-        mut incoming,
-        outgoing,
-    } = io;
+    let outgoing = match &io {
+        Transport::Socket(io) => Sender::Socket(io.outgoing.clone()),
+        Transport::Embedded { outgoing, .. } => Sender::Embedded(outgoing.clone()),
+    };
+    let socket = matches!(io, Transport::Socket(_));
     let mut pending: HashMap<u64, Pending> = HashMap::new();
     let mut joiner = FramePartJoiner::default();
     let mut last_frame = Instant::now();
@@ -320,12 +378,31 @@ async fn run(
     let reason = loop {
         let deadline = last_frame + config.ping_timeout;
         tokio::select! {
-            frame = incoming.recv() => {
-                let Some(frame) = frame else { break SessionClosed::Remote };
-                // Every frame, split parts included, proves the server is alive.
-                last_frame = Instant::now();
-                let Some(whole) = joiner.push(&frame) else { continue };
-                if let Err(reason) = handle_frame(&whole, &mut pending) {
+            received = async {
+                match &mut io {
+                    Transport::Socket(io) => io.incoming.recv().await
+                        .map(Received::Frame),
+                    Transport::Embedded { incoming, .. } => incoming.recv().await
+                        .map(Received::Embedded),
+                }
+            } => {
+                let result = match received {
+                    None => break SessionClosed::Remote,
+                    Some(Received::Frame(frame)) => {
+                        // Every frame, split parts included, proves the server is alive.
+                        last_frame = Instant::now();
+                        let Some(whole) = joiner.push(&frame) else { continue };
+                        handle_frame(&whole, &mut pending)
+                    }
+                    Some(Received::Embedded(EmbeddedMessage::Message(message))) => {
+                        handle_message(message, &mut pending)
+                    }
+                    Some(Received::Embedded(EmbeddedMessage::Chunk { request_id, values })) => {
+                        handle_chunk(&pending, &request_id, values);
+                        Ok(())
+                    }
+                };
+                if let Err(reason) = result {
                     break reason;
                 }
             }
@@ -339,12 +416,12 @@ async fn run(
                     }
                 }
             }
-            _ = ping.tick() => {
-                if send(&outgoing, &ClientMessage::Ping).await.is_err() {
+            _ = ping.tick(), if socket => {
+                if outgoing.send(ClientMessage::Ping).await.is_err() {
                     break SessionClosed::Protocol("socket closed while pinging".into());
                 }
             }
-            _ = tokio::time::sleep_until(deadline) => break SessionClosed::Timeout,
+            _ = tokio::time::sleep_until(deadline), if socket => break SessionClosed::Timeout,
         }
     };
 
@@ -363,14 +440,10 @@ async fn run(
     }
 }
 
-async fn send(outgoing: &mpsc::Sender<String>, message: &ClientMessage) -> Result<(), ()> {
-    outgoing.send(encode_frame(message)).await.map_err(|_| ())
-}
-
 async fn handle_command(
     command: Command,
     pending: &mut HashMap<u64, Pending>,
-    outgoing: &mpsc::Sender<String>,
+    outgoing: &Sender,
 ) -> Result<(), SessionClosed> {
     let message = match command {
         Command::Start {
@@ -402,9 +475,10 @@ async fn handle_command(
         }
         Command::Close => unreachable!("handled by the caller"),
     };
-    send(outgoing, &message)
+    outgoing
+        .send(message)
         .await
-        .map_err(|()| SessionClosed::Protocol("socket closed while sending".into()))
+        .map_err(|()| SessionClosed::Protocol("connection closed while sending".into()))
 }
 
 fn numeric_id(id: &RequestId) -> Option<u64> {
@@ -425,34 +499,63 @@ fn handle_frame(frame: &str, pending: &mut HashMap<u64, Pending>) -> Result<(), 
     for message in messages {
         let message: ServerMessage = serde_json::from_value(message)
             .map_err(|error| SessionClosed::Protocol(format!("undecodable message: {error}")))?;
-        match message {
-            ServerMessage::Pong => {}
-            ServerMessage::Defect { defect } => {
-                return Err(SessionClosed::Defect(defect.to_string()));
-            }
-            ServerMessage::Chunk { request_id, values } => {
-                let Some(id) = numeric_id(&request_id) else {
-                    continue;
-                };
-                if let Some(Pending::Stream(items)) = pending.get(&id) {
-                    let _ = items.send(StreamEvent::Chunk(values));
+        handle_message(message, pending)?;
+    }
+    Ok(())
+}
+
+fn handle_chunk(pending: &HashMap<u64, Pending>, request_id: &RequestId, values: Vec<StreamItem>) {
+    if let Some(Pending::Stream(items)) = numeric_id(request_id).and_then(|id| pending.get(&id)) {
+        let _ = items.send(StreamEvent::Chunk(values));
+    }
+}
+
+pub(crate) fn decode_stream_item<T: serde::de::DeserializeOwned + 'static>(
+    item: StreamItem,
+) -> Result<T, String> {
+    let typed: Box<dyn std::any::Any> = match item {
+        StreamItem::Value(value) => {
+            return serde_json::from_value(value).map_err(|e| e.to_string());
+        }
+        StreamItem::Shell(item) => item,
+        StreamItem::Thread(item) => item,
+    };
+    typed
+        .downcast::<T>()
+        .map(|item| *item)
+        .map_err(|_| "unexpected embedded stream item type".into())
+}
+
+fn handle_message(
+    message: ServerMessage,
+    pending: &mut HashMap<u64, Pending>,
+) -> Result<(), SessionClosed> {
+    match message {
+        ServerMessage::Pong => {}
+        ServerMessage::Defect { defect } => {
+            return Err(SessionClosed::Defect(defect.to_string()));
+        }
+        ServerMessage::Chunk { request_id, values } => {
+            handle_chunk(
+                pending,
+                &request_id,
+                values.into_iter().map(StreamItem::Value).collect(),
+            );
+        }
+        ServerMessage::Exit { request_id, exit } => {
+            let Some(id) = numeric_id(&request_id) else {
+                return Ok(());
+            };
+            match pending.remove(&id) {
+                Some(Pending::Unary(reply)) => {
+                    let _ = reply.send(exit_to_result(exit));
                 }
-            }
-            ServerMessage::Exit { request_id, exit } => {
-                let Some(id) = numeric_id(&request_id) else {
-                    continue;
-                };
-                match pending.remove(&id) {
-                    Some(Pending::Unary(reply)) => {
-                        let _ = reply.send(exit_to_result(exit));
-                    }
-                    Some(Pending::Stream(items)) => {
-                        let end = exit_to_result(exit).map(|_| ());
-                        let _ = items.send(StreamEvent::End(end));
-                    }
-                    // An interrupted request's `Exit` arrives after we forgot it.
-                    None => {}
+                Some(Pending::Stream(items)) => {
+                    let end = exit_to_result(exit).map(|_| ());
+                    let _ = items.send(StreamEvent::End(end));
                 }
+                // An interrupted request's `Exit` arrives after we forgot it.
+                None => {}
             }
         }
     }

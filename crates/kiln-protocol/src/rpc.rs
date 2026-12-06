@@ -108,6 +108,22 @@ pub enum ServerMessage {
     Pong,
 }
 
+/// Server replies carried by in-process channels. This type has no wire encoding.
+pub enum EmbeddedMessage {
+    Message(ServerMessage),
+    Chunk {
+        request_id: RequestId,
+        values: Vec<StreamItem>,
+    },
+}
+
+/// Stream items shared by the embedded server and client.
+pub enum StreamItem {
+    Value(Value),
+    Shell(Box<crate::orchestration::ShellStreamItem>),
+    Thread(Box<crate::orchestration::ThreadStreamItem>),
+}
+
 /// `Schema.Exit` encoded as JSON.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "_tag")]

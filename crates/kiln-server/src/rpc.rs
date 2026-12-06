@@ -1,4 +1,4 @@
-//! The WebSocket RPC method registry.
+//! The RPC method registry.
 //!
 //! Handlers are registered by method name with the scope the session must hold. Payloads are decoded
 //! into the handler's input type before the scope check, as Effect does; a payload that does not
@@ -12,7 +12,7 @@ use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use futures::{FutureExt, Stream, StreamExt};
 use kiln_protocol::auth::{AuthScope, EnvironmentAuthorizationError};
-use kiln_protocol::rpc::Exit;
+use kiln_protocol::rpc::{Exit, StreamItem};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -48,7 +48,7 @@ pub type RpcResult<T> = Result<T, RpcError>;
 #[derive(Debug, Clone)]
 pub struct RpcContext {
     pub session: Arc<Session>,
-    /// The WebSocket this request arrived on. Unique per connection, so a handler can tell two
+    /// The RPC connection this request arrived on. Unique per connection, so a handler can tell two
     /// clients of one auth session apart (T3's `metadata.client.id`).
     pub connection_id: u64,
 }
@@ -70,10 +70,16 @@ impl RpcContext {
 
 pub(crate) enum Invocation {
     Unary(BoxFuture<'static, RpcResult<Value>>),
-    Stream(BoxStream<'static, RpcResult<Value>>),
+    Stream(BoxStream<'static, RpcResult<StreamItem>>),
 }
 
-type Prepared = Box<dyn FnOnce(RpcContext) -> Invocation + Send>;
+#[derive(Clone, Copy)]
+pub(crate) enum StreamEncoding {
+    Json,
+    Embedded,
+}
+
+type Prepared = Box<dyn FnOnce(RpcContext, StreamEncoding) -> Invocation + Send>;
 type Decoder = Arc<dyn Fn(Value) -> Result<Prepared, String> + Send + Sync>;
 
 pub(crate) struct Method {
@@ -101,7 +107,7 @@ impl Registry {
         self.insert(name, scope, move |payload| {
             let payload: P = decode(payload)?;
             let handler = handler.clone();
-            Ok(Box::new(move |ctx| {
+            Ok(Box::new(move |ctx, _| {
                 Invocation::Unary(
                     handler(ctx, payload)
                         .map(|result| result.and_then(|value| encode(&value)))
@@ -119,14 +125,52 @@ impl Registry {
         F: Fn(RpcContext, P) -> S + Send + Sync + 'static,
         S: Stream<Item = RpcResult<R>> + Send + 'static,
     {
+        self.register_stream_items(name, scope, handler, |item, _| {
+            encode(&item).map(StreamItem::Value)
+        });
+    }
+
+    /// Preserves a projection stream's typed items on the embedded transport.
+    pub(crate) fn register_projection_stream<P, R, F, S>(
+        &mut self,
+        name: &str,
+        scope: AuthScope,
+        handler: F,
+        typed: fn(Box<R>) -> StreamItem,
+    ) where
+        P: DeserializeOwned + Send + 'static,
+        R: Serialize + 'static,
+        F: Fn(RpcContext, P) -> S + Send + Sync + 'static,
+        S: Stream<Item = RpcResult<R>> + Send + 'static,
+    {
+        self.register_stream_items(name, scope, handler, move |item, encoding| {
+            if matches!(encoding, StreamEncoding::Embedded) {
+                Ok(typed(Box::new(item)))
+            } else {
+                encode(&item).map(StreamItem::Value)
+            }
+        });
+    }
+
+    fn register_stream_items<P, R, F, S>(
+        &mut self,
+        name: &str,
+        scope: AuthScope,
+        handler: F,
+        map_item: impl Fn(R, StreamEncoding) -> RpcResult<StreamItem> + Copy + Send + Sync + 'static,
+    ) where
+        P: DeserializeOwned + Send + 'static,
+        F: Fn(RpcContext, P) -> S + Send + Sync + 'static,
+        S: Stream<Item = RpcResult<R>> + Send + 'static,
+    {
         let handler = Arc::new(handler);
         self.insert(name, scope, move |payload| {
             let payload: P = decode(payload)?;
             let handler = handler.clone();
-            Ok(Box::new(move |ctx| {
+            Ok(Box::new(move |ctx, encoding| {
                 Invocation::Stream(
                     handler(ctx, payload)
-                        .map(|item| item.and_then(|value| encode(&value)))
+                        .map(move |item| item.and_then(|value| map_item(value, encoding)))
                         .boxed(),
                 )
             }))
@@ -157,6 +201,6 @@ fn decode<P: DeserializeOwned>(payload: Value) -> Result<P, String> {
     serde_json::from_value(payload).map_err(|error| error.to_string())
 }
 
-fn encode<R: Serialize>(value: &R) -> RpcResult<Value> {
+pub(crate) fn encode<R: Serialize>(value: &R) -> RpcResult<Value> {
     serde_json::to_value(value).map_err(RpcError::defect)
 }
