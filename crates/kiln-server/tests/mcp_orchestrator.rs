@@ -135,6 +135,18 @@ async fn an_agent_launches_reads_and_messages_threads_through_mcp() {
         .await
         .expect("caps");
     assert_eq!(caps["providers"][0]["providerInstanceId"], "claudeAgent");
+    // A search is split into words: the provider's name selects it, the rest filter its models.
+    let searched = mcp
+        .tool(
+            "orchestrator_capabilities",
+            json!({"search": "claude fake model"}),
+        )
+        .await
+        .expect("searched caps");
+    assert_eq!(
+        searched["providers"][0]["models"],
+        json!([{"id": "fake-model", "label": "Fake model"}])
+    );
 
     // Another thread's token cannot be forged: a wrong bearer is refused.
     let bad = reqwest::Client::new()
