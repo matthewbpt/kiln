@@ -3,6 +3,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use chrono::Utc;
 use gpui_kit::test::TestWindowExt;
@@ -4845,7 +4846,7 @@ mod composer_f2 {
         tx.try_send(Update::ThreadUpserted(shell)).unwrap();
         tx.try_send(Update::ItemUpserted {
             thread_id: thread.clone(),
-            item: TranscriptItem {
+            item: Arc::new(TranscriptItem {
                 turn: TurnRef {
                     run_id: Some("run-limit".into()),
                     updated_at: None,
@@ -4858,7 +4859,7 @@ mod composer_f2 {
                         reset_at: Some(reset),
                     }),
                 },
-            },
+            }),
         })
         .unwrap();
         cx.run_until_parked();
@@ -5156,6 +5157,7 @@ fn long_conversation_scrolled_mid_way(
                 streaming: false,
             },
         })
+        .map(Arc::new)
         .collect();
     tx.try_send(Update::TranscriptLoaded {
         thread_id: ThreadId::new("t-sidebar"),
@@ -5554,7 +5556,7 @@ fn an_html_render_item_shows_as_an_image_card(cx: &mut TestAppContext) {
     let tx = pushed.borrow().clone().unwrap();
     tx.try_send(Update::TranscriptLoaded {
         thread_id: ThreadId::new("t-sidebar"),
-        items: vec![TranscriptItem {
+        items: vec![Arc::new(TranscriptItem {
             turn: Default::default(),
             id: ItemId::new("render-1"),
             created_at: Utc::now(),
@@ -5564,7 +5566,7 @@ fn an_html_render_item_shows_as_an_image_card(cx: &mut TestAppContext) {
                 height: 240,
                 heights: None,
             }),
-        }],
+        })],
     })
     .unwrap();
     cx.run_until_parked();
@@ -5672,7 +5674,7 @@ fn a_link_request_card_answers_with_the_hinted_link_or_declines(cx: &mut TestApp
     let thread = ThreadId::new("t-flaky");
     tx.try_send(Update::ItemUpserted {
         thread_id: thread.clone(),
-        item: card("card-1"),
+        item: Arc::new(card("card-1")),
     })
     .unwrap();
     cx.run_until_parked();
@@ -5693,7 +5695,7 @@ fn a_link_request_card_answers_with_the_hinted_link_or_declines(cx: &mut TestApp
     });
     tx.try_send(Update::ItemUpserted {
         thread_id: thread.clone(),
-        item: card("card-2"),
+        item: Arc::new(card("card-2")),
     })
     .unwrap();
     cx.run_until_parked();

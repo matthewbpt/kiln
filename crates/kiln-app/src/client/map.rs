@@ -983,12 +983,26 @@ fn usage_limit_notice_rows(projection: &wire::ThreadProjection) -> std::collecti
     hidden
 }
 
+pub(super) fn shared_transcript(
+    projection: &wire::ThreadProjection,
+) -> Vec<std::sync::Arc<TranscriptItem>> {
+    transcript_items(projection)
+        .map(std::sync::Arc::new)
+        .collect()
+}
+
 /// The thread's timeline as transcript items, in timeline order. Turn item kinds without a view
 /// (such as bookkeeping) are skipped.
 ///
 /// Messages are keyed by their *message id*, not the turn item id: that is the id the composer
 /// picked for a sent message, so the server's echo replaces the optimistic item in place.
 pub fn transcript(projection: &wire::ThreadProjection) -> Vec<TranscriptItem> {
+    transcript_items(projection).collect()
+}
+
+fn transcript_items(
+    projection: &wire::ThreadProjection,
+) -> impl Iterator<Item = TranscriptItem> + '_ {
     let mut rows: Vec<&wire::ProjectedTurnItem> = projection.visible_turn_items.iter().collect();
     rows.sort_by_key(|row| row.position);
     // A message waiting for its turn is shown above the composer, not in the conversation
@@ -1002,12 +1016,11 @@ pub fn transcript(projection: &wire::ThreadProjection) -> Vec<TranscriptItem> {
     let limit_rows = usage_limit_notice_rows(projection);
     rows.into_iter()
         .filter_map(|row| row.item.known())
-        .filter(|item| !limit_rows.contains(item.id.as_str()))
-        .filter(|item| {
+        .filter(move |item| !limit_rows.contains(item.id.as_str()))
+        .filter(move |item| {
             !matches!(&item.body, wire::TurnItemBody::UserMessage(m) if queued.contains(m.message_id.as_str()))
         })
-        .filter_map(|item| transcript_item(item, projection))
-        .collect()
+        .filter_map(move |item| transcript_item(item, projection))
 }
 
 // ---- the queue ---------------------------------------------------------------------------------

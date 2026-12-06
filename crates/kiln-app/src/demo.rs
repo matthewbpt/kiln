@@ -343,7 +343,8 @@ impl DemoInner {
                     transcript_mut(s, thread_id)
                         .iter_mut()
                         .find(|i| &i.id == item_id)
-                        .map(|i| &mut i.kind)
+                        .filter(|i| matches!(i.kind, ItemKind::AssistantMessage { .. }))
+                        .map(|i| &mut Arc::make_mut(i).kind)
                 {
                     markdown.push_str(delta);
                 }
@@ -385,7 +386,7 @@ impl DemoInner {
         self.publish_queue(thread_id);
         self.broadcast(Update::ItemUpserted {
             thread_id: thread_id.clone(),
-            item: TranscriptItem {
+            item: Arc::new(TranscriptItem {
                 turn: Default::default(),
                 id: queued.message_id,
                 created_at: Utc::now(),
@@ -393,7 +394,7 @@ impl DemoInner {
                     text: queued.text.clone(),
                     attachments: queued.attachments,
                 },
-            },
+            }),
         });
         self.set_session(thread_id, SessionStatus::Running);
         Some(queued.text)
@@ -408,7 +409,7 @@ impl DemoInner {
     }
 }
 
-fn transcript_mut<'a>(s: &'a mut Snapshot, id: &ThreadId) -> &'a mut Vec<TranscriptItem> {
+fn transcript_mut<'a>(s: &'a mut Snapshot, id: &ThreadId) -> &'a mut Vec<Arc<TranscriptItem>> {
     let ix = match s.transcripts.iter().position(|(t, _)| t == id) {
         Some(ix) => ix,
         None => {
@@ -627,7 +628,7 @@ impl Backend for DemoBackend {
                     let mut inner = self.inner.lock().unwrap();
                     inner.broadcast(Update::ItemUpserted {
                         thread_id: thread_id.clone(),
-                        item: TranscriptItem {
+                        item: Arc::new(TranscriptItem {
                             turn: Default::default(),
                             id: message_id,
                             created_at: Utc::now(),
@@ -635,7 +636,7 @@ impl Backend for DemoBackend {
                                 text: text.clone(),
                                 attachments: shown_attachments,
                             },
-                        },
+                        }),
                     });
                     if let Some(mut shell) = inner.shell(&thread_id) {
                         if shell.title == "New thread" {
@@ -779,7 +780,7 @@ impl Backend for DemoBackend {
                 let id = inner.id("err");
                 inner.broadcast(Update::ItemUpserted {
                     thread_id: thread_id.clone(),
-                    item: TranscriptItem {
+                    item: Arc::new(TranscriptItem {
                         turn: Default::default(),
                         id: ItemId::new(id),
                         created_at: Utc::now(),
@@ -787,7 +788,7 @@ impl Backend for DemoBackend {
                             message: "Turn interrupted by user.".into(),
                             usage_limit: None,
                         },
-                    },
+                    }),
                 });
                 inner.set_session(&thread_id, SessionStatus::Interrupted);
             }
@@ -812,7 +813,7 @@ impl Backend for DemoBackend {
                             let id = g.id("msg");
                             g.broadcast(Update::ItemUpserted {
                                 thread_id: tid.clone(),
-                                item: TranscriptItem {
+                                item: Arc::new(TranscriptItem {
                                     turn: Default::default(),
                                     id: ItemId::new(id),
                                     created_at: Utc::now(),
@@ -822,7 +823,7 @@ impl Backend for DemoBackend {
                                                 .into(),
                                         streaming: false,
                                     },
-                                },
+                                }),
                             });
                             g.set_session(&tid, SessionStatus::Ready);
                         }
@@ -1233,7 +1234,10 @@ impl Backend for DemoBackend {
                 } else {
                     inner.broadcast(Update::TranscriptLoaded {
                         thread_id: id.clone(),
-                        items: demo_linked_transcript(false),
+                        items: demo_linked_transcript(false)
+                            .into_iter()
+                            .map(Arc::new)
+                            .collect(),
                     });
                     inner.broadcast(Update::LinkedRead {
                         thread_id: id,
@@ -1252,7 +1256,10 @@ impl Backend for DemoBackend {
                 let mut inner = self.inner.lock().unwrap();
                 inner.broadcast(Update::TranscriptLoaded {
                     thread_id: id.clone(),
-                    items: demo_linked_transcript(true),
+                    items: demo_linked_transcript(true)
+                        .into_iter()
+                        .map(Arc::new)
+                        .collect(),
                 });
                 inner.broadcast(Update::LinkedRead {
                     thread_id: id,
@@ -1474,7 +1481,7 @@ fn resolve_approval(
         })
         .cloned();
     if let Some(mut item) = found {
-        if let ItemKind::Approval { state, .. } = &mut item.kind {
+        if let ItemKind::Approval { state, .. } = &mut Arc::make_mut(&mut item).kind {
             *state = ApprovalState::Resolved(decision);
         }
         inner.broadcast(Update::ItemUpserted {
@@ -1518,7 +1525,7 @@ async fn fake_turn(
         let id = g.id("tool");
         g.broadcast(Update::ItemUpserted {
             thread_id: thread_id.clone(),
-            item: tool_item(&id, ToolStatus::Running, ""),
+            item: Arc::new(tool_item(&id, ToolStatus::Running, "")),
         });
         id
     };
@@ -1527,11 +1534,11 @@ async fn fake_turn(
         let mut g = inner.lock().unwrap();
         g.broadcast(Update::ItemUpserted {
             thread_id: thread_id.clone(),
-            item: tool_item(
+            item: Arc::new(tool_item(
                 &tool_id,
                 ToolStatus::Completed,
                 "Cargo.toml\ncrates/\ndocs/\nspikes/\n",
-            ),
+            )),
         });
     }
     if needs_approval {
@@ -1542,7 +1549,7 @@ async fn fake_turn(
             .insert(request.clone(), (thread_id.clone(), prompt.to_string()));
         g.broadcast(Update::ItemUpserted {
             thread_id: thread_id.clone(),
-            item: TranscriptItem {
+            item: Arc::new(TranscriptItem {
                 turn: Default::default(),
                 id: ItemId::new(id),
                 created_at: Utc::now(),
@@ -1554,7 +1561,7 @@ async fn fake_turn(
                     options: Vec::new(),
                     state: ApprovalState::Pending,
                 },
-            },
+            }),
         });
         if let Some(mut shell) = g.shell(thread_id) {
             shell.has_pending_approval = true;
@@ -1584,7 +1591,7 @@ async fn finish_turn(inner: &Arc<Mutex<DemoInner>>, thread_id: &ThreadId, prompt
         let id = ItemId::new(g.id("msg"));
         g.broadcast(Update::ItemUpserted {
             thread_id: thread_id.clone(),
-            item: TranscriptItem {
+            item: Arc::new(TranscriptItem {
                 turn: Default::default(),
                 id: id.clone(),
                 created_at: Utc::now(),
@@ -1592,7 +1599,7 @@ async fn finish_turn(inner: &Arc<Mutex<DemoInner>>, thread_id: &ThreadId, prompt
                     markdown: String::new(),
                     streaming: true,
                 },
-            },
+            }),
         });
         id
     };
@@ -1624,7 +1631,7 @@ async fn finish_turn(inner: &Arc<Mutex<DemoInner>>, thread_id: &ThreadId, prompt
         .and_then(|(_, items)| items.iter().find(|i| i.id == msg_id))
         .cloned();
     if let Some(mut item) = full {
-        if let ItemKind::AssistantMessage { streaming, .. } = &mut item.kind {
+        if let ItemKind::AssistantMessage { streaming, .. } = &mut Arc::make_mut(&mut item).kind {
             *streaming = false;
         }
         g.broadcast(Update::ItemUpserted {
@@ -2455,11 +2462,26 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
             task_nested,
         ],
         transcripts: vec![
-            (ThreadId::new("t-sidebar"), sidebar_items),
-            (ThreadId::new("t-flaky"), flaky_items),
-            (ThreadId::new("t-diff"), diff_items),
-            (ThreadId::new("t-long"), long_items),
-            (ThreadId::new("t-review"), review_items),
+            (
+                ThreadId::new("t-sidebar"),
+                sidebar_items.into_iter().map(Arc::new).collect(),
+            ),
+            (
+                ThreadId::new("t-flaky"),
+                flaky_items.into_iter().map(Arc::new).collect(),
+            ),
+            (
+                ThreadId::new("t-diff"),
+                diff_items.into_iter().map(Arc::new).collect(),
+            ),
+            (
+                ThreadId::new("t-long"),
+                long_items.into_iter().map(Arc::new).collect(),
+            ),
+            (
+                ThreadId::new("t-review"),
+                review_items.into_iter().map(Arc::new).collect(),
+            ),
         ],
         checkpoints: vec![(ThreadId::new("t-review"), review_checkpoints)],
         catalogs: vec![(EnvironmentId::new("env-local"), demo_catalog())],
@@ -2467,9 +2489,10 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
     // DOG1's screenshot thread; opt-in so the demo the UI tests drive stays as it was.
     if std::env::var_os("KILN_DEMO_DOG1").is_some() {
         snapshot.threads.insert(0, dogfood);
-        snapshot
-            .transcripts
-            .push((ThreadId::new("t-dogfood"), dogfood_items));
+        snapshot.transcripts.push((
+            ThreadId::new("t-dogfood"),
+            dogfood_items.into_iter().map(Arc::new).collect(),
+        ));
     }
     snapshot
 }

@@ -140,7 +140,11 @@ impl Rows {
 
     fn of(&self, items: &[TranscriptItem]) -> Vec<TimelineRow> {
         timeline_rows(&TimelineInput {
-            items,
+            items: &items
+                .iter()
+                .cloned()
+                .map(std::sync::Arc::new)
+                .collect::<Vec<_>>(),
             working: self.working,
             show_activity: self.show_activity,
             expanded_turns: &self.expanded_turns,

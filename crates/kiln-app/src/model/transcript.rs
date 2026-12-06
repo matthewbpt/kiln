@@ -1,6 +1,7 @@
 //! One thread's transcript: ordered items with upsert-by-id.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use super::types::{ItemId, ItemKind, TranscriptItem};
 
@@ -18,12 +19,12 @@ pub enum TranscriptChange {
 
 #[derive(Clone, Debug, Default)]
 pub struct Transcript {
-    items: Vec<TranscriptItem>,
+    items: Vec<Arc<TranscriptItem>>,
     index: HashMap<ItemId, usize>,
 }
 
 impl Transcript {
-    pub fn new(items: Vec<TranscriptItem>) -> Self {
+    pub fn new(items: Vec<Arc<TranscriptItem>>) -> Self {
         let mut transcript = Self::default();
         for item in items {
             transcript.upsert(item);
@@ -31,19 +32,19 @@ impl Transcript {
         transcript
     }
 
-    pub fn items(&self) -> &[TranscriptItem] {
+    pub fn items(&self) -> &[Arc<TranscriptItem>] {
         &self.items
     }
 
     pub fn get(&self, id: &ItemId) -> Option<&TranscriptItem> {
-        self.index.get(id).map(|&ix| &self.items[ix])
+        self.index.get(id).map(|&ix| self.items[ix].as_ref())
     }
 
     /// Replaces the item with the same id in place, or appends it.
-    pub fn upsert(&mut self, item: TranscriptItem) -> TranscriptChange {
+    pub fn upsert(&mut self, item: impl Into<Arc<TranscriptItem>>) -> TranscriptChange {
+        let mut item = item.into();
         match self.index.get(&item.id) {
             Some(&ix) => {
-                let mut item = item;
                 if let (
                     ItemKind::UserMessage {
                         attachments: shown, ..
@@ -52,7 +53,13 @@ impl Transcript {
                         attachments: incoming,
                         ..
                     },
-                ) = (&self.items[ix].kind, &mut item.kind)
+                ) = (&self.items[ix].kind, &item.kind)
+                    && shown.iter().any(|attachment| attachment.local.is_some())
+                    && incoming.iter().any(|attachment| attachment.local.is_none())
+                    && let ItemKind::UserMessage {
+                        attachments: incoming,
+                        ..
+                    } = &mut Arc::make_mut(&mut item).kind
                 {
                     super::attachments::carry_local_bytes(shown, incoming);
                 }
@@ -72,12 +79,16 @@ impl Transcript {
     /// non-assistant items are ignored.
     pub fn append_assistant_delta(&mut self, id: &ItemId, delta: &str) -> Option<TranscriptChange> {
         let &ix = self.index.get(id)?;
-        match &mut self.items[ix].kind {
+        let item = &mut self.items[ix];
+        if !matches!(item.kind, ItemKind::AssistantMessage { .. }) {
+            return None;
+        }
+        match &mut Arc::make_mut(item).kind {
             ItemKind::AssistantMessage { markdown, .. } => {
                 markdown.push_str(delta);
                 Some(TranscriptChange::Updated(ix))
             }
-            _ => None,
+            _ => unreachable!("checked the item kind before editing"),
         }
     }
 
@@ -87,11 +98,11 @@ impl Transcript {
         edit: impl FnOnce(&mut ItemKind) -> bool,
     ) -> Option<TranscriptChange> {
         let &ix = self.index.get(id)?;
-        edit(&mut self.items[ix].kind).then_some(TranscriptChange::Updated(ix))
+        edit(&mut Arc::make_mut(&mut self.items[ix]).kind).then_some(TranscriptChange::Updated(ix))
     }
 
     /// Whether the agent waits on the user (an approval or a question).
     pub fn has_pending_approval(&self) -> bool {
-        self.items.iter().any(TranscriptItem::is_awaiting_user)
+        self.items.iter().any(|item| item.is_awaiting_user())
     }
 }

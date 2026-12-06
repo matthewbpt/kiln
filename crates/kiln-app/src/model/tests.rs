@@ -246,7 +246,7 @@ fn thread_status_matrix() {
         if let Some(items) = transcript {
             s.apply(Update::TranscriptLoaded {
                 thread_id: a1.clone(),
-                items,
+                items: items.into_iter().map(Arc::new).collect(),
             });
         }
         if sending {
@@ -374,7 +374,7 @@ fn transcript_items_append_update_by_id_and_stream_deltas() {
     let a1 = ThreadId::new("a1");
     let out = s.apply(Update::ItemUpserted {
         thread_id: a1.clone(),
-        item: assistant("m1", "Hel"),
+        item: Arc::new(assistant("m1", "Hel")),
     });
     assert_eq!(
         out.transcript_changes,
@@ -393,7 +393,7 @@ fn transcript_items_append_update_by_id_and_stream_deltas() {
 
     s.apply(Update::ItemUpserted {
         thread_id: a1.clone(),
-        item: item(
+        item: Arc::new(item(
             "tool",
             ItemKind::ToolCall {
                 call: Default::default(),
@@ -402,11 +402,11 @@ fn transcript_items_append_update_by_id_and_stream_deltas() {
                 status: ToolStatus::Running,
                 detail: String::new(),
             },
-        ),
+        )),
     });
     let out = s.apply(Update::ItemUpserted {
         thread_id: a1.clone(),
-        item: item(
+        item: Arc::new(item(
             "tool",
             ItemKind::ToolCall {
                 call: Default::default(),
@@ -415,7 +415,7 @@ fn transcript_items_append_update_by_id_and_stream_deltas() {
                 status: ToolStatus::Completed,
                 detail: "Cargo.toml".into(),
             },
-        ),
+        )),
     });
     assert_eq!(
         out.transcript_changes,
@@ -468,7 +468,7 @@ fn pending_approval_marks_thread_waiting_and_resolves_once() {
     s.select(&a1);
     s.apply(Update::ItemUpserted {
         thread_id: a1.clone(),
-        item: approval("ap", "req-1"),
+        item: Arc::new(approval("ap", "req-1")),
     });
     assert_eq!(s.thread_status(&a1), Some(ThreadStatus::Waiting));
     assert_eq!(s.pending_approval().unwrap().id, ItemId::new("ap"));
@@ -497,7 +497,7 @@ fn backend_resolution_of_approval_clears_waiting() {
     let a1 = ThreadId::new("a1");
     s.apply(Update::ItemUpserted {
         thread_id: a1.clone(),
-        item: approval("ap", "req-1"),
+        item: Arc::new(approval("ap", "req-1")),
     });
     let mut resolved = approval("ap", "req-1");
     if let ItemKind::Approval { state, .. } = &mut resolved.kind {
@@ -505,7 +505,7 @@ fn backend_resolution_of_approval_clears_waiting() {
     }
     s.apply(Update::ItemUpserted {
         thread_id: a1.clone(),
-        item: resolved,
+        item: Arc::new(resolved),
     });
     assert_eq!(s.thread_status(&a1), Some(ThreadStatus::Idle));
 }
@@ -517,7 +517,7 @@ fn shell_update_does_not_resurrect_a_locally_resolved_approval_in_loaded_transcr
     s.select(&a1);
     s.apply(Update::ItemUpserted {
         thread_id: a1.clone(),
-        item: approval("ap", "req-1"),
+        item: Arc::new(approval("ap", "req-1")),
     });
     s.respond_to_approval(&RequestId::new("req-1"), ApprovalDecision::Approve);
     // A stale shell still says pending, but the loaded transcript knows better.
@@ -587,7 +587,7 @@ fn composer_submit_emits_send_appends_user_message_clears_draft_and_bumps_thread
     // Backend echo of the optimistic message is deduplicated by id.
     let out = s.apply(Update::ItemUpserted {
         thread_id: a1.clone(),
-        item: TranscriptItem {
+        item: Arc::new(TranscriptItem {
             turn: Default::default(),
             id: message_id,
             created_at: t(10),
@@ -595,7 +595,7 @@ fn composer_submit_emits_send_appends_user_message_clears_draft_and_bumps_thread
                 text: "fix the bug".into(),
                 attachments: Vec::new(),
             },
-        },
+        }),
     });
     assert_eq!(
         out.transcript_changes,
@@ -735,11 +735,14 @@ fn a_loaded_transcript_replaces_the_old_one_and_resets_the_list() {
     let mut s = state();
     s.apply(Update::ItemUpserted {
         thread_id: ThreadId::new("a1"),
-        item: assistant("old", "stale"),
+        item: Arc::new(assistant("old", "stale")),
     });
     let outcome = s.apply(Update::TranscriptLoaded {
         thread_id: ThreadId::new("a1"),
-        items: vec![assistant("m1", "hi"), approval("ap", "req-1")],
+        items: [assistant("m1", "hi"), approval("ap", "req-1")]
+            .into_iter()
+            .map(Arc::new)
+            .collect(),
     });
     assert_eq!(
         outcome.transcript_changes,
@@ -900,7 +903,10 @@ fn a_pending_question_makes_the_thread_waiting_until_answered_then_sends_the_ans
     s.select(&ThreadId::new("a1"));
     s.apply(Update::TranscriptLoaded {
         thread_id: ThreadId::new("a1"),
-        items: vec![question_item("q", "req")],
+        items: [question_item("q", "req")]
+            .into_iter()
+            .map(Arc::new)
+            .collect(),
     });
     let req = RequestId::new("req");
     assert_eq!(
@@ -950,7 +956,10 @@ fn dismissing_a_question_resolves_it_without_answers() {
     s.select(&ThreadId::new("a1"));
     s.apply(Update::TranscriptLoaded {
         thread_id: ThreadId::new("a1"),
-        items: vec![question_item("q", "req")],
+        items: [question_item("q", "req")]
+            .into_iter()
+            .map(Arc::new)
+            .collect(),
     });
     let req = RequestId::new("req");
     assert!(matches!(
@@ -1972,7 +1981,7 @@ fn images_the_server_has_are_fetched_once_and_a_sent_message_keeps_its_own_bytes
     };
     s.apply(Update::ItemUpserted {
         thread_id: a1.clone(),
-        item: message(vec![from_server.clone(), file]),
+        item: Arc::new(message(vec![from_server.clone(), file])),
     });
     // Only the image needs a thumbnail, and it is asked for once however often it is reported.
     let loads = s.take_attachment_loads();
@@ -1985,7 +1994,7 @@ fn images_the_server_has_are_fetched_once_and_a_sent_message_keeps_its_own_bytes
     );
     s.apply(Update::ItemUpserted {
         thread_id: a1.clone(),
-        item: message(vec![from_server.clone()]),
+        item: Arc::new(message(vec![from_server.clone()])),
     });
     assert!(s.take_attachment_loads().is_empty());
 
@@ -2010,7 +2019,7 @@ fn images_the_server_has_are_fetched_once_and_a_sent_message_keeps_its_own_bytes
     };
     s.apply(Update::ItemUpserted {
         thread_id: a1.clone(),
-        item: TranscriptItem {
+        item: Arc::new(TranscriptItem {
             turn: Default::default(),
             id: message_id,
             created_at: t(10),
@@ -2018,7 +2027,7 @@ fn images_the_server_has_are_fetched_once_and_a_sent_message_keeps_its_own_bytes
                 text: String::new(),
                 attachments: vec![echoed.clone()],
             },
-        },
+        }),
     });
     assert!(
         s.take_attachment_loads().is_empty(),
@@ -2275,7 +2284,7 @@ fn a_pending_secret_card_is_answered_once_and_closes_at_once() {
     s.select(&a1);
     s.apply(Update::ItemUpserted {
         thread_id: a1.clone(),
-        item: secret_card("card-1", SecretCardStatus::Pending),
+        item: Arc::new(secret_card("card-1", SecretCardStatus::Pending)),
     });
     assert_eq!(s.pending_secret().unwrap().turn_item_id, "card-1");
 
@@ -2312,12 +2321,12 @@ fn a_finished_message_asks_once_for_each_local_image_it_names() {
     };
     s.apply(Update::ItemUpserted {
         thread_id: a1.clone(),
-        item: message(true),
+        item: Arc::new(message(true)),
     });
     assert!(s.take_attachment_loads().is_empty(), "not while streaming");
     s.apply(Update::ItemUpserted {
         thread_id: a1.clone(),
-        item: message(false),
+        item: Arc::new(message(false)),
     });
     let loads = s.take_attachment_loads();
     assert_eq!(
@@ -2329,7 +2338,7 @@ fn a_finished_message_asks_once_for_each_local_image_it_names() {
     );
     s.apply(Update::ItemUpserted {
         thread_id: a1.clone(),
-        item: message(false),
+        item: Arc::new(message(false)),
     });
     assert!(s.take_attachment_loads().is_empty(), "asked once");
 
@@ -2371,7 +2380,7 @@ fn a_pending_link_card_is_answered_once_and_closes_at_once() {
     s.select(&a1);
     s.apply(Update::ItemUpserted {
         thread_id: a1.clone(),
-        item: link_card("card-1", LinkCardStatus::Pending),
+        item: Arc::new(link_card("card-1", LinkCardStatus::Pending)),
     });
     assert_eq!(s.pending_link_request().unwrap().turn_item_id, "card-1");
     let answer = LinkAnswer::UseExisting {
