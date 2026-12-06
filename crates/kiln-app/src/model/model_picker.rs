@@ -52,6 +52,7 @@ impl Preferences {
 
 pub struct Row<'a> {
     pub provider: &'a ProviderInstance,
+    pub provider_label: Option<&'a str>,
     pub model: &'a ModelEntry,
     pub favorite: bool,
 }
@@ -64,6 +65,7 @@ pub fn visible<'a>(
 ) -> (Vec<Row<'a>>, usize) {
     let words: Vec<_> = query.split_whitespace().map(str::to_lowercase).collect();
     let searching = !words.is_empty();
+    let show_provider_labels = searching || provider.is_none();
     let preferences = &catalog.preferences;
     let mut rows = Vec::new();
     let mut older = Vec::new();
@@ -99,6 +101,7 @@ pub fn visible<'a>(
             }
             let row = Row {
                 provider: instance,
+                provider_label: show_provider_labels.then_some(instance.name.as_str()),
                 model,
                 favorite,
             };
@@ -210,6 +213,45 @@ fn token_score(field: &str, token: &str) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn favorites_and_search_label_each_instance_and_keep_favorites_per_row() {
+        let mut catalog = Catalog::from_wire(&[
+            json!({
+                "instanceId": "claudeAgent", "driver": "claudeAgent", "displayName": "Claude",
+                "models": [{"slug": "opus", "name": "Opus 5.5"}, {"slug": "sonnet", "name": "Sonnet 5.5"}]
+            }),
+            json!({
+                "instanceId": "claudeWork", "driver": "claudeAgent",
+                "models": [{"slug": "opus", "name": "Opus 5.5"}, {"slug": "sonnet", "name": "Sonnet 5.5"}]
+            }),
+        ]);
+        catalog.preferences = Preferences::from_settings(&json!({
+            "favorites": [
+                {"provider": "claudeAgent", "model": "opus"},
+                {"provider": "claudeWork", "model": "sonnet"}
+            ]
+        }));
+        let labels_and_favorites = |provider, query| {
+            visible(&catalog, provider, query, false)
+                .0
+                .into_iter()
+                .map(|row| (row.provider_label, row.favorite))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            labels_and_favorites(None, ""),
+            vec![(Some("Claude"), true), (Some("Claude Work"), true)]
+        );
+        assert_eq!(
+            labels_and_favorites(Some("claudeWork"), "opus"),
+            vec![(Some("Claude"), true), (Some("Claude Work"), false)]
+        );
+        assert_eq!(
+            labels_and_favorites(Some("claudeWork"), "  "),
+            vec![(None, true), (None, false)]
+        );
+    }
 
     #[test]
     fn favorites_preferences_and_legacy_classification_control_the_visible_models() {

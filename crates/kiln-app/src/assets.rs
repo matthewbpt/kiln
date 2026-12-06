@@ -7,6 +7,24 @@ use std::borrow::Cow;
 use gpui_kit::assets::{Assets, icon_assets};
 use gpui_kit::{AssetSource, Result, SharedString};
 
+pub(crate) const OPENAI: &str = "icons/openai.svg";
+pub(crate) const CLAUDE: &str = "icons/claude.svg";
+pub(crate) const ANTIGRAVITY: &str = "icons/antigravity.svg";
+pub(crate) const FILLED_STAR: &str = "icons/star-filled.svg";
+
+const PICKER_ICONS: [(&str, &[u8]); 4] = [
+    (OPENAI, include_bytes!("../assets/model-picker/openai.svg")),
+    (CLAUDE, include_bytes!("../assets/model-picker/claude.svg")),
+    (
+        ANTIGRAVITY,
+        include_bytes!("../assets/model-picker/antigravity.svg"),
+    ),
+    (
+        FILLED_STAR,
+        include_bytes!("../assets/model-picker/star-filled.svg"),
+    ),
+];
+
 icon_assets!(
     FileIcons,
     [
@@ -55,6 +73,9 @@ impl AssetSource for AppAssets {
         if path == crate::icon::SIDEBAR_ICON {
             return Ok(Some(Cow::Borrowed(crate::icon::SIDEBAR_ICON_PNG)));
         }
+        if let Some((_, svg)) = PICKER_ICONS.iter().find(|(name, _)| *name == path) {
+            return Ok(Some(Cow::Borrowed(svg)));
+        }
         match FileIcons.load(path)? {
             Some(icon) => Ok(Some(icon)),
             None => Assets.load(path),
@@ -64,6 +85,12 @@ impl AssetSource for AppAssets {
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         let mut paths = Assets.list(path)?;
         paths.extend(FileIcons.list(path)?);
+        paths.extend(
+            PICKER_ICONS
+                .iter()
+                .filter(|(name, _)| name.starts_with(path))
+                .map(|(name, _)| SharedString::from(*name)),
+        );
         Ok(paths)
     }
 }
@@ -77,5 +104,30 @@ mod tests {
         let icon = AppAssets.load(crate::icon::SIDEBAR_ICON).unwrap().unwrap();
         assert_eq!(&icon[1..4], b"PNG");
         assert!(AppAssets.load("icons/file-code.svg").unwrap().is_some());
+    }
+
+    #[test]
+    fn picker_assets_rasterize_with_their_fills_and_colors() {
+        let renderer = gpui_kit::SvgRenderer::new(std::sync::Arc::new(AppAssets));
+        for path in [OPENAI, CLAUDE, ANTIGRAVITY, FILLED_STAR] {
+            let asset = AppAssets.load(path).unwrap().unwrap();
+            let image = renderer.render_single_frame(&asset, 1.).unwrap();
+            let (pixels, _) = image.as_bytes(0).unwrap().as_chunks::<4>();
+            assert!(pixels.iter().any(|pixel| pixel[3] > 0), "{path}");
+            if path == ANTIGRAVITY {
+                assert!(
+                    pixels.iter().any(|pixel| {
+                        pixel[3] > 0 && (pixel[0] != pixel[1] || pixel[1] != pixel[2])
+                    }),
+                    "the Antigravity mark retains its colors"
+                );
+            }
+            if path == FILLED_STAR {
+                let size = image.size(0);
+                let (width, height) = (size.width.0 as usize, size.height.0 as usize);
+                let center = width * (height / 2) + width / 2;
+                assert_eq!(pixels[center][3], 255, "the star's center is filled");
+            }
+        }
     }
 }
