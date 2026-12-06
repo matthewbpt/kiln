@@ -41,6 +41,7 @@ mod sidebar;
 mod tasks_panel;
 mod terminal_dock;
 pub mod terminal_pane;
+mod thread_find;
 mod thread_view;
 mod usage;
 mod window_frame;
@@ -75,6 +76,7 @@ actions!(
         NewThreadInCurrentProject,
         NewThreadWithoutProject,
         ToggleCommandPalette,
+        OpenFilePalette,
         OpenSettings,
         PaletteNext,
         PalettePrevious,
@@ -191,6 +193,7 @@ pub struct Workspace {
     terminal_height: Pixels,
     terminal_command: Option<(String, Vec<String>)>,
     palette: Option<palette::PaletteState>,
+    thread_find: Option<thread_find::ThreadFind>,
     branch_picker: Option<branch_picker::BranchPickerState>,
     settings_open: bool,
     /// Which section Settings shows; kept while closed, for the session.
@@ -402,6 +405,7 @@ impl Workspace {
             terminal_height: terminal_dock::default_height(),
             terminal_command: None,
             palette: None,
+            thread_find: None,
             branch_picker: None,
             settings_open: false,
             settings_nav: Default::default(),
@@ -484,6 +488,7 @@ impl Workspace {
         self.apply_update_inner(update, cx);
         // A thread opened from a search lands on its message once the transcript has loaded.
         self.jump_to_find_target();
+        self.refresh_thread_find(cx);
     }
 
     /// Scrolls the transcript to the message a search hit opened, once it is in the list.
@@ -521,6 +526,10 @@ impl Workspace {
     }
 
     fn apply_update_inner(&mut self, update: Update, cx: &App) {
+        if let Update::PaletteFilesSearched { request_id, result } = update {
+            self.apply_palette_files(request_id, result);
+            return;
+        }
         if let Update::Import(event) = update {
             self.apply_import_event(event, cx);
             return;
@@ -724,6 +733,7 @@ impl Workspace {
     /// Call after anything that may have changed the selection.
     fn selection_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_backend_selection();
+        self.refresh_file_palette(cx);
         self.flush_visits(window, true);
         // Opening a thread answers its toasts.
         if let Some(thread) = self.state.selected().cloned() {
@@ -858,6 +868,22 @@ impl Workspace {
     ) {
         self.state.select_previous();
         self.selection_changed(window, cx);
+    }
+
+    fn has_dialog_open(&self) -> bool {
+        self.settings_open
+            || self.scheduled.is_some()
+            || self.branch_picker.is_some()
+            || self.add_environment.is_some()
+            || self.import_wizard.is_some()
+            || self.add_project.is_some()
+            || self.rename.is_some()
+            || self.project_settings.is_some()
+            || self.custom_snooze.is_some()
+            || self.git_commit.is_some()
+            || self.git_confirm.is_some()
+            || self.confirm.is_some()
+            || self.state.pending_revert().is_some()
     }
 
     fn close_overlay(&mut self, _: &CloseOverlay, window: &mut Window, cx: &mut Context<Self>) {
@@ -997,6 +1023,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::select_next))
             .on_action(cx.listener(Self::select_previous))
             .on_action(cx.listener(Self::toggle_palette))
+            .on_action(cx.listener(Self::open_file_palette))
             .on_action(cx.listener(Self::palette_next))
             .on_action(cx.listener(Self::palette_previous))
             .on_action(cx.listener(Self::open_settings_action))

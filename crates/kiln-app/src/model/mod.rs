@@ -303,6 +303,11 @@ pub enum Update {
         query: String,
         result: Result<Vec<FileEntry>, String>,
     },
+    /// The answer to a filename palette search.
+    PaletteFilesSearched {
+        request_id: u64,
+        result: Result<Vec<FileEntry>, String>,
+    },
     /// How reading a thread of a linked environment is going (the backend's answer to a
     /// [`Command::OpenLinkedThread`], again at every change).
     LinkedRead {
@@ -353,6 +358,12 @@ pub enum Command {
         target: ComposerTarget,
         environment_id: EnvironmentId,
         cwd: String,
+        query: String,
+    },
+    /// Search the current checkout for the filename palette.
+    SearchPaletteFiles {
+        request_id: u64,
+        root: WorkspaceRoot,
         query: String,
     },
     /// Rewrite a queued message (`queued-run.edit`; its attachments are kept).
@@ -1276,7 +1287,7 @@ impl AppState {
                 result,
             ),
             // The wizard (in the view) takes these; nothing here changes.
-            Update::Import(_) => {}
+            Update::Import(_) | Update::PaletteFilesSearched { .. } => {}
             Update::AddEnvironmentFinished { error } => {
                 out.add_environment = Some(error.map_or(Ok(()), Err));
             }

@@ -35,6 +35,10 @@ pub enum PaletteTarget {
     AddProjectIn(EnvironmentId),
     /// Open a thread at the message a search found.
     Message(Box<super::search::MessageRow>),
+    File {
+        path: String,
+        request_id: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +48,7 @@ pub enum PaletteGroup {
     Project,
     /// Threads whose messages match.
     Message,
+    File,
 }
 
 impl PaletteGroup {
@@ -53,6 +58,7 @@ impl PaletteGroup {
             Self::Thread => "Threads",
             Self::Project => "Projects",
             Self::Message => "In messages",
+            Self::File => "Files",
         }
     }
 }

@@ -1690,13 +1690,12 @@ impl ClientBackend {
         });
     }
 
-    /// Searches a workspace for the files and folders `@` offers (`projects.searchEntries`).
+    /// Searches a workspace for matching paths (`projects.searchEntries`).
     fn search_entries(
         &self,
-        target: crate::model::ComposerTarget,
         environment_id: EnvironmentId,
-        cwd: String,
-        query: String,
+        input: serde_json::Value,
+        reply: impl FnOnce(Result<Vec<crate::model::FileEntry>, String>) -> Update + Send + 'static,
     ) {
         let shared = self.shared.clone();
         let client = self.shared.registry.get(environment_id.as_str());
@@ -1704,19 +1703,12 @@ impl ClientBackend {
             let result = match client {
                 None => Err("The environment is not available.".to_owned()),
                 Some(client) => client
-                    .call(
-                        "projects.searchEntries",
-                        map::search_entries_input(&cwd, &query),
-                    )
+                    .call("projects.searchEntries", input)
                     .await
                     .map(|value| map::file_entries(&value))
                     .map_err(|error| map::file_error(&error)),
             };
-            shared.broadcast(Update::EntriesSearched {
-                target,
-                query,
-                result,
-            });
+            shared.broadcast(reply(result));
         });
     }
 
@@ -2172,6 +2164,7 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::ReadFile { .. }
         | Command::ReadImage { .. }
         | Command::SearchEntries { .. }
+        | Command::SearchPaletteFiles { .. }
         | Command::SearchThreads { .. }
         | Command::RenameProject { .. }
         | Command::SetProjectArchived { .. }
@@ -2475,7 +2468,26 @@ impl Backend for ClientBackend {
                 environment_id,
                 cwd,
                 query,
-            } => self.search_entries(target, environment_id, cwd, query),
+            } => self.search_entries(
+                environment_id,
+                map::search_entries_input(&cwd, &query),
+                move |result| Update::EntriesSearched {
+                    target,
+                    query,
+                    result,
+                },
+            ),
+            Command::SearchPaletteFiles {
+                request_id,
+                root,
+                query,
+            } => {
+                let mut input = map::search_entries_input(&root.cwd, &query);
+                input["kind"] = serde_json::json!("file");
+                self.search_entries(root.environment_id, input, move |result| {
+                    Update::PaletteFilesSearched { request_id, result }
+                });
+            }
             Command::SearchThreads {
                 query,
                 environment_ids,

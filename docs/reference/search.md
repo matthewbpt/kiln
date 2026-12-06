@@ -66,6 +66,14 @@ tokens only, short tokens at word starts, exact queries only where the words sit
 - Opening a row selects the thread, sends the visit with the query (the pick), scrolls the transcript to the message, tints
   it and lights up the words in user messages; a pill `Found “…” ✕` clears it. Assistant messages are rendered markdown,
   which the gpui text view cannot partially highlight, so they get the tint only.
+- Desktop find (⌘F / Ctrl+F) searches the active tab. In a thread it searches its loaded messages
+  and proposed plans, shows a match count, and scrolls to the selected result. Earlier messages
+  become searchable as they are loaded. It reports one result per matching message or plan and
+  searches the Markdown source, so phrases split by inline formatting may not match. In a text
+  file it opens the editor’s find bar. From a
+  Markdown preview it switches to Source to search the file.
+- Open File by Name (⌘P / Ctrl+P) searches the current thread’s checkout on its own environment
+  via `projects.searchEntries` with `kind: "file"`. Selecting a result opens it in a file tab.
 - Code: `kiln-search` (pure port), `kiln-protocol::orchestration::search`, `kiln-store::search`,
   `kiln-server::thread_search`, `kiln-domain` `thread.visit`, `kiln-app::model::search` (state, ranking, find target),
   `ui/palette.rs`, `ui/thread_view.rs`, `ui/mod.rs::jump_to_find_target`. Screenshots: `img/search-palette.png`,
@@ -73,7 +81,7 @@ tokens only, short tokens at word starts, exact queries only where the words sit
 
 ## 5. Deferred
 
-`searchThread(Stream)` and an in-thread find bar; title ranking in the palette still uses our own fuzzy matcher (the T3
+Server-side in-thread find via `searchThread(Stream)`; title ranking in the palette still uses our own fuzzy matcher (the T3
 title scorer is ported in `kiln-search::rank_threads`, with typos, picks and PR/branch/project fields, but not wired into
 the palette's thread rows, and without its "why it matched" hints); `projectIds` scope and `shellOlderSettled` older-settled
 rows; assistant citation text (`search_text`); webhook-token redaction in snippets; a shown-order latch so late answers

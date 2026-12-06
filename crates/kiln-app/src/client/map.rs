@@ -2137,6 +2137,7 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
         | Command::ReadFile { .. }
         | Command::ReadImage { .. }
         | Command::SearchEntries { .. }
+        | Command::SearchPaletteFiles { .. }
         | Command::SearchThreads { .. }
         | Command::RenameProject { .. }
         | Command::SetProjectArchived { .. }

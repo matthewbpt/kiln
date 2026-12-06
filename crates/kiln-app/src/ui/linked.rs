@@ -131,6 +131,7 @@ impl Workspace {
             .h_full()
             .bg(tokens.background)
             .child(header)
+            .children(self.render_thread_find(&id, &tokens, cx))
             .child(body)
             .when(!unread, |d| {
                 d.children(failure.as_ref().map(|failure| {

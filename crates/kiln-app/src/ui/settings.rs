@@ -5,8 +5,10 @@
 use std::path::PathBuf;
 
 use gpui_kit::assets::IconName as Glyph;
+use gpui_kit::base::TestTextExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, Icon, IconName, Sizable as _};
@@ -326,6 +328,54 @@ impl Workspace {
         cx.notify();
     }
 
+    fn settings_keyboard_shortcuts(&self, cx: &Context<Self>) -> AnyElement {
+        let tokens = *cx.tokens();
+        let bindings = super::keymap::bindings(super::keymap::Platform::current());
+        let mut content = div()
+            .id("settings-keyboard-shortcuts")
+            .test_support()
+            .flex()
+            .flex_col()
+            .gap_4();
+        for (heading, terminal) in [("Kiln", false), ("With Terminal Focus", true)] {
+            let mut rows = div().flex().flex_col();
+            let mut seen = std::collections::HashSet::new();
+            for binding in &bindings {
+                let Some(label) = binding.label else { continue };
+                if (binding.context.as_deref() == Some("Terminal")) != terminal
+                    || !seen.insert((label, binding.keystrokes.as_str()))
+                {
+                    continue;
+                }
+                let keystroke =
+                    Keystroke::parse_with_os(&binding.keystrokes, cx.platform_info().os)
+                        .expect("registered shortcut");
+                rows = rows.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(tokens.border)
+                        .child(div().text_sm().test_text(label).child(label))
+                        .child(Kbd::new(keystroke)),
+                );
+            }
+            if !seen.is_empty() {
+                content = content.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(div().font_weight(FontWeight::MEDIUM).child(heading))
+                        .child(rows),
+                );
+            }
+        }
+        content.into_any_element()
+    }
+
     pub(super) fn render_settings(
         &mut self,
         window: &mut Window,
@@ -337,6 +387,7 @@ impl Workspace {
             SettingsSection::General => self.settings_general(cx),
             SettingsSection::Appearance => self.settings_appearance(cx),
             SettingsSection::Chat => self.render_follow_up_setting(cx).into_any_element(),
+            SettingsSection::KeyboardShortcuts => self.settings_keyboard_shortcuts(cx),
             SettingsSection::Providers => self.settings_providers(window, cx),
             SettingsSection::Threads => self.settings_threads(cx),
             SettingsSection::ScheduledTasks => self.render_scheduled_section(cx).into_any_element(),
@@ -441,7 +492,7 @@ impl Workspace {
                     .flex_1()
                     .text_sm()
                     .font_weight(FontWeight::MEDIUM)
-                    .child(selected.label()),
+                    .child(div().test_text(selected.label()).child(selected.label())),
             )
             .child(
                 div()
@@ -1124,6 +1175,7 @@ fn section_icon(section: SettingsSection) -> Glyph {
         SettingsSection::General => Glyph::Settings2,
         SettingsSection::Appearance => Glyph::Palette,
         SettingsSection::Chat => Glyph::MessageSquareText,
+        SettingsSection::KeyboardShortcuts => Glyph::Command,
         SettingsSection::Providers => Glyph::Bot,
         SettingsSection::Threads => Glyph::MessagesSquare,
         SettingsSection::ScheduledTasks => Glyph::CalendarClock,

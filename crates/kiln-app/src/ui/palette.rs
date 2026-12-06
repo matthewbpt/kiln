@@ -1,6 +1,8 @@
 //! Command palette: fuzzy search over actions, threads and projects.
 
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Icon, IconName, Sizable as _};
@@ -11,12 +13,15 @@ use super::backdrop::backdrop;
 use super::{
     NewThread, PaletteNext, PalettePrevious, ToggleDiff, ToggleFiles, ToggleTerminal, Workspace,
 };
-use crate::model::DraftTarget;
 use crate::model::palette::{
     PaletteAction, PaletteGroup, PaletteItem, PaletteTarget, Ranked, search,
 };
+use crate::model::{Command, DraftTarget, EntryKind, FileEntry, WorkspaceRoot};
 use crate::theme::ActiveTokens as _;
 
+static NEXT_FILE_SEARCH: AtomicU64 = AtomicU64::new(1);
+
+const FILE_SEARCH_DELAY: Duration = Duration::from_millis(90);
 const VISIBLE_ROWS: f32 = 9.;
 const ROW_HEIGHT: f32 = 34.;
 
@@ -27,6 +32,7 @@ pub(super) enum PaletteMode {
     Commands,
     /// The project chooser behind "New thread".
     NewThread,
+    Files,
 }
 
 pub(super) struct PaletteState {
@@ -35,6 +41,14 @@ pub(super) struct PaletteState {
     selected: usize,
     scroll: ScrollHandle,
     _subscription: Subscription,
+    files: Option<FileSearch>,
+}
+
+struct FileSearch {
+    root: WorkspaceRoot,
+    request_id: u64,
+    result: Option<Result<Vec<FileEntry>, String>>,
+    _debounce: Option<Task<()>>,
 }
 
 /// `⌘N` on macOS, `Ctrl+N` elsewhere; a key written `⌥N` adds Option/Alt (`⌥⌘N`, `Ctrl+Alt+N`) and `⇧N` Shift
@@ -128,10 +142,32 @@ impl Workspace {
         self.open_palette_in(PaletteMode::NewThread, window, cx);
     }
 
+    pub(super) fn open_file_palette(
+        &mut self,
+        _: &super::OpenFilePalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_dialog_open() || self.state.is_drafting() {
+            return;
+        }
+        if let Some(palette) = self
+            .palette
+            .as_ref()
+            .filter(|p| p.mode == PaletteMode::Files)
+        {
+            palette.input.read(cx).focus_handle(cx).focus(window, cx);
+            self.refresh_file_palette(cx);
+        } else if self.state.selected_file_root().is_some() {
+            self.open_palette_in(PaletteMode::Files, window, cx);
+        }
+    }
+
     fn open_palette_in(&mut self, mode: PaletteMode, window: &mut Window, cx: &mut Context<Self>) {
         let placeholder = match mode {
             PaletteMode::Commands => "Search threads, projects and commands…",
             PaletteMode::NewThread => "Search projects…",
+            PaletteMode::Files => "Search files…",
         };
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         let subscription = cx.subscribe_in(
@@ -143,6 +179,7 @@ impl Workspace {
                         palette.selected = 0;
                     }
                     this.search_messages_for_palette(cx);
+                    this.search_palette_files(false, cx);
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => this.run_selected_palette_item(window, cx),
@@ -156,7 +193,9 @@ impl Workspace {
             selected: 0,
             scroll: ScrollHandle::new(),
             _subscription: subscription,
+            files: None,
         });
+        self.search_palette_files(true, cx);
         cx.notify();
     }
 
@@ -223,6 +262,68 @@ impl Workspace {
         self.execute(command);
     }
 
+    pub(super) fn refresh_file_palette(&mut self, cx: &mut Context<Self>) {
+        if let Some(palette) = self
+            .palette
+            .as_ref()
+            .filter(|p| p.mode == PaletteMode::Files)
+            && palette.files.as_ref().map(|search| &search.root)
+                != self.state.selected_file_root().as_ref()
+        {
+            self.search_palette_files(true, cx);
+        }
+    }
+
+    fn search_palette_files(&mut self, immediate: bool, cx: &mut Context<Self>) {
+        let Some(palette) = self
+            .palette
+            .as_mut()
+            .filter(|p| p.mode == PaletteMode::Files)
+        else {
+            return;
+        };
+        let Some(root) = self.state.selected_file_root() else {
+            palette.files = None;
+            return;
+        };
+        palette.selected = 0;
+        let query = palette.input.read(cx).value().trim().to_owned();
+        let request_id = NEXT_FILE_SEARCH.fetch_add(1, Ordering::Relaxed);
+        let command = Command::SearchPaletteFiles {
+            request_id,
+            root: root.clone(),
+            query,
+        };
+        let debounce = if immediate {
+            self.backend.execute(command);
+            None
+        } else {
+            Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(FILE_SEARCH_DELAY).await;
+                this.update(cx, |this, _| this.backend.execute(command))
+                    .ok();
+            }))
+        };
+        palette.files = Some(FileSearch {
+            root,
+            request_id,
+            result: None,
+            _debounce: debounce,
+        });
+    }
+
+    pub(super) fn apply_palette_files(
+        &mut self,
+        request_id: u64,
+        result: Result<Vec<FileEntry>, String>,
+    ) {
+        if let Some(search) = self.palette.as_mut().and_then(|p| p.files.as_mut())
+            && search.request_id == request_id
+        {
+            search.result = Some(result);
+        }
+    }
+
     /// The items and their ranking for the palette's current query.
     fn palette_results(&self, cx: &App) -> (Vec<PaletteItem>, Vec<Ranked>) {
         let query = self
@@ -231,6 +332,45 @@ impl Workspace {
             .map(|p| p.input.read(cx).value().to_string())
             .unwrap_or_default();
         let items = match self.palette.as_ref().map(|p| p.mode) {
+            Some(PaletteMode::Files) => {
+                let root = self.state.selected_file_root();
+                let items: Vec<_> = self
+                    .palette
+                    .as_ref()
+                    .and_then(|p| p.files.as_ref())
+                    .filter(|files| Some(&files.root) == root.as_ref())
+                    .and_then(|files| {
+                        Some((files.request_id, files.result.as_ref()?.as_ref().ok()?))
+                    })
+                    .into_iter()
+                    .flat_map(|(request_id, entries)| {
+                        entries.iter().map(move |entry| (request_id, entry))
+                    })
+                    .filter(|(_, entry)| entry.kind == EntryKind::File)
+                    .map(|(request_id, entry)| {
+                        let (parent, name) =
+                            entry.path.rsplit_once('/').unwrap_or(("", &entry.path));
+                        PaletteItem {
+                            group: PaletteGroup::File,
+                            title: name.to_owned(),
+                            subtitle: parent.to_owned(),
+                            hint: String::new(),
+                            target: PaletteTarget::File {
+                                path: entry.path.clone(),
+                                request_id,
+                            },
+                        }
+                    })
+                    .collect();
+                let ranked = (0..items.len())
+                    .map(|index| Ranked {
+                        index,
+                        score: 0,
+                        title_matches: Vec::new(),
+                    })
+                    .collect();
+                return (items, ranked);
+            }
             Some(PaletteMode::NewThread) => self.state.new_thread_palette_items(&shortcut_label),
             _ => self.state.palette_items(&shortcut_label),
         };
@@ -355,8 +495,21 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let PaletteTarget::File { request_id, .. } = &target
+            && !self
+                .palette
+                .as_ref()
+                .and_then(|p| p.files.as_ref())
+                .is_some_and(|files| {
+                    files.request_id == *request_id
+                        && self.state.selected_file_root().as_ref() == Some(&files.root)
+                })
+        {
+            return;
+        }
         self.close_palette(window, cx);
         match target {
+            PaletteTarget::File { path, .. } => self.open_file(&path, cx),
             PaletteTarget::Thread(id) => self.select_thread(&id, window, cx),
             PaletteTarget::Message(row) => {
                 self.state.open_message_hit(&row);
@@ -414,6 +567,11 @@ impl Workspace {
         let palette = self.palette.as_ref().expect("palette is open");
         let selected = palette.selected;
         let mode = palette.mode;
+        let empty_message = match palette.files.as_ref().map(|files| &files.result) {
+            Some(None) => "Searching…",
+            Some(Some(Err(error))) => error,
+            _ => "No matches",
+        };
 
         let rows =
             ranked.iter().enumerate().map(|(ix, hit)| {
@@ -435,7 +593,7 @@ impl Workspace {
                     .collect::<Vec<_>>();
                 let icon = match item.group {
                     PaletteGroup::Action => IconName::Asterisk,
-                    PaletteGroup::Thread => IconName::FileText,
+                    PaletteGroup::Thread | PaletteGroup::File => IconName::FileText,
                     PaletteGroup::Project => IconName::Folder,
                     PaletteGroup::Message => IconName::Search,
                 };
@@ -537,7 +695,7 @@ impl Workspace {
                                 .p_4()
                                 .text_sm()
                                 .text_color(tokens.muted_foreground)
-                                .child("No matches"),
+                                .child(empty_message.to_owned()),
                         )
                     }),
             );

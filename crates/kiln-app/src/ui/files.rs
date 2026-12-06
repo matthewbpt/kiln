@@ -154,17 +154,40 @@ impl Workspace {
         }
     }
 
-    /// ⌘F: finds in the file on view (the editor's own search takes it once the editor has focus).
     pub(super) fn find_in_file(
         &mut self,
         _: &FindInFile,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.state.is_drafting() || self.has_dialog_open() || self.palette.is_some() {
+            return;
+        }
+        let Some(file) = self.state.active_file().cloned() else {
+            self.open_thread_find(window, cx);
+            return;
+        };
+        if !matches!(
+            self.state
+                .files()
+                .doc(&file)
+                .and_then(|doc| doc.body.as_ref()),
+            Some(FileBody::Text { .. })
+        ) {
+            return;
+        }
+        if model::is_markdown(&file.path)
+            && self
+                .state
+                .selected()
+                .is_some_and(|thread| self.state.files().mode(thread, &file) == ViewMode::Preview)
+        {
+            self.set_file_mode(ViewMode::Source, cx);
+            self.sync_file_viewer(window, cx);
+        }
         let Some(editor) = self
-            .state
-            .active_file()
-            .and_then(|f| self.file_viewers.get(f))
+            .file_viewers
+            .get(&file)
             .and_then(|v| v.editor().cloned())
         else {
             return;

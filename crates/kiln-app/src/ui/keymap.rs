@@ -16,10 +16,10 @@ use gpui_kit::*;
 use super::{
     CloseFileTab, CloseOverlay, ComposerMenuAccept, ComposerMenuDismiss, ComposerMenuNext,
     ComposerMenuPrevious, FindInFile, NewTerminal, NewThread, NewThreadInCurrentProject,
-    NewThreadWithoutProject, NextFileTab, OpenSettings, PaletteNext, PalettePrevious,
-    PreviousFileTab, Quit, SelectNextThread, SelectPreviousThread, SettingsSectionFirst,
-    SettingsSectionLast, SettingsSectionNext, SettingsSectionPrevious, ToggleCommandPalette,
-    ToggleDiff, ToggleFiles, ToggleTerminal,
+    NewThreadWithoutProject, NextFileTab, OpenFilePalette, OpenSettings, PaletteNext,
+    PalettePrevious, PreviousFileTab, Quit, SelectNextThread, SelectPreviousThread,
+    SettingsSectionFirst, SettingsSectionLast, SettingsSectionNext, SettingsSectionPrevious,
+    ToggleCommandPalette, ToggleDiff, ToggleFiles, ToggleTerminal,
 };
 
 /// The key context of the terminal pane (see `terminal_pane.rs`).
@@ -54,6 +54,7 @@ pub(super) struct Binding {
     pub(super) keystrokes: String,
     pub(super) action: Box<dyn Action>,
     pub(super) context: Option<String>,
+    pub(super) label: Option<&'static str>,
 }
 
 impl Binding {
@@ -73,6 +74,7 @@ struct Spec {
     keys: &'static str,
     action: Box<dyn Action>,
     context: Option<&'static str>,
+    label: Option<&'static str>,
 }
 
 fn spec(keys: &'static str, action: impl Action, context: Option<&'static str>) -> Spec {
@@ -80,6 +82,14 @@ fn spec(keys: &'static str, action: impl Action, context: Option<&'static str>) 
         keys,
         action: Box::new(action),
         context,
+        label: None,
+    }
+}
+
+impl Spec {
+    fn named(mut self, label: &'static str) -> Self {
+        self.label = Some(label);
+        self
     }
 }
 
@@ -88,48 +98,63 @@ fn table() -> Vec<Spec> {
     vec![
         // New thread: choose a project first. Shift-N goes straight to the current project, and
         // alt-N starts one without a project (T3's `chat.new`, `chat.newLocal`, …).
-        spec("secondary-n", NewThread, None),
-        spec("secondary-shift-o", NewThread, None),
-        spec("secondary-shift-n", NewThreadInCurrentProject, None),
-        spec("secondary-alt-n", NewThreadWithoutProject, None),
-        spec("secondary-k", ToggleCommandPalette, None),
-        spec("secondary-j", ToggleTerminal, None),
-        spec("secondary-d", ToggleDiff, None),
-        spec("secondary-shift-e", ToggleFiles, None),
-        spec("secondary-shift-j", NewTerminal, None),
+        spec("secondary-n", NewThread, None).named("New Thread"),
+        spec("secondary-shift-o", NewThread, None).named("New Thread"),
+        spec("secondary-shift-n", NewThreadInCurrentProject, None)
+            .named("New Thread in Current Project"),
+        spec("secondary-alt-n", NewThreadWithoutProject, None).named("New Thread Without Project"),
+        spec("secondary-k", ToggleCommandPalette, None).named("Toggle Command Palette"),
+        spec("secondary-j", ToggleTerminal, None).named("Toggle Terminal"),
+        spec("secondary-d", ToggleDiff, None).named("Toggle Diff"),
+        spec("secondary-shift-e", ToggleFiles, None).named("Toggle Files"),
+        spec("secondary-shift-j", NewTerminal, None).named("New Terminal"),
+        spec("secondary-p", OpenFilePalette, Some("Workspace")).named("Open File by Name"),
         // File tabs. The editor's own find takes ⌘F once it has focus.
-        spec("secondary-w", CloseFileTab, Some("Workspace")),
-        spec("secondary-shift-]", NextFileTab, Some("Workspace")),
-        spec("secondary-shift-[", PreviousFileTab, Some("Workspace")),
-        spec("secondary-f", FindInFile, Some("Workspace && !Input")),
-        spec("secondary-q", Quit, None),
-        spec("secondary-,", OpenSettings, None),
+        spec("secondary-w", CloseFileTab, Some("Workspace")).named("Close File Tab"),
+        spec("secondary-shift-]", NextFileTab, Some("Workspace")).named("Next File Tab"),
+        spec("secondary-shift-[", PreviousFileTab, Some("Workspace")).named("Previous File Tab"),
+        spec(
+            "secondary-f",
+            FindInFile,
+            Some("Workspace && !Settings && !Palette"),
+        )
+        .named("Find in File or Thread"),
+        spec("secondary-q", Quit, None).named("Quit"),
+        spec("secondary-,", OpenSettings, None).named("Open Settings"),
         // The palette's search field would otherwise keep the arrow keys for itself.
-        spec("down", PaletteNext, Some("Palette > Input")),
-        spec("up", PalettePrevious, Some("Palette > Input")),
+        spec("down", PaletteNext, Some("Palette > Input")).named("Next Palette Result"),
+        spec("up", PalettePrevious, Some("Palette > Input")).named("Previous Palette Result"),
         // The composer's suggestion popup, while it is open (the card carries its key context).
-        spec("down", ComposerMenuNext, Some("ComposerMenu > Input")),
-        spec("up", ComposerMenuPrevious, Some("ComposerMenu > Input")),
-        spec("tab", ComposerMenuAccept, Some("ComposerMenu > Input")),
-        spec("escape", ComposerMenuDismiss, Some("ComposerMenu > Input")),
-        spec("escape", CloseOverlay, Some("Palette > Input")),
-        spec("escape", CloseOverlay, Some("Settings > Input")),
+        spec("down", ComposerMenuNext, Some("ComposerMenu > Input"))
+            .named("Next Composer Suggestion"),
+        spec("up", ComposerMenuPrevious, Some("ComposerMenu > Input"))
+            .named("Previous Composer Suggestion"),
+        spec("tab", ComposerMenuAccept, Some("ComposerMenu > Input"))
+            .named("Accept Composer Suggestion"),
+        spec("escape", ComposerMenuDismiss, Some("ComposerMenu > Input"))
+            .named("Dismiss Composer Suggestions"),
+        spec("escape", CloseOverlay, Some("Palette > Input")).named("Close Overlay"),
+        spec("escape", CloseOverlay, Some("Settings > Input")).named("Close Overlay"),
         // Settings' nav: the arrow keys step through its sections (a text field keeps them).
-        spec("down", SettingsSectionNext, Some("Settings && !Input")),
-        spec("up", SettingsSectionPrevious, Some("Settings && !Input")),
-        spec("home", SettingsSectionFirst, Some("Settings && !Input")),
-        spec("end", SettingsSectionLast, Some("Settings && !Input")),
-        spec("escape", CloseOverlay, Some("RenameDialog > Input")),
-        spec("escape", CloseOverlay, Some("InlineRename > Input")),
-        spec("escape", CloseOverlay, Some("CustomSnooze > Input")),
-        spec("escape", CloseOverlay, Some("ProjectSettings > Input")),
+        spec("down", SettingsSectionNext, Some("Settings && !Input"))
+            .named("Next Settings Section"),
+        spec("up", SettingsSectionPrevious, Some("Settings && !Input"))
+            .named("Previous Settings Section"),
+        spec("home", SettingsSectionFirst, Some("Settings && !Input"))
+            .named("First Settings Section"),
+        spec("end", SettingsSectionLast, Some("Settings && !Input")).named("Last Settings Section"),
+        spec("escape", CloseOverlay, Some("RenameDialog > Input")).named("Close Overlay"),
+        spec("escape", CloseOverlay, Some("InlineRename > Input")).named("Close Overlay"),
+        spec("escape", CloseOverlay, Some("CustomSnooze > Input")).named("Close Overlay"),
+        spec("escape", CloseOverlay, Some("ProjectSettings > Input")).named("Close Overlay"),
         // Arrow keys navigate threads unless a text field has focus (the
         // field's own bindings win there); cmd/ctrl-alt works everywhere.
-        spec("down", SelectNextThread, Some("Workspace && !Terminal")),
-        spec("up", SelectPreviousThread, Some("Workspace && !Terminal")),
-        spec("secondary-alt-down", SelectNextThread, None),
-        spec("secondary-alt-up", SelectPreviousThread, None),
-        spec("escape", CloseOverlay, Some("Workspace && !Terminal")),
+        spec("down", SelectNextThread, Some("Workspace && !Terminal")).named("Select Next Thread"),
+        spec("up", SelectPreviousThread, Some("Workspace && !Terminal"))
+            .named("Select Previous Thread"),
+        spec("secondary-alt-down", SelectNextThread, None).named("Select Next Thread"),
+        spec("secondary-alt-up", SelectPreviousThread, None).named("Select Previous Thread"),
+        spec("escape", CloseOverlay, Some("Workspace && !Terminal")).named("Close Overlay"),
         // Tab and ⇧Tab are shell keys (completion, back-tab). The window root binds them to
         // focus navigation (`gpui_base`'s `Root`, `tab` → `Tab`), and a matching binding is
         // dispatched before the pane's `on_key_down` ever sees the key, so unbind them under the
@@ -163,6 +188,7 @@ pub(super) fn bindings(platform: Platform) -> Vec<Binding> {
             keystrokes: resolve(s.keys),
             action: s.action.boxed_clone(),
             context: s.context.map(str::to_string),
+            label: s.label,
         })
         .collect();
     if platform == Platform::Linux {
@@ -179,11 +205,13 @@ pub(super) fn bindings(platform: Platform) -> Vec<Binding> {
             out.push(Binding {
                 keystrokes: format!("ctrl-{letter}"),
                 action: Box::new(NoAction),
+                label: None,
                 context: Some(TERMINAL.into()),
             });
             out.push(Binding {
                 keystrokes: format!("ctrl-shift-{letter}"),
                 action: s.action.boxed_clone(),
+                label: s.label,
                 context: Some(TERMINAL.into()),
             });
         }
@@ -201,6 +229,7 @@ pub(super) fn bindings(platform: Platform) -> Vec<Binding> {
             out.push(Binding {
                 keystrokes: format!("ctrl-alt-shift-{letter}"),
                 action: s.action.boxed_clone(),
+                label: s.label,
                 context: Some(TERMINAL.into()),
             });
         }
@@ -277,7 +306,7 @@ mod tests {
         letters.sort();
         assert_eq!(
             letters,
-            ["d", "f", "j", "k", "n", "q", "w"],
+            ["d", "f", "j", "k", "n", "p", "q", "w"],
             "the plain ctrl-letter chords the app binds"
         );
     }

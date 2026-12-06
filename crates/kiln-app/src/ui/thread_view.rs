@@ -220,6 +220,7 @@ impl Workspace {
         main.child(header)
             .children(git_strip)
             .children(tabs)
+            .children(self.render_thread_find(&thread.id, &tokens, cx))
             .child(
                 div()
                     .id("transcript")
@@ -364,10 +365,11 @@ impl Workspace {
             return div().into_any_element();
         };
         let body = self.render_item_body(&item, &tokens, cx);
-        let found_here = self
-            .state
-            .find_target()
-            .is_some_and(|target| target.message_id.as_deref() == Some(item.id.as_str()));
+        let found_here = self.is_thread_find_hit(&thread, &item.id)
+            || self
+                .state
+                .find_target()
+                .is_some_and(|target| target.message_id.as_deref() == Some(item.id.as_str()));
         let body = if found_here {
             // The message a search opened: a soft band, so it stands out where the list landed.
             div()

@@ -136,6 +136,47 @@ fn clicking_a_thread_selects_it(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn contextual_find_searches_the_thread_from_the_composer(cx: &mut TestAppContext) {
+    let (window, workspace, commands) = open(cx);
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.click("thread-t-sidebar", cx);
+        workspace
+            .read(cx)
+            .composer_focus_handle(cx)
+            .focus(window, cx);
+        window.render_frame(cx);
+        window.press("secondary-f", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("thread-find").is_some());
+        window.input("view-model", cx);
+    });
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(
+            gpui_kit::base::test_support::texts(window)
+                .iter()
+                .any(|entry| entry.text() == "1 / 2")
+        );
+        window.press("enter", cx);
+    });
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(
+            gpui_kit::base::test_support::texts(window)
+                .iter()
+                .any(|entry| entry.text() == "2 / 2")
+        );
+        window.press("escape", cx);
+    });
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("thread-find").is_none());
+    });
+    assert!(commands.borrow().is_empty());
+}
+
+#[gpui_kit::test]
 fn typing_and_enter_in_the_composer_sends(cx: &mut TestAppContext) {
     let (window, workspace, commands) = open(cx);
     // Input events reach subscribers when an update's effects flush, so each
@@ -2680,6 +2721,108 @@ mod files {
     }
 
     #[gpui_kit::test]
+    fn cmd_p_opens_a_nested_file_from_the_current_checkout(cx: &mut TestAppContext) {
+        let (window, workspace, commands, _, pushed) = open_with_hooks(cx);
+        let checkout = cx
+            .update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                window.press("secondary-,", cx);
+                window.render_frame(cx);
+                assert!(workspace.read(cx).settings_open());
+                window.press("secondary-p", cx);
+                assert!(!workspace.read(cx).palette_open());
+                window.press("escape", cx);
+                window.render_frame(cx);
+                window.press("secondary-p", cx);
+                window.render_frame(cx);
+                window.input("wid", cx);
+                window.press("secondary-p", cx);
+                window.input("get", cx);
+                root(&workspace, cx)
+            })
+            .unwrap();
+        assert!(checkout.cwd.ends_with("kiln/ui1"));
+        let stale_request = commands
+            .borrow()
+            .iter()
+            .find_map(|command| match command {
+                Command::SearchPaletteFiles {
+                    request_id, query, ..
+                } if query.is_empty() => Some(*request_id),
+                _ => None,
+            })
+            .expect("initial file listing");
+        let typed_search_count = || {
+            commands.borrow().iter().filter(|command| {
+            matches!(command, Command::SearchPaletteFiles { query, .. } if !query.is_empty())
+        }).count()
+        };
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(89));
+        cx.run_until_parked();
+        assert_eq!(typed_search_count(), 0);
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(1));
+        cx.run_until_parked();
+        assert_eq!(typed_search_count(), 1);
+        let request_id = commands
+            .borrow()
+            .iter()
+            .find_map(|command| match command {
+                Command::SearchPaletteFiles {
+                    request_id,
+                    root,
+                    query,
+                } if root == &checkout && query == "widget" => Some(*request_id),
+                _ => None,
+            })
+            .expect("search in the current checkout");
+        pushed
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .try_send(Update::PaletteFilesSearched {
+                request_id,
+                result: Ok(vec![
+                    entry("lib/widget", EntryKind::Directory),
+                    entry("lib/widget.rs", EntryKind::File),
+                ]),
+            })
+            .unwrap();
+        pushed
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .try_send(Update::PaletteFilesSearched {
+                request_id: stale_request,
+                result: Ok(vec![entry("stale.rs", EntryKind::File)]),
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(workspace.read(cx).palette_titles(cx), ["widget.rs"]);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        step_in(cx, window, &|_, cx| {
+            let workspace = workspace.read(cx);
+            assert!(!workspace.palette_open());
+            assert_eq!(
+                workspace.state().active_file().unwrap().path,
+                "lib/widget.rs"
+            );
+        });
+        assert!(commands.borrow().iter().any(|command| matches!(command,
+            Command::ReadFile { environment_id, cwd, path }
+                if environment_id == &checkout.environment_id && cwd == &checkout.cwd
+                    && path == "lib/widget.rs"
+        )));
+    }
+
+    #[gpui_kit::test]
     fn the_files_panel_lists_lazily_and_a_click_opens_a_tab(cx: &mut TestAppContext) {
         let (window, workspace, commands, _, pushed) = open_with_hooks(cx);
         let tx = pushed.borrow().clone().unwrap();
@@ -2786,6 +2929,40 @@ mod files {
             assert!(window.try_find("markdown-preview").is_some());
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn contextual_find_searches_a_markdown_file_from_its_preview(cx: &mut TestAppContext) {
+        let (window, workspace, _, _, pushed) = open_with_hooks(cx);
+        let checkout = cx
+            .update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                workspace.update(cx, |ws, cx| ws.open_file("README.md", cx));
+                root(&workspace, cx)
+            })
+            .unwrap();
+        pushed
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .try_send(read(&checkout, "README.md", "# Title\n\nSome text.\n"))
+            .unwrap();
+        cx.run_until_parked();
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("markdown-preview").is_some());
+            window.press("secondary-f", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("file-editor").is_some());
+            assert!(window.try_find("case-insensitive").is_some());
+            assert!(window.try_find("thread-find").is_none());
+            window.press("escape", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("case-insensitive").is_none());
+            window.press("secondary-f", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("case-insensitive").is_some());
+        });
     }
 
     #[gpui_kit::test]
@@ -5200,10 +5377,14 @@ fn settings_show_one_section_at_a_time_picked_from_the_nav(cx: &mut TestAppConte
         assert!(window.try_find("settings-follow-up").is_some(), "Chat");
         window.press("down", cx);
         window.render_frame(cx);
+        assert!(window.try_find("settings-keyboard-shortcuts").is_some());
+        window.press("down", cx);
+        window.render_frame(cx);
         assert!(window.try_find("settings-providers").is_some(), "Providers");
         window.press("down", cx);
         window.render_frame(cx);
         assert!(window.try_find("default-model").is_some(), "Threads");
+        window.press("up", cx);
         window.press("up", cx);
         window.press("up", cx);
         window.render_frame(cx);
@@ -5219,6 +5400,34 @@ fn settings_show_one_section_at_a_time_picked_from_the_nav(cx: &mut TestAppConte
         window.click("open-settings", cx);
         window.render_frame(cx);
         assert!(window.try_find("settings-follow-up").is_some());
+    });
+}
+
+#[gpui_kit::test]
+fn settings_show_platform_keyboard_shortcuts(cx: &mut TestAppContext) {
+    let (window, _, _) = open(cx);
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.click("open-settings", cx);
+        window.render_frame(cx);
+        window.click("settings-nav-keyboard-shortcuts", cx);
+        window.render_frame(cx);
+        let text = gpui_kit::base::test_support::texts(window);
+        for expected in if cfg!(target_os = "macos") {
+            ["Keyboard Shortcuts", "Open File by Name", "⌘P", "⌘F"]
+        } else {
+            [
+                "Keyboard Shortcuts",
+                "Open File by Name",
+                "Ctrl+P",
+                "Ctrl+F",
+            ]
+        } {
+            assert!(
+                text.iter().any(|entry| entry.text() == expected),
+                "{expected}"
+            );
+        }
     });
 }
 

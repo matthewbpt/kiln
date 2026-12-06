@@ -9,6 +9,7 @@ pub enum SettingsSection {
     General,
     Appearance,
     Chat,
+    KeyboardShortcuts,
     Providers,
     Threads,
     ScheduledTasks,
@@ -33,7 +34,7 @@ pub const NAV_GROUPS: [NavGroup; 4] = {
         NavGroup {
             heading: "Preferences",
             heading_hidden: true,
-            sections: &[General, Appearance, Chat],
+            sections: &[General, Appearance, Chat, KeyboardShortcuts],
         },
         NavGroup {
             heading: "Agents",
@@ -55,12 +56,13 @@ pub const NAV_GROUPS: [NavGroup; 4] = {
 
 impl SettingsSection {
     /// Every section in nav order.
-    pub const ALL: [SettingsSection; 10] = {
+    pub const ALL: [SettingsSection; 11] = {
         use SettingsSection::*;
         [
             General,
             Appearance,
             Chat,
+            KeyboardShortcuts,
             Providers,
             Threads,
             ScheduledTasks,
@@ -77,6 +79,7 @@ impl SettingsSection {
             Self::General => "General",
             Self::Appearance => "Appearance",
             Self::Chat => "Chat",
+            Self::KeyboardShortcuts => "Keyboard Shortcuts",
             Self::Providers => "Providers",
             Self::Threads => "Threads",
             Self::ScheduledTasks => "Scheduled tasks",
@@ -93,6 +96,7 @@ impl SettingsSection {
             Self::General => "general",
             Self::Appearance => "appearance",
             Self::Chat => "chat",
+            Self::KeyboardShortcuts => "keyboard-shortcuts",
             Self::Providers => "providers",
             Self::Threads => "threads",
             Self::ScheduledTasks => "scheduled-tasks",
@@ -174,7 +178,11 @@ mod tests {
         assert_eq!(
             labels,
             vec![
-                ("Preferences", true, vec!["General", "Appearance", "Chat"]),
+                (
+                    "Preferences",
+                    true,
+                    vec!["General", "Appearance", "Chat", "Keyboard Shortcuts"]
+                ),
                 (
                     "Agents",
                     false,
@@ -227,6 +235,7 @@ mod tests {
         let mut nav = SettingsNav::default();
         nav.key(NavKey::Up);
         assert_eq!(nav.selected(), General, "stays at the top");
+        nav.key(NavKey::Down);
         nav.key(NavKey::Down);
         nav.key(NavKey::Down);
         nav.key(NavKey::Down);

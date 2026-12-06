@@ -197,7 +197,7 @@ pub(super) fn list(directory: &str) -> Result<Vec<FileEntry>, String> {
 
 /// What `@query` finds: every file and folder whose path holds the query's letters in order,
 /// names that start with it first (a stand-in for the server's search).
-pub(super) fn search(query: &str, limit: usize) -> Vec<FileEntry> {
+pub(super) fn search(query: &str, limit: usize, kind: Option<EntryKind>) -> Vec<FileEntry> {
     let query = query.trim().to_lowercase();
     let mut all: Vec<FileEntry> = Vec::new();
     for (path, _) in files() {
@@ -245,6 +245,7 @@ pub(super) fn search(query: &str, limit: usize) -> Vec<FileEntry> {
     };
     let mut ranked: Vec<(u8, usize, FileEntry)> = all
         .into_iter()
+        .filter(|entry| kind.is_none_or(|kind| entry.kind == kind))
         .filter_map(|e| Some((rank(&e)?, e.path.len(), e)))
         .collect();
     ranked.sort_by_key(|(rank, len, _)| (*rank, *len));

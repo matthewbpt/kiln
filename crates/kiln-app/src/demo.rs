@@ -748,7 +748,7 @@ impl Backend for DemoBackend {
                 }
             }
             Command::SearchEntries { target, query, .. } => {
-                let result = Ok(files::search(&query, PATH_SEARCH_LIMIT));
+                let result = Ok(files::search(&query, PATH_SEARCH_LIMIT, None));
                 self.inner
                     .lock()
                     .unwrap()
@@ -757,6 +757,19 @@ impl Backend for DemoBackend {
                         query,
                         result,
                     });
+            }
+            Command::SearchPaletteFiles {
+                request_id, query, ..
+            } => {
+                let result = Ok(files::search(
+                    &query,
+                    PATH_SEARCH_LIMIT,
+                    Some(EntryKind::File),
+                ));
+                self.inner
+                    .lock()
+                    .unwrap()
+                    .broadcast(Update::PaletteFilesSearched { request_id, result });
             }
             Command::Stop { thread_id } => {
                 let mut inner = self.inner.lock().unwrap();
