@@ -1,5 +1,7 @@
 //! `orchestration.subscribeThread`: the thread projection and the items of its stream.
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
 use super::event::DomainEvent;
@@ -28,15 +30,16 @@ pub struct ThreadProjection {
     pub provider_threads: Vec<ProviderThread>,
     pub provider_turns: Vec<ProviderTurn>,
     pub runtime_requests: Vec<RuntimeRequest>,
-    pub messages: Vec<ConversationMessage>,
+    pub messages: Arc<Vec<ConversationMessage>>,
     pub plans: Vec<PlanArtifact>,
-    pub turn_items: Vec<TurnItem>,
+    // Share timeline storage across decision and client snapshots.
+    pub turn_items: Arc<Vec<TurnItem>>,
     pub checkpoint_scopes: Vec<CheckpointScope>,
     pub checkpoints: Vec<Checkpoint>,
     pub context_handoffs: Vec<ContextHandoff>,
     pub context_transfers: Vec<ContextTransfer>,
     /// The timeline, including rows a fork inherited from its source thread.
-    pub visible_turn_items: Vec<ProjectedTurnItem>,
+    pub visible_turn_items: Arc<Vec<ProjectedTurnItem>>,
     pub updated_at: Timestamp,
 }
 

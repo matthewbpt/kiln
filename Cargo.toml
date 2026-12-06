@@ -9,7 +9,7 @@ license = "MIT"
 
 [workspace.dependencies]
 # Shared deps are pinned here; crates use `dep.workspace = true`.
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order"] }  # match TS insertion order; GPUI deps enable it anyway
 tokio = { version = "1", features = ["full"] }
 anyhow = "1"

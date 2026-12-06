@@ -141,8 +141,9 @@ pub(crate) fn register(registry: &mut Registry, orchestrator: &Orchestrator) {
                     .map_err(RpcError::defect)?;
                 let item = projection.and_then(|p| {
                     p.turn_items
-                        .into_iter()
+                        .iter()
                         .find(|item| item.known().is_some_and(|k| k.id.as_str() == input.item_id))
+                        .cloned()
                 });
                 match item {
                     Some(item) => Ok(json!({"item": item})),

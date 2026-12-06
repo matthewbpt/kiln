@@ -1,6 +1,8 @@
 //! Stopping work and answering the provider: `run.interrupt`, `thread.stop` and
 //! `runtime-request.respond`.
 
+use std::sync::Arc;
+
 use kiln_protocol::ids::{MessageId, RunId, run_signal_turn_item};
 use kiln_protocol::orchestration::{
     Actor, ApprovalDecision, Command, ConversationMessage, CreationSource, EventBody, InputIntent,
@@ -356,6 +358,7 @@ pub(super) fn respond(ctx: &mut Ctx, command: &Command) -> Result<(), Rejection>
             now,
         );
         if let TurnItem::Known(known) = &mut item {
+            let known = Arc::make_mut(known);
             known.node_id = Some(request.node_id.clone());
             known.provider_turn_id = request.provider_turn_id.clone();
         }

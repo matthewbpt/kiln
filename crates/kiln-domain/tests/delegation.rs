@@ -1490,7 +1490,7 @@ fn completion_notification_items_match_t3_fixture() {
         let TurnItem::Known(known) = &mut item else {
             panic!("a known item")
         };
-        known.body =
+        std::sync::Arc::make_mut(known).body =
             TurnItemBody::Notification(kiln_domain::completion_notification(&completion, &tasks));
         assert_eq!(
             serde_json::to_string(&item).unwrap(),

@@ -4,6 +4,8 @@
 //! [`TurnItem::Unknown`] with its JSON kept whole, so it re-encodes unchanged; a known `type`
 //! must decode in full (`ForwardCompatibleUnion`).
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
@@ -23,9 +25,9 @@ use crate::time::Timestamp;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum TurnItem {
-    Known(Box<KnownTurnItem>),
+    Known(Arc<KnownTurnItem>),
     /// A `type` from a newer server, kept as sent. Clients skip it.
-    Unknown(Map<String, Value>),
+    Unknown(Arc<Map<String, Value>>),
 }
 
 impl TurnItem {
@@ -39,7 +41,7 @@ impl TurnItem {
 
 impl From<KnownTurnItem> for TurnItem {
     fn from(item: KnownTurnItem) -> Self {
-        Self::Known(Box::new(item))
+        Self::Known(Arc::new(item))
     }
 }
 
@@ -60,10 +62,10 @@ impl<'de> Deserialize<'de> for TurnItem {
             .and_then(Value::as_str)
             .is_some_and(|kind| KNOWN_TYPES.contains(&kind));
         if !known {
-            return Ok(Self::Unknown(raw));
+            return Ok(Self::Unknown(Arc::new(raw)));
         }
         serde_json::from_value(Value::Object(raw))
-            .map(|item| Self::Known(Box::new(item)))
+            .map(|item| Self::Known(Arc::new(item)))
             .map_err(serde::de::Error::custom)
     }
 }

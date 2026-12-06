@@ -68,7 +68,7 @@ impl LinkedThreadSource for OrchestratorThreadSource {
             .ok_or("The thread was not found.")?;
         let item = projection
             .turn_items
-            .into_iter()
+            .iter()
             .find(|item| item.known().is_some_and(|k| k.id.as_str() == item_id))
             .ok_or("The thread has no such item.")?;
         Ok(json!({"item": item}))
