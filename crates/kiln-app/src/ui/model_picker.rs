@@ -56,7 +56,7 @@ impl Workspace {
                             .flex()
                             .items_center()
                             .gap_1()
-                            .child(provider_icon(provider, px(14.)))
+                            .child(provider_icon(provider, px(14.), cx.tokens().foreground))
                             .child(div().min_w_0().text_ellipsis().child(label)),
                     )
                     .dropdown_caret(true),
@@ -290,7 +290,11 @@ impl Workspace {
                     .tooltip(label.to_owned())
                     .child(match instance {
                         Some(provider) => sidebar_provider_icon(provider, catalog, &tokens),
-                        None => svg().path(FILLED_STAR).size(px(16.)).into_any_element(),
+                        None => svg()
+                            .path(FILLED_STAR)
+                            .size(px(16.))
+                            .text_color(tokens.warning)
+                            .into_any_element(),
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_picker_provider(id.clone(), window, cx);
@@ -352,7 +356,11 @@ impl Workspace {
                                 .min_w_0()
                                 .items_center()
                                 .gap_2()
-                                .child(provider_icon(Some(row.provider), px(14.)))
+                                .child(provider_icon(
+                                    Some(row.provider),
+                                    px(14.),
+                                    tokens.foreground,
+                                ))
                                 .child(
                                     div()
                                         .min_w_0()
@@ -413,7 +421,11 @@ impl Workspace {
                             svg()
                                 .path(star)
                                 .size(px(14.))
-                                .when(row.favorite, |icon| icon.text_color(tokens.warning))
+                                .text_color(if row.favorite {
+                                    tokens.warning
+                                } else {
+                                    tokens.muted_foreground
+                                })
                                 .when(!row.favorite && !active, |icon| {
                                     icon.opacity(0.)
                                         .group_hover("picker-row", |style| style.opacity(1.))
@@ -604,9 +616,19 @@ impl Workspace {
     }
 }
 
-fn provider_icon(provider: Option<&ProviderInstance>, side: Pixels) -> AnyElement {
+/// `foreground` tints monochrome marks: GPUI draws `svg()` as a mask, invisible without a colour.
+fn provider_icon(
+    provider: Option<&ProviderInstance>,
+    side: Pixels,
+    foreground: Hsla,
+) -> AnyElement {
     match provider.map(|provider| provider.driver.as_str()) {
-        Some("codex") => svg().path(OPENAI).size(side).flex_none().into_any_element(),
+        Some("codex") => svg()
+            .path(OPENAI)
+            .size(side)
+            .flex_none()
+            .text_color(foreground)
+            .into_any_element(),
         Some("claudeAgent") => svg()
             .path(CLAUDE)
             .size(side)
@@ -645,7 +667,7 @@ fn sidebar_provider_icon(
         .justify_center()
         .flex_none()
         .size(px(24.))
-        .child(provider_icon(Some(provider), px(18.)))
+        .child(provider_icon(Some(provider), px(18.), tokens.foreground))
         .when(shared_driver || accent.is_some(), |d| {
             let initials = SharedString::from(provider_initials(&provider.name));
             let (background, foreground) =
