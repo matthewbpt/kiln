@@ -25,6 +25,8 @@ pub enum PaletteAction {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PaletteTarget {
     Action(PaletteAction),
+    /// Switch to a workspace, or to All projects.
+    Workspace(Option<String>),
     /// Open a thread.
     Thread(ThreadId),
     /// Start a thread in a project.

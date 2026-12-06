@@ -407,6 +407,7 @@ impl Workspace {
             SettingsSection::ScheduledTasks => self.render_scheduled_section(cx).into_any_element(),
             SettingsSection::Environments => self.settings_environments(cx),
             SettingsSection::Access => self.settings_access(cx),
+            SettingsSection::Workspaces => self.settings_workspaces(cx),
             SettingsSection::Labs => self.settings_labs(cx),
             SettingsSection::Archive => self.render_archived_threads(cx).into_any_element(),
         };
@@ -1195,6 +1196,7 @@ fn section_icon(section: SettingsSection) -> Glyph {
         SettingsSection::ScheduledTasks => Glyph::CalendarClock,
         SettingsSection::Environments => Glyph::Server,
         SettingsSection::Access => Glyph::ShieldCheck,
+        SettingsSection::Workspaces => Glyph::Folder,
         SettingsSection::Labs => Glyph::FlaskConical,
         SettingsSection::Archive => Glyph::Archive,
     }

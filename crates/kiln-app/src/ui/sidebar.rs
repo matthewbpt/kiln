@@ -56,6 +56,9 @@ impl Workspace {
         self.state.tick(now);
         let sidebar = self.state.sidebar_list_at(now);
         let mode = sidebar.mode;
+        let empty_workspace = self.state.active_workspace().is_some()
+            && sidebar.archived_hidden == 0
+            && sidebar.groups.iter().all(|group| group.projects.is_empty());
         let mut list = div()
             .id("sidebar-scroll")
             .flex()
@@ -294,8 +297,32 @@ impl Workspace {
                             .child("New thread"),
                     )),
             )
-            .child(list)
-            .child(shelves)
+            .child(self.render_workspace_switcher(cx))
+            .when_else(
+                empty_workspace,
+                |d| {
+                    d.child(
+                        div()
+                            .id("empty-workspace")
+                            .test_support()
+                            .flex_1()
+                            .px_4()
+                            .py_3()
+                            .text_sm()
+                            .text_color(tokens.sidebar_muted_foreground)
+                            .child("This workspace has no projects.")
+                            .child(
+                                div()
+                                    .mt_1()
+                                    .mb_2()
+                                    .text_xs()
+                                    .child("Move projects here from All projects."),
+                            )
+                            .child(add_project_entry(None, false, &tokens, cx)),
+                    )
+                },
+                |d| d.child(list).child(shelves),
+            )
             .when_some(self.info.clone(), |d, info| {
                 d.child(
                     div()
