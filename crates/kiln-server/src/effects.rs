@@ -20,7 +20,7 @@ use kiln_providers::provider::{
     McpServerConfig, NativeThread, OpenSessionInput, RuntimePolicy, RuntimeRequestResponse,
     SteerInput, TurnInput, TurnMessage,
 };
-use kiln_store::{EffectRecord, REPLAY_SAFE_EFFECT_TYPES, RetryOutcome, Store};
+use kiln_store::{EffectClaim, EffectRecord, REPLAY_SAFE_EFFECT_TYPES, RetryOutcome, Store};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, watch};
 
@@ -29,8 +29,14 @@ use crate::sessions::LiveSession;
 
 /// How long a claimed effect stays ours before another worker may take it.
 const LEASE_SECONDS: i64 = 120;
-/// How often an idle worker looks at the outbox anyway (a missed wake, a backoff expiring).
-const IDLE_POLL: Duration = Duration::from_millis(250);
+/// The longest an idle worker waits without a wake. Work that comes due by itself (a retry's
+/// backoff, a lease running out) is waited for exactly; this is only a safety net for work that
+/// arrives without a wake (a write that bypasses the orchestrator, the wall clock jumping), and
+/// bounds such a stall at a few seconds for one indexed read per worker.
+const MAX_IDLE_WAIT: Duration = Duration::from_secs(5);
+/// How soon a worker tries again after a claim failed (a busy writer, say): there may well be
+/// work waiting, and no wake will come for it.
+const ERROR_RETRY: Duration = Duration::from_millis(250);
 
 #[async_trait]
 pub trait EffectHandler: Send + Sync {
@@ -57,22 +63,36 @@ impl EffectWorker {
 
     /// Claims and runs at most one effect. Returns whether there was one.
     pub async fn step(&self) -> bool {
+        self.poll().await.is_none()
+    }
+
+    /// Claims and runs at most one effect. `None` if it ran one, else how long to wait for work
+    /// that comes due by itself.
+    async fn poll(&self) -> Option<Duration> {
         let store = self.store.clone();
         let name = self.name.clone();
         let claimed = tokio::task::spawn_blocking(move || {
-            store.claim_next_effect(&name, chrono::Duration::seconds(LEASE_SECONDS))
+            store.claim_effect(&name, chrono::Duration::seconds(LEASE_SECONDS))
         })
         .await;
         let record = match claimed {
-            Ok(Ok(Some(record))) => record,
-            Ok(Ok(None)) => return false,
+            Ok(Ok(EffectClaim::Claimed(record))) => record,
+            Ok(Ok(EffectClaim::Idle { next_due_in })) => {
+                // Always after now; should it not be (a clock gone backwards), the cap stands
+                // rather than a zero wait that would spin.
+                return Some(
+                    next_due_in
+                        .and_then(|due| due.to_std().ok())
+                        .map_or(MAX_IDLE_WAIT, |due| due.min(MAX_IDLE_WAIT)),
+                );
+            }
             Ok(Err(error)) => {
                 tracing::error!(%error, "claiming an effect failed");
-                return false;
+                return Some(ERROR_RETRY);
             }
             Err(error) => {
                 tracing::error!(%error, "claiming an effect panicked");
-                return false;
+                return Some(ERROR_RETRY);
             }
         };
         let outcome = self.handler.run(&record).await;
@@ -103,11 +123,15 @@ impl EffectWorker {
                 }
             }
         }
-        true
+        None
     }
 
-    /// Works until shutdown: runs effects back to back, then sleeps until woken or the poll
-    /// interval passes.
+    /// Works until shutdown: runs effects back to back, then sleeps until woken (a commit), until
+    /// the next effect comes due by itself, or at most [`MAX_IDLE_WAIT`].
+    ///
+    /// The wake is `notify_waiters`, which keeps no permit, so the worker registers for it before
+    /// looking at the outbox: a commit that lands while it looks still wakes it. A worker busy
+    /// running an effect misses wakes, but it looks again as soon as it is done.
     pub async fn run(self: Arc<Self>, wake: Arc<Notify>, mut shutdown: watch::Receiver<bool>) {
         loop {
             if *shutdown.borrow() {
@@ -116,12 +140,12 @@ impl EffectWorker {
             let notified = wake.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self.step().await {
+            let Some(idle) = self.poll().await else {
                 continue;
-            }
+            };
             tokio::select! {
                 () = &mut notified => {}
-                () = tokio::time::sleep(IDLE_POLL) => {}
+                () = tokio::time::sleep(idle) => {}
                 _ = shutdown.changed() => {}
             }
         }

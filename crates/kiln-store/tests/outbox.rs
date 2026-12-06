@@ -4,8 +4,8 @@ mod common;
 
 use chrono::Duration;
 use kiln_store::{
-    AggregateKind, Clock, CommandReceipt, Commit, EffectCancel, EffectStatus, MAX_ATTEMPTS,
-    NewEffect, REPLAY_SAFE_EFFECT_TYPES, RetryOutcome, retry_delay,
+    AggregateKind, Clock, CommandReceipt, Commit, EffectCancel, EffectClaim, EffectStatus,
+    MAX_ATTEMPTS, NewEffect, REPLAY_SAFE_EFFECT_TYPES, RetryOutcome, retry_delay,
 };
 use serde_json::json;
 
@@ -368,4 +368,95 @@ fn reconcile_retires_pending_provider_effects_but_keeps_pending_replay_safe_ones
             "{id}"
         );
     }
+}
+
+fn idle_for(t: &common::TestStore) -> Option<Duration> {
+    match t.store.claim_effect("w", lease()).unwrap() {
+        EffectClaim::Idle { next_due_in } => next_due_in,
+        EffectClaim::Claimed(record) => panic!("claimed {}", record.effect_id),
+    }
+}
+
+#[test]
+fn an_idle_outbox_is_checked_without_a_write_transaction() {
+    let t = common::open();
+    assert_eq!(idle_for(&t), None);
+    // Settled effects are not work either.
+    t.store
+        .enqueue_effect(&effect("a1", "a", "checkpoint.capture"))
+        .unwrap();
+    let a1 = t.store.claim_next_effect("w", lease()).unwrap().unwrap();
+    t.store.succeed_effect(&a1).unwrap();
+    let before = t.store.outbox_claim_transactions();
+    for _ in 0..3 {
+        assert_eq!(idle_for(&t), None);
+    }
+    assert_eq!(t.store.outbox_claim_transactions(), before);
+}
+
+#[test]
+fn an_idle_outbox_says_when_a_backoff_ends_even_behind_a_blocked_lane() {
+    let t = common::open();
+    t.store
+        .enqueue_effect(&effect("a1", "a", "checkpoint.capture"))
+        .unwrap();
+    t.store
+        .enqueue_effect(&effect("a2", "a", "checkpoint.capture"))
+        .unwrap();
+    let a1 = t.store.claim_next_effect("w", lease()).unwrap().unwrap();
+    t.store.fail_effect_attempt(&a1, "boom").unwrap();
+    let before = t.store.outbox_claim_transactions();
+    // a2 is due but waits behind a1, whose retry is due in 100ms: that is the next wake.
+    assert_eq!(idle_for(&t), Some(retry_delay(1)));
+    t.clock.advance(Duration::milliseconds(40));
+    assert_eq!(idle_for(&t), Some(Duration::milliseconds(60)));
+    assert_eq!(t.store.outbox_claim_transactions(), before);
+    t.clock.advance(Duration::milliseconds(60));
+    let again = t.store.claim_next_effect("w", lease()).unwrap().unwrap();
+    assert_eq!(again.effect_id, "a1");
+}
+
+#[test]
+fn an_idle_outbox_says_when_a_running_lease_expires() {
+    let t = common::open();
+    t.store
+        .enqueue_effect(&effect("a1", "a", "checkpoint.capture"))
+        .unwrap();
+    t.store
+        .enqueue_effect(&effect("a2", "a", "checkpoint.capture"))
+        .unwrap();
+    t.store
+        .claim_next_effect("crashed", Duration::seconds(30))
+        .unwrap()
+        .unwrap();
+    let before = t.store.outbox_claim_transactions();
+    assert_eq!(idle_for(&t), Some(Duration::seconds(30)));
+    assert_eq!(t.store.outbox_claim_transactions(), before);
+    t.clock.advance(Duration::seconds(30));
+    let again = t.store.claim_next_effect("w", lease()).unwrap().unwrap();
+    assert_eq!((again.effect_id.as_str(), again.attempt_count), ("a1", 2));
+}
+
+#[test]
+fn an_exhausted_expired_lease_is_failed_even_with_nothing_to_claim() {
+    let t = common::open();
+    t.store
+        .enqueue_effect(&effect("a1", "a", "checkpoint.capture"))
+        .unwrap();
+    for _ in 0..MAX_ATTEMPTS {
+        t.store
+            .claim_next_effect("crashy", Duration::seconds(1))
+            .unwrap()
+            .unwrap();
+        t.clock.advance(Duration::seconds(2));
+    }
+    assert_eq!(idle_for(&t), None);
+    assert_eq!(
+        t.store.effect("a1").unwrap().unwrap().status,
+        EffectStatus::Failed
+    );
+    // Once failed, nothing is left to do and the outbox stays read-only.
+    let before = t.store.outbox_claim_transactions();
+    assert_eq!(idle_for(&t), None);
+    assert_eq!(t.store.outbox_claim_transactions(), before);
 }
