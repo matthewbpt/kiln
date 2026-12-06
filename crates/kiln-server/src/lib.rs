@@ -13,6 +13,7 @@
 mod access;
 pub mod attachments;
 pub mod auth;
+mod capability_models;
 pub mod cli;
 pub mod effects;
 pub mod environment;

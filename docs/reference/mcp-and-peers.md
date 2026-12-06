@@ -265,6 +265,12 @@ Description: "List providers, models, options, and runtime modes for `delegate_t
 - **Output** (`OMcp:705-723`):
   `{ parentThreadId|null, inheritedProviderInstanceId|null, inheritedModel|null, inheritedOptions?, runtimeMode, interactionMode, providers: [{ providerInstanceId, driverKind, displayName|null, models: [{ id, label?, options?: [{id, values, default?}], favorite?: true }], omittedModels?, runtimeModes?, canRunChildTask, canRunCrossProviderChildTask, constraints: string[] }], features: { appOwnedSubagents, asyncPolling, cancellation, batchThreadCreation, threadManagement, incrementalThreadRead, scheduledTasks, maxBatchThreads } }`.
 - Service: `OrchestratorMcpService.capabilities` (`apps/server/src/mcp/OrchestratorMcpService.ts:2855`).
+- Model listing (`listCapabilityModels`, ours in `kiln-server/src/capability_models.rs`): `search` is split on
+  whitespace. A word naming the provider (its instance id, driver or display name, whole or a part split on
+  non-alphanumerics, e.g. `codex`, `claude`) selects it; every other word must appear in a model's slug or name, and
+  at most 8 matches are listed. A provider the words don't name is still returned, with no models. Without model
+  words, `codex`/`claudeAgent`/`muse`/`grok` list every model; others the first 8 plus pinned ones (custom,
+  inherited, favourite). `label` is omitted when it equals the slug ignoring case; `omittedModels` counts the rest.
 
 #### `delegate_task` — `actsAsCaller`, thread-only, not forwardable (`tools.ts:89`)
 

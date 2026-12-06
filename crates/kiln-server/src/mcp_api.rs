@@ -415,7 +415,7 @@ impl T3Api for OrchestratorApi {
             Some(t) => self.shell(&t.thread_id).await?,
             None => None,
         };
-        let search = input.search.map(|s| s.to_lowercase());
+        let terms = crate::capability_models::search_terms(input.search.as_deref());
         let providers: Vec<Value> = self
             .orchestrator
             .inner
@@ -423,20 +423,31 @@ impl T3Api for OrchestratorApi {
             .specs()
             .iter()
             .map(|spec| {
-                let models: Vec<Value> = self
-                    .orchestrator
-                    .inner
-                    .providers
-                    .models(&spec.instance_id)
+                let catalog = self.orchestrator.inner.providers.models(&spec.instance_id);
+                let provider = crate::capability_models::CatalogProvider {
+                    instance_id: &spec.instance_id,
+                    driver: &spec.driver,
+                    display_name: &spec.display_name,
+                };
+                let (listed, omitted) =
+                    crate::capability_models::list_capability_models(&provider, &catalog, &terms, |m| {
+                        m.is_custom
+                            || inherited.as_ref().is_some_and(|s| {
+                                s.provider_instance_id.as_str() == spec.instance_id
+                                    && s.model_selection.model == m.slug
+                            })
+                    });
+                let models: Vec<Value> = listed
                     .iter()
-                    .filter(|m| {
-                        search
-                            .as_ref()
-                            .is_none_or(|s| m.slug.to_lowercase().contains(s) || m.name.to_lowercase().contains(s))
+                    .map(|m| {
+                        if m.name.to_lowercase() == m.slug.to_lowercase() {
+                            json!({"id": m.slug})
+                        } else {
+                            json!({"id": m.slug, "label": m.name})
+                        }
                     })
-                    .map(|m| json!({"id": m.slug, "label": m.name}))
                     .collect();
-                json!({
+                let mut wire = json!({
                     "providerInstanceId": spec.instance_id,
                     "driverKind": spec.driver,
                     "displayName": spec.display_name,
@@ -445,7 +456,11 @@ impl T3Api for OrchestratorApi {
                     "canRunChildTask": true,
                     "canRunCrossProviderChildTask": true,
                     "constraints": [],
-                })
+                });
+                if omitted > 0 {
+                    wire["omittedModels"] = json!(omitted);
+                }
+                wire
             })
             .collect();
         Ok(json!({
