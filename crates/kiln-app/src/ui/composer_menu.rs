@@ -208,16 +208,9 @@ impl Workspace {
                     composer.replace("", window, cx);
                 });
                 let value = self.composer.read(cx).value().to_string();
-                self.state.set_draft(value.clone());
+                self.state.set_draft(value);
                 self.menu_synced = None;
-                self.state.open_model_menu(&value);
-                // `open_model_menu` is not undone by the next sync: it belongs to this text.
-                self.menu_synced = Some((
-                    self.state.composer_target(),
-                    value,
-                    self.composer.read(cx).cursor(),
-                ));
-                cx.notify();
+                self.open_model_picker(window, cx);
                 return;
             }
             MenuAccept::PickModel { instance_id, slug } => {

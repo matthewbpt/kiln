@@ -10,8 +10,7 @@ use gpui_kit::*;
 
 use super::Workspace;
 use super::thread_view::{CONTENT_MAX_WIDTH, code_block};
-use crate::model::catalog::{OptionDescriptor, OptionRow};
-use crate::model::{ApprovalDecision, ComposerAction, ItemKind, OptionValue, RuntimeMode};
+use crate::model::{ApprovalDecision, ComposerAction, ItemKind, RuntimeMode};
 use crate::theme::{ActiveTokens as _, Tokens};
 
 impl Workspace {
@@ -29,49 +28,7 @@ impl Workspace {
             .as_ref()
             .map(|m| format!("{} · {}", catalog.provider_label(m), catalog.model_label(m)))
             .unwrap_or_else(|| "Model".into());
-        let groups = catalog.picker(model.as_ref());
-        let model_picker = Button::new("model-picker")
-            .ghost()
-            .small()
-            .icon(IconName::Bot)
-            .label(model_label)
-            .dropdown_caret(true)
-            .dropdown_menu({
-                let entity = entity.clone();
-                move |mut menu, _, _| {
-                    for group in &groups {
-                        menu = menu.label(group.label.clone());
-                        if let Some(note) = group.note.as_ref().filter(|_| !group.usable) {
-                            menu = menu.label(format!("Unavailable: {note}"));
-                        }
-                        for model in &group.models {
-                            let (instance_id, slug) =
-                                (group.instance_id.clone(), model.slug.clone());
-                            let entity = entity.clone();
-                            menu = menu.item(
-                                PopupMenuItem::new(model.name.clone())
-                                    .checked(model.selected)
-                                    .disabled(!group.usable)
-                                    .on_click(move |_, _, cx| {
-                                        let (instance_id, slug) =
-                                            (instance_id.clone(), slug.clone());
-                                        let _ = entity.update(cx, |this, cx| {
-                                            this.pick_composer_model(&instance_id, &slug, cx);
-                                        });
-                                    }),
-                            );
-                        }
-                    }
-                    menu
-                }
-            });
-        let option_pickers: Vec<AnyElement> = model
-            .as_ref()
-            .map(|m| catalog.option_rows(m))
-            .unwrap_or_default()
-            .into_iter()
-            .map(|row| render_option_picker(row, entity.clone()))
-            .collect();
+        let model_picker = self.render_model_picker(model_label, cx);
 
         let drafting = self.state.is_drafting();
         let mode_picker = runtime_mode_button(mode, entity.clone());
@@ -205,7 +162,6 @@ impl Workspace {
                     .pb_2()
                     .child(super::attachments::attach_button(cx))
                     .child(model_picker)
-                    .children(option_pickers)
                     .when(!drafting, |d| d.child(mode_picker))
                     .child(div().flex_1())
                     .children(usage_chip)
@@ -365,61 +321,4 @@ pub(super) fn runtime_mode_button(
             }
             menu
         })
-}
-
-/// One per-model option (reasoning effort, fast mode, …): a dropdown of choices or a toggle.
-fn render_option_picker(row: OptionRow, entity: WeakEntity<Workspace>) -> AnyElement {
-    match row.descriptor {
-        OptionDescriptor::Select { id, label, choices } => {
-            let current = match &row.current {
-                OptionValue::Choice(c) => c.clone(),
-                OptionValue::Flag(_) => String::new(),
-            };
-            let current_label = choices
-                .iter()
-                .find(|c| c.id == current)
-                .map_or(current.clone(), |c| c.label.clone());
-            Button::new(SharedString::from(format!("option-{id}")))
-                .ghost()
-                .small()
-                .label(format!("{label}: {current_label}"))
-                .dropdown_caret(true)
-                .dropdown_menu(move |mut menu, _, _| {
-                    for choice in &choices {
-                        let (id, choice_id) = (id.clone(), choice.id.clone());
-                        let entity = entity.clone();
-                        menu = menu.item(
-                            PopupMenuItem::new(choice.label.clone())
-                                .checked(choice.id == current)
-                                .on_click(move |_, _, cx| {
-                                    let (id, choice_id) = (id.clone(), choice_id.clone());
-                                    let _ = entity.update(cx, |this, cx| {
-                                        this.state.set_composer_option(
-                                            &id,
-                                            OptionValue::Choice(choice_id),
-                                        );
-                                        cx.notify();
-                                    });
-                                }),
-                        );
-                    }
-                    menu
-                })
-                .into_any_element()
-        }
-        OptionDescriptor::Flag { id, label, .. } => {
-            let on = row.current == OptionValue::Flag(true);
-            let button = Button::new(SharedString::from(format!("option-{id}")))
-                .ghost()
-                .small()
-                .label(format!("{label}: {}", if on { "On" } else { "Off" }))
-                .on_click(move |_, _, cx| {
-                    let id = id.clone();
-                    let _ = entity.update(cx, |this, cx| {
-                        this.pick_composer_option(&id, OptionValue::Flag(!on), cx);
-                    });
-                });
-            button.into_any_element()
-        }
-    }
 }

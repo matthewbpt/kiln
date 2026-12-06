@@ -28,6 +28,7 @@ pub mod links;
 pub mod machines;
 pub mod manage;
 pub mod markdown_images;
+pub mod model_picker;
 pub mod network;
 pub mod notifications;
 pub mod palette;
@@ -340,6 +341,11 @@ pub enum Update {
 /// An intent for the backend, produced by [`AppState`] methods.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
+    UpdateModelFavorites {
+        environment_id: EnvironmentId,
+        patch: serde_json::Value,
+    },
+
     /// The import wizard's reads and writes (IMP1).
     Import(import::ImportRequest),
     SendMessage {
@@ -2017,6 +2023,17 @@ impl AppState {
     pub fn set_composer_model(&mut self, model: ModelSelection) {
         self.edit_composer_selection(|m, _| *m = model);
         self.remember_model();
+    }
+
+    pub fn composer_environment(&self) -> Option<&EnvironmentId> {
+        if let Some(draft) = &self.new_draft {
+            return Some(&draft.environment_id);
+        }
+        Some(
+            &self
+                .project(&self.selected_thread()?.project_id)?
+                .environment_id,
+        )
     }
 
     /// The selected thread's environment's catalog (the built-in list when the server
