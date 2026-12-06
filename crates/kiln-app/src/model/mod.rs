@@ -2368,6 +2368,21 @@ impl AppState {
             "Prompts that run on a schedule",
         ));
 
+        items.push(PaletteItem {
+            group: PaletteGroup::Action,
+            title: "All projects".into(),
+            subtitle: String::new(),
+            hint: String::new(),
+            target: PaletteTarget::Workspace(None),
+        });
+        items.extend(self.workspaces().iter().map(|workspace| PaletteItem {
+            group: PaletteGroup::Action,
+            title: format!("Switch to workspace: {}", workspace.name),
+            subtitle: String::new(),
+            hint: String::new(),
+            target: PaletteTarget::Workspace(Some(workspace.id.clone())),
+        }));
+
         let env_label = |project: &Project| {
             self.environments
                 .iter()

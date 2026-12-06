@@ -191,7 +191,7 @@ pub(super) fn project_group_menu(
     workspace: Entity<Workspace>,
     members: Vec<(String, ProjectMenu)>,
 ) -> MenuBuilder {
-    Box::new(move |mut menu, _, _| {
+    Box::new(move |mut menu, window, cx| {
         let several = members.len() > 1;
         for (ix, (machine, info)) in members.iter().enumerate() {
             if several {
@@ -201,6 +201,15 @@ pub(super) fn project_group_menu(
                 menu = menu.item(PopupMenuItem::new(machine.clone()).disabled(true));
             }
             menu = project_items(menu, &workspace, info, ix == 0);
+        }
+        if let Some((_, project)) = members.first() {
+            let entity = workspace.clone();
+            let id = project.id.clone();
+            menu = menu
+                .separator()
+                .submenu("Move to workspace", window, cx, move |menu, _, cx| {
+                    super::workspaces::project_workspace_items(menu, &entity, &id, cx)
+                });
         }
         menu
     })
@@ -1018,6 +1027,13 @@ impl Workspace {
         let Some(prompt) = self.confirm.take() else {
             return;
         };
+        if matches!(
+            prompt.action,
+            crate::model::ConfirmedAction::DeleteWorkspace(_)
+        ) {
+            self.edit_workspaces(|state| state.confirmed(&prompt.action), cx);
+            return;
+        }
         let command = self.state.confirmed(&prompt.action);
         self.execute(command);
         self.selection_changed(window, cx);

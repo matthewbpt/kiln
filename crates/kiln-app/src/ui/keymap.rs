@@ -13,6 +13,7 @@
 
 use gpui_kit::*;
 
+use super::workspaces::SwitchWorkspace;
 use super::{
     CloseFileTab, CloseOverlay, ComposerMenuAccept, ComposerMenuDismiss, ComposerMenuNext,
     ComposerMenuPrevious, FindInFile, NewTerminal, NewThread, NewThreadInCurrentProject,
@@ -95,7 +96,7 @@ impl Spec {
 
 /// Every binding the app has, platform-independent.
 fn table() -> Vec<Spec> {
-    vec![
+    let mut bindings = vec![
         // New thread: choose a project first. Shift-N goes straight to the current project, and
         // alt-N starts one without a project (T3's `chat.new`, `chat.newLocal`, …).
         spec("secondary-n", NewThread, None).named("New Thread"),
@@ -144,6 +145,7 @@ fn table() -> Vec<Spec> {
             .named("First Settings Section"),
         spec("end", SettingsSectionLast, Some("Settings && !Input")).named("Last Settings Section"),
         spec("escape", CloseOverlay, Some("RenameDialog > Input")).named("Close Overlay"),
+        spec("escape", CloseOverlay, Some("WorkspaceNameDialog > Input")).named("Close Overlay"),
         spec("escape", CloseOverlay, Some("InlineRename > Input")).named("Close Overlay"),
         spec("escape", CloseOverlay, Some("CustomSnooze > Input")).named("Close Overlay"),
         spec("escape", CloseOverlay, Some("ProjectSettings > Input")).named("Close Overlay"),
@@ -161,7 +163,34 @@ fn table() -> Vec<Spec> {
         // terminal (the deeper context wins) and let the pane send them to the PTY.
         spec("tab", NoAction, Some(TERMINAL)),
         spec("shift-tab", NoAction, Some(TERMINAL)),
-    ]
+    ];
+    let workspace_keys = [
+        ("ctrl-0", "All Projects"),
+        ("ctrl-1", "Switch to Workspace 1"),
+        ("ctrl-2", "Switch to Workspace 2"),
+        ("ctrl-3", "Switch to Workspace 3"),
+        ("ctrl-4", "Switch to Workspace 4"),
+        ("ctrl-5", "Switch to Workspace 5"),
+        ("ctrl-6", "Switch to Workspace 6"),
+        ("ctrl-7", "Switch to Workspace 7"),
+        ("ctrl-8", "Switch to Workspace 8"),
+        ("ctrl-9", "Switch to Workspace 9"),
+    ];
+    bindings.extend(
+        workspace_keys
+            .into_iter()
+            .enumerate()
+            .map(|(digit, (keys, label))| {
+                // The new-thread chooser and model picker use secondary-1…9.
+                let context = if digit == 0 {
+                    "Workspace"
+                } else {
+                    "Workspace && !NumberedPicker"
+                };
+                spec(keys, SwitchWorkspace(digit), Some(context)).named(label)
+            }),
+    );
+    bindings
 }
 
 /// The letter of a plain `secondary-<letter>` chord (no other modifier): the shape that collides
@@ -265,7 +294,10 @@ mod tests {
     #[test]
     fn macos_keeps_cmd_and_adds_no_terminal_overrides() {
         let mac = bindings(Platform::Mac);
-        assert!(mac.iter().all(|b| !b.keystrokes.contains("ctrl-")));
+        assert!(mac.iter().all(|b| {
+            !b.keystrokes.contains("ctrl-")
+                || b.action.name() == super::SwitchWorkspace::name_for_type()
+        }));
         assert!(
             mac.iter()
                 .all(|b| b.context.as_deref() != Some(TERMINAL) || b.keystrokes.ends_with("tab"))

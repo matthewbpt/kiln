@@ -46,6 +46,7 @@ mod thread_find;
 mod thread_view;
 mod usage;
 mod window_frame;
+mod workspaces;
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -214,6 +215,7 @@ pub struct Workspace {
     import_wizard: Option<ImportWizardView>,
     add_project: Option<AddProjectDialog>,
     rename: Option<manage::RenameDialog>,
+    workspace_name: Option<workspaces::WorkspaceNameDialog>,
     /// A thread's title being edited in its sidebar row.
     inline_rename: Option<manage::InlineRename>,
     custom_snooze: Option<manage::CustomSnoozeDialog>,
@@ -423,6 +425,7 @@ impl Workspace {
             import_wizard: None,
             add_project: None,
             rename: None,
+            workspace_name: None,
             inline_rename: None,
             custom_snooze: None,
             project_settings: None,
@@ -884,6 +887,7 @@ impl Workspace {
             || self.import_wizard.is_some()
             || self.add_project.is_some()
             || self.rename.is_some()
+            || self.workspace_name.is_some()
             || self.project_settings.is_some()
             || self.custom_snooze.is_some()
             || self.git_commit.is_some()
@@ -914,6 +918,8 @@ impl Workspace {
             cx.notify();
         } else if self.add_project.is_some() {
             self.close_add_project(cx);
+        } else if self.workspace_name.is_some() {
+            self.close_workspace_name(window, cx);
         } else if self.settings_rename.is_some() {
             self.settings_rename = None;
             cx.notify();
@@ -1026,6 +1032,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::new_thread))
             .on_action(cx.listener(Self::new_thread_in_current_project))
             .on_action(cx.listener(Self::new_thread_without_project))
+            .on_action(cx.listener(Self::switch_workspace_shortcut))
             .on_action(cx.listener(Self::select_next))
             .on_action(cx.listener(Self::select_previous))
             .on_action(cx.listener(Self::toggle_palette))
@@ -1146,6 +1153,9 @@ impl Render for Workspace {
             })
             .when(self.git_confirm.is_some(), |d| {
                 d.child(self.render_git_confirm(window, cx))
+            })
+            .when(self.workspace_name.is_some(), |d| {
+                d.child(self.render_workspace_name(cx))
             })
             .when(self.confirm.is_some(), |d| {
                 d.child(self.render_confirm(window, cx))

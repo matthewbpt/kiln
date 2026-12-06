@@ -29,6 +29,7 @@ pub struct Confirmation {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ConfirmedAction {
     DeleteProject(ProjectId),
+    DeleteWorkspace(String),
     DeleteThread(ThreadId),
     /// A thread in the archived browser (it is not in the live list).
     DeleteArchivedThread(ThreadId),
@@ -186,6 +187,7 @@ impl AppState {
             ConfirmedAction::ArchiveThread(_) => self.confirmations.thread_archive,
             ConfirmedAction::UnpinThread(_) => self.confirmations.thread_unpin,
             ConfirmedAction::DeleteProject(_)
+            | ConfirmedAction::DeleteWorkspace(_)
             | ConfirmedAction::RemoveEnvironment(_)
             | ConfirmedAction::ForgetLink { .. } => true,
         }
@@ -203,6 +205,10 @@ impl AppState {
     pub fn confirmed(&mut self, action: &ConfirmedAction) -> Option<Command> {
         match action {
             ConfirmedAction::DeleteProject(id) => self.delete_project(id),
+            ConfirmedAction::DeleteWorkspace(id) => {
+                self.delete_workspace(id);
+                None
+            }
             ConfirmedAction::DeleteThread(id) => self.delete_thread(id),
             ConfirmedAction::DeleteArchivedThread(id) => self.delete_archived_thread(id),
             ConfirmedAction::ArchiveThread(id) => self.archive_thread(id),

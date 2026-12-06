@@ -6130,3 +6130,290 @@ fn the_providers_page_adds_an_instance_and_saves_typed_fields(cx: &mut TestAppCo
         ]
     );
 }
+
+#[gpui_kit::test]
+fn the_workspace_switcher_filters_the_sidebar_and_survives_reload(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ui-preferences.json");
+    std::fs::write(
+        &path,
+        r#"{"workspaces":[{"id":"work","name":"Work"}],"projectWorkspaces":{"repo:github.com/acme/kiln":"work"}}"#,
+    )
+    .unwrap();
+    let (window, workspace, _) = open(cx);
+    step_in(cx, window, &|window, cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.set_preferences_file(path.clone(), window, cx)
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("thread-t-relay").is_some());
+        window.click("workspace-switcher", cx);
+        window.render_frame(cx);
+        click_workspace_menu_item(window, "Work", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("thread-t-sidebar").is_some());
+        assert!(window.try_find("thread-t-relay").is_none());
+    });
+
+    let (window, workspace, _) = open(cx);
+    step_in(cx, window, &|window, cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.set_preferences_file(path.clone(), window, cx)
+        });
+        window.render_frame(cx);
+        assert_eq!(workspace.read(cx).state().active_workspace(), Some("work"));
+        assert!(window.try_find("thread-t-sidebar").is_some());
+        assert!(window.try_find("thread-t-relay").is_none());
+    });
+}
+
+fn click_workspace_menu_item(window: &mut gpui_kit::Window, label: &str, cx: &mut gpui_kit::App) {
+    use gpui_kit::MouseButton;
+    use gpui_kit::test::{TestEventExt as _, TestQueryExt as _};
+    let position = window.find_by_label(label).bounds().center();
+    window.pointer_move(position, None, cx);
+    window.pointer_down(position, MouseButton::Left, cx);
+    window.pointer_up(position, MouseButton::Left, cx);
+}
+
+#[gpui_kit::test]
+fn moving_a_project_from_its_context_menu_updates_the_active_workspace(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestQueryExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ui-preferences.json");
+    std::fs::write(
+        &path,
+        r#"{
+            "sidebarListMode":"byProject",
+            "workspaces":[{"id":"work","name":"Work"},{"id":"personal","name":"Personal"}],
+            "activeWorkspace":"work",
+            "projectWorkspaces":{"repo:github.com/acme/kiln":"work"}
+        }"#,
+    )
+    .unwrap();
+    let (window, workspace, _) = open(cx);
+    step_in(cx, window, &|window, cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.set_preferences_file(path.clone(), window, cx)
+        });
+        window.render_frame(cx);
+        window.right_click("project-p-kiln", cx);
+    });
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        open_move_to_workspace_submenu(window, cx);
+        assert_eq!(window.find_by_label("Work").checked(), Some(true));
+        click_workspace_menu_item(window, "Personal", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("project-p-kiln").is_none());
+        assert!(window.try_find("empty-workspace").is_some());
+        assert!(window.try_find("add-project").is_some());
+
+        window.click("workspace-switcher", cx);
+        window.render_frame(cx);
+        click_workspace_menu_item(window, "Personal", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("project-p-kiln").is_some());
+    });
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.right_click("project-p-kiln", cx);
+    });
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        open_move_to_workspace_submenu(window, cx);
+        click_workspace_menu_item(window, "New workspace…", cx);
+        window.render_frame(cx);
+        window.input("Studio", cx);
+        window.press("enter", cx);
+    });
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("project-p-kiln").is_none());
+        assert_eq!(
+            workspace.read(cx).state().active_workspace(),
+            Some("personal")
+        );
+        window.click("workspace-switcher", cx);
+        window.render_frame(cx);
+        click_workspace_menu_item(window, "Studio", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("project-p-kiln").is_some());
+    });
+}
+
+fn open_move_to_workspace_submenu(window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
+    use gpui_kit::test::{TestEventExt as _, TestQueryExt as _};
+    let submenu = window.find_by_label("Move to workspace").bounds().center();
+    window.pointer_move(submenu, None, cx);
+    window.render_frame(cx);
+}
+
+#[gpui_kit::test]
+fn the_palette_and_number_shortcuts_switch_workspaces(cx: &mut TestAppContext) {
+    use gpui_kit::{OperatingSystem, PlatformInfo, PlatformTarget};
+    use kiln_app::ui::{Platform, bind_keys_for};
+    cx.set_platform_info(PlatformInfo {
+        os: OperatingSystem::Linux,
+        target: PlatformTarget::Native,
+    });
+    let (window, workspace, _) = open(cx);
+    cx.update(|cx| bind_keys_for(Platform::Linux, cx));
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        workspace.update(cx, |ws, cx| {
+            ws.edit_workspaces(
+                |state| {
+                    let work = state.create_workspace("Work").unwrap();
+                    let personal = state.create_workspace("Personal").unwrap();
+                    state.assign_project_workspace("repo:github.com/acme/kiln", Some(&work));
+                    state.assign_project_workspace("title:t3code", Some(&personal));
+                },
+                cx,
+            );
+        });
+        window.press("ctrl-2", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("thread-t-relay").is_some());
+        assert!(window.try_find("thread-t-sidebar").is_none());
+        window.press("ctrl-0", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("thread-t-sidebar").is_some());
+        window.press("secondary-k", cx);
+        window.render_frame(cx);
+        window.input("Switch to workspace: Work", cx);
+    });
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.press("enter", cx);
+    });
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("thread-t-sidebar").is_some());
+        assert!(window.try_find("thread-t-relay").is_none());
+        window.press("secondary-k", cx);
+        window.render_frame(cx);
+        window.input("All projects", cx);
+    });
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.press("enter", cx);
+    });
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("thread-t-relay").is_some());
+        assert!(window.try_find("thread-t-sidebar").is_some());
+        window.click("model-picker", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("model-picker-content").is_some());
+        window.press("ctrl-1", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("model-picker-content").is_none());
+        assert_eq!(workspace.read(cx).state().active_workspace(), None);
+        window.press("ctrl-n", cx);
+        window.render_frame(cx);
+        window.press("ctrl-2", cx);
+    });
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        let state = workspace.read(cx).state();
+        assert_eq!(state.active_workspace(), None);
+        assert_eq!(
+            state
+                .new_thread_draft()
+                .and_then(|draft| draft.project_id.as_ref())
+                .map(|id| id.as_str()),
+            Some("p-t3code"),
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn workspace_settings_rename_reorder_and_confirm_deletion(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ui-preferences.json");
+    std::fs::write(
+        &path,
+        r#"{
+            "workspaces":[{"id":"personal","name":"Personal"},{"id":"work","name":"Work"}],
+            "activeWorkspace":"work",
+            "projectWorkspaces":{"repo:github.com/acme/kiln":"work"}
+        }"#,
+    )
+    .unwrap();
+    let (window, workspace, _) = open(cx);
+    step_in(cx, window, &|window, cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.set_preferences_file(path.clone(), window, cx)
+        });
+        window.render_frame(cx);
+        window.click("workspace-switcher", cx);
+        window.render_frame(cx);
+        click_workspace_menu_item(window, "Manage workspaces…", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("settings-workspaces").is_some());
+        window.click("workspace-up-work", cx);
+        window.render_frame(cx);
+        assert_eq!(workspace.read(cx).state().workspaces()[0].id, "work");
+        window.click("workspace-rename-work", cx);
+        window.render_frame(cx);
+        window.press("secondary-a", cx);
+        window.input("Office", cx);
+        window.press("enter", cx);
+    });
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(workspace.read(cx).state().workspaces()[0].name, "Office");
+        window.click("workspace-delete-work", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("confirm-dialog").is_some());
+        assert_eq!(workspace.read(cx).state().active_workspace(), Some("work"));
+        window.click("confirm-accept", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("workspace-delete-work").is_none());
+        assert_eq!(workspace.read(cx).state().active_workspace(), None);
+        assert_eq!(
+            workspace
+                .read(cx)
+                .state()
+                .project_workspace("repo:github.com/acme/kiln"),
+            None
+        );
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("thread-t-sidebar").is_some());
+        assert!(window.try_find("thread-t-relay").is_some());
+    });
+}
+
+#[gpui_kit::test]
+fn the_workspace_switcher_creates_a_named_workspace_and_refuses_a_blank_name(
+    cx: &mut TestAppContext,
+) {
+    let (window, workspace, _) = open(cx);
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.click("workspace-switcher", cx);
+        window.render_frame(cx);
+        click_workspace_menu_item(window, "New workspace…", cx);
+        window.render_frame(cx);
+        window.press("enter", cx);
+    });
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("workspace-name-error").is_some());
+        assert!(workspace.read(cx).state().workspaces().is_empty());
+        window.input("Studio", cx);
+        window.press("enter", cx);
+    });
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        let state = workspace.read(cx).state();
+        assert_eq!(state.workspaces()[0].name, "Studio");
+        assert_eq!(
+            state.active_workspace(),
+            Some(state.workspaces()[0].id.as_str())
+        );
+        assert!(window.try_find("empty-workspace").is_some());
+    });
+}

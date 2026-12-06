@@ -5,11 +5,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::{Icon, IconName, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::backdrop::backdrop;
+use super::workspaces::SwitchWorkspace;
 use super::{
     NewThread, PaletteNext, PalettePrevious, ToggleDiff, ToggleFiles, ToggleTerminal, Workspace,
 };
@@ -510,6 +512,7 @@ impl Workspace {
         self.close_palette(window, cx);
         match target {
             PaletteTarget::File { path, .. } => self.open_file(&path, cx),
+            PaletteTarget::Workspace(id) => self.switch_workspace(id.as_deref(), cx),
             PaletteTarget::Thread(id) => self.select_thread(&id, window, cx),
             PaletteTarget::Message(row) => {
                 self.state.open_message_hit(&row);
@@ -559,7 +562,7 @@ impl Workspace {
 
     pub(super) fn render_palette(
         &mut self,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let tokens = *cx.tokens();
@@ -601,6 +604,22 @@ impl Workspace {
                 let snippet = match &item.target {
                     PaletteTarget::Message(row) => Some(snippet_line(row, &tokens)),
                     _ => None,
+                };
+                let shortcut = if let PaletteTarget::Workspace(id) = &item.target {
+                    let slot = match id {
+                        Some(id) => self
+                            .state
+                            .workspaces()
+                            .iter()
+                            .position(|workspace| &workspace.id == id)
+                            .map(|index| index + 1),
+                        None => Some(0),
+                    };
+                    slot.and_then(|slot| {
+                        Kbd::binding_for_action(&SwitchWorkspace(slot), Some("Workspace"), window)
+                    })
+                } else {
+                    None
                 };
                 div()
                     .id(SharedString::from(format!("palette-row-{ix}")))
@@ -650,13 +669,17 @@ impl Workspace {
                             .flex_none()
                             .text_xs()
                             .text_color(tokens.muted_foreground)
-                            .child(if item.hint.is_empty() && mode == PaletteMode::Commands {
-                                match item.group {
-                                    PaletteGroup::Message => "Message".to_owned(),
-                                    group => group.label().trim_end_matches('s').to_owned(),
+                            .map(|d| {
+                                if let Some(shortcut) = shortcut {
+                                    d.child(shortcut.appearance(false))
+                                } else if item.hint.is_empty() && mode == PaletteMode::Commands {
+                                    d.child(match item.group {
+                                        PaletteGroup::Message => "Message".to_owned(),
+                                        group => group.label().trim_end_matches('s').to_owned(),
+                                    })
+                                } else {
+                                    d.child(item.hint.clone())
                                 }
-                            } else {
-                                item.hint.clone()
                             }),
                     )
             });
@@ -664,7 +687,11 @@ impl Workspace {
         let card = div()
             .id("command-palette")
             .test_support()
-            .key_context("Palette")
+            .key_context(if mode == PaletteMode::NewThread {
+                "Palette NumberedPicker"
+            } else {
+                "Palette"
+            })
             .flex()
             .flex_col()
             .w(px(600.))

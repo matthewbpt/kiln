@@ -15,6 +15,7 @@ pub enum SettingsSection {
     ScheduledTasks,
     Environments,
     Access,
+    Workspaces,
     Labs,
     Archive,
 }
@@ -49,14 +50,14 @@ pub const NAV_GROUPS: [NavGroup; 4] = {
         NavGroup {
             heading: "More",
             heading_hidden: true,
-            sections: &[Labs, Archive],
+            sections: &[Workspaces, Labs, Archive],
         },
     ]
 };
 
 impl SettingsSection {
     /// Every section in nav order.
-    pub const ALL: [SettingsSection; 11] = {
+    pub const ALL: [SettingsSection; 12] = {
         use SettingsSection::*;
         [
             General,
@@ -68,6 +69,7 @@ impl SettingsSection {
             ScheduledTasks,
             Environments,
             Access,
+            Workspaces,
             Labs,
             Archive,
         ]
@@ -85,6 +87,7 @@ impl SettingsSection {
             Self::ScheduledTasks => "Scheduled tasks",
             Self::Environments => "Environments",
             Self::Access => "Sharing & access",
+            Self::Workspaces => "Workspaces",
             Self::Labs => "Labs",
             Self::Archive => "Archive",
         }
@@ -102,6 +105,7 @@ impl SettingsSection {
             Self::ScheduledTasks => "scheduled-tasks",
             Self::Environments => "connections",
             Self::Access => "access",
+            Self::Workspaces => "workspaces",
             Self::Labs => "labs",
             Self::Archive => "archived",
         }
@@ -164,7 +168,7 @@ mod tests {
     use SettingsSection::*;
 
     #[test]
-    fn the_nav_lists_t3s_sections_in_t3s_order_and_groups() {
+    fn the_nav_lists_sections_in_order_and_groups() {
         let labels: Vec<_> = NAV_GROUPS
             .iter()
             .map(|g| {
@@ -193,7 +197,7 @@ mod tests {
                     false,
                     vec!["Environments", "Sharing & access"]
                 ),
-                ("More", true, vec!["Labs", "Archive"]),
+                ("More", true, vec!["Workspaces", "Labs", "Archive"]),
             ]
         );
         // The flat list is the groups read top to bottom.

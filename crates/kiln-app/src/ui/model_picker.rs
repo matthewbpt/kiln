@@ -517,6 +517,7 @@ impl Workspace {
         });
         div()
             .id("model-picker-content")
+            .key_context("NumberedPicker")
             .test_support()
             .flex()
             .h(px(300.))
