@@ -168,5 +168,8 @@ async fn embedded_rpc_reaches_ready_and_closes_on_server_shutdown() {
         .unwrap(),
         kiln_client::session::SessionClosed::Remote
     );
-    assert!(endpoint.open(&record.token).is_err());
+    assert!(matches!(
+        endpoint.open(&record.token),
+        Err(kiln_server::EmbeddedOpenError::ServerStopped)
+    ));
 }

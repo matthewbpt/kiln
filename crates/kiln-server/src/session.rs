@@ -19,7 +19,7 @@ use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio::task::AbortHandle;
 
 use crate::auth::Session;
-use crate::rpc::{Invocation, Registry, RpcContext, RpcResult, StreamEncoding};
+use crate::rpc::{Invocation, Registry, RpcContext, RpcResult, StreamEncoding, encode};
 
 /// Un-acked chunks a stream may have in flight (T3's output window, `OutputProtocol.ts`).
 pub const STREAM_CREDIT: usize = 8;
@@ -65,16 +65,17 @@ impl Output {
         }
     }
 
-    async fn chunk(&self, request_id: RequestId, values: Vec<StreamItem>) {
+    async fn chunk(&self, request_id: RequestId, values: Vec<StreamItem>) -> RpcResult<()> {
         match self {
             Self::Socket(_) => {
                 let values = values
                     .into_iter()
                     .map(|item| match item {
-                        StreamItem::Value(value) => value,
-                        _ => unreachable!("the registry encodes socket stream items"),
+                        StreamItem::Value(value) => Ok(value),
+                        StreamItem::Shell(item) => encode(item.as_ref()),
+                        StreamItem::Thread(item) => encode(item.as_ref()),
                     })
-                    .collect();
+                    .collect::<RpcResult<Vec<_>>>()?;
                 self.message(ServerMessage::Chunk { request_id, values })
                     .await;
             }
@@ -84,6 +85,7 @@ impl Output {
                     .await;
             }
         }
+        Ok(())
     }
 }
 
@@ -452,7 +454,9 @@ async fn pump(
                 Ok(permit) => permit.forget(),
                 Err(_) => return Exit::interrupt(None),
             }
-            out.chunk(request_id.clone(), values).await;
+            if let Err(error) = out.chunk(request_id.clone(), values).await {
+                return error.into_exit();
+            }
         }
         if let Some(exit) = failure {
             return exit;
@@ -514,4 +518,35 @@ async fn write_loop(
         }
     }
     let _ = sink.close().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kiln_protocol::orchestration::ShellStreamItem;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn typed_shell_item_is_encoded_as_a_socket_chunk() {
+        let (sender, mut receiver) = mpsc::channel(1);
+        let exit = pump(
+            futures::stream::iter([Ok(StreamItem::Shell(Box::new(
+                ShellStreamItem::Synchronized,
+            )))])
+            .boxed(),
+            Arc::new(Semaphore::new(STREAM_CREDIT)),
+            &Output::Socket(sender),
+            &1_u64.into(),
+        )
+        .await;
+
+        assert_eq!(exit, Exit::success(Value::Null));
+        let Some(Outgoing::Message(message)) = receiver.try_recv().ok() else {
+            panic!("expected a socket message");
+        };
+        assert_eq!(
+            serde_json::to_value(message).unwrap(),
+            json!({"_tag": "Chunk", "requestId": 1, "values": [{"kind": "synchronized"}]}),
+        );
+    }
 }

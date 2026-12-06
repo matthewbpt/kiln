@@ -514,6 +514,53 @@ async fn the_app_keeps_its_session_between_runs_so_devices_do_not_pile_up() {
     launched.shutdown().await;
 }
 
+#[tokio::test]
+async fn the_app_reconnects_over_websocket_after_its_embedded_server_stops() {
+    use kiln_app::model::ConnectionState::Connected;
+
+    let home = tempfile::tempdir().unwrap();
+    let launched = launch(
+        tokio::runtime::Handle::current(),
+        options(home.path(), Exposure::LocalOnly),
+    )
+    .await
+    .unwrap();
+    let host = launched.host.as_ref().unwrap();
+    let rx = launched.backend.subscribe();
+    let local_connection = |update: &Update| match update {
+        Update::EnvironmentUpserted(env) if env.label == "Local" => {
+            Some(env.connection == Connected)
+        }
+        _ => None,
+    };
+    next(&rx, "the embedded connection", |update| {
+        local_connection(update).filter(|connected| *connected)
+    })
+    .await;
+
+    host.shutdown().await;
+    next(&rx, "the embedded connection to close", |update| {
+        local_connection(update).filter(|connected| !connected)
+    })
+    .await;
+
+    let mut server_options = ServerOptions::new(home.path().to_path_buf());
+    server_options.host = "127.0.0.1".into();
+    server_options.port = host.status().port;
+    let app = App::open(server_options).unwrap();
+    let registry = app.default_registry();
+    let server = app.serve(registry).await.unwrap();
+    next(
+        &rx,
+        "the WebSocket connection to the replacement server",
+        |update| local_connection(update).filter(|connected| *connected),
+    )
+    .await;
+
+    launched.shutdown().await;
+    server.shutdown().await;
+}
+
 trait IntoModel {
     fn into_model(self) -> kiln_app::model::network::Hosting;
 }

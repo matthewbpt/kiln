@@ -492,13 +492,23 @@ pub type EmbeddedChannels = (
     tokio::sync::mpsc::UnboundedSender<kiln_protocol::rpc::ClientMessage>,
 );
 
+#[derive(Debug, thiserror::Error)]
+pub enum EmbeddedOpenError {
+    #[error("server is shutting down")]
+    ServerStopped,
+    #[error(transparent)]
+    Auth(#[from] auth::AuthError),
+}
+
 impl EmbeddedRpc {
     /// Reuses the desktop's HTTP session identity, without issuing a WebSocket ticket.
-    pub fn open(&self, token: &str) -> Result<EmbeddedChannels, auth::AuthError> {
+    ///
+    /// The request channel is deliberately unbounded. Only the trusted desktop client in this
+    /// process may hold its sender. The reply channel is bounded to 64 messages, so a slow reader
+    /// still applies backpressure to the server. Never expose this endpoint to untrusted callers.
+    pub fn open(&self, token: &str) -> Result<EmbeddedChannels, EmbeddedOpenError> {
         if self.state.shutdown.has_changed().is_err() || *self.state.shutdown.borrow() {
-            return Err(auth::AuthError::Internal(anyhow::anyhow!(
-                "server is shutting down"
-            )));
+            return Err(EmbeddedOpenError::ServerStopped);
         }
         let revoked = self.state.connections.subscribe_revocations();
         let session = Arc::new(self.state.auth_store.authenticate_access_token(token)?);

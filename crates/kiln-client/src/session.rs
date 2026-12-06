@@ -478,7 +478,7 @@ async fn handle_command(
     outgoing
         .send(message)
         .await
-        .map_err(|()| SessionClosed::Protocol("socket closed while sending".into()))
+        .map_err(|()| SessionClosed::Protocol("connection closed while sending".into()))
 }
 
 fn numeric_id(id: &RequestId) -> Option<u64> {

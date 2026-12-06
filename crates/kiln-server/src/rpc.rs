@@ -48,7 +48,7 @@ pub type RpcResult<T> = Result<T, RpcError>;
 #[derive(Debug, Clone)]
 pub struct RpcContext {
     pub session: Arc<Session>,
-    /// The WebSocket this request arrived on. Unique per connection, so a handler can tell two
+    /// The RPC connection this request arrived on. Unique per connection, so a handler can tell two
     /// clients of one auth session apart (T3's `metadata.client.id`).
     pub connection_id: u64,
 }
@@ -201,6 +201,6 @@ fn decode<P: DeserializeOwned>(payload: Value) -> Result<P, String> {
     serde_json::from_value(payload).map_err(|error| error.to_string())
 }
 
-fn encode<R: Serialize>(value: &R) -> RpcResult<Value> {
+pub(crate) fn encode<R: Serialize>(value: &R) -> RpcResult<Value> {
     serde_json::to_value(value).map_err(RpcError::defect)
 }
