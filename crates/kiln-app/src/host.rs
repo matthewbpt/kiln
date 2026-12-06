@@ -179,6 +179,15 @@ impl ServerControl {
         self.status.subscribe()
     }
 
+    /// The RPC endpoint exists only when this app owns the running server.
+    pub async fn embedded_rpc(&self) -> Option<kiln_server::EmbeddedRpc> {
+        self.running
+            .lock()
+            .await
+            .as_ref()
+            .map(RunningServer::embedded_rpc)
+    }
+
     /// The loopback address of the server (embedded or attached), when one runs.
     pub fn loopback_addr(&self) -> Option<SocketAddr> {
         let status = self.status.borrow();

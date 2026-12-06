@@ -5,13 +5,18 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Context as _;
-use kiln_client::connection::WsConnector;
+use kiln_client::connection::{
+    ConnectError, Connection, Connector, WsConnector, establish_session,
+};
 use kiln_client::credentials::{CredentialStore, EnvironmentRecord, FileCredentialStore};
+use kiln_client::observable::Observable;
 use kiln_client::pairing::{ClientIdentity, PairingTarget};
 use kiln_client::registry::EnvironmentRegistry;
+use kiln_client::session::RpcSession;
 use kiln_client::supervisor::BackoffPolicy;
-use kiln_server::DEFAULT_PORT;
-use kiln_server::auth::{PairingOptions, issue_pairing_credential};
+use kiln_protocol::server_config::ServerConfig;
+use kiln_server::auth::{AuthError, PairingOptions, issue_pairing_credential};
+use kiln_server::{DEFAULT_PORT, EmbeddedRpc};
 use tokio::runtime::Handle;
 
 use crate::client::ClientBackend;
@@ -95,12 +100,25 @@ pub async fn launch(handle: Handle, options: LaunchOptions) -> anyhow::Result<La
 
     // Without a server of its own the app does not show this machine's own saved record.
     let own_id = kiln_server::environment::load_or_create_environment_id(&options.home).ok();
+    let ws = WsConnector::default();
+    let embedded = match (&host, &local_id) {
+        (Some(host), Some(id)) => host.embedded_rpc().await.map(|rpc| (id.clone(), rpc)),
+        _ => None,
+    };
+    let connector: Arc<dyn Connector> = match embedded {
+        Some((environment_id, rpc)) => Arc::new(LocalConnector {
+            environment_id,
+            rpc,
+            ws,
+        }),
+        None => Arc::new(ws),
+    };
     let registry = Arc::new(EnvironmentRegistry::new(
         Arc::new(SkipEnvironment {
             inner: FileCredentialStore::new(options.home.join("environments")),
             skipped: if local_id.is_none() { own_id } else { None },
         }),
-        Arc::new(WsConnector::default()),
+        connector,
         BackoffPolicy::default(),
     ));
     registry.load()?;
@@ -130,6 +148,38 @@ pub async fn launch(handle: Handle, options: LaunchOptions) -> anyhow::Result<La
         }
     }
     Ok(launch)
+}
+
+struct LocalConnector {
+    environment_id: String,
+    rpc: EmbeddedRpc,
+    ws: WsConnector,
+}
+
+#[async_trait::async_trait]
+impl Connector for LocalConnector {
+    async fn connect(
+        &self,
+        record: &EnvironmentRecord,
+        config: &Observable<Option<ServerConfig>>,
+    ) -> Result<Connection, ConnectError> {
+        if record.environment_id != self.environment_id {
+            return self.ws.connect(record, config).await;
+        }
+        self.ws.verify_environment(record).await?;
+        let (incoming, outgoing) = self.rpc.open(&record.token).map_err(|error| match error {
+            AuthError::InvalidCredential | AuthError::MissingCredential => {
+                ConnectError::Auth(error.to_string())
+            }
+            _ => ConnectError::Network(error.to_string()),
+        })?;
+        establish_session(
+            RpcSession::start_embedded(incoming, outgoing),
+            &record.environment_id,
+            config,
+        )
+        .await
+    }
 }
 
 /// The record of this machine's own server is only kept while the app runs it.

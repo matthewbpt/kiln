@@ -11,8 +11,8 @@ use futures::stream::BoxStream;
 use futures::{SinkExt, StreamExt};
 use kiln_protocol::auth::EnvironmentAuthorizationError;
 use kiln_protocol::rpc::{
-    ClientMessage, Exit, FRAME_PART_BYTES, Request, RequestId, ServerMessage, decode_client_frame,
-    encode_frame, split_frame, unknown_request_tag,
+    ClientMessage, EmbeddedMessage, Exit, FRAME_PART_BYTES, Request, RequestId, ServerMessage,
+    StreamItem, decode_client_frame, encode_frame, split_frame, unknown_request_tag,
 };
 use serde_json::Value;
 use tokio::sync::{Notify, Semaphore, mpsc};
@@ -39,6 +39,52 @@ pub(crate) struct SessionOptions {
 enum Outgoing {
     Message(ServerMessage),
     Close(u16, &'static str),
+}
+
+#[derive(Clone)]
+enum Output {
+    Socket(mpsc::Sender<Outgoing>),
+    Embedded(mpsc::Sender<EmbeddedMessage>),
+}
+
+impl Output {
+    async fn message(&self, message: ServerMessage) {
+        match self {
+            Self::Socket(out) => {
+                let _ = out.send(Outgoing::Message(message)).await;
+            }
+            Self::Embedded(out) => {
+                let _ = out.send(EmbeddedMessage::Message(message)).await;
+            }
+        }
+    }
+
+    async fn close(&self, code: u16, reason: &'static str) {
+        if let Self::Socket(out) = self {
+            let _ = out.send(Outgoing::Close(code, reason)).await;
+        }
+    }
+
+    async fn chunk(&self, request_id: RequestId, values: Vec<StreamItem>) {
+        match self {
+            Self::Socket(_) => {
+                let values = values
+                    .into_iter()
+                    .map(|item| match item {
+                        StreamItem::Value(value) => value,
+                        _ => unreachable!("the registry encodes socket stream items"),
+                    })
+                    .collect();
+                self.message(ServerMessage::Chunk { request_id, values })
+                    .await;
+            }
+            Self::Embedded(out) => {
+                let _ = out
+                    .send(EmbeddedMessage::Chunk { request_id, values })
+                    .await;
+            }
+        }
+    }
 }
 
 /// How a request is answered (`effect@4.1.6 src/rpc/RpcServer.ts` `handleRequest`).
@@ -71,12 +117,80 @@ pub(crate) async fn run(
     registry: Arc<Registry>,
     session: Arc<Session>,
     options: SessionOptions,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+    revoked: tokio::sync::broadcast::Receiver<String>,
+) {
+    let (sink, incoming) = socket.split();
+    let (out, out_rx) = mpsc::channel(64);
+    let writer = tokio::spawn(write_loop(sink, out_rx, options));
+    let incoming = incoming.map(|frame| match frame {
+        Ok(Message::Text(text)) => Input::Text(text.to_string()),
+        Ok(Message::Binary(bytes)) => Input::Text(String::from_utf8_lossy(&bytes).into_owned()),
+        Ok(Message::Ping(_) | Message::Pong(_)) => Input::Ignore,
+        Ok(Message::Close(_)) => Input::Close,
+        Err(error) => {
+            tracing::debug!(%error, "rpc socket read failed");
+            if is_capacity_error(&error) {
+                Input::TooLarge
+            } else {
+                Input::Close
+            }
+        }
+    });
+    run_session(
+        incoming,
+        registry,
+        session,
+        Output::Socket(out),
+        shutdown,
+        revoked,
+    )
+    .await;
+    if tokio::time::timeout(Duration::from_secs(1), writer)
+        .await
+        .is_err()
+    {
+        tracing::debug!("rpc writer did not finish in time");
+    }
+}
+
+enum Input {
+    Text(String),
+    Embedded(ClientMessage),
+    Ignore,
+    TooLarge,
+    Close,
+}
+
+pub(crate) async fn run_embedded(
+    mut incoming: mpsc::Receiver<ClientMessage>,
+    outgoing: mpsc::Sender<EmbeddedMessage>,
+    registry: Arc<Registry>,
+    session: Arc<Session>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+    revoked: tokio::sync::broadcast::Receiver<String>,
+) {
+    let incoming = futures::stream::poll_fn(|cx| incoming.poll_recv(cx)).map(Input::Embedded);
+    run_session(
+        incoming,
+        registry,
+        session,
+        Output::Embedded(outgoing),
+        shutdown,
+        revoked,
+    )
+    .await;
+}
+
+async fn run_session(
+    incoming: impl futures::Stream<Item = Input>,
+    registry: Arc<Registry>,
+    session: Arc<Session>,
+    out: Output,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
     mut revoked: tokio::sync::broadcast::Receiver<String>,
 ) {
-    let (sink, mut incoming) = socket.split();
-    let (out, out_rx) = mpsc::channel::<Outgoing>(64);
-    let writer = tokio::spawn(write_loop(sink, out_rx, options.clone()));
+    tokio::pin!(incoming);
     let in_flight: InFlightMap = Arc::default();
     let finished = Arc::new(Notify::new());
     let connection_id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
@@ -95,7 +209,7 @@ pub(crate) async fn run(
         let frame = tokio::select! {
             frame = incoming.next() => frame,
             () = &mut expiry => {
-                let _ = out.send(Outgoing::Close(1008, "session expired")).await;
+                out.close(1008, "session expired").await;
                 break;
             }
             () = finished.notified(), if ended => continue,
@@ -113,39 +227,35 @@ pub(crate) async fn run(
                     }
                 }
             } => {
-                let _ = out.send(Outgoing::Close(1008, "session revoked")).await;
+                out.close(1008, "session revoked").await;
                 break;
             }
             () = async { let _ = shutdown.wait_for(|stopping| *stopping).await; } => {
-                let _ = out.send(Outgoing::Close(1001, "server shutting down")).await;
+                out.close(1001, "server shutting down").await;
                 break;
             }
         };
-        let text = match frame {
-            None | Some(Ok(Message::Close(_))) => break,
-            Some(Ok(Message::Text(text))) => text.to_string(),
-            Some(Ok(Message::Binary(bytes))) => String::from_utf8_lossy(&bytes).into_owned(),
-            Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
-            Some(Err(error)) => {
-                tracing::debug!(%error, "rpc socket read failed");
-                if is_capacity_error(&error) {
-                    let _ = out.send(Outgoing::Close(1009, "message too large")).await;
+        let messages = match frame {
+            None | Some(Input::Close) => break,
+            Some(Input::Ignore) => continue,
+            Some(Input::TooLarge) => {
+                out.close(1009, "message too large").await;
+                break;
+            }
+            Some(Input::Embedded(message)) => vec![message],
+            Some(Input::Text(text)) => match decode_client_frame(&text) {
+                Ok(messages) => messages,
+                Err(error) => {
+                    send(
+                        &out,
+                        ServerMessage::Defect {
+                            defect: error.defect(),
+                        },
+                    )
+                    .await;
+                    continue;
                 }
-                break;
-            }
-        };
-        let messages = match decode_client_frame(&text) {
-            Ok(messages) => messages,
-            Err(error) => {
-                send(
-                    &out,
-                    ServerMessage::Defect {
-                        defect: error.defect(),
-                    },
-                )
-                .await;
-                continue;
-            }
+            },
         };
         for message in messages {
             match message {
@@ -202,13 +312,6 @@ pub(crate) async fn run(
     for (_, running) in in_flight.lock().unwrap().drain() {
         running.abort.abort();
     }
-    drop(out);
-    if tokio::time::timeout(Duration::from_secs(1), writer)
-        .await
-        .is_err()
-    {
-        tracing::debug!("rpc writer did not finish in time");
-    }
 }
 
 async fn start_request(
@@ -217,7 +320,7 @@ async fn start_request(
     session: &Arc<Session>,
     connection_id: u64,
     in_flight: &InFlightMap,
-    out: &mpsc::Sender<Outgoing>,
+    out: &Output,
     finished: &Arc<Notify>,
 ) {
     let id = request.id;
@@ -259,10 +362,13 @@ async fn start_request(
         return;
     }
 
-    let invocation = prepared(RpcContext {
-        session: session.clone(),
-        connection_id,
-    });
+    let invocation = prepared(
+        RpcContext {
+            session: session.clone(),
+            connection_id,
+        },
+        matches!(out, Output::Embedded(_)),
+    );
     let credit = matches!(invocation, Invocation::Stream(_))
         .then(|| Arc::new(Semaphore::new(STREAM_CREDIT)));
     let fiber_id = NEXT_FIBER_ID.fetch_add(1, Ordering::Relaxed);
@@ -329,9 +435,9 @@ async fn start_request(
 
 /// Sends a stream's items as `Chunk`s, holding back while [`STREAM_CREDIT`] chunks are un-acked.
 async fn pump(
-    stream: BoxStream<'static, RpcResult<Value>>,
+    stream: BoxStream<'static, RpcResult<StreamItem>>,
     credit: Arc<Semaphore>,
-    out: &mpsc::Sender<Outgoing>,
+    out: &Output,
     request_id: &RequestId,
 ) -> Exit {
     let mut batches = stream.ready_chunks(MAX_CHUNK_ITEMS);
@@ -355,14 +461,7 @@ async fn pump(
                 Ok(permit) => permit.forget(),
                 Err(_) => return Exit::interrupt(None),
             }
-            send(
-                out,
-                ServerMessage::Chunk {
-                    request_id: request_id.clone(),
-                    values,
-                },
-            )
-            .await;
+            out.chunk(request_id.clone(), values).await;
         }
         if let Some(exit) = failure {
             return exit;
@@ -377,15 +476,14 @@ fn is_capacity_error(error: &axum::Error) -> bool {
     text.contains("Space limit exceeded") || text.contains("too long")
 }
 
-async fn send_some(out: &mpsc::Sender<Outgoing>, message: Option<ServerMessage>) {
+async fn send_some(out: &Output, message: Option<ServerMessage>) {
     if let Some(message) = message {
         send(out, message).await;
     }
 }
 
-async fn send(out: &mpsc::Sender<Outgoing>, message: ServerMessage) {
-    // The socket is gone when this fails; the read loop is about to stop.
-    let _ = out.send(Outgoing::Message(message)).await;
+async fn send(out: &Output, message: ServerMessage) {
+    out.message(message).await;
 }
 
 async fn write_loop(

@@ -39,11 +39,8 @@ struct AppState {
     registry: Arc<Registry>,
 }
 
-pub(crate) fn router(server: Arc<ServerState>, registry: Registry) -> Router {
-    let state = AppState {
-        server,
-        registry: Arc::new(registry),
-    };
+pub(crate) fn router(server: Arc<ServerState>, registry: Arc<Registry>) -> Router {
+    let state = AppState { server, registry };
     Router::new()
         .route(WELL_KNOWN_ENVIRONMENT_PATH, get(environment_descriptor))
         .route("/api/auth/session", get(auth_session))

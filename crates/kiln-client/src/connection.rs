@@ -105,14 +105,7 @@ impl Connector for WsConnector {
         config: &Observable<Option<ServerConfig>>,
     ) -> Result<Connection, ConnectError> {
         let base = base_url(&record.base_url);
-        let descriptor = self.descriptor(&base).await?;
-        check_descriptor(&descriptor).map_err(|e| ConnectError::Incompatible(e.to_string()))?;
-        if descriptor.environment_id != record.environment_id {
-            return Err(ConnectError::EnvironmentMismatch {
-                expected: record.environment_id.clone(),
-                found: descriptor.environment_id,
-            });
-        }
+        self.verify_environment(record).await?;
         let ticket = self.ticket(&base, &record.token).await?;
         let url = format!(
             "{}ws?wsTicket={}&{ORCHESTRATION_PROTOCOL_QUERY_PARAM}={ORCHESTRATION_PROTOCOL_VERSION}&{FRAME_PARTS_QUERY_PARAM}=1",
@@ -132,6 +125,19 @@ impl Connector for WsConnector {
 }
 
 impl WsConnector {
+    /// Checks the HTTP descriptor before opening an RPC session.
+    pub async fn verify_environment(&self, record: &EnvironmentRecord) -> Result<(), ConnectError> {
+        let descriptor = self.descriptor(&base_url(&record.base_url)).await?;
+        check_descriptor(&descriptor).map_err(|e| ConnectError::Incompatible(e.to_string()))?;
+        if descriptor.environment_id != record.environment_id {
+            return Err(ConnectError::EnvironmentMismatch {
+                expected: record.environment_id.clone(),
+                found: descriptor.environment_id,
+            });
+        }
+        Ok(())
+    }
+
     async fn descriptor(&self, base: &str) -> Result<ExecutionEnvironmentDescriptor, ConnectError> {
         let response = self
             .http
@@ -201,7 +207,20 @@ pub async fn establish(
     expected_environment_id: &str,
     config: &Observable<Option<ServerConfig>>,
 ) -> Result<Connection, ConnectError> {
-    let session = RpcSession::start(io, session_config);
+    establish_session(
+        RpcSession::start(io, session_config),
+        expected_environment_id,
+        config,
+    )
+    .await
+}
+
+/// Waits for the initial config snapshot on either RPC transport.
+pub async fn establish_session(
+    session: RpcSession,
+    expected_environment_id: &str,
+    config: &Observable<Option<ServerConfig>>,
+) -> Result<Connection, ConnectError> {
     let mut stream = session.stream(
         "subscribeServerConfig",
         // `usageLimitsCommand` has the server list `/usage-limits` among a provider's commands
