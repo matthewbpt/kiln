@@ -111,7 +111,7 @@ Updated 2026-12-03. Done and merged (see the ticket rows above): the 2026-12-01 
 IMP1 (import from T3), DOG1 (dogfooding), BR1 (rebrand to Kiln), LNX1 (Linux window controls),
 ICON1 (app icon), MAC1 (`Kiln.app` and the login-shell environment), PKG1 (Linux .deb and AppImage). Kiln is now developed in Kiln.
 
-**Next, in this order** (found while dogfooding; ORC1, ORC2, ORC4 and NET1 are done, see their ticket rows): EFF1, EFF2, CAP1, PERF2, PERF3.
+**Next, in this order** (found while dogfooding; ORC1, ORC2, ORC4 and NET1 are done, see their ticket rows): EFF1, EFF2, CAP1.
 
 **To verify by hand:**
 
