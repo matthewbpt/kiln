@@ -1,6 +1,6 @@
 mod support;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kiln_client::connection::{ConnectError, Connection, Connector, establish_session};
@@ -14,9 +14,9 @@ use kiln_protocol::rpc::{ClientMessage, EmbeddedMessage, Request, StreamItem};
 use kiln_protocol::server_config::ServerConfig;
 use kiln_server::EmbeddedRpc;
 use serde_json::json;
-use support::{TestServer, fast_policy, registry, wait_for};
+use support::{TestServer, fast_policy, reconnected, registry, wait_for};
 
-struct EmbeddedConnector(EmbeddedRpc);
+struct EmbeddedConnector(Mutex<EmbeddedRpc>);
 
 #[async_trait::async_trait]
 impl Connector for EmbeddedConnector {
@@ -25,7 +25,12 @@ impl Connector for EmbeddedConnector {
         record: &EnvironmentRecord,
         config: &Observable<Option<ServerConfig>>,
     ) -> Result<Connection, ConnectError> {
-        let (incoming, outgoing) = self.0.open(&record.token).unwrap();
+        let (incoming, outgoing) = self
+            .0
+            .lock()
+            .unwrap()
+            .open(&record.token)
+            .map_err(|error| ConnectError::Network(error.to_string()))?;
         establish_session(
             RpcSession::start_embedded(incoming, outgoing),
             &record.environment_id,
@@ -37,7 +42,7 @@ impl Connector for EmbeddedConnector {
 
 #[tokio::test]
 async fn embedded_snapshots_stay_typed_and_both_clients_apply_the_same_updates() {
-    let server = TestServer::start().await;
+    let mut server = TestServer::start().await;
     let ws_registry = registry();
     let target = kiln_client::pairing::PairingTarget::from_host_and_code(
         &server.addr.to_string(),
@@ -85,7 +90,6 @@ async fn embedded_snapshots_stay_typed_and_both_clients_apply_the_same_updates()
             "orchestration.subscribeThread",
             json!({"threadId": thread_id}),
         )))
-        .await
         .unwrap();
     let reply = tokio::time::timeout(Duration::from_secs(10), incoming.recv())
         .await
@@ -101,15 +105,41 @@ async fn embedded_snapshots_stay_typed_and_both_clients_apply_the_same_updates()
         panic!("expected a thread snapshot");
     };
     assert_eq!(snapshot.projection.thread.title.len(), title_size);
-    drop((snapshot, incoming, outgoing));
+    drop(snapshot);
 
+    outgoing
+        .send(ClientMessage::Request(Request::new(
+            2,
+            "orchestration.subscribeShell",
+            json!({}),
+        )))
+        .unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(10), incoming.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        reply,
+        EmbeddedMessage::Chunk { request_id, values }
+            if request_id == 2_u64.into() && matches!(values.first(),
+                Some(StreamItem::Shell(item))
+                    if matches!(item.as_ref(), kiln_protocol::orchestration::ShellStreamItem::Snapshot { .. }))
+    ));
+    drop((incoming, outgoing));
+
+    let connector = Arc::new(EmbeddedConnector(Mutex::new(endpoint)));
     let embedded_registry = EnvironmentRegistry::new(
         Arc::new(MemoryCredentialStore::default()),
-        Arc::new(EmbeddedConnector(endpoint)),
+        connector.clone(),
         fast_policy(),
     );
     let embedded = embedded_registry.add(ws.record()).unwrap();
-    wait_for(embedded.shell(), |s| s.status == SyncStatus::Live).await;
+    for client in [&ws, &embedded] {
+        wait_for(client.shell(), |s| {
+            s.status == SyncStatus::Live && s.threads.contains_key(&thread_id)
+        })
+        .await;
+    }
 
     let ws_thread = ws.subscribe_thread(&thread_id);
     let embedded_thread = embedded.subscribe_thread(&thread_id);
@@ -160,4 +190,17 @@ async fn embedded_snapshots_stay_typed_and_both_clients_apply_the_same_updates()
         );
     }
     assert_eq!(*ws.shell().read(), *embedded.shell().read());
+
+    let old = embedded.session().unwrap();
+    server.restart(|_| {}).await;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), old.closed())
+            .await
+            .unwrap(),
+        kiln_client::session::SessionClosed::Remote
+    );
+    *connector.0.lock().unwrap() = server.server.as_ref().unwrap().embedded_rpc();
+    reconnected(&embedded, &old).await;
+    wait_for(embedded_thread.state(), |s| s.status == SyncStatus::Live).await;
+    assert_eq!(embedded_thread.state().read().cursor, Some(sequence));
 }

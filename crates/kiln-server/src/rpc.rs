@@ -1,4 +1,4 @@
-//! The WebSocket RPC method registry.
+//! The RPC method registry.
 //!
 //! Handlers are registered by method name with the scope the session must hold. Payloads are decoded
 //! into the handler's input type before the scope check, as Effect does; a payload that does not
@@ -73,7 +73,13 @@ pub(crate) enum Invocation {
     Stream(BoxStream<'static, RpcResult<StreamItem>>),
 }
 
-type Prepared = Box<dyn FnOnce(RpcContext, bool) -> Invocation + Send>;
+#[derive(Clone, Copy)]
+pub(crate) enum StreamEncoding {
+    Json,
+    Embedded,
+}
+
+type Prepared = Box<dyn FnOnce(RpcContext, StreamEncoding) -> Invocation + Send>;
 type Decoder = Arc<dyn Fn(Value) -> Result<Prepared, String> + Send + Sync>;
 
 pub(crate) struct Method {
@@ -137,8 +143,8 @@ impl Registry {
         F: Fn(RpcContext, P) -> S + Send + Sync + 'static,
         S: Stream<Item = RpcResult<R>> + Send + 'static,
     {
-        self.register_stream_items(name, scope, handler, move |item, embedded| {
-            if embedded {
+        self.register_stream_items(name, scope, handler, move |item, encoding| {
+            if matches!(encoding, StreamEncoding::Embedded) {
                 Ok(typed(Box::new(item)))
             } else {
                 encode(&item).map(StreamItem::Value)
@@ -151,7 +157,7 @@ impl Registry {
         name: &str,
         scope: AuthScope,
         handler: F,
-        map_item: impl Fn(R, bool) -> RpcResult<StreamItem> + Copy + Send + Sync + 'static,
+        map_item: impl Fn(R, StreamEncoding) -> RpcResult<StreamItem> + Copy + Send + Sync + 'static,
     ) where
         P: DeserializeOwned + Send + 'static,
         F: Fn(RpcContext, P) -> S + Send + Sync + 'static,
@@ -161,10 +167,10 @@ impl Registry {
         self.insert(name, scope, move |payload| {
             let payload: P = decode(payload)?;
             let handler = handler.clone();
-            Ok(Box::new(move |ctx, embedded| {
+            Ok(Box::new(move |ctx, encoding| {
                 Invocation::Stream(
                     handler(ctx, payload)
-                        .map(move |item| item.and_then(|value| map_item(value, embedded)))
+                        .map(move |item| item.and_then(|value| map_item(value, encoding)))
                         .boxed(),
                 )
             }))

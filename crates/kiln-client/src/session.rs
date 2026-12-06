@@ -1,4 +1,4 @@
-//! One RPC session over an already-open socket: request ids, unary calls, streams with `Ack` per
+//! One RPC session over WebSocket or in-process channels: request ids, unary calls, streams with `Ack` per
 //! consumed chunk, interrupts, keepalive and frame-part reassembly (`docs/reference/protocol.md`
 //! §2). Knows nothing about HTTP, auth or what the methods mean.
 //!
@@ -46,21 +46,20 @@ enum Transport {
     Socket(SocketIo),
     Embedded {
         incoming: mpsc::Receiver<EmbeddedMessage>,
-        outgoing: mpsc::Sender<ClientMessage>,
+        outgoing: mpsc::UnboundedSender<ClientMessage>,
     },
 }
 
-#[derive(Clone)]
 enum Sender {
     Socket(mpsc::Sender<String>),
-    Embedded(mpsc::Sender<ClientMessage>),
+    Embedded(mpsc::UnboundedSender<ClientMessage>),
 }
 
 impl Sender {
     async fn send(&self, message: ClientMessage) -> Result<(), ()> {
         match self {
             Self::Socket(sender) => sender.send(encode_frame(&message)).await.map_err(|_| ()),
-            Self::Embedded(sender) => sender.send(message).await.map_err(|_| ()),
+            Self::Embedded(sender) => sender.send(message).map_err(|_| ()),
         }
     }
 }
@@ -152,9 +151,11 @@ impl RpcSession {
         Self::start_transport(Transport::Socket(io), config)
     }
 
+    /// Starts a session on in-process channels. Requests are queued without waiting so the
+    /// session can keep draining the bounded reply channel while the server sends replies.
     pub fn start_embedded(
         incoming: mpsc::Receiver<EmbeddedMessage>,
-        outgoing: mpsc::Sender<ClientMessage>,
+        outgoing: mpsc::UnboundedSender<ClientMessage>,
     ) -> Self {
         Self::start_transport(
             Transport::Embedded { incoming, outgoing },

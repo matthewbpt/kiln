@@ -141,6 +141,23 @@ async fn embedded_rpc_reaches_ready_and_closes_on_server_shutdown() {
         .unwrap();
     assert!(probe.get("serverTime").is_some());
 
+    let calls = (0..512).map(|_| {
+        connection
+            .session
+            .call("unknown.method", serde_json::Value::Null)
+    });
+    let results = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        futures::future::join_all(calls),
+    )
+    .await
+    .expect("the client must keep draining responses while sending requests");
+    assert!(
+        results
+            .into_iter()
+            .all(|result| matches!(result, Err(kiln_client::session::RpcError::Die(_))))
+    );
+
     running.shutdown().await;
     assert_eq!(
         tokio::time::timeout(

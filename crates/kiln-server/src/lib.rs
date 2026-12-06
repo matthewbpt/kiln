@@ -488,13 +488,13 @@ pub struct EmbeddedRpc {
 
 pub type EmbeddedChannels = (
     tokio::sync::mpsc::Receiver<kiln_protocol::rpc::EmbeddedMessage>,
-    tokio::sync::mpsc::Sender<kiln_protocol::rpc::ClientMessage>,
+    tokio::sync::mpsc::UnboundedSender<kiln_protocol::rpc::ClientMessage>,
 );
 
 impl EmbeddedRpc {
     /// Reuses the desktop's HTTP session identity, without issuing a WebSocket ticket.
     pub fn open(&self, token: &str) -> Result<EmbeddedChannels, auth::AuthError> {
-        if *self.state.shutdown.borrow() {
+        if self.state.shutdown.has_changed().is_err() || *self.state.shutdown.borrow() {
             return Err(auth::AuthError::Internal(anyhow::anyhow!(
                 "server is shutting down"
             )));
@@ -503,7 +503,7 @@ impl EmbeddedRpc {
         let session = Arc::new(self.state.auth_store.authenticate_access_token(token)?);
         self.state.auth_store.record_connection(&session.id);
         let connected = self.state.connections.connect(&session.id);
-        let (outgoing, requests) = tokio::sync::mpsc::channel(64);
+        let (outgoing, requests) = tokio::sync::mpsc::unbounded_channel();
         let (replies, incoming) = tokio::sync::mpsc::channel(64);
         let registry = self.registry.clone();
         let shutdown = self.state.shutdown.clone();

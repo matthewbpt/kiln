@@ -1,5 +1,5 @@
-//! One RPC WebSocket connection: Effect RPC framing, per-stream ack credit, interrupts, ping/pong,
-//! the 20 s heartbeat and `frameParts` splitting. See `docs/reference/protocol.md` §2.
+//! One RPC connection with per-stream ack credit and interrupts. WebSocket connections also handle
+//! Effect RPC framing, ping/pong, the heartbeat and `frameParts` splitting. See `docs/reference/protocol.md` §2.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -19,7 +19,7 @@ use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio::task::AbortHandle;
 
 use crate::auth::Session;
-use crate::rpc::{Invocation, Registry, RpcContext, RpcResult};
+use crate::rpc::{Invocation, Registry, RpcContext, RpcResult, StreamEncoding};
 
 /// Un-acked chunks a stream may have in flight (T3's output window, `OutputProtocol.ts`).
 pub const STREAM_CREDIT: usize = 8;
@@ -163,7 +163,7 @@ enum Input {
 }
 
 pub(crate) async fn run_embedded(
-    mut incoming: mpsc::Receiver<ClientMessage>,
+    mut incoming: mpsc::UnboundedReceiver<ClientMessage>,
     outgoing: mpsc::Sender<EmbeddedMessage>,
     registry: Arc<Registry>,
     session: Arc<Session>,
@@ -246,12 +246,9 @@ async fn run_session(
             Some(Input::Text(text)) => match decode_client_frame(&text) {
                 Ok(messages) => messages,
                 Err(error) => {
-                    send(
-                        &out,
-                        ServerMessage::Defect {
-                            defect: error.defect(),
-                        },
-                    )
+                    out.message(ServerMessage::Defect {
+                        defect: error.defect(),
+                    })
                     .await;
                     continue;
                 }
@@ -294,16 +291,13 @@ async fn run_session(
                         }
                     }
                     let fiber_id = running.map(|running| running.fiber_id);
-                    send(
-                        &out,
-                        ServerMessage::Exit {
-                            request_id,
-                            exit: Exit::interrupt(fiber_id),
-                        },
-                    )
+                    out.message(ServerMessage::Exit {
+                        request_id,
+                        exit: Exit::interrupt(fiber_id),
+                    })
                     .await;
                 }
-                ClientMessage::Ping => send(&out, ServerMessage::Pong).await,
+                ClientMessage::Ping => out.message(ServerMessage::Pong).await,
                 ClientMessage::Eof => ended = true,
             }
         }
@@ -367,20 +361,20 @@ async fn start_request(
             session: session.clone(),
             connection_id,
         },
-        matches!(out, Output::Embedded(_)),
+        match out {
+            Output::Socket(_) => StreamEncoding::Json,
+            Output::Embedded(_) => StreamEncoding::Embedded,
+        },
     );
     let credit = matches!(invocation, Invocation::Stream(_))
         .then(|| Arc::new(Semaphore::new(STREAM_CREDIT)));
     let fiber_id = NEXT_FIBER_ID.fetch_add(1, Ordering::Relaxed);
 
     if reply == Reply::Discard {
-        send(
-            out,
-            ServerMessage::Exit {
-                request_id: id.clone(),
-                exit: Exit::success(Value::Null),
-            },
-        )
+        out.message(ServerMessage::Exit {
+            request_id: id.clone(),
+            exit: Exit::success(Value::Null),
+        })
         .await;
     }
 
@@ -410,13 +404,10 @@ async fn start_request(
             // An interrupted request was already answered; silent ones never are.
             let still_running = in_flight.lock().unwrap().remove(&id).is_some();
             if still_running && reply == Reply::Normal {
-                send(
-                    &out,
-                    ServerMessage::Exit {
-                        request_id: id,
-                        exit,
-                    },
-                )
+                out.message(ServerMessage::Exit {
+                    request_id: id,
+                    exit,
+                })
                 .await;
             }
             finished.notify_one();
@@ -478,12 +469,8 @@ fn is_capacity_error(error: &axum::Error) -> bool {
 
 async fn send_some(out: &Output, message: Option<ServerMessage>) {
     if let Some(message) = message {
-        send(out, message).await;
+        out.message(message).await;
     }
-}
-
-async fn send(out: &Output, message: ServerMessage) {
-    out.message(message).await;
 }
 
 async fn write_loop(
