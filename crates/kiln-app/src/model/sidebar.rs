@@ -20,7 +20,7 @@
 //!   completion). Finishing also moves it to the top: the sort key is the latest run request or
 //!   completion, as in T3's inbox.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use chrono::{DateTime, Duration, Utc};
 
@@ -263,9 +263,11 @@ impl AppState {
     /// for a moment (T3's inbox return tracker), unless they need the user or were moved by
     /// hand. Call before reading the list; [`Self::next_wake`] says when to call again.
     pub fn tick(&mut self, now: DateTime<Utc>) {
-        let mut holds: HashMap<ThreadId, WorkingHold> = HashMap::with_capacity(self.threads.len());
+        // Updated in place: this runs on every frame, and most threads already have a hold.
+        let mut holds = std::mem::take(&mut self.working_holds);
+        holds.retain(|id, _| self.threads.contains_key(id));
         for thread in self.threads.values() {
-            let previous = self.working_holds.get(&thread.id);
+            let previous = holds.get(&thread.id);
             let actual = self.is_working(&thread.id);
             let a = &thread.activity;
             let placement = (actual || previous.is_some_and(|p| p.working)).then(|| Placement {
@@ -297,15 +299,18 @@ impl AppState {
                         .unwrap_or(now + WORKING_EXIT_GRACE)
                 });
             let working = actual || deadline.is_some_and(|d| d > now);
-            holds.insert(
-                thread.id.clone(),
-                WorkingHold {
-                    working,
-                    deadline: if working { deadline } else { None },
-                    placement,
-                    ended_at: a.run_completed_at,
-                },
-            );
+            let hold = WorkingHold {
+                working,
+                deadline: if working { deadline } else { None },
+                placement,
+                ended_at: a.run_completed_at,
+            };
+            match holds.get_mut(&thread.id) {
+                Some(slot) => *slot = hold,
+                None => {
+                    holds.insert(thread.id.clone(), hold);
+                }
+            }
         }
         self.working_holds = holds;
     }
@@ -392,17 +397,18 @@ impl AppState {
                 done: status == ThreadStatus::Idle && thread.has_unseen_completion(),
                 subtitle,
             };
-            let both = format!("{} · {}", project.name, env.label);
+            // Shelf rows name both; `main` rows get their subtitle below, by mode.
+            let both = || format!("{} · {}", project.name, env.label);
             if thread.archived {
                 main.push(row(String::new()));
             } else if thread.is_snoozed(now) {
-                snoozed.push(row(both));
+                snoozed.push(row(both()));
             } else if thread.activity.settled {
-                settled.push(row(both));
+                settled.push(row(both()));
             } else if thread.activity.pinned_at.is_some() {
-                pinned.push(row(both));
+                pinned.push(row(both()));
             } else if self.is_working_now(thread) {
-                working.push(row(both));
+                working.push(row(both()));
             } else {
                 main.push(row(String::new()));
             }

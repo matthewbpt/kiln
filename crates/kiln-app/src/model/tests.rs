@@ -227,6 +227,125 @@ fn status_derivation_prefers_approval_then_running_then_error() {
     assert_eq!(th.status(), ThreadStatus::Error);
 }
 
+/// The full matrix `thread_status` resolves: the pending approval comes from the loaded
+/// transcript when there is one (the shell's flag is then ignored) and from the shell otherwise;
+/// an in-flight send reads as running; then the session and the last error decide.
+#[test]
+fn thread_status_matrix() {
+    let a1 = ThreadId::new("a1");
+    let shell = |session: Option<SessionStatus>, pending: bool, error: Option<&str>| {
+        let mut th = thread("a1", "a", 1);
+        th.session = session;
+        th.has_pending_approval = pending;
+        th.last_error = error.map(str::to_owned);
+        th
+    };
+    let status_of = |th: ThreadShell, transcript: Option<Vec<TranscriptItem>>, sending: bool| {
+        let mut s = state();
+        s.apply(Update::ThreadUpserted(th));
+        if let Some(items) = transcript {
+            s.apply(Update::TranscriptLoaded {
+                thread_id: a1.clone(),
+                items,
+            });
+        }
+        if sending {
+            s.select(&a1);
+            s.set_draft("hi");
+            s.submit_composer(t(10)).unwrap();
+        }
+        s.thread_status(&a1)
+    };
+    use SessionStatus as S;
+    use ThreadStatus as T;
+    let cases: Vec<(ThreadShell, Option<Vec<TranscriptItem>>, bool, T)> = vec![
+        // No transcript: the shell's own flag counts.
+        (shell(None, false, None), None, false, T::Idle),
+        (shell(Some(S::Ready), false, None), None, false, T::Idle),
+        (
+            shell(Some(S::Starting), false, None),
+            None,
+            false,
+            T::Running,
+        ),
+        (
+            shell(Some(S::Running), false, None),
+            None,
+            false,
+            T::Running,
+        ),
+        (shell(Some(S::Error), false, None), None, false, T::Error),
+        (
+            shell(Some(S::Stopped), false, Some("boom")),
+            None,
+            false,
+            T::Error,
+        ),
+        (
+            shell(Some(S::Interrupted), false, None),
+            None,
+            false,
+            T::Idle,
+        ),
+        (shell(Some(S::Running), true, None), None, false, T::Waiting),
+        (
+            shell(Some(S::Error), true, Some("boom")),
+            None,
+            false,
+            T::Waiting,
+        ),
+        // A loaded transcript overrides the shell's flag, both ways.
+        (
+            shell(Some(S::Running), true, None),
+            Some(vec![]),
+            false,
+            T::Running,
+        ),
+        (
+            shell(Some(S::Error), true, None),
+            Some(vec![]),
+            false,
+            T::Error,
+        ),
+        (
+            shell(None, true, Some("boom")),
+            Some(vec![]),
+            false,
+            T::Error,
+        ),
+        (shell(None, true, None), Some(vec![]), false, T::Idle),
+        (
+            shell(Some(S::Ready), false, None),
+            Some(vec![approval("ap", "r")]),
+            false,
+            T::Waiting,
+        ),
+        // An in-flight send is running, unless the user is needed.
+        (
+            shell(Some(S::Error), false, Some("boom")),
+            None,
+            true,
+            T::Running,
+        ),
+        (
+            shell(None, false, None),
+            Some(vec![approval("ap", "r")]),
+            true,
+            T::Waiting,
+        ),
+        (
+            shell(Some(S::Error), true, None),
+            Some(vec![]),
+            true,
+            T::Running,
+        ),
+    ];
+    for (i, (th, transcript, sending, want)) in cases.into_iter().enumerate() {
+        assert_eq!(status_of(th, transcript, sending), Some(want), "case {i}");
+    }
+    assert_eq!(state().thread_status(&ThreadId::new("nope")), None);
+}
+
 #[test]
 fn optimistic_send_shows_running_until_backend_reports_the_thread() {
     let mut s = state();

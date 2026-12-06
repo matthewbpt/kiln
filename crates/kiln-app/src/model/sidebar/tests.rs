@@ -737,6 +737,22 @@ fn a_thread_that_stops_working_stays_in_working_for_two_seconds() {
 }
 
 #[test]
+fn a_removed_thread_forgets_its_working_hold() {
+    let mut s = world(vec![working("w", "docs", 1)]);
+    s.tick(t(10));
+    s.apply(Update::ThreadRemoved(ThreadId::new("w")));
+    s.tick(t(10));
+    assert_eq!(s.next_wake(t(10)), None);
+
+    // Back as a finished thread, it starts with no hold to carry it through a grace.
+    let mut done = finished("w", "docs", 1, 10);
+    done.activity.last_user_message_at = Some(t(1));
+    s.apply(Update::ThreadUpserted(done));
+    s.tick(t(10));
+    assert_eq!(s.sidebar_list_at(t(10)).working.count, 0);
+}
+
+#[test]
 fn the_exit_grace_does_not_hold_a_thread_that_needs_the_user_or_was_moved() {
     for (name, edit) in [
         (

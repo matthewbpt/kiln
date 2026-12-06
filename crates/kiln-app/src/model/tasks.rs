@@ -93,6 +93,35 @@ pub struct Task {
     pub detail: Option<TaskDetail>,
 }
 
+impl TaskStatus {
+    /// The status of a task built from its child's shell, whose thread status is `status`.
+    fn of_shell(shell: &ThreadShell, status: ThreadStatus) -> Self {
+        match status {
+            ThreadStatus::Running => Self::Working,
+            ThreadStatus::Waiting => Self::Waiting,
+            ThreadStatus::Error => Self::Failed,
+            // Stopped by hand (or a restart): not going, and not finished either.
+            ThreadStatus::Idle
+                if matches!(
+                    shell.session,
+                    Some(SessionStatus::Interrupted | SessionStatus::Stopped)
+                ) =>
+            {
+                Self::Cancelled
+            }
+            ThreadStatus::Idle if shell.activity.run_completed_at.is_some() => Self::Done,
+            ThreadStatus::Idle => Self::Working,
+        }
+    }
+}
+
+/// How many tasks a thread has, and how many of them are still going.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TaskCounts {
+    pub total: usize,
+    pub active: usize,
+}
+
 impl Task {
     fn from_shell(shell: &ThreadShell, status: ThreadStatus) -> Self {
         Self {
@@ -101,22 +130,7 @@ impl Task {
             child: Some(shell.id.clone()),
             provider: Some(shell.model.provider),
             model: Some(shell.model.model.clone()),
-            status: match status {
-                ThreadStatus::Running => TaskStatus::Working,
-                ThreadStatus::Waiting => TaskStatus::Waiting,
-                ThreadStatus::Error => TaskStatus::Failed,
-                // Stopped by hand (or a restart): not going, and not finished either.
-                ThreadStatus::Idle
-                    if matches!(
-                        shell.session,
-                        Some(SessionStatus::Interrupted | SessionStatus::Stopped)
-                    ) =>
-                {
-                    TaskStatus::Cancelled
-                }
-                ThreadStatus::Idle if shell.activity.run_completed_at.is_some() => TaskStatus::Done,
-                ThreadStatus::Idle => TaskStatus::Working,
-            },
+            status: TaskStatus::of_shell(shell, status),
             native: false,
             machine: None,
             follow_up: false,
@@ -168,27 +182,11 @@ impl AppState {
     /// The tasks and subagents `parent` started: working ones first, then the newest.
     pub fn tasks(&self, parent: &ThreadId) -> Vec<Task> {
         let mut tasks = self.tasks.get(parent).cloned().unwrap_or_default();
-        let known: HashSet<ThreadId> = tasks.iter().filter_map(|t| t.child.clone()).collect();
-        let parent_env = self.environment_of(parent);
-        let from_shells: Vec<&ThreadShell> = self
-            .threads
-            .values()
-            .filter(|thread| !known.contains(&thread.id))
-            // A read of a task on another machine is that task's row already.
-            .filter(|thread| !self.is_linked(&thread.id))
-            .filter(|thread| {
-                let lineage = &thread.lineage;
-                (lineage.subagent && lineage.parent.as_ref() == Some(parent))
-                    || lineage.delegated_from.as_ref().is_some_and(|from| {
-                        &from.thread_id == parent
-                            && parent_env.is_some_and(|env| env.id == from.environment_id)
-                    })
-            })
+        let from_shells: Vec<Task> = self
+            .shell_tasks(parent)
+            .map(|(shell, status)| Task::from_shell(shell, status))
             .collect();
-        tasks.extend(from_shells.into_iter().map(|shell| {
-            let status = self.thread_status(&shell.id).unwrap_or(ThreadStatus::Idle);
-            Task::from_shell(shell, status)
-        }));
+        tasks.extend(from_shells);
         for task in &mut tasks {
             task.machine = self.task_machine(task);
         }
@@ -205,10 +203,50 @@ impl AppState {
 
     /// How many tasks of `parent` are still going (the Tasks tab's badge).
     pub fn active_task_count(&self, parent: &ThreadId) -> usize {
-        self.tasks(parent)
-            .iter()
-            .filter(|t| t.status.is_active())
-            .count()
+        self.task_counts(parent).active
+    }
+
+    /// What [`Self::tasks`] counts, without building the list (the UI reads it every frame).
+    pub fn task_counts(&self, parent: &ThreadId) -> TaskCounts {
+        let rows = self.tasks.get(parent).map_or(&[][..], Vec::as_slice);
+        let from_shells = self
+            .shell_tasks(parent)
+            .map(|(shell, status)| TaskStatus::of_shell(shell, status));
+        rows.iter().map(|task| task.status).chain(from_shells).fold(
+            TaskCounts::default(),
+            |counts, status| TaskCounts {
+                total: counts.total + 1,
+                active: counts.active + usize::from(status.is_active()),
+            },
+        )
+    }
+
+    /// The children of `parent` its projection does not list (yet), with their thread status:
+    /// its subagents, and the threads it delegated to a linked environment.
+    fn shell_tasks<'a>(
+        &'a self,
+        parent: &'a ThreadId,
+    ) -> impl Iterator<Item = (&'a ThreadShell, ThreadStatus)> + 'a {
+        let rows = self.tasks.get(parent).map_or(&[][..], Vec::as_slice);
+        let parent_env = self.environment_of(parent);
+        self.threads
+            .values()
+            .filter(move |thread| {
+                let lineage = &thread.lineage;
+                (lineage.subagent && lineage.parent.as_ref() == Some(parent))
+                    || lineage.delegated_from.as_ref().is_some_and(|from| {
+                        &from.thread_id == parent
+                            && parent_env.is_some_and(|env| env.id == from.environment_id)
+                    })
+            })
+            // A projection row for the child wins.
+            .filter(move |thread| !rows.iter().any(|t| t.child.as_ref() == Some(&thread.id)))
+            // A read of a task on another machine is that task's row already.
+            .filter(|thread| !self.is_linked(&thread.id))
+            .map(|thread| {
+                let status = self.thread_status(&thread.id).unwrap_or(ThreadStatus::Idle);
+                (thread, status)
+            })
     }
 
     pub(super) fn environment_of(&self, thread: &ThreadId) -> Option<&Environment> {
