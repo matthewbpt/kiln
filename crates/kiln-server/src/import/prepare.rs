@@ -9,6 +9,8 @@
 //!   does not exist here is dropped;
 //! - work that was in flight at the source cannot finish here, so it is closed as interrupted.
 
+use std::sync::Arc;
+
 use kiln_protocol::import::{ApplyThreadInput, ImportNote, NoteKind, PathRemap};
 use kiln_protocol::orchestration::{
     ItemStatus, NodeStatus, ProviderThreadStatus, ProviderTurnStatus, RunAttemptStatus, RunStatus,
@@ -164,13 +166,14 @@ pub(crate) fn prepare(
             request.resolved_at.get_or_insert(closed_at);
         }
     }
-    for item in &mut p.turn_items {
+    for item in Arc::make_mut(&mut p.turn_items) {
         if let TurnItem::Known(known) = item
             && matches!(
                 known.status,
                 ItemStatus::Pending | ItemStatus::Running | ItemStatus::Waiting
             )
         {
+            let known = Arc::make_mut(known);
             known.status = ItemStatus::Interrupted;
             known.completed_at.get_or_insert(closed_at);
         }

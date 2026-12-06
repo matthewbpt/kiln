@@ -105,7 +105,7 @@ pub(crate) fn events_for(
             EventBody::RuntimeRequestUpdated(request.clone()),
         );
     }
-    for message in &projection.messages {
+    for message in projection.messages.iter() {
         push(
             message.run_id.clone(),
             message.node_id.clone(),

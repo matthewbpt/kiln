@@ -4,6 +4,8 @@
 //! (`applyToProjection`, `ProjectionStore.ts:1052`). Unknown event types leave the projection
 //! untouched.
 
+use std::sync::Arc;
+
 use kiln_protocol::orchestration::{
     AppThread, DomainEvent, EventBody, InputIntent, KnownTurnItem, ProjectedTurnItem, Run,
     RunAttemptStatus, RunStatus, ThreadChange, ThreadProjection, TurnItem, TurnItemBody,
@@ -23,14 +25,14 @@ pub fn empty_projection(thread: AppThread, at: Timestamp) -> ThreadProjection {
         provider_threads: vec![],
         provider_turns: vec![],
         runtime_requests: vec![],
-        messages: vec![],
+        messages: Arc::default(),
         plans: vec![],
-        turn_items: vec![],
+        turn_items: Arc::default(),
         checkpoint_scopes: vec![],
         checkpoints: vec![],
         context_handoffs: vec![],
         context_transfers: vec![],
-        visible_turn_items: vec![],
+        visible_turn_items: Arc::default(),
         updated_at: at,
     }
 }
@@ -181,15 +183,19 @@ pub fn apply(projection: &mut ThreadProjection, event: &DomainEvent) {
         }
         EventBody::MessageUpdated(message) => {
             touch(projection);
-            upsert_by(&mut projection.messages, (**message).clone(), |a, b| {
-                a.id == b.id
-            });
+            upsert_by(
+                Arc::make_mut(&mut projection.messages),
+                (**message).clone(),
+                |a, b| a.id == b.id,
+            );
         }
         EventBody::TurnItemUpdated(item) => {
             touch(projection);
-            upsert_by(&mut projection.turn_items, item.clone(), |a, b| {
-                turn_item_id(a) == turn_item_id(b)
-            });
+            upsert_by(
+                Arc::make_mut(&mut projection.turn_items),
+                item.clone(),
+                |a, b| turn_item_id(a) == turn_item_id(b),
+            );
             refresh_visible_turn_items(projection);
         }
         EventBody::PlanUpdated(plan) => {
@@ -282,7 +288,7 @@ pub fn refresh_visible_turn_items(projection: &mut ThreadProjection) {
             item: item.clone(),
         })
         .collect();
-    projection.visible_turn_items = rows;
+    projection.visible_turn_items = Arc::new(rows);
 }
 
 /// A run that never started: queued, or cancelled before it ran (`isHeldRun`).

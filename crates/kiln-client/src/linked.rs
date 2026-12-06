@@ -7,6 +7,7 @@
 //! is the failure: the linked environment may be out of reach, the link gone or the thread
 //! deleted, and the user is told which.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use kiln_protocol::ids::ThreadId;
@@ -330,12 +331,15 @@ fn merge_older(
             })
             .map(|row| row.item.clone())
             .collect();
-        projection.turn_items.splice(0..0, own);
-        page.append(&mut projection.visible_turn_items);
-        projection.visible_turn_items = page;
-        for (position, row) in projection.visible_turn_items.iter_mut().enumerate() {
+        Arc::make_mut(&mut projection.turn_items).splice(0..0, own);
+        match Arc::try_unwrap(std::mem::take(&mut projection.visible_turn_items)) {
+            Ok(rows) => page.extend(rows),
+            Err(rows) => page.extend(rows.iter().cloned()),
+        }
+        for (position, row) in page.iter_mut().enumerate() {
             row.position = position as u64;
         }
+        projection.visible_turn_items = Arc::new(page);
     }
     let have: std::collections::HashSet<_> = projection
         .subagents

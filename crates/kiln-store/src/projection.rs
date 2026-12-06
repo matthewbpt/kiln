@@ -11,6 +11,7 @@
 //! `thread.pull-request-link-updated`.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use kiln_protocol::ids::{ProjectId, ThreadId};
 use kiln_protocol::orchestration::{
@@ -545,14 +546,14 @@ pub(crate) fn load_projection(
         provider_threads: load_all(conn, &PROVIDER_THREADS, thread_id)?,
         provider_turns: load_all(conn, &TURNS, thread_id)?,
         runtime_requests: load_all(conn, &REQUESTS, thread_id)?,
-        messages: load_all(conn, &MESSAGES, thread_id)?,
+        messages: Arc::new(load_all(conn, &MESSAGES, thread_id)?),
         plans: load_all(conn, &PLANS, thread_id)?,
-        turn_items,
+        turn_items: turn_items.into(),
         checkpoint_scopes: load_all(conn, &SCOPES, thread_id)?,
         checkpoints: load_all(conn, &CHECKPOINTS, thread_id)?,
         context_handoffs: load_all(conn, &HANDOFFS, thread_id)?,
         context_transfers: load_all(conn, &TRANSFERS, thread_id)?,
-        visible_turn_items: Vec::new(),
+        visible_turn_items: Default::default(),
         updated_at: updated_at
             .parse()
             .map_err(|e| StoreError::Corrupt(format!("thread {thread_id} updatedAt: {e}")))?,

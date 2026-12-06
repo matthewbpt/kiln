@@ -4,7 +4,9 @@
 mod support;
 
 use kiln_domain::Rejection;
-use kiln_protocol::orchestration::{EventBody, SettledOverride, ShellThreadStatus, ThreadChange};
+use kiln_protocol::orchestration::{
+    EventBody, SettledOverride, ShellThreadStatus, ThreadChange, TurnItem,
+};
 use serde_json::json;
 use support::*;
 
@@ -497,4 +499,70 @@ fn auto_settle_set_opts_a_thread_out_and_back_in() {
             .flatten()
             .is_none()
     );
+}
+
+#[test]
+fn commands_share_untouched_timeline_items_in_a_large_thread() {
+    use std::sync::Arc;
+
+    let mut h = running_thread();
+    let mut projection = h.projection().clone();
+    let template = projection.turn_items[0].known().unwrap();
+    projection.turn_items = Arc::new(
+        (0..2350)
+            .map(|ordinal| {
+                let mut item = template.clone();
+                item.id = format!("history:{ordinal}").into();
+                item.ordinal = ordinal;
+                item.into()
+            })
+            .collect(),
+    );
+    kiln_domain::refresh_visible_turn_items(&mut projection);
+    let mut next = projection.clone();
+
+    let visited_at = h.now();
+    let root_node_id = h.run(1).root_node_id.clone().unwrap();
+    let mut decide_and_apply = |next: &mut _, command| {
+        let command = serde_json::from_value(command).unwrap();
+        let plan = kiln_domain::decide(&command, Some(next), &h.caps, h.now(), &mut h.ids).unwrap();
+        assert!(!plan.events.is_empty());
+        for event in &plan.events {
+            kiln_domain::apply(next, event);
+        }
+    };
+    decide_and_apply(
+        &mut next,
+        cmd(
+            "thread.visit",
+            json!({"visitedAt": visited_at, "opened": true}),
+        ),
+    );
+    assert!(Arc::ptr_eq(&projection.turn_items, &next.turn_items));
+    assert!(Arc::ptr_eq(
+        &projection.visible_turn_items,
+        &next.visible_turn_items,
+    ));
+
+    decide_and_apply(
+        &mut next,
+        cmd(
+            "link_request.record",
+            json!({
+                "runId": run_id(1),
+                "nodeId": root_node_id,
+                "turnItemId": "link-card",
+                "linkStatus": "pending",
+                "reason": "Run the tests",
+            }),
+        ),
+    );
+    assert_eq!(projection.turn_items.len(), 2350);
+    assert_eq!(next.turn_items.len(), 2351);
+    for (before, after) in projection.turn_items.iter().zip(next.turn_items.iter()) {
+        let (TurnItem::Known(before), TurnItem::Known(after)) = (before, after) else {
+            panic!("expected known turn items");
+        };
+        assert!(Arc::ptr_eq(before, after));
+    }
 }

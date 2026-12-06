@@ -8,6 +8,8 @@
 //! Deliberately not modelled: hiding queued runs' user items (`activeVisibleTurnItems`), partial
 //! (bounded) timelines and deduped bodies. This client opts into none of those.
 
+use std::sync::Arc;
+
 use kiln_protocol::orchestration::{
     DomainEvent, EventBody, ProjectedTurnItem, ThreadChange, ThreadProjection, TurnItem,
     TurnItemVisibility,
@@ -112,7 +114,11 @@ pub fn apply_thread_event(projection: &mut ThreadProjection, event: &DomainEvent
             upsert(&mut projection.runtime_requests, request.clone(), |r| &r.id);
         }
         EventBody::MessageUpdated(message) => {
-            upsert(&mut projection.messages, (**message).clone(), |m| &m.id);
+            upsert(
+                Arc::make_mut(&mut projection.messages),
+                (**message).clone(),
+                |m| &m.id,
+            );
         }
         EventBody::PlanUpdated(plan) => upsert(&mut projection.plans, plan.clone(), |p| &p.id),
         EventBody::TurnItemUpdated(item) => apply_turn_item(projection, item),
@@ -163,16 +169,16 @@ fn apply_turn_item(projection: &mut ThreadProjection, item: &TurnItem) {
         return;
     };
     // Streamed updates land on the newest items, so search from the end.
-    match projection
-        .turn_items
+    let items = Arc::make_mut(&mut projection.turn_items);
+    match items
         .iter()
         .rposition(|existing| existing.known().is_some_and(|k| k.id == known.id))
     {
-        Some(index) => projection.turn_items[index] = item.clone(),
-        None => projection.turn_items.push(item.clone()),
+        Some(index) => items[index] = item.clone(),
+        None => items.push(item.clone()),
     }
 
-    let rows = &mut projection.visible_turn_items;
+    let rows = Arc::make_mut(&mut projection.visible_turn_items);
     let existing = rows.iter().rposition(|row| row.source_item_id == known.id);
     if let Some(index) = existing
         && let Some(previous) = rows[index].item.known()
