@@ -88,13 +88,13 @@ impl SwitchableListener {
         // wildcard on one port, which conflict on Linux. Then the old socket has to go first.
         // Accepted connections are separate sockets and stay open.
         self.listener = None;
-        match TcpListener::bind((host, old.port())).await {
+        match bind_once_free((host, old.port())).await {
             Ok(listener) => {
                 let addr = listener.local_addr()?;
                 self.listener = Some(listener);
                 Ok(addr)
             }
-            Err(error) => match TcpListener::bind(old).await {
+            Err(error) => match bind_once_free(old).await {
                 Ok(listener) => {
                     self.listener = Some(listener);
                     Err(error)
@@ -104,6 +104,27 @@ impl SwitchableListener {
                     format!("{error}; and {old} could not be listened on again: {again}"),
                 )),
             },
+        }
+    }
+}
+
+/// How long a just-released port may stay held by another copy of its socket.
+const RELEASE_GRACE: Duration = Duration::from_secs(2);
+
+/// Binds `addr`, waiting out a port that is still in use because the socket just closed has
+/// another open copy: a child process spawned elsewhere in the server holds every descriptor
+/// between its fork and exec, so the port frees a moment later. Other errors fail at once.
+async fn bind_once_free(addr: impl tokio::net::ToSocketAddrs + Copy) -> io::Result<TcpListener> {
+    let deadline = tokio::time::Instant::now() + RELEASE_GRACE;
+    loop {
+        match TcpListener::bind(addr).await {
+            Err(error)
+                if error.kind() == io::ErrorKind::AddrInUse
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            result => return result,
         }
     }
 }
@@ -201,6 +222,24 @@ mod tests {
     async fn the_same_host_again_releases_the_old_socket_and_listens_there() {
         let (mut listener, _handle) = switchable(TcpListener::bind("127.0.0.1:0").await.unwrap());
         let addr = axum::serve::Listener::local_addr(&listener).unwrap();
+        assert_eq!(listener.switch("127.0.0.1").await.unwrap(), addr);
+        assert!(TcpStream::connect(addr).await.is_ok());
+    }
+
+    /// Closing the old socket does not free the port while another copy of it is open: a child
+    /// process between fork and exec holds every descriptor for a moment. The switch waits for
+    /// it rather than failing, and failing to listen anywhere.
+    #[tokio::test]
+    async fn a_briefly_held_copy_of_the_old_socket_does_not_fail_the_switch() {
+        let std = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        std.set_nonblocking(true).unwrap();
+        let copy = std.try_clone().unwrap();
+        let (mut listener, _handle) = switchable(TcpListener::from_std(std).unwrap());
+        let addr = axum::serve::Listener::local_addr(&listener).unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(copy);
+        });
         assert_eq!(listener.switch("127.0.0.1").await.unwrap(), addr);
         assert!(TcpStream::connect(addr).await.is_ok());
     }
