@@ -2,6 +2,8 @@
 //! (right-click, or the "…" button on a row), the rename prompt and the confirmation for
 //! destructive actions. What each action means lives in [`crate::model::manage`].
 
+use std::rc::Rc;
+
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -205,7 +207,7 @@ pub(super) fn project_group_menu(
 }
 
 /// The items of a thread's menu, after T3's `buildThreadActionMenuItems`.
-pub(super) fn thread_menu(workspace: Entity<Workspace>, info: ThreadMenu) -> MenuBuilder {
+pub(super) fn thread_menu(workspace: Entity<Workspace>, info: Rc<ThreadMenu>) -> MenuBuilder {
     Box::new(move |menu, window, cx| {
         let item = |label: &'static str,
                     run: fn(&mut Workspace, &ThreadMenu, &mut Window, &mut Context<Workspace>)| {

@@ -435,7 +435,13 @@ impl ThreadShell {
     /// Status precedence follows T3's `resolveSidebarThreadStatus`: requests
     /// for the user first, then a running turn, then failures.
     pub fn status(&self) -> ThreadStatus {
-        if self.has_pending_approval {
+        self.status_given(self.has_pending_approval)
+    }
+
+    /// [`Self::status`] with the pending approval decided by the caller (the loaded transcript
+    /// knows better than the shell's flag).
+    pub fn status_given(&self, pending_approval: bool) -> ThreadStatus {
+        if pending_approval {
             return ThreadStatus::Waiting;
         }
         match self.session {

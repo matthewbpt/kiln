@@ -745,3 +745,97 @@ fn a_follow_up_says_what_was_sent_on_one_line() {
         Some("Follow-up: Continue where you left off.")
     );
 }
+
+// ---- counting without building the list ---------------------------------------------------
+
+/// The counts must say what the full list says.
+fn assert_counts_match(s: &AppState, parent: &str) -> TaskCounts {
+    let parent = ThreadId::new(parent);
+    let tasks = s.tasks(&parent);
+    let counts = s.task_counts(&parent);
+    assert_eq!(
+        counts,
+        TaskCounts {
+            total: tasks.len(),
+            active: tasks.iter().filter(|t| t.status.is_active()).count(),
+        },
+        "counts for {parent:?}"
+    );
+    assert_eq!(s.active_task_count(&parent), counts.active);
+    counts
+}
+
+fn counts(total: usize, active: usize) -> TaskCounts {
+    TaskCounts { total, active }
+}
+
+#[test]
+fn counts_follow_the_list_across_upserts_and_removals() {
+    let mut running = child("c1", "app", "p");
+    running.session = Some(SessionStatus::Running);
+    let mut done = child("c2", "app", "p");
+    done.session = Some(SessionStatus::Ready);
+    done.activity.run_completed_at = Some(t(5));
+    let mut s = world(vec![
+        thread("p", "app"),
+        running,
+        done,
+        child("g", "app", "c1"),
+    ]);
+    assert_eq!(assert_counts_match(&s, "p"), counts(2, 1));
+    assert_eq!(assert_counts_match(&s, "c1"), counts(1, 1));
+
+    // A projection row for one child, and a native subagent without a thread.
+    let mut native = task("n2", None, TaskStatus::Waiting);
+    native.native = true;
+    load(
+        &mut s,
+        "p",
+        vec![task("n1", Some("c1"), TaskStatus::Done), native],
+    );
+    assert_eq!(assert_counts_match(&s, "p"), counts(3, 1));
+
+    let mut waiting = child("c3", "app", "p");
+    waiting.has_pending_approval = true;
+    s.apply(Update::ThreadUpserted(waiting));
+    assert_eq!(assert_counts_match(&s, "p"), counts(4, 2));
+
+    s.apply(Update::ThreadRemoved(ThreadId::new("c3")));
+    s.apply(Update::ThreadRemoved(ThreadId::new("c2")));
+    assert_eq!(assert_counts_match(&s, "p"), counts(2, 1));
+    // Its projection rows go with the parent; the child still running under it stays.
+    s.apply(Update::ThreadRemoved(ThreadId::new("p")));
+    assert_eq!(assert_counts_match(&s, "p"), counts(1, 1));
+}
+
+#[test]
+fn counts_include_delegated_children_only_from_the_parents_machine() {
+    let delegated = |id: &str, env: &str| {
+        let mut shell = thread(id, "far");
+        shell.session = Some(SessionStatus::Running);
+        shell.lineage.delegated_from = Some(DelegatedFrom {
+            environment_id: EnvironmentId::new(env),
+            thread_id: ThreadId::new("p"),
+            title: "Parent".into(),
+        });
+        shell
+    };
+    let s = world(vec![
+        thread("p", "app"),
+        delegated("far1", "mac"),
+        delegated("far2", "elsewhere"),
+    ]);
+    assert_eq!(assert_counts_match(&s, "p"), counts(1, 1));
+}
+
+#[test]
+fn counts_leave_out_linked_reads() {
+    let mut s = world(vec![thread("p", "app")]);
+    let id = opened_read(&mut s);
+    s.apply(Update::LinkedRead {
+        thread_id: id,
+        read: read(None, true, true),
+    });
+    // The read is a working subagent shell of `p`, yet not one of its tasks.
+    assert_eq!(assert_counts_match(&s, "p"), counts(0, 0));
+}

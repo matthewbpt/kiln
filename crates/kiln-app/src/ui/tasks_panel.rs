@@ -14,8 +14,8 @@ use super::Workspace;
 use super::diff_panel::centered;
 use super::right_panel::TOOLBAR_HEIGHT;
 use crate::model::{
-    PanelView, RemoteOpening, Task, TaskStatus, ThreadId, detail_preview, elapsed_label,
-    follow_up_label,
+    PanelView, RemoteOpening, Task, TaskCounts, TaskStatus, ThreadId, detail_preview,
+    elapsed_label, follow_up_label,
 };
 use crate::theme::Tokens;
 
@@ -277,9 +277,11 @@ impl Workspace {
         tokens: &Tokens,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let tasks = self.state.tasks(thread);
-        let working = tasks.iter().filter(|t| t.status.is_active()).count();
-        if tasks.is_empty() && !self.tasks_view_open() {
+        let TaskCounts {
+            total,
+            active: working,
+        } = self.state.task_counts(thread);
+        if total == 0 && !self.tasks_view_open() {
             return None;
         }
         let active = self.tasks_view_open();
@@ -312,11 +314,7 @@ impl Workspace {
                 .child(if working > 0 {
                     format!("{working} working")
                 } else {
-                    format!(
-                        "{} task{}",
-                        tasks.len(),
-                        if tasks.len() == 1 { "" } else { "s" }
-                    )
+                    format!("{total} task{}", if total == 1 { "" } else { "s" })
                 })
                 .into_any_element(),
         )

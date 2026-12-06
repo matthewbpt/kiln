@@ -97,8 +97,8 @@ pub use scheduled::{
 };
 pub use sidebar::{GroupKey, SidebarGroup, SidebarList, SidebarRow, SidebarShelf};
 pub use tasks::{
-    RemoteTask, Task, TaskDetail, TaskStatus, detail_preview, display_title, elapsed_label,
-    follow_up_label,
+    RemoteTask, Task, TaskCounts, TaskDetail, TaskStatus, detail_preview, display_title,
+    elapsed_label, follow_up_label,
 };
 pub use transcript::{Transcript, TranscriptChange};
 pub use types::*;
@@ -1606,18 +1606,10 @@ impl AppState {
             Some(t) => t.has_pending_approval(),
             None => shell.has_pending_approval,
         };
-        if pending_approval {
-            return Some(ThreadStatus::Waiting);
-        }
-        if self.pending_send.contains(id) {
+        if !pending_approval && self.pending_send.contains(id) {
             return Some(ThreadStatus::Running);
         }
-        let status = ThreadShell {
-            has_pending_approval: false,
-            ..shell.clone()
-        }
-        .status();
-        Some(status)
+        Some(shell.status_given(pending_approval))
     }
 
     /// Where a terminal for `id` runs: the thread's worktree, else its project's workspace

@@ -2,6 +2,8 @@
 //! the pinned threads above it and the Working, Snoozed and Settled shelves under it. What goes
 //! where is [`crate::model::sidebar`].
 
+use std::rc::Rc;
+
 use chrono::{DateTime, Utc};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
@@ -801,7 +803,7 @@ impl Workspace {
             .snoozed_until
             .filter(|_| thread.is_snoozed(now));
         let is_selected = selected == Some(&thread.id);
-        let menu = self.thread_menu_info(&thread.id);
+        let menu = self.thread_menu_info(&thread.id).map(Rc::new);
         let issue_rows = self.issue_rows(thread);
         let issue_status = self.state.thread_issue_status(thread);
         let dot = tokens.status_color(row.status);
