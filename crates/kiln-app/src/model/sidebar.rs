@@ -359,10 +359,20 @@ impl AppState {
         let environment = |id: &EnvironmentId| machines.iter().copied().find(|e| &e.id == id);
 
         let mut archived_hidden = 0;
+        let mut archived_projects = BTreeMap::new();
         let mut visible_projects: Vec<&Project> = Vec::new();
+        let active = self.active_workspace();
         for project in &self.projects {
+            if active
+                .is_some_and(|id| self.project_workspace(&project_group_key(project)) != Some(id))
+            {
+                continue;
+            }
             if project.archived && !self.show_archived {
                 archived_hidden += 1;
+                *archived_projects
+                    .entry(&project.environment_id)
+                    .or_insert(0) += 1;
             } else {
                 visible_projects.push(project);
             }
@@ -446,11 +456,6 @@ impl AppState {
             SidebarListMode::ByMachine => machines
                 .iter()
                 .map(|env| {
-                    let hidden = self
-                        .projects
-                        .iter()
-                        .filter(|p| p.environment_id == env.id && p.archived)
-                        .count();
                     let rows = main
                         .iter()
                         .filter(|r| r.environment.id == env.id)
@@ -466,7 +471,7 @@ impl AppState {
                             .copied()
                             .collect(),
                         rows,
-                        if self.show_archived { 0 } else { hidden },
+                        archived_projects.get(&env.id).copied().unwrap_or_default(),
                     )
                 })
                 .collect(),

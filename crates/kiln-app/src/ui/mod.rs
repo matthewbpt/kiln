@@ -542,6 +542,9 @@ impl Workspace {
             self.providers_refreshed();
         }
         let mut outcome = self.state.apply(update);
+        if outcome.workspace_membership_changed {
+            self.save_preferences(cx);
+        }
         for load in self.state.take_attachment_loads() {
             self.backend.execute(load);
         }

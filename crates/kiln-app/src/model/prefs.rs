@@ -1,6 +1,5 @@
-//! UI preferences kept across launches (`<home>/ui-preferences.json`): theme, default model,
-//! and the last model picked per project. Parsing is lenient: unknown or malformed parts are
-//! dropped rather than failing the launch.
+//! UI preferences kept across launches (`<home>/ui-preferences.json`). Parsing drops unknown
+//! or malformed parts so a partially valid file can still be loaded.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -121,6 +120,62 @@ pub struct Preferences {
     pub default_model: Option<ModelSelection>,
     /// Project id → the model last picked there.
     pub last_models: BTreeMap<String, ModelSelection>,
+    pub workspaces: WorkspacePreferences,
+}
+
+/// A named group of projects in this client.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ProjectWorkspace {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkspacePreferences {
+    pub(super) ordered: Vec<ProjectWorkspace>,
+    pub(super) active: Option<String>,
+    pub(super) assignments: BTreeMap<String, String>,
+}
+
+impl WorkspacePreferences {
+    pub(super) fn contains(&self, id: &str) -> bool {
+        self.ordered.iter().any(|workspace| workspace.id == id)
+    }
+
+    fn from_json(value: &Value) -> Self {
+        let mut prefs = Self::default();
+        if let Some(items) = value.get("workspaces").and_then(Value::as_array) {
+            for item in items {
+                if let (Some(id), Some(name)) = (
+                    item.get("id").and_then(Value::as_str),
+                    item.get("name").and_then(Value::as_str).map(str::trim),
+                ) && !id.trim().is_empty()
+                    && !name.is_empty()
+                    && !prefs.contains(id)
+                {
+                    prefs.ordered.push(ProjectWorkspace {
+                        id: id.into(),
+                        name: name.into(),
+                    });
+                }
+            }
+        }
+        prefs.active = value
+            .get("activeWorkspace")
+            .and_then(Value::as_str)
+            .filter(|id| prefs.contains(id))
+            .map(str::to_owned);
+        if let Some(assignments) = value.get("projectWorkspaces").and_then(Value::as_object) {
+            prefs.assignments = assignments
+                .iter()
+                .filter_map(|(key, value)| {
+                    let id = value.as_str()?;
+                    (!key.trim().is_empty() && prefs.contains(id)).then(|| (key.clone(), id.into()))
+                })
+                .collect();
+        }
+        prefs
+    }
 }
 
 /// Option selections as the wire sends them: `[{id, value}]`, or the legacy `{id: value}`.
@@ -193,6 +248,9 @@ impl Preferences {
             "lastModels": self.last_models.iter()
                 .map(|(project, model)| (project.clone(), model_json(model)))
                 .collect::<serde_json::Map<_, _>>(),
+            "workspaces": self.workspaces.ordered,
+            "activeWorkspace": self.workspaces.active,
+            "projectWorkspaces": self.workspaces.assignments,
         })
     }
 
@@ -245,6 +303,7 @@ impl Preferences {
                         .collect()
                 })
                 .unwrap_or_default(),
+            workspaces: WorkspacePreferences::from_json(value),
         }
     }
 
@@ -311,6 +370,7 @@ mod tests {
                 ),
             )]
             .into(),
+            workspaces: WorkspacePreferences::default(),
         };
         assert_eq!(Preferences::from_json(&prefs.to_json()), prefs);
 
@@ -318,6 +378,44 @@ mod tests {
         let path = dir.path().join("nested/ui-preferences.json");
         prefs.save(&path).unwrap();
         assert_eq!(Preferences::load(&path), prefs);
+    }
+
+    #[test]
+    fn workspace_preferences_keep_display_order_and_drop_dangling_ids() {
+        let prefs = Preferences::from_json(&json!({
+            "workspaces": [
+                {"id": "work", "name": "Work"},
+                {"id": "broken"},
+                {"id": "personal", "name": "Personal"},
+                {"id": "work", "name": "Duplicate"}
+            ],
+            "activeWorkspace": "deleted",
+            "projectWorkspaces": {
+                "repo:example/work": "work",
+                "title:old": "deleted",
+                "title:malformed": 1
+            }
+        }));
+        let json = prefs.to_json();
+        assert_eq!(
+            json["workspaces"],
+            json!([{"id": "work", "name": "Work"}, {"id": "personal", "name": "Personal"}])
+        );
+        assert_eq!(json["activeWorkspace"], Value::Null);
+        assert_eq!(
+            json["projectWorkspaces"],
+            json!({"repo:example/work": "work"})
+        );
+
+        let mut json = json;
+        json["activeWorkspace"] = json!("personal");
+        let prefs = Preferences::from_json(&json);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ui-preferences.json");
+        prefs.save(&path).unwrap();
+        let loaded = Preferences::load(&path);
+        assert_eq!(loaded, prefs);
+        assert_eq!(loaded.to_json()["activeWorkspace"], "personal");
     }
 
     #[test]
