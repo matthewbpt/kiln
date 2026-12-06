@@ -647,6 +647,101 @@ fn the_model_picker_filters_favorites_and_selects(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn the_model_picker_displays_filled_stars_and_distinguishes_provider_instances(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::base::test_support::texts;
+    use kiln_app::model::{Catalog, EnvironmentId, model_picker::Preferences};
+    use serde_json::json;
+
+    let (window, _, _, _, pushed) = open_with_hooks(cx);
+    let mut catalog = Catalog::from_wire(&[
+        json!({
+            "instanceId": "claudeAgent", "driver": "claudeAgent", "displayName": "Claude",
+            "models": [{"slug": "claude-opus-5-5", "name": "Opus 5.5"}]
+        }),
+        json!({
+            "instanceId": "claudeWork", "driver": "claudeAgent", "displayName": "Claude Work",
+            "accentColor": "#4c8fee",
+            "models": [
+                {"slug": "claude-opus-5-5", "name": "Opus 5.5"},
+                {"slug": "opus-mini", "name": "Opus Mini"}
+            ]
+        }),
+    ]);
+    catalog.preferences = Preferences::from_settings(&json!({
+        "favorites": [
+            {"provider": "claudeAgent", "model": "claude-opus-5-5"},
+            {"provider": "claudeWork", "model": "claude-opus-5-5"}
+        ]
+    }));
+    pushed
+        .borrow()
+        .as_ref()
+        .unwrap()
+        .try_send(Update::ProvidersUpdated {
+            environment_id: EnvironmentId::new("env-local"),
+            catalog,
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("model-picker", cx);
+        window.render_frame(cx);
+        let row_has_text = |window: &gpui_kit::Window, index, label| {
+            texts(window).iter().any(|entry| {
+                entry.visible()
+                    && entry.path().contains(&("picker-model", index).into())
+                    && entry.text() == label
+            })
+        };
+        assert!(row_has_text(window, 0usize, "Claude"));
+        assert!(row_has_text(window, 1usize, "Claude Work"));
+        for index in 0..2usize {
+            assert!(
+                window
+                    .try_find(("icons/star-filled.svg", index))
+                    .unwrap()
+                    .visible()
+            );
+        }
+        let sidebar_text = texts(window);
+        for (index, initials) in [(1usize, "CL"), (2usize, "CW")] {
+            assert!(sidebar_text.iter().any(|entry| {
+                entry.visible()
+                    && entry.path().contains(&("model-provider", index).into())
+                    && entry.text() == initials
+            }));
+        }
+
+        window.input("opus", cx);
+        window.render_frame(cx);
+        assert!(row_has_text(window, 0usize, "Claude"));
+        assert!(row_has_text(window, 1usize, "Claude Work"));
+        let outline = ("icons/star.svg", 2usize);
+        assert!(!window.try_find(outline).unwrap().visible());
+        window.hover(("picker-favorite", 2usize), cx);
+        assert!(window.try_find(outline).unwrap().visible());
+
+        window.press("escape", cx);
+        window.render_frame(cx);
+        window.click("model-picker", cx);
+        window.render_frame(cx);
+        window.click(("model-provider", 2usize), cx);
+        window.render_frame(cx);
+        assert!(texts(window).iter().any(|entry| {
+            entry.visible()
+                && entry.path().contains(&"model-provider-heading".into())
+                && entry.text() == "Claude Work"
+        }));
+        assert!(!row_has_text(window, 0usize, "Claude Work"));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn answering_a_question_card_sends_the_answers_and_removes_the_card(cx: &mut TestAppContext) {
     let (window, _workspace, commands) = open(cx);
     cx.update_window(window.into(), |_, window, cx| {

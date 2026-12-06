@@ -1,4 +1,6 @@
 use gpui_kit::assets::IconName as Glyph;
+use gpui_kit::base::TestTextExt as _;
+use gpui_kit::component::Icon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::popover::Popover;
@@ -7,10 +9,11 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::Workspace;
-use crate::model::catalog::OptionDescriptor;
+use crate::assets::{ANTIGRAVITY, CLAUDE, FILLED_STAR, OPENAI};
+use crate::model::catalog::{Catalog, OptionDescriptor, ProviderInstance};
 use crate::model::model_picker::{Row, visible};
-use crate::model::{Command, OptionValue, ProviderKind};
-use crate::theme::ActiveTokens as _;
+use crate::model::{Command, ModelSelection, OptionValue};
+use crate::theme::{ActiveTokens as _, Tokens};
 
 pub(super) struct PickerState {
     input: Entity<InputState>,
@@ -22,9 +25,24 @@ pub(super) struct PickerState {
 }
 
 impl Workspace {
-    pub(super) fn render_model_picker(&self, label: String, cx: &Context<Self>) -> Popover {
+    pub(super) fn render_model_picker(
+        &self,
+        current: Option<&ModelSelection>,
+        cx: &Context<Self>,
+    ) -> Popover {
         let entity = cx.entity().downgrade();
         let content = entity.clone();
+        let catalog = self.state.composer_catalog();
+        let provider = current.and_then(|model| catalog.instance(&model.instance_id));
+        let label = current
+            .map(|model| {
+                format!(
+                    "{} · {}",
+                    catalog.provider_label(model),
+                    catalog.model_label(model)
+                )
+            })
+            .unwrap_or_else(|| "Model".into());
         let popover = Popover::new("composer-model-popover")
             .anchor(Anchor::BottomLeft)
             .open(self.model_picker.is_some())
@@ -32,8 +50,15 @@ impl Workspace {
                 Button::new("model-picker")
                     .ghost()
                     .small()
-                    .icon(Glyph::Bot)
-                    .label(label)
+                    .accessibility_label(label.clone())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(provider_icon(provider, px(14.)))
+                            .child(div().min_w_0().text_ellipsis().child(label)),
+                    )
                     .dropdown_caret(true),
             )
             .on_open_change(move |open, window, cx| {
@@ -244,27 +269,29 @@ impl Workspace {
         let (rows, older) = self.model_picker_rows(cx);
         let highlighted = highlighted_row(&rows, picker.highlighted.as_ref());
         let current = self.state.composer_model();
-        let sidebar = std::iter::once((None, "Favorites", Glyph::Star))
-            .chain(catalog.instances().iter().map(|instance| {
-                let icon = match instance.kind {
-                    ProviderKind::Codex => Glyph::Code,
-                    ProviderKind::ClaudeAgent => Glyph::Asterisk,
-                    ProviderKind::Antigravity => Glyph::Sparkles,
-                };
-                (
-                    Some(instance.instance_id.clone()),
-                    instance.name.as_str(),
-                    icon,
-                )
-            }))
+        let searching = !picker.input.read(cx).value().trim().is_empty();
+        let provider_heading = picker
+            .provider
+            .as_deref()
+            .and_then(|id| catalog.instance(id));
+        let sidebar = std::iter::once(None)
+            .chain(catalog.instances().iter().map(Some))
             .enumerate()
-            .map(|(index, (id, label, icon))| {
+            .map(|(index, instance)| {
+                let id = instance.map(|provider| provider.instance_id.clone());
+                let label = instance.map_or("Favorites", |provider| &provider.name);
                 Button::new(("model-provider", index))
                     .ghost()
                     .small()
-                    .icon(icon)
+                    .size(px(30.))
+                    .px_0()
                     .selected(picker.provider == id)
+                    .accessibility_label(label.to_owned())
                     .tooltip(label.to_owned())
+                    .child(match instance {
+                        Some(provider) => sidebar_provider_icon(provider, catalog, &tokens),
+                        None => svg().path(FILLED_STAR).size(px(16.)).into_any_element(),
+                    })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_picker_provider(id.clone(), window, cx);
                     }))
@@ -288,7 +315,22 @@ impl Workspace {
             } else {
                 0
             };
+            let favorite_label = if row.favorite {
+                "Remove from favorites"
+            } else {
+                "Add to favorites"
+            };
+            let star = if row.favorite {
+                FILLED_STAR
+            } else {
+                "icons/star.svg"
+            };
+            let row_label = match row.provider_label {
+                Some(provider) => format!("{}, {provider}", row.model.name),
+                None => row.model.name.clone(),
+            };
             div()
+                .group("picker-row")
                 .flex()
                 .flex_none()
                 .items_center()
@@ -302,7 +344,34 @@ impl Workspace {
                         .flex_1()
                         .min_w_0()
                         .overflow_hidden()
-                        .label(row.model.name.clone())
+                        .accessibility_label(row_label)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_1()
+                                .min_w_0()
+                                .items_center()
+                                .gap_2()
+                                .child(provider_icon(Some(row.provider), px(14.)))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .text_ellipsis()
+                                        .child(row.model.name.clone()),
+                                )
+                                .when_some(row.provider_label, |d, label| {
+                                    let label = SharedString::from(label.to_owned());
+                                    d.child(
+                                        div()
+                                            .min_w_0()
+                                            .text_ellipsis()
+                                            .text_xs()
+                                            .text_color(tokens.muted_foreground)
+                                            .child(label.clone())
+                                            .test_text(label),
+                                    )
+                                }),
+                        )
                         .selected(chosen)
                         .disabled(!row.provider.usable)
                         .on_hover(cx.listener(move |this, hovered_now, _, cx| {
@@ -336,13 +405,22 @@ impl Workspace {
                         .ghost()
                         .small()
                         .flex_none()
-                        .icon(Glyph::Star)
-                        .selected(row.favorite)
-                        .tooltip(if row.favorite {
-                            "Remove from favorites"
-                        } else {
-                            "Add to favorites"
-                        })
+                        .size(px(24.))
+                        .px_0()
+                        .accessibility_label(favorite_label)
+                        .tooltip(favorite_label)
+                        .child(
+                            svg()
+                                .path(star)
+                                .size(px(14.))
+                                .when(row.favorite, |icon| icon.text_color(tokens.warning))
+                                .when(!row.favorite && !active, |icon| {
+                                    icon.opacity(0.)
+                                        .group_hover("picker-row", |style| style.opacity(1.))
+                                })
+                                .id((star, index))
+                                .test_support(),
+                        )
                         .disabled(self.state.composer_environment().is_none())
                         .on_click(cx.listener(move |this, _, _, _| {
                             if let Some(environment_id) = this.state.composer_environment().cloned()
@@ -452,7 +530,7 @@ impl Workspace {
                     cx.stop_propagation();
                 }
             }))
-            .when(picker.input.read(cx).value().trim().is_empty(), |d| {
+            .when(!searching, |d| {
                 d.child(
                     div()
                         .id("model-picker-sidebar")
@@ -474,6 +552,20 @@ impl Workspace {
                     .p_1()
                     .gap_1()
                     .child(Input::new(&picker.input).id("model-picker-search").small())
+                    .when_some(provider_heading.filter(|_| !searching), |d, provider| {
+                        let label = SharedString::from(provider.name.clone());
+                        d.child(
+                            div()
+                                .id("model-provider-heading")
+                                .px_2()
+                                .flex_none()
+                                .text_sm()
+                                .text_ellipsis()
+                                .text_color(tokens.muted_foreground)
+                                .child(label.clone())
+                                .test_text(label),
+                        )
+                    })
                     .child(
                         div()
                             .id("model-picker-results")
@@ -510,6 +602,109 @@ impl Workspace {
             .children(option_panel)
             .into_any_element()
     }
+}
+
+fn provider_icon(provider: Option<&ProviderInstance>, side: Pixels) -> AnyElement {
+    match provider.map(|provider| provider.driver.as_str()) {
+        Some("codex") => svg().path(OPENAI).size(side).flex_none().into_any_element(),
+        Some("claudeAgent") => svg()
+            .path(CLAUDE)
+            .size(side)
+            .flex_none()
+            .text_color(rgb(0xd97757))
+            .into_any_element(),
+        // GPUI's SVG element is tinted as a mask. The image element retains the logo's colors.
+        Some("antigravity") => img(ANTIGRAVITY).size(side).flex_none().into_any_element(),
+        _ => Icon::new(Glyph::Bot)
+            .size(side)
+            .flex_none()
+            .into_any_element(),
+    }
+}
+
+fn sidebar_provider_icon(
+    provider: &ProviderInstance,
+    catalog: &Catalog,
+    tokens: &Tokens,
+) -> AnyElement {
+    let accent = provider.accent_color.as_deref().and_then(|color| {
+        let hex = color.trim().strip_prefix('#')?;
+        if hex.len() != 6 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        u32::from_str_radix(hex, 16).ok().map(rgb)
+    });
+    let shared_driver = catalog
+        .instances()
+        .iter()
+        .any(|other| other.instance_id != provider.instance_id && other.driver == provider.driver);
+    div()
+        .relative()
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_none()
+        .size(px(24.))
+        .child(provider_icon(Some(provider), px(18.)))
+        .when(shared_driver || accent.is_some(), |d| {
+            let initials = SharedString::from(provider_initials(&provider.name));
+            let (background, foreground) =
+                accent.map_or((tokens.background, tokens.muted_foreground), |color| {
+                    let luminance = |channel: f32| {
+                        if channel <= 0.04045 {
+                            channel / 12.92
+                        } else {
+                            ((channel + 0.055) / 1.055).powf(2.4)
+                        }
+                    };
+                    let lightness = 0.2126 * luminance(color.r)
+                        + 0.7152 * luminance(color.g)
+                        + 0.0722 * luminance(color.b);
+                    let foreground = if lightness >= 0.179 { black() } else { white() };
+                    (color.into(), foreground)
+                });
+            d.child(
+                div()
+                    .absolute()
+                    .right(px(-2.))
+                    .bottom(px(-2.))
+                    .px(px(2.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(tokens.border)
+                    .bg(background)
+                    .text_color(foreground)
+                    .text_size(px(8.))
+                    .line_height(px(8.))
+                    .child(initials.clone())
+                    .test_text(initials),
+            )
+        })
+        .into_any_element()
+}
+
+fn provider_initials(name: &str) -> String {
+    let mut words = name
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|word| !word.is_empty());
+    let first = words.next().unwrap_or_default();
+    let second_initial = words
+        .next()
+        .and_then(|word| word.chars().next())
+        .or_else(|| {
+            // Like T3, keep camel-case instance names distinct from a single-word name.
+            first
+                .chars()
+                .zip(first.chars().skip(1))
+                .find_map(|(left, right)| {
+                    (left.is_lowercase() && right.is_uppercase()).then_some(right)
+                })
+        });
+    match second_initial {
+        Some(second) => first.chars().take(1).chain([second]).collect::<String>(),
+        None => first.chars().take(2).collect::<String>(),
+    }
+    .to_uppercase()
 }
 
 fn highlighted_row<'a, 'm>(

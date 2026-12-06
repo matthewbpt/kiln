@@ -23,12 +23,7 @@ impl Workspace {
         let mode = self.state.composer_runtime_mode().unwrap_or_default();
         let entity = cx.entity().downgrade();
 
-        let catalog = self.state.composer_catalog().clone();
-        let model_label = model
-            .as_ref()
-            .map(|m| format!("{} · {}", catalog.provider_label(m), catalog.model_label(m)))
-            .unwrap_or_else(|| "Model".into());
-        let model_picker = self.render_model_picker(model_label, cx);
+        let model_picker = self.render_model_picker(model.as_ref(), cx);
 
         let drafting = self.state.is_drafting();
         let mode_picker = runtime_mode_button(mode, entity.clone());

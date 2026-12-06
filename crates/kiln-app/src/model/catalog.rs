@@ -62,7 +62,10 @@ pub struct ModelEntry {
 pub struct ProviderInstance {
     pub instance_id: String,
     pub kind: ProviderKind,
+    /// The advertised driver, including drivers outside Kiln's built-in set.
+    pub driver: String,
     pub name: String,
+    pub accent_color: Option<String>,
     /// Enabled, installed, healthy and available: sessions can start.
     pub usable: bool,
     /// Why it isn't usable (the server's message), if it said.
@@ -217,6 +220,32 @@ fn skills(v: &Value) -> Vec<SkillEntry> {
         .collect()
 }
 
+fn instance_name(instance_id: &str, kind: ProviderKind) -> String {
+    if instance_id == kind.default_instance_id() {
+        return kind.label().to_owned();
+    }
+
+    // T3 humanizes custom instance IDs when their snapshots omit displayName.
+    let mut name = String::new();
+    let mut previous_lowercase = false;
+    for ch in instance_id.chars() {
+        if matches!(ch, '-' | '_') {
+            if !name.is_empty() && !name.ends_with(' ') {
+                name.push(' ');
+            }
+        } else if name.is_empty() || name.ends_with(' ') {
+            name.extend(ch.to_uppercase());
+        } else {
+            if previous_lowercase && ch.is_uppercase() {
+                name.push(' ');
+            }
+            name.push(ch);
+        }
+        previous_lowercase = ch.is_lowercase();
+    }
+    name.trim_end().to_owned()
+}
+
 fn instance(v: &Value) -> Option<ProviderInstance> {
     let instance_id = str_of(v, "instanceId")?.to_owned();
     let driver = str_of(v, "driver").unwrap_or(&instance_id);
@@ -228,7 +257,10 @@ fn instance(v: &Value) -> Option<ProviderInstance> {
         && str_of(v, "availability") != Some("unavailable");
     let kind = ProviderKind::from_instance(driver);
     Some(ProviderInstance {
-        name: str_of(v, "displayName").map_or_else(|| kind.label().to_owned(), str::to_owned),
+        name: str_of(v, "displayName")
+            .map_or_else(|| instance_name(&instance_id, kind), str::to_owned),
+        driver: driver.to_owned(),
+        accent_color: str_of(v, "accentColor").map(str::to_owned),
         note: str_of(v, "unavailableReason")
             .or_else(|| str_of(v, "message"))
             .filter(|_| !usable)
@@ -271,7 +303,9 @@ impl Catalog {
                 .map(|kind| ProviderInstance {
                     instance_id: kind.default_instance_id().to_owned(),
                     kind,
+                    driver: kind.default_instance_id().to_owned(),
                     name: kind.label().to_owned(),
+                    accent_color: None,
                     usable: true,
                     supports_rollback: false,
                     usage_limits: None,
