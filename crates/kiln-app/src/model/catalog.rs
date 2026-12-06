@@ -51,6 +51,10 @@ pub struct ModelEntry {
     pub slug: String,
     pub name: String,
     pub is_default: bool,
+    pub custom: bool,
+    pub legacy: bool,
+    pub short_name: Option<String>,
+    pub sub_provider: Option<String>,
     pub options: Vec<OptionDescriptor>,
 }
 
@@ -96,6 +100,7 @@ pub struct SkillEntry {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Catalog {
     instances: Vec<ProviderInstance>,
+    pub preferences: super::model_picker::Preferences,
 }
 
 /// A provider in the model picker menu.
@@ -161,7 +166,11 @@ fn model(v: &Value) -> Option<ModelEntry> {
     let slug = str_of(v, "slug")?.to_owned();
     Some(ModelEntry {
         name: str_of(v, "name").unwrap_or(&slug).to_owned(),
-        is_default: v.get("isDefault").and_then(Value::as_bool) == Some(true),
+        is_default: v["isDefault"] == true,
+        custom: v["isCustom"] == true,
+        legacy: v["isLegacy"] == true,
+        short_name: str_of(v, "shortName").map(str::to_owned),
+        sub_provider: str_of(v, "subProvider").map(str::to_owned),
         options: v
             .pointer("/capabilities/optionDescriptors")
             .and_then(Value::as_array)
@@ -247,6 +256,7 @@ impl Catalog {
     /// Reads `ServerConfig.providers`. Entries that don't parse are skipped.
     pub fn from_wire(providers: &[Value]) -> Self {
         Self {
+            preferences: Default::default(),
             instances: providers.iter().filter_map(instance).collect(),
         }
     }
@@ -255,6 +265,7 @@ impl Catalog {
     /// the catalog, or one still starting): the three built-in drivers with demo models.
     pub fn fallback() -> Self {
         Self {
+            preferences: Default::default(),
             instances: ProviderKind::ALL
                 .into_iter()
                 .map(|kind| ProviderInstance {
@@ -273,6 +284,10 @@ impl Catalog {
                             slug: (*m).to_owned(),
                             name: (*m).to_owned(),
                             is_default: i == 0,
+                            custom: false,
+                            legacy: false,
+                            short_name: None,
+                            sub_provider: None,
                             options: Vec::new(),
                         })
                         .collect(),

@@ -613,26 +613,37 @@ fn a_shell_that_exits_cleanly_closes_its_tab_and_the_drawer(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
-fn the_composer_shows_the_servers_model_options_and_toggling_one_changes_the_selection(
-    cx: &mut TestAppContext,
-) {
-    let (window, workspace, _) = open(cx);
+fn the_model_picker_filters_favorites_and_selects(cx: &mut TestAppContext) {
+    let (window, workspace, commands) = open(cx);
     cx.update_window(window.into(), |_, window, cx| {
         window.render_frame(cx);
-        // t-sidebar runs claude-opus-5-5, which the demo server says has effort + fast mode.
-        assert!(window.try_find("option-effort").is_some());
-        assert!(window.try_find("option-fastMode").is_some());
-        window.click("option-fastMode", cx);
-        let model = workspace.read(cx).state().composer_model().unwrap();
+        window.click("model-picker", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("model-picker-content").is_some());
+        assert!(window.try_find("picker-option-fastMode-1").is_some());
+        window.input("sonnet", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("picker-option-fastMode-1").is_none());
+        assert!(window.try_find(("picker-model", 1usize)).is_none());
+        window.click(("picker-favorite", 0usize), cx);
+        assert!(commands.borrow().iter().any(|command| matches!(command,
+            Command::UpdateModelFavorites { patch, .. } if patch == &serde_json::json!({
+                "setModelFavorites": [{"provider": "claudeAgent", "model": "claude-sonnet-5-5", "favorite": true}]
+            })
+        )));
+        window.click(("picker-model", 0usize), cx);
+        assert_eq!(workspace.read(cx).state().composer_model().unwrap().model, "claude-sonnet-5-5");
+        window.render_frame(cx);
+        assert!(window.try_find("model-picker-content").is_none());
+
+        window.click("model-picker", cx);
+        window.render_frame(cx);
+        window.press("secondary-1", cx);
         assert_eq!(
-            model.options,
-            vec![(
-                "fastMode".to_owned(),
-                kiln_app::model::OptionValue::Flag(true)
-            )]
+            workspace.read(cx).state().composer_model().unwrap().model,
+            "claude-opus-5-5"
         );
-    })
-    .unwrap();
+    }).unwrap();
 }
 
 #[gpui_kit::test]
@@ -1419,7 +1430,9 @@ fn the_last_model_pick_is_remembered_per_project_in_the_preferences_file(cx: &mu
             ws.set_preferences_file(path.clone(), window, cx)
         });
         // An option pick counts as the project's last choice.
-        window.click("option-fastMode", cx);
+        window.click("model-picker", cx);
+        window.render_frame(cx);
+        window.click("picker-option-fastMode-1", cx);
     })
     .unwrap();
     let prefs = Preferences::load(&path);

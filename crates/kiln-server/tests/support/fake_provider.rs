@@ -10,7 +10,7 @@ use kiln_providers::capabilities::ProviderCapabilities;
 use kiln_providers::claude::CLAUDE_CAPABILITIES;
 use kiln_providers::error::{ProviderError, Result};
 use kiln_providers::events::*;
-use kiln_providers::models::ProviderModel;
+use kiln_providers::models::{ModelCapabilities, OptionChoice, OptionDescriptor, ProviderModel};
 use kiln_providers::provider::*;
 use tokio::sync::{Notify, mpsc};
 
@@ -153,8 +153,20 @@ impl FakeProvider {
             name: "Fake model".into(),
             short_name: None,
             is_custom: false,
+            is_legacy: None,
             is_default: Some(true),
-            capabilities: None,
+            capabilities: Some(ModelCapabilities {
+                option_descriptors: vec![OptionDescriptor::Select {
+                    id: "effort".into(),
+                    label: "Reasoning".into(),
+                    options: vec![OptionChoice {
+                        id: "high".into(),
+                        label: "High".into(),
+                        is_default: None,
+                    }],
+                    current_value: None,
+                }],
+            }),
         }]
     }
 

@@ -26,6 +26,7 @@ pub(crate) struct OrchestratorApi {
     pub(crate) orchestrator: Orchestrator,
     /// Tasks for linked environments; without it such a task is refused.
     remote: Option<Arc<RemoteDelegation>>,
+    settings: Option<tokio::sync::watch::Receiver<Value>>,
     /// Reads a pull request as a watch starts; without it a watch is recorded unread.
     pub(crate) pull_requests: Option<crate::pull_requests::PullRequestSync>,
     /// Reads and writes issues; without it the issue tools are unsupported.
@@ -39,10 +40,16 @@ impl OrchestratorApi {
         OrchestratorApi {
             orchestrator,
             remote: None,
+            settings: None,
             pull_requests: None,
             issues: None,
             link_requests: None,
         }
+    }
+
+    pub fn with_settings(mut self, settings: tokio::sync::watch::Receiver<Value>) -> Self {
+        self.settings = Some(settings);
+        self
     }
 
     pub fn with_issues(mut self, issues: crate::issues::IssueService) -> Self {
@@ -416,6 +423,15 @@ impl T3Api for OrchestratorApi {
             None => None,
         };
         let terms = crate::capability_models::search_terms(input.search.as_deref());
+        let settings = self
+            .settings
+            .as_ref()
+            .map(|settings| settings.borrow().clone())
+            .unwrap_or_default();
+        let favorites = settings["favorites"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         let providers: Vec<Value> = self
             .orchestrator
             .inner
@@ -429,23 +445,25 @@ impl T3Api for OrchestratorApi {
                     driver: &spec.driver,
                     display_name: &spec.display_name,
                 };
-                let (listed, omitted) =
-                    crate::capability_models::list_capability_models(&provider, &catalog, &terms, |m| {
-                        m.is_custom
-                            || inherited.as_ref().is_some_and(|s| {
-                                s.provider_instance_id.as_str() == spec.instance_id
-                                    && s.model_selection.model == m.slug
-                            })
-                    });
-                let models: Vec<Value> = listed
-                    .iter()
-                    .map(|m| {
-                        if m.name.to_lowercase() == m.slug.to_lowercase() {
-                            json!({"id": m.slug})
-                        } else {
-                            json!({"id": m.slug, "label": m.name})
-                        }
+                let is_favorite = |model: &kiln_providers::models::ProviderModel| {
+                    favorites.iter().any(|favorite| {
+                        favorite["provider"].as_str() == Some(&spec.instance_id)
+                            && favorite["model"].as_str() == Some(&model.slug)
                     })
+                };
+                let (listed, omitted) = crate::capability_models::list_capability_models(
+                    &provider,
+                    &catalog,
+                    &settings["providerModelPreferences"][&spec.instance_id],
+                    &terms,
+                    |model| model.is_custom || is_favorite(model)
+                        || inherited.as_ref().is_some_and(|shell| {
+                            shell.provider_instance_id.as_str() == spec.instance_id
+                                && shell.model_selection.model == model.slug
+                        }),
+                );
+                let models: Vec<Value> = listed.into_iter()
+                    .map(|model| crate::capability_models::model_wire(model, is_favorite(model)))
                     .collect();
                 let mut wire = json!({
                     "providerInstanceId": spec.instance_id,
@@ -1284,7 +1302,7 @@ impl T3Api for OrchestratorApi {
             "parentNodeId": node,
             "task": request.task,
             "title": request.title,
-            "modelSelection": {"instanceId": instance, "model": model, "options": target.options},
+            "modelSelection": {"instanceId": instance, "model": model, "options": target.selection_options()},
             "runtimeMode": request.modes.runtime_mode,
             "interactionMode": request.modes.interaction_mode,
             "workspaceStrategy": workspace_strategy,

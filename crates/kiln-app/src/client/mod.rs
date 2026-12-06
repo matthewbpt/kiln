@@ -593,11 +593,12 @@ async fn watch_environment(shared: Arc<Shared>, client: Arc<EnvironmentClient>) 
         for update in updates {
             shared.broadcast(update);
         }
-        let next = client
-            .config()
-            .read()
-            .as_ref()
-            .map(|c| Catalog::from_wire(&c.providers));
+        let next = client.config().read().as_ref().map(|c| {
+            let mut catalog = Catalog::from_wire(&c.providers);
+            catalog.preferences =
+                crate::model::model_picker::Preferences::from_settings(&c.settings);
+            catalog
+        });
         if let Some(next) = next
             && catalog.as_ref() != Some(&next)
         {
@@ -2200,6 +2201,7 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::SetLinkedEnvironments { .. }
         | Command::SetLimitRecoverySetting { .. }
         | Command::MutateProviderInstance { .. }
+        | Command::UpdateModelFavorites { .. }
         | Command::RefreshProviders
         | Command::CreatePairingLink { .. }
         | Command::RevokeDevice { .. }
@@ -2374,6 +2376,26 @@ impl Backend for ClientBackend {
                 self.set_limit_recovery_setting(setting, enabled)
             }
             Command::MutateProviderInstance { mutation } => self.mutate_provider_instance(mutation),
+            Command::UpdateModelFavorites {
+                environment_id,
+                patch,
+            } => {
+                let shared = self.shared.clone();
+                let client = shared.registry.get(environment_id.as_str());
+                self.shared.handle.spawn(async move {
+                    let message = match client {
+                        Some(client) => match client
+                            .call("server.updateSettings", serde_json::json!({"patch": patch}))
+                            .await
+                        {
+                            Ok(_) => return,
+                            Err(error) => format!("Could not update favorite: {error}"),
+                        },
+                        None => "Could not update favorite: the environment is disconnected".into(),
+                    };
+                    shared.broadcast(Update::ActionFailed { message });
+                });
+            }
             Command::RefreshProviders => self.refresh_providers(),
             command @ (Command::RefreshNetworkAccess
             | Command::SetRemoteAccess { .. }

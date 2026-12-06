@@ -1042,6 +1042,7 @@ fn provider_models(setup: &Value) -> Vec<ProviderModel> {
             name,
             short_name: None,
             is_custom: false,
+            is_legacy: None,
             capabilities: capabilities.clone(),
         })
         .collect()

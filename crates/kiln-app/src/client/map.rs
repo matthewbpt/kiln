@@ -2191,6 +2191,7 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
         | Command::AnswerLinkRequest { .. }
         | Command::LoadMarkdownImage { .. }
         | Command::LoadHtmlRender { .. }
+        | Command::UpdateModelFavorites { .. }
         | Command::OpenHtmlRender { .. } => None,
     }
 }

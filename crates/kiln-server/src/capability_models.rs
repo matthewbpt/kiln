@@ -6,7 +6,8 @@
 //! all appear in a model's slug or name. Without model words, small official catalogs are listed
 //! whole and other providers are cut to [`LISTED_MODEL_LIMIT`], keeping pinned models.
 
-use kiln_providers::models::ProviderModel;
+use kiln_providers::models::{OptionDescriptor, ProviderModel};
+use serde_json::{Value, json};
 
 /// Drivers whose catalogs are small and official, so every model is listed.
 const FULL_CATALOG_DRIVERS: [&str; 4] = ["codex", "claudeAgent", "muse", "grok"];
@@ -32,13 +33,90 @@ pub(crate) fn search_terms(search: Option<&str>) -> Vec<String> {
         .unwrap_or_default()
 }
 
+pub(crate) fn model_wire(model: &ProviderModel, favorite: bool) -> Value {
+    let mut wire = json!({"id": model.slug});
+    if model.name.to_lowercase() != model.slug.to_lowercase() {
+        wire["label"] = json!(model.name);
+    }
+    if let Some(capabilities) = &model.capabilities
+        && !capabilities.option_descriptors.is_empty()
+    {
+        wire["options"] = Value::Array(
+            capabilities
+                .option_descriptors
+                .iter()
+                .map(|descriptor| {
+                    let (id, values, default) = match descriptor {
+                        OptionDescriptor::Select {
+                            id,
+                            options,
+                            current_value,
+                            ..
+                        } => (
+                            id,
+                            json!(options.iter().map(|choice| &choice.id).collect::<Vec<_>>()),
+                            current_value
+                                .as_ref()
+                                .filter(|value| !value.is_empty())
+                                .or_else(|| {
+                                    options
+                                        .iter()
+                                        .find(|choice| choice.is_default == Some(true))
+                                        .map(|choice| &choice.id)
+                                })
+                                .map(|value| json!(value)),
+                        ),
+                        OptionDescriptor::Boolean {
+                            id, current_value, ..
+                        } => (
+                            id,
+                            json!([false, true]),
+                            current_value.map(|value| json!(value)),
+                        ),
+                    };
+                    let mut option = json!({"id": id, "values": values});
+                    if let Some(default) = default {
+                        option["default"] = default;
+                    }
+                    option
+                })
+                .collect(),
+        );
+    }
+    if favorite {
+        wire["favorite"] = json!(true);
+    }
+    wire
+}
+
 /// The models to list, in catalog order, and how many were left out.
 pub(crate) fn list_capability_models<'m>(
     provider: &CatalogProvider<'_>,
     models: &'m [ProviderModel],
+    preferences: &Value,
     search_terms: &[String],
     is_pinned: impl Fn(&ProviderModel) -> bool,
 ) -> (Vec<&'m ProviderModel>, usize) {
+    let array = |key| {
+        preferences[key]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    };
+    let hidden = array("hiddenModels");
+    let order = array("modelOrder");
+    let mut models: Vec<_> = models
+        .iter()
+        .filter(|model| {
+            model.is_custom || !hidden.iter().any(|slug| slug.as_str() == Some(&model.slug))
+        })
+        .collect();
+    models.sort_by_key(|model| {
+        order
+            .iter()
+            .position(|slug| slug.as_str() == Some(&model.slug))
+            .unwrap_or(order.len())
+    });
     let provider_text = format!(
         "{} {} {}",
         provider.instance_id, provider.driver, provider.display_name
@@ -63,6 +141,7 @@ pub(crate) fn list_capability_models<'m>(
     if !model_terms.is_empty() {
         let matches: Vec<&ProviderModel> = models
             .iter()
+            .copied()
             .filter(|m| {
                 let text = model_text(m);
                 model_terms.iter().all(|term| text.contains(term))
@@ -79,11 +158,18 @@ pub(crate) fn list_capability_models<'m>(
     } else {
         LISTED_MODEL_LIMIT
     };
-    let listed: Vec<&ProviderModel> = models
+    let mut current = 0;
+    let listed: Vec<_> = models
         .iter()
-        .enumerate()
-        .filter(|(index, m)| *index < limit || is_pinned(m))
-        .map(|(_, m)| m)
+        .copied()
+        .filter(|model| {
+            if model.is_legacy == Some(true) {
+                return is_pinned(model);
+            }
+            let visible = current < limit;
+            current += 1;
+            visible || is_pinned(model)
+        })
         .collect();
     let omitted = models.len() - listed.len();
     (listed, omitted)
@@ -99,6 +185,7 @@ mod tests {
             name: name.to_owned(),
             short_name: None,
             is_custom: false,
+            is_legacy: None,
             is_default: None,
             capabilities: None,
         }
@@ -125,8 +212,69 @@ mod tests {
 
     fn slugs(search: &str, provider: &CatalogProvider, models: &[ProviderModel]) -> Vec<String> {
         let terms = search_terms(Some(search));
-        let (listed, _) = list_capability_models(provider, models, &terms, |_| false);
+        let (listed, _) = list_capability_models(provider, models, &Value::Null, &terms, |_| false);
         listed.iter().map(|m| m.slug.clone()).collect()
+    }
+
+    #[test]
+    fn options_and_favorite_match_the_capabilities_wire_shape() {
+        use kiln_providers::models::{ModelCapabilities, OptionChoice};
+        let mut entry = model("example", "Example");
+        entry.capabilities = Some(ModelCapabilities {
+            option_descriptors: vec![
+                OptionDescriptor::Select {
+                    id: "reasoningEffort".into(),
+                    label: "Reasoning".into(),
+                    options: vec![OptionChoice {
+                        id: "high".into(),
+                        label: "High".into(),
+                        is_default: Some(true),
+                    }],
+                    current_value: None,
+                },
+                OptionDescriptor::Boolean {
+                    id: "fastMode".into(),
+                    label: "Fast".into(),
+                    current_value: Some(false),
+                },
+            ],
+        });
+        assert_eq!(
+            model_wire(&entry, true),
+            json!({
+                "id": "example", "favorite": true,
+                "options": [
+                    {"id": "reasoningEffort", "values": ["high"], "default": "high"},
+                    {"id": "fastMode", "values": [false, true], "default": false}
+                ]
+            })
+        );
+    }
+
+    #[test]
+    fn preferences_order_and_hide_before_limiting_search() {
+        let mut models: Vec<_> = (0..12)
+            .map(|i| model(&format!("m{i}"), "Example"))
+            .collect();
+        models[11].is_custom = true;
+        let provider = CatalogProvider {
+            instance_id: "acp",
+            driver: "acp",
+            display_name: "ACP",
+        };
+        let preferences = json!({"hiddenModels": ["m0", "m11"], "modelOrder": ["m11", "m10"]});
+        let (listed, omitted) = list_capability_models(
+            &provider,
+            &models,
+            &preferences,
+            &search_terms(Some("example")),
+            |_| false,
+        );
+        assert_eq!(
+            listed.iter().map(|m| m.slug.as_str()).collect::<Vec<_>>(),
+            ["m11", "m10", "m1", "m2", "m3", "m4", "m5", "m6"]
+        );
+        assert_eq!(omitted, 3);
     }
 
     #[test]
@@ -175,13 +323,14 @@ mod tests {
             .map(|i| model(&format!("m{i}"), &format!("M{i}")))
             .collect();
         let (listed, omitted) =
-            list_capability_models(&provider, &models, &[], |m| m.slug == "m10");
+            list_capability_models(&provider, &models, &Value::Null, &[], |m| m.slug == "m10");
         assert_eq!(listed.len(), LISTED_MODEL_LIMIT + 1);
         assert_eq!(listed.last().unwrap().slug, "m10");
         assert_eq!(omitted, 3);
 
         let terms = search_terms(Some("m"));
-        let (listed, omitted) = list_capability_models(&provider, &models, &terms, |_| false);
+        let (listed, omitted) =
+            list_capability_models(&provider, &models, &Value::Null, &terms, |_| false);
         assert_eq!((listed.len(), omitted), (LISTED_MODEL_LIMIT, 4));
     }
 
@@ -190,7 +339,8 @@ mod tests {
         let models: Vec<ProviderModel> = (0..12)
             .map(|i| model(&format!("m{i}"), &format!("M{i}")))
             .collect();
-        let (listed, omitted) = list_capability_models(&CLAUDE, &models, &[], |_| false);
+        let (listed, omitted) =
+            list_capability_models(&CLAUDE, &models, &Value::Null, &[], |_| false);
         assert_eq!((listed.len(), omitted), (12, 0));
     }
 }

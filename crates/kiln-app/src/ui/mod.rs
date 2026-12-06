@@ -23,6 +23,7 @@ mod link_card;
 mod linked;
 mod machines;
 mod manage;
+mod model_picker;
 mod network;
 mod notifications;
 mod palette;
@@ -194,6 +195,7 @@ pub struct Workspace {
     terminal_command: Option<(String, Vec<String>)>,
     palette: Option<palette::PaletteState>,
     thread_find: Option<thread_find::ThreadFind>,
+    model_picker: Option<model_picker::PickerState>,
     branch_picker: Option<branch_picker::BranchPickerState>,
     settings_open: bool,
     /// Which section Settings shows; kept while closed, for the session.
@@ -406,6 +408,7 @@ impl Workspace {
             terminal_command: None,
             palette: None,
             thread_find: None,
+            model_picker: None,
             branch_picker: None,
             settings_open: false,
             settings_nav: Default::default(),

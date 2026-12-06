@@ -227,6 +227,21 @@ pub struct TaskTarget {
     pub project_id: Option<ProjectId>,
 }
 
+impl TaskTarget {
+    /// Normalize the MCP shorthand into the model-selection wire array.
+    pub fn selection_options(&self) -> Option<Value> {
+        self.options.as_ref().map(|options| match options {
+            Value::Object(entries) => Value::Array(
+                entries
+                    .iter()
+                    .map(|(id, value)| serde_json::json!({"id": id, "value": value}))
+                    .collect(),
+            ),
+            _ => options.clone(),
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TaskRole {

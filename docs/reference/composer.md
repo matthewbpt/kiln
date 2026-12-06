@@ -50,7 +50,7 @@ in `model/composer_menu/tests.rs`.
   skill's name shows once, as the skill; T3's own `/model` replaces the provider's. (T3's `/clear` also replaces the provider's; ours does not exist yet, so the provider's `/clear` stays.)
 - **Picking.** A command writes `/name `. A skill writes `$name ` (T3 inserts that and rewrites it for the provider);
   for Claude at the start of the message we write `/name ` directly, which Claude expands. `/model` removes its text and
-  lists the models (picking one switches the thread's model).
+  opens the same model picker as the composer button.
 - Deferred: `/side`, `/btw`, T3's `/clear` (side chats, fresh session), `$name` rewriting on the server for Codex,
   per-workspace snapshots (`workspaceSnapshots`) and the `/compact` / `/usage` special cases.
 
@@ -95,3 +95,14 @@ real server (it starts), so edit / cancel / start frames are only schema-checked
 
 Screenshots: `docs/reference/img/composer-slash.png`, `composer-mention.png`, `composer-queue.png`
 (`cargo run -p kiln-app --example screenshot -- out.png --demo --select Relay --compose "/co"`, `--queue`).
+
+
+## Model picker
+
+The picker uses the composer's environment catalog and settings. Search spans provider instances and
+matches model names, slugs, and provider labels. Browsing a provider folds models marked `isLegacy`
+behind Show more, with favorites kept visible. This follows T3's catalog classification, including
+the bundled legacy slugs for Kiln's providers. Custom models remain visible when hidden preferences
+name them. Stars send `server.updateSettings` with `patch.setModelFavorites` and the config stream
+refreshes the picker. Number shortcuts select a visible model, and the option column applies a
+value to the highlighted model.

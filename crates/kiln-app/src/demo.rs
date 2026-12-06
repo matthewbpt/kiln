@@ -541,7 +541,9 @@ impl Backend for DemoBackend {
                 inner.broadcast(Update::LinkedEnvironmentsSetting(enabled));
             }
             // The demo has no server whose providers could change.
-            Command::MutateProviderInstance { .. } | Command::RefreshProviders => {}
+            Command::MutateProviderInstance { .. }
+            | Command::RefreshProviders
+            | Command::UpdateModelFavorites { .. } => {}
             Command::SetLimitRecoverySetting { setting, enabled } => {
                 let mut inner = self.inner.lock().unwrap();
                 match setting {

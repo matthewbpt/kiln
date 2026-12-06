@@ -303,7 +303,7 @@ impl RemoteDelegation {
         let both_full = parent.thread.runtime_mode
             == kiln_protocol::orchestration::RuntimeMode::FullAccess
             && link.access == kiln_protocol::peer::McpClientAccess::FullAccess;
-        let options = target.options.clone().or_else(|| {
+        let options = target.selection_options().or_else(|| {
             (same_instance && model == inherited.model && both_full)
                 .then(|| inherited.options.clone())
                 .flatten()

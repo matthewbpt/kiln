@@ -12,8 +12,27 @@ pub struct ProviderModel {
     pub short_name: Option<String>,
     pub is_custom: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_legacy: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub is_default: Option<bool>,
     pub capabilities: Option<ModelCapabilities>,
+}
+
+/// Legacy slugs from T3's bundled model manifest (1068d8a6). Unknown models stay visible.
+pub fn is_legacy_model(driver: &str, slug: &str) -> Option<bool> {
+    static LEGACY: std::sync::LazyLock<serde_json::Value> = std::sync::LazyLock::new(|| {
+        serde_json::from_str(include_str!("legacy_models.json")).expect("bundled legacy models")
+    });
+    let slug = if driver == "codex" && slug.starts_with("openai.gpt-") {
+        &slug["openai.".len()..]
+    } else {
+        slug
+    };
+    LEGACY[driver]
+        .as_array()?
+        .iter()
+        .any(|entry| entry.as_str() == Some(slug))
+        .then_some(true)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]

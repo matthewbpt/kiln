@@ -423,13 +423,18 @@ impl ProviderRegistry {
             .get(instance_id)
             .cloned()
             .unwrap_or_default();
-        let custom = self
-            .entries
-            .read()
-            .unwrap()
+        let entries = self.entries.read().unwrap();
+        let entry = entries
             .iter()
-            .find(|e| e.instance_id == instance_id)
-            .map(|e| e.custom_models.clone())
+            .find(|entry| entry.instance_id == instance_id);
+        if let Some(entry) = entry {
+            for model in &mut models {
+                model.is_legacy =
+                    kiln_providers::models::is_legacy_model(&entry.driver, &model.slug);
+            }
+        }
+        let custom = entry
+            .map(|entry| entry.custom_models.clone())
             .unwrap_or_default();
         for (slug, name) in custom {
             if models.iter().any(|m| m.slug == slug) {
@@ -440,6 +445,7 @@ impl ProviderRegistry {
                 slug,
                 short_name: None,
                 is_custom: true,
+                is_legacy: None,
                 is_default: None,
                 capabilities: None,
             });
@@ -888,6 +894,7 @@ fn model(slug: &str, name: &str, default: bool) -> ProviderModel {
         name: name.into(),
         short_name: None,
         is_custom: false,
+        is_legacy: None,
         is_default: default.then_some(true),
         capabilities: None,
     }
