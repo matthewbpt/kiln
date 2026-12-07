@@ -32,6 +32,7 @@ impl Workspace {
             .icon(IconName::Square)
             .small()
             .danger()
+            .accessibility_label("Stop response")
             .tooltip("Stop")
             .on_click(cx.listener(|this, _, _, cx| this.stop_turn(cx)));
         let editing_queued = self.state.editing_queued().is_some();
@@ -67,6 +68,7 @@ impl Workspace {
                     .small()
                     .primary()
                     .disabled(!enabled)
+                    .accessibility_label(tooltip.clone())
                     .tooltip(tooltip)
                     .on_click(cx.listener(|this, _, window, cx| {
                         let alternate = window.modifiers().secondary(cx);

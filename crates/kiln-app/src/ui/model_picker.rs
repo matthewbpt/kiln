@@ -79,7 +79,17 @@ impl Workspace {
             });
         let trigger = Button::new(target.trigger_id())
             .small()
-            .accessibility_label(label.clone())
+            .accessibility_label(format!("Choose model, {label}"))
+            .on_click(|event, window, cx| {
+                // GPUI sends AX presses through mouse down, which Popover already handles.
+                // Forward keyboard clicks through the popover's existing Confirm action.
+                if event.is_keyboard() {
+                    window.dispatch_action(
+                        Box::new(gpui_kit::base::actions::Confirm { secondary: false }),
+                        cx,
+                    );
+                }
+            })
             .child(
                 div()
                     .flex()
@@ -695,7 +705,12 @@ impl Workspace {
                     .w(px(275.))
                     .p_1()
                     .gap_1()
-                    .child(Input::new(&picker.input).id("model-picker-search").small())
+                    .child(
+                        Input::new(&picker.input)
+                            .id("model-picker-search")
+                            .aria_label("Search models")
+                            .small(),
+                    )
                     .when_some(provider_heading.filter(|_| !searching), |d, provider| {
                         let label = SharedString::from(provider.name.clone());
                         d.child(

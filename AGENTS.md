@@ -70,6 +70,15 @@ Shared dependency versions go in the root `[workspace.dependencies]`.
 Prefer wire fixtures copied/derived from the TS repo's tests over hand-invented frames. Keep
 modules deep and interfaces small. YAGNI.
 
+## UI accessibility
+
+Give every new or changed interactive control a descriptive accessible name, including icon-only
+buttons and custom triggers. Expose semantic accessibility actions for the control's behavior,
+including Click for activation, and route them through the same behavior as pointer and keyboard
+input. Verify the accessible name and action in the accessibility tree and confirm the resulting
+UI state after invoking the action. On macOS, use headless `agent-desktop` against an isolated Kiln
+instance for this check.
+
 ## Safety
 
 - `~/.t3/userdata` is the user's **live** T3 Code install (running on port 3773). Read only. Never
