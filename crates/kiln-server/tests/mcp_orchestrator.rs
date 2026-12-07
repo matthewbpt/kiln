@@ -705,3 +705,328 @@ async fn a_worktree_delegates_branch_takes_the_configured_prefix() {
     assert_eq!(git_out(worktree, &["branch", "--show-current"]), branch);
     fake.release("parent");
 }
+
+#[tokio::test]
+async fn project_create_registers_a_folder_once() {
+    let mut env = support::peers::Env::start("caller").await;
+    env.fake.script(|ctx| hold_at(ctx, "project-tools", "done"));
+    let (mut mcp, _) = env.agent_thread("caller", "full-access").await;
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().join("new-project");
+    let args = json!({"title": "New project", "workspaceRoot": root, "createWorkspaceRootIfMissing": true});
+    let created = mcp.tool("t3_project_create", args.clone()).await.unwrap();
+    assert!(root.is_dir());
+    assert_eq!(created["title"], "New project");
+    assert_eq!(created["workspaceRoot"], root.to_str().unwrap());
+    assert!(created["id"].is_string());
+    assert_eq!(created["scripts"], json!([]));
+    assert_eq!(created.get("deletedAt"), Some(&Value::Null));
+    assert_eq!(
+        mcp.tool("t3_project_create", args).await.unwrap_err(),
+        json!({"_tag": "OrchestratorMcpFailure", "code": "invalid_request",
+               "message": "The workspace is already registered to a project."})
+    );
+}
+
+#[tokio::test]
+async fn project_clone_accepts_new_and_empty_destinations_without_registering_them() {
+    let mut env = support::peers::Env::start("caller").await;
+    env.fake.script(|ctx| hold_at(ctx, "project-tools", "done"));
+    let (mut mcp, _) = env.agent_thread("caller", "full-access").await;
+    let source = init_repo();
+    let folder = tempfile::tempdir().unwrap();
+    let new = folder.path().join("nested/new");
+    let empty = folder.path().join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    for destination in [new, empty] {
+        let args = json!({"remoteUrl": source.path(), "destinationPath": destination});
+        let cloned = mcp.tool("t3_project_clone", args.clone()).await.unwrap();
+        assert_eq!(
+            cloned,
+            json!({"cwd": destination, "remoteUrl": source.path(), "repository": null})
+        );
+        assert!(destination.join(".git").is_dir());
+        let error = mcp.tool("t3_project_clone", args).await.unwrap_err();
+        assert_eq!(error["code"], "orchestration_error");
+        assert_eq!(
+            error["message"],
+            "Destination path already exists and is not empty."
+        );
+    }
+    let listed = mcp.tool("t3_project_list", json!({})).await.unwrap();
+    assert_eq!(listed["projects"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn project_create_from_title_scaffolds_a_repository_and_registers_it() {
+    let mut env = support::peers::Env::start("caller").await;
+    env.fake.script(|ctx| hold_at(ctx, "project-tools", "done"));
+    let (mut mcp, _) = env.agent_thread("caller", "full-access").await;
+    let refused = mcp
+        .tool(
+            "t3_project_create",
+            json!({"title": "New", "createWorkspaceRootIfMissing": false}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused["message"],
+        "A project started from its title takes only a title; set scripts or defaultModelSelection afterwards with t3_project_update."
+    );
+    let created = mcp
+        .tool(
+            "t3_project_create",
+            json!({"title": "My Cool Project", "defaultModelSelection": null}),
+        )
+        .await
+        .unwrap();
+    let root = env.harness.home.path().join("projects/my-cool-project");
+    assert_eq!(created["workspaceRoot"], root.to_str().unwrap());
+    assert!(created.get("hasCustomTitle").is_none());
+    let readme = std::fs::read_to_string(root.join("README.md")).unwrap();
+    assert!(readme.contains("# My Cool Project"));
+    assert!(root.join("assets/icon.svg").is_file());
+    let head = kiln_git::repo::run_git(&root, &["log", "-1", "--format=%s"])
+        .await
+        .unwrap();
+    if let Some(reason) = created.get("commitError") {
+        assert!(reason.as_str().is_some_and(|reason| !reason.is_empty()));
+        assert_ne!(head.code, Some(0));
+    } else {
+        assert_eq!(head.stdout.trim(), "Initial commit");
+    }
+    let read = mcp
+        .tool("t3_project_read", json!({"projectId": created["id"]}))
+        .await
+        .unwrap();
+    assert_eq!(read["workspaceRoot"], created["workspaceRoot"]);
+}
+
+#[tokio::test]
+async fn project_update_changes_only_requested_fields_and_checks_the_icon() {
+    let mut env = support::peers::Env::start("caller").await;
+    env.fake.script(|ctx| hold_at(ctx, "project-tools", "done"));
+    let (mut mcp, _) = env.agent_thread("caller", "full-access").await;
+    let folder = tempfile::tempdir().unwrap();
+    let tracked = tempfile::tempdir().unwrap();
+    let scripts = json!([{"id": "test", "name": "Test", "command": "cargo test",
+                         "icon": "test", "runOnWorktreeCreate": false}]);
+    let created = mcp
+        .tool(
+            "t3_project_create",
+            json!({
+                "title": "Original", "workspaceRoot": folder.path(), "scripts": scripts,
+                "trackedFolders": [{"path": tracked.path(), "name": "Extra"}],
+            }),
+        )
+        .await
+        .unwrap();
+    let id = &created["id"];
+    let model = json!({"instanceId": "claudeAgent", "model": "fake-model"});
+    let updated = mcp
+        .tool(
+            "t3_project_update",
+            json!({
+                "projectId": id, "title": "Renamed", "defaultModelSelection": model,
+                "autoPull": true, "pinned": true
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated["title"], "Renamed");
+    assert_eq!(updated["defaultModelSelection"], model);
+    assert_eq!(updated["autoPull"], true);
+    assert!(updated["pinnedAt"].is_string());
+    assert_eq!(updated["scripts"], scripts);
+    assert_eq!(
+        updated["trackedFolders"],
+        json!([{"path": tracked.path(), "name": "Extra"}])
+    );
+    assert_eq!(updated["workspaceRoot"], created["workspaceRoot"]);
+    let cleared = mcp
+        .tool(
+            "t3_project_update",
+            json!({
+                "projectId": id, "defaultModelSelection": null, "trackedFolders": []
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cleared.get("defaultModelSelection"), Some(&Value::Null));
+    assert_eq!(cleared["trackedFolders"], json!([]));
+    assert_eq!(cleared["pinnedAt"], updated["pinnedAt"]);
+    let error = mcp
+        .tool(
+            "t3_project_update",
+            json!({
+                "projectId": id, "projectIcon": {"kind": "monogram", "text": "ABC", "color": "blue"}
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error["code"], "invalid_request");
+    assert_eq!(
+        error["message"],
+        "Project monograms must contain at most two characters."
+    );
+}
+
+#[tokio::test]
+async fn project_delete_requires_force_for_any_threads_and_leaves_the_checkout() {
+    let mut env = support::peers::Env::start("caller").await;
+    env.fake.script(|ctx| hold_at(ctx, "project-tools", "done"));
+    let (mut mcp, _) = env.agent_thread("caller", "full-access").await;
+    let folder = tempfile::tempdir().unwrap();
+    let target = mcp
+        .tool(
+            "t3_project_create",
+            json!({
+                "title": "Target", "workspaceRoot": folder.path()
+            }),
+        )
+        .await
+        .unwrap();
+    let id = &target["id"];
+    let thread = mcp
+        .tool(
+            "t3_thread_launch",
+            json!({"projectId": id, "title": "A thread"}),
+        )
+        .await
+        .unwrap();
+    let refusal = mcp
+        .tool("t3_project_delete", json!({"projectId": id}))
+        .await
+        .unwrap_err();
+    assert_eq!(refusal["code"], "invalid_request");
+    assert_eq!(
+        refusal["message"],
+        "The project is not empty; force=true is required to delete it."
+    );
+    let deleted = mcp
+        .tool("t3_project_delete", json!({"projectId": id, "force": true}))
+        .await
+        .unwrap();
+    assert_eq!(deleted["id"], target["id"]);
+    assert!(deleted["deletedAt"].is_string());
+    assert_eq!(deleted["updatedAt"], deleted["deletedAt"]);
+    assert!(folder.path().is_dir());
+    assert!(
+        mcp.tool("t3_thread_read", json!({"threadId": thread["threadId"]}))
+            .await
+            .is_err()
+    );
+    let missing = mcp
+        .tool("t3_project_delete", json!({"projectId": id}))
+        .await
+        .unwrap_err();
+    assert_eq!(missing["message"], "The project was not found.");
+}
+
+#[tokio::test]
+async fn project_writes_require_a_live_full_access_caller() {
+    let mut env = support::peers::Env::start("caller").await;
+    env.fake.script(|ctx| hold_at(ctx, "narrow", "done"));
+    let (mut narrow, _) = env.agent_thread("caller", "auto").await;
+    let refusal = narrow
+        .tool("t3_project_create", json!({"title": "New"}))
+        .await
+        .unwrap_err();
+    assert_eq!(refusal["code"], "capability_denied");
+    assert_eq!(
+        refusal["message"],
+        "Changing projects or environment settings needs a live full-access/default calling thread or a full-access client."
+    );
+
+    let mut full = env.agent("caller", "full-access").await;
+    let thread = env.fake.opened().last().unwrap().thread_id.clone();
+    let waited = full
+        .tool(
+            "t3_thread_wait",
+            json!({"threadId": thread, "timeoutMs": 5000}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(waited["status"], "completed");
+    let refusal = full
+        .tool("t3_project_create", json!({"title": "New"}))
+        .await
+        .unwrap_err();
+    assert_eq!(refusal["code"], "parent_not_active");
+    assert_eq!(
+        refusal["message"],
+        "The calling provider no longer owns an active thread run."
+    );
+}
+
+#[tokio::test]
+async fn project_writes_obey_the_receiving_environments_link_access() {
+    use kiln_protocol::peer::McpClientAccess;
+    use support::peers::{Env, link};
+
+    let mut origin = Env::start("origin").await;
+    let narrow = Env::start("narrow").await;
+    let trusted = Env::start("trusted").await;
+    link(&mut origin, &narrow, McpClientAccess::Auto).await;
+    link(&mut origin, &trusted, McpClientAccess::FullAccess).await;
+    origin
+        .fake
+        .script(|ctx| hold_at(ctx, "link-project-tools", "done"));
+    let (mut mcp, _) = origin.agent_thread("origin", "full-access").await;
+    let narrow_id = narrow.environment_id().await;
+    let trusted_id = trusted.environment_id().await;
+    let refused = mcp
+        .tool(
+            "t3_project_update",
+            json!({
+                "environmentId": narrow_id, "projectId": "narrow", "title": "Changed"
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused["code"], "capability_denied");
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap()
+            .contains("cannot change projects or environment settings")
+    );
+    let folder = tempfile::tempdir().unwrap();
+    let refused = mcp
+        .tool(
+            "t3_project_create",
+            json!({
+                "environmentId": narrow_id, "title": "New", "workspaceRoot": folder.path()
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused["code"], "capability_denied");
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap()
+            .contains("that link's auto access")
+    );
+
+    let updated = mcp
+        .tool(
+            "t3_project_update",
+            json!({
+                "environmentId": trusted_id, "projectId": "trusted", "title": "Renamed"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated["title"], "Renamed");
+    let created = mcp
+        .tool(
+            "t3_project_create",
+            json!({
+                "environmentId": trusted_id, "title": "New", "workspaceRoot": folder.path()
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created["workspaceRoot"], folder.path().to_str().unwrap());
+}

@@ -39,6 +39,28 @@ pub trait T3Api: Send + Sync + 'static {
 
     async fn project_read(&self, caller: &CallerContext, input: ProjectReadInput) -> ToolResult;
 
+    /// Project writes require a live caller on both the local and forwarding paths.
+    async fn assert_live_project_caller(&self, _caller: &CallerContext) -> Result<(), McpFailure> {
+        Ok(())
+    }
+
+    /// A schema-validated project mutation; preserves omitted fields and explicit nulls.
+    async fn project_mutate(&self, _caller: &CallerContext, _mutation: Value) -> ToolResult {
+        Err(McpFailure::orchestration_error(
+            "The operation could not be completed.",
+        ))
+    }
+
+    async fn project_clone(
+        &self,
+        _caller: &CallerContext,
+        _input: ProjectCloneInput,
+    ) -> ToolResult {
+        Err(McpFailure::orchestration_error(
+            "The operation could not be completed.",
+        ))
+    }
+
     async fn thread_list(&self, caller: &CallerContext, input: ThreadListInput) -> ToolResult;
 
     async fn thread_read(&self, caller: &CallerContext, input: ThreadReadInput) -> ToolResult;

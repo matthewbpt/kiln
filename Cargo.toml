@@ -21,6 +21,7 @@ chrono = { version = "0.4", features = ["serde"] }
 iana-time-zone = "0.1"
 chrono-tz = "0.10"
 url = "2"
+unicode-segmentation = "1"
 regex = "1"
 # Lookaround and backreferences, for patterns ported from T3's JavaScript (kiln-html).
 fancy-regex = "0.14"

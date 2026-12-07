@@ -54,7 +54,7 @@ impl GhCli {
         }
     }
 
-    pub(super) async fn run(&self, cwd: &Path, args: &[&str]) -> Result<String, SourceError> {
+    pub(crate) async fn run(&self, cwd: &Path, args: &[&str]) -> Result<String, SourceError> {
         let _permit = self.limit.acquire().await.expect("never closed");
         let mut command = Command::new(&self.program);
         command

@@ -452,3 +452,58 @@ pub async fn rename_branch(cwd: &Path, old: &str, new: &str) -> Result<String> {
     git.run(["branch", "-m", "--", old, &target]).await?;
     Ok(target)
 }
+/// Detect a folder whose gitfile points to metadata for linked worktrees within it.
+pub async fn is_worktree_container(root: &Path) -> bool {
+    let Ok(file) = tokio::fs::read_to_string(root.join(".git")).await else {
+        return false;
+    };
+    let Some(target) = file
+        .strip_prefix("gitdir: ")
+        .map(|path| path.trim_end_matches(['\r', '\n']))
+        .filter(|target| !target.is_empty())
+    else {
+        return false;
+    };
+    let (Ok(real_root), Ok(git_dir)) = (
+        tokio::fs::canonicalize(root).await,
+        tokio::fs::canonicalize(root.join(target)).await,
+    ) else {
+        return false;
+    };
+    if git_dir == real_root || !git_dir.starts_with(&real_root) {
+        return false;
+    }
+    let git = Git::new(root).env("GIT_DIR", git_dir.to_string_lossy());
+    match git.run(["rev-parse", "--is-bare-repository"]).await {
+        Ok(bare) if bare.trim() == "true" => {}
+        Ok(_) => {
+            if tokio::fs::try_exists(git_dir.join("index"))
+                .await
+                .unwrap_or(true)
+                || git
+                    .run(["rev-parse", "--quiet", "--verify", "HEAD^{commit}"])
+                    .await
+                    .is_err()
+            {
+                return false;
+            }
+        }
+        Err(_) => return false,
+    }
+    let Ok(worktrees) = git.run(["worktree", "list", "--porcelain", "-z"]).await else {
+        return false;
+    };
+    for worktree in worktrees
+        .split('\0')
+        .filter_map(|field| field.strip_prefix("worktree "))
+        .skip(1)
+    {
+        if tokio::fs::canonicalize(worktree)
+            .await
+            .is_ok_and(|path| path != real_root && path.starts_with(&real_root))
+        {
+            return true;
+        }
+    }
+    false
+}

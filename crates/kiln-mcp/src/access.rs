@@ -36,6 +36,10 @@ pub enum Access {
     /// Changes the environment (projects, settings, links): needs a full-access caller, and a
     /// fenced link never may.
     WritesEnvironment,
+    /// Registers or clones a project. A fenced link gets a refusal that names its access.
+    AddsProject,
+    /// Forwarding checks modes here and leaves link fencing to the receiving environment.
+    ForwardsProjectWrite,
 }
 
 impl Access {
@@ -48,6 +52,8 @@ impl Access {
                 | Access::StartsThreads
                 | Access::WritesWithCapability
                 | Access::WritesEnvironment
+                | Access::AddsProject
+                | Access::ForwardsProjectWrite
         )
     }
 }
@@ -109,11 +115,27 @@ pub fn check(
         Access::WritesWithCapability => {
             fence::assert_not_linked(caller, "start work here that is not its link's")?
         }
-        Access::WritesEnvironment => {
-            fence::assert_not_linked(caller, CHANGES_ENVIRONMENT)?;
+        Access::WritesEnvironment | Access::AddsProject | Access::ForwardsProjectWrite => {
+            if access == Access::WritesEnvironment {
+                fence::assert_not_linked(caller, CHANGES_ENVIRONMENT)?;
+            }
             let full = caller.limits.runtime_mode == RuntimeMode::FullAccess
                 && caller.limits.interaction_mode == InteractionMode::Default;
             if !full {
+                if access == Access::AddsProject
+                    && let Some(origin) = caller.fencing_link_origin()
+                {
+                    let mode = origin
+                        .access
+                        .as_deref()
+                        .map_or(String::new(), |mode| format!("{mode} "));
+                    return Err(fence::outside_link(
+                        &origin,
+                        &format!(
+                            "it has that link's {mode}access, which is below the full access needed to {CHANGES_ENVIRONMENT}."
+                        ),
+                    ));
+                }
                 return Err(McpFailure::capability_denied(
                     "Changing projects or environment settings needs a live full-access/default calling thread or a full-access client.",
                 ));

@@ -19,6 +19,7 @@ pub(crate) use ingest_map::{EventMapper, failure};
 pub use launch::{InitialMessage, LaunchError, LaunchInput, LaunchOutcome};
 pub(crate) use prepare::{settle_script, setup_script};
 pub use projects::ProjectError;
+pub(crate) use projects::ProjectErrorKind;
 pub(crate) use streams::{shell_stream, thread_stream};
 
 use std::path::PathBuf;
@@ -100,6 +101,8 @@ pub(crate) struct Inner {
     /// Commit and publish happen under this, so batches reach the bus in sequence order.
     lane: Mutex<()>,
     locks: locks::KeyedLocks,
+    project_locks: locks::KeyedLocks,
+    project_workspace_locks: locks::KeyedLocks,
     pub wake: Arc<Notify>,
 }
 
@@ -140,6 +143,8 @@ impl Orchestrator {
                 bus,
                 lane: Mutex::new(()),
                 locks: locks::KeyedLocks::default(),
+                project_locks: locks::KeyedLocks::default(),
+                project_workspace_locks: locks::KeyedLocks::default(),
                 wake: Arc::new(Notify::new()),
             }),
         }
@@ -496,6 +501,13 @@ impl Orchestrator {
             aggregate_kind: AggregateKind::Thread,
             aggregate_id: thread_id.to_string(),
             command_type: command.command_type().to_owned(),
+        };
+        // A project deletion checks for threads under the same lock used to create them.
+        let _project_guard = match &command {
+            Command::ThreadCreate { project_id, .. } => {
+                Some(self.inner.project_locks.lock(project_id.as_str()).await)
+            }
+            _ => None,
         };
         // A message to a delegated child may record a follow-up task on its parent: take the
         // parent's lock first, as settling a child does. Lineage never changes, so reading it

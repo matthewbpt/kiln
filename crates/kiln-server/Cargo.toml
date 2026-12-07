@@ -31,6 +31,7 @@ iana-time-zone.workspace = true
 chrono-tz.workspace = true
 regex.workspace = true
 url.workspace = true
+unicode-segmentation.workspace = true
 sha2.workspace = true
 hex.workspace = true
 base64.workspace = true

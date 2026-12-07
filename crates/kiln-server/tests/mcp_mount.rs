@@ -61,18 +61,22 @@ async fn the_mcp_router_serves_beside_the_built_in_routes() {
         .json()
         .await
         .unwrap();
-    // 20 orchestration tools, the three link tools (Linked environments is on), the seven pull
-    // request tools, the eight issue tools, `request_secret`, `send_to_user`, `html_render` and
-    // `html_preview`.
-    // `t3_background_wait` shows only to sessions whose provider can wait (this grant has no
-    // `background-wait`).
+    // This grant does not include background-wait.
     let names: Vec<&str> = tools["result"]["tools"]
         .as_array()
         .unwrap()
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names.len(), 42);
+    assert_eq!(names.len(), 46);
+    for project_tool in [
+        "t3_project_create",
+        "t3_project_clone",
+        "t3_project_update",
+        "t3_project_delete",
+    ] {
+        assert!(names.contains(&project_tool), "{project_tool}");
+    }
     assert!(names.contains(&"request_secret") && names.contains(&"send_to_user"));
     assert!(names.contains(&"html_render") && names.contains(&"html_preview"));
     assert!(!names.contains(&"t3_background_wait"));

@@ -131,6 +131,11 @@ pub enum Update {
     EnvironmentUpserted(Environment),
     /// Drops the environment with everything under it (projects, threads).
     EnvironmentRemoved(EnvironmentId),
+    /// The first shell snapshot may arrive after the backend's subscription snapshot.
+    InitialProjects {
+        environment_id: EnvironmentId,
+        projects: Vec<Project>,
+    },
     ProjectUpserted(Project),
     ProjectRemoved(ProjectId),
     ThreadUpserted(ThreadShell),
@@ -1006,6 +1011,10 @@ pub struct AppState {
     /// Workspaces captured at creation, independent of which project the dialog will open.
     pending_project_workspaces:
         HashMap<(EnvironmentId, ProjectId), projects::PendingProjectWorkspace>,
+    /// Environments for which the app has received a project snapshot.
+    project_snapshots: HashSet<EnvironmentId>,
+    /// Project ids observed during this app session, including projects subsequently removed.
+    seen_projects: HashSet<(EnvironmentId, ProjectId)>,
     /// The new-thread page, while it is up (no thread is selected then).
     new_draft: Option<NewThreadDraft>,
     /// What each environment's archived threads look like (the archived browser).
@@ -1036,6 +1045,8 @@ impl AppState {
             Update::Snapshot(snapshot) => {
                 out.workspace_membership_changed =
                     self.refresh_snapshot_project_workspaces(&snapshot.projects);
+                self.project_snapshots
+                    .extend(snapshot.environments.iter().map(|env| env.id.clone()));
                 self.environments = snapshot.environments;
                 self.projects = snapshot.projects;
                 // The reads of linked threads are this client's own, not the backend's.
@@ -1112,8 +1123,18 @@ impl AppState {
                 }
                 self.drop_orphaned_draft();
             }
+            Update::InitialProjects {
+                environment_id,
+                projects,
+            } => {
+                self.project_snapshots.insert(environment_id);
+                for project in projects {
+                    out.workspace_membership_changed |= self.upsert_project(project, false);
+                }
+                out.added_project = self.take_pending_project_if_present();
+            }
             Update::ProjectUpserted(project) => {
-                out.workspace_membership_changed = self.upsert_project(project);
+                out.workspace_membership_changed = self.upsert_project(project, true);
                 out.added_project = self.take_pending_project_if_present();
             }
             Update::ProjectCreateFailed {

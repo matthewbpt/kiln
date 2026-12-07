@@ -86,7 +86,7 @@ impl OrchestratorApi {
         )
     }
 
-    async fn shell(&self, id: &ThreadId) -> Result<Option<ThreadShell>, McpFailure> {
+    pub(crate) async fn shell(&self, id: &ThreadId) -> Result<Option<ThreadShell>, McpFailure> {
         let id = id.clone();
         self.orchestrator
             .blocking(move |store| store.thread_shell(&id))
@@ -538,6 +538,18 @@ impl T3Api for OrchestratorApi {
                 McpFailure::invalid_request(format!("Project {} was not found.", input.project_id))
             })?;
         Ok(self.project_json(&project))
+    }
+
+    async fn assert_live_project_caller(&self, caller: &CallerContext) -> Result<(), McpFailure> {
+        crate::mcp_projects::assert_live_caller(self, caller).await
+    }
+
+    async fn project_mutate(&self, _caller: &CallerContext, mutation: Value) -> ToolResult {
+        crate::mcp_projects::mutate(&self.orchestrator, mutation).await
+    }
+
+    async fn project_clone(&self, _caller: &CallerContext, input: ProjectCloneInput) -> ToolResult {
+        crate::mcp_projects::clone(input).await
     }
 
     async fn thread_list(&self, caller: &CallerContext, input: ThreadListInput) -> ToolResult {

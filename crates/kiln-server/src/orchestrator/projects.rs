@@ -1,8 +1,11 @@
 //! `projects.mutate`: project create, update and delete. Projects are their own aggregate in the
 //! event log (`project.created`, `project.meta-updated`, `project.deleted`).
 
+use std::collections::HashSet;
+use std::path::Path;
+
 use kiln_protocol::ids::{EventId, ProjectId};
-use kiln_protocol::orchestration::ProjectShell;
+use kiln_protocol::orchestration::{ProjectShell, TrackedFolder};
 use kiln_store::{AggregateKind, CommandReceipt, Commit, NewEvent, ProjectEvent, ProjectEventBody};
 use serde_json::{Value, json};
 
@@ -13,13 +16,40 @@ use super::{DispatchError, Orchestrator};
 pub struct ProjectError {
     pub command_id: String,
     pub message: String,
+    pub(crate) kind: ProjectErrorKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProjectErrorKind {
+    Operation,
+    Conflict,
+    NotFound,
+    NotEmpty,
+    Invalid,
+}
+
+impl ProjectError {
+    fn with_kind(self, kind: ProjectErrorKind) -> Self {
+        Self { kind, ..self }
+    }
 }
 
 fn error(command_id: &str, message: impl Into<String>) -> ProjectError {
     ProjectError {
         command_id: command_id.to_owned(),
         message: message.into(),
+        kind: ProjectErrorKind::Operation,
     }
+}
+
+async fn reject_worktree_container(root: &Path, command_id: &str) -> Result<(), ProjectError> {
+    if kiln_git::worktree::is_worktree_container(root).await {
+        return Err(error(command_id, format!(
+            "{} holds a repository's worktrees but is not a checkout itself. Add one of its worktrees as the project instead.",
+            root.display()
+        )).with_kind(ProjectErrorKind::Invalid));
+    }
+    Ok(())
 }
 
 /// The wire `Project`: a project shell that also says whether it is deleted.
@@ -57,41 +87,64 @@ impl Orchestrator {
     }
 
     /// One live project per workspace root.
-    async fn require_workspace_available(&self, root: &str, own: &ProjectId) -> Result<(), String> {
+    async fn require_workspace_available(
+        &self,
+        root: &str,
+        own: &ProjectId,
+        command_id: &str,
+    ) -> Result<(), ProjectError> {
         let owner = self
             .blocking(|store| store.projects())
             .await
-            .map_err(|e| e.to_string())?
+            .map_err(|e| error(command_id, e.to_string()))?
             .into_iter()
             .find(|p| p.workspace_root == root && &p.id != own);
         match owner {
-            Some(owner) => Err(format!(
-                "Active project '{}' already exists for workspace root '{root}'.",
-                owner.id
-            )),
+            Some(owner) => Err(error(
+                command_id,
+                format!(
+                    "Active project '{}' already exists for workspace root '{root}'.",
+                    owner.id
+                ),
+            )
+            .with_kind(ProjectErrorKind::Conflict)),
             None => Ok(()),
         }
     }
 
     /// A project's threads go with it.
-    async fn delete_threads_of(&self, project: &ProjectId, command_id: &str) -> Result<(), String> {
+    async fn delete_threads_of(
+        &self,
+        project: &ProjectId,
+        command_id: &str,
+        force: bool,
+    ) -> Result<(), ProjectError> {
+        let fail = |message: String| error(command_id, message);
         let snapshot = self
             .blocking(|store| store.shell_snapshot())
             .await
-            .map_err(|e| e.to_string())?;
-        for thread in snapshot
+            .map_err(|e| fail(e.to_string()))?;
+        let mut threads: Vec<_> = snapshot
             .threads
             .iter()
             .chain(snapshot.archived_threads.iter())
             .filter(|t| &t.project_id == project)
-        {
+            .collect();
+        if !force && !threads.is_empty() {
+            return Err(fail(format!("Project {project} is not empty."))
+                .with_kind(ProjectErrorKind::NotEmpty));
+        }
+        threads.sort_by_key(|thread| std::cmp::Reverse(thread.created_at));
+        for thread in threads {
             let delete: kiln_protocol::orchestration::Command = serde_json::from_value(json!({
                 "type": "thread.delete",
                 "commandId": format!("{command_id}:delete-thread:{}", thread.id),
                 "threadId": thread.id,
             }))
-            .map_err(|e| e.to_string())?;
-            self.dispatch(delete).await.map_err(|e| e.to_string())?;
+            .map_err(|e| fail(e.to_string()))?;
+            self.dispatch(delete)
+                .await
+                .map_err(|e| fail(e.to_string()))?;
         }
         Ok(())
     }
@@ -152,8 +205,7 @@ impl Orchestrator {
         let id = ProjectId::new(project_id.clone());
         let internal = |e: DispatchError| error(&command_id, e.to_string());
 
-        // The thread lock namespace is shared; projects lock on their own id.
-        let _guard = self.lock_thread(&format!("project:{project_id}")).await;
+        let _guard = self.inner.project_locks.lock(&project_id).await;
         let replay = receipt.clone();
         let replayed = self
             .blocking(move |store| store.replay_command(&replay))
@@ -179,41 +231,58 @@ impl Orchestrator {
         }
         let now = self.now();
         let stamp = now.to_string();
+        let normalized_root = mutation["workspaceRoot"]
+            .as_str()
+            .map(crate::workspace::project_path)
+            .transpose()
+            .map_err(|e| fail(e.to_string()))?;
+        let _workspace_guard = match &normalized_root {
+            Some(root) => Some(
+                self.inner
+                    .project_workspace_locks
+                    .lock(&root.to_string_lossy())
+                    .await,
+            ),
+            None => None,
+        };
         let body = match kind.as_str() {
             "project.create" => {
                 if existing.is_some() {
                     return Err(fail(format!("Project {project_id} already exists.")));
                 }
-                let root = mutation["workspaceRoot"]
+                let Some(root) = normalized_root.as_ref() else {
+                    return Err(fail("workspaceRoot is required.".into()));
+                };
+                if mutation["workspaceRoot"]
                     .as_str()
-                    .unwrap_or_default()
-                    .trim();
-                if root.is_empty() {
+                    .is_some_and(|path| path.trim().is_empty())
+                {
                     return Err(fail("workspaceRoot is required.".into()));
                 }
-                // A typed `~/code/app` means this machine's home, as on a real T3 server.
-                let expanded = crate::workspace::expand_home(root).display().to_string();
-                let root = expanded.as_str();
+                let root_text = root.to_string_lossy();
                 self.ensure_directory(
-                    root,
+                    &root_text,
                     mutation["createWorkspaceRootIfMissing"] == json!(true),
                 )
                 .await
                 .map_err(fail)?;
-                self.require_workspace_available(root, &id)
-                    .await
-                    .map_err(fail)?;
+                reject_worktree_container(root, &command_id).await?;
+                validate_script_ids(mutation.get("scripts"), &[], &command_id)?;
+                let tracked =
+                    tracked_folders(root, mutation.get("trackedFolders"), &[], &command_id).await?;
+                self.require_workspace_available(&root_text, &id, &command_id)
+                    .await?;
                 let shell: ProjectShell = serde_json::from_value(json!({
                     "id": project_id,
                     "title": mutation["title"],
                     "hasCustomTitle": false,
-                    "workspaceRoot": root,
+                    "workspaceRoot": root_text,
                     "repositoryIdentity": null,
                     "defaultThreadEnvMode": null,
                     "autoPull": false,
                     "faviconPath": null,
                     "projectIcon": null,
-                    "trackedFolders": [],
+                    "trackedFolders": tracked,
                     "pinnedAt": null,
                     "archivedAt": null,
                     "defaultModelSelection": mutation.get("defaultModelSelection").cloned().unwrap_or(Value::Null),
@@ -226,37 +295,67 @@ impl Orchestrator {
             }
             "project.update" => {
                 let Some(shell) = existing else {
-                    return Err(fail(format!("Project {project_id} was not found.")));
+                    return Err(fail(format!("Project {project_id} was not found."))
+                        .with_kind(ProjectErrorKind::NotFound));
                 };
-                if let Some(root) = mutation["workspaceRoot"].as_str() {
-                    self.require_workspace_available(root, &id)
-                        .await
-                        .map_err(fail)?;
+                if let Some(root) = &normalized_root {
+                    if root != Path::new(&shell.workspace_root) {
+                        reject_worktree_container(root, &command_id).await?;
+                    }
+                    let root = root.to_string_lossy();
+                    self.ensure_directory(&root, false).await.map_err(fail)?;
+                    self.require_workspace_available(&root, &id, &command_id)
+                        .await?;
                 }
+                let icon = &mutation["projectIcon"];
+                if icon["kind"] == "monogram"
+                    && icon["text"].as_str().is_some_and(|text| {
+                        unicode_segmentation::UnicodeSegmentation::graphemes(text, true).count() > 2
+                    })
+                {
+                    return Err(fail(
+                        "Project monograms must contain at most two characters.".into(),
+                    )
+                    .with_kind(ProjectErrorKind::Invalid));
+                }
+                validate_script_ids(mutation.get("scripts"), &shell.scripts, &command_id)?;
+                let prior_root = Path::new(&shell.workspace_root);
+                let supplied = mutation.get("trackedFolders");
+                let tracked = if supplied.is_some()
+                    || normalized_root
+                        .as_deref()
+                        .is_some_and(|root| root != prior_root)
+                {
+                    let root = normalized_root.as_deref().unwrap_or(prior_root);
+                    let known = shell.tracked_folders.as_deref().unwrap_or_default();
+                    Some(tracked_folders(root, supplied, known, &command_id).await?)
+                } else {
+                    None
+                };
                 let mut value = serde_json::to_value(&shell).unwrap_or(Value::Null);
                 let object = value.as_object_mut().expect("a project is an object");
                 for key in [
                     "title",
-                    "workspaceRoot",
                     "defaultModelSelection",
                     "scripts",
                     "autoPull",
                     "defaultThreadEnvMode",
                     "faviconPath",
                     "projectIcon",
-                    "trackedFolders",
                 ] {
                     match mutation.get(key) {
-                        Some(Value::Null)
-                            if matches!(
-                                key,
-                                "title" | "workspaceRoot" | "scripts" | "autoPull"
-                            ) => {}
+                        Some(Value::Null) if matches!(key, "title" | "scripts" | "autoPull") => {}
                         Some(present) => {
                             object.insert(key.into(), present.clone());
                         }
                         None => {}
                     }
+                }
+                if let Some(tracked) = tracked {
+                    object.insert("trackedFolders".into(), json!(tracked));
+                }
+                if let Some(root) = normalized_root {
+                    object.insert("workspaceRoot".into(), json!(root));
                 }
                 if mutation["title"].is_string() {
                     object.insert("hasCustomTitle".into(), json!(true));
@@ -276,11 +375,12 @@ impl Orchestrator {
             }
             "project.delete" => {
                 if existing.is_none() {
-                    return Err(fail(format!("Project {project_id} was not found.")));
+                    return Err(fail(format!("Project {project_id} was not found."))
+                        .with_kind(ProjectErrorKind::NotFound));
                 }
-                self.delete_threads_of(&id, &command_id)
-                    .await
-                    .map_err(fail)?;
+                // Older Kiln clients omitted force when requesting a cascade.
+                self.delete_threads_of(&id, &command_id, mutation["force"] != json!(false))
+                    .await?;
                 ProjectEventBody::Deleted {
                     deleted_at: stamp.clone(),
                 }
@@ -315,4 +415,112 @@ impl Orchestrator {
             )),
         }
     }
+}
+
+/// Resolve added folders and retain existing ones even when their disks are temporarily offline.
+async fn tracked_folders(
+    root: &Path,
+    input: Option<&Value>,
+    known: &[TrackedFolder],
+    command_id: &str,
+) -> Result<Vec<TrackedFolder>, ProjectError> {
+    let invalid = |message| error(command_id, message).with_kind(ProjectErrorKind::Invalid);
+    let supplied: Vec<TrackedFolder> = match input {
+        Some(value) => serde_json::from_value(value.clone())
+            .map_err(|error| invalid(format!("Invalid project: {error}")))?,
+        None => known.to_vec(),
+    };
+    let real_root = tokio::fs::canonicalize(root)
+        .await
+        .unwrap_or_else(|_| root.into());
+    let mut added = Vec::new();
+    let mut seen = HashSet::new();
+    for folder in supplied
+        .into_iter()
+        .filter(|folder| folder.discovered != Some(true))
+    {
+        let path = Path::new(folder.path.trim());
+        if !path.is_absolute() {
+            return Err(invalid(format!(
+                "Tracked folder '{}' must be an absolute path.",
+                path.display()
+            )));
+        }
+        let path = crate::workspace::project_path(folder.path.trim())
+            .map_err(|cause| error(command_id, cause.to_string()))?;
+        let real = tokio::fs::canonicalize(&path)
+            .await
+            .unwrap_or_else(|_| path.clone());
+        if path == root || real == real_root {
+            return Err(invalid(
+                "The project's own folder is always part of it; track other folders.".into(),
+            ));
+        }
+        if root.starts_with(&path) || real_root.starts_with(&real) {
+            return Err(invalid(format!(
+                "Tracked folder '{}' contains the project's own folder.",
+                path.display()
+            )));
+        }
+        if !seen.insert(real) {
+            return Err(invalid(format!(
+                "Tracked folder '{}' is listed twice.",
+                path.display()
+            )));
+        }
+        let path = path.to_string_lossy().into_owned();
+        if !known.iter().any(|folder| folder.path == path)
+            && !tokio::fs::metadata(&path)
+                .await
+                .is_ok_and(|metadata| metadata.is_dir())
+        {
+            return Err(invalid(format!(
+                "'{path}' is not a folder on this machine."
+            )));
+        }
+        added.push(TrackedFolder {
+            path,
+            name: folder.name.trim().to_owned(),
+            discovered: None,
+        });
+    }
+    const MAX_FOLDERS: usize = 128;
+    if added.len() > MAX_FOLDERS {
+        return Err(invalid(format!(
+            "A project tracks at most {MAX_FOLDERS} added folders; {} were given.",
+            added.len()
+        )));
+    }
+    let mut discovered = crate::workspace::discover_project_repositories(root, &real_root).await;
+    added.retain(|folder| !discovered.iter().any(|found| found.path == folder.path));
+    discovered.truncate(MAX_FOLDERS - added.len());
+    discovered.extend(added);
+    Ok(discovered)
+}
+
+fn validate_script_ids(
+    scripts: Option<&Value>,
+    existing: &[kiln_protocol::orchestration::ProjectScript],
+    command_id: &str,
+) -> Result<(), ProjectError> {
+    for script in scripts.and_then(Value::as_array).into_iter().flatten() {
+        let Some(id) = script["id"].as_str() else {
+            continue;
+        };
+        let valid = id.len() <= 24
+            && id
+                .as_bytes()
+                .first()
+                .is_some_and(|byte| byte.is_ascii_alphanumeric())
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-');
+        if !valid && !existing.iter().any(|script| script.id == id) {
+            return Err(error(command_id, format!(
+                "Script IDs must be 1-24 lowercase letters, digits or hyphens, starting with a letter or digit (got {} characters).",
+                id.encode_utf16().count()
+            )).with_kind(ProjectErrorKind::Invalid));
+        }
+    }
+    Ok(())
 }

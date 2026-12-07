@@ -1295,7 +1295,7 @@ fn a_fresh_install_has_no_projects_so_a_new_thread_has_nowhere_to_go() {
 }
 
 #[test]
-fn only_locally_requested_projects_join_the_workspace_active_when_added() {
+fn local_creates_keep_their_workspace_while_external_creates_use_the_active_one() {
     let mut s = fresh();
     let work = s.create_workspace("Work").unwrap();
     let personal = s.create_workspace("Personal").unwrap();
@@ -1310,8 +1310,11 @@ fn only_locally_requested_projects_join_the_workspace_active_when_added() {
         ..project("external", "local")
     };
     let out = s.apply(Update::ProjectUpserted(external.clone()));
-    assert!(!out.workspace_membership_changed);
-    assert_eq!(s.project_workspace("title:external"), None);
+    assert!(out.workspace_membership_changed);
+    assert_eq!(
+        s.project_workspace("title:external"),
+        Some(personal.as_str())
+    );
 
     let created = Project {
         id: project_id,
@@ -2850,4 +2853,96 @@ fn a_settled_access_request_rereads_links_and_devices_while_settings_is_open() {
     }));
     assert!(answered.follow_ups.contains(&Command::RefreshNetworkAccess));
     assert!(answered.follow_ups.contains(&Command::RefreshLinks));
+}
+
+#[test]
+fn first_project_snapshots_stay_unassigned_and_reconnect_files_only_new_ids() {
+    let mut s = AppState::default();
+    let work = s.create_workspace("Work").unwrap();
+    s.set_active_workspace(Some(&work));
+    let local_env = env("local", EnvironmentKind::Local);
+    let remote_env = env("remote", EnvironmentKind::Remote);
+    let first = project("existing", "local");
+    let out = s.apply(Update::Snapshot(Snapshot {
+        environments: vec![local_env.clone()],
+        projects: vec![first.clone()],
+        ..Default::default()
+    }));
+    assert!(!out.workspace_membership_changed);
+    let out = s.apply(Update::Snapshot(Snapshot {
+        environments: vec![local_env, remote_env],
+        projects: vec![
+            first,
+            project("offline", "local"),
+            project("remote-existing", "remote"),
+        ],
+        ..Default::default()
+    }));
+    assert!(out.workspace_membership_changed);
+    assert_eq!(s.project_workspace("title:existing"), None);
+    assert_eq!(s.project_workspace("title:offline"), Some(work.as_str()));
+    assert_eq!(s.project_workspace("title:remote-existing"), None);
+}
+
+#[test]
+fn an_environment_loading_after_subscribe_uses_its_first_shell_as_the_baseline() {
+    let mut s = AppState::default();
+    let work = s.create_workspace("Work").unwrap();
+    s.set_active_workspace(Some(&work));
+    s.apply(Update::EnvironmentUpserted(env(
+        "local",
+        EnvironmentKind::Local,
+    )));
+    let out = s.apply(Update::InitialProjects {
+        environment_id: local(),
+        projects: vec![project("existing", "local")],
+    });
+    assert!(!out.workspace_membership_changed);
+    assert_eq!(s.project_workspace("title:existing"), None);
+    let out = s.apply(Update::ProjectUpserted(project("later", "local")));
+    assert!(out.workspace_membership_changed);
+    assert_eq!(s.project_workspace("title:later"), Some(work.as_str()));
+}
+
+#[test]
+fn no_active_workspace_leaves_new_projects_unassigned() {
+    let mut s = fresh();
+    let workspace = s.create_workspace("Work").unwrap();
+    s.set_active_workspace(None);
+    let (own, ..) = creating(s.add_project(&local(), "/src/own"));
+    s.forget_pending_project();
+    let out = s.apply(Update::ProjectUpserted(project("external", "local")));
+    assert!(!out.workspace_membership_changed);
+    assert_eq!(s.project_workspace("title:external"), None);
+
+    s.set_active_workspace(Some(&workspace));
+    let out = s.apply(Update::ProjectUpserted(Project {
+        id: own,
+        ..project("own", "local")
+    }));
+    assert!(!out.workspace_membership_changed);
+    assert_eq!(s.project_workspace("title:own"), None);
+
+    let out = s.apply(Update::ProjectUpserted(project("external", "local")));
+    assert!(!out.workspace_membership_changed);
+    assert_eq!(s.project_workspace("title:external"), None);
+}
+
+#[test]
+fn an_external_checkout_joins_its_existing_repository_group() {
+    let mut s = fresh();
+    let work = s.create_workspace("Work").unwrap();
+    let personal = s.create_workspace("Personal").unwrap();
+    s.set_active_workspace(Some(&personal));
+    let checkout = Project {
+        repository_key: Some("example.org/team/app".into()),
+        ..project("external", "local")
+    };
+    s.assign_project_workspace("repo:example.org/team/app", Some(&work));
+    let out = s.apply(Update::ProjectUpserted(checkout));
+    assert!(!out.workspace_membership_changed);
+    assert_eq!(
+        s.project_workspace("repo:example.org/team/app"),
+        Some(work.as_str())
+    );
 }

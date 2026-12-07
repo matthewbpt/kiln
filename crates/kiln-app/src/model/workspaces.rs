@@ -125,8 +125,11 @@ impl AppState {
         }
         prefs.ordered.retain(|workspace| workspace.id != id);
         prefs.assignments.retain(|_, workspace| workspace != id);
-        self.pending_project_workspaces
-            .retain(|_, pending| pending.workspace_id != id);
+        for pending in self.pending_project_workspaces.values_mut() {
+            if pending.workspace_id.as_deref() == Some(id) {
+                pending.workspace_id = None;
+            }
+        }
         if prefs.active.as_deref() == Some(id) {
             prefs.active = None;
         }
