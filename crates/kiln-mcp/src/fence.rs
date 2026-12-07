@@ -36,7 +36,7 @@ impl CallerContext {
     }
 }
 
-fn outside_link(origin: &LinkOrigin, message: &str) -> McpFailure {
+pub(crate) fn outside_link(origin: &LinkOrigin, message: &str) -> McpFailure {
     McpFailure::capability_denied(format!(
         "This work was started from {} through a linked environment, so {message} A link paired with full access is not limited this way.",
         origin.label

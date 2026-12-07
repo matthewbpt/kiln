@@ -3,6 +3,7 @@
 
 pub mod actions;
 pub mod checkpoint;
+pub mod clone;
 pub mod error;
 mod git;
 pub mod identity;

@@ -451,10 +451,23 @@ impl Orchestrator {
         if add.code != Some(0) {
             return Err(failed(&add.stderr));
         }
-        let commit = run(&["commit", "--message", "Initial commit"])
-            .await
-            .map_err(|e| failed(&e))?;
-        Ok((commit.code != Some(0)).then(|| describe_commit_failure(&commit.stderr)))
+        let commit = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            run(&["commit", "--message", "Initial commit"]),
+        )
+        .await;
+        Ok(match commit {
+            Ok(Ok(output)) if output.code == Some(0) => None,
+            Ok(Ok(output)) => Some(describe_commit_failure(&output.stderr)),
+            Ok(Err(error)) => Some(format!(
+                "Git command failed in ManagedProjectFolders.commit ({}): {error}",
+                cwd.display(),
+            )),
+            Err(_) => Some(format!(
+                "Git command failed in ManagedProjectFolders.commit ({}): Git command timed out.",
+                cwd.display(),
+            )),
+        })
     }
 
     /// Turns a scratch thread's own folder into a project and moves the threads working there

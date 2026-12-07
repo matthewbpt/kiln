@@ -19,6 +19,7 @@ axum.workspace = true
 async-trait.workspace = true
 tokio.workspace = true
 jsonschema.workspace = true
+regex.workspace = true
 
 [dev-dependencies]
 reqwest.workspace = true

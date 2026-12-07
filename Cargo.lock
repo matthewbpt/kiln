@@ -4561,6 +4561,7 @@ dependencies = [
  "kiln-html",
  "kiln-protocol",
  "rand 0.9.5",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",
@@ -4656,6 +4657,7 @@ dependencies = [
  "tower-http 0.7.1",
  "tracing",
  "tracing-subscriber",
+ "unicode-segmentation",
  "url",
  "uuid",
 ]

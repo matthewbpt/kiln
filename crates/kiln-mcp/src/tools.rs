@@ -47,6 +47,10 @@ enum ToolId {
     ThreadLaunch,
     ProjectList,
     ProjectRead,
+    ProjectCreate,
+    ProjectUpdate,
+    ProjectDelete,
+    ProjectClone,
     EnvironmentRead,
     WorktreeStatus,
     WorktreeList,
@@ -216,6 +220,34 @@ const TABLE: &[(&str, ToolId, Access, Visibility, Option<Capability>)] = &[
         "t3_project_read",
         ToolId::ProjectRead,
         Access::Reads,
+        Visibility::Everyone,
+        None,
+    ),
+    (
+        "t3_project_create",
+        ToolId::ProjectCreate,
+        Access::AddsProject,
+        Visibility::Everyone,
+        None,
+    ),
+    (
+        "t3_project_update",
+        ToolId::ProjectUpdate,
+        Access::WritesEnvironment,
+        Visibility::Everyone,
+        None,
+    ),
+    (
+        "t3_project_delete",
+        ToolId::ProjectDelete,
+        Access::WritesEnvironment,
+        Visibility::Everyone,
+        None,
+    ),
+    (
+        "t3_project_clone",
+        ToolId::ProjectClone,
+        Access::AddsProject,
         Visibility::Everyone,
         None,
     ),
@@ -451,6 +483,16 @@ pub struct InvalidParams(pub String);
 use crate::forward::{self, LINKED_ENVIRONMENTS_OFF, PeerForwarder};
 
 impl Tool {
+    pub(crate) fn writes_project(&self) -> bool {
+        matches!(
+            self.id,
+            ToolId::ProjectCreate
+                | ToolId::ProjectUpdate
+                | ToolId::ProjectDelete
+                | ToolId::ProjectClone
+        )
+    }
+
     /// Validates `arguments` and runs the tool.
     ///
     /// The outer `Err` is a malformed call (JSON-RPC `-32602`); the inner result is the tool's
@@ -518,13 +560,19 @@ impl Tool {
                 self.accepted_arguments.join(", ")
             )));
         }
-        let arguments_value = Value::Object(arguments.clone());
-        if let Some(reason) = schema_errors::describe(
-            &self.validator,
-            &self.definition["inputSchema"],
-            &arguments_value,
-        ) {
+        let writes_project = self.writes_project();
+        let schema = &self.definition["inputSchema"];
+        let arguments_value = if writes_project {
+            crate::project_args::validation_input(self.name, schema, &mut arguments)
+                .map_err(invalid)?
+        } else {
+            Value::Object(arguments.clone())
+        };
+        if let Some(reason) = schema_errors::describe(&self.validator, schema, &arguments_value) {
             return Err(invalid(reason));
+        }
+        if writes_project {
+            crate::project_args::decode(&mut arguments).map_err(invalid)?;
         }
         if let Some(isolation) = kiln_isolation {
             arguments.insert(forward::KILN_ISOLATION_FIELD.into(), isolation);
@@ -541,7 +589,15 @@ impl Tool {
             if !forwarder.is_some_and(|f| f.enabled()) {
                 return Ok(Err(McpFailure::capability_denied(LINKED_ENVIRONMENTS_OFF)));
             }
-            if let Err(denied) = access::check(caller, self.access, self.capability) {
+            if writes_project && let Err(denied) = check_project_caller(api, caller).await {
+                return Ok(Err(denied));
+            }
+            let access = if writes_project {
+                Access::ForwardsProjectWrite
+            } else {
+                self.access
+            };
+            if let Err(denied) = access::check(caller, access, self.capability) {
                 return Ok(Err(denied));
             }
             if self.id == ToolId::ThreadLaunch {
@@ -573,6 +629,9 @@ impl Tool {
                 (Ok(sent), Some(send)) => api.thread_sent_there(caller, &target, send, sent).await,
                 (result, _) => result,
             });
+        }
+        if writes_project && let Err(denied) = check_project_caller(api, caller).await {
+            return Ok(Err(denied));
         }
         if let Err(denied) = access::check(caller, self.access, self.capability) {
             return Ok(Err(denied));
@@ -656,6 +715,16 @@ impl Tool {
                 api.project_list(caller, input).await
             }
             ToolId::ProjectRead => api.project_read(caller, parse(arguments)?).await,
+            ToolId::ProjectCreate | ToolId::ProjectUpdate | ToolId::ProjectDelete => {
+                let mut mutation = arguments;
+                mutation["type"] = json!(match self.id {
+                    ToolId::ProjectCreate => "project.create",
+                    ToolId::ProjectUpdate => "project.update",
+                    _ => "project.delete",
+                });
+                api.project_mutate(caller, mutation).await
+            }
+            ToolId::ProjectClone => api.project_clone(caller, parse(arguments)?).await,
             ToolId::ThreadList => {
                 let mut input: ThreadListInput = parse(arguments)?;
                 input.limit = clamp(input.limit, 100);
@@ -911,6 +980,12 @@ pub fn tool_result(result: ToolResult) -> Value {
     }
 }
 
+async fn check_project_caller(api: &dyn T3Api, caller: &CallerContext) -> Result<(), McpFailure> {
+    access::refuse_read_only_client(caller)?;
+    access::check(caller, Access::Reads, Some(Capability::Orchestration))?;
+    api.assert_live_project_caller(caller).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -943,6 +1018,10 @@ mod tests {
                 "t3_thread_launch",
                 "t3_project_list",
                 "t3_project_read",
+                "t3_project_create",
+                "t3_project_update",
+                "t3_project_delete",
+                "t3_project_clone",
                 "t3_environment_read",
                 "t3_worktree_handoff",
                 "t3_worktree_status",

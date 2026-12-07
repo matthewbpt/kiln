@@ -529,6 +529,16 @@ fn browse_blocking(partial: &str, cwd: Option<&str>) -> Result<Value, String> {
     }))
 }
 
+/// Resolves a project or clone destination on the server's filesystem.
+pub(crate) fn project_path(path: &str) -> std::io::Result<PathBuf> {
+    let path = expand_home(path.trim());
+    Ok(normalize(&if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir()?.join(path)
+    }))
+}
+
 /// Drops `.` and trailing separators, resolving `..` lexically (as `path.resolve` does).
 fn normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
@@ -800,6 +810,92 @@ fn search(entries: &[Value], query: &str, limit: usize, kind: Option<&str>) -> (
 fn is_subsequence(needle: &str, haystack: &str) -> bool {
     let mut chars = haystack.chars();
     needle.chars().all(|n| chars.any(|h| h == n))
+}
+
+/// Find independent Git repositories under a project root. Wrapper directories are searched
+/// one level down, and linked worktrees and submodules follow their own repository.
+pub(crate) async fn discover_project_repositories(
+    root: &Path,
+    real_root: &Path,
+) -> Vec<kiln_protocol::orchestration::TrackedFolder> {
+    async fn children(path: &Path) -> Vec<PathBuf> {
+        let Ok(mut entries) = tokio::fs::read_dir(path).await else {
+            return Vec::new();
+        };
+        let mut paths = Vec::new();
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let name = entry.file_name();
+            if !name.to_string_lossy().starts_with('.') && name != "node_modules" {
+                paths.push(entry.path());
+            }
+        }
+        paths.sort();
+        paths
+    }
+
+    async fn owns_history(path: &Path) -> bool {
+        tokio::fs::metadata(path.join(".git"))
+            .await
+            .is_ok_and(|metadata| metadata.is_dir())
+    }
+
+    let ignored: Vec<PathBuf> = kiln_git::project_file::load_t3_project_file(root)
+        .await
+        .and_then(|config| config.ignore_repositories)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|path| normalize(&root.join(path)))
+        .collect();
+    if ignored.iter().any(|path| root.starts_with(path)) {
+        return Vec::new();
+    }
+    let mut candidates = Vec::new();
+    for folder in children(root).await {
+        if owns_history(&folder).await {
+            candidates.push(folder);
+        } else if !tokio::fs::try_exists(folder.join(".git"))
+            .await
+            .unwrap_or(false)
+        {
+            for nested in children(&folder).await {
+                if owns_history(&nested).await {
+                    candidates.push(nested);
+                }
+            }
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut found = Vec::new();
+    for path in candidates {
+        if ignored.iter().any(|ignored| path.starts_with(ignored)) {
+            continue;
+        }
+        let Ok(real) = tokio::fs::canonicalize(&path).await else {
+            continue;
+        };
+        if !real.starts_with(real_root) || real == real_root || !seen.insert(real) {
+            continue;
+        }
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let name = name
+            .trim()
+            .chars()
+            .scan(0, |length, ch| {
+                *length += ch.len_utf16();
+                (*length <= 128).then_some(ch)
+            })
+            .collect::<String>()
+            .trim_end()
+            .to_owned();
+        if !name.is_empty() {
+            found.push(kiln_protocol::orchestration::TrackedFolder {
+                path: path.to_string_lossy().into_owned(),
+                name,
+                discovered: Some(true),
+            });
+        }
+    }
+    found
 }
 
 #[cfg(test)]

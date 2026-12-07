@@ -28,6 +28,7 @@ pub mod login_shell;
 mod mcp_api;
 mod mcp_issues;
 mod mcp_manage;
+mod mcp_projects;
 mod mcp_pull_requests;
 mod mcp_secrets;
 mod methods;

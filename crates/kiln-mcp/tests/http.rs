@@ -398,6 +398,10 @@ async fn tools_list_offers_the_upstream_tools_to_a_thread() {
             "t3_thread_launch",
             "t3_project_list",
             "t3_project_read",
+            "t3_project_create",
+            "t3_project_update",
+            "t3_project_delete",
+            "t3_project_clone",
             "t3_environment_read",
             "t3_worktree_handoff",
             "t3_worktree_status",
@@ -475,7 +479,7 @@ async fn tools_that_act_as_the_thread_are_hidden_from_outside_clients() {
         assert!(!names.contains(&hidden), "{hidden}");
     }
     assert!(names.contains(&"t3_thread_organize") && names.contains(&"t3_thread_update"));
-    assert_eq!(names.len(), 29);
+    assert_eq!(names.len(), 33);
 
     // Hidden is absent, not forbidden (as upstream answers).
     let session = h.initialize(OUTSIDE_TOKEN).await;

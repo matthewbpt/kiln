@@ -44,6 +44,16 @@ pub struct ProjectReadInput {
     pub project_id: ProjectId,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectCloneInput {
+    pub provider: Option<String>,
+    pub repository: Option<String>,
+    pub remote_url: Option<String>,
+    pub destination_path: String,
+    pub protocol: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadListInput {

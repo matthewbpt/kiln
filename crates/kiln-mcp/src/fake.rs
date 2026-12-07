@@ -303,6 +303,25 @@ impl T3Api for FakeT3Api {
         )))
     }
 
+    async fn assert_live_project_caller(&self, _caller: &CallerContext) -> Result<(), McpFailure> {
+        Ok(())
+    }
+
+    async fn project_mutate(&self, caller: &CallerContext, mutation: Value) -> ToolResult {
+        let tool = match mutation["type"].as_str() {
+            Some("project.create") => "t3_project_create",
+            Some("project.update") => "t3_project_update",
+            _ => "t3_project_delete",
+        };
+        self.record(tool, caller, mutation, None)?;
+        Ok(Value::Null)
+    }
+
+    async fn project_clone(&self, caller: &CallerContext, input: ProjectCloneInput) -> ToolResult {
+        self.record("t3_project_clone", caller, input, None)?;
+        Ok(Value::Null)
+    }
+
     async fn thread_list(&self, caller: &CallerContext, input: ThreadListInput) -> ToolResult {
         self.record("t3_thread_list", caller, &input, None)?;
         let project = input

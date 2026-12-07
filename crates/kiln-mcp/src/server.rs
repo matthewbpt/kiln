@@ -544,6 +544,14 @@ impl Inner {
                 "jsonrpc": "2.0", "id": id,
                 "result": crate::html_tools::image_tool_result(result, "preview"),
             }),
+            Ok(Err(failure)) if tool.writes_project() => json!({
+                "jsonrpc": "2.0", "id": id,
+                "result": {
+                    "_meta": {"website.effect/toolError": {"kind": "failure", "tag": "OrchestratorMcpFailure"}},
+                    "content": [{"type": "text", "text": failure.to_json().to_string()}],
+                    "isError": true,
+                },
+            }),
             Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": tool_result(result)}),
             Err(InvalidParams(message)) => rpc_error(id, -32602, message),
         }

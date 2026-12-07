@@ -179,3 +179,42 @@ async fn a_thread_only_tool_without_a_thread_is_refused() {
         r#"{"_tag":"OrchestratorMcpFailure","code":"thread_credential_required","message":"This tool acts as the calling T3 thread, so it needs an agent running inside T3 Code. This MCP client signed in from outside a thread."}"#
     );
 }
+
+#[tokio::test]
+async fn project_validation_catches_constraints_omitted_from_the_advertised_schema() {
+    let h = Harness::start().await;
+    let token = h.token();
+    let session = h.initialize(&token).await;
+    // Captured from t3 serve 0.1.14.
+    for (tool, arguments, reason) in [
+        (
+            "t3_project_update",
+            json!({"projectId": "p", "projectIcon": {"kind": "emoji"}}),
+            "Missing key\n  at [\"projectIcon\"][\"emoji\"]",
+        ),
+        (
+            "t3_project_clone",
+            json!({"destinationPath": "/clone", "provider": "HERE"}),
+            "Expected a string matching the RegExp ^[a-z][a-z0-9-]*$\n  at [\"provider\"]",
+        ),
+        (
+            "t3_project_delete",
+            json!({"projectId": "p", "force": null}),
+            "Expected boolean\n  at [\"force\"]",
+        ),
+        (
+            "t3_project_create",
+            json!({"title": " "}),
+            "Expected a non-blank string\n  at [\"title\"]",
+        ),
+    ] {
+        let wire: Value =
+            serde_json::from_str(&call_raw(&h, &token, &session, tool, arguments).await).unwrap();
+        assert_eq!(
+            wire["error"],
+            json!({
+                "code": -32602, "message": format!("Invalid parameters for tool '{tool}': {reason}")
+            })
+        );
+    }
+}
