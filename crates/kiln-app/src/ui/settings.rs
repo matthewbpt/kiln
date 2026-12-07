@@ -9,7 +9,6 @@ use gpui_kit::base::TestTextExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::kbd::Kbd;
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, Icon, IconName, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -665,52 +664,8 @@ impl Workspace {
     /// Threads: the model new threads start with (T3's Threads → Default model).
     fn settings_threads(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let tokens = *cx.tokens();
-        let catalog = self.state.settings_catalog().clone();
-        let default_model = self.state.default_model().cloned();
-        let default_label = default_model.as_ref().map_or_else(
-            || "None (use the last pick)".to_owned(),
-            |m| format!("{} · {}", catalog.provider_label(m), catalog.model_label(m)),
-        );
-        let groups = catalog.picker(default_model.as_ref());
-        let entity = cx.entity().downgrade();
-        let default_picker = Button::new("default-model")
-            .outline()
-            .small()
-            .icon(IconName::Bot)
-            .label(default_label)
-            .dropdown_caret(true)
-            .dropdown_menu(move |mut menu, _, _| {
-                {
-                    let entity = entity.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new("None (use the last pick)")
-                            .checked(groups.iter().all(|g| g.models.iter().all(|m| !m.selected)))
-                            .on_click(move |_, _, cx| {
-                                let _ =
-                                    entity.update(cx, |this, cx| this.set_default_model(None, cx));
-                            }),
-                    );
-                }
-                for group in &groups {
-                    menu = menu.label(group.label.clone());
-                    for model in &group.models {
-                        let (instance_id, slug) = (group.instance_id.clone(), model.slug.clone());
-                        let (entity, catalog) = (entity.clone(), catalog.clone());
-                        menu = menu.item(
-                            PopupMenuItem::new(model.name.clone())
-                                .checked(model.selected)
-                                .disabled(!group.usable)
-                                .on_click(move |_, _, cx| {
-                                    let selection = catalog.select_model(&instance_id, &slug);
-                                    let _ = entity.update(cx, |this, cx| {
-                                        this.set_default_model(selection, cx)
-                                    });
-                                }),
-                        );
-                    }
-                }
-                menu
-            });
+        let default_picker =
+            self.render_model_picker(super::model_picker::PickerTarget::DefaultModel, cx);
         div()
             .flex()
             .flex_col()

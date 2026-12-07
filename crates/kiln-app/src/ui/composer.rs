@@ -19,11 +19,11 @@ impl Workspace {
         self.sync_composer_menu(cx);
         let action = self.state.composer_action();
         let running = self.state.composer_running();
-        let model = self.state.composer_model();
         let mode = self.state.composer_runtime_mode().unwrap_or_default();
         let entity = cx.entity().downgrade();
 
-        let model_picker = self.render_model_picker(model.as_ref(), cx);
+        let model_picker =
+            self.render_model_picker(super::model_picker::PickerTarget::Composer, cx);
 
         let drafting = self.state.is_drafting();
         let mode_picker = runtime_mode_button(mode, entity.clone());

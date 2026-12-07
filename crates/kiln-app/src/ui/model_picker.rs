@@ -10,12 +10,40 @@ use gpui_kit::*;
 
 use super::Workspace;
 use crate::assets::{ANTIGRAVITY, CLAUDE, FILLED_STAR, OPENAI};
+use crate::model::catalog::with_option;
 use crate::model::catalog::{Catalog, OptionDescriptor, ProviderInstance};
 use crate::model::model_picker::{Row, visible};
-use crate::model::{Command, ModelSelection, OptionValue};
+use crate::model::{Command, EnvironmentId, ModelSelection, OptionValue, ProjectId};
 use crate::theme::{ActiveTokens as _, Tokens};
 
+/// What a model picker chooses for: the composer's next send, or a default new threads start
+/// with.
+#[derive(Clone, PartialEq)]
+pub(super) enum PickerTarget {
+    Composer,
+    /// Settings → Threads → Default model.
+    DefaultModel,
+    /// A project's default model (its settings dialog).
+    ProjectDefault(ProjectId),
+}
+
+impl PickerTarget {
+    fn trigger_id(&self) -> &'static str {
+        match self {
+            Self::Composer => "model-picker",
+            Self::DefaultModel => "default-model",
+            Self::ProjectDefault(_) => "project-default-model",
+        }
+    }
+
+    /// Defaults may be unset ("use the last pick"); the composer always has a model.
+    fn clearable(&self) -> bool {
+        !matches!(self, Self::Composer)
+    }
+}
+
 pub(super) struct PickerState {
+    target: PickerTarget,
     input: Entity<InputState>,
     provider: Option<String>,
     expanded: bool,
@@ -25,16 +53,16 @@ pub(super) struct PickerState {
 }
 
 impl Workspace {
-    pub(super) fn render_model_picker(
-        &self,
-        current: Option<&ModelSelection>,
-        cx: &Context<Self>,
-    ) -> Popover {
+    pub(super) fn render_model_picker(&self, target: PickerTarget, cx: &Context<Self>) -> Popover {
         let entity = cx.entity().downgrade();
         let content = entity.clone();
-        let catalog = self.state.composer_catalog();
-        let provider = current.and_then(|model| catalog.instance(&model.instance_id));
+        let catalog = self.picker_catalog(&target);
+        let current = self.picker_current(&target);
+        let provider = current
+            .as_ref()
+            .and_then(|model| catalog.instance(&model.instance_id));
         let label = current
+            .as_ref()
             .map(|model| {
                 format!(
                     "{} · {}",
@@ -42,29 +70,45 @@ impl Workspace {
                     catalog.model_label(model)
                 )
             })
-            .unwrap_or_else(|| "Model".into());
-        let popover = Popover::new("composer-model-popover")
-            .anchor(Anchor::BottomLeft)
-            .open(self.model_picker.is_some())
-            .trigger(
-                Button::new("model-picker")
-                    .ghost()
-                    .small()
-                    .accessibility_label(label.clone())
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(provider_icon(provider, px(14.), cx.tokens().foreground))
-                            .child(div().min_w_0().text_ellipsis().child(label)),
-                    )
-                    .dropdown_caret(true),
+            .unwrap_or_else(|| {
+                if target.clearable() {
+                    NO_DEFAULT.into()
+                } else {
+                    "Model".into()
+                }
+            });
+        let trigger = Button::new(target.trigger_id())
+            .small()
+            .accessibility_label(label.clone())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(provider_icon(provider, px(14.), cx.tokens().foreground))
+                    .child(div().min_w_0().text_ellipsis().child(label)),
             )
+            .dropdown_caret(true);
+        let (popover_id, anchor, trigger) = match target {
+            PickerTarget::Composer => (
+                "composer-model-popover",
+                Anchor::BottomLeft,
+                trigger.ghost(),
+            ),
+            _ => ("default-model-popover", Anchor::TopLeft, trigger.outline()),
+        };
+        let open = self
+            .model_picker
+            .as_ref()
+            .is_some_and(|picker| picker.target == target);
+        let popover = Popover::new(popover_id)
+            .anchor(anchor)
+            .open(open)
+            .trigger(trigger)
             .on_open_change(move |open, window, cx| {
                 let _ = entity.update(cx, |this, cx| {
                     if *open {
-                        this.open_model_picker(window, cx);
+                        this.open_model_picker(target.clone(), window, cx);
                     } else {
                         this.model_picker = None;
                         cx.notify();
@@ -76,16 +120,53 @@ impl Workspace {
                     .update(cx, |this, cx| this.render_model_picker_content(cx))
                     .unwrap_or_else(|_| div().into_any_element())
             });
-        if let Some(picker) = &self.model_picker {
-            popover.track_focus(&picker.input.focus_handle(cx))
-        } else {
-            popover
+        match &self.model_picker {
+            Some(picker) if open => popover.track_focus(&picker.input.focus_handle(cx)),
+            _ => popover,
         }
     }
 
-    pub(super) fn open_model_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let current = self.state.composer_model();
-        let catalog = self.state.composer_catalog();
+    /// The models `target` chooses among.
+    fn picker_catalog(&self, target: &PickerTarget) -> &Catalog {
+        match target {
+            PickerTarget::Composer => self.state.composer_catalog(),
+            PickerTarget::DefaultModel => self.state.settings_catalog(),
+            PickerTarget::ProjectDefault(project) => self.state.project_catalog(project),
+        }
+    }
+
+    /// The model `target` has now (`None`: a default that is unset).
+    fn picker_current(&self, target: &PickerTarget) -> Option<ModelSelection> {
+        match target {
+            PickerTarget::Composer => self.state.composer_model(),
+            PickerTarget::DefaultModel => self.state.default_model().cloned(),
+            PickerTarget::ProjectDefault(project) => self
+                .state
+                .project(project)
+                .and_then(|project| project.settings.default_model.clone()),
+        }
+    }
+
+    /// The machine whose favourites `target`'s stars change.
+    fn picker_environment(&self, target: &PickerTarget) -> Option<EnvironmentId> {
+        match target {
+            PickerTarget::Composer => self.state.composer_environment().cloned(),
+            PickerTarget::DefaultModel => self.state.settings_environment().cloned(),
+            PickerTarget::ProjectDefault(project) => self
+                .state
+                .project(project)
+                .map(|project| project.environment_id.clone()),
+        }
+    }
+
+    pub(super) fn open_model_picker(
+        &mut self,
+        target: PickerTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.picker_current(&target);
+        let catalog = self.picker_catalog(&target);
         let provider = if visible(catalog, None, "", false)
             .0
             .iter()
@@ -118,6 +199,7 @@ impl Workspace {
             });
         input.read(cx).focus_handle(cx).focus(window, cx);
         self.model_picker = Some(PickerState {
+            target,
             input,
             provider,
             expanded: false,
@@ -133,7 +215,7 @@ impl Workspace {
             return (Vec::new(), 0);
         };
         visible(
-            self.state.composer_catalog(),
+            self.picker_catalog(&picker.target),
             picker.provider.as_deref(),
             &picker.input.read(cx).value(),
             picker.expanded,
@@ -169,19 +251,66 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self
-            .state
-            .composer_model()
-            .is_some_and(|current| current.instance_id == provider && current.model == model)
-        {
-            self.pick_composer_model(provider, model, cx);
+        let Some(target) = self
+            .model_picker
+            .as_ref()
+            .map(|picker| picker.target.clone())
+        else {
+            return;
+        };
+        if target == PickerTarget::Composer {
+            if !self
+                .state
+                .composer_model()
+                .is_some_and(|current| current.instance_id == provider && current.model == model)
+            {
+                self.pick_composer_model(provider, model, cx);
+            }
+            if let Some((id, value)) = option {
+                self.pick_composer_option(id, value, cx);
+            }
+            self.model_picker = None;
+            self.composer.focus_handle(cx).focus(window, cx);
+            cx.notify();
+            return;
         }
-        if let Some((id, value)) = option {
-            self.pick_composer_option(id, value, cx);
+        // A default keeps its options while the model stays; a new model starts from its own.
+        let selection = self
+            .picker_current(&target)
+            .filter(|current| current.instance_id == provider && current.model == model)
+            .or_else(|| self.picker_catalog(&target).select_model(provider, model));
+        let selection = match (selection, option) {
+            (Some(selection), Some((id, value))) => Some(with_option(&selection, id, value)),
+            (selection, _) => selection,
+        };
+        if selection.is_some() {
+            self.set_picker_default(&target, selection, cx);
         }
         self.model_picker = None;
-        self.composer.focus_handle(cx).focus(window, cx);
         cx.notify();
+    }
+
+    fn set_picker_default(
+        &mut self,
+        target: &PickerTarget,
+        selection: Option<ModelSelection>,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            PickerTarget::Composer => {}
+            PickerTarget::DefaultModel => self.set_default_model(selection, cx),
+            PickerTarget::ProjectDefault(project) => {
+                self.set_project_default_model(project, selection, cx)
+            }
+        }
+    }
+
+    /// Clears a default: new threads use the project's last pick.
+    fn clear_picker_default(&mut self, cx: &mut Context<Self>) {
+        if let Some(picker) = self.model_picker.take() {
+            self.set_picker_default(&picker.target, None, cx);
+            cx.notify();
+        }
     }
 
     fn select_picker_provider(
@@ -209,8 +338,7 @@ impl Workspace {
         };
         let providers: Vec<_> = std::iter::once(None)
             .chain(
-                self.state
-                    .composer_catalog()
+                self.picker_catalog(&picker.target)
                     .instances()
                     .iter()
                     .filter(|instance| instance.usable)
@@ -265,10 +393,11 @@ impl Workspace {
             return div().into_any_element();
         };
         let tokens = *cx.tokens();
-        let catalog = self.state.composer_catalog();
+        let catalog = self.picker_catalog(&picker.target);
         let (rows, older) = self.model_picker_rows(cx);
         let highlighted = highlighted_row(&rows, picker.highlighted.as_ref());
-        let current = self.state.composer_model();
+        let current = self.picker_current(&picker.target);
+        let environment = self.picker_environment(&picker.target);
         let searching = !picker.input.read(cx).value().trim().is_empty();
         let provider_heading = picker
             .provider
@@ -433,16 +562,18 @@ impl Workspace {
                                 .id((star, index))
                                 .test_support(),
                         )
-                        .disabled(self.state.composer_environment().is_none())
-                        .on_click(cx.listener(move |this, _, _, _| {
-                            if let Some(environment_id) = this.state.composer_environment().cloned()
-                            {
-                                this.execute(Some(Command::UpdateModelFavorites {
-                                    environment_id,
-                                    patch: patch.clone(),
-                                }));
-                            }
-                        })),
+                        .disabled(environment.is_none())
+                        .on_click({
+                            let environment = environment.clone();
+                            cx.listener(move |this, _, _, _| {
+                                if let Some(environment_id) = environment.clone() {
+                                    this.execute(Some(Command::UpdateModelFavorites {
+                                        environment_id,
+                                        patch: patch.clone(),
+                                    }));
+                                }
+                            })
+                        }),
                 )
         });
         let option_panel = highlighted.and_then(|row| {
@@ -588,6 +719,20 @@ impl Workspace {
                             .min_h_0()
                             .overflow_y_scroll()
                             .track_scroll(&picker.scroll)
+                            .when(picker.target.clearable() && !searching, |d| {
+                                d.child(
+                                    Button::new("picker-model-none")
+                                        .ghost()
+                                        .small()
+                                        .flex_none()
+                                        .justify_start()
+                                        .label(NO_DEFAULT)
+                                        .selected(current.is_none())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.clear_picker_default(cx)
+                                        })),
+                                )
+                            })
                             .when(rows.is_empty(), |d| {
                                 d.child(div().p_2().text_sm().child("No models found"))
                             })
@@ -616,6 +761,8 @@ impl Workspace {
             .into_any_element()
     }
 }
+
+const NO_DEFAULT: &str = "None (use the last pick)";
 
 /// `foreground` tints monochrome marks: GPUI draws `svg()` as a mask, invisible without a colour.
 fn provider_icon(

@@ -5,7 +5,6 @@
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Icon, IconName};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -136,8 +135,17 @@ impl Workspace {
         }
     }
 
-    fn set_project_default_model(&mut self, model: Option<ModelSelection>, cx: &mut Context<Self>) {
-        self.send_project_change(ProjectChange::DefaultModel(model), cx);
+    pub(super) fn set_project_default_model(
+        &mut self,
+        project: &ProjectId,
+        model: Option<ModelSelection>,
+        cx: &mut Context<Self>,
+    ) {
+        let command = self
+            .state
+            .update_project(project, ProjectChange::DefaultModel(model));
+        self.execute(command);
+        cx.notify();
     }
 
     /// Adds the script in the form, or saves the edit to the one it is editing.
@@ -260,53 +268,10 @@ impl Workspace {
         };
 
         // Default model.
-        let catalog = self.state.project_catalog(&project.id).clone();
-        let default_model = project.settings.default_model.clone();
-        let label = default_model.as_ref().map_or_else(
-            || "None (use the last pick)".to_owned(),
-            |m| format!("{} · {}", catalog.provider_label(m), catalog.model_label(m)),
+        let model_picker = self.render_model_picker(
+            super::model_picker::PickerTarget::ProjectDefault(project.id.clone()),
+            cx,
         );
-        let groups = catalog.picker(default_model.as_ref());
-        let entity = cx.entity().downgrade();
-        let model_picker = Button::new("project-default-model")
-            .outline()
-            .small()
-            .icon(IconName::Bot)
-            .label(label)
-            .dropdown_caret(true)
-            .dropdown_menu(move |mut menu, _, _| {
-                {
-                    let entity = entity.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new("None (use the last pick)")
-                            .checked(groups.iter().all(|g| g.models.iter().all(|m| !m.selected)))
-                            .on_click(move |_, _, cx| {
-                                let _ = entity.update(cx, |this, cx| {
-                                    this.set_project_default_model(None, cx)
-                                });
-                            }),
-                    );
-                }
-                for group in &groups {
-                    menu = menu.label(group.label.clone());
-                    for model in &group.models {
-                        let (instance_id, slug) = (group.instance_id.clone(), model.slug.clone());
-                        let (entity, catalog) = (entity.clone(), catalog.clone());
-                        menu = menu.item(
-                            PopupMenuItem::new(model.name.clone())
-                                .checked(model.selected)
-                                .disabled(!group.usable)
-                                .on_click(move |_, _, cx| {
-                                    let selection = catalog.select_model(&instance_id, &slug);
-                                    let _ = entity.update(cx, |this, cx| {
-                                        this.set_project_default_model(selection, cx)
-                                    });
-                                }),
-                        );
-                    }
-                }
-                menu
-            });
 
         // Where new threads start.
         let mode = project.default_workspace;

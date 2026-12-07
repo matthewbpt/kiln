@@ -6417,3 +6417,59 @@ fn the_workspace_switcher_creates_a_named_workspace_and_refuses_a_blank_name(
         assert!(window.try_find("empty-workspace").is_some());
     });
 }
+
+/// The project settings dialog picks its default model with the composer's model picker.
+#[gpui_kit::test]
+fn the_project_default_model_uses_the_model_picker(cx: &mut TestAppContext) {
+    use kiln_app::model::{ProjectChange, ProjectId};
+    let (window, workspace, commands) = open(cx);
+    let project = ProjectId::new("p-kiln");
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        workspace.update(cx, |ws, cx| ws.open_project_settings(&project, window, cx));
+        window.render_frame(cx);
+        window.click("project-default-model", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("model-picker-content").is_some());
+        assert!(window.try_find("picker-model-none").is_some());
+        window.press("secondary-1", cx);
+        window.render_frame(cx);
+        assert!(commands.borrow().iter().any(|command| matches!(command,
+            Command::UpdateProject { project_id, change: ProjectChange::DefaultModel(Some(model)) }
+                if project_id == &project && model.model == "claude-opus-5-5"
+        )));
+        assert!(window.try_find("model-picker-content").is_none());
+        assert!(
+            window.try_find("project-default-model").is_some(),
+            "the dialog stays open"
+        );
+    });
+}
+
+/// Settings → Threads → Default model uses the model picker, which can also clear it.
+#[gpui_kit::test]
+fn the_default_model_setting_uses_the_model_picker(cx: &mut TestAppContext) {
+    use kiln_app::model::settings_nav::SettingsSection;
+    let (window, workspace, _) = open(cx);
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        workspace.update(cx, |ws, cx| {
+            ws.open_settings_at(SettingsSection::Threads, window, cx)
+        });
+        window.render_frame(cx);
+        window.click("default-model", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("model-picker-content").is_some());
+        window.click(("picker-model", 0usize), cx);
+        window.render_frame(cx);
+        assert!(window.try_find("model-picker-content").is_none());
+        assert!(workspace.read(cx).state().default_model().is_some());
+
+        window.click("default-model", cx);
+        window.render_frame(cx);
+        window.click("picker-model-none", cx);
+        window.render_frame(cx);
+        assert!(workspace.read(cx).state().default_model().is_none());
+        assert!(window.try_find("model-picker-content").is_none());
+    });
+}

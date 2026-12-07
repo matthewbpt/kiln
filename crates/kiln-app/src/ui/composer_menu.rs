@@ -210,7 +210,7 @@ impl Workspace {
                 let value = self.composer.read(cx).value().to_string();
                 self.state.set_draft(value);
                 self.menu_synced = None;
-                self.open_model_picker(window, cx);
+                self.open_model_picker(super::model_picker::PickerTarget::Composer, window, cx);
                 return;
             }
             MenuAccept::PickModel { instance_id, slug } => {

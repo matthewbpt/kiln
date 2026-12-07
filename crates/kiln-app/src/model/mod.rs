@@ -2109,13 +2109,20 @@ impl AppState {
     /// The catalog the settings' default-model picker offers: the local environment's, else any
     /// environment's, else the built-in list.
     pub fn settings_catalog(&self) -> &Catalog {
-        let local = self
-            .environments
+        self.settings_environment()
+            .and_then(|id| self.catalogs.get(id))
+            .unwrap_or_else(|| fallback_catalog())
+    }
+
+    /// The machine whose catalog Settings offers: this computer's first, else any that reported
+    /// one.
+    pub fn settings_environment(&self) -> Option<&EnvironmentId> {
+        self.environments
             .iter()
             .filter(|e| e.kind == EnvironmentKind::Local)
             .chain(self.environments.iter())
-            .find_map(|e| self.catalogs.get(&e.id).filter(|c| !c.is_empty()));
-        local.unwrap_or_else(|| fallback_catalog())
+            .find(|e| self.catalogs.get(&e.id).is_some_and(|c| !c.is_empty()))
+            .map(|e| &e.id)
     }
 
     /// Picks a model from the catalog (resetting its options).
