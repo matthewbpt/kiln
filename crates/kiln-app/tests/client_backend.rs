@@ -45,6 +45,15 @@ fn connected(update: &Update, label: &str) -> Option<Environment> {
     }
 }
 
+fn observed_project<'a>(update: &'a Update, id: &ProjectId) -> Option<&'a Project> {
+    match update {
+        Update::ProjectUpserted(project) if &project.id == id => Some(project),
+        Update::InitialProjects { projects, .. } => projects.iter().find(|p| &p.id == id),
+        Update::Snapshot(snapshot) => snapshot.projects.iter().find(|p| &p.id == id),
+        _ => None,
+    }
+}
+
 #[tokio::test]
 async fn the_embedded_server_pairs_automatically_and_appears_as_local_then_remotes_come_and_go() {
     let home = tempfile::tempdir().unwrap();
@@ -170,9 +179,8 @@ async fn adding_a_project_creates_it_on_the_server_and_refusals_come_back_as_err
         workspace_root: root.clone(),
     });
     let project = next(&rx, |u| match u {
-        Update::ProjectUpserted(p) if p.id == project_id => Some(p.clone()),
         Update::ProjectCreateFailed { message, .. } => panic!("refused: {message}"),
-        _ => None,
+        _ => observed_project(u, &project_id).cloned(),
     })
     .await;
     assert_eq!(project.name, "my-app");
@@ -365,16 +373,10 @@ async fn renaming_archiving_and_removing_projects_and_threads_works_against_a_re
         title: "before".into(),
         workspace_root: folder.path().display().to_string(),
     });
-    next(&rx, |u| {
-        matches!(u, Update::ProjectUpserted(p) if p.id == project_id).then_some(())
-    })
-    .await;
+    next(&rx, |u| observed_project(u, &project_id).map(|_| ())).await;
 
     let project_state = |id: ProjectId, want: fn(&Project) -> bool| {
-        move |u: &Update| match u {
-            Update::ProjectUpserted(p) if p.id == id && want(p) => Some(p.clone()),
-            _ => None,
-        }
+        move |u: &Update| observed_project(u, &id).filter(|p| want(p)).cloned()
     };
     launched.backend.execute(Command::RenameProject {
         project_id: project_id.clone(),
@@ -513,11 +515,7 @@ async fn a_drafts_first_send_launches_a_thread_in_a_new_worktree_and_in_no_proje
         title: "repo".into(),
         workspace_root: root.clone(),
     });
-    next(&rx, |u| match u {
-        Update::ProjectUpserted(p) if p.id == project_id => Some(()),
-        _ => None,
-    })
-    .await;
+    next(&rx, |u| observed_project(u, &project_id).map(|_| ())).await;
 
     // The draft's pickers come from the project's refs.
     launched.backend.execute(Command::LoadRefs {
@@ -699,25 +697,15 @@ async fn a_projects_repository_and_a_large_repositorys_refs_come_through_the_emb
         title: "widgets".into(),
         workspace_root: root.clone(),
     });
-    let project = next(&rx, |u| match u {
-        Update::ProjectUpserted(p) if p.id == project_id => Some(p.clone()),
-        _ => None,
-    })
-    .await;
+    let project = next(&rx, |u| observed_project(u, &project_id).cloned()).await;
     // The first update may predate the server's lookup; the identity follows on the next one.
     let project = if project.repository_key.is_some() {
         project
     } else {
-        next(&rx, |u| match u {
-            Update::ProjectUpserted(p) if p.id == project_id && p.repository_key.is_some() => {
-                Some(p.clone())
-            }
-            Update::Snapshot(s) => s
-                .projects
-                .iter()
-                .find(|p| p.id == project_id && p.repository_key.is_some())
-                .cloned(),
-            _ => None,
+        next(&rx, |u| {
+            observed_project(u, &project_id)
+                .filter(|p| p.repository_key.is_some())
+                .cloned()
         })
         .await
     };

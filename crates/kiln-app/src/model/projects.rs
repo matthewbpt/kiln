@@ -27,7 +27,7 @@ pub enum AddProject {
 }
 
 pub(super) struct PendingProjectWorkspace {
-    pub(super) workspace_id: String,
+    pub(super) workspace_id: Option<String>,
     /// The key assigned on the first report if repository identity was still unknown.
     title_key: Option<String>,
 }
@@ -106,15 +106,13 @@ impl AppState {
 
         let project_id = ProjectId::new(uuid::Uuid::new_v4().to_string());
         self.pending_project = Some(project_id.clone());
-        if let Some(id) = self.active_workspace().map(str::to_owned) {
-            self.pending_project_workspaces.insert(
-                (environment_id.clone(), project_id.clone()),
-                PendingProjectWorkspace {
-                    workspace_id: id,
-                    title_key: None,
-                },
-            );
-        }
+        self.pending_project_workspaces.insert(
+            (environment_id.clone(), project_id.clone()),
+            PendingProjectWorkspace {
+                workspace_id: self.active_workspace().map(str::to_owned),
+                title_key: None,
+            },
+        );
         Ok(AddProject::Creating(Command::CreateProject {
             environment_id: environment_id.clone(),
             project_id,
@@ -152,35 +150,47 @@ impl AppState {
         }
     }
 
-    /// The server may normalize the root, but echoes the id we sent with the create.
-    fn assign_created_project(&mut self, project: &Project) -> bool {
-        if self.pending_project_workspaces.is_empty() {
-            return false;
-        }
+    fn observe_project_membership(&mut self, project: &Project, assign_external: bool) -> bool {
         let key = (project.environment_id.clone(), project.id.clone());
-        let Some(mut pending) = self.pending_project_workspaces.remove(&key) else {
-            return false;
-        };
-        // A move or unassignment since the title was reported takes precedence.
-        if pending.title_key.as_ref().is_some_and(|title_key| {
-            self.project_workspace(title_key) != Some(pending.workspace_id.as_str())
-        }) {
-            return false;
+        let unseen = self.seen_projects.insert(key.clone());
+        if let Some(mut pending) = self.pending_project_workspaces.remove(&key) {
+            let Some(workspace) = pending.workspace_id.as_deref() else {
+                return false;
+            };
+            // A move or unassignment since the title was reported takes precedence.
+            if pending
+                .title_key
+                .as_ref()
+                .is_some_and(|title_key| self.project_workspace(title_key) != Some(workspace))
+            {
+                return false;
+            }
+            let group_key = project_group_key(project);
+            let changed = (pending.title_key.is_none() || project.repository_key.is_some())
+                && self.assign_project_workspace(&group_key, Some(workspace));
+            if project.repository_key.is_none() {
+                pending.title_key = Some(group_key);
+                self.pending_project_workspaces.insert(key, pending);
+            }
+            return changed;
         }
-        let group_key = project_group_key(project);
-        let changed = (pending.title_key.is_none() || project.repository_key.is_some())
-            && self.assign_project_workspace(&group_key, Some(&pending.workspace_id));
-        if project.repository_key.is_none() {
-            pending.title_key = Some(group_key);
-            self.pending_project_workspaces.insert(key, pending);
+        if unseen
+            && assign_external
+            && let Some(workspace) = self.active_workspace().map(str::to_owned)
+        {
+            let group_key = project_group_key(project);
+            // Another checkout can join a group whose membership the user already chose.
+            return self.project_workspace(&group_key).is_none()
+                && self.assign_project_workspace(&group_key, Some(&workspace));
         }
-        changed
+        false
     }
 
     pub(super) fn refresh_snapshot_project_workspaces(&mut self, projects: &[Project]) -> bool {
         let mut changed = false;
         for project in projects {
-            changed |= self.assign_created_project(project);
+            let reconnect = self.project_snapshots.contains(&project.environment_id);
+            changed |= self.observe_project_membership(project, reconnect);
         }
         let updates = projects.iter().filter_map(|next| {
             self.projects
@@ -194,8 +204,8 @@ impl AppState {
                 .rekey_title_memberships(updates, projects)
     }
 
-    pub(super) fn upsert_project(&mut self, project: Project) -> bool {
-        let changed = self.assign_created_project(&project);
+    pub(super) fn upsert_project(&mut self, project: Project, assign_external: bool) -> bool {
+        let changed = self.observe_project_membership(&project, assign_external);
         let Some(index) = self.projects.iter().position(|p| p.id == project.id) else {
             self.projects.push(project);
             return changed;

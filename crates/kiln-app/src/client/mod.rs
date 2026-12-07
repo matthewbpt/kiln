@@ -44,6 +44,7 @@ pub const LOCAL_LABEL: &str = "Local";
 pub struct EnvMirror {
     environment: Option<Environment>,
     projects: HashMap<ProjectId, Project>,
+    has_project_snapshot: bool,
     threads: HashMap<ThreadId, ThreadShell>,
 }
 
@@ -62,9 +63,17 @@ impl EnvMirror {
             .map(|p| map::project(&environment.id, p))
             .map(|p| (p.id.clone(), p))
             .collect();
-        for (id, project) in &projects {
-            if self.projects.get(id) != Some(project) {
-                updates.push(Update::ProjectUpserted(project.clone()));
+        if !self.has_project_snapshot && shell.cursor.is_some() {
+            self.has_project_snapshot = true;
+            updates.push(Update::InitialProjects {
+                environment_id: environment.id.clone(),
+                projects: projects.values().cloned().collect(),
+            });
+        } else {
+            for (id, project) in &projects {
+                if self.projects.get(id) != Some(project) {
+                    updates.push(Update::ProjectUpserted(project.clone()));
+                }
             }
         }
         for id in self
@@ -177,6 +186,16 @@ impl Hub {
             .retain(|tx| tx.try_send(update.clone()).is_ok());
     }
 
+    fn record_projects(&mut self, projects: &[Project]) {
+        for project in projects {
+            self.project_env
+                .insert(project.id.clone(), project.environment_id.clone());
+            upsert(&mut self.snapshot.projects, project.clone(), |project| {
+                &project.id
+            });
+        }
+    }
+
     fn record(&mut self, update: &Update) {
         let s = &mut self.snapshot;
         match update {
@@ -196,11 +215,8 @@ impl Hub {
                     self.forget_project(&project);
                 }
             }
-            Update::ProjectUpserted(project) => {
-                self.project_env
-                    .insert(project.id.clone(), project.environment_id.clone());
-                upsert(&mut s.projects, project.clone(), |p| &p.id);
-            }
+            Update::InitialProjects { projects, .. } => self.record_projects(projects),
+            Update::ProjectUpserted(project) => self.record_projects(std::slice::from_ref(project)),
             Update::NetworkAccessChanged(network) => self.network = Some((**network).clone()),
             Update::LinkedEnvironmentsSetting(on) => self.linked_environments = Some(*on),
             Update::LimitRecoverySettings(settings) => self.limit_recovery = Some(*settings),

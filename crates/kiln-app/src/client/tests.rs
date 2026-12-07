@@ -36,12 +36,22 @@ fn the_first_sync_announces_the_environment_projects_and_threads() {
     assert!(
         matches!(&updates[0], Update::EnvironmentUpserted(e) if e.connection == ConnectionState::Connected)
     );
-    let projects = updates.iter().filter(|u| matches!(u, Update::ProjectUpserted(p) if p.environment_id == EnvironmentId::new("env-1"))).count();
+    let projects = updates
+        .iter()
+        .find_map(|update| match update {
+            Update::InitialProjects {
+                environment_id,
+                projects,
+            } if environment_id.as_str() == "env-1" => Some(projects),
+            _ => None,
+        })
+        .expect("first project snapshot");
+    assert_eq!(projects[0].environment_id, EnvironmentId::new("env-1"));
     let threads = updates
         .iter()
         .filter(|u| matches!(u, Update::ThreadUpserted(_)))
         .count();
-    assert_eq!((projects, threads), (1, 2));
+    assert_eq!((projects.len(), threads), (1, 2));
 }
 
 #[test]
