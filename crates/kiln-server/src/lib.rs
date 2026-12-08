@@ -56,6 +56,7 @@ pub mod usage;
 mod vcs_rpc;
 mod workspace;
 mod workspace_assets;
+mod worktrunk_terminal;
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -115,6 +116,8 @@ pub struct ServerOptions {
     pub scheduler: Option<scheduled_tasks::SchedulerOptions>,
     /// How long one settle script holds the server-wide settle slot before the next may start.
     pub settle_script_slot_timeout: Duration,
+    /// The environment terminal shells start from. `None`: the server's own.
+    pub terminal_env: Option<Vec<(String, String)>>,
 }
 
 impl ServerOptions {
@@ -138,6 +141,7 @@ impl ServerOptions {
             text_generation: None,
             scheduler: None,
             settle_script_slot_timeout: settle_scripts::SLOT_TIMEOUT,
+            terminal_env: None,
         }
     }
 }
@@ -197,6 +201,11 @@ impl App {
             )
             .context("loading the attachment signing key")?,
         );
+        let mut terminal_options = terminal::ManagerOptions::default();
+        if let Some(env) = &options.terminal_env {
+            terminal_options.base_env = env.clone();
+        }
+        let terminals = terminal::TerminalManager::new(terminal_options);
         let orchestrator = Orchestrator::new(crate::orchestrator::OrchestratorParts {
             attachments: attachments.clone(),
             store,
@@ -206,6 +215,7 @@ impl App {
             home: options.home.clone(),
             descriptor: environment::descriptor(&environment_id, &label, &options.version),
             providers: ProviderRegistry::new(&options.providers, &options.home),
+            terminals: terminals.clone(),
         });
         let links = peer::LinksFlag::new(options.linked_environments);
         let mut served = environment::descriptor(&environment_id, &label, &options.version);
@@ -229,7 +239,7 @@ impl App {
             heartbeat_interval: options.heartbeat_interval,
             shutdown: shutdown_rx,
             orchestrator,
-            terminals: terminal::TerminalManager::new(terminal::ManagerOptions::default()),
+            terminals,
             connections: Arc::new(access::Connections::new()),
             attachments,
             settings: settings_store::ServerSettings::open(

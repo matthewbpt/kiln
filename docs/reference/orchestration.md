@@ -1036,7 +1036,14 @@ The flow in `apps/server/src/orchestration-v2/ThreadLaunchService.ts`:
    existing branch uses `wt switch <branch>`; every removal (`vcs.removeWorktree` and the cleanup
    of abandoned worktrees) uses `wt remove --foreground --no-delete-branch [--force]` while the
    folder exists, git's prune when it does not. `--yes` is never passed, so unapproved project hooks
-   fail with worktrunk's message. Unlike `worktreeBranchPrefix`, `worktreeManager` is reported in
+   fail with worktrunk's message. For a thread (launch, deferred preparation, `t3_worktree_handoff`
+   and the cleanup of their worktrees), `wt` runs in the thread's terminal `worktrunk`
+   (`kiln-server/src/worktrunk_terminal.rs`): the user's shell, started as any terminal (its rc
+   files load, so hooks get `nvm`, registry tokens and the like that a GUI-started server lacks),
+   with `command wt … > <tmp> < /dev/null; exit $?` typed in. The JSON result comes from the file,
+   the exit code from the terminal's exit, and a failure reports the terminal's last lines; the
+   terminal stays on the thread. `vcs.createWorktree` / `vcs.removeWorktree` have no thread and run
+   `wt` as a child of the server. Unlike `worktreeBranchPrefix`, `worktreeManager` is reported in
    `config.settings` and patchable with `server.updateSettings` (`"git"` / `"worktrunk"` only), so
    Kiln's Settings → Threads → Worktrees can switch it.
 3. Dispatch `prepared-run.progress {phase:"worktree"}`. With `startFromOrigin`, fetch the base from

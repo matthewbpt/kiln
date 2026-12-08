@@ -128,7 +128,7 @@ impl Orchestrator {
             .workspace_root_of(projection.thread.project_id.as_str())
             .await
             .unwrap_or_default();
-        let manager = crate::server_settings::worktree_manager(&self.inner.home);
+        let manager = self.worktree_manager_for(thread_id.as_str());
         let _ = kiln_git::worktree::remove_worktree(
             Path::new(&root),
             &prepared.worktree,
@@ -195,7 +195,7 @@ impl Orchestrator {
                 branch_prefix: &crate::server_settings::worktree_branch_prefix(&self.inner.home),
                 worktrees_dir: &self.inner.worktrees_dir,
                 start_from_origin: start_from_origin.unwrap_or(false),
-                manager: &crate::server_settings::worktree_manager(&self.inner.home),
+                manager: &self.worktree_manager_for(thread_id.as_str()),
             })
             .await
             .map_err(|e| format!("Could not create a worktree: {e}"))?;

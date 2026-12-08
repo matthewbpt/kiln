@@ -32,7 +32,8 @@ Worktrees → *Manage worktrees with worktrunk* (or set `"worktreeManager": "wor
 `wt switch --create` / `wt remove`, so worktrunk's `worktree-path` template decides where worktrees
 go and its user and project hooks run. Project hooks must be approved first (`wt config approvals
 add` in the repository); Kiln never passes `--yes`, so an unapproved hook fails the worktree with
-worktrunk's message. `wt` must be on the login shell's `PATH`.
+worktrunk's message. For a thread, `wt` runs in the thread's `worktrunk` terminal, so hooks get
+your shell's environment (`.zshrc`: `nvm`, `NPM_TOKEN`, …) and you can read what they printed there.
 
 ### App icon
 
