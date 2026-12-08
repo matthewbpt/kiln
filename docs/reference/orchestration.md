@@ -1027,6 +1027,18 @@ The flow in `apps/server/src/orchestration-v2/ThreadLaunchService.ts`:
    **Kiln:** the prefix is ours, `kiln/<8 hex>`, or `worktreeBranchPrefix` from
    `<home>/settings.json` (`kiln-server/src/server_settings.rs`; never sent to clients). T3's
    `t3/<hex>`, `t3-<hex>` and `t3code…` names stay recognised as temporary whatever the prefix.
+   **Kiln:** with `"worktreeManager": "worktrunk"` in `<home>/settings.json`, step 3's
+   `git branch` + `git worktree add` becomes `wt switch --create <branch> --base <startRef> --no-cd
+   --format json` (`kiln-git/src/worktrunk.rs`): worktrunk's `worktree-path` template picks the
+   path (not `worktreesDir`) and its `pre-start` hooks run before the call returns; a failing hook
+   fails the step, and the worktree and branch it left are removed. Branch naming, the
+   `startFromOrigin` fetch and the base-branch record are unchanged. `vcs.createWorktree` with an
+   existing branch uses `wt switch <branch>`; every removal (`vcs.removeWorktree` and the cleanup
+   of abandoned worktrees) uses `wt remove --foreground --no-delete-branch [--force]` while the
+   folder exists, git's prune when it does not. `--yes` is never passed, so unapproved project hooks
+   fail with worktrunk's message. Unlike `worktreeBranchPrefix`, `worktreeManager` is reported in
+   `config.settings` and patchable with `server.updateSettings` (`"git"` / `"worktrunk"` only), so
+   Kiln's Settings → Threads → Worktrees can switch it.
 3. Dispatch `prepared-run.progress {phase:"worktree"}`. With `startFromOrigin`, fetch the base from
    its remote first. Then create the worktree (`:886`):
    - First `git branch <newRef> <startRef>`, then `git worktree add [--lock --reason t3-create-<uuid>] -- <path> <newRef>`

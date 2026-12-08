@@ -400,6 +400,7 @@ pub(crate) fn register(
                 let cwd = PathBuf::from(&input.cwd);
                 let fail =
                     |e: kiln_git::GitError| git_error("GitVcsDriver.createWorktree", &input.cwd, e);
+                let manager = crate::server_settings::worktree_manager(&home);
                 let created = match &input.new_ref_name {
                     // A new branch off `baseRefName` (or `refName`).
                     Some(branch) => {
@@ -411,6 +412,7 @@ pub(crate) fn register(
                             branch_prefix: &crate::server_settings::worktree_branch_prefix(&home),
                             worktrees_dir: &worktrees,
                             start_from_origin: false,
+                            manager: &manager,
                         })
                         .await
                     }
@@ -419,6 +421,7 @@ pub(crate) fn register(
                             &cwd,
                             &input.ref_name,
                             &worktrees,
+                            &manager,
                         )
                         .await
                     }
@@ -430,18 +433,23 @@ pub(crate) fn register(
             }
         },
     );
+    let home = orchestrator.inner.home.clone();
     registry.register_unary(
         "vcs.removeWorktree",
         AuthScope::SourceControlWrite,
-        |_, input: RemoveWorktreeInput| async move {
-            kiln_git::worktree::remove_worktree(
-                Path::new(&input.cwd),
-                Path::new(&input.path),
-                input.force == Some(true),
-            )
-            .await
-            .map_err(|e| git_error("GitVcsDriver.removeWorktree", &input.cwd, e))?;
-            Ok(Value::Null)
+        move |_, input: RemoveWorktreeInput| {
+            let manager = crate::server_settings::worktree_manager(&home);
+            async move {
+                kiln_git::worktree::remove_worktree(
+                    Path::new(&input.cwd),
+                    Path::new(&input.path),
+                    input.force == Some(true),
+                    &manager,
+                )
+                .await
+                .map_err(|e| git_error("GitVcsDriver.removeWorktree", &input.cwd, e))?;
+                Ok(Value::Null)
+            }
         },
     );
     registry.register_stream(

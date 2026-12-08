@@ -32,6 +32,7 @@ async fn a_worktree_remembers_the_branch_it_was_cut_from() {
         branch_prefix: kiln_git::worktree::DEFAULT_WORKTREE_BRANCH_PREFIX,
         worktrees_dir: &tmp.path().join("wt"),
         start_from_origin: false,
+        manager: &kiln_git::worktree::WorktreeManager::Git,
     })
     .await
     .unwrap();
@@ -74,6 +75,7 @@ async fn a_remote_base_keeps_the_remote_it_came_from() {
         branch_prefix: kiln_git::worktree::DEFAULT_WORKTREE_BRANCH_PREFIX,
         worktrees_dir: &tmp.path().join("wt"),
         start_from_origin: false,
+        manager: &kiln_git::worktree::WorktreeManager::Git,
     })
     .await
     .unwrap();

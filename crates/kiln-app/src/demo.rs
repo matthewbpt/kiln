@@ -65,6 +65,8 @@ struct DemoInner {
     linked_environments: bool,
     /// The pretend server's usage-limit settings (Settings → Threads).
     limit_recovery: crate::model::LimitRecoverySettings,
+    /// Whether the pretend server makes worktrees with worktrunk (Settings → Threads).
+    worktrunk: bool,
 }
 
 /// The tasks a demo machine starts with: one of each kind of trigger and each way a run ends.
@@ -528,6 +530,7 @@ impl Backend for DemoBackend {
         let _ = tx.try_send(inner.scheduled_update());
         let _ = tx.try_send(Update::LinkedEnvironmentsSetting(inner.linked_environments));
         let _ = tx.try_send(Update::LimitRecoverySettings(inner.limit_recovery));
+        let _ = tx.try_send(Update::WorktrunkSetting(inner.worktrunk));
         let _ = tx.try_send(Update::ProviderSettings(demo_provider_settings()));
         inner.subscribers.push(tx);
         rx
@@ -544,6 +547,11 @@ impl Backend for DemoBackend {
             Command::MutateProviderInstance { .. }
             | Command::RefreshProviders
             | Command::UpdateModelFavorites { .. } => {}
+            Command::SetWorktrunk { enabled } => {
+                let mut inner = self.inner.lock().unwrap();
+                inner.worktrunk = enabled;
+                inner.broadcast(Update::WorktrunkSetting(enabled));
+            }
             Command::SetLimitRecoverySetting { setting, enabled } => {
                 let mut inner = self.inner.lock().unwrap();
                 match setting {

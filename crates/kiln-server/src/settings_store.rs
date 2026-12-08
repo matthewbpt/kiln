@@ -7,6 +7,10 @@
 //! (see [`crate::provider_settings`]: whole-map patches, `providerInstanceMutation`, sensitive
 //! values kept out of the file and out of what clients see). The rest are kept and reported for
 //! the clients that read them.
+//!
+//! Kiln adds `worktreeManager` ([`crate::server_settings::worktree_manager`]) so its Settings can
+//! switch it. T3 clients decode settings with Effect Schema, which ignores keys it does not know,
+//! and T3's `ServerSettings` JSON schema allows them.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -20,6 +24,14 @@ use crate::provider_settings::{self, Mutation};
 
 const FILE: &str = "settings.json";
 const LINKED_ENVIRONMENTS: &str = "linkedEnvironmentsEnabled";
+
+/// T3's defaults plus Kiln's own settings that clients see.
+fn defaults() -> Value {
+    let mut settings = default_server_settings();
+    settings[crate::server_settings::WORKTREE_MANAGER_KEY] =
+        json!(crate::server_settings::WORKTREE_MANAGERS[0]);
+    settings
+}
 
 /// The settings of one server.
 pub struct ServerSettings {
@@ -85,7 +97,7 @@ impl ServerSettings {
     /// The settings as they stand: the defaults, each known key the file sets, and whether
     /// Linked environments is on.
     pub fn current(&self) -> Value {
-        let mut settings = default_server_settings();
+        let mut settings = defaults();
         if let (Some(settings), Value::Object(file)) =
             (settings.as_object_mut(), read_file(&self.path))
         {
@@ -132,7 +144,7 @@ impl ServerSettings {
             .map(Mutation::parse)
             .transpose()
             .map_err(normalize)?;
-        let defaults = default_server_settings();
+        let defaults = defaults();
         for (key, value) in patch {
             if key == "setModelFavorites" {
                 if !value.as_array().is_some_and(|changes| {
@@ -154,6 +166,12 @@ impl ServerSettings {
                 Some(default) if same_kind(default, value) => {}
                 Some(_) => return Err(normalize(format!("{key} has the wrong type"))),
                 None => return Err(normalize(format!("{key} is not a setting"))),
+            }
+            if key == crate::server_settings::WORKTREE_MANAGER_KEY
+                && !crate::server_settings::WORKTREE_MANAGERS
+                    .contains(&value.as_str().unwrap_or(""))
+            {
+                return Err(normalize(format!("{key} must be \"git\" or \"worktrunk\"")));
             }
         }
         if let Some(instances) = patch.get(provider_settings::KEY) {

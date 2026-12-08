@@ -35,6 +35,7 @@ async fn creates_temporary_branch_worktree_under_repo_folder() {
         branch_prefix: DEFAULT_WORKTREE_BRANCH_PREFIX,
         worktrees_dir: &worktrees,
         start_from_origin: false,
+        manager: &kiln_git::worktree::WorktreeManager::Git,
     })
     .await
     .unwrap();
@@ -77,11 +78,25 @@ async fn creates_temporary_branch_worktree_under_repo_folder() {
         .expect("listed");
     assert_eq!(entry.branch.as_deref(), Some(created.branch.as_str()));
 
-    remove_worktree(&repo, &created.path, false).await.unwrap();
+    remove_worktree(
+        &repo,
+        &created.path,
+        false,
+        &kiln_git::worktree::WorktreeManager::Git,
+    )
+    .await
+    .unwrap();
     assert!(!created.path.exists());
     assert_eq!(list_worktrees(&repo).await.unwrap().len(), 1);
     // Removing again is a no-op.
-    remove_worktree(&repo, &created.path, false).await.unwrap();
+    remove_worktree(
+        &repo,
+        &created.path,
+        false,
+        &kiln_git::worktree::WorktreeManager::Git,
+    )
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -101,6 +116,7 @@ async fn truncates_branch_prefix_and_skips_leftover_folders() {
         branch_prefix: DEFAULT_WORKTREE_BRANCH_PREFIX,
         worktrees_dir: &worktrees,
         start_from_origin: false,
+        manager: &kiln_git::worktree::WorktreeManager::Git,
     })
     .await
     .unwrap();
@@ -126,6 +142,7 @@ async fn hashes_the_physical_git_dir_when_reached_through_a_symlink() {
         branch_prefix: DEFAULT_WORKTREE_BRANCH_PREFIX,
         worktrees_dir: &worktrees,
         start_from_origin: false,
+        manager: &kiln_git::worktree::WorktreeManager::Git,
     })
     .await
     .unwrap();
@@ -166,6 +183,7 @@ async fn starts_from_freshly_fetched_origin_branch() {
         branch_prefix: DEFAULT_WORKTREE_BRANCH_PREFIX,
         worktrees_dir: &tmp.path().join("wt"),
         start_from_origin: true,
+        manager: &kiln_git::worktree::WorktreeManager::Git,
     })
     .await
     .unwrap();
@@ -184,6 +202,7 @@ async fn bad_base_ref_fails_and_leaves_no_branch() {
         branch_prefix: DEFAULT_WORKTREE_BRANCH_PREFIX,
         worktrees_dir: &tmp.path().join("wt"),
         start_from_origin: false,
+        manager: &kiln_git::worktree::WorktreeManager::Git,
     })
     .await;
     assert!(err.is_err());
@@ -201,6 +220,7 @@ async fn renames_temporary_branch_avoiding_taken_names() {
         branch_prefix: DEFAULT_WORKTREE_BRANCH_PREFIX,
         worktrees_dir: &tmp.path().join("wt"),
         start_from_origin: false,
+        manager: &kiln_git::worktree::WorktreeManager::Git,
     })
     .await
     .unwrap();
@@ -226,6 +246,7 @@ async fn renames_to_a_prefixed_name_avoiding_taken_names() {
         branch_prefix: DEFAULT_WORKTREE_BRANCH_PREFIX,
         worktrees_dir: &tmp.path().join("wt"),
         start_from_origin: false,
+        manager: &kiln_git::worktree::WorktreeManager::Git,
     })
     .await
     .unwrap();
@@ -309,6 +330,7 @@ async fn flattens_temporary_branch_when_a_plain_prefix_branch_exists() {
         branch_prefix: DEFAULT_WORKTREE_BRANCH_PREFIX,
         worktrees_dir: &tmp.path().join("wt"),
         start_from_origin: false,
+        manager: &kiln_git::worktree::WorktreeManager::Git,
     })
     .await
     .unwrap();
@@ -335,6 +357,7 @@ async fn removing_a_worktree_takes_its_build_output() {
                 branch_prefix: DEFAULT_WORKTREE_BRANCH_PREFIX,
                 worktrees_dir: &worktrees,
                 start_from_origin: false,
+                manager: &kiln_git::worktree::WorktreeManager::Git,
             })
             .await
             .unwrap()
@@ -345,7 +368,14 @@ async fn removing_a_worktree_takes_its_build_output() {
     let ignored = make("a").await;
     std::fs::create_dir_all(ignored.path.join("target/debug")).unwrap();
     std::fs::write(ignored.path.join("target/debug/big.rlib"), "x").unwrap();
-    remove_worktree(&repo, &ignored.path, false).await.unwrap();
+    remove_worktree(
+        &repo,
+        &ignored.path,
+        false,
+        &kiln_git::worktree::WorktreeManager::Git,
+    )
+    .await
+    .unwrap();
     assert!(!ignored.path.exists());
 
     // An untracked one needs `--force` (which Kiln passes for abandoned worktrees); it goes too.
@@ -355,10 +385,22 @@ async fn removing_a_worktree_takes_its_build_output() {
     std::fs::create_dir_all(untracked.path.join("target")).unwrap();
     std::fs::write(untracked.path.join("target/big.rlib"), "x").unwrap();
     assert!(
-        remove_worktree(&repo, &untracked.path, false)
-            .await
-            .is_err()
+        remove_worktree(
+            &repo,
+            &untracked.path,
+            false,
+            &kiln_git::worktree::WorktreeManager::Git
+        )
+        .await
+        .is_err()
     );
-    remove_worktree(&repo, &untracked.path, true).await.unwrap();
+    remove_worktree(
+        &repo,
+        &untracked.path,
+        true,
+        &kiln_git::worktree::WorktreeManager::Git,
+    )
+    .await
+    .unwrap();
     assert!(!untracked.path.exists());
 }

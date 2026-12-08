@@ -415,6 +415,8 @@ impl Workspace {
         let mut nav = div()
             .id("settings-nav")
             .test_support()
+            .role(Role::TabList)
+            .aria_label("Settings sections")
             .flex_none()
             .w(px(240.))
             .h_full()
@@ -450,6 +452,11 @@ impl Workspace {
                             section.slug()
                         )))
                         .test_support()
+                        // Its click is the accessible Click, so screen readers and automation
+                        // can pick a section as a pointer does.
+                        .role(Role::Tab)
+                        .aria_label(section.label())
+                        .aria_selected(active)
                         .flex()
                         .items_center()
                         .gap_2()
@@ -677,6 +684,69 @@ impl Workspace {
             ))
             .child(div().flex().child(default_picker))
             .child(self.render_usage_limit_settings(cx))
+            .child(self.render_worktree_settings(cx))
+            .into_any_element()
+    }
+
+    /// Kiln's Threads → Worktrees: whether this computer's server makes and removes worktrees
+    /// with worktrunk (`worktreeManager`), so its path template and hooks apply.
+    fn render_worktree_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let tokens = *cx.tokens();
+        let enabled = self.state.worktrunk_enabled();
+        let row = div()
+            .id("settings-worktrunk")
+            .test_support()
+            .flex()
+            .items_start()
+            .gap_4()
+            .px_4()
+            .py_3()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("Manage worktrees with worktrunk"),
+                    )
+                    .child(hint(
+                        "Worktrees are made and removed with the wt command, so worktrunk's worktree-path template decides where they go and its hooks run. Needs wt installed. Approve a repository's project hooks first with wt config approvals add.",
+                        &tokens,
+                    )),
+            )
+            .child(
+                Switch::new("settings-worktrunk-switch")
+                    .accessibility_label("Manage worktrees with worktrunk")
+                    .checked(enabled.unwrap_or(false))
+                    .disabled(enabled.is_none())
+                    .on_click(cx.listener(|this, on: &bool, _, cx| {
+                        let command = this.state.set_worktrunk(*on);
+                        this.backend.execute(command);
+                        cx.notify();
+                    })),
+            );
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .pt_4()
+            .child(heading("Worktrees", &tokens))
+            .when(enabled.is_none(), |d| {
+                d.child(hint("Waiting for this computer's server…", &tokens))
+            })
+            .child(
+                div()
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(tokens.border)
+                    .bg(tokens.card)
+                    .child(row),
+            )
             .into_any_element()
     }
 

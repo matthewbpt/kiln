@@ -177,6 +177,8 @@ struct Hub {
     linked_environments: Option<bool>,
     /// The local server's usage-limit settings, for late subscribers.
     limit_recovery: Option<crate::model::LimitRecoverySettings>,
+    /// Whether the local server makes worktrees with worktrunk, for late subscribers.
+    worktrunk: Option<bool>,
 }
 
 impl Hub {
@@ -220,6 +222,7 @@ impl Hub {
             Update::NetworkAccessChanged(network) => self.network = Some((**network).clone()),
             Update::LinkedEnvironmentsSetting(on) => self.linked_environments = Some(*on),
             Update::LimitRecoverySettings(settings) => self.limit_recovery = Some(*settings),
+            Update::WorktrunkSetting(on) => self.worktrunk = Some(*on),
             Update::ProjectRemoved(id) => self.forget_project(id),
             Update::ThreadUpserted(shell) => {
                 if let Some(env) = self.project_env.get(&shell.project_id) {
@@ -577,6 +580,7 @@ async fn watch_environment(shared: Arc<Shared>, client: Arc<EnvironmentClient>) 
     let mut catalog: Option<Catalog> = None;
     let mut linked_setting: Option<bool> = None;
     let mut limit_settings: Option<crate::model::LimitRecoverySettings> = None;
+    let mut worktrunk_setting: Option<bool> = None;
     let mut read_access_for: Option<(bool, Option<bool>)> = None;
     let mut provider_state: Option<crate::model::providers::ProviderSettings> = None;
     loop {
@@ -640,6 +644,14 @@ async fn watch_environment(shared: Arc<Shared>, client: Arc<EnvironmentClient>) 
             limit_settings = Some(settings);
             shared.broadcast(Update::LimitRecoverySettings(settings));
         }
+        // And whether it makes worktrees with worktrunk (a T3 server has no such setting).
+        if kind == EnvironmentKind::Local
+            && let Some(on) = worktrunk_setting_of(&client)
+            && worktrunk_setting != Some(on)
+        {
+            worktrunk_setting = Some(on);
+            shared.broadcast(Update::WorktrunkSetting(on));
+        }
         // Settings → Providers shows its provider instances.
         if kind == EnvironmentKind::Local
             && let Some(settings) = provider_settings(&client)
@@ -663,6 +675,21 @@ fn limit_recovery_settings(
 ) -> Option<crate::model::LimitRecoverySettings> {
     crate::model::LimitRecoverySettings::from_settings(&client.config().read().as_ref()?.settings)
 }
+
+/// Whether an environment's `config.settings.worktreeManager` is `"worktrunk"` (Kiln servers
+/// only; `None` when the server has no such setting).
+fn worktrunk_setting_of(client: &EnvironmentClient) -> Option<bool> {
+    let config = client.config().read();
+    let manager = config
+        .as_ref()?
+        .settings
+        .get(WORKTREE_MANAGER_KEY)?
+        .as_str()?;
+    Some(manager == WORKTRUNK)
+}
+
+const WORKTREE_MANAGER_KEY: &str = kiln_server::server_settings::WORKTREE_MANAGER_KEY;
+const WORKTRUNK: &str = kiln_server::server_settings::WORKTREE_MANAGERS[1];
 
 /// Settings → Providers: an environment's provider instances and statuses, once its config is
 /// known.
@@ -1087,6 +1114,33 @@ impl ClientBackend {
                 });
                 if let Some(held) = limit_recovery_settings(&client) {
                     shared.broadcast(Update::LimitRecoverySettings(held));
+                }
+            }
+        });
+    }
+
+    /// Settings → Threads → Worktrees: `server.updateSettings` `worktreeManager` on this computer's
+    /// server. Its config stream brings the change back; a failure puts back what the server
+    /// still holds.
+    fn set_worktrunk(&self, enabled: bool) {
+        let shared = self.shared.clone();
+        let client = self.local_client();
+        self.shared.handle.spawn(async move {
+            let Some(client) = client else {
+                shared.broadcast(Update::ActionFailed {
+                    message: "Could not change Worktrunk: this computer's server is not connected"
+                        .into(),
+                });
+                return;
+            };
+            let manager = kiln_server::server_settings::WORKTREE_MANAGERS[usize::from(enabled)];
+            let patch = serde_json::json!({"patch": {WORKTREE_MANAGER_KEY: manager}});
+            if let Err(error) = client.call("server.updateSettings", patch).await {
+                shared.broadcast(Update::ActionFailed {
+                    message: format!("Could not change Worktrunk: {error}"),
+                });
+                if let Some(held) = worktrunk_setting_of(&client) {
+                    shared.broadcast(Update::WorktrunkSetting(held));
                 }
             }
         });
@@ -2216,6 +2270,7 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::SetRemoteAccess { .. }
         | Command::SetLinkedEnvironments { .. }
         | Command::SetLimitRecoverySetting { .. }
+        | Command::SetWorktrunk { .. }
         | Command::MutateProviderInstance { .. }
         | Command::UpdateModelFavorites { .. }
         | Command::RefreshProviders
@@ -2333,6 +2388,9 @@ impl Backend for ClientBackend {
         if let Some(settings) = hub.limit_recovery {
             let _ = tx.try_send(Update::LimitRecoverySettings(settings));
         }
+        if let Some(on) = hub.worktrunk {
+            let _ = tx.try_send(Update::WorktrunkSetting(on));
+        }
         hub.subscribers.push(tx);
         rx
     }
@@ -2388,6 +2446,7 @@ impl Backend for ClientBackend {
                 }
             }
             Command::SetLinkedEnvironments { enabled } => self.set_linked_environments(enabled),
+            Command::SetWorktrunk { enabled } => self.set_worktrunk(enabled),
             Command::SetLimitRecoverySetting { setting, enabled } => {
                 self.set_limit_recovery_setting(setting, enabled)
             }

@@ -410,6 +410,7 @@ impl OrchestratorApi {
             })?,
         };
         let start_from_origin = input.start_from_origin.unwrap_or(true);
+        let manager = crate::server_settings::worktree_manager(&self.orchestrator.inner.home);
         let created = kiln_git::worktree::create_worktree(kiln_git::worktree::CreateWorktree {
             repo: &root,
             base_ref: &base_ref,
@@ -419,6 +420,7 @@ impl OrchestratorApi {
             ),
             worktrees_dir: &self.orchestrator.inner.worktrees_dir,
             start_from_origin,
+            manager: &manager,
         })
         .await
         .map_err(|e| {
@@ -437,7 +439,7 @@ impl OrchestratorApi {
         let bound = self.orchestrator.dispatch(bind).await;
         if let Err(error) = bound {
             // Nothing points at the worktree, so it must not outlive the failure.
-            let _ = kiln_git::worktree::remove_worktree(&root, &created.path, true).await;
+            let _ = kiln_git::worktree::remove_worktree(&root, &created.path, true, &manager).await;
             let _ = kiln_git::repo::run_git(&root, &["branch", "-D", "--", &created.branch]).await;
             return Err(McpFailure::orchestration_error(format!(
                 "Unable to re-point the thread at the worktree: {error}"

@@ -224,6 +224,9 @@ pub enum Update {
     LinkedEnvironmentsSetting(bool),
     /// This computer's server's usage-limit settings (Settings → Threads), as its config reports.
     LimitRecoverySettings(LimitRecoverySettings),
+    /// Whether this computer's server makes worktrees with worktrunk (`worktreeManager` is
+    /// `"worktrunk"`, Settings → Threads), as its config reports it.
+    WorktrunkSetting(bool),
     /// The answer to a [`Command::CreatePairingLink`].
     PairingLinkCreated(Result<CreatedPairing, String>),
     /// The machines a [`Command::DiscoverMachines`] found.
@@ -761,6 +764,11 @@ pub enum Command {
         setting: LimitRecoverySetting,
         enabled: bool,
     },
+    /// Have this computer's server make and remove worktrees with worktrunk, or with git
+    /// (`server.updateSettings` `worktreeManager`); confirmed by [`Update::WorktrunkSetting`].
+    SetWorktrunk {
+        enabled: bool,
+    },
     /// Make a one-time pairing link for `base_url` (one of the server's addresses); answered by
     /// [`Update::PairingLinkCreated`].
     CreatePairingLink {
@@ -1002,6 +1010,8 @@ pub struct AppState {
     environment_access: HashMap<String, EnvironmentAccess>,
     /// The local server's usage-limit settings; `None` until it reports.
     limit_recovery_settings: Option<LimitRecoverySettings>,
+    /// Whether the local server makes worktrees with worktrunk; `None` until it reports.
+    worktrunk_enabled: Option<bool>,
     scheduled: ScheduledTasks,
     created_pairing: Option<Result<CreatedPairing, String>>,
     /// Threads the user confirmed deleting, until the server reports them gone.
@@ -1339,6 +1349,7 @@ impl AppState {
             Update::LimitRecoverySettings(settings) => {
                 self.limit_recovery_settings = Some(settings)
             }
+            Update::WorktrunkSetting(on) => self.worktrunk_enabled = Some(on),
             Update::ProviderSettings(settings) => self.provider_settings = Some(settings),
             Update::PairingLinkCreated(result) => self.created_pairing = Some(result),
             Update::MachinesDiscovered(machines) => {
@@ -1573,6 +1584,17 @@ impl AppState {
     /// Settings → Threads → Usage limits: `None` until this computer's server reports.
     pub fn limit_recovery_settings(&self) -> Option<LimitRecoverySettings> {
         self.limit_recovery_settings
+    }
+
+    /// Settings → Threads → Worktrees: `None` until this computer's server reports.
+    pub fn worktrunk_enabled(&self) -> Option<bool> {
+        self.worktrunk_enabled
+    }
+
+    /// Flips the worktrunk switch at once and asks the server to change the setting.
+    pub fn set_worktrunk(&mut self, enabled: bool) -> Command {
+        self.worktrunk_enabled = Some(enabled);
+        Command::SetWorktrunk { enabled }
     }
 
     /// Settings → Providers: `None` until this computer's server reports.

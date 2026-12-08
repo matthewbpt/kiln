@@ -10,7 +10,7 @@ use tokio::process::Command;
 use crate::error::{GitError, Result};
 
 /// Environment variables a parent git (e.g. running us from a hook) may leak into children.
-const INHERITED_REPO_ENV: &[&str] = &[
+pub(crate) const INHERITED_REPO_ENV: &[&str] = &[
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_INDEX_FILE",
