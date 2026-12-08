@@ -10,6 +10,17 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{GitError, Result};
 use crate::git::{Git, line};
+pub use crate::worktrunk::Worktrunk;
+
+/// What makes and removes worktrees.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum WorktreeManager {
+    /// `git worktree`, under Kiln's worktrees folder, as T3 Code does.
+    #[default]
+    Git,
+    /// worktrunk (`wt`): its worktree-path template decides where, and its hooks run.
+    Worktrunk(Worktrunk),
+}
 
 /// Prefix of generated branch names unless the server is set to another one. T3 Code uses `t3`;
 /// its branches stay recognised (see [`is_temporary_worktree_branch`]).
@@ -74,6 +85,8 @@ pub struct CreateWorktree<'a> {
     pub worktrees_dir: &'a Path,
     /// Fetch `base_ref` from its remote first and start from the fetched commit.
     pub start_from_origin: bool,
+    /// What makes the worktree. With worktrunk, `worktrees_dir` is not used.
+    pub manager: &'a WorktreeManager,
 }
 
 /// A created worktree.
@@ -234,6 +247,53 @@ fn refuse_option_like(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// `git branch` + `git worktree add` under `worktrees_dir`; the branch is deleted again when the
+/// worktree cannot be added.
+async fn add_on_new_branch(
+    git: &Git,
+    repo: &Path,
+    worktrees_dir: &Path,
+    branch: &str,
+    start_ref: &str,
+) -> Result<PathBuf> {
+    let base_path = worktree_base_path(repo, worktrees_dir, branch).await?;
+    let mut path = base_path.clone();
+    let mut suffix = 2;
+    while path.exists() {
+        path = PathBuf::from(format!("{}-{suffix}", base_path.display()));
+        suffix += 1;
+    }
+
+    git.run(["branch", "--", branch, start_ref]).await?;
+    let workers = git
+        .output(["config", "--get", "checkout.workers"], None)
+        .await
+        .ok()
+        .filter(|o| o.success())
+        .map(|o| o.stdout.trim().to_string())
+        .unwrap_or_else(|| "0".into());
+    let workers_config = format!("checkout.workers={workers}");
+    let path_arg = path.as_os_str().to_string_lossy().into_owned();
+    let add = [
+        "-c",
+        workers_config.as_str(),
+        "worktree",
+        "add",
+        "--",
+        path_arg.as_str(),
+        branch,
+    ];
+    let out = git.output(add, None).await?;
+    if !out.success() {
+        let err = git.error(add, out);
+        if let Err(cleanup) = git.run(["branch", "-D", "--", branch]).await {
+            tracing::warn!(%cleanup, "could not delete the branch of a failed worktree");
+        }
+        return Err(err);
+    }
+    Ok(path)
+}
+
 /// Create a worktree on a new branch, as `orchestration.launchThread` does for the `worktree`
 /// workspace strategy. On failure the new branch is deleted again.
 ///
@@ -275,41 +335,12 @@ pub async fn create_worktree(input: CreateWorktree<'_>) -> Result<CreatedWorktre
         start_ref = commit;
     }
 
-    let base_path = worktree_base_path(input.repo, input.worktrees_dir, &branch).await?;
-    let mut path = base_path.clone();
-    let mut suffix = 2;
-    while path.exists() {
-        path = PathBuf::from(format!("{}-{suffix}", base_path.display()));
-        suffix += 1;
-    }
-
-    git.run(["branch", "--", &branch, &start_ref]).await?;
-    let workers = git
-        .output(["config", "--get", "checkout.workers"], None)
-        .await
-        .ok()
-        .filter(|o| o.success())
-        .map(|o| o.stdout.trim().to_string())
-        .unwrap_or_else(|| "0".into());
-    let workers_config = format!("checkout.workers={workers}");
-    let path_arg = path.as_os_str().to_string_lossy().into_owned();
-    let add = [
-        "-c",
-        workers_config.as_str(),
-        "worktree",
-        "add",
-        "--",
-        path_arg.as_str(),
-        branch.as_str(),
-    ];
-    let out = git.output(add, None).await?;
-    if !out.success() {
-        let err = git.error(add, out);
-        if let Err(cleanup) = git.run(["branch", "-D", "--", &branch]).await {
-            tracing::warn!(%cleanup, "could not delete the branch of a failed worktree");
+    let path = match input.manager {
+        WorktreeManager::Git => {
+            add_on_new_branch(&git, input.repo, input.worktrees_dir, &branch, &start_ref).await?
         }
-        return Err(err);
-    }
+        WorktreeManager::Worktrunk(wt) => wt.switch(input.repo, &branch, Some(&start_ref)).await?,
+    };
     // Remember what the branch was cut from: its pull request targets that, not the default.
     match crate::actions::resolve_base(input.repo, input.base_ref).await {
         Ok(Some((name, full))) => {
@@ -326,12 +357,20 @@ pub async fn create_worktree(input: CreateWorktree<'_>) -> Result<CreatedWorktre
 }
 
 /// A worktree checking out the existing local `branch` (the branch picker's "open in worktree").
+/// With worktrunk, a branch that already has a worktree gets that one.
 pub async fn add_worktree_for_branch(
     repo: &Path,
     branch: &str,
     worktrees_dir: &Path,
+    manager: &WorktreeManager,
 ) -> Result<CreatedWorktree> {
     refuse_option_like(branch)?;
+    if let WorktreeManager::Worktrunk(wt) = manager {
+        return Ok(CreatedWorktree {
+            path: wt.switch(repo, branch, None).await?,
+            branch: branch.to_owned(),
+        });
+    }
     let git = Git::new(repo);
     let base_path = worktree_base_path(repo, worktrees_dir, branch).await?;
     let mut path = base_path.clone();
@@ -383,10 +422,21 @@ pub async fn list_worktrees(repo: &Path) -> Result<Vec<WorktreeEntry>> {
     Ok(entries)
 }
 
-/// Remove a linked worktree. Removing one that is already gone is a no-op (it is pruned).
-pub async fn remove_worktree(repo: &Path, path: &Path, force: bool) -> Result<()> {
+/// Remove a linked worktree, keeping its branch. Removing one that is already gone is a no-op
+/// (it is pruned).
+pub async fn remove_worktree(
+    repo: &Path,
+    path: &Path,
+    force: bool,
+    manager: &WorktreeManager,
+) -> Result<()> {
     let git = Git::new(repo);
     let target = resolve(&repo.join(path)).to_string_lossy().into_owned();
+    if let WorktreeManager::Worktrunk(wt) = manager
+        && Path::new(&target).exists()
+    {
+        return wt.remove(repo, &target, force).await;
+    }
     let mut args = vec!["worktree", "remove"];
     if force {
         args.push("--force");

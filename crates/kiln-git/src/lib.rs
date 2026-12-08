@@ -11,5 +11,6 @@ pub mod project_file;
 pub mod repo;
 pub mod scripts;
 pub mod worktree;
+mod worktrunk;
 
 pub use error::{GitError, Result};

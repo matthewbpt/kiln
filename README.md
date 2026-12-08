@@ -26,6 +26,14 @@ on first start and a `~/.t3r` symlink left behind. The old `T3R_*` variables sti
 warning. Generated worktree branches are named `kiln/<hex>`; set `"worktreeBranchPrefix"` in
 `~/.kiln/settings.json` to change the prefix. Branches T3 made (`t3/<hex>`) are still recognised.
 
+To have [worktrunk](https://worktrunk.dev) make and remove worktrees, turn on Settings → Threads →
+Worktrees → *Manage worktrees with worktrunk* (or set `"worktreeManager": "worktrunk"` in
+`~/.kiln/settings.json`; default `"git"`). Kiln then runs
+`wt switch --create` / `wt remove`, so worktrunk's `worktree-path` template decides where worktrees
+go and its user and project hooks run. Project hooks must be approved first (`wt config approvals
+add` in the repository); Kiln never passes `--yes`, so an unapproved hook fails the worktree with
+worktrunk's message. `wt` must be on the login shell's `PATH`.
+
 ### App icon
 
 `assets/icon.svg` is the source. `cargo run -p kiln-icons` regenerates what's derived from it, all

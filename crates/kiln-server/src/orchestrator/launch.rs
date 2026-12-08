@@ -229,6 +229,7 @@ impl Orchestrator {
                         Path::new(&project.workspace_root),
                         Path::new(path),
                         true,
+                        &crate::server_settings::worktree_manager(&self.inner.home),
                     )
                     .await;
                 }
@@ -330,6 +331,7 @@ impl Orchestrator {
                         ),
                         worktrees_dir: &self.inner.worktrees_dir,
                         start_from_origin: start_from_origin.unwrap_or(false),
+                        manager: &crate::server_settings::worktree_manager(&self.inner.home),
                     })
                     .await
                     .map_err(|e| format!("Could not create a worktree: {e}"))?;

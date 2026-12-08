@@ -158,3 +158,44 @@ async fn a_settings_file_with_an_unknown_key_still_loads() {
         .await;
     assert_eq!(updated["fastWorktreeCheckout"], false);
 }
+
+/// WT1: Kiln's `worktreeManager` is a server setting Settings can switch: `"git"` by default,
+/// `"worktrunk"` to make worktrees with `wt`. Nothing else is accepted. T3's schema allows the
+/// extra key.
+#[tokio::test]
+async fn the_worktree_manager_is_a_setting_settings_can_switch() {
+    use kiln_git::worktree::{WorktreeManager, Worktrunk};
+    let harness = Harness::start().await;
+    let mut rpc = harness.rpc().await;
+    let config = rpc.ok("server.getConfig", json!({})).await;
+    assert_eq!(config["settings"]["worktreeManager"], "git");
+    assert!(
+        ws_schema_validator("ServerSettings").is_valid(&config["settings"]),
+        "{}",
+        config["settings"]
+    );
+
+    let settings = rpc
+        .ok(
+            "server.updateSettings",
+            json!({"patch": {"worktreeManager": "worktrunk"}}),
+        )
+        .await;
+    assert_eq!(settings["worktreeManager"], "worktrunk");
+    assert_eq!(
+        kiln_server::server_settings::worktree_manager(harness.home.path()),
+        WorktreeManager::Worktrunk(Worktrunk::default())
+    );
+
+    let error = rpc
+        .call(
+            "server.updateSettings",
+            json!({"patch": {"worktreeManager": "jj"}}),
+        )
+        .await
+        .unwrap_err();
+    let error = &error["cause"][0]["error"];
+    assert_eq!(error["operation"], "normalize", "{error}");
+    let config = rpc.ok("server.getConfig", json!({})).await;
+    assert_eq!(config["settings"]["worktreeManager"], "worktrunk");
+}

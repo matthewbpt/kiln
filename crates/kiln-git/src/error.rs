@@ -12,6 +12,13 @@ pub enum GitError {
         code: Option<i32>,
         stderr: String,
     },
+    #[error("`wt {args}` in {cwd} exited with {code:?}: {stderr}")]
+    Worktrunk {
+        args: String,
+        cwd: PathBuf,
+        code: Option<i32>,
+        stderr: String,
+    },
     #[error("{0}")]
     Invalid(String),
 }

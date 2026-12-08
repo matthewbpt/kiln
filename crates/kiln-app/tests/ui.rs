@@ -5614,6 +5614,43 @@ fn the_usage_limit_switches_change_this_computers_server_settings(cx: &mut TestA
     );
 }
 
+/// WT1: Settings → Threads → Worktrees: a switch that has this computer's server make and remove
+/// worktrees with worktrunk (`worktreeManager`).
+#[gpui_kit::test]
+fn the_worktrunk_switch_changes_this_computers_server_setting(cx: &mut TestAppContext) {
+    let (window, workspace, commands, _, pushed) = open_with_hooks(cx);
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.click("open-settings", cx);
+        window.render_frame(cx);
+        window.click("settings-nav-threads", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("settings-worktrunk").is_some());
+    });
+    // Until the server reports, the switch waits.
+    assert_eq!(
+        cx.read(|cx| workspace.read(cx).state().worktrunk_enabled()),
+        None
+    );
+    let tx = pushed.borrow().clone().unwrap();
+    tx.try_send(Update::WorktrunkSetting(false)).unwrap();
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        commands.borrow_mut().clear();
+        window.click("settings-worktrunk-switch", cx);
+        window.render_frame(cx);
+    });
+    assert_eq!(
+        commands.borrow().clone(),
+        vec![Command::SetWorktrunk { enabled: true }]
+    );
+    assert_eq!(
+        cx.read(|cx| workspace.read(cx).state().worktrunk_enabled()),
+        Some(true)
+    );
+}
+
 #[gpui_kit::test]
 fn the_labs_switch_turns_linked_environments_on_for_this_computers_server(cx: &mut TestAppContext) {
     let (window, workspace, commands, _, pushed) = open_with_hooks(cx);
