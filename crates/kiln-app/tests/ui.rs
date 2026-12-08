@@ -5691,6 +5691,98 @@ fn the_labs_switch_turns_linked_environments_on_for_this_computers_server(cx: &m
     });
 }
 
+/// Your own messages' text can be selected, as the agent's can, and every message (yours and
+/// finished replies) has a copy button underneath that copies its whole text.
+#[gpui_kit::test]
+fn messages_are_selectable_and_copy_their_whole_text(cx: &mut TestAppContext) {
+    use kiln_app::model::{ItemId, ItemKind, TranscriptItem};
+    let (window, _workspace, _, _, pushed) = open_with_hooks(cx);
+    let tx = pushed.borrow().clone().unwrap();
+    let item = |id: &str, kind: ItemKind| {
+        Arc::new(TranscriptItem {
+            turn: Default::default(),
+            id: ItemId::new(id),
+            created_at: Utc::now(),
+            kind,
+        })
+    };
+    let asked = "Please look at [build.rs](crates/app/build.rs) for me";
+    tx.try_send(Update::TranscriptLoaded {
+        thread_id: ThreadId::new("t-sidebar"),
+        items: vec![
+            item(
+                "u1",
+                ItemKind::UserMessage {
+                    text: asked.into(),
+                    attachments: vec![],
+                },
+            ),
+            item(
+                "a1",
+                ItemKind::AssistantMessage {
+                    markdown: "Done: **all** good.".into(),
+                    streaming: false,
+                },
+            ),
+            item(
+                "a2",
+                ItemKind::AssistantMessage {
+                    markdown: "Still writ".into(),
+                    streaming: true,
+                },
+            ),
+        ],
+    })
+    .unwrap();
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        // A word of your message selects like any reply's.
+        window.double_click("user-text-u1", cx);
+        window.render_frame(cx);
+        let selected = gpui_kit::base::TextSelection::selected_text(window, cx);
+        assert!(
+            !selected.is_empty() && asked.contains(selected.trim()),
+            "{selected:?}"
+        );
+        // Your message's copy button sits under its right edge; a reply's under its left.
+        let bubble = window.find("user-text-u1").bounds();
+        let copy_user = window.find("copy-message-u1").bounds();
+        assert_eq!(
+            copy_user.right(),
+            bubble.right(),
+            "{copy_user:?} {bubble:?}"
+        );
+        assert!(copy_user.top() >= bubble.bottom());
+        let reply = window.find("message-a1").bounds();
+        let copy_reply = window.find("copy-message-a1").bounds();
+        assert_eq!(copy_reply.left(), reply.left(), "{copy_reply:?} {reply:?}");
+        // Each says what it copies to a screen reader.
+        let copy_user = window.find("copy-message-u1");
+        assert_eq!(copy_user.label(), Some("Copy message"));
+        assert_eq!(copy_user.role(), Some(gpui::Role::Button));
+        let copy_reply = window.find("copy-message-a1");
+        assert_eq!(copy_reply.label(), Some("Copy response"));
+        // A reply still being written has nothing to copy yet.
+        assert!(window.try_find("copy-message-a2").is_none());
+        window.click("copy-message-u1", cx);
+    });
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+        Some(asked),
+        "the message as sent"
+    );
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.click("copy-message-a1", cx);
+    });
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+        Some("Done: **all** good."),
+        "the reply's markdown"
+    );
+}
+
 /// A page `html_render` showed is a card: it asks once for a picture of the page (drawn with
 /// headless Chrome by the backend), shows it as an image when it comes, and opens the live page
 /// in the browser from its button.

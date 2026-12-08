@@ -3,7 +3,9 @@
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName as AssetIcon;
+use gpui_kit::base::SelectableText;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::clipboard::Clipboard;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{Icon, IconName, Sizable as _, spinner::Spinner};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -941,13 +943,37 @@ impl Workspace {
                             .when_some(attachments, |d, a| d.child(a))
                             .when(!text.is_empty(), |d| {
                                 d.child(
+                                    // The copy button sits under the bubble's right edge.
                                     div()
                                         .max_w(relative(0.8))
-                                        .px_4()
-                                        .py_2p5()
-                                        .rounded_xl()
-                                        .bg(tokens.message_surface)
-                                        .child(message_text(text, tokens, find.as_deref())),
+                                        .flex()
+                                        .flex_col()
+                                        .items_end()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "user-text-{}",
+                                                    item.id.as_str()
+                                                )))
+                                                .test_support()
+                                                .px_4()
+                                                .py_2p5()
+                                                .rounded_xl()
+                                                .bg(tokens.message_surface)
+                                                .child(message_text(
+                                                    &item.id,
+                                                    text,
+                                                    tokens,
+                                                    find.as_deref(),
+                                                )),
+                                        )
+                                        .child(copy_row(
+                                            &item.id,
+                                            text,
+                                            "Copy message",
+                                            "user-message",
+                                        )),
                                 )
                             }),
                     )
@@ -992,6 +1018,7 @@ impl Workspace {
                 div()
                     .id(SharedString::from(format!("message-{}", item.id.as_str())))
                     .test_support()
+                    .group("assistant-message")
                     .flex()
                     .flex_col()
                     .gap_1()
@@ -1016,6 +1043,15 @@ impl Workspace {
                     )
                     .when(*streaming, |d| {
                         d.child(Spinner::new().xsmall().color(tokens.muted_foreground))
+                    })
+                    // Nothing to copy until the reply is whole.
+                    .when(!*streaming, |d| {
+                        d.child(copy_row(
+                            &item.id,
+                            markdown,
+                            "Copy response",
+                            "assistant-message",
+                        ))
                     })
                     .into_any_element()
             }
@@ -1484,7 +1520,24 @@ pub(super) fn status_pill(status: ThreadStatus, tokens: &Tokens) -> impl IntoEle
 
 /// A user message's text, with its file mentions shown as marked file names and, when the
 /// message is the one a search opened, the words searched for lit up.
-fn message_text(text: &str, tokens: &Tokens, find: Option<&str>) -> AnyElement {
+/// A copy button for a whole message, shown while the pointer is over the message (as T3 does).
+/// It is only see-through otherwise, so it stays in the accessibility tree and can be pressed.
+fn copy_row(id: &ItemId, text: &str, label: &'static str, group: &'static str) -> Div {
+    div()
+        .flex()
+        .opacity(0.)
+        .group_hover(group, |s| s.opacity(1.))
+        .child(
+            Clipboard::new(SharedString::from(format!("copy-message-{}", id.as_str())))
+                .value(text.to_owned())
+                .tooltip("Copy")
+                .accessibility_label(label),
+        )
+}
+
+/// A user message's text: selectable like a reply's, mentions marked and search hits lit.
+fn message_text(id: &ItemId, text: &str, tokens: &Tokens, find: Option<&str>) -> AnyElement {
+    let element_id = SharedString::from(format!("user-selectable-{}", id.as_str()));
     let (shown, marks) = crate::model::composer_menu::mentions_as_names(text);
     let found: Vec<std::ops::Range<usize>> = find
         .map(|query| {
@@ -1494,9 +1547,6 @@ fn message_text(text: &str, tokens: &Tokens, find: Option<&str>) -> AnyElement {
                 .collect()
         })
         .unwrap_or_default();
-    if marks.is_empty() && found.is_empty() {
-        return text.to_owned().into_any_element();
-    }
     let mention = HighlightStyle {
         background_color: Some(tokens.muted),
         font_weight: Some(FontWeight::MEDIUM),
@@ -1519,8 +1569,8 @@ fn message_text(text: &str, tokens: &Tokens, find: Option<&str>) -> AnyElement {
         .collect();
     all.extend(found.into_iter().map(|range| (range, hit)));
     all.sort_by_key(|(range, _)| range.start);
-    StyledText::new(shown)
-        .with_highlights(all)
+    SelectableText::new(element_id, shown)
+        .highlights(all)
         .into_any_element()
 }
 
