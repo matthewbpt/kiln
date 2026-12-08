@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{GitError, Result};
 use crate::git::{Git, line};
-pub use crate::worktrunk::Worktrunk;
+pub use crate::worktrunk::{Worktrunk, WorktrunkRun, WorktrunkShell};
 
 /// What makes and removes worktrees.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

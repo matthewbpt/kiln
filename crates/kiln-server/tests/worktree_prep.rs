@@ -213,3 +213,81 @@ async fn generated_branches_take_the_prefix_from_the_settings() {
     let finished = projection_when(&mut rpc, &thread, done).await;
     assert_eq!(finished["thread"]["branch"], "team/fix-the-login-bug");
 }
+
+/// WT2: with `worktreeManager: "worktrunk"`, a thread's worktree is made by `wt` run in the
+/// thread's `worktrunk` terminal, so worktrunk's hooks see what the user's shell sets up (here a
+/// variable only `.zshrc` exports, as a registry token often is), not the server's bare
+/// environment. Skipped without `wt` or zsh.
+#[tokio::test]
+async fn worktrunk_runs_in_the_threads_terminal_so_hooks_get_the_shells_environment() {
+    let installed = std::process::Command::new("wt")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !installed || !std::path::Path::new("/bin/zsh").exists() {
+        eprintln!("skipping: needs `wt` and /bin/zsh");
+        return;
+    }
+    let shell_home = tempfile::tempdir().unwrap();
+    let rc = shell_home.path().join("zdotdir");
+    std::fs::create_dir_all(&rc).unwrap();
+    std::fs::write(rc.join(".zshrc"), "export KILN_RC_TOKEN=from-zshrc\n").unwrap();
+    // worktrunk's user config: worktrees under the temp folder, and a user hook (user hooks need
+    // no approval) that fails without the variable.
+    let config = shell_home.path().join("xdg/worktrunk");
+    std::fs::create_dir_all(&config).unwrap();
+    let wts = std::fs::canonicalize(shell_home.path())
+        .unwrap()
+        .join("wts");
+    std::fs::write(
+        config.join("config.toml"),
+        format!(
+            "worktree-path = \"{}/{{{{ branch | sanitize }}}}\"\n\
+             pre-start = \"test -n \\\"$KILN_RC_TOKEN\\\" && printf %s $KILN_RC_TOKEN > token.txt\"\n",
+            wts.display()
+        ),
+    )
+    .unwrap();
+    let terminal_env: Vec<(String, String)> = std::env::vars()
+        .filter(|(key, _)| key != "KILN_RC_TOKEN")
+        .chain([
+            ("SHELL".into(), "/bin/zsh".into()),
+            ("ZDOTDIR".into(), rc.display().to_string()),
+            (
+                "XDG_CONFIG_HOME".into(),
+                shell_home.path().join("xdg").display().to_string(),
+            ),
+        ])
+        .collect();
+
+    let fake = FakeProvider::new();
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join("settings.json"),
+        r#"{"worktreeManager": "worktrunk"}"#,
+    )
+    .unwrap();
+    let harness = Harness::start_fake_in_with(home, &fake, |options| {
+        options.terminal_env = Some(terminal_env);
+    })
+    .await;
+    let repo = init_repo();
+    let mut rpc = harness.rpc().await;
+    project(&mut rpc, repo.path(), json!([])).await;
+    fake.script(|ctx| reply(ctx, "ok"));
+    let launched = rpc
+        .ok("orchestration.launchThread", launch("Fix the login bug"))
+        .await;
+    let thread = launched["threadId"].as_str().unwrap().to_owned();
+    let finished = projection_when(&mut rpc, &thread, done).await;
+
+    let worktree = finished["thread"]["worktreePath"].as_str().unwrap();
+    assert!(
+        worktree.starts_with(&wts.display().to_string()),
+        "{worktree}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(std::path::Path::new(worktree).join("token.txt")).unwrap(),
+        "from-zshrc"
+    );
+}

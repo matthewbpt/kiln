@@ -5,5 +5,5 @@ mod manager;
 pub mod pty;
 mod rpc;
 
-pub use manager::{ManagerOptions, TerminalManager};
+pub use manager::{ManagerOptions, Subscription, TerminalManager};
 pub(crate) use rpc::register;

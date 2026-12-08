@@ -89,6 +89,8 @@ pub(crate) struct Inner {
     pub home: PathBuf,
     pub descriptor: ExecutionEnvironmentDescriptor,
     pub providers: ProviderRegistry,
+    /// The server's terminals: worktrunk runs in a thread's (see [`Orchestrator::worktree_manager_for`]).
+    pub terminals: crate::terminal::TerminalManager,
     pub sessions: Sessions,
     pub mcp_tokens: McpTokens,
     /// Answers to `request_secret` cards, until the asking call takes them.
@@ -120,9 +122,32 @@ pub(crate) struct OrchestratorParts {
     pub home: PathBuf,
     pub descriptor: ExecutionEnvironmentDescriptor,
     pub providers: ProviderRegistry,
+    pub terminals: crate::terminal::TerminalManager,
 }
 
 impl Orchestrator {
+    /// What makes and removes a worktree for `thread_id`: the `worktreeManager` setting, and with
+    /// worktrunk, `wt` run in the thread's `worktrunk` terminal, so hooks get the user's shell
+    /// environment.
+    pub(crate) fn worktree_manager_for(
+        &self,
+        thread_id: &str,
+    ) -> kiln_git::worktree::WorktreeManager {
+        use kiln_git::worktree::WorktreeManager;
+        match crate::server_settings::worktree_manager(&self.inner.home) {
+            WorktreeManager::Worktrunk(mut wt) => {
+                wt.shell = Some(Arc::new(
+                    crate::worktrunk_terminal::ThreadTerminalShell::new(
+                        self.inner.terminals.clone(),
+                        thread_id,
+                    ),
+                ));
+                WorktreeManager::Worktrunk(wt)
+            }
+            git => git,
+        }
+    }
+
     pub(crate) fn new(parts: OrchestratorParts) -> Self {
         let (bus, _) = broadcast::channel(4096);
         Orchestrator {
@@ -134,6 +159,7 @@ impl Orchestrator {
                 worktrees_dir: parts.worktrees_dir,
                 descriptor: parts.descriptor,
                 providers: parts.providers,
+                terminals: parts.terminals,
                 sessions: Sessions::default(),
                 mcp_tokens: McpTokens::new(),
                 secrets: crate::secrets::SecretRequests::new(&parts.home),

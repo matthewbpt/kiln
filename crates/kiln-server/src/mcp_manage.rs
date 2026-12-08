@@ -410,7 +410,9 @@ impl OrchestratorApi {
             })?,
         };
         let start_from_origin = input.start_from_origin.unwrap_or(true);
-        let manager = crate::server_settings::worktree_manager(&self.orchestrator.inner.home);
+        let manager = self
+            .orchestrator
+            .worktree_manager_for(own.thread_id.as_str());
         let created = kiln_git::worktree::create_worktree(kiln_git::worktree::CreateWorktree {
             repo: &root,
             base_ref: &base_ref,

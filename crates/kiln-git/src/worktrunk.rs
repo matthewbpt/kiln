@@ -3,10 +3,16 @@
 //!
 //! Hooks worktrunk has not been told to trust fail the command with worktrunk's own message
 //! (`wt config approvals add`); we never pass `--yes`.
+//!
+//! Hooks often need what the user's interactive shell sets up (`nvm`, a registry token), which a
+//! server started from a GUI does not have; a [`WorktrunkShell`] runs `wt` somewhere that has it.
 
 use std::ffi::OsString;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Stdio;
+use std::sync::Arc;
 
 use serde::Deserialize;
 use tokio::process::Command;
@@ -15,12 +21,14 @@ use crate::error::{GitError, Result};
 use crate::git::{Git, INHERITED_REPO_ENV};
 
 /// How to run worktrunk.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct Worktrunk {
     /// The `wt` binary.
     pub program: PathBuf,
     /// A user config to use instead of worktrunk's own (`wt --config`); `None` in normal use.
     pub user_config: Option<PathBuf>,
+    /// Where `wt` runs; `None` runs it as a child of this process, with its environment.
+    pub shell: Option<Arc<dyn WorktrunkShell>>,
 }
 
 impl Default for Worktrunk {
@@ -28,8 +36,53 @@ impl Default for Worktrunk {
         Self {
             program: PathBuf::from("wt"),
             user_config: None,
+            shell: None,
         }
     }
+}
+
+impl std::fmt::Debug for Worktrunk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Worktrunk")
+            .field("program", &self.program)
+            .field("user_config", &self.user_config)
+            .field("shell", &self.shell.is_some())
+            .finish()
+    }
+}
+
+impl PartialEq for Worktrunk {
+    fn eq(&self, other: &Self) -> bool {
+        self.program == other.program
+            && self.user_config == other.user_config
+            && match (&self.shell, &other.shell) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
+    }
+}
+
+impl Eq for Worktrunk {}
+
+/// Runs a `wt` command line (`argv[0]` is the program) in `cwd` somewhere other than this
+/// process: the server's runs it in the thread's terminal, so the user's shell sets up its
+/// environment. `stdout` must be what `wt` printed there alone; `stderr` is what explains a
+/// failure.
+pub trait WorktrunkShell: Send + Sync {
+    fn run<'a>(
+        &'a self,
+        cwd: &'a Path,
+        argv: &'a [OsString],
+    ) -> Pin<Box<dyn Future<Output = std::io::Result<WorktrunkRun>> + Send + 'a>>;
+}
+
+/// How a `wt` command went.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorktrunkRun {
+    pub stdout: String,
+    pub stderr: String,
+    pub code: Option<i32>,
 }
 
 /// `wt switch --format json`.
@@ -40,22 +93,24 @@ struct Switched {
     created_branch: bool,
 }
 
-struct Ran {
-    stdout: String,
-    stderr: String,
-    code: Option<i32>,
-}
-
 impl Worktrunk {
-    async fn run(&self, repo: &Path, args: &[&str]) -> Result<Ran> {
-        let mut argv: Vec<OsString> = Vec::new();
+    async fn run(&self, repo: &Path, args: &[&str]) -> Result<WorktrunkRun> {
+        let mut argv: Vec<OsString> = vec![self.program.clone().into()];
         if let Some(config) = &self.user_config {
             argv.extend(["--config".into(), config.into()]);
         }
         argv.extend(["-C".into(), repo.into()]);
         argv.extend(args.iter().map(OsString::from));
+        if let Some(shell) = &self.shell {
+            return shell.run(repo, &argv).await.map_err(|e| {
+                GitError::Invalid(format!(
+                    "could not run worktrunk ({}): {e}",
+                    self.program.display()
+                ))
+            });
+        }
         let mut cmd = Command::new(&self.program);
-        cmd.args(&argv)
+        cmd.args(&argv[1..])
             .current_dir(repo)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -73,14 +128,14 @@ impl Worktrunk {
                 self.program.display()
             ))
         })?;
-        Ok(Ran {
+        Ok(WorktrunkRun {
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
             code: out.status.code(),
         })
     }
 
-    fn error(repo: &Path, args: &[&str], ran: Ran) -> GitError {
+    fn error(repo: &Path, args: &[&str], ran: WorktrunkRun) -> GitError {
         GitError::Worktrunk {
             args: args.join(" "),
             cwd: repo.to_path_buf(),

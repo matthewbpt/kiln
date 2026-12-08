@@ -188,7 +188,7 @@ impl Orchestrator {
             )
         } else {
             match self
-                .prepare_workspace(Path::new(&project.workspace_root), &strategy)
+                .prepare_workspace(Path::new(&project.workspace_root), &strategy, &thread_id)
                 .await
             {
                 Ok(bound) => bound,
@@ -229,7 +229,7 @@ impl Orchestrator {
                         Path::new(&project.workspace_root),
                         Path::new(path),
                         true,
-                        &crate::server_settings::worktree_manager(&self.inner.home),
+                        &self.worktree_manager_for(thread_id.as_str()),
                     )
                     .await;
                 }
@@ -303,6 +303,7 @@ impl Orchestrator {
         &self,
         root: &Path,
         strategy: &WorkspaceStrategy,
+        thread_id: &ThreadId,
     ) -> Result<(Option<String>, Option<String>), String> {
         match strategy {
             WorkspaceStrategy::Root { branch } => Ok((branch.clone(), None)),
@@ -331,7 +332,7 @@ impl Orchestrator {
                         ),
                         worktrees_dir: &self.inner.worktrees_dir,
                         start_from_origin: start_from_origin.unwrap_or(false),
-                        manager: &crate::server_settings::worktree_manager(&self.inner.home),
+                        manager: &self.worktree_manager_for(thread_id.as_str()),
                     })
                     .await
                     .map_err(|e| format!("Could not create a worktree: {e}"))?;
