@@ -61,6 +61,10 @@ icon_assets!(
         ShieldCheck,
         FlaskConical,
         Archive,
+        // The sidebar rows: a thread's branch, and the snooze and wake controls.
+        GitBranch,
+        Clock,
+        AlarmClockOff,
     ]
 );
 

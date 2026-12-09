@@ -215,6 +215,40 @@ pub(super) fn project_group_menu(
     })
 }
 
+/// The snooze presets for a thread, then *Custom…*: the thread menu's *Snooze* submenu and the
+/// row's snooze button.
+pub(super) fn snooze_menu(
+    workspace: Entity<Workspace>,
+    id: ThreadId,
+    can_snooze: bool,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    move |mut menu, _, _| {
+        let presets = snooze::resolve_presets(&snooze::DEFAULT_PRESETS, &chrono::Local::now());
+        for preset in &presets {
+            let (workspace, id, until) = (workspace.clone(), id.clone(), preset.until);
+            menu = menu.item(
+                PopupMenuItem::new(if preset.when.is_empty() {
+                    preset.label.clone()
+                } else {
+                    format!("{}  ·  {}", preset.label, preset.when)
+                })
+                .disabled(!can_snooze)
+                .on_click(move |_, _, cx| {
+                    workspace.update(cx, |this, cx| this.snooze_thread(&id, until, cx));
+                }),
+            );
+        }
+        let (workspace, id) = (workspace.clone(), id.clone());
+        menu.separator().item(
+            PopupMenuItem::new("Custom…")
+                .disabled(!can_snooze)
+                .on_click(move |_, window, cx| {
+                    workspace.update(cx, |this, cx| this.open_custom_snooze(&id, window, cx));
+                }),
+        )
+    }
+}
+
 /// The items of a thread's menu, after T3's `buildThreadActionMenuItems`.
 pub(super) fn thread_menu(workspace: Entity<Workspace>, info: Rc<ThreadMenu>) -> MenuBuilder {
     Box::new(move |menu, window, cx| {
@@ -256,37 +290,12 @@ pub(super) fn thread_menu(workspace: Entity<Workspace>, info: Rc<ThreadMenu>) ->
                     this.wake_thread(&info.id, cx)
                 }))
             } else {
-                let (workspace, info) = (workspace.clone(), info.clone());
-                let presets =
-                    snooze::resolve_presets(&snooze::DEFAULT_PRESETS, &chrono::Local::now());
-                let can_snooze = info.can_snooze;
-                menu.submenu("Snooze", window, cx, move |mut menu, _, _| {
-                    for preset in &presets {
-                        let (workspace, id, until) =
-                            (workspace.clone(), info.id.clone(), preset.until);
-                        menu = menu.item(
-                            PopupMenuItem::new(if preset.when.is_empty() {
-                                preset.label.clone()
-                            } else {
-                                format!("{}  ·  {}", preset.label, preset.when)
-                            })
-                            .disabled(!can_snooze)
-                            .on_click(move |_, _, cx| {
-                                workspace.update(cx, |this, cx| this.snooze_thread(&id, until, cx));
-                            }),
-                        );
-                    }
-                    let (workspace, id) = (workspace.clone(), info.id.clone());
-                    menu.separator().item(
-                        PopupMenuItem::new("Custom…")
-                            .disabled(!can_snooze)
-                            .on_click(move |_, window, cx| {
-                                workspace.update(cx, |this, cx| {
-                                    this.open_custom_snooze(&id, window, cx)
-                                });
-                            }),
-                    )
-                })
+                menu.submenu(
+                    "Snooze",
+                    window,
+                    cx,
+                    snooze_menu(workspace.clone(), info.id.clone(), info.can_snooze),
+                )
             };
             menu = menu
                 .separator()

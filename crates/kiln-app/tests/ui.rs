@@ -1978,7 +1978,7 @@ fn project_and_thread_rows_offer_an_actions_button_and_archiving_a_project_hides
         });
         window.render_frame(cx);
         assert!(window.try_find("project-menu-p-t3code").is_some());
-        assert!(window.try_find("thread-menu-t-relay").is_some());
+        assert!(window.try_find("thread-menu-button-t-relay").is_some());
         assert!(window.try_find("project-p-t3code").is_some());
     });
     step_in(cx, window, &|window, cx| {
@@ -6780,4 +6780,120 @@ fn the_conversation_scrollbar_pages_and_sets_its_position(cx: &mut TestAppContex
     render(cx);
     assert_eq!(fraction(cx), 1.);
     assert!(cx.read(|cx| workspace.read(cx).transcript_following_tail()));
+}
+
+/// A row names its branch beside the project and carries its provider's mark. While the pointer
+/// is over it, its age gives way to Snooze and Settle (T3's row): Settle sends `thread.settle`
+/// without opening the thread, and both say what they act on to a screen reader. (Their
+/// accessible Click is GPUI's `on_click`; the headless test platform builds no AccessKit tree.)
+#[gpui_kit::test]
+fn thread_rows_show_branch_and_provider_and_settle_from_the_row(cx: &mut TestAppContext) {
+    let (window, workspace, commands) = open(cx);
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("thread-branch-t-review").label(),
+            Some("Branch kiln/migration-plan")
+        );
+        assert!(
+            window.try_find("thread-branch-t-relay").is_none(),
+            "no branch, no branch line"
+        );
+        assert_eq!(
+            window.find("thread-provider-t-review").label(),
+            Some("Claude")
+        );
+        assert_eq!(
+            window.find("thread-provider-t-relay").label(),
+            Some("Codex")
+        );
+
+        let settle = window.find("thread-settle-t-review");
+        assert_eq!(
+            settle.label(),
+            Some("Settle thread Review the migration plan")
+        );
+        assert_eq!(settle.role(), Some(gpui::Role::Button));
+        assert_eq!(
+            window.find("thread-snooze-t-review").label(),
+            Some("Snooze thread Review the migration plan")
+        );
+
+        window.hover("thread-t-review", cx);
+        window.render_frame(cx);
+        window.click("thread-settle-t-review", cx);
+    });
+    assert_eq!(
+        commands.borrow().clone(),
+        vec![Command::SetThreadSettled {
+            thread_id: ThreadId::new("t-review"),
+            settled: true
+        }]
+    );
+    assert_eq!(
+        cx.read(|cx| workspace.read(cx).state().selected().cloned()),
+        Some(ThreadId::new("t-sidebar")),
+        "settling from the row does not open the thread"
+    );
+}
+
+/// Snooze opens its presets without opening the thread; a running thread offers no Settle; the
+/// Settled shelf offers Un-settle; and ⌘⇧S settles the open thread from the keyboard.
+#[gpui_kit::test]
+fn row_snooze_unsettle_and_the_settle_key(cx: &mut TestAppContext) {
+    let (window, workspace, commands) = open(cx);
+    step_in(cx, window, &|window, cx| {
+        workspace.update(cx, |ws, cx| ws.open_shelves(cx));
+        window.render_frame(cx);
+        assert!(
+            window.try_find("thread-settle-t-flaky").is_none(),
+            "running"
+        );
+        assert!(window.try_find("thread-snooze-t-flaky").is_some());
+        let unsettle = window.find("thread-unsettle-t-rename");
+        assert_eq!(
+            unsettle.label(),
+            Some("Un-settle thread Rename the store crate")
+        );
+        assert!(window.try_find("thread-settle-t-rename").is_none());
+
+        window.hover("thread-t-relay", cx);
+        window.render_frame(cx);
+        window.click("thread-snooze-t-relay", cx);
+        window.render_frame(cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("popup-menu").is_some(),
+            "the snooze presets are open"
+        );
+        window.press("escape", cx);
+        window.render_frame(cx);
+        window.hover("thread-t-rename", cx);
+        window.render_frame(cx);
+        window.click("thread-unsettle-t-rename", cx);
+    });
+    assert_eq!(
+        cx.read(|cx| workspace.read(cx).state().selected().cloned()),
+        Some(ThreadId::new("t-sidebar")),
+        "neither control opens its thread"
+    );
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.click("thread-t-relay", cx);
+        window.render_frame(cx);
+        window.press("secondary-shift-s", cx);
+    });
+    assert_eq!(
+        commands.borrow().clone(),
+        vec![
+            Command::SetThreadSettled {
+                thread_id: ThreadId::new("t-rename"),
+                settled: false
+            },
+            Command::SetThreadSettled {
+                thread_id: ThreadId::new("t-relay"),
+                settled: true
+            },
+        ]
+    );
 }

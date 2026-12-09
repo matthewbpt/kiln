@@ -16,6 +16,8 @@ pub enum PaletteAction {
     ArchiveThread,
     UnarchiveThread,
     RenameThread,
+    /// Settle the open thread, or bring it back from Settled (T3's `thread.settle`).
+    ToggleSettled,
     ToggleArchived,
     SwitchTheme,
     OpenSettings,
