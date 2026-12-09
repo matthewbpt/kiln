@@ -92,6 +92,7 @@ actions!(
         FindInFile,
         SelectNextThread,
         SelectPreviousThread,
+        ToggleSettled,
         CloseOverlay,
         ComposerMenuNext,
         ComposerMenuPrevious,
@@ -915,6 +916,18 @@ impl Workspace {
         self.composer.focus_handle(cx).focus(window, cx);
     }
 
+    /// ⌘⇧S: settles the open thread, or brings it back from Settled.
+    pub(super) fn toggle_settled(
+        &mut self,
+        _: &ToggleSettled,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let command = self.state.toggle_selected_settled();
+        self.execute(command);
+        cx.notify();
+    }
+
     fn select_next(&mut self, _: &SelectNextThread, window: &mut Window, cx: &mut Context<Self>) {
         self.state.select_next();
         self.selection_changed(window, cx);
@@ -1085,6 +1098,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::new_thread_without_project))
             .on_action(cx.listener(Self::switch_workspace_shortcut))
             .on_action(cx.listener(Self::select_next))
+            .on_action(cx.listener(Self::toggle_settled))
             .on_action(cx.listener(Self::select_previous))
             .on_action(cx.listener(Self::toggle_palette))
             .on_action(cx.listener(Self::open_file_palette))

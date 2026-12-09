@@ -102,7 +102,7 @@ pub use scheduled::{
     EnvironmentTasks, LastRun, ScheduleKind, ScheduledTask, ScheduledTasks, TaskAction, TaskDraft,
     TaskSchedule, TaskWorkspace, ThreadMode, WorkspaceKind,
 };
-pub use sidebar::{GroupKey, SidebarGroup, SidebarList, SidebarRow, SidebarShelf};
+pub use sidebar::{GroupKey, RowTriage, SidebarGroup, SidebarList, SidebarRow, SidebarShelf};
 pub use tasks::{
     RemoteTask, Task, TaskCounts, TaskDetail, TaskStatus, detail_preview, display_title,
     elapsed_label, follow_up_label,
@@ -2384,6 +2384,21 @@ impl AppState {
                 A::UnarchiveThread,
                 &format!("Unarchive thread: {}", thread.title),
                 "",
+            ));
+        }
+        if let Some(thread) = self
+            .selected_thread()
+            .filter(|t| t.activity.settled || self.can_settle(&t.id))
+        {
+            let verb = if thread.activity.settled {
+                "Un-settle"
+            } else {
+                "Settle"
+            };
+            items.push(PaletteItem::action(
+                A::ToggleSettled,
+                &format!("{verb} thread: {}", thread.title),
+                &shortcut("⇧S"),
             ));
         }
         if let Some(thread) = self.selected_thread() {

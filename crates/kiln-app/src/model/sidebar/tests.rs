@@ -1060,3 +1060,119 @@ fn archived_children_are_not_counted_as_hidden_archives() {
     let s = world(vec![thread("parent", "app-mac"), child]);
     assert_eq!(s.sidebar_list().archived_hidden, 0);
 }
+
+// ---- the row's own controls --------------------------------------------------------------
+
+/// The controls a row shows in place of its age while the pointer is over it, after T3's row:
+/// snooze and settle in the list, un-settle on the Settled shelf, wake on the Snoozed one.
+#[test]
+fn a_row_offers_the_controls_its_section_allows() {
+    let mut approval = finished("approval", "docs", 1, 2);
+    approval.has_pending_approval = true;
+    approval.activity.pending_request = Some(PendingRequest {
+        is_question: false,
+        created_at: t(3),
+    });
+    let mut archived = finished("archived", "docs", 1, 2);
+    archived.archived = true;
+    let mut raised_hand = snoozed("raised-hand", "docs", 5, t(100));
+    raised_hand.activity.pending_request = Some(PendingRequest {
+        is_question: true,
+        created_at: t(6),
+    });
+    let mut s = world(vec![
+        finished("calm", "docs", 1, 2),
+        working("running", "docs", 9),
+        approval,
+        settled("settled", "docs", 4),
+        snoozed("snoozed", "docs", 5, t(100)),
+        raised_hand,
+        archived,
+    ]);
+    s.toggle_show_archived();
+    s.toggle_settled_expanded();
+    s.toggle_snoozed_expanded();
+    s.toggle_working_expanded();
+    let now = t(10);
+    s.tick(now);
+    let list = s.sidebar_list_at(now);
+    let all: Vec<&SidebarRow<'_>> = list
+        .groups
+        .iter()
+        .flat_map(|g| &g.rows)
+        .chain(&list.working.rows)
+        .chain(&list.settled.rows)
+        .chain(&list.snoozed.rows)
+        .collect();
+    let triage = |id: &str| {
+        all.iter()
+            .find(|r| r.thread.id.0 == id)
+            .unwrap_or_else(|| panic!("{id} listed"))
+            .triage
+    };
+    assert_eq!(
+        triage("calm"),
+        RowTriage::Open {
+            settle: true,
+            snooze: true
+        }
+    );
+    assert_eq!(
+        triage("running"),
+        RowTriage::Open {
+            settle: false,
+            snooze: true
+        },
+        "a running thread cannot be settled yet, but can be put off"
+    );
+    assert_eq!(
+        triage("approval"),
+        RowTriage::Open {
+            settle: false,
+            snooze: false
+        },
+        "the agent waits on the user"
+    );
+    assert_eq!(triage("settled"), RowTriage::Settled);
+    assert_eq!(triage("snoozed"), RowTriage::Snoozed);
+    assert_eq!(triage("archived"), RowTriage::Archived);
+    assert_eq!(
+        triage("raised-hand"),
+        RowTriage::Snoozed,
+        "back in the list because it needs the user, but still snoozed: wake, as its menu says"
+    );
+}
+
+/// T3's `thread.settle` key (⌘⇧S) settles the open thread, or brings a settled one back.
+#[test]
+fn the_settle_key_toggles_the_open_thread() {
+    let mut s = world(vec![
+        finished("calm", "docs", 1, 2),
+        settled("gone", "docs", 4),
+        working("running", "docs", 3),
+    ]);
+    assert_eq!(s.toggle_selected_settled(), None, "nothing open");
+    s.select(&ThreadId::new("running"));
+    assert!(!s.can_settle(&ThreadId::new("running")));
+    assert_eq!(
+        s.toggle_selected_settled(),
+        None,
+        "a running thread is not offered, as in the row and the menu"
+    );
+    s.select(&ThreadId::new("calm"));
+    assert_eq!(
+        s.toggle_selected_settled(),
+        Some(Command::SetThreadSettled {
+            thread_id: ThreadId::new("calm"),
+            settled: true
+        })
+    );
+    s.select(&ThreadId::new("gone"));
+    assert_eq!(
+        s.toggle_selected_settled(),
+        Some(Command::SetThreadSettled {
+            thread_id: ThreadId::new("gone"),
+            settled: false
+        })
+    );
+}

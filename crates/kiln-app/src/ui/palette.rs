@@ -13,7 +13,8 @@ use gpui_kit::*;
 use super::backdrop::backdrop;
 use super::workspaces::SwitchWorkspace;
 use super::{
-    NewThread, PaletteNext, PalettePrevious, ToggleDiff, ToggleFiles, ToggleTerminal, Workspace,
+    NewThread, PaletteNext, PalettePrevious, ToggleDiff, ToggleFiles, ToggleSettled,
+    ToggleTerminal, Workspace,
 };
 use crate::model::palette::{
     PaletteAction, PaletteGroup, PaletteItem, PaletteTarget, Ranked, search,
@@ -546,6 +547,7 @@ impl Workspace {
                     }
                 }
                 PaletteAction::RenameThread => self.rename_selected_thread(window, cx),
+                PaletteAction::ToggleSettled => self.toggle_settled(&ToggleSettled, window, cx),
                 PaletteAction::ToggleArchived => {
                     self.state.toggle_show_archived();
                     cx.notify();

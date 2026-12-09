@@ -13,7 +13,7 @@ use crate::assets::{ANTIGRAVITY, CLAUDE, FILLED_STAR, OPENAI};
 use crate::model::catalog::with_option;
 use crate::model::catalog::{Catalog, OptionDescriptor, ProviderInstance};
 use crate::model::model_picker::{Row, visible};
-use crate::model::{Command, EnvironmentId, ModelSelection, OptionValue, ProjectId};
+use crate::model::{Command, EnvironmentId, ModelSelection, OptionValue, ProjectId, ProviderKind};
 use crate::theme::{ActiveTokens as _, Tokens};
 
 /// What a model picker chooses for: the composer's next send, or a default new threads start
@@ -785,22 +785,39 @@ fn provider_icon(
     side: Pixels,
     foreground: Hsla,
 ) -> AnyElement {
-    match provider.map(|provider| provider.driver.as_str()) {
-        Some("codex") => svg()
+    let kind = provider.and_then(|provider| match provider.driver.as_str() {
+        "codex" => Some(ProviderKind::Codex),
+        "claudeAgent" => Some(ProviderKind::ClaudeAgent),
+        "antigravity" => Some(ProviderKind::Antigravity),
+        _ => None,
+    });
+    provider_mark(kind, side, foreground)
+}
+
+/// A provider's logo (a bot for a driver without one): the picker's and the sidebar rows'.
+pub(super) fn provider_mark(
+    kind: Option<ProviderKind>,
+    side: Pixels,
+    foreground: Hsla,
+) -> AnyElement {
+    match kind {
+        Some(ProviderKind::Codex) => svg()
             .path(OPENAI)
             .size(side)
             .flex_none()
             .text_color(foreground)
             .into_any_element(),
-        Some("claudeAgent") => svg()
+        Some(ProviderKind::ClaudeAgent) => svg()
             .path(CLAUDE)
             .size(side)
             .flex_none()
             .text_color(rgb(0xd97757))
             .into_any_element(),
         // GPUI's SVG element is tinted as a mask. The image element retains the logo's colors.
-        Some("antigravity") => img(ANTIGRAVITY).size(side).flex_none().into_any_element(),
-        _ => Icon::new(Glyph::Bot)
+        Some(ProviderKind::Antigravity) => {
+            img(ANTIGRAVITY).size(side).flex_none().into_any_element()
+        }
+        None => Icon::new(Glyph::Bot)
             .size(side)
             .flex_none()
             .into_any_element(),

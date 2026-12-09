@@ -4,7 +4,7 @@
 //!   cargo run -p kiln-app --example screenshot -- out.png [--pair LINK] [--select TITLE]
 //!       [--dialog] [--wait SECS] [--settle SECS] [--dark] [--no-embedded-server] [--demo]
 //!       [--terminal SCRIPT] [--palette [QUERY]] [--settings] [--settings-section SLUG] [--scheduled [form]] [--diff]
-//!       [--list-mode merged|byMachine|byProject] [--open-shelves]
+//!       [--list-mode merged|byMachine|byProject] [--open-shelves] [--hover-thread ID]
 //!       [--revert N] [--turn-diff N]
 //!       [--files] [--open PATH]... [--expand DIR]... [--source] [--tab N] [--size WxH]
 //!       [--git commit|confirm:ACTION|run:ACTION]...
@@ -26,6 +26,7 @@
 //! `--scroll FRACTION` scrolls the transcript that far down (0 top, 1 end) before the shot, as
 //! dragging its scrollbar would.
 //! `--select-thread ID` opens a thread by id (tasks are not in the sidebar list).
+//! `--hover-thread ID` puts the pointer over that thread's sidebar row (its hover controls).
 //! Env: KILN_HOME (use a temp dir!). `KILN_DEMO_DOG1=1` adds DOG1's "Ship DOG1" thread to `--demo`
 //! (`--select-thread t-dogfood`: notices, a thread link, an inline image, a secret card).
 //! Linux: GPUI cannot render offscreen there, so the example falls back to capturing the live X11
@@ -110,6 +111,7 @@ fn main() {
     let (mut import, mut import_steps) = (None::<String>, 0usize);
     let mut search_open = false;
     let (mut list_mode, mut open_shelves) = (None::<String>, false);
+    let mut hover_thread = None::<String>;
     let mut size_arg = None::<(f32, f32)>;
     let (mut files, mut open_files, mut expand) =
         (false, Vec::<String>::new(), Vec::<String>::new());
@@ -154,6 +156,7 @@ fn main() {
             "--terminal" => terminal = args.next(),
             "--list-mode" => list_mode = args.next(),
             "--open-shelves" => open_shelves = true,
+            "--hover-thread" => hover_thread = args.next(),
             "--files" => files = true,
             "--open" => open_files.extend(args.next()),
             "--open-link" => open_links.extend(args.next()),
@@ -377,6 +380,24 @@ fn main() {
                 // Images decode off the main thread after the first draw that asks for them: draw
                 // once to start them, give them a moment, then draw the frame to save.
                 let _ = window.update(cx, |_, window, cx| window.draw(cx).clear(cx));
+                if let Some(id) = &hover_thread {
+                    // The row's bounds come from the frame just drawn (gpui-kit's test registry).
+                    use gpui_kit::test::TestWindowExt as _;
+                    let _ = window.update(cx, |_, window, cx| {
+                        let Some(row) = window.try_find(SharedString::from(format!("thread-{id}")))
+                        else {
+                            eprintln!("--hover-thread: no row for {id} in the sidebar");
+                            return;
+                        };
+                        let event = MouseMoveEvent {
+                            position: row.bounds().center(),
+                            pressed_button: None,
+                            modifiers: Modifiers::default(),
+                        };
+                        window.dispatch_event(PlatformInput::MouseMove(event), cx);
+                        window.draw(cx).clear(cx);
+                    });
+                }
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let image = window.update(cx, |_, window, cx| {
                     // The window may not be ticking frames while unfocused: draw explicitly.

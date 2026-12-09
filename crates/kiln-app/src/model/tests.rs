@@ -1019,6 +1019,47 @@ fn the_palette_lists_actions_then_threads_newest_first_then_projects() {
     assert!(titles.contains(&"Archive thread: a1".to_owned()));
 }
 
+/// The palette settles the open thread, or brings a settled one back, with ⌘⇧S as its hint.
+#[test]
+fn the_palette_settles_and_unsettles_the_open_thread() {
+    let mut s = state();
+    s.select(&ThreadId::new("a1"));
+    let settle = s
+        .palette_items(&plain_shortcut)
+        .into_iter()
+        .find(|i| i.title == "Settle thread: a1")
+        .expect("offered");
+    assert_eq!(
+        settle.target,
+        palette::PaletteTarget::Action(palette::PaletteAction::ToggleSettled)
+    );
+    assert_eq!(settle.subtitle, plain_shortcut("⇧S"));
+
+    let mut gone = thread("a1", "a", 1);
+    gone.activity.settled = true;
+    s.apply(Update::ThreadUpserted(gone));
+    let titles: Vec<_> = s
+        .palette_items(&plain_shortcut)
+        .into_iter()
+        .map(|i| i.title)
+        .collect();
+    assert!(
+        titles.contains(&"Un-settle thread: a1".to_owned()),
+        "{titles:?}"
+    );
+    assert!(!titles.contains(&"Settle thread: a1".to_owned()));
+
+    let mut running = thread("a1", "a", 1);
+    running.session = Some(SessionStatus::Running);
+    s.apply(Update::ThreadUpserted(running));
+    assert!(
+        !s.palette_items(&plain_shortcut)
+            .iter()
+            .any(|i| i.title.contains("ettle thread")),
+        "not while it runs"
+    );
+}
+
 #[test]
 fn archived_threads_sort_last_in_the_palette_and_say_so() {
     let mut s = state();

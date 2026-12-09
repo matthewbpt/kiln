@@ -20,7 +20,7 @@ use super::{
     NewThreadWithoutProject, NextFileTab, OpenFilePalette, OpenSettings, PaletteNext,
     PalettePrevious, PreviousFileTab, Quit, SelectNextThread, SelectPreviousThread,
     SettingsSectionFirst, SettingsSectionLast, SettingsSectionNext, SettingsSectionPrevious,
-    ToggleCommandPalette, ToggleDiff, ToggleFiles, ToggleTerminal,
+    ToggleCommandPalette, ToggleDiff, ToggleFiles, ToggleSettled, ToggleTerminal,
 };
 
 /// The key context of the terminal pane (see `terminal_pane.rs`).
@@ -157,6 +157,13 @@ fn table() -> Vec<Spec> {
         spec("secondary-alt-down", SelectNextThread, None).named("Select Next Thread"),
         spec("secondary-alt-up", SelectPreviousThread, None).named("Select Previous Thread"),
         spec("escape", CloseOverlay, Some("Workspace && !Terminal")).named("Close Overlay"),
+        // T3's `thread.settle`: the open thread, not while the terminal has the keys.
+        spec(
+            "secondary-shift-s",
+            ToggleSettled,
+            Some("Workspace && !Terminal"),
+        )
+        .named("Settle Thread"),
         // Tab and ⇧Tab are shell keys (completion, back-tab). The window root binds them to
         // focus navigation (`gpui_base`'s `Root`, `tab` → `Tab`), and a matching binding is
         // dispatched before the pane's `on_key_down` ever sees the key, so unbind them under the

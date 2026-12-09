@@ -50,6 +50,22 @@ pub struct SidebarRow<'a> {
     pub done: bool,
     /// "project · machine", or the one of them the surrounding group does not already say.
     pub subtitle: String,
+    /// The controls the row shows in place of its age while the pointer is over it.
+    pub triage: RowTriage,
+}
+
+/// What a row offers to do with its thread while the pointer is over it (T3's row controls).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowTriage {
+    /// In the list, pinned or working: settle (when [`AppState::can_settle`]) and snooze (when
+    /// [`ThreadShell::can_snooze`]).
+    Open { settle: bool, snooze: bool },
+    /// On the Settled shelf: un-settle.
+    Settled,
+    /// Snoozed (on its shelf, or back early because it needs the user): wake now.
+    Snoozed,
+    /// Archived: nothing.
+    Archived,
 }
 
 pub struct SidebarGroup<'a> {
@@ -399,6 +415,24 @@ impl AppState {
                 continue;
             }
             let status = self.thread_status(&thread.id).unwrap_or(ThreadStatus::Idle);
+            let triage = if thread.archived {
+                RowTriage::Archived
+            } else if thread
+                .activity
+                .snoozed_until
+                .is_some_and(|until| until > now)
+            {
+                // Also a thread back in the list because it needs the user: it is still
+                // snoozed, and its menu offers to wake it too.
+                RowTriage::Snoozed
+            } else if thread.activity.settled {
+                RowTriage::Settled
+            } else {
+                RowTriage::Open {
+                    settle: self.can_settle(&thread.id),
+                    snooze: thread.can_snooze(now),
+                }
+            };
             let row = |subtitle: String| SidebarRow {
                 thread,
                 project,
@@ -406,6 +440,7 @@ impl AppState {
                 status,
                 done: status == ThreadStatus::Idle && thread.has_unseen_completion(),
                 subtitle,
+                triage,
             };
             // Shelf rows name both; `main` rows get their subtitle below, by mode.
             let both = || format!("{} · {}", project.name, env.label);
@@ -638,6 +673,26 @@ impl AppState {
             thread_id: id.clone(),
             settled,
         })
+    }
+
+    /// Whether *Settle* is offered (the row, the menu, the key and the palette): not for an
+    /// archived thread, nor while a run goes or the agent waits on the user (the server refuses).
+    pub fn can_settle(&self, id: &ThreadId) -> bool {
+        self.threads.get(id).is_some_and(|t| !t.archived)
+            && !matches!(
+                self.thread_status(id),
+                Some(ThreadStatus::Running | ThreadStatus::Waiting)
+            )
+    }
+
+    /// T3's `thread.settle` key: settles the open thread, or brings it back when it is settled.
+    pub fn toggle_selected_settled(&self) -> Option<Command> {
+        let id = self.selected.as_ref()?;
+        let settled = self.threads.get(id)?.activity.settled;
+        if !settled && !self.can_settle(id) {
+            return None;
+        }
+        self.set_thread_settled(id, !settled)
     }
 }
 

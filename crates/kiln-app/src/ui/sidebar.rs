@@ -5,6 +5,7 @@
 use std::rc::Rc;
 
 use chrono::{DateTime, Utc};
+use gpui_kit::assets::IconName as Glyph;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _};
@@ -12,12 +13,12 @@ use gpui_kit::component::{Icon, IconName, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::manage::{ProjectMenu, project_group_menu, thread_menu};
+use super::manage::{ProjectMenu, ThreadMenu, project_group_menu, thread_menu};
 use super::window_frame::claim_press;
 use super::{NewThread, NewThreadInCurrentProject, Workspace};
 use crate::model::{
-    ConnectionState, EnvironmentId, EnvironmentKind, GroupKey, SidebarGroup, SidebarListMode,
-    SidebarRow, SidebarShelf, ThreadId, snooze,
+    ConnectionState, EnvironmentId, EnvironmentKind, GroupKey, RowTriage, SidebarGroup,
+    SidebarListMode, SidebarRow, SidebarShelf, ThreadId, snooze,
 };
 use crate::theme::{ActiveTokens as _, Tokens};
 
@@ -806,8 +807,11 @@ impl Workspace {
             })
     }
 
-    /// One thread: status dot, title and "project · machine" under it, then the *Done* tag and
-    /// the age (which gives way to the actions button while the row is hovered).
+    /// One thread, after T3's row card in two lines: the status dot; the title, the *Done* tag
+    /// and the age; under them "project · machine", the branch, the pull request and issue
+    /// badges and the provider's mark. While the pointer is over the row the age gives way to its
+    /// controls ([`row_controls`]), which cover only the end of the first line's text, never a
+    /// badge someone might click.
     fn thread_row(
         &self,
         row: &SidebarRow<'_>,
@@ -835,6 +839,162 @@ impl Workspace {
         let issue_status = self.state.thread_issue_status(thread);
         let dot = tokens.status_color(row.status);
         let entity = cx.entity();
+        let branch = thread
+            .branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|b| !b.is_empty());
+        let age = div()
+            .id(SharedString::from(format!(
+                "thread-age-{}",
+                thread.id.as_str()
+            )))
+            .test_support()
+            .flex()
+            .items_center()
+            .gap_1()
+            .text_xs()
+            .text_color(tokens.sidebar_muted_foreground)
+            .group_hover("thread-row", |s| s.invisible())
+            .when(pinned && asleep.is_none(), |d| {
+                d.child(Icon::new(IconName::Star).xsmall())
+            })
+            // A snoozed thread says when it comes back.
+            .when(asleep.is_some(), |d| {
+                d.child(Icon::new(IconName::Moon).xsmall())
+            })
+            .child(match asleep {
+                Some(until) => snooze::wake_label(until, now),
+                None => relative_time(thread.updated_at, now),
+            });
+        let controls = row_controls(
+            row,
+            menu.clone(),
+            if is_selected {
+                tokens.sidebar_row_selected
+            } else {
+                tokens.sidebar_row_hover
+            },
+            cx,
+        );
+        let title = match renaming {
+            Some(input) => div()
+                .id(SharedString::from(format!(
+                    "thread-rename-{}",
+                    thread.id.as_str()
+                )))
+                .test_support()
+                .flex_1()
+                .min_w_0()
+                .key_context("InlineRename")
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(Input::new(&input).small())
+                .into_any_element(),
+            None => div()
+                .id(SharedString::from(format!(
+                    "thread-title-{}",
+                    thread.id.as_str()
+                )))
+                .test_support()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .child(thread.title.clone())
+                .into_any_element(),
+        };
+        let first_line = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .min_w_0()
+            .child(title)
+            .when(row.done, |d| {
+                d.child(
+                    div()
+                        .id(SharedString::from(format!("done-{}", thread.id.as_str())))
+                        .test_support()
+                        .flex_none()
+                        .px_1p5()
+                        .rounded_full()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .bg(tokens.success.opacity(0.15))
+                        .text_color(tokens.success_foreground)
+                        .child("Done"),
+                )
+            })
+            .child(div().relative().flex_none().child(age).child(controls));
+        // The project and the branch share what the line has: each gives up room in proportion
+        // to its length, and ends in an ellipsis.
+        let provider = thread.model.provider;
+        let second_line = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .min_w_0()
+            .text_xs()
+            .text_color(tokens.sidebar_muted_foreground)
+            .when(!row.subtitle.is_empty(), |d| {
+                d.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "thread-subtitle-{}",
+                            thread.id.as_str()
+                        )))
+                        .test_support()
+                        .min_w_0()
+                        .truncate()
+                        .child(row.subtitle.clone()),
+                )
+            })
+            .when_some(branch, |d, branch| {
+                d.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "thread-branch-{}",
+                            thread.id.as_str()
+                        )))
+                        .test_support()
+                        .aria_label(format!("Branch {branch}"))
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .min_w_0()
+                        .when(!row.subtitle.is_empty(), |d| d.ml_1())
+                        .child(Icon::new(Glyph::GitBranch).xsmall().flex_none())
+                        .child(div().min_w_0().truncate().child(branch.to_owned())),
+                )
+            })
+            .child(div().flex_1())
+            .children(super::pull_requests::row_badge(
+                SharedString::from(format!("pull-request-{}", thread.id.as_str())),
+                &thread.pull_requests,
+                tokens,
+            ))
+            .children(super::issues::row_badge(
+                SharedString::from(format!("issue-{}", thread.id.as_str())),
+                &thread.issues,
+                crate::model::issues::badge_label(&thread.issues, issue_status),
+                &issue_rows,
+                issue_status,
+                tokens,
+            ))
+            .child(
+                div()
+                    .id(SharedString::from(format!(
+                        "thread-provider-{}",
+                        thread.id.as_str()
+                    )))
+                    .test_support()
+                    .role(Role::Image)
+                    .aria_label(provider.label())
+                    .flex_none()
+                    .child(super::model_picker::provider_mark(
+                        Some(provider),
+                        px(12.),
+                        tokens.sidebar_muted_foreground,
+                    )),
+            );
         let element = div()
             .id(SharedString::from(format!("thread-{}", thread.id.as_str())))
             .test_support()
@@ -881,126 +1041,8 @@ impl Workspace {
                     .flex_col()
                     .flex_1()
                     .min_w_0()
-                    .child(match renaming {
-                        Some(input) => div()
-                            .id(SharedString::from(format!(
-                                "thread-rename-{}",
-                                thread.id.as_str()
-                            )))
-                            .test_support()
-                            .key_context("InlineRename")
-                            .on_click(|_, _, cx| cx.stop_propagation())
-                            .child(Input::new(&input).small())
-                            .into_any_element(),
-                        None => div()
-                            .id(SharedString::from(format!(
-                                "thread-title-{}",
-                                thread.id.as_str()
-                            )))
-                            .test_support()
-                            .truncate()
-                            .child(thread.title.clone())
-                            .into_any_element(),
-                    })
-                    .when(!row.subtitle.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .id(SharedString::from(format!(
-                                    "thread-subtitle-{}",
-                                    thread.id.as_str()
-                                )))
-                                .test_support()
-                                .truncate()
-                                .text_xs()
-                                .text_color(tokens.sidebar_muted_foreground)
-                                .child(row.subtitle.clone()),
-                        )
-                    }),
-            )
-            .when(row.done, |d| {
-                d.child(
-                    div()
-                        .id(SharedString::from(format!("done-{}", thread.id.as_str())))
-                        .test_support()
-                        .flex_none()
-                        .px_1p5()
-                        .rounded_full()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .bg(tokens.success.opacity(0.15))
-                        .text_color(tokens.success_foreground)
-                        .child("Done"),
-                )
-            })
-            .children(super::pull_requests::row_badge(
-                SharedString::from(format!("pull-request-{}", thread.id.as_str())),
-                &thread.pull_requests,
-                tokens,
-            ))
-            .children(super::issues::row_badge(
-                SharedString::from(format!("issue-{}", thread.id.as_str())),
-                &thread.issues,
-                crate::model::issues::badge_label(&thread.issues, issue_status),
-                &issue_rows,
-                issue_status,
-                tokens,
-            ))
-            .child(
-                div()
-                    .relative()
-                    .flex_none()
-                    .child(
-                        div()
-                            .id(SharedString::from(format!(
-                                "thread-age-{}",
-                                thread.id.as_str()
-                            )))
-                            .test_support()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .text_xs()
-                            .text_color(tokens.sidebar_muted_foreground)
-                            .group_hover("thread-row", |s| s.invisible())
-                            .when(pinned && asleep.is_none(), |d| {
-                                d.child(Icon::new(IconName::Star).xsmall())
-                            })
-                            // A snoozed thread says when it comes back.
-                            .when(asleep.is_some(), |d| {
-                                d.child(Icon::new(IconName::Moon).xsmall())
-                            })
-                            .child(match asleep {
-                                Some(until) => snooze::wake_label(until, now),
-                                None => relative_time(thread.updated_at, now),
-                            }),
-                    )
-                    .when_some(menu.clone(), |d, info| {
-                        d.child(
-                            div()
-                                .id(SharedString::from(format!(
-                                    "thread-menu-{}",
-                                    info.id.as_str()
-                                )))
-                                .test_support()
-                                .absolute()
-                                .top(px(-6.))
-                                .right(px(-4.))
-                                .invisible()
-                                .group_hover("thread-row", |s| s.visible())
-                                .on_click(|_, _, cx| cx.stop_propagation())
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "thread-menu-button-{}",
-                                        info.id.as_str()
-                                    )))
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::Ellipsis)
-                                    .tooltip("Thread actions")
-                                    .dropdown_menu(thread_menu(entity.clone(), info)),
-                                ),
-                        )
-                    }),
+                    .child(first_line)
+                    .child(second_line),
             );
         match menu {
             Some(info) => element
@@ -1009,6 +1051,115 @@ impl Workspace {
             None => element.into_any_element(),
         }
     }
+}
+
+/// What a row offers while the pointer is over it, in place of its age (T3's row controls):
+/// snooze and *Settle* in the list, *Un-settle* on the Settled shelf, *Wake* on the Snoozed one,
+/// then the thread's actions menu. They go through the same commands as the thread menu, and
+/// pressing one does not open the thread.
+///
+/// They are only see-through while the pointer is elsewhere, never hidden: a screen reader still
+/// finds each by name and can press it (`on_click` is the accessible Click). Keyboard users have
+/// ⌘⇧S, the palette and the thread menu.
+fn row_controls(
+    row: &SidebarRow<'_>,
+    menu: Option<Rc<ThreadMenu>>,
+    backing: Hsla,
+    cx: &mut Context<Workspace>,
+) -> impl IntoElement {
+    let thread = row.thread;
+    let key = thread.id.as_str();
+    let title = thread.title.as_str();
+    let entity = cx.entity();
+    let mut controls = div()
+        .id(SharedString::from(format!("thread-controls-{key}")))
+        .absolute()
+        // Taller than the line, so nothing under it (the *Done* tag) shows at its edges.
+        .top(px(-6.))
+        .right(px(-4.))
+        .flex()
+        .items_center()
+        .gap_0p5()
+        .py(px(3.))
+        .pl_1()
+        .rounded_md()
+        .bg(backing)
+        .opacity(0.)
+        .group_hover("thread-row", |s| s.opacity(1.))
+        // The row opens its thread on click; its controls do not.
+        .on_click(|_, _, cx| cx.stop_propagation());
+    let button = |name: &str| {
+        Button::new(SharedString::from(format!("thread-{name}-{key}")))
+            .ghost()
+            .xsmall()
+    };
+    match row.triage {
+        RowTriage::Open { settle, snooze } => {
+            if snooze {
+                controls = controls.child(
+                    button("snooze")
+                        .icon(Icon::new(Glyph::Clock))
+                        .accessibility_label(format!("Snooze thread {title}"))
+                        .tooltip("Snooze thread")
+                        .dropdown_menu(super::manage::snooze_menu(
+                            entity.clone(),
+                            thread.id.clone(),
+                            true,
+                        )),
+                );
+            }
+            if settle {
+                let id = thread.id.clone();
+                controls = controls.child(
+                    button("settle")
+                        .icon(IconName::Check)
+                        .label("Settle")
+                        .accessibility_label(format!("Settle thread {title}"))
+                        .tooltip("Settle thread (⌘⇧S)")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.set_thread_settled(&id, true, cx);
+                        })),
+                );
+            }
+        }
+        RowTriage::Settled => {
+            let id = thread.id.clone();
+            controls = controls.child(
+                button("unsettle")
+                    .icon(Icon::new(Glyph::Undo2))
+                    .accessibility_label(format!("Un-settle thread {title}"))
+                    .tooltip("Un-settle thread")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.set_thread_settled(&id, false, cx);
+                    })),
+            );
+        }
+        RowTriage::Snoozed => {
+            let id = thread.id.clone();
+            controls = controls.child(
+                button("wake")
+                    .icon(Icon::new(Glyph::AlarmClockOff))
+                    .accessibility_label(format!("Wake thread {title}"))
+                    .tooltip("Wake thread now")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.wake_thread(&id, cx);
+                    })),
+            );
+        }
+        RowTriage::Archived => {}
+    }
+    controls.when_some(menu, |d, info| {
+        d.child(
+            button("menu-button")
+                .icon(IconName::Ellipsis)
+                .accessibility_label(format!("Thread actions for {title}"))
+                .tooltip("Thread actions")
+                .dropdown_menu(thread_menu(entity, info)),
+        )
+    })
 }
 
 /// Compact relative timestamp like T3's sidebar ("now", "5m", "3h", "2d").
