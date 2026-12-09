@@ -5737,14 +5737,19 @@ fn messages_are_selectable_and_copy_their_whole_text(cx: &mut TestAppContext) {
     cx.run_until_parked();
     step_in(cx, window, &|window, cx| {
         window.render_frame(cx);
-        // A word of your message selects like any reply's.
-        window.double_click("user-text-u1", cx);
+        // A word of your message selects like any reply's: its first, just past the padding (the
+        // bubble's middle may be a space now that it fits its text).
+        let middle = window.find("user-text-u1").bounds().size.height / 2.;
+        window.click_with_options(
+            "user-text-u1",
+            gpui_kit::test::ClickOptions::new()
+                .with_count(2)
+                .with_offset(gpui::point(px(24.), middle)),
+            cx,
+        );
         window.render_frame(cx);
         let selected = gpui_kit::base::TextSelection::selected_text(window, cx);
-        assert!(
-            !selected.is_empty() && asked.contains(selected.trim()),
-            "{selected:?}"
-        );
+        assert_eq!(selected.trim(), "Please", "{selected:?}");
         // Your message's copy button sits under its right edge; a reply's under its left.
         let bubble = window.find("user-text-u1").bounds();
         let copy_user = window.find("copy-message-u1").bounds();
@@ -5781,6 +5786,61 @@ fn messages_are_selectable_and_copy_their_whole_text(cx: &mut TestAppContext) {
         Some("Done: **all** good."),
         "the reply's markdown"
     );
+}
+
+/// Your message's bubble is as wide as its text: a word stays on one line, and only text wider
+/// than the bubble's limit (four fifths of the transcript column) wraps.
+#[gpui_kit::test]
+fn user_bubbles_fit_short_text_on_one_line_and_wrap_long_text(cx: &mut TestAppContext) {
+    use kiln_app::model::{ItemId, ItemKind, TranscriptItem};
+    let (window, _workspace, _, _, pushed) = open_with_hooks(cx);
+    let tx = pushed.borrow().clone().unwrap();
+    let user = |id: &str, text: &str| {
+        Arc::new(TranscriptItem {
+            turn: Default::default(),
+            id: ItemId::new(id),
+            created_at: Utc::now(),
+            kind: ItemKind::UserMessage {
+                text: text.into(),
+                attachments: vec![],
+            },
+        })
+    };
+    let long = "word ".repeat(80);
+    tx.try_send(Update::TranscriptLoaded {
+        thread_id: ThreadId::new("t-sidebar"),
+        items: vec![
+            user("u1", "hi"),
+            user("u2", "/context"),
+            user("u3", long.trim()),
+        ],
+    })
+    .unwrap();
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        let hi = window.find("user-text-u1").bounds();
+        let context = window.find("user-text-u2").bounds();
+        let long = window.find("user-text-u3").bounds();
+        // One line each: as tall as one another, and "/context" wider than "hi".
+        assert_eq!(hi.size.height, context.size.height, "{hi:?} {context:?}");
+        assert!(context.size.width > hi.size.width, "{hi:?} {context:?}");
+        // The long one wraps onto several lines at its limit, still right-aligned with the others.
+        assert!(long.size.height > hi.size.height * 2., "{long:?} {hi:?}");
+        assert!(
+            long.size.width > context.size.width * 3.,
+            "{long:?} {context:?}"
+        );
+        assert_eq!(long.right(), hi.right(), "{long:?} {hi:?}");
+        // Four fifths of the column (the transcript's width, capped at its 736 px maximum).
+        let transcript = window.find("transcript").bounds();
+        let column = f32::from(transcript.size.width).min(736.);
+        let ratio = f32::from(long.size.width) / column;
+        assert!(
+            (0.7..=0.81).contains(&ratio),
+            "{ratio} {long:?} {transcript:?}"
+        );
+    });
 }
 
 /// A page `html_render` showed is a card: it asks once for a picture of the page (drawn with

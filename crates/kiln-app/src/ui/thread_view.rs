@@ -934,7 +934,11 @@ impl Workspace {
                         )
                     })
                     .child(
+                        // At most 80% of the row (T3's `max-w-[80%]`). The limit sits here, on
+                        // the row's child, because a percentage on the bubble would be of this
+                        // column, which shrinks to the bubble: "hi" then wrapped letter by letter.
                         div()
+                            .max_w(relative(0.8))
                             .flex()
                             .flex_col()
                             .items_end()
@@ -945,7 +949,6 @@ impl Workspace {
                                 d.child(
                                     // The copy button sits under the bubble's right edge.
                                     div()
-                                        .max_w(relative(0.8))
                                         .flex()
                                         .flex_col()
                                         .items_end()

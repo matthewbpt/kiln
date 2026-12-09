@@ -8,7 +8,7 @@
 //!       [--revert N] [--turn-diff N]
 //!       [--files] [--open PATH]... [--expand DIR]... [--source] [--tab N] [--size WxH]
 //!       [--git commit|confirm:ACTION|run:ACTION]...
-//!       [--attach] [--send-attached] [--compose TEXT] [--queue] [--usage strip]
+//!       [--attach] [--send-attached] [--compose TEXT] [--send TEXT]... [--queue] [--usage strip]
 //!       [--import PATH [--import-steps N]]
 //! `--import PATH` opens the import wizard on a T3 data folder; `--import-steps N` presses
 //! Continue N times (2 s apart) before the capture.
@@ -16,6 +16,7 @@
 //! `html_render` card needs headless Chrome to draw its page).
 //! `--attach` puts a generated image and a text file in the composer; `--send-attached` also
 //! sends them (with `--demo`, so the transcript shows them as sent).
+//! `--send TEXT` sends TEXT from the composer (repeat it for several messages; with `--demo`).
 //! `--compose TEXT` types TEXT in the composer (`@ma` and `/` open the suggestion popup); `--queue`
 //! shows the thread working with two messages queued behind it.
 //! `--diff` / `--files` / `--tasks` open the right panel on Changes / Files / Tasks;
@@ -115,6 +116,7 @@ fn main() {
     let (mut revert, mut turn_diff) = (None::<usize>, None::<u64>);
     let (mut attach, mut send_attached) = (false, false);
     let (mut compose, mut queue) = (None::<String>, false);
+    let mut sends: Vec<String> = Vec::new();
     let mut usage: Vec<String> = Vec::new();
     let (mut open_links, mut expand_tools) = (Vec::<String>::new(), false);
     while let Some(arg) = args.next() {
@@ -157,6 +159,7 @@ fn main() {
             "--source" => source = true,
             "--attach" => attach = true,
             "--compose" => compose = args.next(),
+            "--send" => sends.extend(args.next()),
             "--queue" => queue = true,
             "--usage" => usage.extend(args.next()),
             "--send-attached" => {
@@ -281,6 +284,10 @@ fn main() {
                                 if send_attached {
                                     ws.send_for_screenshot(window, cx);
                                 }
+                            }
+                            for text in &sends {
+                                ws.compose_for_screenshot(text, window, cx);
+                                ws.send_for_screenshot(window, cx);
                             }
                             if queue {
                                 ws.queue_for_screenshot(cx);
