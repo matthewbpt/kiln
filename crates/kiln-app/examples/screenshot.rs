@@ -23,6 +23,8 @@
 //! `--open-task ID` clicks a task of the selected thread (a detail pane, or a read through a link).
 //! `--open-link HREF` clicks a transcript link (`crates/x.rs:42`); `--expand-tools` opens the
 //! folded turns, tool groups and tool calls' output.
+//! `--scroll FRACTION` scrolls the transcript that far down (0 top, 1 end) before the shot, as
+//! dragging its scrollbar would.
 //! `--select-thread ID` opens a thread by id (tasks are not in the sidebar list).
 //! Env: KILN_HOME (use a temp dir!). `KILN_DEMO_DOG1=1` adds DOG1's "Ship DOG1" thread to `--demo`
 //! (`--select-thread t-dogfood`: notices, a thread link, an inline image, a secret card).
@@ -119,6 +121,7 @@ fn main() {
     let mut sends: Vec<String> = Vec::new();
     let mut usage: Vec<String> = Vec::new();
     let (mut open_links, mut expand_tools) = (Vec::<String>::new(), false);
+    let mut scroll = None::<f32>;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--pair" => options.pair = args.next(),
@@ -155,6 +158,7 @@ fn main() {
             "--open" => open_files.extend(args.next()),
             "--open-link" => open_links.extend(args.next()),
             "--expand-tools" => expand_tools = true,
+            "--scroll" => scroll = args.next().and_then(|s| s.parse().ok()),
             "--expand" => expand.extend(args.next()),
             "--source" => source = true,
             "--attach" => attach = true,
@@ -353,6 +357,14 @@ fn main() {
                 cx.background_executor()
                     .timer(Duration::from_secs(settle))
                     .await;
+                if let Some(fraction) = scroll {
+                    // Draw first so the list knows its viewport, then scroll and let it settle.
+                    let _ = window.update(cx, |_, window, cx| window.draw(cx).clear(cx));
+                    let _ = window.update(cx, |_, _, cx| {
+                        view.update(cx, |ws, cx| ws.scroll_transcript_to_fraction(fraction, cx))
+                    });
+                    cx.background_executor().timer(Duration::from_secs(1)).await;
+                }
                 if search_open {
                     // Open the first message hit, as a click would, and let the list settle on it.
                     let _ = window.update(cx, |_, window, cx| {

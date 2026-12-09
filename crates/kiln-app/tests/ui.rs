@@ -6662,3 +6662,122 @@ fn the_default_model_setting_uses_the_model_picker(cx: &mut TestAppContext) {
         assert!(window.try_find("model-picker-content").is_none());
     });
 }
+
+/// The conversation has a scrollbar: it shows where the viewport is, sits on the transcript's
+/// right edge above the composer, and says what it is to a screen reader.
+#[gpui_kit::test]
+fn a_long_conversation_shows_a_scrollbar_with_its_position(cx: &mut TestAppContext) {
+    let (window, workspace, _, _, pushed) = open_with_hooks(cx);
+    long_conversation_scrolled_mid_way(cx, window, &pushed);
+    let fraction = cx
+        .read(|cx| workspace.read(cx).transcript_scroll_fraction())
+        .expect("a long conversation scrolls");
+    assert!(fraction > 0. && fraction < 1., "{fraction}");
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        let bar = window.find("transcript-scrollbar");
+        assert_eq!(bar.role(), Some(gpui::Role::ScrollBar));
+        assert_eq!(bar.label(), Some("Conversation scroll position"));
+        let transcript = window.find("transcript").bounds();
+        let composer = window.find("composer-card").bounds();
+        let bounds = bar.bounds();
+        assert_eq!(
+            bounds.right(),
+            transcript.right(),
+            "{bounds:?} {transcript:?}"
+        );
+        assert_eq!(bounds.top(), transcript.top());
+        assert_eq!(bounds.bottom(), transcript.bottom());
+        assert!(bounds.bottom() <= composer.top(), "{bounds:?} {composer:?}");
+        assert!(bounds.size.width < px(20.), "{bounds:?}");
+    });
+}
+
+/// Clicking the scrollbar's track jumps there, and dragging its thumb scrolls; taking it back to
+/// the end sticks to the bottom again, so new output keeps showing.
+#[gpui_kit::test]
+fn the_conversation_scrollbar_scrolls_by_click_and_drag(cx: &mut TestAppContext) {
+    let (window, workspace, _, _, pushed) = open_with_hooks(cx);
+    long_conversation_scrolled_mid_way(cx, window, &pushed);
+    let bar = cx
+        .update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.find("transcript-scrollbar").bounds()
+        })
+        .unwrap();
+    let x = bar.size.width / 2.;
+
+    // A click at the top of the track goes to the top.
+    step_in(cx, window, &|window, cx| {
+        window.click_at("transcript-scrollbar", Point { x, y: px(2.) }, cx);
+        window.render_frame(cx);
+    });
+    assert_eq!(
+        cx.read(|cx| workspace.read(cx).transcript_scroll_top()),
+        (0, px(0.))
+    );
+    assert!(!cx.read(|cx| workspace.read(cx).transcript_following_tail()));
+
+    // Drag the thumb (now at the top) to the bottom of the track.
+    step_in(cx, window, &|window, cx| {
+        let from = Point {
+            x: bar.left() + x,
+            y: bar.top() + px(10.),
+        };
+        let to = Point {
+            x: bar.left() + x,
+            y: bar.bottom() + px(40.),
+        };
+        window.drag(from, to, cx);
+        window.render_frame(cx);
+    });
+    assert_eq!(
+        cx.read(|cx| workspace.read(cx).transcript_scroll_fraction()),
+        Some(1.)
+    );
+    assert!(
+        cx.read(|cx| workspace.read(cx).transcript_following_tail()),
+        "back at the end, the list follows new output again"
+    );
+}
+
+/// What a screen reader's scrollbar actions do: page up and down, and set the position.
+#[gpui_kit::test]
+fn the_conversation_scrollbar_pages_and_sets_its_position(cx: &mut TestAppContext) {
+    let (window, workspace, _, _, pushed) = open_with_hooks(cx);
+    long_conversation_scrolled_mid_way(cx, window, &pushed);
+    let fraction = |cx: &mut TestAppContext| {
+        cx.read(|cx| workspace.read(cx).transcript_scroll_fraction())
+            .unwrap()
+    };
+    let render =
+        |cx: &mut TestAppContext| step_in(cx, window, &|window, cx| window.render_frame(cx));
+
+    cx.update(|cx| {
+        workspace.update(cx, |w, cx| w.scroll_transcript_to_fraction(0., cx));
+    });
+    render(cx);
+    assert_eq!(fraction(cx), 0.);
+
+    cx.update(|cx| workspace.update(cx, |w, cx| w.page_transcript(true, cx)));
+    render(cx);
+    let paged = fraction(cx);
+    assert!(paged > 0., "{paged}");
+    cx.update(|cx| workspace.update(cx, |w, cx| w.page_transcript(false, cx)));
+    render(cx);
+    assert_eq!(fraction(cx), 0.);
+
+    cx.update(|cx| {
+        workspace.update(cx, |w, cx| w.scroll_transcript_to_fraction(0.5, cx));
+    });
+    render(cx);
+    let half = fraction(cx);
+    assert!((half - 0.5).abs() < 0.02, "{half}");
+
+    cx.update(|cx| {
+        workspace.update(cx, |w, cx| w.scroll_transcript_to_fraction(1., cx));
+    });
+    render(cx);
+    assert_eq!(fraction(cx), 1.);
+    assert!(cx.read(|cx| workspace.read(cx).transcript_following_tail()));
+}

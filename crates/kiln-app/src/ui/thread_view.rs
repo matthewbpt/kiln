@@ -6,6 +6,7 @@ use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::base::SelectableText;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::clipboard::Clipboard;
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{Icon, IconName, Sizable as _, spinner::Spinner};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -235,6 +236,7 @@ impl Workspace {
                     .flex_1()
                     .min_h_0()
                     .child(list)
+                    .children(self.render_transcript_scrollbar(cx))
                     .children(self.state.find_target().map(|target| {
                         let query = target.query.clone();
                         div()
@@ -290,6 +292,65 @@ impl Workspace {
             )
             .child(self.render_composer(window, cx))
             .children(self.render_terminal_dock(cx))
+    }
+
+    /// The transcript's vertical scrollbar, on its right edge, while it is taller than its
+    /// viewport. Dragging the thumb or clicking the track scrolls the list (gpui-component's
+    /// `Scrollbar` over the list's state, so reaching the end sticks to new output again);
+    /// screen readers see a scrollbar they can page and set.
+    fn render_transcript_scrollbar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let fraction = self.transcript_scroll_fraction()?;
+        let page = |down: bool, this: WeakEntity<Self>| {
+            move |_: Option<&accesskit::ActionData>, _: &mut Window, cx: &mut App| {
+                this.update(cx, |this, cx| this.page_transcript(down, cx))
+                    .ok();
+            }
+        };
+        let this = cx.entity().downgrade();
+        let set_value = {
+            let this = this.clone();
+            move |data: Option<&accesskit::ActionData>, _: &mut Window, cx: &mut App| {
+                let percent = match data {
+                    Some(accesskit::ActionData::NumericValue(value)) => *value,
+                    Some(accesskit::ActionData::Value(value)) => {
+                        let Ok(value) = value.trim().trim_end_matches('%').parse() else {
+                            return;
+                        };
+                        value
+                    }
+                    _ => return,
+                };
+                this.update(cx, |this, cx| {
+                    this.scroll_transcript_to_fraction((percent / 100.) as f32, cx)
+                })
+                .ok();
+            }
+        };
+        Some(
+            div()
+                .id("transcript-scrollbar")
+                .test_support()
+                .absolute()
+                .top_0()
+                .right_0()
+                .bottom_0()
+                .w(Scrollbar::width())
+                .role(Role::ScrollBar)
+                .aria_label("Conversation scroll position")
+                .aria_orientation(Orientation::Vertical)
+                .aria_min_numeric_value(0.)
+                .aria_max_numeric_value(100.)
+                .aria_numeric_value_step(1.)
+                .aria_numeric_value((f64::from(fraction) * 100.).round())
+                .on_a11y_action(AccessibleAction::Increment, page(true, this.clone()))
+                .on_a11y_action(AccessibleAction::ScrollDown, page(true, this.clone()))
+                .on_a11y_action(AccessibleAction::Decrement, page(false, this.clone()))
+                .on_a11y_action(AccessibleAction::ScrollUp, page(false, this))
+                .on_a11y_action(AccessibleAction::SetValue, set_value)
+                // Shown whenever the conversation overflows, whatever the system's auto-hide
+                // setting, so where you are in a long thread is always in view.
+                .child(Scrollbar::vertical(&self.transcript).mode(ScrollbarMode::Always)),
+        )
     }
 
     fn render_empty_header(&self, tokens: &Tokens, cx: &mut Context<Self>) -> Div {
