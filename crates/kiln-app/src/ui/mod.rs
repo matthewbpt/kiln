@@ -110,6 +110,10 @@ actions!(
 const CLOCK_MAX: std::time::Duration = std::time::Duration::from_secs(30);
 const CLOCK_MIN: std::time::Duration = std::time::Duration::from_millis(200);
 
+/// How tall a transcript row counts before it is first drawn: a rough average, so the
+/// scrollbar's thumb is about the right size and every row is reachable from the first frame.
+/// Each row's real height replaces it once drawn.
+const ROW_HEIGHT_HINT: f32 = 96.;
 const MIN_SIDEBAR_WIDTH: f32 = 200.;
 const MAX_SIDEBAR_WIDTH: f32 = 480.;
 
@@ -471,6 +475,46 @@ impl Workspace {
         (top.item_ix, top.offset_in_item)
     }
 
+    /// How far down the transcript is scrolled, from 0 (top) to 1 (end), or `None` while it all
+    /// fits in the viewport.
+    pub fn transcript_scroll_fraction(&self) -> Option<f32> {
+        let max = self.transcript.max_offset_for_scrollbar().y;
+        if max <= px(0.) {
+            return None;
+        }
+        let offset = -self.transcript.scroll_px_offset_for_scrollbar().y;
+        Some((offset / max).clamp(0., 1.))
+    }
+
+    /// Whether the transcript sticks to its end as new output arrives.
+    pub fn transcript_following_tail(&self) -> bool {
+        self.transcript.is_following_tail()
+    }
+
+    /// Scrolls the transcript to `fraction` of the way down (0 top, 1 end), as dragging its
+    /// scrollbar's thumb there would: reaching the end sticks to it again.
+    pub fn scroll_transcript_to_fraction(&mut self, fraction: f32, cx: &mut Context<Self>) {
+        let max = self.transcript.max_offset_for_scrollbar().y;
+        let offset = max * fraction.clamp(0., 1.);
+        self.transcript
+            .set_offset_from_scrollbar(point(px(0.), -offset));
+        cx.notify();
+    }
+
+    /// Scrolls the transcript a page down (or up), keeping a little of the last page in view.
+    pub fn page_transcript(&mut self, down: bool, cx: &mut Context<Self>) {
+        let max = self.transcript.max_offset_for_scrollbar().y;
+        let viewport = self.transcript.viewport_bounds().size.height;
+        if max <= px(0.) || viewport <= px(0.) {
+            return;
+        }
+        let page = (viewport - px(40.)).max(viewport / 2.);
+        // Following the tail, the list reports an offset past its end: start from the end.
+        let offset = (-self.transcript.scroll_px_offset_for_scrollbar().y).min(max);
+        let target = if down { offset + page } else { offset - page };
+        self.scroll_transcript_to_fraction((target / max).clamp(0., 1.), cx);
+    }
+
     pub fn composer_value(&self, cx: &App) -> String {
         self.composer.read(cx).value().to_string()
     }
@@ -649,6 +693,11 @@ impl Workspace {
         if prefix + suffix != old.len() || old.len() != new.len() {
             self.transcript
                 .splice(prefix..old.len() - suffix, new.len() - prefix - suffix);
+            // New rows get the estimate too (the list's builder hints only rows without one).
+            let _ = self
+                .transcript
+                .clone()
+                .with_uniform_item_height(px(ROW_HEIGHT_HINT));
         }
         for (ix, row) in self.rows.iter().enumerate() {
             if row.item_indices().iter().any(|item| updated.contains(item)) {
@@ -701,7 +750,8 @@ impl Workspace {
         }
     }
 
-    /// Resets the virtualized list to the selected thread's transcript.
+    /// Resets the virtualized list to the selected thread's transcript. Rows not yet drawn count
+    /// as [`ROW_HEIGHT_HINT`] tall until they are, so the scrollbar can reach every one.
     fn sync_transcript_list(&mut self) {
         self.list_thread = self.state.selected().cloned();
         self.jumped_to = None;
@@ -710,7 +760,8 @@ impl Workspace {
             .as_ref()
             .map(|id| self.state.timeline_rows(id))
             .unwrap_or_default();
-        self.transcript.reset(self.rows.len());
+        self.transcript
+            .reset_with_uniform_height(self.rows.len(), px(ROW_HEIGHT_HINT));
         self.transcript.set_follow_mode(FollowMode::Tail);
     }
 
