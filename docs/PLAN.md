@@ -20,7 +20,7 @@ Status: `todo` / `wip`. When a ticket is merged to main, move its row to [`DONE.
 | TTL1 | kiln-server, kiln-providers, kiln-app | Model-generated thread titles, model picked in settings. Spec: [`TTL1`](specs/TTL1-generated-thread-titles.md) | todo |
 | OPEN1 | kiln-server, kiln-app | Open the worktree or checkout in VS Code or Zed. Spec: [`OPEN1`](specs/OPEN1-open-in-editor.md) | todo |
 | IMG1 | kiln-app | View sent image attachments by clicking them. Spec: [`IMG1`](specs/IMG1-image-viewer.md) | todo |
-| USE1 | kiln-server, kiln-client, kiln-app | Settings → Usage page (deferred from F7). Spec: [`USE1`](specs/USE1-usage-settings-page.md) | todo |
+| USE1 | kiln-server, kiln-client, kiln-app | Settings → Usage page (deferred from F7). Spec: [`USE1`](specs/USE1-usage-settings-page.md) | wip |
 
 ## Backlog
 
