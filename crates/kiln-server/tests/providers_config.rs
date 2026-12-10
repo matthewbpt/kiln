@@ -286,3 +286,91 @@ async fn probed_models_push_provider_statuses_to_subscribers() {
     );
     assert!(ws_schema_validator("ServerConfigStreamEvent").is_valid(&update));
 }
+
+#[tokio::test]
+async fn the_server_rereads_the_allowance_every_provider_health_refresh_interval() {
+    use kiln_providers::events::{UsageWindow, UsageWindowKind};
+    use kiln_providers::models::UsageProbe;
+    let session = |used| UsageProbe::Windows {
+        windows: vec![UsageWindow {
+            id: "five_hour".into(),
+            kind: UsageWindowKind::Session,
+            label: "Session".into(),
+            used_percent: used,
+            resets_at_epoch_secs: Some(1_796_212_800),
+            window_duration_mins: Some(300),
+        }],
+        zero_spend_cap: false,
+    };
+    let fake = FakeProvider::new();
+    fake.set_usage(session(10.0));
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join("settings.json"),
+        json!({"providerHealthRefreshInterval": 50}).to_string(),
+    )
+    .unwrap();
+    let harness = Harness::start_fake_in(home, &fake).await;
+    let mut rpc = harness.rpc().await;
+    let stream = rpc.subscribe("subscribeServerConfig", json!({})).await;
+    let _snapshot = rpc.next(stream).await;
+
+    // Nobody asks for a refresh: the next interval reads the account again and pushes it.
+    fake.set_usage(session(40.0));
+    let used = |item: &serde_json::Value| {
+        item["payload"]["providers"][0]["usageLimits"]["windows"][0]["usedPercent"].clone()
+    };
+    let statuses = rpc
+        .next_matching(stream, |item| {
+            item["type"] == "providerStatuses" && used(item) == json!(40.0)
+        })
+        .await;
+    assert!(statuses["payload"]["providers"][0]["usageLimits"]["checkedAt"].is_string());
+}
+
+#[tokio::test]
+async fn nobody_watching_the_providers_means_no_periodic_reread() {
+    use kiln_providers::events::{UsageWindow, UsageWindowKind};
+    use kiln_providers::models::UsageProbe;
+    let session = |used| UsageProbe::Windows {
+        windows: vec![UsageWindow {
+            id: "five_hour".into(),
+            kind: UsageWindowKind::Session,
+            label: "Session".into(),
+            used_percent: used,
+            resets_at_epoch_secs: Some(1_796_212_800),
+            window_duration_mins: Some(300),
+        }],
+        zero_spend_cap: false,
+    };
+    let fake = FakeProvider::new();
+    fake.set_usage(session(10.0));
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join("settings.json"),
+        json!({"providerHealthRefreshInterval": 20}).to_string(),
+    )
+    .unwrap();
+    let harness = Harness::start_fake_in(home, &fake).await;
+    let mut rpc = harness.rpc().await;
+    // Wait out the startup probe through the unary config, which holds no subscription.
+    let used = |providers: &serde_json::Value| {
+        providers[0]["usageLimits"]["windows"][0]["usedPercent"].clone()
+    };
+    for _ in 0..100 {
+        let config = rpc.ok("server.getConfig", json!({})).await;
+        if used(&config["providers"]) == json!(10.0) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    fake.set_usage(session(40.0));
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let config = rpc.ok("server.getConfig", json!({})).await;
+    assert_eq!(
+        used(&config["providers"]),
+        json!(10.0),
+        "ten intervals, no watcher"
+    );
+}

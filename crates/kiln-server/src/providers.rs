@@ -226,6 +226,12 @@ impl ProviderRegistry {
         self.changes.subscribe()
     }
 
+    /// Whether some client watches the providers (a `subscribeServerConfig` stream holds
+    /// [`Self::changes`]). T3 asks its background policy for a client lease instead.
+    fn watched(&self) -> bool {
+        self.changes.receiver_count() > 0
+    }
+
     /// Merges a provider's streamed usage windows (by id) into what clients see for the
     /// instance (`applyUsageLimitsUpdate`). Repeats of what is already shown change nothing, and
     /// an account known to have no windows stays that way.
@@ -682,6 +688,57 @@ pub(crate) fn spawn_settings_follower(
     })
 }
 
+/// T3's `DEFAULT_PROVIDER_HEALTH_REFRESH_INTERVAL`.
+const DEFAULT_HEALTH_REFRESH: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+/// How often a switched-off refresh looks at the settings again (T3 sleeps 60 seconds).
+const HEALTH_REFRESH_OFF_RECHECK: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// `providerHealthRefreshInterval` (milliseconds); `None` when it is 0 or less, which turns the
+/// periodic check off.
+fn health_refresh_interval(settings: &Value) -> Option<std::time::Duration> {
+    match settings["providerHealthRefreshInterval"].as_f64() {
+        Some(ms) if ms.is_finite() => {
+            (ms > 0.0).then(|| std::time::Duration::from_millis(ms as u64))
+        }
+        _ => Some(DEFAULT_HEALTH_REFRESH),
+    }
+}
+
+/// T3's periodic provider check (`ManagedServerProvider`): every `providerHealthRefreshInterval`
+/// the providers are probed again (models, commands, sign-in and the account's allowance),
+/// while some client watches them. Without it a usage reading never moves past startup, as
+/// Claude streams utilization only near a limit. A settings change restarts the wait.
+pub(crate) fn spawn_health_refresher(
+    orchestrator: crate::orchestrator::Orchestrator,
+    mut settings: tokio::sync::watch::Receiver<Value>,
+    cwd: PathBuf,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            let interval = health_refresh_interval(&settings.borrow_and_update());
+            tokio::select! {
+                _ = tokio::time::sleep(interval.unwrap_or(HEALTH_REFRESH_OFF_RECHECK)) => {}
+                changed = settings.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    continue;
+                }
+                _ = shutdown.wait_for(|stop| *stop) => return,
+            }
+            let providers = &orchestrator.inner.providers;
+            if interval.is_none() || !providers.watched() {
+                continue;
+            }
+            tokio::select! {
+                _ = providers.probe_models(cwd.clone()) => {}
+                _ = shutdown.wait_for(|stop| *stop) => return,
+            }
+        }
+    })
+}
+
 /// The registry entry for `instance`: the previous one's adapter when nothing it was made with
 /// changed, else a new adapter (none when the binary is missing).
 fn entry_for(driver: &DriverSpec, instance: ResolvedInstance, previous: Option<&Entry>) -> Entry {
@@ -1067,6 +1124,20 @@ mod tests {
             limits(&registry),
             json!({"checkedAt": "2026-12-02T08:00:00.000Z", "windows": [],
                    "unavailable": {"reason": "unsupported"}})
+        );
+    }
+
+    #[test]
+    fn the_health_refresh_interval_is_milliseconds_and_zero_turns_it_off() {
+        use std::time::Duration;
+        let interval =
+            |v: Value| health_refresh_interval(&json!({"providerHealthRefreshInterval": v}));
+        assert_eq!(interval(json!(300_000)), Some(Duration::from_secs(300)));
+        assert_eq!(interval(json!(0)), None);
+        assert_eq!(interval(json!(-5)), None);
+        assert_eq!(
+            health_refresh_interval(&json!({})),
+            Some(DEFAULT_HEALTH_REFRESH)
         );
     }
 
