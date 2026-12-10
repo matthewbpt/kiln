@@ -11,6 +11,7 @@ pub enum SettingsSection {
     Chat,
     KeyboardShortcuts,
     Providers,
+    Usage,
     Threads,
     ScheduledTasks,
     Environments,
@@ -40,7 +41,7 @@ pub const NAV_GROUPS: [NavGroup; 4] = {
         NavGroup {
             heading: "Agents",
             heading_hidden: false,
-            sections: &[Providers, Threads, ScheduledTasks],
+            sections: &[Providers, Usage, Threads, ScheduledTasks],
         },
         NavGroup {
             heading: "Connections",
@@ -57,7 +58,7 @@ pub const NAV_GROUPS: [NavGroup; 4] = {
 
 impl SettingsSection {
     /// Every section in nav order.
-    pub const ALL: [SettingsSection; 12] = {
+    pub const ALL: [SettingsSection; 13] = {
         use SettingsSection::*;
         [
             General,
@@ -65,6 +66,7 @@ impl SettingsSection {
             Chat,
             KeyboardShortcuts,
             Providers,
+            Usage,
             Threads,
             ScheduledTasks,
             Environments,
@@ -83,6 +85,7 @@ impl SettingsSection {
             Self::Chat => "Chat",
             Self::KeyboardShortcuts => "Keyboard Shortcuts",
             Self::Providers => "Providers",
+            Self::Usage => "Usage",
             Self::Threads => "Threads",
             Self::ScheduledTasks => "Scheduled tasks",
             Self::Environments => "Environments",
@@ -101,6 +104,7 @@ impl SettingsSection {
             Self::Chat => "chat",
             Self::KeyboardShortcuts => "keyboard-shortcuts",
             Self::Providers => "providers",
+            Self::Usage => "usage",
             Self::Threads => "threads",
             Self::ScheduledTasks => "scheduled-tasks",
             Self::Environments => "connections",
@@ -190,7 +194,7 @@ mod tests {
                 (
                     "Agents",
                     false,
-                    vec!["Providers", "Threads", "Scheduled tasks"]
+                    vec!["Providers", "Usage", "Threads", "Scheduled tasks"]
                 ),
                 (
                     "Connections",

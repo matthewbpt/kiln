@@ -9,6 +9,7 @@
 //!       [--files] [--open PATH]... [--expand DIR]... [--source] [--tab N] [--size WxH]
 //!       [--git commit|confirm:ACTION|run:ACTION]...
 //!       [--attach] [--send-attached] [--compose TEXT] [--send TEXT]... [--queue] [--usage strip]
+//!       [--settings-section usage --usage cost|tokens|limits|day|24h|model:NAME]
 //!       [--import PATH [--import-steps N]]
 //! `--import PATH` opens the import wizard on a T3 data folder; `--import-steps N` presses
 //! Continue N times (2 s apart) before the capture.
@@ -299,9 +300,6 @@ fn main() {
                             if queue {
                                 ws.queue_for_screenshot(cx);
                             }
-                            for what in &usage {
-                                ws.usage_for_screenshot(what, cx);
-                            }
                             if let Some(text) = &compose {
                                 ws.compose_for_screenshot(text, window, cx);
                             }
@@ -340,6 +338,10 @@ fn main() {
                                     Some(section) => ws.open_settings_at(section, window, cx),
                                     None => ws.open_settings(window, cx),
                                 }
+                            }
+                            // After Settings, so `--usage` can drive its Usage page.
+                            for what in &usage {
+                                ws.usage_for_screenshot(what, cx);
                             }
                             if let Some(path) = &import {
                                 ws.import_for_screenshot(path, window, cx);

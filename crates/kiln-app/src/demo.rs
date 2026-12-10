@@ -12,6 +12,8 @@ use tokio::task::JoinHandle;
 use crate::backend::Backend;
 use crate::model::*;
 
+#[path = "demo/usage.rs"]
+mod demo_usage;
 mod files;
 
 /// In-memory backend with seeded demo data and a scripted fake agent.
@@ -542,6 +544,35 @@ impl Backend for DemoBackend {
                 let mut inner = self.inner.lock().unwrap();
                 inner.linked_environments = enabled;
                 inner.broadcast(Update::LinkedEnvironmentsSetting(enabled));
+            }
+            Command::ReadUsage {
+                environment_ids,
+                window,
+                ..
+            } => {
+                let mut inner = self.inner.lock().unwrap();
+                for environment_id in environment_ids {
+                    let reading = kiln_client::usage::Reading {
+                        summary: Some(std::sync::Arc::new(demo_usage::summary(
+                            &environment_id,
+                            &window,
+                        ))),
+                        ..Default::default()
+                    };
+                    inner.broadcast(Update::UsageRead {
+                        environment_id,
+                        window: window.clone(),
+                        reading,
+                    });
+                }
+            }
+            Command::RefreshLimits {
+                environment_ids, ..
+            } => {
+                let mut inner = self.inner.lock().unwrap();
+                for environment_id in environment_ids {
+                    inner.broadcast(Update::LimitsRead { environment_id });
+                }
             }
             // The demo has no server whose providers could change.
             Command::MutateProviderInstance { .. }
@@ -2686,6 +2717,7 @@ fn demo_catalog() -> Catalog {
             "instanceId": "claudeAgent", "driver": "claudeAgent", "displayName": "Claude",
             "enabled": true, "installed": true, "status": "ready",
             "supportsConversationRollback": true,
+            "auth": {"status": "authenticated", "email": "dev@example.com"},
             "usageLimits": {
                 "checkedAt": (Utc::now() - chrono::Duration::minutes(2)).to_rfc3339(),
                 "windows": [
@@ -2724,6 +2756,15 @@ fn demo_catalog() -> Catalog {
         serde_json::json!({
             "instanceId": "codex", "driver": "codex", "displayName": "Codex",
             "enabled": true, "installed": true, "status": "ready",
+            "auth": {"status": "authenticated", "email": "dev@example.com"},
+            "usageLimits": {
+                "checkedAt": (Utc::now() - chrono::Duration::minutes(4)).to_rfc3339(),
+                "windows": [
+                    {"id": "weekly", "kind": "weekly", "label": "Weekly", "usedPercent": 38.0,
+                     "resetsAt": (Utc::now() + chrono::Duration::days(4)).to_rfc3339(),
+                     "windowDurationMins": 10_080}
+                ]
+            },
             "models": [model("gpt-5.5-codex", "GPT-5.5 Codex", true, &[&effort]),
                        model("gpt-5.5", "GPT-5.5", false, &[&effort])]
         }),

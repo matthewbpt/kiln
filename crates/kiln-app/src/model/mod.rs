@@ -49,6 +49,7 @@ pub mod timeline;
 mod transcript;
 mod types;
 pub mod usage;
+pub mod usage_page;
 mod workspaces;
 
 #[cfg(test)]
@@ -164,6 +165,16 @@ pub enum Update {
     BackgroundWorkLoaded {
         thread_id: ThreadId,
         tasks: Vec<background::BackgroundTask>,
+    },
+    /// Where an environment's read of a usage window stands ([`Command::ReadUsage`]).
+    UsageRead {
+        environment_id: EnvironmentId,
+        window: kiln_protocol::usage::UsageSummaryInput,
+        reading: kiln_client::usage::Reading,
+    },
+    /// An environment finished re-reading its limits ([`Command::RefreshLimits`]).
+    LimitsRead {
+        environment_id: EnvironmentId,
     },
     /// The environment's providers and models (its server config changed).
     ProvidersUpdated {
@@ -859,6 +870,19 @@ pub enum Command {
         thread_id: ThreadId,
         instance_id: String,
     },
+    /// Settings → Usage: read `window` from each environment. `refresh` asks for new prices and
+    /// a fresh scan. Answered by [`Update::UsageRead`].
+    ReadUsage {
+        environment_ids: Vec<EnvironmentId>,
+        window: kiln_protocol::usage::UsageSummaryInput,
+        refresh: bool,
+    },
+    /// Settings → Usage → Limits: re-read every provider's allowance on each environment.
+    /// `automatic` reads are rate limited. Answered by [`Update::LimitsRead`].
+    RefreshLimits {
+        environment_ids: Vec<EnvironmentId>,
+        automatic: bool,
+    },
 }
 
 /// One edit of a project's settings.
@@ -1319,6 +1343,8 @@ impl AppState {
                     },
                 );
             }
+            // Settings → Usage holds these itself.
+            Update::UsageRead { .. } | Update::LimitsRead { .. } => {}
             Update::ProvidersUpdated {
                 environment_id,
                 catalog,
@@ -2456,6 +2482,7 @@ impl AppState {
             "Open settings",
             &shortcut(","),
         ));
+        items.push(PaletteItem::action(A::OpenUsage, "Usage", &shortcut("U")));
         items.push(PaletteItem::action(
             A::OpenScheduledTasks,
             "Scheduled tasks",

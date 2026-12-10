@@ -53,6 +53,7 @@ icon_assets!(
         Sparkles,
         X,
         // Settings' nav (T3's section icons).
+        ChartColumn,
         Bot,
         MessageSquareText,
         MessagesSquare,

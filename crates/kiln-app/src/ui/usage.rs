@@ -86,7 +86,7 @@ fn row(label: String, bar: Div, value: String, tokens: &Tokens) -> Div {
 }
 
 /// A limit window as a row: room left, with the pace marker.
-fn limit_row(window: &LimitWindow, now: DateTime<Utc>, tokens: &Tokens) -> Div {
+pub(super) fn limit_row(window: &LimitWindow, now: DateTime<Utc>, tokens: &Tokens) -> Div {
     let left = window.remaining_percent();
     row(
         window.label.clone(),
@@ -101,7 +101,7 @@ fn limit_row(window: &LimitWindow, now: DateTime<Utc>, tokens: &Tokens) -> Div {
     )
 }
 
-fn limit_detail(window: &LimitWindow, now: DateTime<Utc>, tokens: &Tokens) -> Div {
+pub(super) fn limit_detail(window: &LimitWindow, now: DateTime<Utc>, tokens: &Tokens) -> Div {
     let mut lines = div()
         .flex()
         .flex_col()
@@ -369,6 +369,9 @@ impl Workspace {
     pub fn usage_for_screenshot(&mut self, what: &str, cx: &mut Context<Self>) {
         if what == "strip" && !self.state.usage_strip_open() {
             self.state.toggle_usage_strip();
+        }
+        if what != "strip" {
+            self.usage_page_for_screenshot(what, cx);
         }
         cx.notify();
     }

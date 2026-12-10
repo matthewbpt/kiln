@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use super::notifications::{NotificationMode, NotificationSettings};
 use super::queue::FollowUp;
 use super::types::{ModelSelection, OptionValue, ProviderKind};
+use super::usage_page::UsagePagePreferences;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ThemePreference {
@@ -121,6 +122,8 @@ pub struct Preferences {
     /// Project id → the model last picked there.
     pub last_models: BTreeMap<String, ModelSelection>,
     pub workspaces: WorkspacePreferences,
+    /// Settings → Usage: its metric, period and hidden providers.
+    pub usage_page: UsagePagePreferences,
 }
 
 /// A named group of projects in this client.
@@ -251,6 +254,7 @@ impl Preferences {
             "workspaces": self.workspaces.ordered,
             "activeWorkspace": self.workspaces.active,
             "projectWorkspaces": self.workspaces.assignments,
+            "usagePage": self.usage_page.to_json(),
         })
     }
 
@@ -304,6 +308,7 @@ impl Preferences {
                 })
                 .unwrap_or_default(),
             workspaces: WorkspacePreferences::from_json(value),
+            usage_page: UsagePagePreferences::from_json(&value["usagePage"]),
         }
     }
 
@@ -371,6 +376,10 @@ mod tests {
             )]
             .into(),
             workspaces: WorkspacePreferences::default(),
+            usage_page: UsagePagePreferences {
+                metric: crate::model::usage_page::UsageMetric::Tokens,
+                ..Default::default()
+            },
         };
         assert_eq!(Preferences::from_json(&prefs.to_json()), prefs);
 
