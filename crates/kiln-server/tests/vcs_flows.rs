@@ -158,3 +158,42 @@ async fn the_branch_stream_starts_with_the_current_branch_and_follows_a_switch()
     assert_eq!(snapshot["local"]["refName"], "feature/x");
     assert_eq!(snapshot["local"]["hasWorkingTreeChanges"], false);
 }
+
+#[tokio::test]
+async fn dead_worktrees_keep_their_refs_but_lose_their_paths() {
+    let harness = Harness::start().await;
+    let (_dir, root) = sandbox();
+    let repo = format!("{root}/work/repo");
+    let cwd = std::path::Path::new(&repo);
+    git(cwd, &["branch", "-D", "feature/x", "newbranch"]);
+    let mut rpc = harness.rpc().await;
+    for branch in ["gone", "locked"] {
+        let path = format!("{root}/{branch}");
+        git(cwd, &["worktree", "add", "-qb", branch, &path]);
+        if branch == "locked" {
+            git(cwd, &["worktree", "lock", &path]);
+        }
+        std::fs::remove_dir_all(path).unwrap();
+    }
+    let case = fill(
+        &fixture("ws/oracle/deleted-worktrees.json"),
+        &format!("{root}/work"),
+    );
+    let refs = rpc
+        .ok(case["method"].as_str().unwrap(), case["payload"].clone())
+        .await;
+    assert_eq!(refs, case["exit"]["value"]);
+
+    // A linked folder that still exists retains its advertised path.
+    let live = format!("{root}/live");
+    git(cwd, &["worktree", "add", "-qb", "live", &live]);
+    let found = rpc
+        .ok(
+            "vcs.listRefs",
+            json!({
+                "cwd": repo, "refKind": "local", "query": "live", "limit": 1
+            }),
+        )
+        .await;
+    assert_eq!(found["refs"][0]["worktreePath"], live);
+}

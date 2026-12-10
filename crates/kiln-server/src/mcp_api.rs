@@ -1185,9 +1185,9 @@ impl T3Api for OrchestratorApi {
             {
                 continue;
             }
-            let worktree = worktrees
-                .iter()
-                .find(|w| w.branch.as_deref() == Some(name.as_str()));
+            let worktree = worktrees.iter().find(|w| {
+                remote.is_none() && w.branch.as_deref() == Some(name.as_str()) && w.is_available()
+            });
             refs.push(json!({
                 "name": name,
                 "isRemote": remote.is_some(),

@@ -1,0 +1,19 @@
+{
+  "method": "vcs.listRefs",
+  "payload": {"cwd": "<REF>/repo", "refKind": "local", "limit": 200},
+  "exit": {
+    "_tag": "Success",
+    "value": {
+      "isAtRepositoryRoot": true,
+      "refs": [
+        {"name": "main", "isRemote": false, "current": true, "isDefault": false, "worktreePath": "<REF>/repo"},
+        {"name": "gone", "isRemote": false, "current": false, "isDefault": false, "worktreePath": null},
+        {"name": "locked", "isRemote": false, "current": false, "isDefault": false, "worktreePath": null}
+      ],
+      "isRepo": true,
+      "hasPrimaryRemote": false,
+      "nextCursor": null,
+      "totalCount": 3
+    }
+  }
+}

@@ -640,6 +640,72 @@ async fn a_drafts_first_send_launches_a_thread_in_a_new_worktree_and_in_no_proje
     .await;
     assert_ne!(scratch, project_id);
 
+    // A manually created checkout is listed, confirmed in its own folder, and launchable.
+    let siblings = tempfile::tempdir().unwrap();
+    let manual = siblings.path().canonicalize().unwrap().join("manual");
+    let output = std::process::Command::new("git")
+        .args(["worktree", "add", "-qb", "manual", manual.to_str().unwrap()])
+        .current_dir(repo.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let read = |cwd: String, branch: Option<String>| {
+        let request_id = uuid::Uuid::new_v4();
+        launched.backend.execute(Command::ReadDraftWorktrees {
+            request_id,
+            environment_id: local.id.clone(),
+            cwd,
+            cursor: 0,
+            branch,
+        });
+        next(&rx, move |u| match u {
+            Update::DraftWorktreesRead {
+                request_id: id,
+                result,
+            } if *id == request_id => Some(result.clone().unwrap()),
+            _ => None,
+        })
+    };
+    let listed = read(root.clone(), None).await;
+    assert!(listed.refs.iter().all(|r| !r.is_remote));
+    let pick = listed
+        .refs
+        .into_iter()
+        .find(|r| r.name == "manual")
+        .unwrap();
+    let path = pick.worktree_path.unwrap();
+    assert_eq!(std::path::Path::new(&path), manual);
+    let live = read(path.clone(), Some(pick.name.clone())).await;
+    assert_eq!(live.refs.len(), 1);
+    assert!(live.refs[0].current);
+    assert_eq!(live.refs[0].name, pick.name);
+    let thread_id = ThreadId::new("t-manual");
+    launched.backend.execute(Command::LaunchThread {
+        thread_id: thread_id.clone(),
+        message_id: ItemId::new("m-manual"),
+        environment_id: local.id.clone(),
+        target: LaunchTarget::Project(project_id.clone()),
+        text: "work here".into(),
+        model: claude(),
+        runtime_mode: RuntimeMode::FullAccess,
+        workspace: WorkspacePlan::ExistingWorktree {
+            worktree_path: path.clone(),
+            branch: Some(pick.name.clone()),
+        },
+        attachments: Vec::new(),
+    });
+    let shell = next(&rx, |u| match u {
+        Update::LaunchFailed {
+            thread_id: id,
+            message,
+        } if *id == thread_id => panic!("launch refused: {message}"),
+        Update::ThreadUpserted(t) if t.id == thread_id => Some(t.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(shell.branch.as_deref(), Some(pick.name.as_str()));
+    assert_eq!(shell.worktree_path.as_deref(), Some(path.as_str()));
+
     // A refusal comes back as a failed launch, never a half-made thread.
     launched.backend.execute(Command::LaunchThread {
         thread_id: ThreadId::new("t-bad"),

@@ -965,6 +965,33 @@ impl Backend for DemoBackend {
                     inner.broadcast(Update::ThreadUpserted(shell));
                 }
             }
+            Command::ReadDraftWorktrees {
+                request_id,
+                cwd,
+                branch,
+                ..
+            } => {
+                let current = branch.is_some();
+                let reference = GitRef {
+                    name: branch.unwrap_or_else(|| "feature/demo".into()),
+                    current,
+                    is_remote: false,
+                    is_default: false,
+                    worktree_path: Some(if current { cwd } else { format!("{cwd}-demo") }),
+                };
+                self.inner
+                    .lock()
+                    .unwrap()
+                    .broadcast(Update::DraftWorktreesRead {
+                        request_id,
+                        result: Ok(RefList {
+                            is_repo: true,
+                            refs: vec![reference],
+                            total_count: 1,
+                            ..RefList::default()
+                        }),
+                    });
+            }
             Command::LoadRefs {
                 environment_id,
                 cwd,
@@ -984,6 +1011,7 @@ impl Backend for DemoBackend {
                     is_remote,
                     current,
                     is_default,
+                    worktree_path: None,
                 })
                 .filter(|r| r.name.contains(&query))
                 .collect();

@@ -2,7 +2,8 @@
 //!
 //! Starting a thread picks where it will live (a project on a machine, or no project) and opens
 //! a draft: a composer plus pickers for the machine, the workspace (current checkout, a new
-//! worktree, the project's previous worktree), the worktree's base branch and the runtime mode.
+//! worktree, the project's previous worktree, or a chosen existing worktree), the base branch
+//! and the runtime mode.
 //! Nothing exists on the server until the first send, which becomes one
 //! [`Command::LaunchThread`] (`orchestration.launchThread`) carrying those choices.
 //!
@@ -10,6 +11,9 @@
 //! one project (matched by the repository identity each server reports, as the sidebar does), remember
 //! each project's last workspace and base-branch choice, and keep an unsent draft while the user
 //! looks at another thread.
+
+mod worktrees;
+pub use worktrees::{WorktreeChoice, WorktreePicker, WorktreeSelection};
 
 use super::projects::comparable;
 use super::sidebar::project_group_key;
@@ -37,6 +41,8 @@ pub enum WorkspaceMode {
     NewWorktree,
     /// The project's most recently used worktree.
     PreviousWorktree,
+    /// A linked checkout chosen explicitly for this draft.
+    ExistingWorktree,
 }
 
 /// Where a launched thread gets its workspace (`workspaceStrategy` of `orchestration.launchThread`).
@@ -71,6 +77,7 @@ pub struct GitRef {
     pub is_remote: bool,
     pub current: bool,
     pub is_default: bool,
+    pub worktree_path: Option<String>,
 }
 
 /// The most refs one `vcs.listRefs` page holds (what the picker asks for).
@@ -129,6 +136,10 @@ pub struct NewThreadDraft {
     pub model: ModelSelection,
     pub runtime_mode: RuntimeMode,
     pub workspace: WorkspaceMode,
+    pub existing_worktree: Option<WorktreeSelection>,
+    worktree_read: Option<worktrees::WorktreeRead>,
+    /// Blocks first send while a restored worktree selection awaits a fresh listing.
+    recheck_worktree: bool,
     /// The user picked the workspace (rather than it being the project's default).
     pub workspace_explicit: bool,
     /// The base branch picked for a new worktree; the project's default branch until then.
@@ -513,15 +524,21 @@ impl AppState {
             return self.refs_command();
         }
         self.stash_draft();
-        if let Some(draft) = self.stashed_drafts.remove(&key)
+        if let Some(mut draft) = self.stashed_drafts.remove(&key)
             && self.draft_is_valid(&draft)
         {
             if let Some(project) = &draft.project_id {
                 self.expand_project_group(project);
             }
             self.selected = None;
+            let validate = draft.existing_worktree.is_some();
+            draft.recheck_worktree = validate;
             self.new_draft = Some(draft);
-            return self.refs_command();
+            return if validate {
+                self.read_draft_worktrees(false)
+            } else {
+                self.refs_command()
+            };
         }
         let (model, runtime_mode) = self.initial_selection(project_id.as_ref(), &environment_id);
         if let Some(project) = &project_id {
@@ -543,6 +560,9 @@ impl AppState {
             runtime_mode,
             workspace,
             workspace_explicit: false,
+            existing_worktree: None,
+            worktree_read: None,
+            recheck_worktree: false,
             base_branch,
             branch_name: String::new(),
             start_from_origin: true,
@@ -578,7 +598,7 @@ impl AppState {
     }
 
     /// Keeps the draft when the user leaves it for a thread or another project and it holds
-    /// a message, attachments or a branch name. It comes back with [`AppState::start_draft`].
+    /// a message, attachments, a branch name or an existing worktree. It comes back with [`AppState::start_draft`].
     pub(super) fn stash_draft(&mut self) {
         let Some(mut draft) = self.new_draft.take() else {
             return;
@@ -587,6 +607,7 @@ impl AppState {
             && draft.branch_name.is_empty()
             && draft.attachments.is_empty()
             && draft.launching.is_none()
+            && draft.existing_worktree.is_none()
         {
             return;
         }
@@ -594,6 +615,7 @@ impl AppState {
         // picker's search starts over.
         draft.refs_pending.clear();
         draft.branch_search = None;
+        draft.worktree_read = None;
         let key = self.key_of(&draft);
         self.stashed_drafts.insert(key, draft);
     }
@@ -731,7 +753,13 @@ impl AppState {
             draft.text = std::mem::take(&mut moved.text);
             draft.branch_name = std::mem::take(&mut moved.branch_name);
             draft.runtime_mode = moved.runtime_mode;
-            if moved.workspace_explicit && moved.workspace != WorkspaceMode::PreviousWorktree {
+            if moved.workspace == WorkspaceMode::ExistingWorktree {
+                draft.workspace = WorkspaceMode::CurrentCheckout;
+                draft.workspace_explicit = false;
+                draft.existing_worktree = None;
+                draft.worktree_read = None;
+            } else if moved.workspace_explicit && moved.workspace != WorkspaceMode::PreviousWorktree
+            {
                 draft.workspace = moved.workspace;
                 draft.workspace_explicit = true;
             }
@@ -780,6 +808,13 @@ impl AppState {
                 ));
             }
         }
+        if draft.refs.as_ref().is_some_and(|r| r.is_repo) {
+            options.push(option(
+                WorkspaceMode::ExistingWorktree,
+                "Existing worktree…",
+                None,
+            ));
+        }
         options
     }
 
@@ -789,12 +824,14 @@ impl AppState {
             .draft_workspace_options()
             .iter()
             .any(|o| o.mode == mode);
-        if !allowed {
+        if !allowed || mode == WorkspaceMode::ExistingWorktree {
             return;
         }
         let key = self.draft_project().map(project_group_key);
         if let Some(draft) = &mut self.new_draft {
             draft.workspace = mode;
+            draft.existing_worktree = None;
+            draft.worktree_read = None;
             draft.workspace_explicit = true;
         }
         if let Some(key) = key {
@@ -824,6 +861,9 @@ impl AppState {
         if draft.workspace == WorkspaceMode::PreviousWorktree {
             let (_, branch) = self.previous_worktree()?;
             return Some(fixed(branch?));
+        }
+        if let Some(pick) = &draft.existing_worktree {
+            return Some(fixed(pick.branch.clone()));
         }
         let refs = draft.refs.as_ref().filter(|r| r.is_repo)?;
         match draft.workspace {
@@ -872,7 +912,7 @@ impl AppState {
                 })
             }
             WorkspaceMode::CurrentCheckout => Some(fixed(refs.current()?.name.clone())),
-            WorkspaceMode::PreviousWorktree => None,
+            WorkspaceMode::PreviousWorktree | WorkspaceMode::ExistingWorktree => None,
         }
     }
 
@@ -1033,6 +1073,8 @@ impl AppState {
             if cursor == 0 {
                 if !page.is_repo {
                     draft.workspace = WorkspaceMode::CurrentCheckout;
+                    draft.existing_worktree = None;
+                    draft.worktree_read = None;
                 }
                 // A remembered base branch this repository does not have is forgotten (when the
                 // whole list is in hand, so it cannot be hiding on a later page).
@@ -1090,6 +1132,16 @@ impl AppState {
                     base_ref: draft_base(draft, refs)?.to_owned(),
                     branch: self.draft_effective_branch_name(),
                     start_from_origin: draft.start_from_origin,
+                })
+            }
+            WorkspaceMode::ExistingWorktree => {
+                if draft.recheck_worktree {
+                    return None;
+                }
+                let pick = draft.existing_worktree.as_ref()?;
+                Some(WorkspacePlan::ExistingWorktree {
+                    worktree_path: pick.path.clone(),
+                    branch: Some(pick.branch.clone()),
                 })
             }
             WorkspaceMode::PreviousWorktree => {

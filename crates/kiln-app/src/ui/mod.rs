@@ -47,6 +47,7 @@ mod thread_view;
 mod usage;
 mod window_frame;
 mod workspaces;
+mod worktree_picker;
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -204,6 +205,7 @@ pub struct Workspace {
     thread_find: Option<thread_find::ThreadFind>,
     model_picker: Option<model_picker::PickerState>,
     branch_picker: Option<branch_picker::BranchPickerState>,
+    worktree_picker: Option<worktree_picker::WorktreePickerState>,
     settings_open: bool,
     /// Which section Settings shows; kept while closed, for the session.
     settings_nav: crate::model::settings_nav::SettingsNav,
@@ -419,6 +421,7 @@ impl Workspace {
             thread_find: None,
             model_picker: None,
             branch_picker: None,
+            worktree_picker: None,
             settings_open: false,
             settings_nav: Default::default(),
             settings_focus: cx.focus_handle(),
@@ -949,6 +952,7 @@ impl Workspace {
         self.settings_open
             || self.scheduled.is_some()
             || self.branch_picker.is_some()
+            || self.state.draft_worktrees_open()
             || self.add_environment.is_some()
             || self.import_wizard.is_some()
             || self.add_project.is_some()
@@ -991,6 +995,8 @@ impl Workspace {
             cx.notify();
         } else if self.settings_open {
             self.close_settings(window, cx);
+        } else if self.state.draft_worktrees_open() {
+            self.close_worktree_picker(window, cx);
         } else if self.branch_picker.is_some() {
             self.close_branch_picker(window, cx);
         } else if self.palette.is_some() {
@@ -1075,6 +1081,9 @@ impl Focusable for Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.worktree_picker.is_some() && !self.state.draft_worktrees_open() {
+            self.close_worktree_picker(window, cx);
+        }
         let tokens = *cx.tokens();
         self.chrome = window_frame::Chrome::of(window, cx);
         let radii = gpui_kit::component::window_corner_radii(window, cx);
@@ -1195,6 +1204,7 @@ impl Render for Workspace {
             .when(self.palette.is_some(), |d| {
                 d.child(self.render_palette(window, cx))
             })
+            .children(self.render_worktree_picker(cx))
             .when(self.branch_picker.is_some(), |d| {
                 d.child(self.render_branch_picker(window, cx))
             })
