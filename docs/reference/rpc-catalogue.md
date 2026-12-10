@@ -391,6 +391,10 @@ Total: 261 methods, 33 streams, 254 mobile-reachable.
 | `vcs.removeWorktree` | unary | `source-control:write` | yes | VcsRemoveWorktreeInput | null | `packages/contracts/src/rpc.ts:1930` |
 | `vcs.switchRef` | unary | `source-control:write` | yes | VcsSwitchRefInput | VcsSwitchRefResult | `packages/contracts/src/rpc.ts:1941` |
 
+`vcs.listRefs` keeps a local branch in the list when its worktree registration is prunable or its
+folder has been deleted. In both cases `worktreePath` is null, including when a lock keeps git from
+marking the missing checkout prunable. See [the T3 capture](fixtures/ws/oracle/deleted-worktrees.json).
+
 ## workflows
 
 | method | kind | scope | mobile | payload | success | defined at |

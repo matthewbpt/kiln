@@ -2200,6 +2200,7 @@ fn the_first_send_from_a_draft_launches_the_thread_and_the_server_report_opens_i
                 is_remote: false,
                 current: true,
                 is_default: true,
+                worktree_path: None,
             }],
             next_cursor: None,
             total_count: 1,
@@ -2697,6 +2698,7 @@ fn refs_page(from: usize, count: usize, next: Option<u64>, total: u64) -> kiln_a
                 is_remote: false,
                 current: n == 0,
                 is_default: n == 0,
+                worktree_path: None,
             })
             .collect(),
         next_cursor: next,
@@ -7021,4 +7023,141 @@ fn row_snooze_unsettle_and_the_settle_key(cx: &mut TestAppContext) {
             },
         ]
     );
+}
+
+#[gpui_kit::test]
+fn the_existing_worktree_picker_names_controls_and_launches_the_keyboard_pick(
+    cx: &mut TestAppContext,
+) {
+    use kiln_app::model::{EnvironmentId, WorkspacePlan};
+    let (window, workspace, commands, _, pushed) = open_with_hooks(cx);
+    let tx = pushed.borrow().clone().unwrap();
+    let root = "~/Projects/kiln";
+    let folder = "someone-727679a9-with-a-deliberately-long-checkout-folder-name";
+    let path = format!("/work/manual/{folder}");
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.press("secondary-shift-n", cx);
+        window.render_frame(cx);
+        workspace
+            .read(cx)
+            .composer_focus_handle(cx)
+            .focus(window, cx);
+        window.input("use the manual checkout", cx);
+    });
+    tx.try_send(Update::RefsLoaded {
+        environment_id: EnvironmentId::new("env-local"),
+        cwd: root.into(),
+        query: String::new(),
+        cursor: 0,
+        result: Ok(refs_page(0, 1, None, 1)),
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let open_picker = |cx: &mut TestAppContext, keyboard| {
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            window.click("draft-workspace", cx);
+            window.render_frame(cx);
+            let menu_item = window.find("draft-existing-worktree");
+            assert_eq!(menu_item.label(), Some("Existing worktree…"));
+            assert_eq!(menu_item.role(), Some(gpui::Role::MenuItem));
+            if keyboard {
+                window.press("up", cx);
+                window.press("enter", cx);
+            } else {
+                window.click("draft-existing-worktree", cx);
+            }
+            window.render_frame(cx);
+            assert!(window.try_find("draft-worktree-picker").is_some());
+            assert_eq!(
+                window.find("draft-worktree-search").label(),
+                Some("Search worktrees by branch or folder")
+            );
+        });
+    };
+    open_picker(cx, false);
+    step_in(cx, window, &|window, cx| {
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("draft-worktree-picker").is_none());
+    });
+    open_picker(cx, true);
+
+    let last_read = || {
+        let Command::ReadDraftWorktrees {
+            request_id,
+            cwd,
+            branch,
+            ..
+        } = commands.borrow().last().unwrap().clone()
+        else {
+            panic!("expected a worktree read");
+        };
+        (request_id, cwd, branch)
+    };
+    let (request_id, cwd, branch) = last_read();
+    assert_eq!(cwd, root);
+    assert_eq!(branch, None);
+    let mut list = refs_page(1, 3, None, 3);
+    list.refs[0].worktree_path = Some("/work/archive/one".into());
+    list.refs[1].worktree_path = Some("/work/manual/one".into());
+    list.refs[2].worktree_path = Some(path.clone());
+    tx.try_send(Update::DraftWorktreesRead {
+        request_id,
+        result: Ok(list),
+    })
+    .unwrap();
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.input("MANUAL", cx);
+        window.render_frame(cx);
+        assert!(window.try_find(("draft-worktree-row", 2usize)).is_none());
+        let row = window.find(("draft-worktree-row", 1usize));
+        assert_eq!(
+            row.label(),
+            Some(format!("Worktree branch-003 at {path}, 0 threads").as_str())
+        );
+        assert_eq!(row.role(), Some(gpui::Role::Button));
+        window.click(("draft-worktree-row", 0usize), cx);
+    });
+    let (older, cwd, _) = last_read();
+    assert_eq!(cwd, "/work/manual/one");
+    step_in(cx, window, &|window, cx| {
+        window.press("down", cx);
+        window.press("enter", cx);
+    });
+    let (request_id, cwd, branch) = last_read();
+    assert_ne!(request_id, older);
+    assert_eq!(cwd, path);
+    assert_eq!(branch.as_deref(), Some("branch-003"));
+    let mut confirmed = refs_page(3, 1, None, 1);
+    confirmed.refs[0].current = true;
+    tx.try_send(Update::DraftWorktreesRead {
+        request_id,
+        result: Ok(confirmed),
+    })
+    .unwrap();
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("draft-worktree-picker").is_none());
+        assert_eq!(window.find("draft-branch").label(), Some("branch-003"));
+        let button = window.find("draft-workspace");
+        assert_eq!(
+            button.label(),
+            Some(format!("Worktree · {folder}").as_str())
+        );
+        assert!(
+            button.bounds().size.width < px(200.),
+            "the label has a width cap"
+        );
+        window.press("enter", cx);
+    });
+    assert!(matches!(commands.borrow().last(),
+        Some(Command::LaunchThread { text, workspace: WorkspacePlan::ExistingWorktree { worktree_path, branch: Some(branch) }, .. })
+        if text == "use the manual checkout" && worktree_path == &path && branch == "branch-003"
+    ));
 }

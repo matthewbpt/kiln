@@ -429,3 +429,52 @@ async fn unusable_worktree_names_are_refused_before_creating_a_thread() {
     );
     assert!(!harness.home.path().join("worktrees").exists());
 }
+
+#[tokio::test]
+async fn launching_in_a_hand_made_worktree_uses_it_without_creating_or_removing_anything() {
+    let fake = FakeProvider::new();
+    let harness = Harness::start_fake(&fake).await;
+    let repo = init_repo();
+    let siblings = tempfile::tempdir().unwrap();
+    let worktree = siblings.path().canonicalize().unwrap().join("manual");
+    let path = worktree.to_str().unwrap();
+    git_at(repo.path(), &["worktree", "add", "-qb", "manual", path]);
+    let branches = git_at(repo.path(), &["branch", "--list"]);
+    let worktrees = git_at(repo.path(), &["worktree", "list", "--porcelain"]);
+
+    let mut rpc = harness.rpc().await;
+    project(
+        &mut rpc,
+        repo.path(),
+        json!([{
+            "id": "setup", "name": "Setup", "icon": "configure", "runOnWorktreeCreate": true,
+            "command": "touch setup-ran",
+        }]),
+    )
+    .await;
+    fake.script(|ctx| reply(ctx, "done"));
+    let mut input = launch("use my checkout");
+    input["workspaceStrategy"] =
+        json!({"type": "existing_worktree", "worktreePath": path, "branch": "manual"});
+    let launched = rpc.ok("orchestration.launchThread", input).await;
+    let thread = launched["threadId"].as_str().unwrap();
+    let finished = projection_when(&mut rpc, thread, done).await;
+    assert_eq!(finished["thread"]["branch"], "manual");
+    assert_eq!(finished["thread"]["worktreePath"], path);
+    assert_eq!(fake.opened()[0].cwd, worktree);
+    assert!(!worktree.join("setup-ran").exists());
+
+    rpc.ok(
+        "orchestration.dispatchCommand",
+        json!({
+            "type": "thread.delete", "commandId": "delete-manual", "threadId": thread,
+        }),
+    )
+    .await;
+    assert!(worktree.is_dir());
+    assert_eq!(git_at(repo.path(), &["branch", "--list"]), branches);
+    assert_eq!(
+        git_at(repo.path(), &["worktree", "list", "--porcelain"]),
+        worktrees
+    );
+}

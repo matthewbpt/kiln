@@ -1642,6 +1642,39 @@ impl ClientBackend {
         });
     }
 
+    fn read_draft_worktrees(
+        &self,
+        request_id: uuid::Uuid,
+        environment_id: EnvironmentId,
+        cwd: String,
+        cursor: u64,
+        branch: Option<String>,
+    ) {
+        let shared = self.shared.clone();
+        let client = self.shared.registry.get(environment_id.as_str());
+        self.shared.handle.spawn(async move {
+            let mut input = serde_json::json!({"cwd": cwd, "refKind": "local"});
+            if let Some(branch) = branch {
+                input["query"] = branch.into();
+                input["limit"] = 1.into();
+            } else {
+                input["limit"] = 200.into();
+                if cursor > 0 {
+                    input["cursor"] = cursor.into();
+                }
+            }
+            let result = match client {
+                None => Err("The environment is not available.".to_owned()),
+                Some(client) => client
+                    .call("vcs.listRefs", input)
+                    .await
+                    .map(|value| map::ref_list(&value))
+                    .map_err(|error| map::project_error(&error)),
+            };
+            shared.broadcast(Update::DraftWorktreesRead { request_id, result });
+        });
+    }
+
     /// Reads a thread folder's git status (the header's Git actions).
     fn load_git_status(&self, thread_id: ThreadId, environment_id: EnvironmentId, cwd: String) {
         let shared = self.shared.clone();
@@ -2261,6 +2294,7 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::SetScheduledTaskEnabled { .. }
         | Command::RunScheduledTask { .. }
         | Command::DeleteScheduledTask { .. }
+        | Command::ReadDraftWorktrees { .. }
         | Command::LoadRefs { .. }
         | Command::LoadGitStatus { .. }
         | Command::RunGitAction { .. }
@@ -2565,6 +2599,13 @@ impl Backend for ClientBackend {
                 "scheduledTasks.delete",
                 serde_json::json!({"id": id}),
             ),
+            Command::ReadDraftWorktrees {
+                request_id,
+                environment_id,
+                cwd,
+                cursor,
+                branch,
+            } => self.read_draft_worktrees(request_id, environment_id, cwd, cursor, branch),
             Command::LoadRefs {
                 environment_id,
                 cwd,

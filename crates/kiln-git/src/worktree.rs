@@ -165,6 +165,15 @@ pub struct WorktreeEntry {
     pub head: Option<String>,
     /// Short branch name; `None` when detached.
     pub branch: Option<String>,
+    /// Git reports that this registration can be pruned.
+    pub prunable: bool,
+}
+
+impl WorktreeEntry {
+    /// Whether a ref can advertise this checkout.
+    pub fn is_available(&self) -> bool {
+        !self.prunable && self.path.is_dir()
+    }
 }
 
 /// `path.resolve`: absolute and lexically normalised, without following symlinks.
@@ -466,9 +475,12 @@ pub async fn list_worktrees(repo: &Path) -> Result<Vec<WorktreeEntry>> {
                 path: PathBuf::from(path),
                 head: None,
                 branch: None,
+                prunable: false,
             });
         } else if let Some(entry) = current.as_mut() {
-            if let Some(head) = field.strip_prefix("HEAD ") {
+            if field == "prunable" || field.starts_with("prunable ") {
+                entry.prunable = true;
+            } else if let Some(head) = field.strip_prefix("HEAD ") {
                 entry.head = Some(head.to_string());
             } else if let Some(branch) = field.strip_prefix("branch ") {
                 entry.branch = Some(

@@ -424,6 +424,10 @@ impl Workspace {
     }
 
     fn move_palette_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.state.draft_worktrees_open() {
+            self.move_worktree_selection(delta, cx);
+            return;
+        }
         // The base-branch picker shares the palette's up / down keys.
         if self.branch_picker.is_some() {
             self.move_branch_selection(delta, cx);

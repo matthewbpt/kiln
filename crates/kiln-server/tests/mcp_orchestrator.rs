@@ -124,12 +124,31 @@ async fn an_agent_launches_reads_and_messages_threads_through_mcp() {
         .await
         .expect("status");
     assert_eq!(status["attached"], false);
+    let sibling = tempfile::tempdir().unwrap();
+    let path = sibling.path().join("gone");
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    };
+    git(&["worktree", "add", "-qb", "vanished", path.to_str().unwrap()]);
+    std::fs::remove_dir_all(path).unwrap();
     let refs = mcp
         .tool("t3_worktree_list", json!({}))
         .await
         .expect("worktrees");
     assert_eq!(refs["isRepo"], true);
     assert_eq!(refs["refs"][0]["name"], "main");
+    let gone = refs["refs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "vanished")
+        .unwrap();
+    assert_eq!(gone.get("worktreePath"), Some(&Value::Null));
     let preferences = json!({
         "favorites": [{"provider": "claudeAgent", "model": "fake-model"}],
         "providerModelPreferences": {"claudeAgent": {"hiddenModels": [], "modelOrder": ["fake-model"]}}

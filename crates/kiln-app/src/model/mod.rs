@@ -70,7 +70,7 @@ pub use discovery::{
 pub use draft::{
     BranchChoice, BranchPicker, BranchSearch, DraftTarget, GitRef, LaunchTarget, MachineChoice,
     NewThreadChoice, NewThreadDraft, REFS_PAGE_SIZE, RefList, WorkspaceMode, WorkspaceOption,
-    WorkspacePlan,
+    WorkspacePlan, WorktreeChoice, WorktreePicker, WorktreeSelection,
 };
 pub use files::{
     EntryKind, FileBody, FileDoc, FileEntry, FileRef, FileTree, FilesState, IMAGE_MAX_BYTES,
@@ -243,6 +243,11 @@ pub enum Update {
     LinkEnvironmentFinished {
         error: Option<String>,
         notice: Option<String>,
+    },
+    /// A page of local refs or a live branch check for the existing-worktree picker.
+    DraftWorktreesRead {
+        request_id: uuid::Uuid,
+        result: Result<RefList, String>,
     },
     /// A project's git refs (`vcs.listRefs`), answering a [`Command::LoadRefs`].
     RefsLoaded {
@@ -687,6 +692,14 @@ pub enum Command {
         branch: String,
         /// The branch the thread has now, so a thread that moved meanwhile is left alone.
         expected: Option<String>,
+    },
+    /// Read one local-ref page, or confirm a branch in its listed worktree.
+    ReadDraftWorktrees {
+        request_id: uuid::Uuid,
+        environment_id: EnvironmentId,
+        cwd: String,
+        cursor: u64,
+        branch: Option<String>,
     },
     /// List a project's git refs (`vcs.listRefs`); answered by [`Update::RefsLoaded`].
     LoadRefs {
@@ -1205,13 +1218,23 @@ impl AppState {
                 self.issue_states
                     .finish(&id, result, std::time::Instant::now());
             }
+            Update::DraftWorktreesRead { request_id, result } => {
+                out.follow_ups
+                    .extend(self.apply_draft_worktrees(request_id, result));
+            }
             Update::RefsLoaded {
                 environment_id,
                 cwd,
                 query,
                 cursor,
                 result,
-            } => self.apply_refs(&environment_id, &cwd, &query, cursor, result),
+            } => out.follow_ups.extend(self.apply_refs(
+                &environment_id,
+                &cwd,
+                &query,
+                cursor,
+                result,
+            )),
             Update::GitStatusLoaded { thread_id, result } => {
                 // A folder that cannot be read keeps what it showed: the next read may work.
                 if let Ok(status) = result {

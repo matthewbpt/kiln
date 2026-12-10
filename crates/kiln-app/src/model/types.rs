@@ -345,6 +345,8 @@ pub struct ThreadActivity {
     pub plan_ready: bool,
     /// A run is going (preparing, starting, running or waiting), as the server counts it.
     pub run_active: bool,
+    /// A run is still preparing its workspace.
+    pub preparing: bool,
     /// What desktop notifications key on (T3's `ThreadNotificationCoordinator`):
     /// the id of the thread's oldest open request, so a new request is told from the same one.
     pub pending_request_id: Option<String>,

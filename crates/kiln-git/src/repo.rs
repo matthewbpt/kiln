@@ -108,6 +108,7 @@ pub async fn list_refs(cwd: &Path, options: &ListRefs) -> Result<RefPage> {
         .await
         .unwrap_or_default()
         .into_iter()
+        .filter(crate::worktree::WorktreeEntry::is_available)
         .filter_map(|w| w.branch.map(|b| (b, w.path.display().to_string())))
         .collect();
 

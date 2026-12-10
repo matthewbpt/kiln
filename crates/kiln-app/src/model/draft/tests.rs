@@ -125,6 +125,7 @@ fn refs(names: &[(&str, bool, bool, bool)]) -> RefList {
                 is_remote,
                 current,
                 is_default,
+                worktree_path: None,
             })
             .collect(),
         next_cursor: None,
@@ -587,14 +588,17 @@ fn the_previous_worktree_is_the_projects_most_recently_used_one() {
 }
 
 #[test]
-fn with_no_previous_worktree_the_picker_offers_two_choices() {
+fn a_git_project_offers_existing_worktrees_without_a_previous_thread() {
     let s = drafting();
     let labels: Vec<_> = s
         .draft_workspace_options()
         .into_iter()
         .map(|o| o.label)
         .collect();
-    assert_eq!(labels, ["Current checkout", "New worktree"]);
+    assert_eq!(
+        labels,
+        ["Current checkout", "New worktree", "Existing worktree…"]
+    );
 }
 
 #[test]
@@ -1040,6 +1044,7 @@ fn page(names: &[&str], next: Option<u64>, total: u64) -> RefList {
                 is_remote: false,
                 current: false,
                 is_default: *n == "main",
+                worktree_path: None,
             })
             .collect(),
         next_cursor: next,
@@ -1404,4 +1409,309 @@ fn the_branch_name_field_requires_a_git_project() {
     assert!(!s.draft_branch_name_applies());
     s.start_draft(DraftTarget::NoProject(EnvironmentId::new("local")));
     assert!(!s.draft_branch_name_applies());
+}
+
+#[test]
+fn existing_worktree_launch_preserves_the_new_branch_name_and_rechecks_restored_drafts() {
+    let mut s = drafting();
+    s.set_draft_workspace(WorkspaceMode::NewWorktree);
+    s.set_draft_branch_name("typed/name");
+    s.set_draft("first message");
+    let pick = WorktreeSelection {
+        branch: "manual".into(),
+        path: "/Users/m/manual".into(),
+    };
+    let Some(Command::ReadDraftWorktrees { request_id, .. }) = s.open_draft_worktrees() else {
+        panic!("expected a worktree listing");
+    };
+    let mut listed = main_and_feature();
+    listed.refs[1].name = pick.branch.clone();
+    listed.refs[1].worktree_path = Some(pick.path.clone());
+    s.apply(Update::DraftWorktreesRead {
+        request_id,
+        result: Ok(listed.clone()),
+    });
+    let Some(Command::ReadDraftWorktrees {
+        request_id, cwd, ..
+    }) = s.pick_draft_worktree(&pick)
+    else {
+        panic!("expected a live confirmation");
+    };
+    assert_eq!(cwd, pick.path);
+    let mut confirmed = main_and_feature();
+    confirmed.refs[0].name = pick.branch.clone();
+    s.apply(Update::DraftWorktreesRead {
+        request_id,
+        result: Ok(confirmed),
+    });
+    assert_eq!(s.draft_branch_picker().unwrap().label, "manual");
+    assert!(!s.draft_branch_name_applies());
+    let Command::LaunchThread {
+        thread_id,
+        workspace,
+        ..
+    } = launch(s.submit_composer(t(1)))
+    else {
+        panic!("expected an existing-worktree launch");
+    };
+    assert_eq!(
+        workspace,
+        WorkspacePlan::ExistingWorktree {
+            worktree_path: pick.path.clone(),
+            branch: Some(pick.branch.clone()),
+        }
+    );
+    s.apply(Update::LaunchFailed {
+        thread_id,
+        message: "temporarily unavailable".into(),
+    });
+    s.select(&ThreadId::new("n1"));
+    let restore = |s: &mut AppState, project_refs| {
+        let Some(Command::LoadRefs {
+            environment_id,
+            cwd,
+            query,
+            cursor,
+        }) = s.start_draft(DraftTarget::Project(ProjectId::new("rust")))
+        else {
+            panic!("restoring an existing-worktree draft should refresh the project's refs");
+        };
+        let outcome = s.apply(Update::RefsLoaded {
+            environment_id,
+            cwd,
+            query,
+            cursor,
+            result: Ok(project_refs),
+        });
+        let [Command::ReadDraftWorktrees { request_id, .. }] = outcome.follow_ups.as_slice() else {
+            panic!("the restored worktree selection should also be revalidated");
+        };
+        *request_id
+    };
+    let request_id = restore(&mut s, listed.clone());
+    assert!(s.submit_composer(t(2)).is_none(), "wait for the listing");
+    s.apply(Update::DraftWorktreesRead {
+        request_id,
+        result: Ok(listed),
+    });
+    assert_eq!(s.draft_branch_picker().unwrap().label, "manual");
+
+    s.select(&ThreadId::new("n1"));
+    let fresh = refs(&[("new-checkout", false, true, true)]);
+    let request_id = restore(&mut s, fresh.clone());
+    s.apply(Update::DraftWorktreesRead {
+        request_id,
+        result: Ok(fresh),
+    });
+    assert_eq!(
+        s.new_thread_draft().unwrap().workspace,
+        WorkspaceMode::CurrentCheckout
+    );
+    assert_eq!(s.draft_branch_picker().unwrap().label, "new-checkout");
+    let Command::LaunchThread {
+        thread_id,
+        workspace,
+        ..
+    } = launch(s.submit_composer(t(3)))
+    else {
+        panic!("expected a current-checkout launch");
+    };
+    assert_eq!(
+        workspace,
+        WorkspacePlan::Root {
+            branch: Some("new-checkout".into())
+        }
+    );
+    s.apply(Update::LaunchFailed {
+        thread_id,
+        message: "temporarily unavailable".into(),
+    });
+    s.set_draft_workspace(WorkspaceMode::NewWorktree);
+    assert_eq!(
+        s.draft_effective_branch_name().as_deref(),
+        Some("typed/name")
+    );
+}
+
+#[test]
+fn the_worktree_picker_pages_searches_and_ignores_stale_confirmations() {
+    let mut s = drafting();
+    let root = s.draft_project().unwrap().workspace_root.clone();
+    let pick = WorktreeSelection {
+        branch: "manual".into(),
+        path: "/checkout/Manual".into(),
+    };
+    let other = WorktreeSelection {
+        branch: "other".into(),
+        path: "/checkout/Other".into(),
+    };
+    let preparing = WorktreeSelection {
+        branch: "busy".into(),
+        path: "/checkout/Busy".into(),
+    };
+    for (id, project, checkout, archived, setting_up, running) in [
+        ("manual-old", "rust", &pick, true, false, false),
+        ("manual-now", "notes", &pick, false, false, true),
+        ("manual-remote", "rust-yoga", &pick, false, true, true),
+        ("building", "rust", &preparing, false, true, true),
+    ] {
+        let mut shell = thread(id, project, 1);
+        shell.worktree_path = Some(checkout.path.clone());
+        shell.archived = archived;
+        shell.activity.preparing = setting_up;
+        shell.activity.run_active = running;
+        s.apply(Update::ThreadUpserted(shell));
+    }
+
+    let read = |command| match command {
+        Some(Command::ReadDraftWorktrees {
+            request_id,
+            environment_id,
+            cwd,
+            cursor,
+            branch,
+        }) => (request_id, environment_id, cwd, cursor, branch),
+        other => panic!("expected a worktree read, got {other:?}"),
+    };
+    let complete = |s: &mut AppState, request_id, result| {
+        s.apply(Update::DraftWorktreesRead { request_id, result })
+    };
+    let (closed, _, _, _, _) = read(s.open_draft_worktrees());
+    assert!(s.close_draft_worktrees().is_none());
+    let (first, env, cwd, cursor, branch) = read(s.open_draft_worktrees());
+    assert_eq!(
+        (env.as_str(), cwd.as_str(), cursor, branch),
+        ("local", root.as_str(), 0, None)
+    );
+    complete(&mut s, closed, Err("stale".into()));
+    assert!(s.draft_worktree_picker("").unwrap().loading);
+
+    let mut first_page = refs(&[
+        ("current", false, true, false),
+        ("parent", false, false, false),
+        ("missing", false, false, false),
+    ]);
+    first_page.refs[0].worktree_path = Some("/somewhere-else".into());
+    first_page.refs[1].worktree_path = Some(
+        std::path::Path::new(&root)
+            .parent()
+            .unwrap()
+            .display()
+            .to_string(),
+    );
+    first_page.next_cursor = Some(200);
+    let mut follow = complete(&mut s, first, Ok(first_page)).follow_ups;
+    let (second, _, _, cursor, _) = read(follow.pop());
+    assert_eq!(cursor, 200);
+    let mut final_page = refs(&[
+        ("busy", false, false, false),
+        ("manual", false, false, false),
+        ("other", false, false, false),
+    ]);
+    for (reference, checkout) in final_page.refs.iter_mut().zip([&preparing, &pick, &other]) {
+        reference.worktree_path = Some(checkout.path.clone());
+    }
+    complete(&mut s, second, Ok(final_page));
+    let picker = s.draft_worktree_picker("").unwrap();
+    assert_eq!(
+        picker
+            .choices
+            .iter()
+            .map(|row| row.checkout.branch.as_str())
+            .collect::<Vec<_>>(),
+        ["busy", "manual", "other"]
+    );
+    assert!(picker.choices[0].preparing);
+    assert!(s.pick_draft_worktree(&preparing).is_none());
+    let manual = s
+        .draft_worktree_picker("CHECKOUT/MAN")
+        .unwrap()
+        .choices
+        .pop()
+        .unwrap();
+    assert_eq!(manual.checkout, pick);
+    assert_eq!(manual.threads, 2);
+    assert!(manual.running);
+    assert!(!manual.preparing);
+    assert!(
+        s.draft_worktree_picker("nothing")
+            .unwrap()
+            .choices
+            .is_empty()
+    );
+
+    let (older, _, cwd, _, branch) = read(s.pick_draft_worktree(&pick));
+    assert_eq!(cwd, pick.path);
+    assert_eq!(branch.as_deref(), Some("manual"));
+    let (latest, _, _, _, _) = read(s.pick_draft_worktree(&other));
+    let confirmed = refs(&[("manual", false, true, false)]);
+    complete(&mut s, older, Ok(confirmed.clone()));
+    assert_eq!(
+        s.new_thread_draft().unwrap().workspace,
+        WorkspaceMode::CurrentCheckout
+    );
+    complete(&mut s, latest, Ok(confirmed.clone()));
+    assert!(
+        s.draft_worktree_picker("")
+            .unwrap()
+            .error
+            .unwrap()
+            .contains("/checkout/Other")
+    );
+    let (success, _, _, _, _) = read(s.pick_draft_worktree(&pick));
+    complete(&mut s, success, Ok(confirmed));
+    assert!(!s.draft_worktrees_open());
+
+    s.set_draft("first message");
+    let Some(Command::LaunchThread {
+        thread_id,
+        workspace,
+        ..
+    }) = s.submit_composer(t(1))
+    else {
+        panic!("expected an existing-worktree launch");
+    };
+    assert_eq!(
+        workspace,
+        WorkspacePlan::ExistingWorktree {
+            worktree_path: pick.path.clone(),
+            branch: Some(pick.branch)
+        }
+    );
+    s.apply(Update::LaunchFailed {
+        thread_id,
+        message: "folder is gone".into(),
+    });
+    assert_eq!(s.draft(), "first message");
+    assert_eq!(
+        s.new_thread_draft().unwrap().error.as_deref(),
+        Some("folder is gone")
+    );
+    let Some(Command::LoadRefs {
+        environment_id,
+        cwd,
+        ..
+    }) = s.set_draft_machine(&EnvironmentId::new("yoga"))
+    else {
+        panic!("expected to read the remote project's refs");
+    };
+    assert_eq!(
+        s.new_thread_draft().unwrap().workspace,
+        WorkspaceMode::CurrentCheckout
+    );
+    assert_eq!(s.new_thread_draft().unwrap().existing_worktree, None);
+    assert_eq!(s.draft(), "first message");
+
+    s.apply(Update::RefsLoaded {
+        environment_id,
+        cwd,
+        cursor: 0,
+        query: String::new(),
+        result: Ok(main_and_feature()),
+    });
+    let (_, environment, cwd, cursor, branch) = read(s.open_draft_worktrees());
+    assert_eq!(
+        (environment.as_str(), cwd.as_str(), cursor, branch),
+        ("yoga", "/home/m/kiln", 0, None)
+    );
 }

@@ -590,6 +590,7 @@ fn thread_activity(shell: &wire::ThreadShell) -> ThreadActivity {
         plan_ready: shell.interaction_mode == wire::InteractionMode::Plan
             && shell.has_actionable_proposed_plan,
         run_active: shell.activity_run_status.flatten().is_some(),
+        preparing: shell.activity_run_status.flatten() == Some(wire::RunStatus::Preparing),
         pending_request_id: shell
             .pending_runtime_request
             .as_ref()
@@ -2142,6 +2143,7 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
         | Command::SetScheduledTaskEnabled { .. }
         | Command::RunScheduledTask { .. }
         | Command::DeleteScheduledTask { .. }
+        | Command::ReadDraftWorktrees { .. }
         | Command::LoadRefs { .. }
         | Command::LoadGitStatus { .. }
         | Command::RunGitAction { .. }
@@ -2434,6 +2436,10 @@ pub fn ref_list(result: &Value) -> RefList {
                     is_remote: flag(r, "isRemote"),
                     current: flag(r, "current"),
                     is_default: flag(r, "isDefault"),
+                    worktree_path: r
+                        .get("worktreePath")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
                 })
             })
             .collect(),

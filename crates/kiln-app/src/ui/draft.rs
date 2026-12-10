@@ -103,9 +103,20 @@ impl Workspace {
                 .icon(match draft.workspace {
                     WorkspaceMode::CurrentCheckout => IconName::Folder,
                     WorkspaceMode::NewWorktree => IconName::FolderGit2,
-                    WorkspaceMode::PreviousWorktree => IconName::FolderGit,
+                    WorkspaceMode::PreviousWorktree | WorkspaceMode::ExistingWorktree => {
+                        IconName::FolderGit
+                    }
                 })
-                .label(current.map_or_else(String::new, |o| o.label))
+                .when_some(draft.existing_worktree.as_ref(), |button, pick| {
+                    let folder = crate::model::projects::project_title(&pick.path);
+                    let label = format!("Worktree · {folder}");
+                    button
+                        .accessibility_label(label.clone())
+                        .child(div().min_w_0().max_w(px(144.)).truncate().child(label))
+                })
+                .when(draft.existing_worktree.is_none(), |button| {
+                    button.label(current.map_or_else(String::new, |o| o.label))
+                })
                 .dropdown_caret(true)
                 .dropdown_menu({
                     let entity = entity.clone();
@@ -113,6 +124,29 @@ impl Workspace {
                         menu = menu.label("Workspace");
                         for option in &options {
                             let (mode, entity) = (option.mode, entity.clone());
+                            if mode == WorkspaceMode::ExistingWorktree {
+                                let activate =
+                                    move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                                        let _ = entity.update(cx, |this, cx| {
+                                            this.open_worktree_picker(window, cx)
+                                        });
+                                    };
+                                let click = activate.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::element(move |_, _| {
+                                        div()
+                                            .id("draft-existing-worktree")
+                                            .test_support()
+                                            .role(gpui::Role::MenuItem)
+                                            .aria_label("Existing worktree…")
+                                            .on_click(click.clone())
+                                            .child("Existing worktree…")
+                                    })
+                                    .checked(option.selected)
+                                    .on_click(activate),
+                                );
+                                continue;
+                            }
                             let label = match &option.detail {
                                 Some(detail) => format!("{} · {detail}", option.label),
                                 None => option.label.clone(),
@@ -148,6 +182,11 @@ impl Workspace {
                 .into_any_element()
         });
 
+        let error = self
+            .state
+            .draft_worktree_validation_error()
+            .map(str::to_owned)
+            .or(draft.error);
         let branch_name = self.render_draft_branch_name(window, cx);
         let mode_picker = runtime_mode_button(draft.runtime_mode, entity);
 
@@ -232,7 +271,7 @@ impl Workspace {
                     })
                     .child(self.render_composer(window, cx))
                     .child(pickers)
-                    .when_some(draft.error.clone(), |d, message| {
+                    .when_some(error, |d, message| {
                         d.child(
                             div()
                                 .id("draft-error")
