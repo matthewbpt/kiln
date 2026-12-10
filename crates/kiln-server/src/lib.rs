@@ -118,6 +118,10 @@ pub struct ServerOptions {
     pub settle_script_slot_timeout: Duration,
     /// The environment terminal shells start from. `None`: the server's own.
     pub terminal_env: Option<Vec<(String, String)>>,
+    /// The transcripts `server.getUsageSummary` reads. `None`: the user's own.
+    pub usage_roots: Option<usage::Roots>,
+    /// Where usage prices come from.
+    pub usage_prices: Arc<dyn usage::PriceSource>,
 }
 
 impl ServerOptions {
@@ -142,6 +146,8 @@ impl ServerOptions {
             scheduler: None,
             settle_script_slot_timeout: settle_scripts::SLOT_TIMEOUT,
             terminal_env: None,
+            usage_roots: None,
+            usage_prices: Arc::new(usage::LiteLlm),
         }
     }
 }
@@ -302,7 +308,15 @@ impl App {
         secrets::register(&mut registry, &self.state.orchestrator);
         import::register(&mut registry, &self.state.orchestrator);
         thread_search::register(&mut registry, &self.state.orchestrator);
-        usage::register(&mut registry, user_home());
+        usage::register(
+            &mut registry,
+            self.state.home.clone(),
+            self.options
+                .usage_roots
+                .clone()
+                .unwrap_or_else(|| usage::Roots::of_home(&user_home())),
+            self.options.usage_prices.clone(),
+        );
         self.peer.register(&mut registry);
         workspace::register(&mut registry, &self.state.orchestrator);
         vcs_rpc::register(

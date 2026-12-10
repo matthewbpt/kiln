@@ -46,6 +46,9 @@ pub fn options(home: &std::path::Path) -> ServerOptions {
     options.text_generation = Some(Arc::new(kiln_server::git_actions::text::Heuristic));
     // Never the real `tailscale` CLI.
     options.tailscale_status = None;
+    // Never the user's own transcripts, and never the price list on the network.
+    options.usage_roots = Some(kiln_server::usage::Roots::within(&home.join("agents")));
+    options.usage_prices = Arc::new(kiln_server::usage::StaticPrices::default());
     options
 }
 

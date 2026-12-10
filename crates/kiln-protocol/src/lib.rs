@@ -15,3 +15,4 @@ pub mod server_config;
 pub mod terminal;
 pub mod thread_link;
 pub mod time;
+pub mod usage;
