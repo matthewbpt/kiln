@@ -531,14 +531,12 @@ impl AppState {
                 self.expand_project_group(project);
             }
             self.selected = None;
-            let validate = draft.existing_worktree.is_some();
-            draft.recheck_worktree = validate;
+            draft.recheck_worktree = draft.existing_worktree.is_some();
+            if draft.recheck_worktree {
+                draft.refs_pending.push((String::new(), 0));
+            }
             self.new_draft = Some(draft);
-            return if validate {
-                self.read_draft_worktrees(false)
-            } else {
-                self.refs_command()
-            };
+            return self.refs_command();
         }
         let (model, runtime_mode) = self.initial_selection(project_id.as_ref(), &environment_id);
         if let Some(project) = &project_id {
@@ -1040,41 +1038,46 @@ impl AppState {
         query: &str,
         cursor: u64,
         result: Result<RefList, String>,
-    ) {
+    ) -> Option<Command> {
         let Some(Command::LoadRefs {
             environment_id: wanted_env,
             cwd: wanted_cwd,
             ..
         }) = self.refs_command()
         else {
-            return;
+            return None;
         };
         if &wanted_env != environment_id || wanted_cwd != cwd {
-            return;
+            return None;
         }
-        let Some(draft) = &mut self.new_draft else {
-            return;
-        };
+        let draft = self.new_draft.as_mut()?;
         let searching = draft.branch_search.as_ref().map(|s| s.query.as_str());
         if query.is_empty() {
+            let awaited = draft.finish_refs(query, cursor);
+            let restore_selection = cursor == 0
+                && awaited
+                && draft.recheck_worktree
+                && draft.existing_worktree.is_some()
+                && draft.worktree_read.is_none();
             let page = match result {
                 Ok(page) => page,
+                Err(_) if restore_selection => return self.read_draft_worktrees(false),
                 // A folder the machine cannot read refs from is treated as no repository.
                 Err(_) if cursor == 0 => RefList::default(),
                 Err(message) => {
                     // Only the list on show has anything to say about it.
-                    if draft.finish_refs(query, cursor) && draft.branch_search.is_none() {
+                    if awaited && draft.branch_search.is_none() {
                         draft.refs_error = Some(message);
                     }
-                    return;
+                    return None;
                 }
             };
-            draft.finish_refs(query, cursor);
             if cursor == 0 {
                 if !page.is_repo {
                     draft.workspace = WorkspaceMode::CurrentCheckout;
                     draft.existing_worktree = None;
                     draft.worktree_read = None;
+                    draft.recheck_worktree = false;
                 }
                 // A remembered base branch this repository does not have is forgotten (when the
                 // whole list is in hand, so it cannot be hiding on a later page).
@@ -1085,6 +1088,9 @@ impl AppState {
                     draft.base_branch = None;
                 }
                 draft.refs = Some(page);
+                if restore_selection && draft.existing_worktree.is_some() {
+                    return self.read_draft_worktrees(false);
+                }
             } else if let Some(list) = &mut draft.refs
                 && list.refs.len() as u64 == cursor
             {
@@ -1107,6 +1113,7 @@ impl AppState {
                 Err(message) => draft.refs_error = Some(message),
             }
         }
+        None
     }
 
     // ---- sending -------------------------------------------------------------------
@@ -1157,6 +1164,10 @@ impl AppState {
     pub(super) fn draft_can_send(&self) -> bool {
         self.new_draft.as_ref().is_some_and(|d| {
             d.launching.is_none()
+                && !d
+                    .refs_pending
+                    .iter()
+                    .any(|(query, cursor)| query.is_empty() && *cursor == 0)
                 && (!d.text.trim().is_empty() || !d.attachments.is_empty())
                 && self.draft_workspace_plan().is_some()
         })

@@ -1424,12 +1424,12 @@ fn existing_worktree_launch_preserves_the_new_branch_name_and_rechecks_restored_
     let Some(Command::ReadDraftWorktrees { request_id, .. }) = s.open_draft_worktrees() else {
         panic!("expected a worktree listing");
     };
-    let mut refs = main_and_feature();
-    refs.refs[1].name = pick.branch.clone();
-    refs.refs[1].worktree_path = Some(pick.path.clone());
+    let mut listed = main_and_feature();
+    listed.refs[1].name = pick.branch.clone();
+    listed.refs[1].worktree_path = Some(pick.path.clone());
     s.apply(Update::DraftWorktreesRead {
         request_id,
-        result: Ok(refs.clone()),
+        result: Ok(listed.clone()),
     });
     let Some(Command::ReadDraftWorktrees {
         request_id, cwd, ..
@@ -1466,29 +1466,66 @@ fn existing_worktree_launch_preserves_the_new_branch_name_and_rechecks_restored_
         message: "temporarily unavailable".into(),
     });
     s.select(&ThreadId::new("n1"));
-    let target = DraftTarget::Project(ProjectId::new("rust"));
-    let Some(Command::ReadDraftWorktrees { request_id, .. }) = s.start_draft(target.clone()) else {
-        panic!("expected restored draft to revalidate its selection");
+    let restore = |s: &mut AppState, project_refs| {
+        let Some(Command::LoadRefs {
+            environment_id,
+            cwd,
+            query,
+            cursor,
+        }) = s.start_draft(DraftTarget::Project(ProjectId::new("rust")))
+        else {
+            panic!("restoring an existing-worktree draft should refresh the project's refs");
+        };
+        let outcome = s.apply(Update::RefsLoaded {
+            environment_id,
+            cwd,
+            query,
+            cursor,
+            result: Ok(project_refs),
+        });
+        let [Command::ReadDraftWorktrees { request_id, .. }] = outcome.follow_ups.as_slice() else {
+            panic!("the restored worktree selection should also be revalidated");
+        };
+        *request_id
     };
+    let request_id = restore(&mut s, listed.clone());
     assert!(s.submit_composer(t(2)).is_none(), "wait for the listing");
     s.apply(Update::DraftWorktreesRead {
         request_id,
-        result: Ok(refs),
+        result: Ok(listed),
     });
     assert_eq!(s.draft_branch_picker().unwrap().label, "manual");
 
     s.select(&ThreadId::new("n1"));
-    let Some(Command::ReadDraftWorktrees { request_id, .. }) = s.start_draft(target) else {
-        panic!("expected restored draft to revalidate its selection");
-    };
+    let fresh = refs(&[("new-checkout", false, true, true)]);
+    let request_id = restore(&mut s, fresh.clone());
     s.apply(Update::DraftWorktreesRead {
         request_id,
-        result: Ok(main_and_feature()),
+        result: Ok(fresh),
     });
     assert_eq!(
         s.new_thread_draft().unwrap().workspace,
         WorkspaceMode::CurrentCheckout
     );
+    assert_eq!(s.draft_branch_picker().unwrap().label, "new-checkout");
+    let Command::LaunchThread {
+        thread_id,
+        workspace,
+        ..
+    } = launch(s.submit_composer(t(3)))
+    else {
+        panic!("expected a current-checkout launch");
+    };
+    assert_eq!(
+        workspace,
+        WorkspacePlan::Root {
+            branch: Some("new-checkout".into())
+        }
+    );
+    s.apply(Update::LaunchFailed {
+        thread_id,
+        message: "temporarily unavailable".into(),
+    });
     s.set_draft_workspace(WorkspaceMode::NewWorktree);
     assert_eq!(
         s.draft_effective_branch_name().as_deref(),

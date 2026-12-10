@@ -107,10 +107,16 @@ impl Workspace {
                         IconName::FolderGit
                     }
                 })
-                .label(draft.existing_worktree.as_ref().map_or_else(
-                    || current.map_or_else(String::new, |o| o.label),
-                    |pick| format!("Worktree · {}", pick.path),
-                ))
+                .when_some(draft.existing_worktree.as_ref(), |button, pick| {
+                    let folder = crate::model::projects::project_title(&pick.path);
+                    let label = format!("Worktree · {folder}");
+                    button
+                        .accessibility_label(label.clone())
+                        .child(div().min_w_0().max_w(px(144.)).truncate().child(label))
+                })
+                .when(draft.existing_worktree.is_none(), |button| {
+                    button.label(current.map_or_else(String::new, |o| o.label))
+                })
                 .dropdown_caret(true)
                 .dropdown_menu({
                     let entity = entity.clone();

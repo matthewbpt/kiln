@@ -7033,6 +7033,8 @@ fn the_existing_worktree_picker_names_controls_and_launches_the_keyboard_pick(
     let (window, workspace, commands, _, pushed) = open_with_hooks(cx);
     let tx = pushed.borrow().clone().unwrap();
     let root = "~/Projects/kiln";
+    let folder = "someone-727679a9-with-a-deliberately-long-checkout-folder-name";
+    let path = format!("/work/manual/{folder}");
     step_in(cx, window, &|window, cx| {
         window.render_frame(cx);
         window.press("secondary-shift-n", cx);
@@ -7101,7 +7103,7 @@ fn the_existing_worktree_picker_names_controls_and_launches_the_keyboard_pick(
     let mut list = refs_page(1, 3, None, 3);
     list.refs[0].worktree_path = Some("/work/archive/one".into());
     list.refs[1].worktree_path = Some("/work/manual/one".into());
-    list.refs[2].worktree_path = Some("/work/manual/two".into());
+    list.refs[2].worktree_path = Some(path.clone());
     tx.try_send(Update::DraftWorktreesRead {
         request_id,
         result: Ok(list),
@@ -7116,7 +7118,7 @@ fn the_existing_worktree_picker_names_controls_and_launches_the_keyboard_pick(
         let row = window.find(("draft-worktree-row", 1usize));
         assert_eq!(
             row.label(),
-            Some("Worktree branch-003 at /work/manual/two, 0 threads")
+            Some(format!("Worktree branch-003 at {path}, 0 threads").as_str())
         );
         assert_eq!(row.role(), Some(gpui::Role::Button));
         window.click(("draft-worktree-row", 0usize), cx);
@@ -7129,7 +7131,7 @@ fn the_existing_worktree_picker_names_controls_and_launches_the_keyboard_pick(
     });
     let (request_id, cwd, branch) = last_read();
     assert_ne!(request_id, older);
-    assert_eq!(cwd, "/work/manual/two");
+    assert_eq!(cwd, path);
     assert_eq!(branch.as_deref(), Some("branch-003"));
     let mut confirmed = refs_page(3, 1, None, 1);
     confirmed.refs[0].current = true;
@@ -7143,14 +7145,19 @@ fn the_existing_worktree_picker_names_controls_and_launches_the_keyboard_pick(
         window.render_frame(cx);
         assert!(window.try_find("draft-worktree-picker").is_none());
         assert_eq!(window.find("draft-branch").label(), Some("branch-003"));
+        let button = window.find("draft-workspace");
         assert_eq!(
-            window.find("draft-workspace").label(),
-            Some("Worktree · /work/manual/two")
+            button.label(),
+            Some(format!("Worktree · {folder}").as_str())
+        );
+        assert!(
+            button.bounds().size.width < px(200.),
+            "the label has a width cap"
         );
         window.press("enter", cx);
     });
     assert!(matches!(commands.borrow().last(),
         Some(Command::LaunchThread { text, workspace: WorkspacePlan::ExistingWorktree { worktree_path, branch: Some(branch) }, .. })
-        if text == "use the manual checkout" && worktree_path == "/work/manual/two" && branch == "branch-003"
+        if text == "use the manual checkout" && worktree_path == &path && branch == "branch-003"
     ));
 }

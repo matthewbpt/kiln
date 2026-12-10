@@ -1228,7 +1228,13 @@ impl AppState {
                 query,
                 cursor,
                 result,
-            } => self.apply_refs(&environment_id, &cwd, &query, cursor, result),
+            } => out.follow_ups.extend(self.apply_refs(
+                &environment_id,
+                &cwd,
+                &query,
+                cursor,
+                result,
+            )),
             Update::GitStatusLoaded { thread_id, result } => {
                 // A folder that cannot be read keeps what it showed: the next read may work.
                 if let Ok(status) = result {
