@@ -51,6 +51,7 @@ pub enum WorkspacePlan {
     },
     Worktree {
         base_ref: String,
+        branch: Option<String>,
         start_from_origin: bool,
     },
 }
@@ -132,6 +133,8 @@ pub struct NewThreadDraft {
     pub workspace_explicit: bool,
     /// The base branch picked for a new worktree; the project's default branch until then.
     pub base_branch: Option<String>,
+    /// The optional name typed for this draft's new worktree branch.
+    pub branch_name: String,
     pub start_from_origin: bool,
     /// The project's refs, once its machine has answered.
     pub refs: Option<RefList>,
@@ -541,6 +544,7 @@ impl AppState {
             workspace,
             workspace_explicit: false,
             base_branch,
+            branch_name: String::new(),
             start_from_origin: true,
             refs: None,
             branch_search: None,
@@ -573,13 +577,16 @@ impl AppState {
         self.draft_key(&draft.environment_id, draft.project_id.as_ref())
     }
 
-    /// Sets the draft aside (when it holds a message) as the user leaves it for a thread or
-    /// another project; it comes back with [`AppState::start_draft`].
+    /// Keeps the draft when the user leaves it for a thread or another project and it holds
+    /// a message, attachments or a branch name. It comes back with [`AppState::start_draft`].
     pub(super) fn stash_draft(&mut self) {
         let Some(mut draft) = self.new_draft.take() else {
             return;
         };
-        if draft.text.trim().is_empty() && draft.attachments.is_empty() && draft.launching.is_none()
+        if draft.text.trim().is_empty()
+            && draft.branch_name.is_empty()
+            && draft.attachments.is_empty()
+            && draft.launching.is_none()
         {
             return;
         }
@@ -722,6 +729,7 @@ impl AppState {
         let command = self.start_draft(target);
         if let Some(draft) = &mut self.new_draft {
             draft.text = std::mem::take(&mut moved.text);
+            draft.branch_name = std::mem::take(&mut moved.branch_name);
             draft.runtime_mode = moved.runtime_mode;
             if moved.workspace_explicit && moved.workspace != WorkspaceMode::PreviousWorktree {
                 draft.workspace = moved.workspace;
@@ -948,6 +956,37 @@ impl AppState {
         }
     }
 
+    pub fn draft_branch_name_applies(&self) -> bool {
+        self.new_draft.as_ref().is_some_and(|draft| {
+            draft.project_id.is_some()
+                && draft.workspace == WorkspaceMode::NewWorktree
+                && draft.refs.as_ref().is_some_and(|refs| refs.is_repo)
+        })
+    }
+
+    pub fn set_draft_branch_name(&mut self, name: &str) {
+        if self.draft_branch_name_applies()
+            && let Some(draft) = &mut self.new_draft
+            && draft.launching.is_none()
+        {
+            draft.branch_name = name.to_owned();
+        }
+    }
+
+    /// Matches T3's sanitizeNewRefName. Git allows Unicode whitespace in a ref.
+    pub fn draft_effective_branch_name(&self) -> Option<String> {
+        if !self.draft_branch_name_applies() {
+            return None;
+        }
+        let name = &self.new_draft.as_ref()?.branch_name;
+        let normalized = name
+            .split([' ', '\t', '\n', '\r', '\x0b', '\x0c'])
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("-");
+        (!normalized.is_empty()).then_some(normalized)
+    }
+
     pub fn set_draft_start_from_origin(&mut self, on: bool) {
         if let Some(draft) = &mut self.new_draft {
             draft.start_from_origin = on;
@@ -1049,6 +1088,7 @@ impl AppState {
                 let refs = draft.refs.as_ref()?;
                 Some(WorkspacePlan::Worktree {
                     base_ref: draft_base(draft, refs)?.to_owned(),
+                    branch: self.draft_effective_branch_name(),
                     start_from_origin: draft.start_from_origin,
                 })
             }

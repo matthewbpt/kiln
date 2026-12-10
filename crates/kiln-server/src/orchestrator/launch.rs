@@ -7,6 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
+use kiln_git::worktree::{NewBranchRefusal, new_branch_refusal};
 use kiln_protocol::ids::ThreadId;
 use kiln_protocol::orchestration::{
     Actor, ChatAttachment, Command, CreationSource, InteractionMode, LinkOrigin, LinkedThread,
@@ -85,12 +86,16 @@ impl Orchestrator {
             message,
         };
         let dispatch_failed = |e: DispatchError| fail(e.to_string());
-        let thread_id = ThreadId::new(
-            input
-                .thread_id
-                .clone()
-                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
-        );
+        let thread_id = ThreadId::new(match &input.thread_id {
+            Some(id) => id.clone(),
+            None => {
+                let command_id = input.command_id.as_str().into();
+                self.blocking(move |store| store.accepted_thread_create_id(&command_id))
+                    .await
+                    .map_err(dispatch_failed)?
+                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
+            }
+        });
         let receipt = CommandReceipt {
             command_id: input.command_id.as_str().into(),
             aggregate_kind: AggregateKind::Thread,
@@ -169,6 +174,29 @@ impl Orchestrator {
                     claimed_folder = Some(folder);
                 }
             }
+        } else if let WorkspaceStrategy::Worktree {
+            branch: Some(branch),
+            ..
+        } = &strategy
+            && let Some(refusal) = new_branch_refusal(
+                Path::new(&project.workspace_root),
+                branch,
+                &crate::server_settings::worktree_branch_prefix(&self.inner.home),
+            )
+            .await
+        {
+            let title = &project.title;
+            return Err(fail(match refusal {
+                NewBranchRefusal::Invalid => {
+                    format!("Branch \"{branch}\" is not a valid Git branch name.")
+                }
+                NewBranchRefusal::Exists => {
+                    format!("Branch \"{branch}\" already exists in project \"{title}\".")
+                }
+                NewBranchRefusal::Conflicts(existing) => format!(
+                    "Branch \"{branch}\" cannot be created in project \"{title}\": branch \"{existing}\" exists."
+                ),
+            }));
         }
         // A launch with a message into a new worktree starts its run `preparing`: the thread
         // exists at once and the worktree, branch name and setup script follow in the background.

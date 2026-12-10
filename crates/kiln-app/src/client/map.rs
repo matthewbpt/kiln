@@ -2392,10 +2392,11 @@ pub fn wire_workspace_strategy(plan: &WorkspacePlan) -> wire::WorkspaceStrategy 
         },
         WorkspacePlan::Worktree {
             base_ref,
+            branch,
             start_from_origin,
         } => wire::WorkspaceStrategy::Worktree {
             base_ref: base_ref.clone(),
-            branch: None,
+            branch: branch.clone(),
             // The web client sends the flag only when it is on.
             start_from_origin: start_from_origin.then_some(true),
             repositories: None,

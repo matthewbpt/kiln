@@ -1009,6 +1009,21 @@ The input (`orchestrationV2.ts:4186`) takes `workspaceStrategy` (`:785`):
 - `{type:"existing_worktree", worktreePath, branch?}`.
 - `{type:"worktree", baseRef, branch?, startFromOrigin?, repositories?}`: create a new worktree.
 
+Kiln checks an explicit new-worktree branch before creating the thread or workspace, including
+launches without an initial message. Accepted command replays, reused threads and scratch projects
+bypass this check. Git validates the literal local branch name. An existing local branch or a
+parent/child ref conflict is refused with the T3 project and branch message in
+`OrchestrationV2ThreadLaunchError {commandId, projectId, message}`. When `core.ignorecase` is
+enabled, the comparison ignores case. Temporary-looking names still skip the nesting check,
+so provisioning can flatten them. If Git cannot inspect the repository, provisioning reports the
+failure. A branch won by a concurrent creator can still fail workspace preparation.
+
+Kiln's desktop draft offers **Branch name (auto)** for a new worktree in a Git project. It trims
+ASCII whitespace and replaces each internal run with a dash before sending the optional `branch`.
+The explicit branch supplies the worktree folder name (or the worktrunk template input) and keeps
+the chosen base, including **Start from origin**. Names that match the temporary naming convention
+can still be renamed from the first message.
+
 The flow in `apps/server/src/orchestration-v2/ThreadLaunchService.ts`:
 1. Dispatch `thread.create` with `initialMessage.workspaceStrategy` (`:1462`). The first run is
    created as **`preparing`**, with a running "workspace preparation" turn item; the

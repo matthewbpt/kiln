@@ -65,6 +65,68 @@ pub fn flatten_temporary_worktree_branch_name(name: &str) -> String {
     }
 }
 
+/// Why an explicit new worktree branch cannot be created.
+#[derive(Debug, PartialEq, Eq)]
+pub enum NewBranchRefusal {
+    Invalid,
+    Exists,
+    Conflicts(String),
+}
+
+/// Checks a local branch before launching. If Git cannot inspect the repository, provisioning
+/// will report the underlying error. Temporary names can skip nesting conflicts because
+/// provisioning can flatten them.
+pub async fn new_branch_refusal(
+    repo: &Path,
+    branch: &str,
+    branch_prefix: &str,
+) -> Option<NewBranchRefusal> {
+    let git = Git::new(repo);
+    let branches = git
+        .run(["for-each-ref", "--format=%(refname:strip=2)", "refs/heads/"])
+        .await
+        .ok()?;
+    if branch.starts_with('-') || branch.contains('\0') {
+        return Some(NewBranchRefusal::Invalid);
+    }
+    let format = git
+        .output(["check-ref-format", "--branch", branch], None)
+        .await
+        .ok()?;
+    // `--branch` also accepts @{-1} as shorthand. A name must be literal.
+    if !format.success() || format.stdout.strip_suffix('\n') != Some(branch) {
+        return Some(NewBranchRefusal::Invalid);
+    }
+
+    let ignore_case = git
+        .run(["config", "--bool", "--get", "core.ignorecase"])
+        .await
+        .is_ok_and(|value| value.trim() == "true");
+    let matches = |a: &str, b: &str| {
+        if ignore_case {
+            a.to_lowercase() == b.to_lowercase()
+        } else {
+            a == b
+        }
+    };
+    if branches.lines().any(|existing| matches(existing, branch)) {
+        return Some(NewBranchRefusal::Exists);
+    }
+    if is_temporary_worktree_branch(branch, branch_prefix) {
+        return None;
+    }
+
+    let nested_under = |child: &str, parent: &str| {
+        child
+            .match_indices('/')
+            .any(|(i, _)| matches(&child[..i], parent))
+    };
+    branches
+        .lines()
+        .find(|existing| nested_under(existing, branch) || nested_under(branch, existing))
+        .map(|existing| NewBranchRefusal::Conflicts(existing.to_owned()))
+}
+
 /// `~/.t3/worktrees` for a T3 home of `~/.t3` (`apps/server/src/config.ts`).
 pub fn default_worktrees_dir(t3_home: &Path) -> PathBuf {
     t3_home.join("worktrees")

@@ -875,8 +875,10 @@ impl Backend for DemoBackend {
                         worktree_path,
                         branch,
                     } => (branch, Some(worktree_path)),
-                    WorkspacePlan::Worktree { .. } => {
-                        let branch = format!("kiln/{:08x}", uuid::Uuid::new_v4().as_u128() as u32);
+                    WorkspacePlan::Worktree { branch, .. } => {
+                        let branch = branch.unwrap_or_else(|| {
+                            format!("kiln/{:08x}", uuid::Uuid::new_v4().as_u128() as u32)
+                        });
                         let path = format!("~/.t3/worktrees/demo/{}", branch.replace('/', "-"));
                         (Some(branch), Some(path))
                     }
