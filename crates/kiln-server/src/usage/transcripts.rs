@@ -87,12 +87,17 @@ fn count(value: &Value) -> u64 {
     value.as_u64().unwrap_or(0)
 }
 
+/// A last line with no newline may still be being written.
+fn being_written(text: &str, line: &str) -> bool {
+    !text.ends_with('\n') && text.ends_with(line)
+}
+
 /// Assistant messages carry `message.usage`, repeated on one line per content block.
 fn claude(text: &str, file: &str) -> Transcript {
     let mut transcript = Transcript::default();
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         let Ok(entry) = serde_json::from_str::<Value>(line) else {
-            transcript.malformed += 1;
+            transcript.malformed += u64::from(!being_written(text, line));
             continue;
         };
         let message = &entry["message"];
@@ -136,7 +141,7 @@ fn codex(text: &str, mut session: String) -> Transcript {
     let mut named = false;
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         let Ok(entry) = serde_json::from_str::<Value>(line) else {
-            transcript.malformed += 1;
+            transcript.malformed += u64::from(!being_written(text, line));
             continue;
         };
         let payload = &entry["payload"];

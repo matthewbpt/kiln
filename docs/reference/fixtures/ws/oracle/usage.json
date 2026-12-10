@@ -129,5 +129,135 @@
    "fetchedAt": "2026-12-02T07:39:33.512Z",
    "knownModels": 6387
   }
+ },
+ "summaryHourly": {
+  "Ok": {
+   "contractVersion": 6,
+   "readAt": "2026-12-10T22:02:46.803Z",
+   "timeZone": "UTC",
+   "sinceDay": "2026-12-09",
+   "untilDay": "2026-12-10",
+   "buckets": [
+    {
+     "day": "2026-12-10",
+     "hourStart": "2026-12-10T02:02:00.000Z",
+     "provider": "claude",
+     "model": "claude-opus-4-5",
+     "sourcePath": "/home/dev/.claude/projects",
+     "totals": {
+      "uncachedInputTokens": 1200,
+      "cachedInputTokens": 250000,
+      "cacheCreationTokens": 3000,
+      "outputTokens": 500,
+      "reasoningTokens": 0
+     },
+     "costUsd": 0.166,
+     "cacheSavingsUsd": 1.125,
+     "categoryCostUsd": {
+      "input": 0.006,
+      "cacheRead": 0.125,
+      "cacheWrite": 0.0225,
+      "output": 0.0125
+     },
+     "costSource": "modelPriced",
+     "records": 1,
+     "unpricedRecords": 0,
+     "unpricedTokens": 0,
+     "sessions": 1
+    },
+    {
+     "day": "2026-12-10",
+     "hourStart": "2026-12-10T19:02:00.000Z",
+     "provider": "codex",
+     "model": "gpt-5.1-codex",
+     "sourcePath": "/home/dev/.codex/sessions",
+     "totals": {
+      "uncachedInputTokens": 1000,
+      "cachedInputTokens": 4000,
+      "cacheCreationTokens": 0,
+      "outputTokens": 200,
+      "reasoningTokens": 10
+     },
+     "costUsd": 0.00375,
+     "cacheSavingsUsd": 0.0045000000000000005,
+     "categoryCostUsd": {
+      "input": 0.00125,
+      "cacheRead": 0.0005,
+      "cacheWrite": 0,
+      "output": 0.002
+     },
+     "costSource": "modelPriced",
+     "records": 1,
+     "unpricedRecords": 0,
+     "unpricedTokens": 0,
+     "sessions": 1
+    },
+    {
+     "day": "2026-12-10",
+     "hourStart": "2026-12-10T21:02:00.000Z",
+     "provider": "claude",
+     "model": "claude-opus-4-5",
+     "sourcePath": "/home/dev/.claude/projects",
+     "totals": {
+      "uncachedInputTokens": 1200,
+      "cachedInputTokens": 250000,
+      "cacheCreationTokens": 3000,
+      "outputTokens": 900,
+      "reasoningTokens": 0
+     },
+     "costUsd": 0.176,
+     "cacheSavingsUsd": 1.125,
+     "categoryCostUsd": {
+      "input": 0.006,
+      "cacheRead": 0.125,
+      "cacheWrite": 0.0225,
+      "output": 0.0225
+     },
+     "costSource": "modelPriced",
+     "records": 1,
+     "unpricedRecords": 0,
+     "unpricedTokens": 0,
+     "sessions": 1
+    }
+   ],
+   "sources": [
+    {
+     "fingerprint": {
+      "hostId": "host.local",
+      "provider": "claude",
+      "resolvedHomePath": "/home/dev/.claude/projects",
+      "volumeId": "16777232:1"
+     },
+     "status": "ok",
+     "scannedFiles": 1,
+     "skippedFiles": 0,
+     "malformedRecords": 0,
+     "distinctSessions": 1,
+     "message": null
+    },
+    {
+     "fingerprint": {
+      "hostId": "host.local",
+      "provider": "codex",
+      "resolvedHomePath": "/home/dev/.codex/sessions",
+      "volumeId": "16777232:2"
+     },
+     "status": "ok",
+     "scannedFiles": 1,
+     "skippedFiles": 0,
+     "malformedRecords": 0,
+     "distinctSessions": 1,
+     "message": null
+    }
+   ],
+   "pricing": {
+    "status": "fresh",
+    "source": "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json",
+    "fetchedAt": "2026-12-10T22:02:46.402Z",
+    "knownModels": 6535
+   },
+   "scanDurationMs": 1,
+   "accessRequests": []
+  }
  }
 }

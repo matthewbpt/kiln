@@ -412,6 +412,14 @@ impl UsageService {
                     .add(record, rates);
             }
             source.distinct_sessions = sessions.len() as u64;
+            // As T3 does: a folder with skipped records is only partly read.
+            if source.malformed_records > 0 {
+                source.status = UsageSourceStatus::Partial;
+                source.message = Some(format!(
+                    "{} malformed or inconsistent usage record(s) were skipped; usage may be incomplete.",
+                    source.malformed_records
+                ));
+            }
             sources.push(source);
         }
         // The providers T3 reads that this server does not: listed, as T3 lists absent ones.

@@ -241,6 +241,24 @@ async fn copies_of_a_message_count_once_at_their_largest() {
 }
 
 #[tokio::test]
+async fn skipped_records_make_a_source_partial() {
+    let server = Server::start().await;
+    let file = server.claude().join("proj/s1.jsonl");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    // The last line has no newline yet: the agent is still writing it.
+    std::fs::write(&file, "{not json}\n{\"type\": \"assist").unwrap();
+    let mut rpc = server.harness.rpc().await;
+    let summary = summary(&mut rpc, days("2026-12-02", "2026-12-02")).await;
+    let source = &summary["sources"][0];
+    assert_eq!(source["status"], "partial");
+    assert_eq!(source["malformedRecords"], 1);
+    assert_eq!(
+        source["message"],
+        "1 malformed or inconsistent usage record(s) were skipped; usage may be incomplete."
+    );
+}
+
+#[tokio::test]
 async fn a_changed_transcript_is_read_again() {
     let server = Server::start().await;
     let file = server.claude().join("proj/s1.jsonl");
