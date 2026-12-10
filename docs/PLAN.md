@@ -16,7 +16,6 @@ Status: `todo` / `wip`. When a ticket is merged to main, move its row to [`DONE.
 | ----- | -------------- | ---------------------------------------------------------------------------------------------- | ------ |
 | EFF1  | kiln-store, kiln-server | An effect whose lease runs out on its last attempt ends silently. `claim_next_effect` (`kiln-store/src/outbox.rs`) marks a `running` effect whose lease expired with `attempt_count >= MAX_ATTEMPTS` as `failed` ("lease expired") inside the claim transaction, but nothing calls `EffectHandler::exhausted` (`kiln-server/src/effects.rs`) for it; only a handler error on the last attempt does. For a turn start or checkpoint capture that means the run is never ended and no error checkpoint lands, so the thread can stay "working" forever. Fix: report the effects the claim path fails so the worker calls `exhausted` for each (once, also across restarts: `effects::recover` / `reconcile_outbox` retire running effects at startup, check they get the same treatment). Found by the review of `kiln/effect-worker-idle-poll` (not fixed there: out of scope). Tests: a handler that never finishes (or a worker that vanishes) on the last attempt → after lease expiry `exhausted` runs once and the run ends | todo |
 | EFF2  | kiln-store, kiln-server | A handler that runs longer than its lease can run twice. Leases (`LEASE_SECONDS` = 120, `kiln-server/src/effects.rs`) are never renewed, so when a handler is still working after 120 s another worker re-claims the effect (expired lease → `pending`) and runs it again in parallel. Fix: renew the lease while the handler runs (a heartbeat that extends `lease_expires_at` for the claiming `lease_owner`), and make completion/failure only count for the current lease owner, so a stale worker's late result cannot overwrite the new attempt. Decide whether long effects (e.g. worktree preparation, provider session start) also need a per-effect lease length. Found by the review of `kiln/effect-worker-idle-poll`. Tests: a handler that takes longer than the lease is not run twice (paused tokio time + the test clock); a worker whose lease was taken over cannot complete the effect | todo |
-| REW1 | kiln-domain, kiln-server | **Data loss:** rewind with file restore only checks that the thread has a worktree, not that no other thread shares it, so it can wipe another thread's work. Add T3's refusal rule. Spec: the rewind section of [`NT2`](specs/NT2-existing-worktree.md) | todo |
 | NT1 | kiln-app, kiln-server | Name the branch/worktree when starting a thread in a new worktree. Spec: [`NT1`](specs/NT1-worktree-branch-name.md) | todo |
 | NT2 | kiln-app, kiln-server | Start a new thread in an existing worktree (after REW1). Spec: [`NT2`](specs/NT2-existing-worktree.md) | todo |
 | TTL1 | kiln-server, kiln-providers, kiln-app | Model-generated thread titles, model picked in settings. Spec: [`TTL1`](specs/TTL1-generated-thread-titles.md) | todo |
@@ -28,7 +27,7 @@ Status: `todo` / `wip`. When a ticket is merged to main, move its row to [`DONE.
 
 Updated 2026-12-10.
 
-**Next, in this order** (found while dogfooding): REW1, EFF1, EFF2.
+**Next, in this order** (found while dogfooding): EFF1, EFF2.
 
 **Dogfooding gaps, nice to have** (MCP tools T3 has and Kiln lacks; checked 2026-12-03):
 
