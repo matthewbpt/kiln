@@ -840,6 +840,12 @@ pub enum Command {
     },
     /// Settings → Providers' refresh (`server.refreshProviders` on this computer's server).
     RefreshProviders,
+    /// Re-read the allowance of the provider instance a thread runs on (`server.refreshProviders`
+    /// with `limitsOnly` on the thread's environment). The answer arrives as `providerStatuses`.
+    RefreshUsageLimits {
+        thread_id: ThreadId,
+        instance_id: String,
+    },
 }
 
 /// One edit of a project's settings.

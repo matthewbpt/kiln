@@ -191,6 +191,13 @@ fn limit_rows(limits: &ThreadLimits, now: DateTime<Utc>, tokens: &Tokens) -> Div
 }
 
 impl Workspace {
+    /// Once the limits strip opens, asks for a new reading when the one shown is stale.
+    pub(super) fn refresh_opened_usage_strip(&self) {
+        if let Some(command) = self.state.usage_strip_refresh(Utc::now()) {
+            self.backend.execute(command);
+        }
+    }
+
     /// The composer footer's context chip: `12k · 6%`, with the card on hover. A click opens the
     /// limits strip. Nothing until the provider has measured the context or reported limits.
     pub(super) fn usage_chip(
@@ -232,6 +239,7 @@ impl Workspace {
                 .hover(|s| s.bg(tokens.accent))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.state.toggle_usage_strip();
+                    this.refresh_opened_usage_strip();
                     cx.notify();
                 }))
                 .tooltip(move |window, cx| {

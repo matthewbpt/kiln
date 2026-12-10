@@ -1011,6 +1011,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if self.state.take_usage_command() {
+            self.refresh_opened_usage_strip();
             self.set_composer_text("", window, cx);
             cx.notify();
             return;

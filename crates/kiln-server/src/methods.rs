@@ -95,10 +95,14 @@ pub(crate) fn register(registry: &mut Registry, state: Arc<ServerState>) {
             let state = refresh_state.clone();
             async move {
                 let providers = &state.orchestrator.inner.providers;
-                // `limitsOnly`: the usage-limits view refreshed; read the allowances and nothing else.
+                // `limitsOnly`: the usage-limits view refreshed; read the allowances (of the named
+                // instance, when one is) and nothing else.
                 if input.0["limitsOnly"] == true {
                     providers
-                        .probe_usage(std::path::PathBuf::from(&state.cwd))
+                        .probe_usage(
+                            std::path::PathBuf::from(&state.cwd),
+                            input.0["instanceId"].as_str(),
+                        )
                         .await;
                 } else {
                     // A CLI installed (or moved) since is found again.

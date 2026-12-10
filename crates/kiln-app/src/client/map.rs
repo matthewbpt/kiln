@@ -2169,6 +2169,7 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
         | Command::SetWorktrunk { .. }
         | Command::MutateProviderInstance { .. }
         | Command::RefreshProviders
+        | Command::RefreshUsageLimits { .. }
         | Command::CreatePairingLink { .. }
         | Command::RevokeDevice { .. }
         | Command::RevokePairingLink { .. }

@@ -36,7 +36,9 @@ Wire frames from a real server: `fixtures/ws/oracle/usage.json` (captured by
 
 ## 3. Allowance windows (`usageLimits`)
 
-- **Probe** (startup, `server.refreshProviders`; `limitsOnly: true` reads limits alone):
+- **Probe** (startup, `server.refreshProviders`; `limitsOnly: true` reads limits alone, of
+  `instanceId` only when given — T3 then answers `{providers: []}` and the new windows arrive as
+  `providerStatuses`):
   - Claude: after `initialize` the probe sends control request `get_usage` (10 s). `five_hour` →
     `Session` (300 min), `seven_day` → `Weekly` (10080), `model_scoped[]` →
     `seven_day_<token>` / `Weekly · <name>`, spend budget (or extra usage credits) →
@@ -46,6 +48,12 @@ Wire frames from a real server: `fixtures/ws/oracle/usage.json` (captured by
   - Codex: `account/rateLimits/read` (`rateLimitsByLimitId.codex` else `rateLimits`):
     `primary`/`secondary` → 5-hour/weekly windows (monthly for Free/Go); `individualLimit` →
     `Monthly credit limit`.
+- **Periodic re-probe** (`providers::spawn_health_refresher`, T3's `ManagedServerProvider` loop):
+  every `providerHealthRefreshInterval` ms (default 300000; 0 or less turns it off, rechecking the
+  setting each minute) the providers are probed again in full, as at startup. Only while a
+  client watches: T3 asks its background policy for a client lease; we count
+  `subscribeServerConfig` streams. A settings change restarts the wait. **Deferred**: T3's
+  sooner recheck after a failed probe and its host power/lock checks.
 - **Stream**: Claude `rate_limit_event.rate_limit_info` (`rateLimitType` `five_hour`/`seven_day`,
   `utilization` is 0–1, `resetsAt` epoch seconds); Codex `account/rateLimits/updated`. Updates merge by
   window `id` (`applyUsageLimitsUpdate`): empty updates and updates to an `unsupported` account are
@@ -90,6 +98,9 @@ across environments.
   Red ≤ 10 % left, amber ≤ 20 %. Model-scoped weekly windows only show for their own model.
 - **`/usage-limits`** (typed and sent, or picked from the `/` menu) opens a strip above the composer
   instead of sending a prompt, as T3 intercepts it; the chip also toggles it; the × closes it.
+  Opening it on a reading older than a minute (or undated) sends `server.refreshProviders
+  {limitsOnly, instanceId, fresh: true}` to the thread's environment (`Command::RefreshUsageLimits`).
+  T3's strip does not, relying on the periodic re-probe below.
 - **Usage limit reached** banner state (`ThreadActivity.usage_limit_reset_at` from the shell's
   `usageLimitResetAt`; wording from `limit_reached_detail`) is modelled and tested, and drawn above
   the composer when the last run stopped on a limit. With an armed auto-resume

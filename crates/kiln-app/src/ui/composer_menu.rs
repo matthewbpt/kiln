@@ -222,6 +222,7 @@ impl Workspace {
         self.menu_synced = None;
         // Picking `/usage-limits` runs it at once, as T3 does, rather than leaving a prompt.
         if self.state.take_usage_command() {
+            self.refresh_opened_usage_strip();
             self.set_composer_text("", window, cx);
         }
         cx.notify();

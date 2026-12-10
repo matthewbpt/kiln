@@ -546,6 +546,7 @@ impl Backend for DemoBackend {
             // The demo has no server whose providers could change.
             Command::MutateProviderInstance { .. }
             | Command::RefreshProviders
+            | Command::RefreshUsageLimits { .. }
             | Command::UpdateModelFavorites { .. } => {}
             Command::SetWorktrunk { enabled } => {
                 let mut inner = self.inner.lock().unwrap();

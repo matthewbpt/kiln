@@ -437,6 +437,12 @@ impl App {
             PathBuf::from(&self.state.cwd),
             self.state.shutdown.clone(),
         ));
+        workers.push(providers::spawn_health_refresher(
+            orchestrator.clone(),
+            self.state.settings.subscribe(),
+            PathBuf::from(&self.state.cwd),
+            self.state.shutdown.clone(),
+        ));
         workers.push(limit_recovery::spawn(
             orchestrator.clone(),
             self.state.settings.subscribe(),
