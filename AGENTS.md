@@ -20,7 +20,8 @@ match the TypeScript implementation's wire behaviour exactly.
   Never modify it.
 - Our distilled specs: `docs/reference/*.md` (protocol, orchestration, providers, MCP & peer links,
   GPUI/libghostty). Read the ones relevant to your task before coding. Fix them if you find them wrong.
-- The plan and ticket list: `docs/PLAN.md`.
+- The plan and open tickets (in progress, todo, backlog): `docs/PLAN.md`. Finished tickets move to
+  `docs/DONE.md`; don't read it whole, search it by ticket id when you need a feature's history.
 
 ## Compatibility oracle: a real T3 server
 
