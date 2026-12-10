@@ -1212,12 +1212,20 @@ in `fixtures/ws/oracle/checkpoints.json`). Screenshots: `img/checkpoints-*.png`.
 - **`checkpoint.rollback`** emits `thread.metadata-updated` (`rollbackRequestId`, `rollbackFailure:
   null`, `rollbackUnrestored: null`) then `checkpoint.rollback-requested`. Dispatch errors are
   `OrchestrationV2DispatchCommandError {commandId, commandType, message, detail, cause}` with
-  `Checkpoint <id> was not found.` and, for a thread without a worktree of its own and
-  `restoreFiles != false`, `File restore requires an isolated worktree. This workspace may contain
-  changes from another thread or a side chat. ...`. Once the effect lands: `provider-thread.updated`
+  `Checkpoint <id> was not found.` and, if `restoreFiles != false` and the checkout is not isolated,
+  `File restore requires an isolated worktree. This workspace may contain changes from another
+  thread or a side chat. ...`. Once the effect lands: `provider-thread.updated`
   (`lastRunOrdinal` = target, `null` at 0; Claude's `nativeConversationHeadRef` = the kept turn's last
   assistant uuid, weak), later checkpoints `status: "stale"`, later runs and their root nodes
   `rolled_back`. Rolled-back runs' items leave `visibleTurnItems`. The next run gets the next ordinal.
+- **File restore isolation:** the server resolves symlinks and requires the scope's checkout to
+  match the thread's worktree. It checks for equal or nested paths in either direction against other
+  non-deleted threads, including archived threads. The paths include their worktree (or project root),
+  checkpoint scopes and non-stopped dedicated provider sessions. Idle side chats with no command,
+  file or tool items and settled subagents in the restoring thread's lineage can be exempt.
+  The server supplies the isolation decision to the domain and checks again immediately before
+  restoring files. If the checkout has become shared, the effect records `rollbackFailure` and
+  leaves files and conversation in place. `restoreFiles: false` still permits conversation rewind.
 - **"Edit from here" (web):** each user message of a settled run offers a rewind to the checkpoint of
   the previous *visible* run (the thread-start baseline for the first). The confirmation has *Revert
   files too* (needs a ready checkpoint and a worktree), *Revert and keep changes* and *Cancel*; the
@@ -1233,9 +1241,8 @@ in `fixtures/ws/oracle/checkpoints.json`). Screenshots: `img/checkpoints-*.png`.
   cursor and cannot be rewound to. Codex and ACP/Antigravity report `false` (T3's ACP replays the kept
   history into a fresh session; we have no handoff yet).
 - File restore uses `kiln_git::checkpoint::restore_checkpoint` (`git restore --source` + `git clean -fd`)
-  only in a worktree the thread owns (`thread.worktreePath` equals the scope's `cwd`). We do not check
-  other live threads sharing that worktree, tracked repositories (`rollbackUnrestored`), task folders
-  or the per-thread workspace lease.
+  in the isolated checkout described above. Tracked repositories (`rollbackUnrestored`), task
+  folders and the per-thread workspace lease remain deferred.
 - Failures set `rollbackFailure {requestId, message}` immediately (no retries) with T3's generic
   message for git errors.
 - Diffs are not truncated at `CHECKPOINT_DIFF_MAX_OUTPUT_BYTES` and git-imported files are not filtered.

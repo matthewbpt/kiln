@@ -39,7 +39,7 @@ Updated 2026-12-10.
 
 **Deferred from finished tickets** (details in their rows in `DONE.md`):
 
-- F4: Codex/ACP rewind and shared-worktree safety checks (`orchestration.md` §5.3a).
+- F4: Codex/ACP rewind (`orchestration.md` §5.3a).
 - F10: webhook triggers and the schedule MCP tools (`scheduled-tasks.md` §6).
 - MAC1: T3's cached shell environment and background re-probes, Nushell, the Linux D-Bus fallback; no notarisation.
 - ICON1: `gtk-update-icon-cache` / `update-desktop-database` are not run by the installer.

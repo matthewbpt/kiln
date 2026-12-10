@@ -1202,17 +1202,16 @@ impl OrchestratorEffects {
         }
 
         if restore_files {
-            let cwd = PathBuf::from(&scope.cwd);
-            let own = thread.worktree_path.as_deref().map(PathBuf::from);
-            let isolated = own.is_some_and(|own| match (own.canonicalize(), cwd.canonicalize()) {
-                (Ok(a), Ok(b)) => a == b,
-                _ => own == cwd,
-            });
-            if !isolated {
+            let Some(cwd) = self
+                .orchestrator
+                .isolated_restore_cwd(thread, &scope.cwd)
+                .await
+                .map_err(RollbackFailure::unexpected)?
+            else {
                 return Err(RollbackFailure::invalid(
                     kiln_domain::SHARED_WORKSPACE_RESTORE_MESSAGE,
                 ));
-            }
+            };
             if checkpoint.status != CheckpointStatus::Ready {
                 return Err(RollbackFailure::invalid(
                     "The checkpoint has no snapshot to restore the files from.",
