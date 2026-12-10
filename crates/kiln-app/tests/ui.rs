@@ -4890,6 +4890,60 @@ mod composer_f2 {
                 .any(|c| matches!(c, Command::SendMessage { .. })),
             "the command is the client's, not a prompt"
         );
+        // The reading is days old, so each opening (chip, then the command) asks for a fresh
+        // one; closing asks for nothing.
+        let refreshes: Vec<_> = commands
+            .borrow()
+            .iter()
+            .filter(|c| matches!(c, Command::RefreshUsageLimits { .. }))
+            .cloned()
+            .collect();
+        assert_eq!(
+            refreshes,
+            vec![
+                Command::RefreshUsageLimits {
+                    thread_id: ThreadId::new("t-sidebar"),
+                    instance_id: "claudeAgent".into(),
+                };
+                2
+            ]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn opening_the_usage_strip_on_a_fresh_reading_does_not_refresh_it(cx: &mut TestAppContext) {
+        let (window, _workspace, commands, tx) = open_composer(cx);
+        tx.try_send(Update::ProvidersUpdated {
+            environment_id: EnvironmentId::new("env-local"),
+            catalog: kiln_app::model::catalog::Catalog::from_wire(&[serde_json::json!({
+                "instanceId": "claudeAgent", "driver": "claudeAgent", "displayName": "Claude",
+                "enabled": true, "installed": true, "status": "ready",
+                "usageLimits": {"checkedAt": chrono::Utc::now().to_rfc3339(), "windows": [
+                    {"id": "five_hour", "kind": "session", "label": "Session", "usedPercent": 71.0}]},
+                "models": [{"slug": "claude-opus-5-5", "name": "Claude Opus 5.5", "isCustom": false}]
+            })]),
+        })
+        .unwrap();
+        cx.run_until_parked();
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            window.click("thread-t-sidebar", cx);
+        });
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            window.click("usage-chip", cx);
+        });
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("usage-strip").is_some());
+        });
+        assert!(
+            !commands
+                .borrow()
+                .iter()
+                .any(|c| matches!(c, Command::RefreshUsageLimits { .. })),
+            "a reading checked just now is shown as it is"
+        );
     }
 
     #[gpui_kit::test]

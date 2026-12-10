@@ -36,7 +36,9 @@ Wire frames from a real server: `fixtures/ws/oracle/usage.json` (captured by
 
 ## 3. Allowance windows (`usageLimits`)
 
-- **Probe** (startup, `server.refreshProviders`; `limitsOnly: true` reads limits alone):
+- **Probe** (startup, `server.refreshProviders`; `limitsOnly: true` reads limits alone, of
+  `instanceId` only when given — T3 then answers `{providers: []}` and the new windows arrive as
+  `providerStatuses`):
   - Claude: after `initialize` the probe sends control request `get_usage` (10 s). `five_hour` →
     `Session` (300 min), `seven_day` → `Weekly` (10080), `model_scoped[]` →
     `seven_day_<token>` / `Weekly · <name>`, spend budget (or extra usage credits) →
@@ -90,6 +92,10 @@ across environments.
   Red ≤ 10 % left, amber ≤ 20 %. Model-scoped weekly windows only show for their own model.
 - **`/usage-limits`** (typed and sent, or picked from the `/` menu) opens a strip above the composer
   instead of sending a prompt, as T3 intercepts it; the chip also toggles it; the × closes it.
+  Opening it on a reading older than a minute (or undated) sends `server.refreshProviders
+  {limitsOnly, instanceId, fresh: true}` to the thread's environment (`Command::RefreshUsageLimits`).
+  T3's strip does not; T3's server re-probes every 5 minutes (`providerHealthRefreshInterval`),
+  which ours does not yet, so without this the strip showed the startup reading.
 - **Usage limit reached** banner state (`ThreadActivity.usage_limit_reset_at` from the shell's
   `usageLimitResetAt`; wording from `limit_reached_detail`) is modelled and tested, and drawn above
   the composer when the last run stopped on a limit. With an armed auto-resume

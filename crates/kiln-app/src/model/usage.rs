@@ -607,4 +607,26 @@ impl AppState {
     pub fn usage_strip_open(&self) -> bool {
         self.usage_strip.is_some() && self.usage_strip == self.selected
     }
+
+    /// What to ask the server once the strip has opened: a fresh reading of the thread's
+    /// provider when the one shown is older than [`STRIP_REFRESH_AFTER`] (or undated). Kiln's
+    /// server reads limits only at startup and on request, so the strip asks.
+    pub fn usage_strip_refresh(&self, now: DateTime<Utc>) -> Option<super::Command> {
+        if !self.usage_strip_open() {
+            return None;
+        }
+        let thread = self.selected.clone()?;
+        let checked_at = self.thread_limits(&thread)?.limits.checked_at;
+        if checked_at.is_some_and(|at| now - at < STRIP_REFRESH_AFTER) {
+            return None;
+        }
+        let instance_id = self.threads.get(&thread)?.model.instance_id.clone();
+        Some(super::Command::RefreshUsageLimits {
+            thread_id: thread,
+            instance_id,
+        })
+    }
 }
+
+/// How old a limits reading may be before opening the strip asks for a new one.
+pub const STRIP_REFRESH_AFTER: chrono::TimeDelta = chrono::TimeDelta::minutes(1);

@@ -534,9 +534,11 @@ impl ProviderRegistry {
             .any(|d| d.driver.kind() == driver && d.locate)
     }
 
-    /// Re-reads each account's allowance and nothing else (`refreshProviders` with `limitsOnly`).
-    pub async fn probe_usage(&self, cwd: PathBuf) {
-        for spec in self.specs() {
+    /// Re-reads each account's allowance and nothing else (`refreshProviders` with `limitsOnly`),
+    /// or only `instance`'s when the refresh names one.
+    pub async fn probe_usage(&self, cwd: PathBuf, instance: Option<&str>) {
+        let specs = self.specs().into_iter();
+        for spec in specs.filter(|spec| instance.is_none_or(|id| spec.instance_id == id)) {
             match spec.instance.probe(cwd.clone()).await {
                 Ok(ProviderProbe {
                     usage: Some(usage), ..

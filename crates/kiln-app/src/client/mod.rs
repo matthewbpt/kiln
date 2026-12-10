@@ -1202,6 +1202,25 @@ impl ClientBackend {
         });
     }
 
+    /// The limits strip opened on a stale reading: the thread's environment re-reads the
+    /// provider's allowance. Fresh windows come back on its config stream (`providerStatuses`);
+    /// T3 answers a `limitsOnly` refresh with no providers. A failure keeps the old reading.
+    fn refresh_usage_limits(&self, thread_id: &ThreadId, instance_id: String) {
+        let Some(client) = self.shared.environment_of(thread_id) else {
+            return;
+        };
+        self.shared.handle.spawn(async move {
+            let input = serde_json::json!({
+                "limitsOnly": true,
+                "instanceId": instance_id,
+                "fresh": true,
+            });
+            if let Err(error) = client.call("server.refreshProviders", input).await {
+                tracing::warn!(%error, "usage limits refresh failed");
+            }
+        });
+    }
+
     /// Reads the links of this computer's server into the view.
     fn refresh_links(&self) {
         let shared = self.shared.clone();
@@ -2274,6 +2293,7 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::MutateProviderInstance { .. }
         | Command::UpdateModelFavorites { .. }
         | Command::RefreshProviders
+        | Command::RefreshUsageLimits { .. }
         | Command::CreatePairingLink { .. }
         | Command::RevokeDevice { .. }
         | Command::RevokePairingLink { .. }
@@ -2472,6 +2492,10 @@ impl Backend for ClientBackend {
                 });
             }
             Command::RefreshProviders => self.refresh_providers(),
+            Command::RefreshUsageLimits {
+                thread_id,
+                instance_id,
+            } => self.refresh_usage_limits(&thread_id, instance_id),
             command @ (Command::RefreshNetworkAccess
             | Command::SetRemoteAccess { .. }
             | Command::CreatePairingLink { .. }

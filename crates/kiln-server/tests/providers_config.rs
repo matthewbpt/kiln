@@ -86,6 +86,50 @@ async fn the_config_snapshot_lists_the_slash_commands_and_skills_the_provider_fo
 }
 
 #[tokio::test]
+async fn a_limits_only_refresh_naming_an_instance_reads_only_that_instance() {
+    use kiln_providers::events::{UsageWindow, UsageWindowKind};
+    use kiln_providers::models::UsageProbe;
+    let session = |used| UsageProbe::Windows {
+        windows: vec![UsageWindow {
+            id: "five_hour".into(),
+            kind: UsageWindowKind::Session,
+            label: "Session".into(),
+            used_percent: used,
+            resets_at_epoch_secs: Some(1_796_212_800),
+            window_duration_mins: Some(300),
+        }],
+        zero_spend_cap: false,
+    };
+    let fake = FakeProvider::new();
+    fake.set_usage(session(10.0));
+    let harness = Harness::start_fake(&fake).await;
+    let mut rpc = harness.rpc().await;
+    let used = |answer: &serde_json::Value| {
+        answer["providers"][0]["usageLimits"]["windows"][0]["usedPercent"].clone()
+    };
+    let first = rpc
+        .ok("server.refreshProviders", json!({"limitsOnly": true}))
+        .await;
+    assert_eq!(used(&first), json!(10.0));
+
+    fake.set_usage(session(40.0));
+    let other = rpc
+        .ok(
+            "server.refreshProviders",
+            json!({"limitsOnly": true, "instanceId": "codex"}),
+        )
+        .await;
+    assert_eq!(used(&other), json!(10.0), "another instance's refresh");
+    let this = rpc
+        .ok(
+            "server.refreshProviders",
+            json!({"limitsOnly": true, "instanceId": "claudeAgent", "fresh": true}),
+        )
+        .await;
+    assert_eq!(used(&this), json!(40.0));
+}
+
+#[tokio::test]
 async fn the_account_allowance_a_probe_reads_is_served_as_usage_limits() {
     use kiln_providers::events::{UsageWindow, UsageWindowKind};
     use kiln_providers::models::UsageProbe;
