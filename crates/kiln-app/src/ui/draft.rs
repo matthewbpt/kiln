@@ -4,6 +4,7 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -15,6 +16,12 @@ use super::sidebar::TITLEBAR_HEIGHT;
 use super::thread_view::CONTENT_MAX_WIDTH;
 use crate::model::{EnvironmentId, WorkspaceMode};
 use crate::theme::ActiveTokens as _;
+
+pub(super) struct DraftBranchInput {
+    input: Entity<InputState>,
+    model_value: String,
+    _subscription: Subscription,
+}
 
 impl Workspace {
     /// Switches the draft to the same project on another machine.
@@ -141,6 +148,7 @@ impl Workspace {
                 .into_any_element()
         });
 
+        let branch_name = self.render_draft_branch_name(window, cx);
         let mode_picker = runtime_mode_button(draft.runtime_mode, entity);
 
         let pickers = div()
@@ -157,6 +165,7 @@ impl Workspace {
             .children(workspace_picker)
             .child(div().flex_1())
             .children(branch_picker)
+            .children(branch_name)
             .child(mode_picker);
 
         let header = div()
@@ -238,5 +247,84 @@ impl Workspace {
                         )
                     }),
             )
+    }
+
+    fn render_draft_branch_name(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
+        if !self.state.draft_branch_name_applies() {
+            self.draft_branch_input = None;
+            return None;
+        }
+        let draft = self.state.new_thread_draft()?;
+        let field = self.draft_branch_input.get_or_insert_with(|| {
+            let input = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("Branch name (auto)")
+                    .default_value(draft.branch_name.clone())
+            });
+            let subscription =
+                cx.subscribe_in(
+                    &input,
+                    window,
+                    |this, input, event, window, cx| match event {
+                        InputEvent::Change => {
+                            this.state.set_draft_branch_name(&input.read(cx).value());
+                            cx.notify();
+                        }
+                        InputEvent::PressEnter {
+                            shift: false,
+                            secondary,
+                        } => {
+                            this.submit_composer_with(*secondary, window, cx);
+                        }
+                        _ => {}
+                    },
+                );
+            DraftBranchInput {
+                input,
+                model_value: draft.branch_name.clone(),
+                _subscription: subscription,
+            }
+        });
+        // Resync on draft changes without overwriting an edit whose Change event is still queued.
+        if field.model_value != draft.branch_name {
+            field.model_value.clone_from(&draft.branch_name);
+            if field.input.read(cx).value().as_ref() != draft.branch_name {
+                field.input.update(cx, |input, cx| {
+                    input.set_value(draft.branch_name.clone(), window, cx)
+                });
+            }
+        }
+        let hint = self
+            .state
+            .draft_effective_branch_name()
+            .filter(|name| name != &draft.branch_name);
+        let tokens = *cx.tokens();
+        Some(
+            div()
+                .id("draft-branch-name")
+                .test_support()
+                .flex()
+                .flex_col()
+                .w(px(150.))
+                .child(
+                    Input::new(&field.input)
+                        .small()
+                        .aria_label("New branch name")
+                        .readonly(draft.launching.is_some()),
+                )
+                .when_some(hint, |d, name| {
+                    d.child(
+                        div()
+                            .text_xs()
+                            .text_color(tokens.muted_foreground)
+                            .truncate()
+                            .child(format!("Will create {name}")),
+                    )
+                }),
+        )
     }
 }

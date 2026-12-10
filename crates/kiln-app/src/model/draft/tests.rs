@@ -467,6 +467,7 @@ fn a_new_worktree_starts_from_the_default_branch_on_origin_unless_told_otherwise
         workspace,
         WorkspacePlan::Worktree {
             base_ref: "main".into(),
+            branch: None,
             start_from_origin: true
         }
     );
@@ -497,6 +498,7 @@ fn the_base_branch_and_start_from_origin_are_the_users_to_pick() {
         workspace,
         WorkspacePlan::Worktree {
             base_ref: "feature".into(),
+            branch: None,
             start_from_origin: false
         }
     );
@@ -773,10 +775,12 @@ fn switching_machine_keeps_a_workspace_the_user_picked_and_resets_a_default_one(
     let mut s = drafting();
     s.set_draft_workspace(WorkspaceMode::NewWorktree);
     s.set_draft_base_branch("feature");
+    s.set_draft_branch_name("team/keep me");
     s.set_draft_machine(&EnvironmentId::new("yoga"));
     let draft = s.new_thread_draft().unwrap();
     assert_eq!(draft.workspace, WorkspaceMode::NewWorktree);
     assert!(draft.workspace_explicit);
+    assert_eq!(draft.branch_name, "team/keep me");
     assert_eq!(
         draft.refs, None,
         "the other machine answers with its own refs"
@@ -1324,4 +1328,80 @@ fn a_draft_with_only_an_attachment_is_kept_when_the_user_looks_elsewhere() {
     assert_eq!(s.stashed_draft_count(), 1);
     s.start_draft(DraftTarget::Project(ProjectId::new("rust")));
     assert_eq!(s.composer_attachments().len(), 1);
+}
+
+#[test]
+fn the_branch_name_is_draft_local_and_only_names_new_worktrees() {
+    let mut s = drafting();
+    assert!(!s.draft_branch_name_applies());
+    s.set_draft_workspace(WorkspaceMode::NewWorktree);
+    assert!(s.draft_branch_name_applies());
+    assert_eq!(s.new_thread_draft().unwrap().branch_name, "");
+    s.set_draft_branch_name("  \t ");
+    assert_eq!(
+        s.draft_workspace_plan(),
+        Some(WorkspacePlan::Worktree {
+            base_ref: "main".into(),
+            branch: None,
+            start_from_origin: true,
+        })
+    );
+
+    let typed = "  fix/NT1  login \t";
+    s.set_draft_branch_name(typed);
+    s.set_draft_workspace(WorkspaceMode::CurrentCheckout);
+    assert!(!s.draft_branch_name_applies());
+    assert_eq!(
+        s.draft_workspace_plan(),
+        Some(WorkspacePlan::Root {
+            branch: Some("feature".into())
+        })
+    );
+
+    s.select(&ThreadId::new("n1"));
+    s.start_draft(DraftTarget::Project(ProjectId::new("rust")));
+    assert_eq!(s.new_thread_draft().unwrap().branch_name, typed);
+    s.set_draft_workspace(WorkspaceMode::NewWorktree);
+    s.set_draft("fix login");
+    s.add_composer_attachment(
+        "notes.txt",
+        "text/plain",
+        std::sync::Arc::from(&b"notes"[..]),
+    )
+    .unwrap();
+    let Command::LaunchThread {
+        thread_id,
+        workspace,
+        ..
+    } = launch(s.submit_composer(t(1)))
+    else {
+        panic!()
+    };
+    assert_eq!(
+        workspace,
+        WorkspacePlan::Worktree {
+            base_ref: "main".into(),
+            branch: Some("fix/NT1-login".into()),
+            start_from_origin: true,
+        }
+    );
+    s.apply(Update::LaunchFailed {
+        thread_id,
+        message: "already exists".into(),
+    });
+    assert_eq!(s.new_thread_draft().unwrap().branch_name, typed);
+    assert_eq!(s.draft(), "fix login");
+    let Command::LaunchThread { attachments, .. } = launch(s.submit_composer(t(2))) else {
+        panic!()
+    };
+    assert_eq!(attachments.len(), 1);
+    assert!(s.new_thread_draft().unwrap().error.is_none());
+}
+
+#[test]
+fn the_branch_name_field_requires_a_git_project() {
+    let mut s = worktree_drafting_with(RefList::default());
+    assert!(!s.draft_branch_name_applies());
+    s.start_draft(DraftTarget::NoProject(EnvironmentId::new("local")));
+    assert!(!s.draft_branch_name_applies());
 }

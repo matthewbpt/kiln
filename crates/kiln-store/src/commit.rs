@@ -170,6 +170,21 @@ impl Store {
         self.read(|conn| existing_outcome(conn, receipt))
     }
 
+    /// Finds the thread assigned to an accepted creation when the caller supplied no thread ID.
+    pub fn accepted_thread_create_id(&self, command_id: &CommandId) -> Result<Option<String>> {
+        self.read(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT aggregate_id FROM orchestration_command_receipts
+                     WHERE command_id = ?1 AND aggregate_kind = 'thread'
+                       AND command_type = 'thread.create' AND status = 'accepted'",
+                    params![command_id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        })
+    }
+
     /// Writes a command's whole outcome in one transaction, or nothing at all.
     ///
     /// With a receipt, a retry of the same command id writes nothing and returns the stored

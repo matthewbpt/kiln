@@ -2268,6 +2268,77 @@ fn the_first_send_from_a_draft_launches_the_thread_and_the_server_report_opens_i
 }
 
 #[gpui_kit::test]
+fn the_draft_names_a_new_worktree_from_the_picker_row(cx: &mut TestAppContext) {
+    use kiln_app::model::{EnvironmentId, WorkspacePlan};
+    let (window, workspace, commands, _, pushed) = open_with_hooks(cx);
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.press("secondary-shift-n", cx);
+        window.render_frame(cx);
+        workspace
+            .read(cx)
+            .composer_focus_handle(cx)
+            .focus(window, cx);
+        window.input("fix login", cx);
+        assert!(window.try_find("draft-branch-name").is_none());
+    });
+    pushed
+        .borrow()
+        .as_ref()
+        .unwrap()
+        .try_send(Update::RefsLoaded {
+            environment_id: EnvironmentId::new("env-local"),
+            cwd: "~/Projects/kiln".into(),
+            query: String::new(),
+            cursor: 0,
+            result: Ok(refs_page(0, 1, None, 1)),
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    let pick_workspace = |cx: &mut TestAppContext, label| {
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            window.click("draft-workspace", cx);
+            window.render_frame(cx);
+            click_workspace_menu_item(window, label, cx);
+        });
+        cx.run_until_parked();
+    };
+    pick_workspace(cx, "New worktree");
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("draft-branch-name").is_some());
+    });
+    pick_workspace(cx, "Current checkout");
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("draft-branch-name").is_none());
+    });
+    pick_workspace(cx, "New worktree");
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.click("draft-branch-name", cx);
+        window.input("fix/NT1 login", cx);
+    });
+
+    step_in(cx, window, &|window, cx| {
+        let state = workspace.read(cx).state();
+        assert_eq!(state.draft(), "fix login");
+        assert_eq!(
+            state.new_thread_draft().unwrap().branch_name,
+            "fix/NT1 login"
+        );
+        window.render_frame(cx);
+        window.press("enter", cx);
+    });
+    assert!(commands.borrow().iter().any(|command| matches!(command,
+        Command::LaunchThread { text, workspace: WorkspacePlan::Worktree { branch: Some(branch), .. }, .. }
+        if text == "fix login" && branch == "fix/NT1-login"
+    )), "{:?}", commands.borrow());
+}
+
+#[gpui_kit::test]
 fn a_refused_launch_leaves_the_draft_with_its_message_and_the_reason(cx: &mut TestAppContext) {
     let (window, workspace, commands, _, pushed) = open_with_hooks(cx);
     let tx = pushed.borrow().clone().unwrap();

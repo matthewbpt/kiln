@@ -539,55 +539,60 @@ async fn a_drafts_first_send_launches_a_thread_in_a_new_worktree_and_in_no_proje
         "{refs:?}"
     );
 
-    // First send into a new worktree: the server makes the branch and the worktree.
-    let thread_id = ThreadId::new("t-worktree");
-    launched.backend.execute(Command::LaunchThread {
-        thread_id: thread_id.clone(),
-        message_id: ItemId::new("m-1"),
-        environment_id: local.id.clone(),
-        target: LaunchTarget::Project(project_id.clone()),
-        text: "add a changelog".into(),
-        model: claude(),
-        runtime_mode: RuntimeMode::FullAccess,
-        workspace: WorkspacePlan::Worktree {
-            base_ref: "main".into(),
-            start_from_origin: false,
-        },
-        attachments: Vec::new(),
-    });
-    let shell = next(&rx, |u| match u {
-        Update::LaunchFailed { message, .. } => panic!("launch refused: {message}"),
-        // The server binds a temporary `kiln/<hex>` branch and the worktree, then names the
-        // branch after the first message, under the same prefix, once the worktree exists.
-        Update::ThreadUpserted(t)
-            if t.id == thread_id
-                && t.worktree_path.is_some()
-                && t.branch.as_deref() == Some("kiln/add-a-changelog") =>
-        {
-            Some(t.clone())
-        }
-        _ => None,
-    })
-    .await;
-    assert_eq!(shell.project_id, project_id);
-    let branch = shell.branch.clone().expect("the thread has a branch");
-    let worktree = shell.worktree_path.clone().unwrap();
-    assert!(std::path::Path::new(&worktree).is_dir(), "{worktree}");
-    assert_ne!(worktree, root, "a new worktree, not the project folder");
-    assert!(
-        std::path::Path::new(&worktree).starts_with(home.path()),
-        "worktrees live under the server's home: {worktree}"
-    );
-    let checked_out = std::process::Command::new("git")
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .current_dir(&worktree)
-        .output()
-        .unwrap();
-    assert_eq!(
-        String::from_utf8_lossy(&checked_out.stdout).trim(),
-        branch,
-        "the worktree has the thread's branch checked out"
-    );
+    for (id, name, expected) in [
+        ("t-worktree", None, "kiln/add-a-changelog"),
+        ("t-named", Some("fix/NT1"), "fix/NT1"),
+    ] {
+        // First send into a new worktree: the server makes the branch and the worktree.
+        let thread_id = ThreadId::new(id);
+        launched.backend.execute(Command::LaunchThread {
+            thread_id: thread_id.clone(),
+            message_id: ItemId::new(format!("message-{id}")),
+            environment_id: local.id.clone(),
+            target: LaunchTarget::Project(project_id.clone()),
+            text: "add a changelog".into(),
+            model: claude(),
+            runtime_mode: RuntimeMode::FullAccess,
+            workspace: WorkspacePlan::Worktree {
+                base_ref: "main".into(),
+                branch: name.map(str::to_owned),
+                start_from_origin: false,
+            },
+            attachments: Vec::new(),
+        });
+        let shell = next(&rx, |u| match u {
+            Update::LaunchFailed { message, .. } => panic!("launch refused: {message}"),
+
+            Update::ThreadUpserted(t)
+                if t.id == thread_id
+                    && t.worktree_path.is_some()
+                    && t.branch.as_deref() == Some(expected) =>
+            {
+                Some(t.clone())
+            }
+            _ => None,
+        })
+        .await;
+        assert_eq!(shell.project_id, project_id);
+        let branch = shell.branch.clone().expect("the thread has a branch");
+        let worktree = shell.worktree_path.clone().unwrap();
+        assert!(std::path::Path::new(&worktree).is_dir(), "{worktree}");
+        assert_ne!(worktree, root, "a new worktree, not the project folder");
+        assert!(
+            std::path::Path::new(&worktree).starts_with(home.path()),
+            "worktrees live under the server's home: {worktree}"
+        );
+        let checked_out = std::process::Command::new("git")
+            .args(["rev-parse", "--abbrev-ref", "HEAD"])
+            .current_dir(&worktree)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&checked_out.stdout).trim(),
+            branch,
+            "the worktree has the thread's branch checked out"
+        );
+    }
 
     // The same draft in the current checkout binds the thread to the branch checked out.
     let thread_id = ThreadId::new("t-checkout");

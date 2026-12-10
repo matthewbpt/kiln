@@ -184,6 +184,7 @@ pub struct Workspace {
     /// A file the tree should scroll to as soon as its row is there.
     tree_reveal: Option<String>,
     terminals: HashMap<ThreadId, ThreadTerminals>,
+    draft_branch_input: Option<draft::DraftBranchInput>,
     question_inputs: HashMap<(RequestId, String), (Entity<InputState>, Subscription)>,
     /// The inputs of the open secret card, by card and field.
     secret_inputs: HashMap<(String, usize), (Entity<InputState>, Subscription)>,
@@ -403,6 +404,7 @@ impl Workspace {
             tree_active: None,
             tree_reveal: None,
             terminals: HashMap::new(),
+            draft_branch_input: None,
             question_inputs: HashMap::new(),
             secret_inputs: HashMap::new(),
             link_card_form: None,

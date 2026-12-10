@@ -914,6 +914,7 @@ fn the_workspace_choices_map_to_the_three_launch_strategies() {
     assert_eq!(
         strategy(WorkspacePlan::Worktree {
             base_ref: "main".into(),
+            branch: None,
             start_from_origin: true
         }),
         json!({"type": "worktree", "baseRef": "main", "startFromOrigin": true})
@@ -921,9 +922,10 @@ fn the_workspace_choices_map_to_the_three_launch_strategies() {
     assert_eq!(
         strategy(WorkspacePlan::Worktree {
             base_ref: "main".into(),
+            branch: Some("fix/NT1".into()),
             start_from_origin: false
         }),
-        json!({"type": "worktree", "baseRef": "main"})
+        json!({"type": "worktree", "baseRef": "main", "branch": "fix/NT1"})
     );
 }
 

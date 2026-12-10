@@ -291,3 +291,141 @@ async fn worktrunk_runs_in_the_threads_terminal_so_hooks_get_the_shells_environm
         "from-zshrc"
     );
 }
+
+fn git_at(path: &std::path::Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .args(args)
+        .current_dir(path)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "git {args:?}: {output:?}");
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+#[tokio::test]
+async fn named_worktree_starts_at_the_selected_base_and_replays() {
+    let fake = FakeProvider::new();
+    let harness = Harness::start_fake(&fake).await;
+    let repo = init_repo();
+    git_at(repo.path(), &["branch", "stack-base"]);
+    let base = git_at(repo.path(), &["rev-parse", "stack-base"]);
+    git_at(
+        repo.path(),
+        &["commit", "--allow-empty", "-m", "advance main"],
+    );
+    let mut rpc = harness.rpc().await;
+    project(&mut rpc, repo.path(), json!([])).await;
+    fake.script(|ctx| reply(ctx, "ok"));
+
+    let mut input = launch("Fix the login bug");
+    input["workspaceStrategy"]["baseRef"] = json!("stack-base");
+    input["workspaceStrategy"]["branch"] = json!("fix/NT1-login");
+    let launched = rpc.ok("orchestration.launchThread", input.clone()).await;
+    assert_eq!(launched["projection"]["thread"]["branch"], "fix/NT1-login");
+    let thread_id = launched["threadId"].as_str().unwrap();
+    let finished = projection_when(&mut rpc, thread_id, done).await;
+    assert_eq!(finished["thread"]["branch"], "fix/NT1-login");
+    let path = std::path::Path::new(finished["thread"]["worktreePath"].as_str().unwrap());
+    assert!(
+        path.file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("fix-NT1-login-")
+    );
+    assert_eq!(git_at(path, &["branch", "--show-current"]), "fix/NT1-login");
+    assert_eq!(git_at(path, &["rev-parse", "HEAD"]), base);
+    assert_eq!(
+        kiln_git::actions::branch_base(path, "fix/NT1-login")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("stack-base")
+    );
+    let replayed = rpc.ok("orchestration.launchThread", input).await;
+    assert_eq!(replayed["resumed"], true);
+    assert_eq!(replayed["threadId"], thread_id);
+}
+
+#[tokio::test]
+async fn unusable_worktree_names_are_refused_before_creating_a_thread() {
+    let fake = FakeProvider::new();
+    let harness = Harness::start_fake(&fake).await;
+    let repo = init_repo();
+    git_at(repo.path(), &["branch", "fix/a"]);
+    git_at(repo.path(), &["branch", "WÖRK"]);
+    git_at(repo.path(), &["config", "core.ignorecase", "true"]);
+    let refs = git_at(repo.path(), &["show-ref", "--heads"]);
+    let worktrees = git_at(repo.path(), &["worktree", "list", "--porcelain"]);
+    let mut rpc = harness.rpc().await;
+    project(&mut rpc, repo.path(), json!([])).await;
+    let cases = [
+        (
+            "FIX/A",
+            true,
+            "Branch \"FIX/A\" already exists in project \"Demo\".",
+        ),
+        (
+            "wörk",
+            true,
+            "Branch \"wörk\" already exists in project \"Demo\".",
+        ),
+        (
+            "fix",
+            true,
+            "Branch \"fix\" cannot be created in project \"Demo\": branch \"fix/a\" exists.",
+        ),
+        (
+            "fix/a/child",
+            true,
+            "Branch \"fix/a/child\" cannot be created in project \"Demo\": branch \"fix/a\" exists.",
+        ),
+        (
+            "fix..login",
+            true,
+            "Branch \"fix..login\" is not a valid Git branch name.",
+        ),
+        (
+            "-fix",
+            true,
+            "Branch \"-fix\" is not a valid Git branch name.",
+        ),
+        (
+            "fix/a",
+            false,
+            "Branch \"fix/a\" already exists in project \"Demo\".",
+        ),
+    ];
+    for (index, (branch, with_message, message)) in cases.into_iter().enumerate() {
+        let id = format!("refusal-{index}");
+        let mut input = launch("Keep the draft");
+        input["commandId"] = json!(id);
+        input["threadId"] = json!(id);
+        input["workspaceStrategy"]["branch"] = json!(branch);
+        if !with_message {
+            input.as_object_mut().unwrap().remove("initialMessage");
+        }
+        let exit = rpc
+            .call("orchestration.launchThread", input)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            exit["cause"][0]["error"],
+            json!({
+                "_tag": "OrchestrationV2ThreadLaunchError",
+                "commandId": id, "projectId": "project-1", "message": message,
+            })
+        );
+        assert!(
+            rpc.call("orchestration.getThreadProjection", json!({"threadId": id}))
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(git_at(repo.path(), &["show-ref", "--heads"]), refs);
+    assert_eq!(
+        git_at(repo.path(), &["worktree", "list", "--porcelain"]),
+        worktrees
+    );
+    assert!(!harness.home.path().join("worktrees").exists());
+}
