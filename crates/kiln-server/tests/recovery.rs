@@ -223,6 +223,7 @@ fn commit_as_crashed_process(store: &Store, thread: &str, input: ProviderInput) 
         workspace_root: String::new(),
         turns: Default::default(),
         can_rollback_thread: false,
+        checkpoint_restore_isolated: false,
     };
     struct Ids;
     impl kiln_domain::IdSource for Ids {

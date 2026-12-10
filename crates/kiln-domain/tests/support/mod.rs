@@ -62,6 +62,7 @@ pub fn caps(turns: TurnCaps) -> Caps {
         workspace_root: "/work/project-1".to_owned(),
         turns,
         can_rollback_thread: true,
+        checkpoint_restore_isolated: true,
     }
 }
 

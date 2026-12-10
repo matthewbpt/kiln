@@ -13,6 +13,7 @@ mod managed;
 mod prepare;
 mod projects;
 mod remote;
+mod restore_safety;
 mod streams;
 
 pub(crate) use ingest_map::{EventMapper, failure};
@@ -249,6 +250,7 @@ impl Orchestrator {
             workspace_root,
             turns,
             can_rollback_thread,
+            checkpoint_restore_isolated: false,
         }
     }
 
@@ -608,11 +610,30 @@ impl Orchestrator {
             Ok(paths) => paths,
             Err(message) => return self.reject(&receipt, message).await,
         };
-        let caps = self.caps(
+        let mut caps = self.caps(
             &thread_id,
             &instance_id,
             self.workspace_root_of(&project_id).await?,
         );
+        if let (
+            Command::CheckpointRollback {
+                restore_files,
+                scope_id,
+                ..
+            },
+            Some(projection),
+        ) = (&command, &projection)
+            && *restore_files != Some(false)
+            && let Some(scope) = projection
+                .checkpoint_scopes
+                .iter()
+                .find(|scope| &scope.id == scope_id)
+        {
+            caps.checkpoint_restore_isolated = self
+                .isolated_restore_cwd(&projection.thread, &scope.cwd)
+                .await?
+                .is_some();
+        }
         let plan = kiln_domain::decide(
             &command,
             projection.as_ref(),

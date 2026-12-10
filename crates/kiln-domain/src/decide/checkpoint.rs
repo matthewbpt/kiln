@@ -90,7 +90,9 @@ pub(super) fn rollback(
         ));
     }
     // File restore rewrites a whole checkout: only a worktree this thread owns may take it.
-    if restore_files != Some(false) && thread.worktree_path.is_none() {
+    if restore_files != Some(false)
+        && (thread.worktree_path.is_none() || !ctx.caps.checkpoint_restore_isolated)
+    {
         return invalid(SHARED_WORKSPACE_RESTORE_MESSAGE.into());
     }
     // The provider cannot rewind under a running turn.

@@ -1,7 +1,7 @@
 use kiln_protocol::ids::{ProviderDriverKind, ProviderSessionId};
 use kiln_protocol::orchestration::TurnCapabilities;
 
-/// What the thread's provider can do, as the caller (which owns the provider sessions) knows it.
+/// Provider capabilities and workspace facts supplied by the caller.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Caps {
     pub driver: ProviderDriverKind,
@@ -13,6 +13,8 @@ pub struct Caps {
     /// The provider can rewind its own conversation (`threads.canRollbackThread`); a
     /// `checkpoint.rollback` is refused without it.
     pub can_rollback_thread: bool,
+    /// Whether the rollback scope can be restored without touching another thread's workspace.
+    pub checkpoint_restore_isolated: bool,
 }
 
 /// The `turns` flags of `OrchestrationV2ProviderCapabilities` that command policy branches on.

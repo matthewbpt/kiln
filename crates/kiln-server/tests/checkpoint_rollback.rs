@@ -77,7 +77,10 @@ struct Fixture {
 /// A worktree thread that ran two turns, each writing a file of its own.
 async fn two_turns() -> (Fixture, Value) {
     let fake = FakeProvider::new();
-    let harness = Harness::start_fake(&fake).await;
+    let harness = Harness::start_fake_in_with(tempfile::tempdir().unwrap(), &fake, |options| {
+        options.effect_workers = 1;
+    })
+    .await;
     let repo = init_repo();
     let mut rpc = harness.rpc().await;
     rpc.ok(
@@ -86,7 +89,7 @@ async fn two_turns() -> (Fixture, Value) {
                "title": "Demo", "workspaceRoot": repo.path().display().to_string()}),
     )
     .await;
-    for name in ["one.txt", "two.txt", "three.txt"] {
+    for name in ["one.txt", "two.txt"] {
         fake.script(move |ctx| {
             std::fs::write(ctx.cwd.join(name), format!("{name}\n")).unwrap();
             reply(ctx, "done")
@@ -205,6 +208,10 @@ async fn reverting_to_an_earlier_turn_restores_the_files_and_rolls_later_runs_ba
 
     // The next turn resumes the provider conversation at the kept turn, takes ordinal 3 and
     // gets a baseline of the rewound files.
+    f.fake.script(|ctx| {
+        std::fs::write(ctx.cwd.join("three.txt"), "three.txt\n").unwrap();
+        reply(ctx, "done")
+    });
     send(&mut f.rpc, &f.thread, "m3", "third").await;
     let third = projection_when(&mut f.rpc, &f.thread, |p| run_done(p, 3)).await;
     let opened = f.fake.opened();
@@ -262,6 +269,7 @@ async fn reverting_to_an_earlier_turn_restores_the_files_and_rolls_later_runs_ba
 #[tokio::test]
 async fn a_conversation_only_rewind_keeps_the_files() {
     let (mut f, both) = two_turns().await;
+    launch_in(&mut f.rpc, "launch-shared", &f.worktree).await;
     f.rpc
         .ok(
             "orchestration.dispatchCommand",
@@ -367,4 +375,315 @@ async fn turn_diff_errors_carry_t3s_tag_message_and_cause() {
         "Failed to load full thread diff"
     );
     let _ = (&f.repo, &f.harness);
+}
+
+#[tokio::test]
+async fn an_archived_thread_using_a_symlink_blocks_restore_until_deleted() {
+    let (mut f, both) = two_turns().await;
+    let alias = f.repo.path().join("shared-alias");
+    std::os::unix::fs::symlink(&f.worktree, &alias).unwrap();
+    let other = launch_in(&mut f.rpc, "launch-shared", &alias).await;
+    f.rpc
+        .ok(
+            "orchestration.dispatchCommand",
+            json!({
+                "type": "thread.archive", "commandId": "archive-shared", "threadId": other
+            }),
+        )
+        .await;
+
+    let target = checkpoint_of(&both, 1);
+    let refused = f
+        .rpc
+        .call(
+            "orchestration.dispatchCommand",
+            rollback(&f.thread, "rb-shared", &target, None),
+        )
+        .await
+        .unwrap_err();
+    let error = &refused["cause"][0]["error"];
+    assert_eq!(error["_tag"], "OrchestrationV2DispatchCommandError");
+    assert_eq!(
+        error["message"],
+        "File restore requires an isolated worktree. This workspace may contain changes from another thread or a side chat. Rewind the conversation without restoring files instead, or delete side chats you no longer need."
+    );
+    assert_eq!(
+        std::fs::read_to_string(f.worktree.join("two.txt")).unwrap(),
+        "two.txt\n"
+    );
+
+    f.rpc
+        .ok(
+            "orchestration.dispatchCommand",
+            json!({
+                "type": "thread.delete", "commandId": "delete-shared", "threadId": other
+            }),
+        )
+        .await;
+    f.rpc
+        .ok(
+            "orchestration.dispatchCommand",
+            rollback(&f.thread, "rb-isolated", &target, Some(true)),
+        )
+        .await;
+    projection_when(&mut f.rpc, &f.thread, |p| {
+        p["runs"][1]["status"] == "rolled_back"
+    })
+    .await;
+    assert!(!f.worktree.join("two.txt").exists());
+}
+
+#[tokio::test]
+async fn a_side_chat_without_tool_activity_blocks_restore_while_waiting_but_not_when_idle() {
+    let (mut f, both) = two_turns().await;
+    // Load the kind of existing side chat T3 writes. Kiln does not implement thread.fork.
+    let mut side_chat: Value = both["thread"].clone();
+    side_chat["id"] = json!("side-chat");
+    side_chat["activeProviderThreadId"] = Value::Null;
+    side_chat["lineage"]["parentThreadId"] = json!(f.thread);
+    side_chat["lineage"]["relationshipToParent"] = json!("fork");
+    side_chat["lineage"]["sideChat"] = json!(true);
+    let event = serde_json::from_value(json!({
+        "id": "seed-side-chat", "threadId": "side-chat",
+        "occurredAt": side_chat["createdAt"], "type": "thread.created", "payload": side_chat
+    }))
+    .unwrap();
+    f.harness
+        .server
+        .orchestrator()
+        .store()
+        .commit(kiln_store::Commit {
+            events: vec![kiln_store::NewEvent::Thread(event)],
+            ..Default::default()
+        })
+        .unwrap();
+
+    f.fake
+        .script(|ctx| approval_then_reply(ctx, "side-chat-approval", "done"));
+    send(&mut f.rpc, "side-chat", "side-chat-turn", "ask first").await;
+    let side = projection_when(&mut f.rpc, "side-chat", |p| {
+        p["runtimeRequests"][0]["status"] == "pending"
+    })
+    .await;
+    // Kiln keeps the run running during approval. A T3 record can carry waiting instead.
+    let mut run = side["runs"][0].clone();
+    run["status"] = json!("waiting");
+    let event = serde_json::from_value(json!({
+        "id": "seed-waiting-side-chat-run", "threadId": "side-chat", "runId": run["id"],
+        "occurredAt": side["updatedAt"], "type": "run.updated", "payload": run
+    }))
+    .unwrap();
+    f.harness
+        .server
+        .orchestrator()
+        .store()
+        .commit(kiln_store::Commit {
+            events: vec![kiln_store::NewEvent::Thread(event)],
+            ..Default::default()
+        })
+        .unwrap();
+
+    let refused = f
+        .rpc
+        .call(
+            "orchestration.dispatchCommand",
+            rollback(
+                &f.thread,
+                "rb-waiting-side-chat",
+                &checkpoint_of(&both, 1),
+                Some(true),
+            ),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        refused["cause"][0]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("File restore requires an isolated worktree.")
+    );
+    assert!(f.worktree.join("two.txt").exists());
+    f.rpc.ok("orchestration.dispatchCommand", json!({
+        "type": "runtime-request.respond", "commandId": "decline-side-chat", "threadId": "side-chat",
+        "requestId": "side-chat-approval", "decision": "decline"
+    })).await;
+    projection_when(&mut f.rpc, "side-chat", |p| run_done(p, 1)).await;
+
+    f.rpc
+        .ok(
+            "orchestration.dispatchCommand",
+            rollback(
+                &f.thread,
+                "rb-side-chat",
+                &checkpoint_of(&both, 1),
+                Some(true),
+            ),
+        )
+        .await;
+    projection_when(&mut f.rpc, &f.thread, |p| {
+        p["runs"][1]["status"] == "rolled_back"
+    })
+    .await;
+    assert!(!f.worktree.join("two.txt").exists());
+}
+
+#[tokio::test]
+async fn a_completed_local_subagent_allows_its_parent_to_restore_files() {
+    let (mut f, both) = two_turns().await;
+    f.fake
+        .script(|ctx| hold_at(ctx, "parent-turn", "parent done"));
+    send(&mut f.rpc, &f.thread, "m3", "delegate").await;
+    let active = projection_when(&mut f.rpc, &f.thread, |p| {
+        p["runs"][2]["status"] == "running"
+    })
+    .await;
+    f.rpc.ok("orchestration.dispatchCommand", json!({
+        "type": "delegated_task.request", "commandId": "delegate", "createdBy": "agent",
+        "creationSource": "mcp", "parentThreadId": f.thread, "parentRunId": active["runs"][2]["id"],
+        "parentNodeId": active["runs"][2]["rootNodeId"], "task": "Read the worktree",
+        "modelSelection": {"instanceId": "claudeAgent", "model": "fake-model"},
+        "runtimeMode": "full-access", "interactionMode": "default"
+    })).await;
+    let parent = projection_when(&mut f.rpc, &f.thread, |p| {
+        p["subagents"][0]["status"] == "completed"
+    })
+    .await;
+    let child = parent["subagents"][0]["childThreadId"].as_str().unwrap();
+    let child = projection_when(&mut f.rpc, child, |p| run_done(p, 1)).await;
+    assert_eq!(
+        child["thread"]["worktreePath"],
+        both["thread"]["worktreePath"]
+    );
+    f.fake.release("parent-turn");
+    projection_when(&mut f.rpc, &f.thread, |p| run_done(p, 3)).await;
+
+    f.rpc
+        .ok(
+            "orchestration.dispatchCommand",
+            rollback(
+                &f.thread,
+                "rb-subagent",
+                &checkpoint_of(&both, 1),
+                Some(true),
+            ),
+        )
+        .await;
+    projection_when(&mut f.rpc, &f.thread, |p| {
+        p["runs"][1]["status"] == "rolled_back"
+    })
+    .await;
+    assert!(!f.worktree.join("two.txt").exists());
+}
+
+async fn launch_in(rpc: &mut Rpc, id: &str, path: &std::path::Path) -> String {
+    rpc.ok(
+        "orchestration.launchThread",
+        json!({
+            "commandId": id, "projectId": "project-1", "title": "Another thread",
+            "generateTitle": false,
+            "modelSelection": {"instanceId": "claudeAgent", "model": "fake-model"},
+            "runtimeMode": "full-access", "interactionMode": "default",
+            "workspaceStrategy": {"type": "existing_worktree", "worktreePath": path}
+        }),
+    )
+    .await["threadId"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restore_checks_again_if_a_thread_starts_sharing_the_checkout_after_admission() {
+    let (mut f, both) = two_turns().await;
+    let unrelated = init_repo();
+    let blocker = launch_in(&mut f.rpc, "launch-blocker", unrelated.path()).await;
+
+    // Hold the only effect worker inside a provider call until the new thread exists.
+    let (entered, waiting) = tokio::sync::oneshot::channel();
+    let (release, held) = std::sync::mpsc::channel();
+    let gate = std::sync::Mutex::new(Some((entered, held)));
+    f.fake.script(move |ctx| {
+        let (entered, held) = gate.lock().unwrap().take().unwrap();
+        entered.send(()).unwrap();
+        let _ = held.recv_timeout(Duration::from_secs(10));
+        reply(ctx, "done")
+    });
+    send(&mut f.rpc, &blocker, "hold-worker", "hold the worker").await;
+    tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let target = checkpoint_of(&both, 1);
+    f.rpc
+        .ok(
+            "orchestration.dispatchCommand",
+            rollback(&f.thread, "rb-race", &target, Some(true)),
+        )
+        .await;
+    let subdir = f.worktree.join("nested");
+    std::fs::create_dir(&subdir).unwrap();
+    std::fs::write(subdir.join("untracked.txt"), "another thread's work").unwrap();
+    launch_in(&mut f.rpc, "launch-shared", &subdir).await;
+    release.send(()).unwrap();
+
+    let after = projection_when(&mut f.rpc, &f.thread, |p| {
+        p["thread"]["rollbackFailure"].is_object() || p["runs"][1]["status"] == "rolled_back"
+    })
+    .await;
+    assert_eq!(after["thread"]["rollbackFailure"]["requestId"], "rb-race");
+    assert!(
+        after["thread"]["rollbackFailure"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("File restore requires an isolated worktree.")
+    );
+    assert_eq!(after["runs"][1]["status"], "completed");
+    assert_eq!(
+        std::fs::read_to_string(subdir.join("untracked.txt")).unwrap(),
+        "another thread's work"
+    );
+    assert!(f.worktree.join("two.txt").exists());
+}
+
+#[tokio::test]
+async fn another_threads_checkpoint_scope_can_block_restore() {
+    let (mut f, both) = two_turns().await;
+    let unrelated = init_repo();
+    let other = launch_in(&mut f.rpc, "launch-unrelated", unrelated.path()).await;
+
+    // The thread's current workspace is elsewhere, but a prior scope still names this checkout.
+    let mut scope = both["checkpointScopes"][0].clone();
+    scope["id"] = json!("historical-scope");
+    scope["threadId"] = json!(other);
+    let event = serde_json::from_value(json!({
+        "id": "seed-historical-scope", "threadId": other,
+        "occurredAt": scope["createdAt"], "type": "checkpoint-scope.created", "payload": scope
+    }))
+    .unwrap();
+    f.harness
+        .server
+        .orchestrator()
+        .store()
+        .commit(kiln_store::Commit {
+            events: vec![kiln_store::NewEvent::Thread(event)],
+            ..Default::default()
+        })
+        .unwrap();
+
+    let refused = f
+        .rpc
+        .call(
+            "orchestration.dispatchCommand",
+            rollback(&f.thread, "rb-scope", &checkpoint_of(&both, 1), Some(true)),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        refused["cause"][0]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("File restore requires an isolated worktree.")
+    );
+    assert!(f.worktree.join("two.txt").exists());
 }

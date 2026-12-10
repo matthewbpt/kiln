@@ -378,3 +378,21 @@ fn a_rewind_that_is_no_longer_the_current_request_changes_nothing() {
     assert!(matches!(h.ingest(input), Err(Rejection::Invalid(_))));
     assert_eq!(h.run_status(2), RunStatus::Completed);
 }
+
+#[test]
+fn the_servers_isolation_decision_applies_only_to_file_restore() {
+    let mut h = thread_with_turns(2);
+    with_worktree(&mut h);
+    h.caps.checkpoint_restore_isolated = false;
+
+    for (id, restore) in [("explicit", Some(true)), ("default", None)] {
+        let refused = h.dispatch(rollback(id, 1, restore)).unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .starts_with("File restore requires an isolated worktree.")
+        );
+    }
+    let keep_files = h.dispatch(rollback("keep-files", 1, Some(false))).unwrap();
+    assert_eq!(effect_types(&keep_files), ["provider-thread.rollback"]);
+}
