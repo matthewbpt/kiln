@@ -61,4 +61,5 @@ mod subscription;
 pub mod supervisor;
 pub mod terminal;
 pub mod thread;
+pub mod usage;
 pub mod ws;

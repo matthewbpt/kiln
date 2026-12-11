@@ -76,6 +76,7 @@ impl Workspace {
                 .collect(),
         );
         theme::set_preference(prefs.theme, window, cx);
+        self.usage.restore(prefs.usage_page);
         cx.notify();
     }
 
@@ -104,6 +105,7 @@ impl Workspace {
                 .map(|(project, model)| (project.as_str().to_owned(), model.clone()))
                 .collect(),
             workspaces: self.state.workspace_preferences().clone(),
+            usage_page: self.usage.preferences().clone(),
         }
     }
 
@@ -195,6 +197,7 @@ impl Workspace {
         self.backend.execute(Command::RefreshLinks);
         self.backend.execute(Command::RefreshNetworkAccess);
         self.refresh_archived();
+        self.usage_shown(cx);
         cx.notify();
     }
 
@@ -207,12 +210,17 @@ impl Workspace {
         self.settings_nav.select(section);
         self.settings_rename = None;
         self.settings_focus.focus(window, cx);
+        self.usage_shown(cx);
         cx.notify();
     }
 
     fn settings_nav_key(&mut self, key: NavKey, _: &mut Window, cx: &mut Context<Self>) {
+        let before = self.settings_nav.selected();
         self.settings_nav.key(key);
         self.settings_rename = None;
+        if self.settings_nav.selected() != before {
+            self.usage_shown(cx);
+        }
         cx.notify();
     }
 
@@ -402,6 +410,7 @@ impl Workspace {
             SettingsSection::Chat => self.render_follow_up_setting(cx).into_any_element(),
             SettingsSection::KeyboardShortcuts => self.settings_keyboard_shortcuts(cx),
             SettingsSection::Providers => self.settings_providers(window, cx),
+            SettingsSection::Usage => self.settings_usage(cx),
             SettingsSection::Threads => self.settings_threads(cx),
             SettingsSection::ScheduledTasks => self.render_scheduled_section(cx).into_any_element(),
             SettingsSection::Environments => self.settings_environments(cx),
@@ -1217,6 +1226,7 @@ fn section_icon(section: SettingsSection) -> Glyph {
         SettingsSection::Chat => Glyph::MessageSquareText,
         SettingsSection::KeyboardShortcuts => Glyph::Command,
         SettingsSection::Providers => Glyph::Bot,
+        SettingsSection::Usage => Glyph::ChartColumn,
         SettingsSection::Threads => Glyph::MessagesSquare,
         SettingsSection::ScheduledTasks => Glyph::CalendarClock,
         SettingsSection::Environments => Glyph::Server,

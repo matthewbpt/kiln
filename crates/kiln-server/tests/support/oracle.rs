@@ -1,7 +1,7 @@
 //! A real T3 server (the installed `t3` CLI) in an isolated temp base dir, for capturing the wire
 //! behaviour our server must match. Only the child this spawns is ever killed.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::time::Duration;
 
@@ -31,13 +31,23 @@ impl Oracle {
     }
 
     pub async fn start(cli: PathBuf) -> Self {
+        Self::start_with_env(cli, &[], &[]).await
+    }
+
+    /// Like [`Self::start`], with variables set and removed for the server alone.
+    pub async fn start_with_env(cli: PathBuf, set: &[(&str, &Path)], unset: &[&str]) -> Self {
         let base_dir = tempfile::tempdir().unwrap();
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
             .unwrap()
             .port();
-        let child = std::process::Command::new(&cli)
+        let mut command = std::process::Command::new(&cli);
+        command.envs(set.iter().copied());
+        for variable in unset {
+            command.env_remove(variable);
+        }
+        let child = command
             .args(["serve", "--base-dir"])
             .arg(base_dir.path())
             .args(["--port", &port.to_string(), "--no-browser"])

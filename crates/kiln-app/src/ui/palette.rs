@@ -562,6 +562,11 @@ impl Workspace {
                 }
                 PaletteAction::OpenSettings => self.open_settings(window, cx),
                 PaletteAction::OpenScheduledTasks => self.open_scheduled_tasks(window, cx),
+                PaletteAction::OpenUsage => self.open_settings_at(
+                    crate::model::settings_nav::SettingsSection::Usage,
+                    window,
+                    cx,
+                ),
             },
         }
     }

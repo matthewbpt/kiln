@@ -74,7 +74,7 @@ fn dot_color(status: StatusKey, tokens: &theme::Tokens) -> Hsla {
 }
 
 /// "Checked 5m ago", as T3's `ProviderLastChecked`.
-fn checked_label(checked_at: Option<&str>) -> String {
+pub(super) fn checked_label(checked_at: Option<&str>) -> String {
     let Some(at) = checked_at.and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()) else {
         return "Checked unavailable".into();
     };

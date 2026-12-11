@@ -335,6 +335,8 @@ struct Shared {
     home: std::sync::OnceLock<std::path::PathBuf>,
     /// The import wizard's open source.
     import: Mutex<Option<import::ImportSession>>,
+    /// Settings → Usage's recent answers.
+    usage: kiln_client::usage::UsageStore,
 }
 
 impl Shared {
@@ -982,6 +984,7 @@ impl ClientBackend {
             network_task: Mutex::new(None),
             home: std::sync::OnceLock::new(),
             import: Mutex::new(None),
+            usage: Default::default(),
         });
         let watcher = handle.spawn({
             let shared = shared.clone();
@@ -1219,6 +1222,65 @@ impl ClientBackend {
                 tracing::warn!(%error, "usage limits refresh failed");
             }
         });
+    }
+
+    /// Settings → Usage: reads a window from each environment at once, passing on each state.
+    fn read_usage(
+        &self,
+        environment_ids: Vec<EnvironmentId>,
+        window: kiln_protocol::usage::UsageSummaryInput,
+        refresh: bool,
+    ) {
+        use kiln_client::usage::{ReadMode, Reading, UsageFailure};
+        let mode = if refresh {
+            ReadMode::Refresh
+        } else {
+            ReadMode::Open
+        };
+        for environment_id in environment_ids {
+            let shared = self.shared.clone();
+            let window = window.clone();
+            self.shared.handle.spawn(async move {
+                let publish = |reading| {
+                    shared.broadcast(Update::UsageRead {
+                        environment_id: environment_id.clone(),
+                        window: window.clone(),
+                        reading,
+                    });
+                };
+                match shared.registry.get(environment_id.as_str()) {
+                    Some(client) => {
+                        shared
+                            .usage
+                            .read(environment_id.as_str(), &*client, &window, mode, publish)
+                            .await;
+                    }
+                    None => publish(Reading {
+                        failure: Some(UsageFailure::NotConnected),
+                        ..Reading::default()
+                    }),
+                }
+            });
+        }
+    }
+
+    /// Settings → Usage → Limits. Fresh windows come back on each environment's config stream.
+    fn refresh_limits(&self, environment_ids: Vec<EnvironmentId>, automatic: bool) {
+        for environment_id in environment_ids {
+            let shared = self.shared.clone();
+            self.shared.handle.spawn(async move {
+                if let Some(client) = shared.registry.get(environment_id.as_str()) {
+                    shared
+                        .usage
+                        .refresh_limits(environment_id.as_str(), &*client, automatic)
+                        .await;
+                }
+                shared.broadcast(Update::LimitsRead {
+                    environment_id,
+                    automatic,
+                });
+            });
+        }
     }
 
     /// Reads the links of this computer's server into the view.
@@ -2328,6 +2390,8 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::UpdateModelFavorites { .. }
         | Command::RefreshProviders
         | Command::RefreshUsageLimits { .. }
+        | Command::ReadUsage { .. }
+        | Command::RefreshLimits { .. }
         | Command::CreatePairingLink { .. }
         | Command::RevokeDevice { .. }
         | Command::RevokePairingLink { .. }
@@ -2530,6 +2594,15 @@ impl Backend for ClientBackend {
                 thread_id,
                 instance_id,
             } => self.refresh_usage_limits(&thread_id, instance_id),
+            Command::ReadUsage {
+                environment_ids,
+                window,
+                refresh,
+            } => self.read_usage(environment_ids, window, refresh),
+            Command::RefreshLimits {
+                environment_ids,
+                automatic,
+            } => self.refresh_limits(environment_ids, automatic),
             command @ (Command::RefreshNetworkAccess
             | Command::SetRemoteAccess { .. }
             | Command::CreatePairingLink { .. }

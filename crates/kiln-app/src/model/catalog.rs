@@ -80,6 +80,20 @@ pub struct ProviderInstance {
     pub supports_rollback: bool,
     /// The account's allowance windows (`usageLimits`), when the server reports them.
     pub usage_limits: Option<super::usage::UsageLimits>,
+    /// Who it is signed in as, for grouping limits by account.
+    pub account: ProviderAccount,
+}
+
+/// What a snapshot says about the login behind a provider (`auth`, and the limits'
+/// `credentialFingerprint`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProviderAccount {
+    pub enabled: bool,
+    /// Enabled, installed and available: its limits belong on the Usage page.
+    pub listed: bool,
+    pub email: Option<String>,
+    pub workspace_id: Option<String>,
+    pub credential: Option<String>,
 }
 
 /// `ServerProviderSlashCommand`.
@@ -278,6 +292,25 @@ fn instance(v: &Value) -> Option<ProviderInstance> {
         skills: skills(v),
         supports_rollback: flag("supportsConversationRollback", false),
         usage_limits: super::usage::UsageLimits::from_wire(v),
+        account: {
+            let auth = |key: &str| {
+                v.get("auth")
+                    .and_then(|auth| str_of(auth, key))
+                    .map(str::to_owned)
+            };
+            ProviderAccount {
+                enabled: flag("enabled", true),
+                listed: flag("enabled", true)
+                    && flag("installed", true)
+                    && str_of(v, "availability") != Some("unavailable"),
+                email: auth("email"),
+                workspace_id: auth("workspaceId"),
+                credential: v
+                    .get("usageLimits")
+                    .and_then(|limits| str_of(limits, "credentialFingerprint"))
+                    .map(str::to_owned),
+            }
+        },
         instance_id,
         kind,
         usable,
@@ -309,6 +342,7 @@ impl Catalog {
                     usable: true,
                     supports_rollback: false,
                     usage_limits: None,
+                    account: ProviderAccount::default(),
                     note: None,
                     models: kind
                         .models()

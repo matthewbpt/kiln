@@ -70,23 +70,50 @@ Wire frames from a real server: `fixtures/ws/oracle/usage.json` (captured by
 
 ## 4. Usage summary (`server.getUsageSummary`)
 
-Input `{sinceDay, untilDay, timeZone (IANA), resolution?: day\|hour, sinceTime?, untilTime?, …}`.
-Output buckets per `(day, provider, model)` (`hourStart` too at hour resolution) with token totals,
-`costUsd`, `cacheSavingsUsd`, `categoryCostUsd`, `costSource` (`modelPriced`/`unpriced`), record and
-session counts; `sources[]` per transcript root (`ok`/`missing`, scanned files, distinct sessions);
-`pricing`. Errors are `UsageReadError {reason: invalidWindow\|scanFailed, detail}`: *sinceDay 'X' is
-after untilDay 'Y'*, *Hourly usage requires valid sinceTime and untilTime instants* (identical to the
-oracle's frames, tested).
+Both methods need `diagnostics:read`. A session's exact `permissions` decide when it lists them,
+else its legacy `scopes` (`sessionGrantsScope`).
 
-Ours (`kiln-server/src/usage.rs`): reads `~/.claude/projects/**/*.jsonl` (first sighting of each
-`message.id`+`requestId`) and `~/.codex/sessions/**/*.jsonl` (`token_count.last_token_usage`; Codex
-input includes the cached part, reasoning is part of output); files older than a day before the window
-are skipped by mtime. Grok / Pi / OpenCode / Antigravity are listed as `missing`. Prices come from a
-small **built-in table** (`claude-opus-5`, `-sonnet-5`, `-haiku-5` prefixes); any other model is
-`unpriced`, and `refreshUsageRates` answers `{status: "cached", source: "built-in price table"}`.
-**Deferred**: LiteLLM price fetch and overrides, scan cache, `accessRequests`, `modelFilter`,
-`awaitRefresh`/`provisional`, the other providers' transcripts, `server.getUsageSummary` merging
-across environments.
+Input `{sinceDay, untilDay, timeZone (IANA), resolution?: day\|hour, sinceTime?, untilTime?,
+awaitRefresh?, provisional?, maxStaleMs?, modelFilter?}`. An hourly window is more than zero and
+at most 24 hours; its `hourStart`s are whole hours counted from `sinceTime`, not from the clock.
+Output (contract version 6, mergeable since 4): buckets per `(day, provider, model)` (`hourStart`
+too at hour resolution) with token totals, `costUsd`, `cacheSavingsUsd`, `categoryCostUsd`,
+`costSource` (`modelPriced`/`unpriced`), record, unpriced and session counts; `sources[]` per
+transcript root (`ok`/`missing`/`partial`/`failed`, scanned files, malformed records, distinct
+sessions, and a `fingerprint {hostId, provider, resolvedHomePath, volumeId, physicalSourceId?}`);
+`pricing`; `accessRequests[]` for providers whose files T3 has not been allowed to read. Errors are
+`UsageReadError {reason: invalidWindow\|scanFailed, detail}` (wording as the oracle's, tested).
+
+**Merging across environments is the client's job** (T3's `usageMerge.ts`), not an RPC: sources
+with one fingerprint are one folder and counted once.
+
+Ours (`kiln-server/src/usage/`):
+
+- Reads Claude (`$CLAUDE_CONFIG_DIR` or `~/.claude`, `projects/**/*.jsonl`) and Codex
+  (`$CODEX_HOME` or `~/.codex`, `sessions/**/*.jsonl`, `token_count.last_token_usage`; input
+  includes the cached part, reasoning is part of output). Copies of one Claude message
+  (`message.id` + `requestId`) merge by the largest count of each token kind, as T3. Grok, Pi,
+  OpenCode and Antigravity are listed as `missing`.
+- A parsed file is kept in memory until its size or mtime changes; files older than 36 h before
+  the window are skipped. A source with unreadable records or paths is `partial` and says so; a
+  last line still being written is not counted as one.
+- Prices are LiteLLM's public list (context tiers and the 1 h cache-write rate included), fetched
+  with a plain GET at most daily and kept in `<home>/usage-model-rates.json`;
+  `refreshUsageRates` fetches again (at most once a minute). A model it does not list is
+  `unpriced`.
+- Differences from T3: no fast/ultrafast rates; no provider-reported `costUSD`; Codex's repeated
+  and forked token snapshots are not de-duplicated, so re-emitted ones can overcount; Claude
+  advisor iterations are not counted apart; an unlisted model does not trigger a refetch, and a
+  stale list is refreshed during the read. `awaitRefresh`, `provisional`, `maxStaleMs` and
+  `modelFilter` are accepted and have no effect (every read scans), and there is no persisted scan
+  cache or `accessRequests`.
+- `tests/usage_oracle.rs::kiln_and_t3_agree_over_the_same_transcripts` (ignored; needs the T3 CLI
+  and the network) compares daily and hourly buckets, costs and fingerprints with a real server.
+
+Client (`kiln-client/src/usage/`): the window of a period (whole days in the viewer's zone, or the
+24 hours up to the last whole minute), the read sequence (check access; `provisional` when nothing
+is held, `maxStaleMs` 60 s; ask again with `awaitRefresh` while a source is `refreshing`; Refresh
+re-fetches prices first), answers reused for 2 minutes, the merge and T3's number and date wording.
 
 ## 5. The app
 
@@ -108,7 +135,19 @@ across environments.
   instead (`resume_detail`, T3's `formatUpcomingTimestamp`). The banner's per-thread "Resume at
   reset" / "Snooze until reset" buttons are deferred; the two settings live in Settings → Threads
   → Usage limits.
-- **Deferred**: the Settings → Usage page (charts over `getUsageSummary`), provider rows in the
-  thread details card, the ChatGPT usage links.
+- **Settings → Usage** (`model/usage_page.rs` decides everything, `ui/usage_page.rs` draws it). T3
+  has no such settings route: its page is the `/usage` dialog. ⌘U / Ctrl+U opens and closes it
+  (not from a terminal); ⌘⇧1–4 pick a period. Cost / Tokens / Limits (Limits first), environment
+  and provider filters, a line per provider (each from zero, T3's colours), totals, shares by type
+  (and speed), a table by model or day/hour, and a model's detail in a dialog. Metric, period and
+  hidden providers are saved. Limits are grouped by signed-in account across environments and are
+  re-read on showing at most every 5 minutes per environment (`limitsOnly`, `fresh: false`);
+  Refresh always reads. Environments are the app's own connections, not peer links. Where an
+  environment's `accessRequests` asks for usage access, a line says to allow it in T3 Code.
+- **Deferred**: a price-override editor, pooled limits and reset credits, granting usage access,
+  a sidebar Usage button, environment pinning, saved summaries, provider rows in the thread
+  details card, the ChatGPT usage links.
 
-Screenshots: `img/usage-strip.png` (`screenshot --demo --select-thread t-sidebar --usage strip`).
+Screenshots: `img/usage-strip.png` (`screenshot --demo --select-thread t-sidebar --usage strip`);
+`img/usage-page-{cost,tokens-hour,limits,model}.png` (`screenshot --demo --settings
+--settings-section usage --usage cost|tokens|limits [--usage 24h|day|model:NAME]`).

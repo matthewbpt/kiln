@@ -5421,7 +5421,7 @@ fn top_of(window: &gpui_kit::Window, id: &'static str) -> f32 {
 #[gpui_kit::test]
 fn a_dialog_takes_the_scroll_wheel_and_the_conversation_behind_stays_put(cx: &mut TestAppContext) {
     // Short enough that a settings section scrolls.
-    let (window, workspace, _, _, pushed) = open_sized(cx, size(px(1200.), px(420.)));
+    let (window, workspace, _, _, pushed) = open_sized(cx, size(px(1200.), px(460.)));
     long_conversation_scrolled_mid_way(cx, window, &pushed);
     let before = cx.read(|cx| workspace.read(cx).transcript_scroll_top());
     assert_ne!(
@@ -5620,7 +5620,11 @@ fn settings_show_one_section_at_a_time_picked_from_the_nav(cx: &mut TestAppConte
         assert!(window.try_find("settings-providers").is_some(), "Providers");
         window.press("down", cx);
         window.render_frame(cx);
+        assert!(window.try_find("usage-page").is_some(), "Usage");
+        window.press("down", cx);
+        window.render_frame(cx);
         assert!(window.try_find("default-model").is_some(), "Threads");
+        window.press("up", cx);
         window.press("up", cx);
         window.press("up", cx);
         window.press("up", cx);
@@ -7160,4 +7164,376 @@ fn the_existing_worktree_picker_names_controls_and_launches_the_keyboard_pick(
         Some(Command::LaunchThread { text, workspace: WorkspacePlan::ExistingWorktree { worktree_path, branch: Some(branch) }, .. })
         if text == "use the manual checkout" && worktree_path == &path && branch == "branch-003"
     ));
+}
+
+mod usage_page {
+    use super::*;
+    use kiln_app::model::EnvironmentId;
+    use kiln_app::model::settings_nav::SettingsSection;
+    use kiln_client::usage::{Reading, UsageFailure};
+    use kiln_protocol::usage::{UsageSummary, UsageSummaryInput};
+    use serde_json::json;
+
+    struct Page {
+        window: WindowHandle<Root>,
+        workspace: Entity<Workspace>,
+        commands: Rc<RefCell<Vec<Command>>>,
+        pushed: Pushed,
+    }
+
+    impl Page {
+        fn open(cx: &mut TestAppContext) -> Self {
+            let (window, workspace, commands, _, pushed) =
+                open_sized(cx, size(px(1200.), px(2000.)));
+            cx.run_until_parked();
+            Self {
+                window,
+                workspace,
+                commands,
+                pushed,
+            }
+        }
+
+        fn step(
+            &self,
+            cx: &mut TestAppContext,
+            act: impl FnOnce(&mut gpui_kit::Window, &mut gpui_kit::App),
+        ) {
+            cx.update_window(self.window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                act(window, cx);
+                window.render_frame(cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
+
+        fn click(&self, cx: &mut TestAppContext, id: &'static str) {
+            self.step(cx, |window, cx| window.click(id, cx));
+        }
+
+        fn press(&self, cx: &mut TestAppContext, key: &str) {
+            self.step(cx, |window, cx| window.press(key, cx));
+        }
+
+        fn push(&self, cx: &mut TestAppContext, update: Update) {
+            self.pushed
+                .borrow()
+                .clone()
+                .unwrap()
+                .try_send(update)
+                .unwrap();
+            cx.run_until_parked();
+        }
+
+        /// The usage commands sent since the last look.
+        fn sent(&self) -> Vec<Command> {
+            std::mem::take(&mut *self.commands.borrow_mut())
+                .into_iter()
+                .filter(|c| matches!(c, Command::ReadUsage { .. } | Command::RefreshLimits { .. }))
+                .collect()
+        }
+
+        fn open_on_usage(&self, cx: &mut TestAppContext) {
+            self.press(cx, "secondary-u");
+        }
+
+        fn open_on_cost(&self, cx: &mut TestAppContext) -> UsageSummaryInput {
+            self.open_on_usage(cx);
+            self.sent();
+            self.click(cx, "usage-metric-cost");
+            window_of(&self.sent())
+        }
+
+        fn answer(&self, cx: &mut TestAppContext, window: &UsageSummaryInput) {
+            for environment in ["env-local", "env-devbox"] {
+                self.push(
+                    cx,
+                    Update::UsageRead {
+                        environment_id: EnvironmentId::new(environment),
+                        window: window.clone(),
+                        reading: reading(environment, window),
+                    },
+                );
+            }
+        }
+
+        fn section(&self, cx: &mut TestAppContext) -> Option<SettingsSection> {
+            cx.update(|cx| {
+                let workspace = self.workspace.read(cx);
+                workspace
+                    .settings_open()
+                    .then(|| workspace.settings_section())
+            })
+        }
+    }
+
+    /// Whether the page draws exactly this text somewhere.
+    fn shows(window: &gpui_kit::Window, expected: &str) -> bool {
+        gpui_kit::base::test_support::texts(window)
+            .iter()
+            .any(|entry| entry.visible() && entry.text() == expected)
+    }
+
+    fn window_of(commands: &[Command]) -> UsageSummaryInput {
+        match commands {
+            [Command::ReadUsage { window, .. }] => window.clone(),
+            other => panic!("expected one read, got {other:?}"),
+        }
+    }
+
+    fn reading(host: &str, window: &UsageSummaryInput) -> Reading {
+        let summary: UsageSummary = serde_json::from_value(json!({
+            "contractVersion": 6, "readAt": "2026-12-10T00:00:00.000Z",
+            "timeZone": window.time_zone, "sinceDay": window.since_day,
+            "untilDay": window.until_day,
+            "buckets": [{
+                "day": window.until_day, "provider": "claude", "model": "opus",
+                "totals": {"uncachedInputTokens": 1000, "cachedInputTokens": 0,
+                           "cacheCreationTokens": 0, "outputTokens": 500, "reasoningTokens": 0},
+                "costUsd": 2.5, "cacheSavingsUsd": 0.0, "costSource": "modelPriced",
+                "records": 1, "unpricedRecords": 0, "sessions": 1,
+            }],
+            "sources": [{
+                "fingerprint": {"hostId": host, "provider": "claude",
+                                "resolvedHomePath": "/home/dev/.claude", "volumeId": "1:1"},
+                "status": "ok", "scannedFiles": 1, "skippedFiles": 0, "malformedRecords": 0,
+                "distinctSessions": 1, "message": null,
+            }],
+            "pricing": {"status": "fresh", "source": "x", "fetchedAt": null, "knownModels": 1},
+            "scanDurationMs": 1,
+        }))
+        .unwrap();
+        Reading {
+            summary: Some(Arc::new(summary)),
+            ..Reading::default()
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_shortcut_opens_usage_on_limits_and_closes_it(cx: &mut TestAppContext) {
+        let page = Page::open(cx);
+        page.open_on_usage(cx);
+        assert_eq!(page.section(cx), Some(SettingsSection::Usage));
+        assert!(matches!(
+            page.sent().as_slice(),
+            [Command::RefreshLimits { automatic: true, environment_ids }]
+                if environment_ids.len() == 2
+        ));
+        page.step(cx, |window, _| {
+            assert!(window.try_find("usage-limits").is_some());
+            // Limits have no period.
+            assert!(window.try_find("usage-periods").is_none());
+            let refresh = window.find("usage-refresh");
+            assert_eq!(refresh.label(), Some("Refresh limits"));
+        });
+        page.press(cx, "secondary-u");
+        assert_eq!(page.section(cx), None);
+    }
+
+    #[gpui_kit::test]
+    fn the_nav_the_arrow_keys_and_the_palette_reach_usage(cx: &mut TestAppContext) {
+        let page = Page::open(cx);
+        page.press(cx, "secondary-,");
+        assert!(page.sent().is_empty(), "nothing is read for General");
+        page.click(cx, "settings-nav-usage");
+        assert_eq!(page.section(cx), Some(SettingsSection::Usage));
+        assert_eq!(page.sent().len(), 1);
+        page.press(cx, "down");
+        assert_eq!(page.section(cx), Some(SettingsSection::Threads));
+        page.press(cx, "up");
+        assert_eq!(page.section(cx), Some(SettingsSection::Usage));
+        page.press(cx, "escape");
+        assert_eq!(page.section(cx), None);
+    }
+
+    #[gpui_kit::test]
+    fn picking_a_metric_and_a_period_reads_and_shows_the_figures(cx: &mut TestAppContext) {
+        let page = Page::open(cx);
+        let month = page.open_on_cost(cx);
+        page.step(cx, |window, _| {
+            assert!(window.try_find("usage-loading").is_some());
+        });
+        page.answer(cx, &month);
+        page.step(cx, |window, _| {
+            // Two environments at $2.50 and 1,500 tokens each.
+            assert!(shows(window, "$5.00"));
+            assert!(
+                window
+                    .find("usage-chart")
+                    .label()
+                    .unwrap()
+                    .starts_with("Cost per day for Claude Code. Highest: $5.00")
+            );
+            assert_eq!(window.find("usage-metric-cost").checked(), Some(true));
+            assert_eq!(window.find("usage-metric-tokens").checked(), Some(false));
+            assert_eq!(window.find("usage-period-30").checked(), Some(true));
+        });
+        // Tokens is the same reading, seen the other way.
+        page.click(cx, "usage-metric-tokens");
+        assert!(page.sent().is_empty());
+        page.step(cx, |window, _| {
+            assert!(shows(window, "3K"));
+            assert!(
+                window
+                    .find("usage-chart")
+                    .label()
+                    .unwrap()
+                    .starts_with("Tokens per day")
+            );
+        });
+        page.click(cx, "usage-period-7");
+        let week = window_of(&page.sent());
+        assert_ne!(week.since_day, month.since_day);
+        page.press(cx, "secondary-shift-1");
+        let day = window_of(&page.sent());
+        assert!(day.since_time.is_some());
+        page.click(cx, "usage-refresh");
+        assert!(matches!(
+            page.sent().as_slice(),
+            [Command::ReadUsage { refresh: true, .. }]
+        ));
+    }
+
+    #[gpui_kit::test]
+    fn a_model_row_opens_its_detail_and_escape_closes_only_that(cx: &mut TestAppContext) {
+        let page = Page::open(cx);
+        let window_ = page.open_on_cost(cx);
+        page.answer(cx, &window_);
+        page.step(cx, |window, _| {
+            assert_eq!(
+                window.find("usage-model-claude-opus").label(),
+                Some("opus, Claude Code: cost $5.00, 3K tokens, 100.0% of cost")
+            );
+        });
+        page.click(cx, "usage-model-claude-opus");
+        page.step(cx, |window, _| {
+            assert_eq!(
+                window.find("usage-model-detail").label(),
+                Some("opus usage")
+            );
+            assert_eq!(
+                window.find("usage-model-close").label(),
+                Some("Close model detail")
+            );
+        });
+        page.press(cx, "escape");
+        page.step(cx, |window, _| {
+            assert!(window.try_find("usage-model-detail").is_none());
+        });
+        assert_eq!(page.section(cx), Some(SettingsSection::Usage));
+    }
+
+    #[gpui_kit::test]
+    fn filters_say_what_is_checked_and_drop_it_from_the_page(cx: &mut TestAppContext) {
+        let page = Page::open(cx);
+        let window_ = page.open_on_cost(cx);
+        page.answer(cx, &window_);
+        page.click(cx, "usage-env-filter");
+        page.step(cx, |window, _| {
+            assert_eq!(window.find("usage-env-filter").expanded(), Some(true));
+            let local = window.find("usage-env-env-local");
+            assert_eq!(local.checked(), Some(true));
+            assert_eq!(local.label(), Some("This Mac, Ready"));
+        });
+        page.click(cx, "usage-env-env-local");
+        page.click(cx, "usage-env-env-devbox");
+        page.step(cx, |window, _| {
+            assert_eq!(window.find("usage-env-env-local").checked(), Some(false));
+            assert!(window.try_find("usage-overview").is_none());
+            assert!(window.try_find("usage-message").is_some());
+        });
+        page.click(cx, "usage-env-env-local");
+        page.click(cx, "usage-provider-filter");
+        page.click(cx, "usage-provider-claude");
+        page.step(cx, |window, _| {
+            assert_eq!(window.find("usage-provider-claude").checked(), Some(false));
+            assert!(window.try_find("usage-empty").is_some());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn failed_reads_are_explained(cx: &mut TestAppContext) {
+        let page = Page::open(cx);
+        let window_ = page.open_on_cost(cx);
+        for environment in ["env-local", "env-devbox"] {
+            page.push(
+                cx,
+                Update::UsageRead {
+                    environment_id: EnvironmentId::new(environment),
+                    window: window_.clone(),
+                    reading: Reading {
+                        failure: Some(UsageFailure::NoAccess),
+                        ..Reading::default()
+                    },
+                },
+            );
+        }
+        page.step(cx, |window, _| {
+            assert!(shows(
+                window,
+                "This Mac: This connection does not have access to diagnostics and usage."
+            ));
+            assert!(window.try_find("usage-overview").is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn an_environment_that_connects_later_is_asked(cx: &mut TestAppContext) {
+        use kiln_app::model::{ConnectionState, Environment, EnvironmentKind};
+        let page = Page::open(cx);
+        let devbox = |connection| {
+            Update::EnvironmentUpserted(Environment {
+                id: EnvironmentId::new("env-devbox"),
+                label: "devbox".into(),
+                kind: EnvironmentKind::Remote,
+                connection,
+                scratch_root: None,
+            })
+        };
+        page.push(cx, devbox(ConnectionState::Connecting));
+        page.open_on_usage(cx);
+        page.sent();
+        page.push(cx, devbox(ConnectionState::Connected));
+        assert!(matches!(
+            page.sent().as_slice(),
+            [Command::RefreshLimits { environment_ids, .. }]
+                if environment_ids == &[EnvironmentId::new("env-devbox")]
+        ));
+    }
+
+    #[gpui_kit::test]
+    fn controls_work_from_the_keyboard(cx: &mut TestAppContext) {
+        let page = Page::open(cx);
+        page.open_on_usage(cx);
+        page.sent();
+        // Tab round the dialog to the Cost button and press it.
+        let mut focused = false;
+        for _ in 0..80 {
+            page.press(cx, "tab");
+            page.step(cx, |window, _| {
+                focused = window.find("usage-metric-cost").focused() == Some(true);
+            });
+            if focused {
+                break;
+            }
+        }
+        assert!(focused, "the metric picker is a tab stop");
+        page.press(cx, "enter");
+        assert!(matches!(
+            page.sent().as_slice(),
+            [Command::ReadUsage { .. }]
+        ));
+    }
+
+    #[gpui_kit::test]
+    fn the_palette_lists_usage(cx: &mut TestAppContext) {
+        let page = Page::open(cx);
+        page.step(cx, |window, cx| {
+            page.workspace
+                .update(cx, |ws, cx| ws.show_palette("usage", window, cx));
+        });
+        page.press(cx, "enter");
+        assert_eq!(page.section(cx), Some(SettingsSection::Usage));
+    }
 }

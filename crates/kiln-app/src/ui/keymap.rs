@@ -20,7 +20,8 @@ use super::{
     NewThreadWithoutProject, NextFileTab, OpenFilePalette, OpenSettings, PaletteNext,
     PalettePrevious, PreviousFileTab, Quit, SelectNextThread, SelectPreviousThread,
     SettingsSectionFirst, SettingsSectionLast, SettingsSectionNext, SettingsSectionPrevious,
-    ToggleCommandPalette, ToggleDiff, ToggleFiles, ToggleSettled, ToggleTerminal,
+    ToggleCommandPalette, ToggleDiff, ToggleFiles, ToggleSettled, ToggleTerminal, ToggleUsage,
+    UsagePeriod,
 };
 
 /// The key context of the terminal pane (see `terminal_pane.rs`).
@@ -122,6 +123,19 @@ fn table() -> Vec<Spec> {
         .named("Find in File or Thread"),
         spec("secondary-q", Quit, None).named("Quit"),
         spec("secondary-,", OpenSettings, None).named("Open Settings"),
+        // The terminal keeps Ctrl+U (a shell's "clear line").
+        spec("secondary-u", ToggleUsage, Some("Workspace && !Terminal"))
+            .named("Open or Close Usage"),
+        // T3's `usage.period.*`, while Settings shows Usage. A shifted digit reaches GPUI as the
+        // symbol it types.
+        spec("secondary-shift-1", UsagePeriod(0), Some("Settings")).named("Usage: Past 24h"),
+        spec("secondary-shift-2", UsagePeriod(1), Some("Settings")).named("Usage: 7 Days"),
+        spec("secondary-shift-3", UsagePeriod(2), Some("Settings")).named("Usage: 30 Days"),
+        spec("secondary-shift-4", UsagePeriod(3), Some("Settings")).named("Usage: 90 Days"),
+        spec("secondary-!", UsagePeriod(0), Some("Settings")),
+        spec("secondary-@", UsagePeriod(1), Some("Settings")),
+        spec("secondary-#", UsagePeriod(2), Some("Settings")),
+        spec("secondary-$", UsagePeriod(3), Some("Settings")),
         // The palette's search field would otherwise keep the arrow keys for itself.
         spec("down", PaletteNext, Some("Palette > Input")).named("Next Palette Result"),
         spec("up", PalettePrevious, Some("Palette > Input")).named("Previous Palette Result"),
@@ -244,6 +258,10 @@ pub(super) fn bindings(platform: Platform) -> Vec<Binding> {
                 label: None,
                 context: Some(TERMINAL.into()),
             });
+            // Usage stays out of the terminal altogether (as T3's `!terminalFocus`).
+            if letter == 'u' {
+                continue;
+            }
             out.push(Binding {
                 keystrokes: format!("ctrl-shift-{letter}"),
                 action: s.action.boxed_clone(),
@@ -279,7 +297,7 @@ mod tests {
     use super::{
         Binding, CloseFileTab, FindInFile, NewTerminal, NewThread, NewThreadInCurrentProject,
         OpenSettings, Platform, Quit, SelectNextThread, TERMINAL, ToggleCommandPalette, ToggleDiff,
-        ToggleFiles, ToggleTerminal, bindings,
+        ToggleFiles, ToggleTerminal, ToggleUsage, bindings,
     };
     use gpui_kit::{Action, NoAction};
 
@@ -345,7 +363,7 @@ mod tests {
         letters.sort();
         assert_eq!(
             letters,
-            ["d", "f", "j", "k", "n", "p", "q", "w"],
+            ["d", "f", "j", "k", "n", "p", "q", "u", "w"],
             "the plain ctrl-letter chords the app binds"
         );
     }
@@ -365,6 +383,18 @@ mod tests {
         assert!(find(&linux, "ctrl-alt-shift-n", t).any(|b| is(b, NewThreadInCurrentProject)));
         assert!(find(&linux, "ctrl-alt-shift-j", t).any(|b| is(b, NewTerminal)));
         assert!(find(&linux, "ctrl-alt-shift-e", t).next().is_none());
+    }
+
+    #[test]
+    fn the_usage_shortcut_stays_out_of_the_terminal() {
+        for (platform, keys) in [(Platform::Mac, "cmd-u"), (Platform::Linux, "ctrl-u")] {
+            let table = bindings(platform);
+            let usage: Vec<_> = table.iter().filter(|b| is(b, ToggleUsage)).collect();
+            assert_eq!(usage.len(), 1, "no second chord mirrored into the terminal");
+            assert_eq!(usage[0].keystrokes, keys);
+            assert_eq!(usage[0].context.as_deref(), Some("Workspace && !Terminal"));
+            assert!(find(&table, keys, Some(TERMINAL)).all(|b| is(b, NoAction)));
+        }
     }
 
     #[test]

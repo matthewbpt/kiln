@@ -45,6 +45,7 @@ pub mod terminal_pane;
 mod thread_find;
 mod thread_view;
 mod usage;
+mod usage_page;
 mod window_frame;
 mod workspaces;
 mod worktree_picker;
@@ -103,9 +104,15 @@ actions!(
         SettingsSectionPrevious,
         SettingsSectionFirst,
         SettingsSectionLast,
+        ToggleUsage,
         Quit
     ]
 );
+
+/// A period of Settings → Usage, by its place among the four.
+#[derive(Action, Clone, Debug, PartialEq)]
+#[action(namespace = kiln, no_json)]
+pub(super) struct UsagePeriod(pub(super) usize);
 
 /// The sidebar's clock ticks at least this often (ages shown on rows) and at most this soon
 /// after the last tick (a wake time a moment away is not worth a busy loop).
@@ -211,6 +218,9 @@ pub struct Workspace {
     settings_nav: crate::model::settings_nav::SettingsNav,
     /// Settings' own focus, so its nav takes the arrow keys.
     settings_focus: FocusHandle,
+    /// Settings → Usage: what it shows and what it has read.
+    usage: crate::model::usage_page::UsagePage,
+    usage_filter: Option<usage_page::UsageFilter>,
     /// The Scheduled tasks page, when open.
     scheduled: Option<scheduled_tasks::ScheduledUi>,
     settings_rename: Option<settings::RenameState>,
@@ -425,6 +435,8 @@ impl Workspace {
             settings_open: false,
             settings_nav: Default::default(),
             settings_focus: cx.focus_handle(),
+            usage: Default::default(),
+            usage_filter: None,
             scheduled: None,
             settings_rename: None,
             providers_ui: None,
@@ -590,11 +602,34 @@ impl Workspace {
             self.apply_import_event(event, cx);
             return;
         }
+        let update = match update {
+            Update::UsageRead {
+                environment_id,
+                window,
+                reading,
+            } => {
+                self.usage.apply_reading(environment_id, &window, reading);
+                return;
+            }
+            Update::LimitsRead {
+                environment_id,
+                automatic,
+            } => {
+                self.usage.limits_read(&environment_id, automatic);
+                return;
+            }
+            other => other,
+        };
         let is_snapshot = matches!(update, Update::Snapshot(_));
         if matches!(update, Update::ProviderSettings(_)) {
             self.providers_refreshed();
         }
+        let environments_changed =
+            matches!(update, Update::Snapshot(_) | Update::EnvironmentUpserted(_));
         let mut outcome = self.state.apply(update);
+        if environments_changed {
+            self.usage_follow_environments();
+        }
         if outcome.workspace_membership_changed {
             self.save_preferences(cx);
         }
@@ -993,6 +1028,8 @@ impl Workspace {
         } else if self.settings_rename.is_some() {
             self.settings_rename = None;
             cx.notify();
+        } else if self.settings_open && self.usage.close_model() {
+            cx.notify();
         } else if self.settings_open {
             self.close_settings(window, cx);
         } else if self.state.draft_worktrees_open() {
@@ -1117,6 +1154,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::palette_next))
             .on_action(cx.listener(Self::palette_previous))
             .on_action(cx.listener(Self::open_settings_action))
+            .on_action(cx.listener(Self::toggle_usage))
+            .on_action(cx.listener(Self::usage_period_shortcut))
             .on_action(cx.listener(Self::toggle_terminal))
             .on_action(cx.listener(Self::toggle_diff))
             .on_action(cx.listener(Self::toggle_files))
@@ -1198,6 +1237,7 @@ impl Render for Workspace {
             .when(self.settings_open, |d| {
                 d.child(self.render_settings(window, cx))
             })
+            .children(self.render_usage_model(cx))
             .when(self.scheduled.is_some(), |d| {
                 d.child(self.render_scheduled_tasks(window, cx))
             })
