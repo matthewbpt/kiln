@@ -7537,3 +7537,70 @@ mod usage_page {
         assert_eq!(page.section(cx), Some(SettingsSection::Usage));
     }
 }
+
+/// A long request (a whole script) must not push the card's buttons out of the window.
+#[gpui_kit::test]
+fn a_long_approval_request_scrolls_and_keeps_its_buttons_on_screen(cx: &mut TestAppContext) {
+    use kiln_app::model::{ApprovalState, ItemId, ItemKind, TranscriptItem, TurnRef};
+
+    let (window, _workspace, commands, _, pushed) = open_with_hooks(cx);
+    let script: String = (0..200).map(|i| format!("echo line {i}\n")).collect();
+    pushed
+        .borrow()
+        .as_ref()
+        .unwrap()
+        .try_send(Update::ItemUpserted {
+            thread_id: ThreadId::new("t-relay"),
+            item: Arc::new(TranscriptItem {
+                turn: TurnRef {
+                    run_id: Some("run-long".into()),
+                    updated_at: None,
+                },
+                id: ItemId::new("approval-long"),
+                created_at: Utc::now(),
+                kind: ItemKind::Approval {
+                    request_id: kiln_app::model::RequestId::new("request-long"),
+                    summary: script.clone(),
+                    detail: script,
+                    app_name: None,
+                    options: Vec::new(),
+                    state: ApprovalState::Pending,
+                },
+            }),
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.click("thread-t-relay", cx);
+        window.render_frame(cx);
+        let height = window.viewport_size().height;
+        for choice in 0..2usize {
+            let bounds = window.find(("approval-choice", choice)).bounds();
+            assert!(
+                bounds.bottom() <= height,
+                "choice {choice} ends at {:?}, below the window's {height:?}",
+                bounds.bottom()
+            );
+        }
+        // The rest of the request is reachable by scrolling it.
+        let top = window.find("approval-summary").bounds().top();
+        window.scroll(
+            "approval-body-request-long",
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-300.))),
+            cx,
+        );
+        window.render_frame(cx);
+        assert!(window.find("approval-summary").bounds().top() < top);
+        window.click(("approval-choice", 1usize), cx);
+    });
+    assert!(
+        commands.borrow().iter().any(
+            |c| matches!(c, Command::RespondToApproval { request_id, .. }
+                if request_id.as_str() == "request-long")
+        ),
+        "{:?}",
+        commands.borrow()
+    );
+}
