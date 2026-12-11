@@ -731,4 +731,39 @@ impl Store {
     pub fn projects(&self) -> Result<Vec<ProjectShell>> {
         self.read(|conn| project_shells(conn))
     }
+
+    /// The native session id of every provider thread of a live thread, with the thread, its
+    /// last update and how many runs it has had (spec IMP2: which CLI sessions a thread owns).
+    pub fn native_session_owners(&self) -> Result<Vec<NativeSessionOwner>> {
+        self.read(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT json_extract(pt.payload_json, '$.nativeThreadRef.nativeId'),
+                        t.thread_id,
+                        json_extract(t.payload_json, '$.updatedAt'),
+                        (SELECT COUNT(*) FROM projection_runs r WHERE r.thread_id = t.thread_id)
+                   FROM projection_provider_threads AS pt
+                   JOIN projection_threads AS t ON t.thread_id = pt.thread_id
+                  WHERE t.deleted_at IS NULL
+                    AND json_extract(pt.payload_json, '$.nativeThreadRef.nativeId') IS NOT NULL",
+            )?;
+            let rows = statement.query_map([], |row| {
+                Ok(NativeSessionOwner {
+                    native_id: row.get(0)?,
+                    thread_id: row.get(1)?,
+                    updated_at: row.get(2)?,
+                    runs: row.get::<_, i64>(3)? as u64,
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+    }
+}
+
+/// A provider thread's native session, and the thread that holds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeSessionOwner {
+    pub native_id: String,
+    pub thread_id: String,
+    pub updated_at: Option<String>,
+    pub runs: u64,
 }

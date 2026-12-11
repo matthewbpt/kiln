@@ -2,3 +2,4 @@
 //! `docs/specs/IMP2-cli-session-import.md`).
 
 pub mod parse;
+pub mod scan;
