@@ -196,6 +196,8 @@ Tests point `CLAUDE_CONFIG_DIR` and `CODEX_HOME` at temp folders. No test reads 
 ## Open questions
 
 1. Should the first-run offer also appear when there are CLI sessions but no T3 Code data?
-   Recommended: not yet.
+   Recommended: yes. Offer when a T3 folder or any session file from the last 30 days exists, checked
+   by file time only, without parsing. Write the `import-offered` marker whether or not there was
+   anything to offer, so later startups do no work.
 2. Should a thread the user deleted be importable again? T3 purges and recreates it. Recommended:
    follow what the wizard does today, and pin that with a test.
