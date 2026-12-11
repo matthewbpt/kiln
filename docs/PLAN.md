@@ -16,11 +16,12 @@ Status: `todo` / `wip`. When a ticket is merged to main, move its row to [`DONE.
 | ----- | -------------- | ---------------------------------------------------------------------------------------------- | ------ |
 | EFF1  | kiln-store, kiln-server | An effect whose lease runs out on its last attempt ends silently. `claim_next_effect` (`kiln-store/src/outbox.rs`) marks a `running` effect whose lease expired with `attempt_count >= MAX_ATTEMPTS` as `failed` ("lease expired") inside the claim transaction, but nothing calls `EffectHandler::exhausted` (`kiln-server/src/effects.rs`) for it; only a handler error on the last attempt does. For a turn start or checkpoint capture that means the run is never ended and no error checkpoint lands, so the thread can stay "working" forever. Fix: report the effects the claim path fails so the worker calls `exhausted` for each (once, also across restarts: `effects::recover` / `reconcile_outbox` retire running effects at startup, check they get the same treatment). Found by the review of `kiln/effect-worker-idle-poll` (not fixed there: out of scope). Tests: a handler that never finishes (or a worker that vanishes) on the last attempt → after lease expiry `exhausted` runs once and the run ends | todo |
 | EFF2  | kiln-store, kiln-server | A handler that runs longer than its lease can run twice. Leases (`LEASE_SECONDS` = 120, `kiln-server/src/effects.rs`) are never renewed, so when a handler is still working after 120 s another worker re-claims the effect (expired lease → `pending`) and runs it again in parallel. Fix: renew the lease while the handler runs (a heartbeat that extends `lease_expires_at` for the claiming `lease_owner`), and make completion/failure only count for the current lease owner, so a stale worker's late result cannot overwrite the new attempt. Decide whether long effects (e.g. worktree preparation, provider session start) also need a per-effect lease length. Found by the review of `kiln/effect-worker-idle-poll`. Tests: a handler that takes longer than the lease is not run twice (paused tokio time + the test clock); a worker whose lease was taken over cannot complete the effect | todo |
-| FLK1 | kiln-server | Flaky test: `a_worktree_task_on_a_linked_kiln_runs_in_a_new_worktree_from_origin_and_wakes_the_parent_once` (`tests/remote_worktree_tasks.rs`) times out in `support/peers.rs` about one run in four (6/25 on `b222836`, 7/25 after NT2, on 2026-12-10). Find out whether the test or the server loses the wake-up | todo |
+| FLK1 | kiln-server | Flaky test: `a_worktree_task_on_a_linked_kiln_runs_in_a_new_worktree_from_origin_and_wakes_the_parent_once` (`tests/remote_worktree_tasks.rs`) times out in `support/peers.rs` about one run in four (6/25 on `b222836`, before REW1/NT1/NT2; 6/25 on `e881509`). Find out whether the test or the server loses the wake-up | todo |
+| FLK2 | kiln-client, kiln-server | Flaky tests, each failed once in a loaded full run on 2026-12-11 and passed alone: `thread_search::searches_messages_as_the_real_server_does`, `recovery::a_restart_does_not_read_delegations_that_were_already_delivered` | todo |
+| USE2 | kiln-server | Codex usage totals can overcount: `usage/transcripts.rs` does not de-duplicate repeated or forked token snapshots as T3 does | todo |
 | TTL1 | kiln-server, kiln-providers, kiln-app | Model-generated thread titles, model picked in settings. Spec: [`TTL1`](specs/TTL1-generated-thread-titles.md) | todo |
 | OPEN1 | kiln-server, kiln-app | Open the worktree or checkout in VS Code or Zed. Spec: [`OPEN1`](specs/OPEN1-open-in-editor.md) | todo |
 | IMG1 | kiln-app | View sent image attachments by clicking them. Spec: [`IMG1`](specs/IMG1-image-viewer.md) | todo |
-| USE1 | kiln-server, kiln-client, kiln-app | Settings → Usage page (deferred from F7). Spec: [`USE1`](specs/USE1-usage-settings-page.md) | wip |
 
 ## Backlog
 
@@ -40,6 +41,7 @@ Updated 2026-12-10.
 - F4: Codex/ACP rewind (`orchestration.md` §5.3a).
 - F10: webhook triggers and the schedule MCP tools (`scheduled-tasks.md` §6).
 - MAC1: T3's cached shell environment and background re-probes, Nushell, the Linux D-Bus fallback; no notarisation.
+- USE1: fast/ultrafast pricing, provider-reported cost, separate Claude advisor iterations; `modelFilter`, `awaitRefresh`, `provisional`, `maxStaleMs` and `accessRequests` are not served; `model/usage_page.rs` wants splitting.
 - ICON1: `gtk-update-icon-cache` / `update-desktop-database` are not run by the installer.
 
 **Later:**
@@ -56,7 +58,8 @@ Updated 2026-12-10.
 - Layout fixes:
   - the header Tasks button is clipped when the right panel is open;
   - Settings may clip on Linux;
-  - the pin icon is a star.
+  - the pin icon is a star;
+  - the Keyboard Shortcuts icon in the Settings nav does not render.
 - Save drafts and the new-thread machine/workspace choice across restarts.
 - Auth scope checks for `projects.mutate` scripts and logout.
 - A signed, notarised macOS release; a CI job building the Linux packages (PKG1) on an old distribution.
