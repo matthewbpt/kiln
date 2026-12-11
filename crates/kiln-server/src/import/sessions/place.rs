@@ -204,12 +204,18 @@ mod tests {
         std::fs::create_dir_all(tree.join("pkg")).unwrap();
         let placed = place(&tree, &[]);
         assert_eq!(placed.project_root, main.to_string_lossy());
-        assert_eq!(placed.worktree_path.as_deref(), Some(&*tree.to_string_lossy()));
+        assert_eq!(
+            placed.worktree_path.as_deref(),
+            Some(&*tree.to_string_lossy())
+        );
         assert_eq!(placed.branch.as_deref(), Some("feature/login"));
         // A project at the main checkout is matched without asking, from a subfolder too.
         let placed = place(&tree.join("pkg"), std::slice::from_ref(&main));
         assert_eq!(placed.project_root, main.to_string_lossy());
-        assert_eq!(placed.worktree_path.as_deref(), Some(&*tree.to_string_lossy()));
+        assert_eq!(
+            placed.worktree_path.as_deref(),
+            Some(&*tree.to_string_lossy())
+        );
     }
 
     #[test]
@@ -217,7 +223,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
         let kiln = dir.path().join("kiln-home");
-        for sub in ["Downloads/x", "Documents/Codex/chat", ".t3/worktrees/a", "work/app"] {
+        for sub in [
+            "Downloads/x",
+            "Documents/Codex/chat",
+            ".t3/worktrees/a",
+            "work/app",
+        ] {
             std::fs::create_dir_all(home.join(sub)).unwrap();
         }
         std::fs::create_dir_all(&kiln).unwrap();

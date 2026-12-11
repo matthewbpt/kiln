@@ -2423,11 +2423,7 @@ impl AppState {
             "Add environment…",
             "",
         ));
-        items.push(PaletteItem::action(
-            A::ImportFromT3,
-            "Import…",
-            "",
-        ));
+        items.push(PaletteItem::action(A::ImportFromT3, "Import…", ""));
         if let Some(thread) = self.selected_thread().filter(|t| !t.archived) {
             items.push(PaletteItem::action(
                 A::ArchiveThread,

@@ -132,7 +132,8 @@ impl ServerControl {
             }
             // A port taken between the probe and the bind: same fallback.
             Err(error) if port != 0 && is_address_in_use(&error) => {
-                match start_embedded(&options.home, exposure, 0, options.session_env.clone()).await {
+                match start_embedded(&options.home, exposure, 0, options.session_env.clone()).await
+                {
                     Ok(running) => {
                         status.hosting = Hosting::Embedded;
                         status.port = running.local_addr().port();

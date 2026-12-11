@@ -409,7 +409,11 @@ impl OrchestratorEffects {
     }
 
     /// A notice in the run that the session it continues is not on this computer any more.
-    async fn say_session_gone(&self, thread_id: &ThreadId, run: &kiln_protocol::orchestration::Run) {
+    async fn say_session_gone(
+        &self,
+        thread_id: &ThreadId,
+        run: &kiln_protocol::orchestration::Run,
+    ) {
         let now = self.orchestrator.now();
         let item = serde_json::from_value(json!({
             "id": format!("import:session-gone:{}", run.id),

@@ -382,23 +382,22 @@ impl Workspace {
                 .text_color(tokens.muted_foreground)
                 .child(text)
         };
-        let choice =
-            |id: &'static str, text: &'static str, selected: bool, source: Source| {
-                let button = Button::new(id)
-                    .small()
-                    .label(text)
-                    .accessibility_label(format!("Import from {text}"))
-                    .selected(selected)
-                    .toggled(selected)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.import_update(cx, |m| m.choose_source(source))
-                    }));
-                if selected {
-                    button.primary()
-                } else {
-                    button.outline()
-                }
-            };
+        let choice = |id: &'static str, text: &'static str, selected: bool, source: Source| {
+            let button = Button::new(id)
+                .small()
+                .label(text)
+                .accessibility_label(format!("Import from {text}"))
+                .selected(selected)
+                .toggled(selected)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.import_update(cx, |m| m.choose_source(source))
+                }));
+            if selected {
+                button.primary()
+            } else {
+                button.outline()
+            }
+        };
         let mut column = div()
             .flex()
             .flex_col()
@@ -688,7 +687,11 @@ impl Workspace {
                 Button::new("import-select-all")
                     .outline()
                     .small()
-                    .label(if everything { "Clear selection" } else { "Select all" })
+                    .label(if everything {
+                        "Clear selection"
+                    } else {
+                        "Select all"
+                    })
                     .accessibility_label(if everything {
                         "Clear the selected sessions"
                     } else {
@@ -713,7 +716,9 @@ impl Workspace {
                 .count();
             let mut rows = div().flex().flex_col().pl_6().gap_0p5();
             for thread in listed {
-                let Some(facts) = &thread.session else { continue };
+                let Some(facts) = &thread.session else {
+                    continue;
+                };
                 let tickable = session_tickable(thread);
                 let on = model.is_thread_picked(&id, &thread.id);
                 let provider = match facts.provider.as_str() {
@@ -739,15 +744,20 @@ impl Workspace {
                         .test_support()
                         .role(gpui::Role::CheckBox)
                         .aria_label(name)
-                        .aria_toggled(if on { gpui::Toggled::True } else { gpui::Toggled::False })
+                        .aria_toggled(if on {
+                            gpui::Toggled::True
+                        } else {
+                            gpui::Toggled::False
+                        })
                         .flex()
                         .gap_2()
                         .text_sm()
                         .when(tickable, |d| {
-                            d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
-                                let (p, t) = (project_id.clone(), thread_id.clone());
-                                this.import_update(cx, move |m| m.toggle_thread(&p, &t))
-                            }))
+                            d.cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let (p, t) = (project_id.clone(), thread_id.clone());
+                                    this.import_update(cx, move |m| m.toggle_thread(&p, &t))
+                                }))
                         })
                         .child(div().w(px(14.)).child(if on { "✓" } else { "" }))
                         .child(

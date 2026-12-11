@@ -7662,9 +7662,11 @@ fn the_import_wizard_picks_cli_sessions_and_imports_the_ticked_one(cx: &mut Test
     });
     assert_eq!(
         commands.borrow().clone(),
-        vec![Command::Import(ImportRequest::Load(SourceRequest::Sessions {
-            include_older: false
-        }))]
+        vec![Command::Import(ImportRequest::Load(
+            SourceRequest::Sessions {
+                include_older: false
+            }
+        ))]
     );
     tx.try_send(Update::Import(ImportEvent::Loaded(Ok(Box::new(loaded)))))
         .unwrap();
@@ -7715,6 +7717,8 @@ fn the_import_wizard_picks_cli_sessions_and_imports_the_ticked_one(cx: &mut Test
     );
     assert_eq!(
         plan.projects[0].target,
-        kiln_client::import::plan::ProjectTarget::Existing(kiln_protocol::ids::ProjectId::new("p-mine"))
+        kiln_client::import::plan::ProjectTarget::Existing(kiln_protocol::ids::ProjectId::new(
+            "p-mine"
+        ))
     );
 }

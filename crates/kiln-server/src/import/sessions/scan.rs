@@ -38,7 +38,7 @@ pub struct Root {
 /// server's, then the default under `home`. A folder shared by two instances is read once, and
 /// the default instance (the one named after its driver) owns it.
 pub fn roots(
-    instances: &[(String, String, Vec<(String, String)>)],
+    instances: &[crate::providers::InstanceEnv],
     process_env: &dyn Fn(&str) -> Option<PathBuf>,
     home: &Path,
 ) -> Vec<Root> {
@@ -110,8 +110,10 @@ struct Candidate {
 /// What the cache keeps of a file: everything but the conversation.
 type Kept = Option<Arc<ParsedSession>>;
 
-fn cache() -> &'static Mutex<HashMap<PathBuf, (u64, SystemTime, Kept)>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (u64, SystemTime, Kept)>>> = OnceLock::new();
+type Cache = Mutex<HashMap<PathBuf, (u64, SystemTime, Kept)>>;
+
+fn cache() -> &'static Cache {
+    static CACHE: OnceLock<Cache> = OnceLock::new();
     CACHE.get_or_init(Default::default)
 }
 
@@ -217,7 +219,11 @@ fn read_text(path: &Path, limit: Option<u64>) -> Option<String> {
 }
 
 /// A transcript as a conversation. `None` when it is not one worth a thread, or cannot be read.
-pub fn read_transcript(root: &Root, path: &Path, last_active: DateTime<Utc>) -> Option<ParsedSession> {
+pub fn read_transcript(
+    root: &Root,
+    path: &Path,
+    last_active: DateTime<Utc>,
+) -> Option<ParsedSession> {
     let size = std::fs::metadata(path).ok()?.len();
     if size > MAX_FILE_BYTES {
         return None;
@@ -286,13 +292,11 @@ pub fn has_transcript(root: &Root, session_id: &str) -> bool {
         Provider::Claude => read_dir(&root.dir.join("projects"))
             .into_iter()
             .any(|project| project.join(format!("{session_id}.jsonl")).is_file()),
-        Provider::Codex => rollouts_by_id(&root.dir)
-            .values()
-            .any(|path| {
-                path.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.contains(session_id))
-            }),
+        Provider::Codex => rollouts_by_id(&root.dir).values().any(|path| {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.contains(session_id))
+        }),
     }
 }
 
@@ -356,7 +360,11 @@ pub fn scan(roots: &[Root], include_older: bool, now: SystemTime) -> Scan {
     let mut best: HashMap<(String, String), Listing> = HashMap::new();
     for root in roots {
         let mut files = candidates(root);
-        files.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.path.cmp(&b.path)));
+        files.sort_by(|a, b| {
+            b.modified
+                .cmp(&a.modified)
+                .then_with(|| a.path.cmp(&b.path))
+        });
         if files.len() > MAX_FILES_PER_ROOT {
             truncated = true;
             files.truncate(MAX_FILES_PER_ROOT);
@@ -420,7 +428,10 @@ mod tests {
     }
 
     fn claude_file(dir: &Path, project: &str, session: &str, request: &str) -> PathBuf {
-        let path = dir.join("projects").join(project).join(format!("{session}.jsonl"));
+        let path = dir
+            .join("projects")
+            .join(project)
+            .join(format!("{session}.jsonl"));
         write(
             &path,
             &[
@@ -492,7 +503,8 @@ mod tests {
         claude_file(dir.path(), "-work-app", "s1", "Fix the bug");
         // A subagent's transcript is nested and is not a session.
         write(
-            &dir.path().join("projects/-work-app/s1/subagents/agent-1.jsonl"),
+            &dir.path()
+                .join("projects/-work-app/s1/subagents/agent-1.jsonl"),
             &[json!({"type": "user", "message": {"role": "user", "content": "x"}})],
         );
         let scan = scan(&[claude_root(dir.path())], false, SystemTime::now());
@@ -541,7 +553,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let id = "019a1b2c-0000-7000-8000-000000000001";
         write(
-            &dir.path().join(format!("sessions/2026/12/01/rollout-2026-12-01T09-00-00-{id}.jsonl")),
+            &dir.path().join(format!(
+                "sessions/2026/12/01/rollout-2026-12-01T09-00-00-{id}.jsonl"
+            )),
             &[
                 json!({"type": "session_meta", "payload": {"id": id, "cwd": "/work/lib",
                        "originator": "codex_cli_rs", "source": "cli"}}),
@@ -583,9 +597,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let base_id = "019a1b2c-0000-7000-8000-00000000000a";
         let rewound_id = "019a1b2c-0000-7000-8000-00000000000b";
-        let base_path = dir
-            .path()
-            .join(format!("sessions/2026/12/01/rollout-2026-12-01T09-00-00-{base_id}.jsonl"));
+        let base_path = dir.path().join(format!(
+            "sessions/2026/12/01/rollout-2026-12-01T09-00-00-{base_id}.jsonl"
+        ));
         let meta = json!({"type": "session_meta", "payload": {"id": base_id, "cwd": "/work/lib"}});
         let first = json!({"type": "event_msg", "timestamp": "2026-12-01T09:00:01Z",
                            "payload": {"type": "user_message", "message": "Original ask"}});
@@ -613,7 +627,8 @@ mod tests {
         let path = dir.path().join(format!(
             "sessions/2026/12/02/rollout-2026-12-02T09-00-00-{base_id}_{rewound_id}.jsonl"
         ));
-        let session = read_transcript(&root, &path, "2026-12-02T10:00:00Z".parse().unwrap()).unwrap();
+        let session =
+            read_transcript(&root, &path, "2026-12-02T10:00:00Z".parse().unwrap()).unwrap();
         let texts: Vec<_> = session.messages.iter().map(|m| m.text.as_str()).collect();
         // The inherited prefix ends before the original reply.
         assert_eq!(texts, ["Original ask", "A different follow-up"]);
@@ -630,7 +645,12 @@ mod tests {
         std::fs::write(&path, "not json").unwrap();
         assert!(any_recent(&roots, SystemTime::now()));
         let old = SystemTime::now() - Duration::from_secs(40 * 24 * 60 * 60);
-        std::fs::File::options().write(true).open(&path).unwrap().set_modified(old).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
         assert!(!any_recent(&roots, SystemTime::now()));
     }
 
@@ -639,7 +659,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = claude_file(dir.path(), "-work-app", "grow", "First ask");
         let roots = [claude_root(dir.path())];
-        assert_eq!(scan(&roots, false, SystemTime::now()).sessions[0].title, "First ask");
+        assert_eq!(
+            scan(&roots, false, SystemTime::now()).sessions[0].title,
+            "First ask"
+        );
         write(
             &path,
             &[
@@ -650,6 +673,9 @@ mod tests {
                                    "content": [{"type": "text", "text": "a longer reply than before"}]}}),
             ],
         );
-        assert_eq!(scan(&roots, false, SystemTime::now()).sessions[0].title, "Second ask");
+        assert_eq!(
+            scan(&roots, false, SystemTime::now()).sessions[0].title,
+            "Second ask"
+        );
     }
 }

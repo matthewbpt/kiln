@@ -40,7 +40,10 @@ impl Agents {
         kiln_server::import::sessions::SessionEnv {
             home: self.home(),
             vars: vec![
-                ("CLAUDE_CONFIG_DIR".into(), self.claude().display().to_string()),
+                (
+                    "CLAUDE_CONFIG_DIR".into(),
+                    self.claude().display().to_string(),
+                ),
                 ("CODEX_HOME".into(), self.codex().display().to_string()),
             ],
             // The test folders live under the system's temp folder.
@@ -49,7 +52,13 @@ impl Agents {
     }
 
     /// A Claude transcript of one request and one reply.
-    fn claude_session(&self, session: &str, cwd: &Path, entrypoint: &str, request: &str) -> PathBuf {
+    fn claude_session(
+        &self,
+        session: &str,
+        cwd: &Path,
+        entrypoint: &str,
+        request: &str,
+    ) -> PathBuf {
         let path = self
             .claude()
             .join("projects/-project")
@@ -105,7 +114,10 @@ async fn import_session(rpc: &mut Rpc, session: &str, project: &str, on_existing
 async fn wait_for_run(rpc: &mut Rpc, thread: &str) -> Value {
     for _ in 0..100 {
         let p = rpc
-            .ok("orchestration.getThreadProjection", json!({"threadId": thread}))
+            .ok(
+                "orchestration.getThreadProjection",
+                json!({"threadId": thread}),
+            )
             .await;
         if p["runs"][0]["status"] == "completed" {
             return p;
@@ -121,20 +133,36 @@ async fn sessions_are_listed_by_folder_without_the_ones_that_are_never_listed() 
     let repo = init_repo();
     std::fs::create_dir_all(repo.path().join("crates/x")).unwrap();
     let elsewhere = tempfile::tempdir().unwrap();
-    agents.claude_session("mine", &repo.path().join("crates/x"), "cli", "Fix the build");
+    agents.claude_session(
+        "mine",
+        &repo.path().join("crates/x"),
+        "cli",
+        "Fix the build",
+    );
     agents.claude_session("made-by-app", repo.path(), "sdk-ts", "App prompt");
     agents.claude_session("loose", elsewhere.path(), "cli", "Loose folder");
     agents.claude_session("at-home", &agents.home(), "cli", "In the home folder");
-    agents.claude_session("gone", &elsewhere.path().join("deleted"), "cli", "Missing folder");
+    agents.claude_session(
+        "gone",
+        &elsewhere.path().join("deleted"),
+        "cli",
+        "Missing folder",
+    );
 
     let harness = harness(&FakeProvider::new(), &agents).await;
     let mut rpc = harness.rpc().await;
     create_project(&mut rpc, "project-1", repo.path()).await;
 
     let sessions = scan(&mut rpc).await;
-    let ids: Vec<&str> = sessions.iter().map(|s| s["sessionId"].as_str().unwrap()).collect();
+    let ids: Vec<&str> = sessions
+        .iter()
+        .map(|s| s["sessionId"].as_str().unwrap())
+        .collect();
     assert!(ids.contains(&"mine") && ids.contains(&"made-by-app") && ids.contains(&"loose"));
-    assert!(!ids.contains(&"at-home") && !ids.contains(&"gone"), "{ids:?}");
+    assert!(
+        !ids.contains(&"at-home") && !ids.contains(&"gone"),
+        "{ids:?}"
+    );
     let by = |id: &str| sessions.iter().find(|s| s["sessionId"] == id).unwrap();
     // A subfolder of a project belongs to the project, without asking.
     assert_eq!(by("mine")["projectRoot"], repo.path().display().to_string());
@@ -144,7 +172,10 @@ async fn sessions_are_listed_by_folder_without_the_ones_that_are_never_listed() 
     assert_eq!(by("mine")["providerInstanceId"], "claudeAgent");
     assert_eq!(by("made-by-app")["startedByApp"], true);
     // A folder with no project is its own.
-    assert_eq!(by("loose")["projectRoot"], elsewhere.path().display().to_string());
+    assert_eq!(
+        by("loose")["projectRoot"],
+        elsewhere.path().display().to_string()
+    );
 }
 
 #[tokio::test]
@@ -161,7 +192,10 @@ async fn an_imported_session_is_a_settled_thread_that_continues_the_same_session
     assert_eq!(result["outcome"], "imported");
     let thread = "import:claudeAgent:sess-1";
     let imported = rpc
-        .ok("orchestration.getThreadProjection", json!({"threadId": thread}))
+        .ok(
+            "orchestration.getThreadProjection",
+            json!({"threadId": thread}),
+        )
         .await;
     assert_eq!(imported["runs"], json!([]));
     assert_eq!(imported["thread"]["settledOverride"], "settled");
@@ -229,18 +263,29 @@ async fn a_session_that_grew_can_update_a_thread_that_has_not_run() {
 
     // The CLI session carries on.
     let mut text = std::fs::read_to_string(&path).unwrap();
-    text.push_str(&json!({"type": "user", "timestamp": "2026-12-01T09:05:00Z", "sessionId": "sess-1",
-        "cwd": repo.path(), "message": {"role": "user", "content": "One more thing"}}).to_string());
+    text.push_str(
+        &json!({"type": "user", "timestamp": "2026-12-01T09:05:00Z", "sessionId": "sess-1",
+        "cwd": repo.path(), "message": {"role": "user", "content": "One more thing"}})
+        .to_string(),
+    );
     text.push('\n');
     std::fs::write(&path, text).unwrap();
     let future = std::time::SystemTime::now() + Duration::from_secs(60);
-    std::fs::File::options().write(true).open(&path).unwrap().set_modified(future).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(future)
+        .unwrap();
 
     assert_eq!(scan(&mut rpc).await[0]["status"], "changed");
     let updated = import_session(&mut rpc, "sess-1", "project-1", "update").await;
     assert_eq!(updated["outcome"], "updated");
     let p = rpc
-        .ok("orchestration.getThreadProjection", json!({"threadId": thread}))
+        .ok(
+            "orchestration.getThreadProjection",
+            json!({"threadId": thread}),
+        )
         .await;
     assert_eq!(p["messages"].as_array().unwrap().len(), 3);
     assert_eq!(p["thread"]["title"], "My name for it");
@@ -271,8 +316,15 @@ async fn a_session_whose_transcript_is_gone_starts_fresh_with_the_earlier_conver
     .await;
     let p = wait_for_run(&mut rpc, thread).await;
     let opened = fake.opened();
-    assert!(matches!(opened[0].native_thread, NativeThread::Start(_)), "{:?}", opened[0].native_thread);
-    let prompt = opened[0].append_system_prompt.clone().expect("the earlier conversation");
+    assert!(
+        matches!(opened[0].native_thread, NativeThread::Start(_)),
+        "{:?}",
+        opened[0].native_thread
+    );
+    let prompt = opened[0]
+        .append_system_prompt
+        .clone()
+        .expect("the earlier conversation");
     assert!(prompt.contains("User: Fix the build"), "{prompt}");
     assert!(prompt.contains("Assistant: On it."), "{prompt}");
     let notices: Vec<String> = p["turnItems"]
@@ -282,7 +334,12 @@ async fn a_session_whose_transcript_is_gone_starts_fresh_with_the_earlier_conver
         .filter(|i| i["type"] == "system_notice")
         .map(|i| i["message"].as_str().unwrap().to_owned())
         .collect();
-    assert!(notices.iter().any(|n| n.contains("no longer on this computer")), "{notices:?}");
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.contains("no longer on this computer")),
+        "{notices:?}"
+    );
 }
 
 #[tokio::test]
@@ -310,8 +367,14 @@ async fn a_new_provider_session_still_gets_the_imported_conversation_in_a_preamb
     wait_for_run(&mut rpc, thread).await;
     let opened = fake.opened();
     assert!(matches!(opened[0].native_thread, NativeThread::Start(_)));
-    let prompt = opened[0].append_system_prompt.clone().expect("the earlier conversation");
-    assert!(prompt.contains("User: Fix the build") && prompt.contains("Assistant: On it."), "{prompt}");
+    let prompt = opened[0]
+        .append_system_prompt
+        .clone()
+        .expect("the earlier conversation");
+    assert!(
+        prompt.contains("User: Fix the build") && prompt.contains("Assistant: On it."),
+        "{prompt}"
+    );
 }
 
 #[tokio::test]
@@ -329,7 +392,9 @@ async fn a_session_that_another_thread_here_holds_is_never_listed() {
             json!({"providerInstanceId": "claudeAgent", "sessionId": "sess-1"}),
         )
         .await;
-    let text = read["projection"].to_string().replace("import:claudeAgent:sess-1", "t-own");
+    let text = read["projection"]
+        .to_string()
+        .replace("import:claudeAgent:sess-1", "t-own");
     let projection: Value = serde_json::from_str(&text).unwrap();
     rpc.ok(
         "import.applyThread",
@@ -362,7 +427,9 @@ async fn a_deleted_imported_thread_stays_deleted_when_imported_again() {
     // The plan updates what it finds (a changed session), and still leaves a deleted thread be.
     let again = import_session(&mut rpc, "sess-1", "project-1", "update").await;
     assert_eq!(again["outcome"], "skipped");
-    let shell = rpc.subscribe("orchestration.subscribeShell", json!({})).await;
+    let shell = rpc
+        .subscribe("orchestration.subscribeShell", json!({}))
+        .await;
     let snapshot = rpc.next(shell).await;
     let threads = snapshot["snapshot"]["threads"].as_array().unwrap();
     assert!(!threads.iter().any(|t| t["id"] == thread), "{threads:?}");

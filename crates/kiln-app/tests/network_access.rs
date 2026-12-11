@@ -344,7 +344,7 @@ async fn switching_network_access_moves_the_listener_without_a_restart_and_remem
         home: home.path().to_path_buf(),
         port: 0,
         exposure: None,
-            session_env: None,
+        session_env: None,
     })
     .await
     .unwrap();
@@ -400,7 +400,7 @@ async fn switching_network_access_moves_the_listener_without_a_restart_and_remem
         home: home.path().to_path_buf(),
         port: 0,
         exposure: None,
-            session_env: None,
+        session_env: None,
     })
     .await
     .unwrap();
@@ -473,7 +473,7 @@ async fn a_port_held_by_something_else_falls_back_to_a_free_port_and_says_so() {
         home: home.path().to_path_buf(),
         port: taken,
         exposure: None,
-            session_env: None,
+        session_env: None,
     })
     .await
     .unwrap();

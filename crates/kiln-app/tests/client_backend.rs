@@ -1428,7 +1428,12 @@ async fn cli_sessions_are_listed_imported_and_shown_as_a_thread() {
     let Some(ImportRequest::Load(request)) = wizard.load("", "", "") else {
         panic!("loading sends a request");
     };
-    assert_eq!(request, SourceRequest::Sessions { include_older: false });
+    assert_eq!(
+        request,
+        SourceRequest::Sessions {
+            include_older: false
+        }
+    );
     launched
         .backend
         .execute(Command::Import(ImportRequest::Load(request)));
@@ -1444,7 +1449,9 @@ async fn cli_sessions_are_listed_imported_and_shown_as_a_thread() {
     assert_eq!(wizard.step, Step::Choose);
 
     // Tick the folder; the folder is not a project yet, so a new one is made on it.
-    let project = wizard.loaded.as_ref().unwrap().catalog.projects[0].id.clone();
+    let project = wizard.loaded.as_ref().unwrap().catalog.projects[0]
+        .id
+        .clone();
     wizard.toggle_folder(&project);
     wizard.advance();
     wizard.advance();
@@ -1458,12 +1465,7 @@ async fn cli_sessions_are_listed_imported_and_shown_as_a_thread() {
     })
     .await;
     assert_eq!(finished.error, None);
-    assert_eq!(
-        finished.report.threads.len(),
-        1,
-        "{:?}",
-        finished.report
-    );
+    assert_eq!(finished.report.threads.len(), 1, "{:?}", finished.report);
     assert_eq!(
         finished.report.threads[0].outcome,
         kiln_client::import::engine::ThreadOutcome::Imported,

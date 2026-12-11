@@ -12,7 +12,8 @@ use kiln_client::import::plan::{ImportPlan, ProjectTarget, default_plan, listed_
 use kiln_client::import::sessions::is_tickable;
 use kiln_protocol::ids::{ProjectId as WireProjectId, ThreadId as WireThreadId};
 use kiln_protocol::import::{
-    CatalogProject, CatalogThread, ImportCatalog, NoteKind, SessionStatus, SettingsReport, SourceKind,
+    CatalogProject, CatalogThread, ImportCatalog, NoteKind, SessionStatus, SettingsReport,
+    SourceKind,
 };
 use serde_json::Value;
 
@@ -133,7 +134,10 @@ pub enum Source {
 
 /// A session can be ticked when it is new, or changed since it was imported without running here.
 pub fn session_tickable(thread: &CatalogThread) -> bool {
-    thread.session.as_ref().is_none_or(|s| is_tickable(s.status))
+    thread
+        .session
+        .as_ref()
+        .is_none_or(|s| is_tickable(s.status))
 }
 
 /// One line of the dry-run summary.
@@ -358,7 +362,9 @@ impl ImportWizard {
 
     pub fn is_everything_picked(&self) -> bool {
         let projects = self.all_projects();
-        projects.iter().any(|p| !self.tickable_sessions(p).is_empty())
+        projects
+            .iter()
+            .any(|p| !self.tickable_sessions(p).is_empty())
             && projects
                 .iter()
                 .all(|p| self.tickable_sessions(p).is_empty() || self.is_folder_picked(p))
@@ -590,7 +596,11 @@ impl ImportWizard {
                     .threads
                     .iter()
                     .filter(|t| ids.contains(&t.id))
-                    .filter(|t| t.session.as_ref().is_some_and(|s| s.status == SessionStatus::Changed))
+                    .filter(|t| {
+                        t.session
+                            .as_ref()
+                            .is_some_and(|s| s.status == SessionStatus::Changed)
+                    })
                     .count();
                 let target = match &plan.target {
                     ProjectTarget::Existing(local) => format!(
@@ -944,23 +954,34 @@ mod tests {
     fn the_sessions_source_lists_the_users_own_sessions_and_ticks_nothing_to_start_with() {
         let mut wizard = ImportWizard::new(false);
         wizard.choose_source(Source::Sessions);
-        assert!(!wizard.import_settings, "settings do not come from sessions");
+        assert!(
+            !wizard.import_settings,
+            "settings do not come from sessions"
+        );
         // There is nothing to type.
         let request = wizard.load("", "", "").unwrap();
         assert_eq!(
             request,
-            ImportRequest::Load(SourceRequest::Sessions { include_older: false })
+            ImportRequest::Load(SourceRequest::Sessions {
+                include_older: false
+            })
         );
         wizard.apply(ImportEvent::Loaded(Ok(Box::new(sessions_loaded()))));
         assert_eq!(wizard.step, Step::Choose);
         let (app, notes) = (WireProjectId::new("app"), WireProjectId::new("notes"));
         let id = |s: &str| WireThreadId::new(format!("import:claudeAgent:{s}"));
         assert!(wizard.chosen_projects().is_empty());
-        assert_eq!(wizard.blocked().as_deref(), Some("Pick at least one session."));
+        assert_eq!(
+            wizard.blocked().as_deref(),
+            Some("Pick at least one session.")
+        );
         // Sessions an app started are hidden until asked for.
         let listed = |w: &ImportWizard| -> Vec<String> {
             let project = w.loaded.as_ref().unwrap().catalog.projects[0].clone();
-            w.listed_sessions(&project).iter().map(|t| t.title.clone()).collect()
+            w.listed_sessions(&project)
+                .iter()
+                .map(|t| t.title.clone())
+                .collect()
         };
         assert_eq!(listed(&wizard), ["Mine", "Already here"]);
         wizard.set_include_app_sessions(true);
@@ -993,7 +1014,9 @@ mod tests {
         );
         assert_eq!(
             wizard.target(&notes),
-            Some(&ProjectTarget::Create { workspace_root: "/notes".into() })
+            Some(&ProjectTarget::Create {
+                workspace_root: "/notes".into()
+            })
         );
         wizard.advance();
         wizard.advance();
@@ -1002,9 +1025,15 @@ mod tests {
         let app_line = summary.iter().find(|l| l.title == "app").unwrap();
         assert_eq!(app_line.detail, "1 session(s), into \"My app\"");
         let notes_line = summary.iter().find(|l| l.title == "notes").unwrap();
-        assert!(notes_line.detail.contains("1 already imported, updated"), "{notes_line:?}");
-        assert!(summary.iter().any(|l| l.detail
-            == "Close a session in the terminal before continuing it here."));
+        assert!(
+            notes_line.detail.contains("1 already imported, updated"),
+            "{notes_line:?}"
+        );
+        assert!(
+            summary
+                .iter()
+                .any(|l| l.detail == "Close a session in the terminal before continuing it here.")
+        );
         assert!(!summary.iter().any(|l| l.title.starts_with("Settings")));
         let Some(ImportRequest::Run { plan, settings }) = wizard.advance() else {
             panic!("the last step starts the import");
@@ -1025,7 +1054,9 @@ mod tests {
         let request = wizard.set_include_older(true);
         assert_eq!(
             request,
-            Some(ImportRequest::Load(SourceRequest::Sessions { include_older: true }))
+            Some(ImportRequest::Load(SourceRequest::Sessions {
+                include_older: true
+            }))
         );
         assert_eq!(wizard.step, Step::Loading);
         wizard.apply(ImportEvent::Loaded(Ok(Box::new(sessions_loaded()))));

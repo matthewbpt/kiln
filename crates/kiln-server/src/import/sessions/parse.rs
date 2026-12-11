@@ -99,7 +99,12 @@ fn extract_text(content: &Value) -> String {
         Value::String(text) => trim_blank_lines(text),
         Value::Array(blocks) => blocks
             .iter()
-            .filter(|b| matches!(b["type"].as_str(), Some("text" | "input_text" | "output_text")))
+            .filter(|b| {
+                matches!(
+                    b["type"].as_str(),
+                    Some("text" | "input_text" | "output_text")
+                )
+            })
             .map(|b| trim_blank_lines(b["text"].as_str().unwrap_or_default()))
             .filter(|t| !t.is_empty())
             .collect::<Vec<_>>()
@@ -134,10 +139,7 @@ fn claude_ui_output_end(text: &str) -> usize {
         "bash-stdout",
         "bash-stderr",
     ];
-    let alternatives: Vec<String> = tags
-        .iter()
-        .map(|t| format!("<{t}>.*?</{t}>\\s*"))
-        .collect();
+    let alternatives: Vec<String> = tags.iter().map(|t| format!("<{t}>.*?</{t}>\\s*")).collect();
     regex(&CELL, &format!("(?s)^(?:{})*", alternatives.join("|")))
         .find(text)
         .map_or(0, |m| m.end())
@@ -229,8 +231,7 @@ fn claude_user_text(text: &str) -> (String, String) {
     {
         return (String::new(), String::new());
     }
-    if let Some(input) = regex(&BASH_INPUT, r"(?s)^<bash-input>(.*)</bash-input>$").captures(text)
-    {
+    if let Some(input) = regex(&BASH_INPUT, r"(?s)^<bash-input>(.*)</bash-input>$").captures(text) {
         return (format!("!{}", &input[1]), String::new());
     }
     claude_command(text).unwrap_or_else(|| {
@@ -387,10 +388,10 @@ impl<'a> Builder<'a> {
                 self.first_user = Some(self.messages.len());
             }
             if self.derived_title.is_none() {
-                self.derived_title =
-                    derive_title(self.provider, title_text.unwrap_or(&draft.text));
-                self.bare_command_title
-                    .get_or_insert_with(|| derive_title(self.provider, &draft.text).unwrap_or_default());
+                self.derived_title = derive_title(self.provider, title_text.unwrap_or(&draft.text));
+                self.bare_command_title.get_or_insert_with(|| {
+                    derive_title(self.provider, &draft.text).unwrap_or_default()
+                });
             }
         }
         self.has_assistant |= draft.role == Role::Assistant;
@@ -483,8 +484,8 @@ impl<'a> Builder<'a> {
                     match record["type"].as_str() {
                         Some("session_meta") => {
                             if !has_codex_id
-                                && let Some(id) =
-                                    text_of(&payload["id"]).or_else(|| text_of(&payload["session_id"]))
+                                && let Some(id) = text_of(&payload["id"])
+                                    .or_else(|| text_of(&payload["session_id"]))
                             {
                                 session_id = id;
                                 has_codex_id = true;
@@ -528,12 +529,11 @@ impl<'a> Builder<'a> {
                             if text.is_empty() {
                                 continue;
                             }
-                            if role == Role::User {
-                                if canonical.as_ref().is_some_and(|set| set.contains(&index))
-                                    || self.has_matching_event_in_turn(&text)
-                                {
-                                    continue;
-                                }
+                            if role == Role::User
+                                && (canonical.as_ref().is_some_and(|set| set.contains(&index))
+                                    || self.has_matching_event_in_turn(&text))
+                            {
+                                continue;
                             }
                             self.retain(
                                 Draft {
@@ -616,7 +616,10 @@ impl<'a> Builder<'a> {
             return None;
         }
         let total = self.messages.len();
-        let created_at = self.messages.first().map_or(self.facts.last_active, |m| m.created_at);
+        let created_at = self
+            .messages
+            .first()
+            .map_or(self.facts.last_active, |m| m.created_at);
         let all: Vec<SessionMessage> = self
             .messages
             .into_iter()
@@ -713,9 +716,7 @@ fn canonical_codex_users(records: &[Value]) -> std::collections::HashSet<usize> 
 /// The `history_base` of a rewound Codex rollout: the thread whose first `end_byte_offset` bytes
 /// it inherits.
 pub fn codex_history_base(records: &[Value]) -> Option<(String, u64)> {
-    let base = &records
-        .iter()
-        .find(|r| r["type"] == "session_meta")?["payload"]["history_base"];
+    let base = &records.iter().find(|r| r["type"] == "session_meta")?["payload"]["history_base"];
     Some((
         base["thread_id"].as_str()?.to_owned(),
         base["end_byte_offset"].as_u64()?,
@@ -902,12 +903,19 @@ mod tests {
         let mut bare = claude_user("hi", "2026-12-01T09:00:00Z");
         bare.as_object_mut().unwrap().remove("entrypoint");
         let text = lines(&[bare, claude_assistant("yo", "2026-12-01T09:00:01Z", "m")]);
-        assert!(!parse(Provider::Claude, &text, &facts()).unwrap().started_by_app);
+        assert!(
+            !parse(Provider::Claude, &text, &facts())
+                .unwrap()
+                .started_by_app
+        );
     }
 
     #[test]
     fn a_long_conversation_keeps_the_first_user_message_and_the_latest_199() {
-        let mut records = vec![claude_user("the very first request", "2026-12-01T08:00:00Z")];
+        let mut records = vec![claude_user(
+            "the very first request",
+            "2026-12-01T08:00:00Z",
+        )];
         for i in 0..300 {
             records.push(claude_assistant(
                 &format!("reply {i}"),
@@ -937,7 +945,11 @@ mod tests {
     }
 
     fn codex_response(role: &str, text: &str, at: &str, turn: Option<&str>) -> Value {
-        let kind = if role == "user" { "input_text" } else { "output_text" };
+        let kind = if role == "user" {
+            "input_text"
+        } else {
+            "output_text"
+        };
         let mut payload = json!({"type": "message", "role": role,
                                  "content": [{"type": kind, "text": text}]});
         if let Some(turn) = turn {
@@ -988,7 +1000,11 @@ mod tests {
             codex_event_user("hello", "2026-12-01T09:00:02Z"),
             codex_response("assistant", "hi", "2026-12-01T09:00:03Z", None),
         ]);
-        assert!(parse(Provider::Codex, &text, &facts()).unwrap().started_by_app);
+        assert!(
+            parse(Provider::Codex, &text, &facts())
+                .unwrap()
+                .started_by_app
+        );
     }
 
     #[test]
@@ -1018,7 +1034,11 @@ mod tests {
             Some("Fix the build")
         );
         assert_eq!(
-            derive_title(Provider::Claude, "<wake reason=\"x\">Check the queue</wake>").as_deref(),
+            derive_title(
+                Provider::Claude,
+                "<wake reason=\"x\">Check the queue</wake>"
+            )
+            .as_deref(),
             Some("Check the queue")
         );
     }

@@ -201,7 +201,11 @@ mod tests {
         let catalog = catalog_from_scan(&scan());
         assert_eq!(catalog.kind, SourceKind::Sessions);
         assert_eq!(catalog.source_id, "cli-sessions");
-        let roots: Vec<_> = catalog.projects.iter().map(|p| p.workspace_root.as_str()).collect();
+        let roots: Vec<_> = catalog
+            .projects
+            .iter()
+            .map(|p| p.workspace_root.as_str())
+            .collect();
         assert_eq!(roots, ["/notes", "/work/app"]);
         let app = &catalog.projects[1];
         assert_eq!(app.title, "app");
@@ -211,7 +215,15 @@ mod tests {
         let facts = app.threads[0].session.as_ref().unwrap();
         assert!(facts.started_by_app);
         assert_eq!(facts.status, SessionStatus::Imported);
-        assert_eq!(catalog.projects[0].threads[0].session.as_ref().unwrap().worktree_path.as_deref(), Some("/wt/n"));
+        assert_eq!(
+            catalog.projects[0].threads[0]
+                .session
+                .as_ref()
+                .unwrap()
+                .worktree_path
+                .as_deref(),
+            Some("/wt/n")
+        );
         // The same folder gives the same project id on the next scan.
         assert_eq!(app.id, catalog_from_scan(&scan()).projects[1].id);
     }

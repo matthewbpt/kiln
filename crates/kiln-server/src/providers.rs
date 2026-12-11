@@ -25,6 +25,9 @@ use serde_json::{Value, json};
 
 use crate::provider_settings::{self, ResolvedInstance};
 
+/// An instance's id, driver and own environment variables.
+pub type InstanceEnv = (String, String, Vec<(String, String)>);
+
 /// One configured provider instance.
 #[derive(Clone)]
 pub struct ProviderInstanceSpec {
@@ -412,7 +415,7 @@ impl ProviderRegistry {
 
     /// The enabled instances with their driver and own environment, in order (IMP2: where each
     /// keeps its session transcripts).
-    pub fn enabled_environments(&self) -> Vec<(String, String, Vec<(String, String)>)> {
+    pub fn enabled_environments(&self) -> Vec<InstanceEnv> {
         self.entries
             .read()
             .unwrap()

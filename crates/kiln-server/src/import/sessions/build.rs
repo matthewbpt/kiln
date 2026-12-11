@@ -52,7 +52,9 @@ pub fn build(input: &BuildInput) -> Result<(ThreadProjection, Vec<ImportNote>), 
     let updated = iso(input.last_active);
     let provider_thread_id = kiln_protocol::ids::provider_thread(
         &kiln_protocol::ids::ProviderDriverKind::new(driver),
-        Some(&kiln_protocol::ids::ProviderInstanceId::new(input.instance_id)),
+        Some(&kiln_protocol::ids::ProviderInstanceId::new(
+            input.instance_id,
+        )),
         &parsed.session_id,
     );
 
@@ -85,7 +87,13 @@ pub fn build(input: &BuildInput) -> Result<(ThreadProjection, Vec<ImportNote>), 
     // An update keeps what the user may have changed since: the title, whether it is settled,
     // and whether it is archived.
     if let Some(existing) = input.existing {
-        for key in ["title", "settledOverride", "settledAt", "unsettledAt", "archivedAt"] {
+        for key in [
+            "title",
+            "settledOverride",
+            "settledAt",
+            "unsettledAt",
+            "archivedAt",
+        ] {
             if let Some(value) = existing.thread.get(key) {
                 thread[key] = value.clone();
             }
@@ -199,11 +207,17 @@ mod tests {
         let mut lines = vec![json!({"type": "user", "timestamp": "2026-12-01T09:00:00Z",
             "sessionId": "sess-1", "cwd": "/work/app", "message": {"role": "user", "content": "Fix it"}})];
         for i in 0..count {
-            lines.push(json!({"type": "assistant", "timestamp": "2026-12-01T09:01:00Z",
+            lines.push(
+                json!({"type": "assistant", "timestamp": "2026-12-01T09:01:00Z",
                 "sessionId": "sess-1", "message": {"role": "assistant", "model": "claude-opus-5-5",
-                "content": [{"type": "text", "text": format!("reply {i}")}]}}));
+                "content": [{"type": "text", "text": format!("reply {i}")}]}}),
+            );
         }
-        let text = lines.iter().map(|l| l.to_string()).collect::<Vec<_>>().join("\n");
+        let text = lines
+            .iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
         parse(
             Provider::Claude,
             &text,
@@ -215,7 +229,10 @@ mod tests {
         .unwrap()
     }
 
-    fn build_with(parsed: &ParsedSession, existing: Option<&Existing>) -> (ThreadProjection, Vec<ImportNote>) {
+    fn build_with(
+        parsed: &ParsedSession,
+        existing: Option<&Existing>,
+    ) -> (ThreadProjection, Vec<ImportNote>) {
         let placement = Placement {
             project_root: "/work/app".into(),
             worktree_path: Some("/wt/feature".into()),
@@ -243,7 +260,10 @@ mod tests {
         assert_eq!(thread.title, "Fix it");
         assert_eq!(thread.worktree_path.as_deref(), Some("/wt/feature"));
         assert_eq!(thread.branch.as_deref(), Some("feature"));
-        assert_eq!(thread.settled_override, Some(Some(SettledOverride::Settled)));
+        assert_eq!(
+            thread.settled_override,
+            Some(Some(SettledOverride::Settled))
+        );
         assert!(projection.runs.is_empty());
         assert_eq!(projection.messages.len(), 3);
         assert!(projection.messages.iter().all(|m| m.run_id.is_none()));
@@ -252,10 +272,18 @@ mod tests {
         let provider_thread = &projection.provider_threads[0];
         assert_eq!(provider_thread.status, ProviderThreadStatus::Idle);
         assert_eq!(
-            provider_thread.native_thread_ref.as_ref().unwrap().native_id.as_deref(),
+            provider_thread
+                .native_thread_ref
+                .as_ref()
+                .unwrap()
+                .native_id
+                .as_deref(),
             Some("sess-1")
         );
-        assert_eq!(thread.active_provider_thread_id.as_ref(), Some(&provider_thread.id));
+        assert_eq!(
+            thread.active_provider_thread_id.as_ref(),
+            Some(&provider_thread.id)
+        );
         assert!(notes.is_empty());
     }
 
@@ -270,7 +298,10 @@ mod tests {
             .find(|i| i.known().is_some_and(|k| k.ordinal == 0))
             .expect("a notice at the top");
         let text = serde_json::to_string(notice).unwrap();
-        assert!(text.contains("101 earlier messages were not imported"), "{text}");
+        assert!(
+            text.contains("101 earlier messages were not imported"),
+            "{text}"
+        );
         assert_eq!(notes.len(), 1);
         assert_eq!(notes[0].kind, NoteKind::HistoryTruncated);
     }
@@ -284,7 +315,10 @@ mod tests {
         };
         let (projection, _) = build_with(&parsed, Some(&existing));
         assert_eq!(projection.thread.title, "My own name");
-        assert_eq!(projection.thread.settled_override, Some(Some(SettledOverride::Active)));
+        assert_eq!(
+            projection.thread.settled_override,
+            Some(Some(SettledOverride::Active))
+        );
         assert!(projection.thread.archived_at.is_some());
     }
 }

@@ -60,7 +60,7 @@ fn fail(message: impl std::fmt::Display) -> RpcError {
     RpcError::Fail(json!({"_tag": "ImportError", "message": message.to_string()}))
 }
 
-type Instances = Vec<(String, String, Vec<(String, String)>)>;
+type Instances = Vec<crate::providers::InstanceEnv>;
 
 /// Everything the listing needs from this server.
 struct Inputs {
@@ -92,7 +92,7 @@ impl Inputs {
     fn home(&self) -> PathBuf {
         self.env
             .as_ref()
-            .map_or_else(|| crate::user_home(), |e| e.home.clone())
+            .map_or_else(crate::user_home, |e| e.home.clone())
     }
 
     fn roots(&self) -> Vec<scan::Root> {
@@ -158,7 +158,9 @@ fn list(inputs: &Inputs, include_older: bool, now: SystemTime) -> (Vec<Listed>, 
                     .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
                     .map(|t| t.with_timezone(&Utc));
                 // Thread times are kept to the millisecond; a file's are finer.
-                if at.is_some_and(|at| listing.last_active.timestamp_millis() > at.timestamp_millis()) {
+                if at.is_some_and(|at| {
+                    listing.last_active.timestamp_millis() > at.timestamp_millis()
+                }) {
                     SessionStatus::Changed
                 } else {
                     SessionStatus::Imported
@@ -249,7 +251,10 @@ async fn read_session(
         })?;
     let existing = match &found.existing {
         Some(_) => {
-            let id = ThreadId::new(thread_id(&found.listing.instance_id, &found.listing.session_id));
+            let id = ThreadId::new(thread_id(
+                &found.listing.instance_id,
+                &found.listing.session_id,
+            ));
             o.projection(&id).await.ok().flatten().map(|p| Existing {
                 thread: serde_json::to_value(&p.thread).unwrap_or_default(),
             })

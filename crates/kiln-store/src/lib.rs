@@ -23,12 +23,12 @@ pub use commit::{CommandReceipt, Commit, Committed};
 pub use db::Store;
 pub use error::{Result, StoreError};
 pub use event::{AggregateKind, LoggedEvent, NewEvent, ProjectEvent, ProjectEventBody};
-pub use projection::NativeSessionOwner;
 pub use outbox::{
     EffectCancel, EffectClaim, EffectRecord, EffectStatus, MAX_ATTEMPTS, NewEffect,
     PROCESS_BOUND_EFFECT_TYPES, REPLAY_SAFE_EFFECT_TYPES, ReconcileReport, RetryOutcome,
     retry_delay,
 };
+pub use projection::NativeSessionOwner;
 pub use resume::{
     PruneReport, SHELL_REPLAY_MAX_BYTES, SHELL_REPLAY_MAX_EVENTS, ShellResume,
     THREAD_REPLAY_MAX_BYTES, THREAD_REPLAY_MAX_EVENTS, ThreadResume,
