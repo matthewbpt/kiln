@@ -7604,3 +7604,117 @@ fn a_long_approval_request_scrolls_and_keeps_its_buttons_on_screen(cx: &mut Test
         commands.borrow()
     );
 }
+
+/// IMP2: the wizard's third source. Choosing it needs nothing typed; a session is ticked from its
+/// row, which names itself and its state to a screen reader; and "Import" sends the plan that
+/// names the session's thread. (The accessible Click is GPUI's `on_click`.)
+#[gpui_kit::test]
+fn the_import_wizard_picks_cli_sessions_and_imports_the_ticked_one(cx: &mut TestAppContext) {
+    use kiln_app::model::import::{
+        ImportEvent, ImportRequest, LoadedSource, LocalProject, SourceRequest,
+    };
+    let (window, workspace, commands, _, pushed) = open_with_hooks(cx);
+    let tx = pushed.borrow().clone().unwrap();
+    let session = |id: &str, title: &str, status: &str| {
+        serde_json::json!({
+            "id": format!("import:claudeAgent:{id}"), "title": title, "archived": false,
+            "updatedAt": "2026-12-01T09:00:00.000Z",
+            "rootThreadId": format!("import:claudeAgent:{id}"), "isChild": false,
+            "session": {"provider": "claudeAgent", "folder": "/work/app",
+                        "startedByApp": false, "status": status},
+        })
+    };
+    let catalog = serde_json::from_value(serde_json::json!({
+        "kind": "sessions", "label": "Claude Code and Codex sessions",
+        "sourceId": "cli-sessions", "sameMachine": true,
+        "projects": [{"id": "cli-folder-1", "title": "app", "workspaceRoot": "/work/app",
+                      "threads": [session("a", "Fix the build", "new"),
+                                  session("b", "Old work", "imported")]}],
+    }))
+    .unwrap();
+    let loaded = LoadedSource {
+        catalog,
+        local_projects: vec![LocalProject {
+            id: kiln_protocol::ids::ProjectId::new("p-mine"),
+            title: "My app".into(),
+            workspace_root: "/work/app".into(),
+        }],
+        existing_threads: Default::default(),
+        server_settings: Default::default(),
+        client_settings: None,
+        default_model: None,
+        existing_folders: Default::default(),
+    };
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        workspace.update(cx, |ws, cx| ws.open_import_wizard(window, cx));
+        window.render_frame(cx);
+        let choice = window.find("import-source-sessions");
+        assert_eq!(
+            choice.label(),
+            Some("Import from Claude Code and Codex sessions")
+        );
+        window.click("import-source-sessions", cx);
+        window.render_frame(cx);
+        // Nothing to type: Continue reads the sessions.
+        commands.borrow_mut().clear();
+        window.click("import-continue", cx);
+    });
+    assert_eq!(
+        commands.borrow().clone(),
+        vec![Command::Import(ImportRequest::Load(SourceRequest::Sessions {
+            include_older: false
+        }))]
+    );
+    tx.try_send(Update::Import(ImportEvent::Loaded(Ok(Box::new(loaded)))))
+        .unwrap();
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        let new = window.find("import-session-import:claudeAgent:a");
+        assert_eq!(
+            new.label(),
+            Some("Claude session Fix the build from 2026-12-01")
+        );
+        assert_eq!(new.role(), Some(gpui::Role::CheckBox));
+        assert_eq!(
+            window.find("import-session-import:claudeAgent:b").label(),
+            Some("Claude session Old work from 2026-12-01, Imported")
+        );
+        assert_eq!(
+            window.find("import-include-older").label(),
+            Some("Include older sessions")
+        );
+        assert_eq!(
+            window.find("import-folder-cli-folder-1").label(),
+            Some("Select all sessions in app")
+        );
+        // Nothing is ticked, so Continue is blocked.
+        window.click("import-session-import:claudeAgent:a", cx);
+        window.render_frame(cx);
+        // An imported session does not tick.
+        window.click("import-session-import:claudeAgent:b", cx);
+        window.render_frame(cx);
+        // Choose, Map (the folder is already a project), Review, Import.
+        window.click("import-continue", cx);
+        window.render_frame(cx);
+        window.click("import-continue", cx);
+        window.render_frame(cx);
+        commands.borrow_mut().clear();
+        window.click("import-continue", cx);
+    });
+    let sent = commands.borrow().clone();
+    let [Command::Import(ImportRequest::Run { plan, settings })] = &sent[..] else {
+        panic!("expected one Run, got {sent:?}");
+    };
+    assert!(!settings);
+    assert_eq!(plan.source_id, "cli-sessions");
+    assert_eq!(
+        plan.projects[0].thread_ids,
+        [kiln_protocol::ids::ThreadId::new("import:claudeAgent:a")]
+    );
+    assert_eq!(
+        plan.projects[0].target,
+        kiln_client::import::plan::ProjectTarget::Existing(kiln_protocol::ids::ProjectId::new("p-mine"))
+    );
+}

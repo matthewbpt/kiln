@@ -1384,3 +1384,97 @@ async fn linking_both_ways_leaves_each_machine_linked_to_the_other() {
         kiln_protocol::peer::McpClientAccess::Auto
     );
 }
+
+/// IMP2: the wizard's engine against the app's own server, with transcripts in temp config
+/// folders: the sessions are listed by folder, the ticked one is imported, and its thread shows.
+#[tokio::test]
+async fn cli_sessions_are_listed_imported_and_shown_as_a_thread() {
+    use kiln_app::model::import::{
+        ImportEvent, ImportRequest, ImportWizard, Source, SourceRequest, Step,
+    };
+    let agents = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let transcript = agents.path().join("claude/projects/-work/sess-1.jsonl");
+    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    let lines = [
+        serde_json::json!({"type": "user", "timestamp": "2026-12-01T09:00:00Z",
+            "sessionId": "sess-1", "cwd": folder.path(), "entrypoint": "cli",
+            "message": {"role": "user", "content": "Fix the build"}}),
+        serde_json::json!({"type": "assistant", "timestamp": "2026-12-01T09:00:05Z",
+            "sessionId": "sess-1", "message": {"role": "assistant", "model": "claude-opus-5-5",
+            "content": [{"type": "text", "text": "On it."}]}}),
+    ];
+    let text: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+    std::fs::write(&transcript, text.join("\n") + "\n").unwrap();
+
+    let home = tempfile::tempdir().unwrap();
+    let mut options = local_options(home.path());
+    options.session_env = Some(kiln_server::import::sessions::SessionEnv {
+        home: agents.path().join("home"),
+        vars: vec![(
+            "CLAUDE_CONFIG_DIR".into(),
+            agents.path().join("claude").display().to_string(),
+        )],
+        temp_folders: Vec::new(),
+    });
+    let launched = launch(tokio::runtime::Handle::current(), options)
+        .await
+        .unwrap();
+    let rx = launched.backend.subscribe();
+    next(&rx, |u| connected(u, "Local")).await;
+
+    let mut wizard = ImportWizard::new(false);
+    wizard.choose_source(Source::Sessions);
+    let Some(ImportRequest::Load(request)) = wizard.load("", "", "") else {
+        panic!("loading sends a request");
+    };
+    assert_eq!(request, SourceRequest::Sessions { include_older: false });
+    launched
+        .backend
+        .execute(Command::Import(ImportRequest::Load(request)));
+    let loaded = next(&rx, |u| match u {
+        Update::Import(ImportEvent::Loaded(result)) => Some(result.clone()),
+        _ => None,
+    })
+    .await
+    .expect("the sessions load");
+    assert_eq!(loaded.catalog.projects.len(), 1);
+    assert_eq!(loaded.catalog.projects[0].threads[0].title, "Fix the build");
+    wizard.apply(ImportEvent::Loaded(Ok(loaded)));
+    assert_eq!(wizard.step, Step::Choose);
+
+    // Tick the folder; the folder is not a project yet, so a new one is made on it.
+    let project = wizard.loaded.as_ref().unwrap().catalog.projects[0].id.clone();
+    wizard.toggle_folder(&project);
+    wizard.advance();
+    wizard.advance();
+    let Some(request) = wizard.advance() else {
+        panic!("the review step imports");
+    };
+    launched.backend.execute(Command::Import(request));
+    let finished = next(&rx, |u| match u {
+        Update::Import(ImportEvent::Finished(done)) => Some(done.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(finished.error, None);
+    assert_eq!(
+        finished.report.threads.len(),
+        1,
+        "{:?}",
+        finished.report
+    );
+    assert_eq!(
+        finished.report.threads[0].outcome,
+        kiln_client::import::engine::ThreadOutcome::Imported,
+        "{:?}",
+        finished.report
+    );
+    let shown = next(&rx, |u| match u {
+        Update::ThreadUpserted(t) if t.title == "Fix the build" => Some(t.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(shown.id.as_str(), "import:claudeAgent:sess-1");
+    launched.shutdown().await;
+}

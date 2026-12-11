@@ -56,6 +56,9 @@ pub struct HostOptions {
     pub port: u16,
     /// Overrides the saved exposure for this run (not saved).
     pub exposure: Option<Exposure>,
+    /// Where the session import looks for Claude Code and Codex transcripts (tests); `None`:
+    /// this computer's own.
+    pub session_env: Option<kiln_server::import::sessions::SessionEnv>,
 }
 
 pub struct ServerControl {
@@ -121,7 +124,7 @@ impl ServerControl {
             switching: false,
         };
         let mut server = None;
-        match start_embedded(&options.home, exposure, port).await {
+        match start_embedded(&options.home, exposure, port, options.session_env.clone()).await {
             Ok(running) => {
                 status.hosting = Hosting::Embedded;
                 status.port = running.local_addr().port();
@@ -129,7 +132,7 @@ impl ServerControl {
             }
             // A port taken between the probe and the bind: same fallback.
             Err(error) if port != 0 && is_address_in_use(&error) => {
-                match start_embedded(&options.home, exposure, 0).await {
+                match start_embedded(&options.home, exposure, 0, options.session_env.clone()).await {
                     Ok(running) => {
                         status.hosting = Hosting::Embedded;
                         status.port = running.local_addr().port();
@@ -292,8 +295,10 @@ async fn start_embedded(
     home: &std::path::Path,
     exposure: Exposure,
     port: u16,
+    session_env: Option<kiln_server::import::sessions::SessionEnv>,
 ) -> anyhow::Result<RunningServer> {
     let mut options = ServerOptions::new(home.to_path_buf());
+    options.session_env = session_env;
     options.host = exposure.bind_host().into();
     options.port = port;
     let app = App::open(options)?;

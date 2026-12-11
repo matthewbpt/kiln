@@ -36,6 +36,8 @@ pub struct LaunchOptions {
     pub exposure: Option<Exposure>,
     /// A pairing link to add on startup (scripted setups).
     pub pair: Option<String>,
+    /// Where the session import looks for transcripts (tests); `None`: this computer's own.
+    pub session_env: Option<kiln_server::import::sessions::SessionEnv>,
 }
 
 impl LaunchOptions {
@@ -46,6 +48,7 @@ impl LaunchOptions {
             port: DEFAULT_PORT,
             exposure: None,
             pair: None,
+            session_env: None,
         }
     }
 }
@@ -81,6 +84,7 @@ pub async fn launch(handle: Handle, options: LaunchOptions) -> anyhow::Result<La
             home: options.home.clone(),
             port: options.port,
             exposure: options.exposure,
+            session_env: options.session_env.clone(),
         })
         .await
         {
