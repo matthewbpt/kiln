@@ -265,7 +265,7 @@ impl Workspace {
                             .outline()
                             .small()
                             .icon(IconName::ArrowDown)
-                            .label("Import from T3 Code…")
+                            .label("Import…")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.settings_open = false;
                                 this.open_import_wizard(window, cx);

@@ -20,6 +20,8 @@ pub enum SourceKind {
     Local,
     /// Another environment, reached over its RPCs after pairing.
     Remote,
+    /// The Claude Code and Codex CLI sessions on this computer (IMP2).
+    Sessions,
 }
 
 /// What a source offers, before anything is chosen.
@@ -72,6 +74,22 @@ pub struct CatalogThread {
     pub root_thread_id: ThreadId,
     /// A delegated task, fork or side chat: imported with its root thread, not listed on its own.
     pub is_child: bool,
+    /// What a CLI session adds to the listing (IMP2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionFacts>,
+}
+
+/// A CLI session as the wizard lists it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionFacts {
+    /// `claudeAgent` or `codex`.
+    pub provider: String,
+    pub folder: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
+    pub started_by_app: bool,
+    pub status: SessionStatus,
 }
 
 /// What to do with a thread this server already has.

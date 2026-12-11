@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use kiln_protocol::ids::{ProjectId, ThreadId};
-use kiln_protocol::import::{CatalogProject, ImportCatalog};
+use kiln_protocol::import::{CatalogProject, ImportCatalog, SourceKind};
 use kiln_protocol::orchestration::ProjectShell;
 
 /// Where a source project's threads go here.
@@ -102,6 +102,8 @@ pub fn default_plan(
     include_archived: bool,
     folder_exists: &dyn Fn(&str) -> bool,
 ) -> ImportPlan {
+    // CLI sessions start with nothing ticked, and a changed one updates its thread (IMP2).
+    let sessions = catalog.kind == SourceKind::Sessions;
     ImportPlan {
         source_id: catalog.source_id.clone(),
         same_machine: catalog.same_machine,
@@ -110,11 +112,15 @@ pub fn default_plan(
             .iter()
             .map(|project| ProjectPlan {
                 source_project: project.id.clone(),
-                thread_ids: listed_threads(project, include_archived),
+                thread_ids: if sessions {
+                    Vec::new()
+                } else {
+                    listed_threads(project, include_archived)
+                },
                 target: suggest_target(project, local, folder_exists),
             })
             .collect(),
-        update_existing: false,
+        update_existing: sessions,
     }
 }
 

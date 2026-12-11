@@ -1,11 +1,11 @@
-//! "Import from T3 Code": the wizard over [`crate::model::import::ImportWizard`] (IMP1).
+//! "Import…": the wizard over [`crate::model::import::ImportWizard`] (IMP1).
 //! Reached from Settings, the command palette, and on first run when `~/.t3/userdata` exists.
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Disableable as _, Sizable as _};
+use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use kiln_client::import::plan::ProjectTarget;
@@ -14,7 +14,9 @@ use kiln_protocol::ids::ProjectId as WireProjectId;
 use super::Workspace;
 use super::backdrop::modal_backdrop;
 use crate::model::Command;
-use crate::model::import::{ImportEvent, ImportWizard, Step, SummaryLine, client_settings};
+use crate::model::import::{
+    ImportEvent, ImportWizard, Source, Step, SummaryLine, client_settings, session_tickable,
+};
 use crate::theme::ActiveTokens as _;
 
 pub(super) struct ImportWizardView {
@@ -55,20 +57,31 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Opens the wizard once, on the first run of an app that finds a T3 Code install.
+    /// Opens the wizard once, on the first run of an app that finds a T3 Code install or Claude
+    /// Code and Codex sessions from the last 30 days (judged by file time only). The marker is
+    /// written whether or not there was anything to offer, so later starts do no work.
     pub fn offer_import_on_first_run(
         &mut self,
         marker: std::path::PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if marker.exists() || kiln_server::import::local::default_install().is_none() {
+        if marker.exists() {
             return;
         }
+        let t3 = kiln_server::import::local::default_install().is_some();
+        let offer = t3 || kiln_server::import::sessions::any_recent_session();
         if let Err(error) = std::fs::write(&marker, "") {
             tracing::warn!("recording that import was offered: {error}");
         }
+        if !offer {
+            return;
+        }
         self.open_import_wizard(window, cx);
+        // With no T3 Code to bring over, the sessions are the offer.
+        if !t3 && let Some(view) = &mut self.import_wizard {
+            view.model.choose_source(Source::Sessions);
+        }
     }
 
     pub(super) fn close_import_wizard(&mut self, cx: &mut Context<Self>) {
@@ -207,12 +220,15 @@ impl Workspace {
         };
         let body = match step {
             Step::Source => self.render_import_source(window, cx).into_any_element(),
-            Step::Loading => muted(if model.remote {
+            Step::Loading => muted(if model.sessions {
+                "Reading the Claude Code and Codex sessions on this computer…".into()
+            } else if model.remote {
                 "Pairing and reading the environment…".into()
             } else {
                 "Reading a copy of the data folder…".into()
             })
             .into_any_element(),
+            Step::Choose if model.sessions => self.render_import_sessions(cx).into_any_element(),
             Step::Choose => self.render_import_choose(cx).into_any_element(),
             Step::Map => self.render_import_map(cx).into_any_element(),
             Step::Review => {
@@ -280,7 +296,7 @@ impl Workspace {
                         div()
                             .text_base()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Import from T3 Code"),
+                            .child("Import"),
                     )
                     .child(muted(format!(
                         "Step {} of 7 · {}",
@@ -359,6 +375,7 @@ impl Workspace {
         let tokens = *cx.tokens();
         let view = self.import_wizard.as_ref().expect("the wizard is open");
         let remote = view.model.remote;
+        let sessions = view.model.sessions;
         let label = |text: &'static str| {
             div()
                 .text_xs()
@@ -366,15 +383,16 @@ impl Workspace {
                 .child(text)
         };
         let choice =
-            |id: &'static str, text: &'static str, selected: bool, remote: bool| {
-                let button = Button::new(id).small().label(text).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.import_update(cx, |m| {
-                            m.remote = remote;
-                            m.error = None;
-                        })
-                    },
-                ));
+            |id: &'static str, text: &'static str, selected: bool, source: Source| {
+                let button = Button::new(id)
+                    .small()
+                    .label(text)
+                    .accessibility_label(format!("Import from {text}"))
+                    .selected(selected)
+                    .toggled(selected)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.import_update(cx, |m| m.choose_source(source))
+                    }));
                 if selected {
                     button.primary()
                 } else {
@@ -389,16 +407,36 @@ impl Workspace {
                 div()
                     .text_sm()
                     .text_color(tokens.muted_foreground)
-                    .child("Copies projects, threads (with their transcripts) and settings into this app. The source is only read; pairing secrets are never copied."),
+                    .child("Copies projects and threads (with their transcripts) into this app, and T3 Code's settings. The source is only read; pairing secrets are never copied."),
             )
             .child(
                 div()
                     .flex()
                     .gap_2()
-                    .child(choice("import-source-local", "This computer", !remote, false))
-                    .child(choice("import-source-remote", "Another machine", remote, true)),
+                    .child(choice(
+                        "import-source-local",
+                        "T3 Code on this computer",
+                        !remote && !sessions,
+                        Source::Local,
+                    ))
+                    .child(choice(
+                        "import-source-remote",
+                        "Another machine",
+                        remote,
+                        Source::Remote,
+                    ))
+                    .child(choice(
+                        "import-source-sessions",
+                        "Claude Code and Codex sessions",
+                        sessions,
+                        Source::Sessions,
+                    )),
             );
-        if remote {
+        if sessions {
+            column = column.child(label(
+                "Lists the sessions the claude and codex programs keep on this computer, by project folder. Pick the ones to bring in as threads; the next message in one continues the same session. The transcripts are only read.",
+            ));
+        } else if remote {
             column = column
                 .child(label("Pairing link or host"))
                 .child(Input::new(&view.target))
@@ -613,6 +651,203 @@ impl Workspace {
         column
     }
 
+    /// "Choose" for the CLI sessions: folders with their sessions (IMP2).
+    fn render_import_sessions(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = *cx.tokens();
+        let model = &self
+            .import_wizard
+            .as_ref()
+            .expect("the wizard is open")
+            .model;
+        let Some(loaded) = &model.loaded else {
+            return div();
+        };
+        let everything = model.is_everything_picked();
+        let controls = div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .child(toggle_button(
+                "import-include-older",
+                "Include older sessions",
+                model.include_older,
+                cx.listener(|this: &mut Self, _, _, cx| this.import_toggle_older(cx)),
+            ))
+            .child(toggle_button(
+                "import-include-apps",
+                "Include sessions started by other apps",
+                model.include_app_sessions,
+                cx.listener(|this: &mut Self, _, _, cx| {
+                    this.import_update(cx, |m| {
+                        let on = !m.include_app_sessions;
+                        m.set_include_app_sessions(on)
+                    })
+                }),
+            ))
+            .child(
+                Button::new("import-select-all")
+                    .outline()
+                    .small()
+                    .label(if everything { "Clear selection" } else { "Select all" })
+                    .accessibility_label(if everything {
+                        "Clear the selected sessions"
+                    } else {
+                        "Select all sessions"
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.import_update(cx, ImportWizard::toggle_select_all)
+                    })),
+            );
+        let mut column = div().flex().flex_col().gap_2().child(controls);
+        let mut any = false;
+        for project in &loaded.catalog.projects {
+            let listed = model.listed_sessions(project);
+            if listed.is_empty() {
+                continue;
+            }
+            any = true;
+            let id = project.id.clone();
+            let picked = listed
+                .iter()
+                .filter(|t| model.is_thread_picked(&id, &t.id))
+                .count();
+            let mut rows = div().flex().flex_col().pl_6().gap_0p5();
+            for thread in listed {
+                let Some(facts) = &thread.session else { continue };
+                let tickable = session_tickable(thread);
+                let on = model.is_thread_picked(&id, &thread.id);
+                let provider = match facts.provider.as_str() {
+                    "codex" => "Codex",
+                    _ => "Claude",
+                };
+                let date = thread.updated_at.get(..10).unwrap_or(&thread.updated_at);
+                let state = match facts.status {
+                    kiln_protocol::import::SessionStatus::New => None,
+                    kiln_protocol::import::SessionStatus::Imported => Some("Imported"),
+                    kiln_protocol::import::SessionStatus::Changed => Some("Update"),
+                };
+                let (project_id, thread_id) = (id.clone(), thread.id.clone());
+                let name = format!(
+                    "{} session {} from {date}{}",
+                    provider,
+                    thread.title,
+                    state.map_or(String::new(), |s| format!(", {s}"))
+                );
+                rows = rows.child(
+                    div()
+                        .id(SharedString::from(format!("import-session-{}", thread.id)))
+                        .test_support()
+                        .role(gpui::Role::CheckBox)
+                        .aria_label(name)
+                        .aria_toggled(if on { gpui::Toggled::True } else { gpui::Toggled::False })
+                        .flex()
+                        .gap_2()
+                        .text_sm()
+                        .when(tickable, |d| {
+                            d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                                let (p, t) = (project_id.clone(), thread_id.clone());
+                                this.import_update(cx, move |m| m.toggle_thread(&p, &t))
+                            }))
+                        })
+                        .child(div().w(px(14.)).child(if on { "✓" } else { "" }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .truncate()
+                                .when(!tickable, |d| d.text_color(tokens.muted_foreground))
+                                .child(thread.title.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(tokens.muted_foreground)
+                                .child(format!("{provider} · {date}")),
+                        )
+                        .when_some(state, |d, state| {
+                            d.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(tokens.muted_foreground)
+                                    .child(state),
+                            )
+                        }),
+                );
+            }
+            let folder_on = model.is_folder_picked(&id);
+            let toggle_id = id.clone();
+            column = column.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(tokens.border)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new(SharedString::from(format!("import-folder-{id}")))
+                                    .outline()
+                                    .small()
+                                    .label(if folder_on { "✓" } else { " " })
+                                    .accessibility_label(format!(
+                                        "Select all sessions in {}",
+                                        project.title
+                                    ))
+                                    .toggled(folder_on)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let id = toggle_id.clone();
+                                        this.import_update(cx, move |m| m.toggle_folder(&id))
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(project.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(tokens.muted_foreground)
+                                    .child(format!("{picked} selected")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .pl_8()
+                            .text_xs()
+                            .text_color(tokens.muted_foreground)
+                            .child(project.workspace_root.clone()),
+                    )
+                    .child(rows),
+            );
+        }
+        if !any {
+            column = column.child(
+                div()
+                    .text_sm()
+                    .text_color(tokens.muted_foreground)
+                    .child("No sessions found. Sessions another app started are left out unless you include them, and sessions older than 30 days need \"Include older sessions\"."),
+            );
+        }
+        column
+    }
+
+    fn import_toggle_older(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = &mut self.import_wizard else {
+            return;
+        };
+        let include = !view.model.include_older;
+        let request = view.model.set_include_older(include);
+        self.import_send(request);
+        cx.notify();
+    }
+
     fn render_import_map(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = *cx.tokens();
         let entity = cx.entity();
@@ -733,6 +968,27 @@ impl Workspace {
             );
         }
         column
+    }
+}
+
+/// A button that is on or off, named for what it switches.
+fn toggle_button(
+    id: &'static str,
+    label: &'static str,
+    on: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Button {
+    let button = Button::new(id)
+        .small()
+        .label(label)
+        .accessibility_label(label)
+        .selected(on)
+        .toggled(on)
+        .on_click(on_click);
+    if on {
+        button.primary()
+    } else {
+        button.outline()
     }
 }
 

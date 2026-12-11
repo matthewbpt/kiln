@@ -12,10 +12,11 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use kiln_client::import::remote::RemoteSource;
+use kiln_client::import::sessions::SessionsSource;
 use kiln_client::import::{ImportError, ImportSource, engine};
 use kiln_client::pairing::PairingTarget;
 use kiln_protocol::ids::ThreadId as WireThreadId;
-use kiln_protocol::import::{ImportCatalog, SettingsReport};
+use kiln_protocol::import::{ImportCatalog, SettingsReport, SourceKind};
 use kiln_protocol::orchestration::{ChatAttachment, ThreadProjection};
 use kiln_server::import::local::LocalInstall;
 use kiln_server::import::settings::{map_server_settings, read_home_settings, write_home_settings};
@@ -113,6 +114,13 @@ async fn open(
                 same_machine: !other_machine,
             }))
         }
+        SourceRequest::Sessions { include_older } => {
+            // The app's own server reads the CLI sessions on this computer.
+            let local = shared
+                .local_client()
+                .ok_or("This app's own server is not running, so there is nowhere to import to.")?;
+            Ok(Arc::new(SessionsSource::new(local, include_older)))
+        }
         SourceRequest::Remote { target, code } => {
             let parsed = match code.as_deref() {
                 Some(code) => PairingTarget::from_host_and_code(&target, code),
@@ -152,7 +160,7 @@ async fn load_inner(
         .ok_or("This app's own server is not running, so there is nowhere to import to.")?;
     let source = open(shared, request).await?;
     let catalog = source.catalog().await.map_err(|e| e.to_string())?;
-    if catalog.source_id == target.environment_id() {
+    if catalog.kind != SourceKind::Sessions && catalog.source_id == target.environment_id() {
         return Err("That is this app's own server.".into());
     }
     let shell = target.shell().get();

@@ -331,3 +331,14 @@ pub(crate) async fn transcript_exists(
         .await
         .unwrap_or(true)
 }
+
+/// Whether this computer holds a Claude Code or Codex transcript from the last 30 days, judged by
+/// file time alone (the first-run offer).
+pub fn any_recent_session() -> bool {
+    let instances: Instances = vec![
+        ("claudeAgent".into(), "claudeAgent".into(), Vec::new()),
+        ("codex".into(), "codex".into(), Vec::new()),
+    ];
+    let roots = scan::roots(&instances, &process_var, &crate::user_home());
+    scan::any_recent(&roots, SystemTime::now())
+}

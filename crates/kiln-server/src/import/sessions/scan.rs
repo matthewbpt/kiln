@@ -339,6 +339,17 @@ fn parsed_listing(root: &Root, candidate: &Candidate) -> Kept {
     kept
 }
 
+/// Whether any transcript file was written in the last 30 days: by file time only, nothing is
+/// parsed (the first-run offer).
+pub fn any_recent(roots: &[Root], now: SystemTime) -> bool {
+    roots.iter().any(|root| {
+        candidates(root).iter().any(|file| {
+            now.duration_since(file.modified)
+                .is_ok_and(|age| age <= RECENT_WINDOW)
+        })
+    })
+}
+
 /// The sessions of `roots` that read as conversations, newest first.
 pub fn scan(roots: &[Root], include_older: bool, now: SystemTime) -> Scan {
     let mut truncated = false;
@@ -606,6 +617,21 @@ mod tests {
         let texts: Vec<_> = session.messages.iter().map(|m| m.text.as_str()).collect();
         // The inherited prefix ends before the original reply.
         assert_eq!(texts, ["Original ask", "A different follow-up"]);
+    }
+
+    #[test]
+    fn any_recent_looks_at_file_times_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = [claude_root(dir.path())];
+        assert!(!any_recent(&roots, SystemTime::now()));
+        // Not even a transcript: the file's time is all that is read.
+        let path = dir.path().join("projects/-x/junk.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "not json").unwrap();
+        assert!(any_recent(&roots, SystemTime::now()));
+        let old = SystemTime::now() - Duration::from_secs(40 * 24 * 60 * 60);
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(old).unwrap();
+        assert!(!any_recent(&roots, SystemTime::now()));
     }
 
     #[test]

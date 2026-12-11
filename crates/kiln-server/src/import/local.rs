@@ -177,6 +177,7 @@ impl LocalInstall {
                 is_child: relationship.as_deref() == Some("subagent")
                     || side_chat == Some(true)
                     || workflow_step == Some(true),
+                session: None,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)

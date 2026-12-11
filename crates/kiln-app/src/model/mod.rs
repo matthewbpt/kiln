@@ -2425,7 +2425,7 @@ impl AppState {
         ));
         items.push(PaletteItem::action(
             A::ImportFromT3,
-            "Import from T3 Code…",
+            "Import…",
             "",
         ));
         if let Some(thread) = self.selected_thread().filter(|t| !t.archived) {

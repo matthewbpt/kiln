@@ -988,7 +988,7 @@ fn the_palette_lists_actions_then_threads_newest_first_then_projects() {
             "Add project on local…",
             "Add project on remote…",
             "Add environment…",
-            "Import from T3 Code…",
+            "Import…",
             "Show archived threads",
             "Switch theme",
             "Open settings"

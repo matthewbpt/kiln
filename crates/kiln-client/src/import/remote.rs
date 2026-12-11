@@ -90,6 +90,7 @@ fn catalog_thread(shell: &ThreadShell, archived: bool) -> CatalogThread {
             == Some(kiln_protocol::orchestration::ThreadRelationship::Subagent)
             || shell.lineage.side_chat == Some(true)
             || shell.lineage.workflow_step == Some(true),
+        session: None,
     }
 }
 
