@@ -313,3 +313,57 @@ async fn a_new_provider_session_still_gets_the_imported_conversation_in_a_preamb
     let prompt = opened[0].append_system_prompt.clone().expect("the earlier conversation");
     assert!(prompt.contains("User: Fix the build") && prompt.contains("Assistant: On it."), "{prompt}");
 }
+
+#[tokio::test]
+async fn a_session_that_another_thread_here_holds_is_never_listed() {
+    let agents = Agents::new();
+    let repo = init_repo();
+    agents.claude_session("sess-1", repo.path(), "cli", "Fix the build");
+    let harness = harness(&FakeProvider::new(), &agents).await;
+    let mut rpc = harness.rpc().await;
+    create_project(&mut rpc, "project-1", repo.path()).await;
+    // A thread of this server that holds the session's native id (here, one made by hand).
+    let read = rpc
+        .ok(
+            "import.readSession",
+            json!({"providerInstanceId": "claudeAgent", "sessionId": "sess-1"}),
+        )
+        .await;
+    let text = read["projection"].to_string().replace("import:claudeAgent:sess-1", "t-own");
+    let projection: Value = serde_json::from_str(&text).unwrap();
+    rpc.ok(
+        "import.applyThread",
+        json!({"sourceId": "someone-else", "projection": projection, "targetProjectId": "project-1",
+               "pathMap": [], "sameMachine": true, "onExisting": "skip"}),
+    )
+    .await;
+    assert!(scan(&mut rpc).await.is_empty());
+}
+
+/// Open question 2, pinned: a thread the user deleted is listed as new again (it is gone), but an
+/// import never brings it back, as the wizard has always done for any deleted thread: the server
+/// still holds it, so the result says it was already here and nothing is written.
+#[tokio::test]
+async fn a_deleted_imported_thread_stays_deleted_when_imported_again() {
+    let agents = Agents::new();
+    let repo = init_repo();
+    agents.claude_session("sess-1", repo.path(), "cli", "Fix the build");
+    let harness = harness(&FakeProvider::new(), &agents).await;
+    let mut rpc = harness.rpc().await;
+    create_project(&mut rpc, "project-1", repo.path()).await;
+    import_session(&mut rpc, "sess-1", "project-1", "skip").await;
+    let thread = "import:claudeAgent:sess-1";
+    rpc.ok(
+        "orchestration.dispatchCommand",
+        json!({"type": "thread.delete", "commandId": "del", "threadId": thread}),
+    )
+    .await;
+    assert_eq!(scan(&mut rpc).await[0]["status"], "new");
+    // The plan updates what it finds (a changed session), and still leaves a deleted thread be.
+    let again = import_session(&mut rpc, "sess-1", "project-1", "update").await;
+    assert_eq!(again["outcome"], "skipped");
+    let shell = rpc.subscribe("orchestration.subscribeShell", json!({})).await;
+    let snapshot = rpc.next(shell).await;
+    let threads = snapshot["snapshot"]["threads"].as_array().unwrap();
+    assert!(!threads.iter().any(|t| t["id"] == thread), "{threads:?}");
+}
