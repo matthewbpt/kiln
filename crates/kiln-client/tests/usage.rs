@@ -302,14 +302,6 @@ fn figures_read_as_t3_writes_them() {
         format::hour_short("2026-10-25T01:00:00.000Z", "Europe/London"),
         "1 AM GMT"
     );
-    assert_eq!(
-        format::relative_hour(
-            "2026-08-06T15:00:00.000Z",
-            "2026-08-07T01:00:00.000Z",
-            "UTC"
-        ),
-        "3 PM yesterday"
-    );
 }
 
 #[test]
@@ -421,6 +413,8 @@ struct Scripted {
     answers: Mutex<VecDeque<Option<Value>>>,
     calls: Mutex<Vec<(String, Value)>>,
     filter: Option<Value>,
+    /// Holds automatic summary reads until notified.
+    gate: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl Scripted {
@@ -450,7 +444,10 @@ impl UsageRpc for Scripted {
         self.calls
             .lock()
             .unwrap()
-            .push((method.to_owned(), payload));
+            .push((method.to_owned(), payload.clone()));
+        if let (Some(gate), false) = (&self.gate, payload["maxStaleMs"].is_null()) {
+            gate.notified().await;
+        }
         self.answers
             .lock()
             .unwrap()
@@ -538,6 +535,40 @@ async fn refresh_fetches_prices_first_and_reads_even_if_that_fails() {
     assert!(calls[1].1.get("maxStaleMs").is_none());
     assert!(calls[1].1.get("provisional").is_none());
     assert_eq!(states.last().unwrap().failure, None);
+}
+
+#[tokio::test]
+async fn a_failed_follow_up_keeps_the_provisional_figures() {
+    let refreshing = raw(
+        vec![bucket()],
+        vec![with(claude(), json!({"refreshing": true}))],
+    );
+    let rpc = Scripted::answering([Some(refreshing), None]);
+    let states = read(&UsageStore::default(), &rpc, ReadMode::Open).await;
+    let last = states.last().unwrap();
+    assert_eq!(last.failure, Some(UsageFailure::Failed));
+    assert!(last.summary.is_some());
+}
+
+#[tokio::test]
+async fn refresh_is_not_swallowed_by_a_read_already_under_way() {
+    let settled = raw(vec![bucket()], vec![claude()]);
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let rpc = Scripted {
+        gate: Some(gate.clone()),
+        ..Scripted::answering([Some(json!({})), Some(settled.clone()), Some(settled)])
+    };
+    let store = UsageStore::default();
+    let open = read(&store, &rpc, ReadMode::Open);
+    let refresh = async {
+        tokio::task::yield_now().await;
+        let states = read(&store, &rpc, ReadMode::Refresh).await;
+        gate.notify_one();
+        states
+    };
+    let (_, states) = tokio::join!(open, refresh);
+    assert_eq!(states.last().unwrap().failure, None);
+    assert!(states.last().unwrap().summary.is_some());
 }
 
 #[tokio::test]

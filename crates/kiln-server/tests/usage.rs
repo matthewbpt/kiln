@@ -258,6 +258,27 @@ async fn skipped_records_make_a_source_partial() {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_transcript_that_cannot_be_read_makes_a_source_partial() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let server = Server::start().await;
+    let folder = server.claude().join("locked");
+    std::fs::create_dir_all(&folder).unwrap();
+    let mode =
+        |mode| std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o000);
+    let mut rpc = server.harness.rpc().await;
+    let summary = summary(&mut rpc, days("2026-12-02", "2026-12-02")).await;
+    mode(0o755);
+    let source = &summary["sources"][0];
+    assert_eq!(source["status"], "partial");
+    assert_eq!(
+        source["message"],
+        "1 transcript path(s) could not be read; usage may be incomplete."
+    );
+}
+
 #[tokio::test]
 async fn a_changed_transcript_is_read_again() {
     let server = Server::start().await;

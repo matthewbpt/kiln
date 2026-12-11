@@ -13,6 +13,7 @@ use kiln_client::usage::{Period, local_time_zone};
 use kiln_protocol::usage::UsageProviderKind;
 
 use super::backdrop::backdrop;
+use super::settings_providers::checked_label;
 use super::usage::{limit_detail, limit_row, local_offset};
 use super::{UsagePeriod, Workspace};
 use crate::model::Command;
@@ -66,6 +67,21 @@ fn section_title(text: &'static str) -> Div {
 fn text(value: &str) -> impl IntoElement {
     let value: SharedString = value.to_owned().into();
     div().test_text(value.clone()).child(value)
+}
+
+/// One choice of a segmented picker.
+fn segment(id: String, label: &'static str, name: String, selected: bool) -> Button {
+    let button = Button::new(SharedString::from(id))
+        .small()
+        .label(label)
+        .accessibility_label(name)
+        .selected(selected)
+        .toggled(selected);
+    if selected {
+        button.primary()
+    } else {
+        button.outline()
+    }
 }
 
 impl Workspace {
@@ -196,7 +212,7 @@ impl Workspace {
 
     pub(super) fn settings_usage(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let tokens = *cx.tokens();
-        let view = self.usage.view(&self.usage_environments(), Utc::now());
+        let view = self.usage.view(&self.usage_environments());
         let body = match &view.body {
             Body::Message(lines) => div()
                 .id("usage-message")
@@ -287,19 +303,6 @@ impl Workspace {
             cx,
         );
 
-        let segment = |id: String, label: &'static str, name: String, selected: bool| {
-            let button = Button::new(SharedString::from(id))
-                .small()
-                .label(label)
-                .accessibility_label(name)
-                .selected(selected)
-                .toggled(selected);
-            if selected {
-                button.primary()
-            } else {
-                button.outline()
-            }
-        };
         let limits = view.metric == UsageMetric::Limits;
         let periods = div()
             .id("usage-periods")
@@ -537,18 +540,12 @@ impl Workspace {
 
         let time = overview.time_heading;
         let toggle = |id: &'static str, label: &'static str, cut: Breakdown| {
-            let selected = overview.breakdown == cut;
-            let button = Button::new(id)
-                .small()
-                .label(label)
-                .accessibility_label(format!("Break down by {}", label.to_lowercase()))
-                .selected(selected)
-                .toggled(selected);
-            if selected {
-                button.primary()
-            } else {
-                button.outline()
-            }
+            segment(
+                id.to_owned(),
+                label,
+                format!("Break down by {}", label.to_lowercase()),
+                overview.breakdown == cut,
+            )
         };
         let breakdown = div()
             .flex()
@@ -704,10 +701,13 @@ impl Workspace {
                 heading,
                 columns,
                 rows: periods,
-            } => rows
-                .child(time_header(heading, columns, &tokens))
-                .children(periods.iter().map(|period| {
+            } => rows.child(time_header(heading, columns, &tokens)).children(
+                periods.iter().enumerate().map(|(index, period)| {
                     div()
+                        .id(("usage-period-row", index))
+                        .test_support()
+                        .role(Role::Row)
+                        .aria_label(period.spoken.clone())
                         .flex()
                         .gap_2()
                         .px_2()
@@ -716,7 +716,8 @@ impl Workspace {
                         .children(period.costs.iter().map(|cost| cell(84., cost)))
                         .child(cell(72., &period.total))
                         .child(cell(64., &period.tokens))
-                })),
+                }),
+            ),
         }
     }
 
@@ -725,7 +726,7 @@ impl Workspace {
         if !self.usage_visible() || !self.usage.model_open() {
             return None;
         }
-        let view = self.usage.view(&self.usage_environments(), Utc::now());
+        let view = self.usage.view(&self.usage_environments());
         let Body::Overview(overview) = view.body else {
             return None;
         };
@@ -966,14 +967,9 @@ fn usage_limits(limits: &LimitsView, tokens: &Tokens) -> AnyElement {
                 .child(text(empty))
         }))
         .children(limits.accounts.iter().enumerate().map(|(index, account)| {
-            let checked = account.checked_at.map(|at| {
-                let age = (now - at).num_milliseconds().max(0);
-                if age < 60_000 {
-                    "Checked just now".to_owned()
-                } else {
-                    format!("Checked {} ago", crate::model::usage::format_duration(age))
-                }
-            });
+            let checked = account
+                .checked_at
+                .map(|at| checked_label(Some(&at.to_rfc3339())));
             div()
                 .flex()
                 .flex_col()

@@ -133,7 +133,7 @@ pub struct Reading {
     pub failure: Option<UsageFailure>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ReadMode {
     /// The page is showing a window: a recent answer will do.
     Open,
@@ -221,7 +221,7 @@ type Key = (String, String);
 #[derive(Default)]
 struct Held {
     answers: HashMap<Key, (Instant, Arc<UsageSummary>)>,
-    reading: HashSet<Key>,
+    reading: HashSet<(Key, ReadMode)>,
     /// Environments whose limits must not be re-read before then.
     limits_after: HashMap<String, Instant>,
 }
@@ -236,7 +236,7 @@ impl UsageStore {
     }
 
     /// Reads `window` from one environment, publishing each state it passes through. A read
-    /// already under way is left to publish.
+    /// already under way is left to publish, except that Refresh never waits on an automatic one.
     pub async fn read(
         &self,
         environment: &str,
@@ -256,8 +256,11 @@ impl UsageStore {
             let answer = held.answers.get(&key);
             let previous = answer.map(|(_, summary)| summary.clone());
             let fresh = answer.is_some_and(|(at, _)| at.elapsed() < REUSE);
-            if !(mode == ReadMode::Open && fresh) && !held.reading.insert(key.clone()) {
-                return;
+            if !(mode == ReadMode::Open && fresh) {
+                let refreshing = held.reading.contains(&(key.clone(), ReadMode::Refresh));
+                if refreshing || !held.reading.insert((key.clone(), mode)) {
+                    return;
+                }
             }
             (previous, fresh)
         };
@@ -268,7 +271,7 @@ impl UsageStore {
             });
             return;
         }
-        let _reading = Done(self, key.clone());
+        let _reading = Done(self, (key.clone(), mode));
         publish(Reading {
             summary: previous.clone(),
             pending: true,
@@ -309,8 +312,9 @@ impl UsageStore {
             Err(error) => return fail(of(error, UsageFailure::Failed)),
         };
         if summary.sources.iter().any(|s| s.refreshing == Some(true)) {
+            let provisional = Arc::new(summary);
             publish(Reading {
-                summary: Some(Arc::new(summary)),
+                summary: Some(provisional.clone()),
                 pending: true,
                 failure: None,
             });
@@ -318,7 +322,14 @@ impl UsageStore {
             input.await_refresh = Some(true);
             summary = match ask(rpc, &input).await {
                 Ok(summary) => summary,
-                Err(error) => return fail(of(error, UsageFailure::Failed)),
+                // The figures already shown stay.
+                Err(error) => {
+                    return publish(Reading {
+                        summary: Some(provisional),
+                        pending: false,
+                        failure: Some(of(error, UsageFailure::Failed)),
+                    });
+                }
             };
         }
         let summary = Arc::new(summary);
@@ -356,7 +367,7 @@ impl UsageStore {
 }
 
 /// Marks a read finished, however it ends.
-struct Done<'a>(&'a UsageStore, Key);
+struct Done<'a>(&'a UsageStore, (Key, ReadMode));
 
 impl Drop for Done<'_> {
     fn drop(&mut self) {

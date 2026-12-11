@@ -231,12 +231,18 @@ impl Bucket {
     }
 }
 
-fn files_under(root: &Path, since: SystemTime) -> Vec<PathBuf> {
+fn files_under(root: &Path, since: SystemTime) -> (Vec<PathBuf>, u64) {
     let mut found = Vec::new();
+    let mut unread = 0;
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) => {
+                // A folder that is not there holds nothing to miss.
+                unread += u64::from(error.kind() != std::io::ErrorKind::NotFound);
+                continue;
+            }
         };
         for entry in entries.flatten() {
             let path = entry.path();
@@ -257,7 +263,7 @@ fn files_under(root: &Path, since: SystemTime) -> Vec<PathBuf> {
         }
     }
     found.sort();
-    found
+    (found, unread)
 }
 
 fn round6(x: f64) -> f64 {
@@ -369,8 +375,11 @@ impl UsageService {
             // it still claims the message.
             let mut records: Vec<Record> = Vec::new();
             let mut seen: HashMap<String, usize> = HashMap::new();
-            for path in files_under(&dir, window.oldest_file()) {
+            let (paths, mut unread) = files_under(&dir, window.oldest_file());
+            for path in paths {
                 let Some(transcript) = self.files.read(&path, provider) else {
+                    source.skipped_files += 1;
+                    unread += 1;
                     continue;
                 };
                 source.scanned_files += 1;
@@ -418,6 +427,12 @@ impl UsageService {
                 source.message = Some(format!(
                     "{} malformed or inconsistent usage record(s) were skipped; usage may be incomplete.",
                     source.malformed_records
+                ));
+            }
+            if unread > 0 {
+                source.status = UsageSourceStatus::Partial;
+                source.message = Some(format!(
+                    "{unread} transcript path(s) could not be read; usage may be incomplete."
                 ));
             }
             sources.push(source);

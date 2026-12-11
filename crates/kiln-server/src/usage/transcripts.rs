@@ -60,7 +60,9 @@ impl Cache {
         {
             return Some(transcript);
         }
-        let text = std::fs::read_to_string(path).ok()?;
+        // As T3: a stray byte spoils its line, not the file.
+        let bytes = std::fs::read(path).ok()?;
+        let text = String::from_utf8_lossy(&bytes);
         let session = path
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())

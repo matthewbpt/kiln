@@ -567,11 +567,15 @@ impl Backend for DemoBackend {
                 }
             }
             Command::RefreshLimits {
-                environment_ids, ..
+                environment_ids,
+                automatic,
             } => {
                 let mut inner = self.inner.lock().unwrap();
                 for environment_id in environment_ids {
-                    inner.broadcast(Update::LimitsRead { environment_id });
+                    inner.broadcast(Update::LimitsRead {
+                        environment_id,
+                        automatic,
+                    });
                 }
             }
             // The demo has no server whose providers could change.

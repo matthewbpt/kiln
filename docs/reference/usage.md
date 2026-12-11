@@ -95,8 +95,8 @@ Ours (`kiln-server/src/usage/`):
   (`message.id` + `requestId`) merge by the largest count of each token kind, as T3. Grok, Pi,
   OpenCode and Antigravity are listed as `missing`.
 - A parsed file is kept in memory until its size or mtime changes; files older than 36 h before
-  the window are skipped. A source with unreadable records is `partial` and says so; a last line
-  still being written is not counted as one.
+  the window are skipped. A source with unreadable records or paths is `partial` and says so; a
+  last line still being written is not counted as one.
 - Prices are LiteLLM's public list (context tiers and the 1 h cache-write rate included), fetched
   with a plain GET at most daily and kept in `<home>/usage-model-rates.json`;
   `refreshUsageRates` fetches again (at most once a minute). A model it does not list is

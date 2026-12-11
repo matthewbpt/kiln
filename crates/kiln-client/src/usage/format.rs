@@ -153,19 +153,6 @@ pub fn date_time_short(at: &str, time_zone: &str) -> String {
     )
 }
 
-/// `3 PM today`, `3 PM yesterday`, else the date and hour.
-pub fn relative_hour(hour_start: &str, relative_to: &str, time_zone: &str) -> String {
-    let (Some(at), Some(reference)) = (instant(hour_start), instant(relative_to)) else {
-        return date_time_short(hour_start, time_zone);
-    };
-    let day = |t: DateTime<Utc>| t.with_timezone(&zone(time_zone)).date_naive();
-    match (day(reference) - day(at)).num_days() {
-        0 => format!("{} today", hour_short(hour_start, time_zone)),
-        1 => format!("{} yesterday", hour_short(hour_start, time_zone)),
-        _ => date_time_short(hour_start, time_zone),
-    }
-}
-
 /// An hour's row in the breakdown. A 24-hour window across spring-forward opens and closes on the
 /// same wall hour; those two rows are dated.
 pub fn breakdown_hour(hour_start: &str, hours: &[String], time_zone: &str) -> String {

@@ -175,6 +175,7 @@ pub enum Update {
     /// An environment finished re-reading its limits ([`Command::RefreshLimits`]).
     LimitsRead {
         environment_id: EnvironmentId,
+        automatic: bool,
     },
     /// The environment's providers and models (its server config changed).
     ProvidersUpdated {

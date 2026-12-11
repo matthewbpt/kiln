@@ -85,7 +85,7 @@ fn answer(page: &mut UsagePage, window: &UsageSummaryInput) {
 }
 
 fn overview(page: &UsagePage, environments: &[PageEnvironment]) -> Overview {
-    match page.view(environments, now()).body {
+    match page.view(environments).body {
         Body::Overview(overview) => *overview,
         body => panic!("{body:?}"),
     }
@@ -126,10 +126,10 @@ fn refresh_reads_limits_for_real_and_is_busy_until_answered() {
             ..
         })
     ));
-    assert!(page.view(&environments, now()).refreshing);
-    page.limits_read(&EnvironmentId::new("a"));
-    page.limits_read(&EnvironmentId::new("b"));
-    assert!(!page.view(&environments, now()).refreshing);
+    assert!(page.view(&environments).refreshing);
+    page.limits_read(&EnvironmentId::new("a"), false);
+    page.limits_read(&EnvironmentId::new("b"), false);
+    assert!(!page.view(&environments).refreshing);
 }
 
 #[test]
@@ -147,7 +147,7 @@ fn a_period_picks_the_window_and_cost_and_tokens_share_a_reading() {
         command,
         Some(Command::ReadUsage { ref window, refresh: false, .. }) if window.since_day == "2026-12-04"
     ));
-    let view = page.view(&environments, now());
+    let view = page.view(&environments);
     assert_eq!(view.date_range.as_deref(), Some("Dec 4 to Dec 10"));
 }
 
@@ -155,7 +155,7 @@ fn a_period_picks_the_window_and_cost_and_tokens_share_a_reading() {
 fn the_overview_totals_providers_models_and_days() {
     let environments = vec![environment("a", "Laptop", &[])];
     let (mut page, window) = on_cost(&environments);
-    assert_eq!(page.view(&environments, now()).body, Body::Loading);
+    assert_eq!(page.view(&environments).body, Body::Loading);
     answer(&mut page, &window);
 
     let shown = overview(&page, &environments);
@@ -192,6 +192,10 @@ fn the_overview_totals_providers_models_and_days() {
     assert_eq!(heading, "Day");
     assert_eq!(rows[0].label, "Dec 10");
     assert_eq!(rows[0].costs, vec!["$1.00", "$0.00"]);
+    assert_eq!(
+        rows[0].spoken,
+        "Dec 10: Codex $1.00, Claude Code $0.00. Total $1.00, 2K tokens"
+    );
 }
 
 #[test]
@@ -226,12 +230,12 @@ fn hidden_providers_and_unselected_environments_leave_the_totals() {
     page.toggle_provider(UsageProviderKind::Codex);
     assert_eq!(overview(&page, &environments).total, "$13.00");
     page.toggle_environment(&EnvironmentId::new("b"), &environments);
-    let view = page.view(&environments, now());
+    let view = page.view(&environments);
     assert_eq!(view.environments_label, "Laptop");
     assert_eq!(overview(&page, &environments).total, "$3.00");
     page.toggle_environment(&EnvironmentId::new("a"), &environments);
     assert_eq!(
-        page.view(&environments, now()).body,
+        page.view(&environments).body,
         Body::Message(vec!["Select an environment to see usage.".into()])
     );
 }
@@ -273,11 +277,11 @@ fn when_every_read_fails_the_page_says_why() {
         },
     );
     assert_eq!(
-        page.view(&environments, now()).body,
+        page.view(&environments).body,
         Body::Message(vec!["This environment could not report usage.".into()])
     );
     assert_eq!(
-        page.view(&[], now()).body,
+        page.view(&[]).body,
         Body::Message(vec!["Connect an environment to see usage.".into()])
     );
 }
@@ -323,7 +327,7 @@ fn limits_group_one_account_across_environments_and_take_the_freshest() {
         environment("c", "Other", &[claude(None, "2026-12-10T15:00:00Z", 5.0)]),
     ];
     let page = UsagePage::default();
-    let Body::Limits(limits) = page.view(&environments, now()).body else {
+    let Body::Limits(limits) = page.view(&environments).body else {
         panic!()
     };
     assert_eq!(limits.accounts.len(), 2);
@@ -335,7 +339,7 @@ fn limits_group_one_account_across_environments_and_take_the_freshest() {
 #[test]
 fn limits_say_when_none_are_reported_and_why_they_cannot_be_read() {
     let page = UsagePage::default();
-    let none = page.view(&two(), now()).body;
+    let none = page.view(&two()).body;
     assert_eq!(
         none,
         Body::Limits(LimitsView {
@@ -347,7 +351,7 @@ fn limits_say_when_none_are_reported_and_why_they_cannot_be_read() {
     provider["usageLimits"] = json!({"checkedAt": "2026-12-10T15:00:00Z", "windows": [],
         "unavailable": {"reason": "probeFailed", "message": "Sign in again."}});
     let environments = vec![environment("a", "Laptop", &[provider])];
-    let Body::Limits(limits) = page.view(&environments, now()).body else {
+    let Body::Limits(limits) = page.view(&environments).body else {
         panic!()
     };
     assert_eq!(limits.accounts[0].notice.as_deref(), Some("Sign in again."));
@@ -365,4 +369,58 @@ fn preferences_survive_a_round_trip_and_junk() {
         UsagePagePreferences::from_json(&json!({"metric": 3, "windowDays": 12})),
         UsagePagePreferences::default()
     );
+}
+
+#[test]
+fn an_environment_reselected_after_a_refresh_is_read_again() {
+    let environments = two();
+    let (mut page, _) = on_cost(&environments);
+    page.set_period(Period::Day, &environments, now(), "UTC");
+    let b = EnvironmentId::new("b");
+    page.toggle_environment(&b, &environments);
+    let later = now() + chrono::Duration::minutes(2);
+    page.refresh(&environments, later, "UTC");
+    assert!(matches!(
+        page.toggle_environment(&b, &environments),
+        Some(Command::ReadUsage { environment_ids, .. }) if environment_ids == [b.clone()]
+    ));
+}
+
+#[test]
+fn provisional_figures_are_called_partial() {
+    let environments = vec![environment("a", "Laptop", &[])];
+    let (mut page, window) = on_cost(&environments);
+    let mut reading = summary("a", &window, Vec::new());
+    let mut provisional = (**reading.summary.as_ref().unwrap()).clone();
+    provisional.sources[0].refreshing = Some(true);
+    reading.summary = Some(Arc::new(provisional));
+    reading.pending = true;
+    page.apply_reading(EnvironmentId::new("a"), &window, reading);
+    assert!(
+        overview(&page, &environments)
+            .notices
+            .contains(&"Totals are partial while selected environments scan.".to_owned())
+    );
+}
+
+#[test]
+fn an_automatic_limits_read_does_not_end_a_manual_one() {
+    let environments = vec![environment("a", "Laptop", &[])];
+    let mut page = UsagePage::default();
+    page.refresh(&environments, now(), "UTC");
+    page.limits_read(&EnvironmentId::new("a"), true);
+    assert!(page.view(&environments).refreshing);
+    page.limits_read(&EnvironmentId::new("a"), false);
+    assert!(!page.view(&environments).refreshing);
+}
+
+#[test]
+fn a_window_past_its_reset_shows_what_was_read() {
+    let mut provider = claude(None, "2026-12-10T15:00:00Z", 40.0);
+    provider["usageLimits"]["windows"][0]["resetsAt"] = json!("2026-12-10T15:10:00Z");
+    let environments = vec![environment("a", "Laptop", &[provider])];
+    let Body::Limits(limits) = UsagePage::default().view(&environments).body else {
+        panic!()
+    };
+    assert_eq!(limits.accounts[0].windows[0].used_percent, 40.0);
 }

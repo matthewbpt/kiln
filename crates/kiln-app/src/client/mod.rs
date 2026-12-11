@@ -1275,7 +1275,10 @@ impl ClientBackend {
                         .refresh_limits(environment_id.as_str(), &*client, automatic)
                         .await;
                 }
-                shared.broadcast(Update::LimitsRead { environment_id });
+                shared.broadcast(Update::LimitsRead {
+                    environment_id,
+                    automatic,
+                });
             });
         }
     }

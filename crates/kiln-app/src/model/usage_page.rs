@@ -237,6 +237,8 @@ pub struct ModelRow {
 #[derive(Clone, Debug, PartialEq)]
 pub struct TimeRow {
     pub label: String,
+    /// The row in words, each provider in the metric the chart draws.
+    pub spoken: String,
     /// One per column.
     pub costs: Vec<String>,
     pub total: String,
@@ -493,14 +495,18 @@ impl UsagePage {
         self.readings.insert(environment, reading);
     }
 
-    pub fn limits_read(&mut self, environment: &EnvironmentId) {
-        self.refreshing_limits.remove(environment);
+    /// An environment's limits read ended. The button waits for its own, not an automatic one.
+    pub fn limits_read(&mut self, environment: &EnvironmentId, automatic: bool) {
+        if !automatic {
+            self.refreshing_limits.remove(environment);
+        }
     }
 
     fn set_window(&mut self, next: UsageSummaryInput) {
         if self.window.as_ref() == Some(&next) {
             return;
         }
+        self.asked.clear();
         let answered: BTreeMap<EnvironmentId, Arc<UsageSummary>> =
             std::mem::take(&mut self.readings)
                 .into_iter()
@@ -513,7 +519,7 @@ impl UsagePage {
 
     // --- Deriving the view ----------------------------------------------------------------------
 
-    pub fn view(&self, environments: &[PageEnvironment], now: DateTime<Utc>) -> UsageView {
+    pub fn view(&self, environments: &[PageEnvironment]) -> UsageView {
         let selected: Vec<&PageEnvironment> = environments
             .iter()
             .filter(|e| !self.excluded.contains(&e.id))
@@ -532,7 +538,7 @@ impl UsagePage {
         } else if selected.is_empty() {
             Body::Message(vec![format!("Select an environment to see {noun}.")])
         } else if limits {
-            Body::Limits(self.limits(&selected, now))
+            Body::Limits(self.limits(&selected))
         } else {
             self.overview(&selected)
         };
@@ -691,7 +697,8 @@ impl UsagePage {
     fn overview(&self, selected: &[&PageEnvironment]) -> Body {
         let mut answered: Vec<(&PageEnvironment, Cow<UsageSummary>)> = Vec::new();
         let mut failures: Vec<(&str, &str)> = Vec::new();
-        let mut reporting = 0;
+        // How many are still to give their settled figures.
+        let mut awaited = 0;
         for &environment in selected {
             let reading = self.readings.get(&environment.id);
             if let Some(summary) = reading.and_then(|r| r.summary.as_ref()) {
@@ -702,13 +709,17 @@ impl UsagePage {
                 failures.push((&environment.label, failure.message()));
                 continue;
             }
+            let unsettled = |r: &Reading| {
+                r.summary
+                    .as_ref()
+                    .is_none_or(|s| s.sources.iter().any(|s| s.refreshing == Some(true)))
+            };
             match (environment.connection, reading) {
-                (ConnectionState::Connected, None) | (ConnectionState::Connecting, _) => {
-                    reporting += usize::from(reading.is_none_or(|r| r.summary.is_none()));
+                (ConnectionState::Connected | ConnectionState::Connecting, None) => awaited += 1,
+                (ConnectionState::Connecting, Some(r)) => {
+                    awaited += usize::from(unsettled(r));
                 }
-                (_, Some(reading)) => {
-                    reporting += usize::from(reading.pending && reading.summary.is_none());
-                }
+                (_, Some(r)) => awaited += usize::from(r.pending && unsettled(r)),
                 (_, None) => {
                     failures.push((&environment.label, UsageFailure::NotConnected.message()));
                 }
@@ -716,7 +727,7 @@ impl UsagePage {
         }
 
         let (window, dimmed) = if answered.is_empty() {
-            if reporting == 0 {
+            if awaited == 0 {
                 let several = selected.len() > 1;
                 return Body::Message(
                     failures
@@ -779,7 +790,7 @@ impl UsagePage {
                 merged.duplicate_sources.join(", ")
             ));
         }
-        if !dimmed && reporting > 0 {
+        if !dimmed && awaited > 0 {
             notices.push("Totals are partial while selected environments scan.".into());
         }
 
@@ -818,7 +829,7 @@ impl UsagePage {
         ];
         let table = match self.breakdown {
             Breakdown::Model => Table::Models(model_rows(&merged, metric)),
-            Breakdown::Time => time_table(&merged, window),
+            Breakdown::Time => time_table(&merged, window, metric),
         };
         Body::Overview(Box::new(Overview {
             dimmed,
@@ -908,7 +919,7 @@ impl UsagePage {
             model: model.model.clone(),
             description,
             stats,
-            chart: chart(&only, window, metric, vec![*provider]),
+            chart: spelled_out(chart(&only, window, metric, vec![*provider])),
             shares: shares(&only, metric),
             footer: (model.unpriced_tokens > 0.0).then(|| {
                 format!(
@@ -919,7 +930,7 @@ impl UsagePage {
         })
     }
 
-    fn limits(&self, selected: &[&PageEnvironment], now: DateTime<Utc>) -> LimitsView {
+    fn limits(&self, selected: &[&PageEnvironment]) -> LimitsView {
         // The workspaces each login is known by, so a report without one joins the only one.
         let mut workspaces: HashMap<String, BTreeSet<&str>> = HashMap::new();
         for provider in selected.iter().flat_map(|e| &e.providers) {
@@ -992,30 +1003,12 @@ impl UsagePage {
             .map(|account| {
                 let environments = account.environments.join(", ");
                 let notice = match &account.limits.unavailable {
+                    // Kiln cannot grant it; T3 Code can.
                     Some(Unavailable::NeedsUsageAccess) => {
                         Some("Allow usage access in T3 Code to read these limits.".into())
                     }
-                    Some(Unavailable::Unsupported(message)) => Some(
-                        message
-                            .clone()
-                            .unwrap_or_else(|| "This account has no subscription limits.".into()),
-                    ),
-                    Some(Unavailable::ProbeFailed(message)) => Some(
-                        message
-                            .clone()
-                            .unwrap_or_else(|| "Could not read limits.".into()),
-                    ),
-                    None if account.limits.windows.is_empty() => Some("No limits reported.".into()),
-                    None => None,
+                    _ => account.limits.notice(),
                 };
-                let mut windows = account.limits.windows.clone();
-                // A window that has since reset says nothing any more.
-                for window in &mut windows {
-                    if window.resets_at.is_some_and(|at| at <= now) {
-                        window.used_percent = 0.0;
-                        window.resets_at = None;
-                    }
-                }
                 LimitAccountView {
                     provider: provider_of_driver(&account.provider.driver),
                     title: account.provider.name.clone(),
@@ -1024,7 +1017,7 @@ impl UsagePage {
                         None => environments,
                     },
                     checked_at: account.limits.checked_at,
-                    windows,
+                    windows: account.limits.windows.clone(),
                     notice,
                 }
             })
@@ -1220,6 +1213,20 @@ fn chart(
     }
 }
 
+/// A chart's summary with every active day or hour in it, where no table says them.
+fn spelled_out(mut chart: Chart) -> Chart {
+    let active: Vec<String> = chart
+        .points
+        .iter()
+        .filter(|p| p.values.iter().any(|v| *v > 0.0))
+        .map(|p| format!("{} {}", p.title, p.total))
+        .collect();
+    if !active.is_empty() {
+        chart.summary = format!("{} {}.", chart.summary, active.join(", "));
+    }
+    chart
+}
+
 const TYPE_SHADES: [(&str, f32); 5] = [
     ("Input", 0.6),
     ("Cache read", 0.3),
@@ -1332,7 +1339,7 @@ fn model_rows(merged: &MergedUsage, metric: UsageMetric) -> Vec<ModelRow> {
         .collect()
 }
 
-fn time_table(merged: &MergedUsage, window: &UsageSummaryInput) -> Table {
+fn time_table(merged: &MergedUsage, window: &UsageSummaryInput, metric: UsageMetric) -> Table {
     let columns = active_providers(merged);
     let hourly = window.resolution == Some(UsageResolution::Hour);
     let periods = if hourly {
@@ -1350,19 +1357,38 @@ fn time_table(merged: &MergedUsage, window: &UsageSummaryInput) -> Table {
         heading: if hourly { "Hour" } else { "Day" },
         rows: periods
             .into_iter()
-            .map(|period| TimeRow {
-                label: match &period.hour_start {
+            .map(|period| {
+                let label = match &period.hour_start {
                     Some(hour) => format::breakdown_hour(hour, &hours, &window.time_zone),
                     None => format::day_short(&period.day),
-                },
-                costs: columns
+                };
+                let per_provider: Vec<String> = columns
                     .iter()
                     .map(|kind| {
-                        format::usd(period.by_provider.get(kind).map_or(0.0, |a| a.cost_usd))
+                        let value = period
+                            .by_provider
+                            .get(kind)
+                            .map_or(0.0, |a| amount(metric, a.cost_usd, a.total_tokens));
+                        format!("{} {}", provider_label(*kind), amount_text(metric, value))
                     })
-                    .collect(),
-                total: format::usd(period.cost_usd),
-                tokens: format::tokens(period.total_tokens as f64),
+                    .collect();
+                TimeRow {
+                    spoken: format!(
+                        "{label}: {}. Total {}, {} tokens",
+                        per_provider.join(", "),
+                        format::usd(period.cost_usd),
+                        format::tokens(period.total_tokens as f64)
+                    ),
+                    label,
+                    costs: columns
+                        .iter()
+                        .map(|kind| {
+                            format::usd(period.by_provider.get(kind).map_or(0.0, |a| a.cost_usd))
+                        })
+                        .collect(),
+                    total: format::usd(period.cost_usd),
+                    tokens: format::tokens(period.total_tokens as f64),
+                }
             })
             .collect(),
         columns,

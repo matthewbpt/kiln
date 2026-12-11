@@ -611,8 +611,11 @@ impl Workspace {
                 self.usage.apply_reading(environment_id, &window, reading);
                 return;
             }
-            Update::LimitsRead { environment_id } => {
-                self.usage.limits_read(&environment_id);
+            Update::LimitsRead {
+                environment_id,
+                automatic,
+            } => {
+                self.usage.limits_read(&environment_id, automatic);
                 return;
             }
             other => other,
