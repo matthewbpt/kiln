@@ -7,6 +7,7 @@
 mod apply;
 pub mod local;
 mod prepare;
+pub mod sessions;
 pub mod settings;
 pub(crate) mod transcript;
 
