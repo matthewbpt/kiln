@@ -36,7 +36,10 @@ pub(crate) fn preamble(projection: &ThreadProjection, run: &Run) -> Option<Strin
         .iter()
         .filter(|m| matches!(m.role, MessageRole::User | MessageRole::Assistant))
         .filter(|m| !m.text.trim().is_empty() && !m.streaming)
-        .filter(|m| m.run_id.as_ref().is_none_or(earlier))
+        .filter(|m| match &m.run_id {
+            Some(run_id) => earlier(run_id),
+            None => projection.thread.id.as_str().starts_with("import:"),
+        })
         .collect();
     if messages.is_empty() {
         return None;

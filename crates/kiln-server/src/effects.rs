@@ -387,9 +387,7 @@ impl OrchestratorEffects {
         projection: &kiln_protocol::orchestration::ThreadProjection,
         run: &kiln_protocol::orchestration::Run,
     ) -> bool {
-        if !projection.thread.id.as_str().starts_with("import:")
-            || projection.runs.iter().any(|r| r.ordinal < run.ordinal)
-        {
+        if !projection.thread.id.as_str().starts_with("import:") {
             return false;
         }
         let Some(session) = projection

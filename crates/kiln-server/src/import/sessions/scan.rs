@@ -289,9 +289,23 @@ fn inherited_records(home: &Path, records: &[serde_json::Value]) -> Option<Vec<s
 /// Whether the root still holds a transcript of the session.
 pub fn has_transcript(root: &Root, session_id: &str) -> bool {
     match root.provider {
-        Provider::Claude => read_dir(&root.dir.join("projects"))
-            .into_iter()
-            .any(|project| project.join(format!("{session_id}.jsonl")).is_file()),
+        Provider::Claude => {
+            let projects = read_dir(&root.dir.join("projects"));
+            // The id inside a transcript can differ from its file name (a resumed or forked
+            // one), so the parsed listing is asked as well.
+            projects
+                .iter()
+                .any(|project| project.join(format!("{session_id}.jsonl")).is_file())
+                || cache()
+                    .lock()
+                    .expect("session cache")
+                    .iter()
+                    .any(|(path, (_, _, kept))| {
+                        path.starts_with(root.dir.join("projects"))
+                            && path.is_file()
+                            && kept.as_ref().is_some_and(|s| s.session_id == session_id)
+                    })
+        }
         Provider::Codex => rollouts_by_id(&root.dir).values().any(|path| {
             path.file_name()
                 .and_then(|n| n.to_str())
