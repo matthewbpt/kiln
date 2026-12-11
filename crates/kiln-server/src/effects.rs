@@ -381,6 +381,57 @@ impl OrchestratorEffects {
         }
     }
 
+    /// Whether `run` is the first of an imported CLI session whose transcript is gone.
+    async fn imported_session_gone(
+        &self,
+        projection: &kiln_protocol::orchestration::ThreadProjection,
+        run: &kiln_protocol::orchestration::Run,
+    ) -> bool {
+        if !projection.thread.id.as_str().starts_with("import:")
+            || projection.runs.iter().any(|r| r.ordinal < run.ordinal)
+        {
+            return false;
+        }
+        let Some(session) = projection
+            .provider_threads
+            .iter()
+            .filter(|pt| Some(&pt.id) == run.provider_thread_id.as_ref())
+            .find_map(|pt| pt.native_thread_ref.as_ref()?.native_id.clone())
+        else {
+            return false;
+        };
+        !crate::import::sessions::transcript_exists(
+            &self.orchestrator,
+            run.provider_instance_id.as_str(),
+            &session,
+        )
+        .await
+    }
+
+    /// A notice in the run that the session it continues is not on this computer any more.
+    async fn say_session_gone(&self, thread_id: &ThreadId, run: &kiln_protocol::orchestration::Run) {
+        let now = self.orchestrator.now();
+        let item = serde_json::from_value(json!({
+            "id": format!("import:session-gone:{}", run.id),
+            "threadId": thread_id, "runId": run.id, "nodeId": run.root_node_id,
+            "providerThreadId": run.provider_thread_id, "providerTurnId": null,
+            "nativeItemRef": null, "parentItemId": null, "ordinal": 0,
+            "status": "completed", "title": null,
+            "startedAt": now, "completedAt": now, "updatedAt": now,
+            "type": "system_notice", "level": "warning",
+            "message": "The original session is no longer on this computer, so this message starts a new session. It was given the earlier conversation.",
+        }));
+        let Ok(item) = item else { return };
+        let input = ProviderInput::ItemUpdated {
+            run_id: run.id.clone(),
+            item,
+            message: None,
+        };
+        if let Err(error) = self.orchestrator.ingest(thread_id, input).await {
+            tracing::warn!(%thread_id, %error, "could not note that the session is gone");
+        }
+    }
+
     async fn turn_start(&self, thread_id: &ThreadId, run_id: &RunId) -> Result<(), String> {
         let orchestrator = &self.orchestrator;
         let projection = orchestrator
@@ -410,7 +461,24 @@ impl OrchestratorEffects {
             .ok_or("The thread's project no longer exists.")?;
         let cwd = PathBuf::from(thread.worktree_path.clone().unwrap_or(root));
 
-        let live = self.session_for(&projection, &run, &cwd).await?;
+        // An imported CLI session that has not run here resumes a transcript the provider may have
+        // deleted since (Claude Code does, after 30 days): then a fresh session is given the
+        // conversation instead.
+        let session_gone = self.imported_session_gone(&projection, &run).await;
+        let cleared;
+        let for_session = if session_gone {
+            let mut copy = projection.clone();
+            for provider_thread in &mut copy.provider_threads {
+                if Some(&provider_thread.id) == run.provider_thread_id.as_ref() {
+                    provider_thread.native_thread_ref = None;
+                }
+            }
+            cleared = copy;
+            &cleared
+        } else {
+            &projection
+        };
+        let live = self.session_for(for_session, &run, &cwd).await?;
         let driver = orchestrator
             .inner
             .providers
@@ -461,6 +529,10 @@ impl OrchestratorEffects {
             )
             .await
             .map_err(text)?;
+
+        if session_gone {
+            self.say_session_gone(thread_id, &run).await;
+        }
 
         let input = TurnInput {
             provider_turn_id: provider_turn_id.to_string(),

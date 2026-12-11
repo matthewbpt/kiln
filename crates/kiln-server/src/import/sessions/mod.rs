@@ -275,12 +275,8 @@ async fn read_session(
     Ok(ReadSessionResult { projection, notes })
 }
 
-pub(crate) fn register(
-    registry: &mut Registry,
-    orchestrator: &Orchestrator,
-    env: Option<SessionEnv>,
-) {
-    let (o, e) = (orchestrator.clone(), env.clone());
+pub(crate) fn register(registry: &mut Registry, orchestrator: &Orchestrator) {
+    let (o, e) = (orchestrator.clone(), orchestrator.inner.session_env.clone());
     registry.register_unary(
         "import.scanSessions",
         AuthScope::OrchestrationOperate,
@@ -294,8 +290,44 @@ pub(crate) fn register(
         "import.readSession",
         AuthScope::OrchestrationOperate,
         move |_, input: ReadSessionInput| {
-            let (o, e) = (o.clone(), env.clone());
+            let (o, e) = (o.clone(), o.inner.session_env.clone());
             async move { read_session(&o, &e, input).await }
         },
     );
+}
+
+/// Whether the transcript of `session_id` is still in the config folder of `instance_id`'s
+/// provider (Claude Code deletes old ones). Reads the disk; call it off the async runtime.
+fn transcript_exists_blocking(inputs: &Inputs, instance_id: &str, session_id: &str) -> bool {
+    let roots = inputs.roots();
+    let Some(wanted) = roots
+        .iter()
+        .find(|r| r.instance_id == instance_id)
+        .map(|r| r.provider)
+    else {
+        return false;
+    };
+    // An instance whose folder another one owns reads the same transcripts.
+    roots
+        .iter()
+        .filter(|r| r.provider == wanted)
+        .any(|r| scan::has_transcript(r, session_id))
+}
+
+pub(crate) async fn transcript_exists(
+    o: &Orchestrator,
+    instance_id: &str,
+    session_id: &str,
+) -> bool {
+    let inputs = Inputs {
+        instances: o.inner.providers.enabled_environments(),
+        env: o.inner.session_env.clone(),
+        kiln_home: o.inner.home.clone(),
+        projects: Vec::new(),
+        owners: Vec::new(),
+    };
+    let (instance, session) = (instance_id.to_owned(), session_id.to_owned());
+    tokio::task::spawn_blocking(move || transcript_exists_blocking(&inputs, &instance, &session))
+        .await
+        .unwrap_or(true)
 }

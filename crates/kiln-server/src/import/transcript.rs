@@ -21,7 +21,8 @@ fn clip(text: &str, max: usize) -> String {
     format!("{head}… [cut]")
 }
 
-/// The transcript of the turns before `run`, or `None` when there are none to carry.
+/// The transcript of the turns before `run`, or `None` when there are none to carry. Messages
+/// that belong to no run (an imported conversation, IMP2) come first, as they were written first.
 pub(crate) fn preamble(projection: &ThreadProjection, run: &Run) -> Option<String> {
     let earlier = |run_id: &kiln_protocol::ids::RunId| {
         projection
@@ -35,7 +36,7 @@ pub(crate) fn preamble(projection: &ThreadProjection, run: &Run) -> Option<Strin
         .iter()
         .filter(|m| matches!(m.role, MessageRole::User | MessageRole::Assistant))
         .filter(|m| !m.text.trim().is_empty() && !m.streaming)
-        .filter(|m| m.run_id.as_ref().is_some_and(earlier))
+        .filter(|m| m.run_id.as_ref().is_none_or(earlier))
         .collect();
     if messages.is_empty() {
         return None;

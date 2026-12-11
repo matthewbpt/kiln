@@ -246,3 +246,70 @@ async fn a_session_that_grew_can_update_a_thread_that_has_not_run() {
     assert_eq!(p["thread"]["title"], "My name for it");
     assert_eq!(scan(&mut rpc).await[0]["status"], "imported");
 }
+
+#[tokio::test]
+async fn a_session_whose_transcript_is_gone_starts_fresh_with_the_earlier_conversation() {
+    let agents = Agents::new();
+    let repo = init_repo();
+    let path = agents.claude_session("sess-1", repo.path(), "cli", "Fix the build");
+    let fake = FakeProvider::new();
+    let harness = harness(&fake, &agents).await;
+    let mut rpc = harness.rpc().await;
+    create_project(&mut rpc, "project-1", repo.path()).await;
+    import_session(&mut rpc, "sess-1", "project-1", "skip").await;
+    // Claude Code deletes old transcripts.
+    std::fs::remove_file(path).unwrap();
+
+    let thread = "import:claudeAgent:sess-1";
+    fake.script(|ctx| reply(ctx, "continuing"));
+    rpc.ok(
+        "orchestration.dispatchCommand",
+        json!({"type": "message.dispatch", "commandId": "m1", "createdBy": "user",
+               "creationSource": "web", "threadId": thread, "messageId": "m1",
+               "text": "and now?", "attachments": [], "dispatchMode": {"type": "start_immediately"}}),
+    )
+    .await;
+    let p = wait_for_run(&mut rpc, thread).await;
+    let opened = fake.opened();
+    assert!(matches!(opened[0].native_thread, NativeThread::Start(_)), "{:?}", opened[0].native_thread);
+    let prompt = opened[0].append_system_prompt.clone().expect("the earlier conversation");
+    assert!(prompt.contains("User: Fix the build"), "{prompt}");
+    assert!(prompt.contains("Assistant: On it."), "{prompt}");
+    let notices: Vec<String> = p["turnItems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["type"] == "system_notice")
+        .map(|i| i["message"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(notices.iter().any(|n| n.contains("no longer on this computer")), "{notices:?}");
+}
+
+#[tokio::test]
+async fn a_new_provider_session_still_gets_the_imported_conversation_in_a_preamble() {
+    // The same, with the transcript present but the thread switched to a fresh session: the
+    // preamble also carries messages that belong to no run.
+    let agents = Agents::new();
+    let repo = init_repo();
+    agents.claude_session("sess-1", repo.path(), "cli", "Fix the build");
+    let fake = FakeProvider::new();
+    let harness = harness(&fake, &agents).await;
+    let mut rpc = harness.rpc().await;
+    create_project(&mut rpc, "project-1", repo.path()).await;
+    import_session(&mut rpc, "sess-1", "project-1", "skip").await;
+    let thread = "import:claudeAgent:sess-1";
+    fake.script(|ctx| reply(ctx, "fresh"));
+    rpc.ok(
+        "orchestration.dispatchCommand",
+        json!({"type": "message.dispatch", "commandId": "m1", "createdBy": "user",
+               "creationSource": "web", "threadId": thread, "messageId": "m1",
+               "text": "start over", "attachments": [], "freshContext": true,
+               "dispatchMode": {"type": "start_immediately"}}),
+    )
+    .await;
+    wait_for_run(&mut rpc, thread).await;
+    let opened = fake.opened();
+    assert!(matches!(opened[0].native_thread, NativeThread::Start(_)));
+    let prompt = opened[0].append_system_prompt.clone().expect("the earlier conversation");
+    assert!(prompt.contains("User: Fix the build") && prompt.contains("Assistant: On it."), "{prompt}");
+}

@@ -280,6 +280,22 @@ fn inherited_records(home: &Path, records: &[serde_json::Value]) -> Option<Vec<s
     Some(prefixes.into_iter().flatten().collect())
 }
 
+/// Whether the root still holds a transcript of the session.
+pub fn has_transcript(root: &Root, session_id: &str) -> bool {
+    match root.provider {
+        Provider::Claude => read_dir(&root.dir.join("projects"))
+            .into_iter()
+            .any(|project| project.join(format!("{session_id}.jsonl")).is_file()),
+        Provider::Codex => rollouts_by_id(&root.dir)
+            .values()
+            .any(|path| {
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.contains(session_id))
+            }),
+    }
+}
+
 /// Codex's thread renames: the newest non-empty name of each id wins.
 fn codex_names(home: &Path) -> HashMap<String, String> {
     let mut names = HashMap::new();

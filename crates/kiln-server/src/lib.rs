@@ -224,6 +224,7 @@ impl App {
             home: options.home.clone(),
             descriptor: environment::descriptor(&environment_id, &label, &options.version),
             providers: ProviderRegistry::new(&options.providers, &options.home),
+            session_env: options.session_env.clone(),
             terminals: terminals.clone(),
         });
         let links = peer::LinksFlag::new(options.linked_environments);
@@ -309,11 +310,7 @@ impl App {
         access::register(&mut registry, self.state.clone());
         orchestration_rpc::register(&mut registry, &self.state.orchestrator);
         secrets::register(&mut registry, &self.state.orchestrator);
-        import::register(
-            &mut registry,
-            &self.state.orchestrator,
-            self.options.session_env.clone(),
-        );
+        import::register(&mut registry, &self.state.orchestrator);
         thread_search::register(&mut registry, &self.state.orchestrator);
         usage::register(
             &mut registry,
