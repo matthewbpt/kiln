@@ -19,6 +19,7 @@ Status: `todo` / `wip`. When a ticket is merged to main, move its row to [`DONE.
 | FLK1 | kiln-server | Flaky test: `a_worktree_task_on_a_linked_kiln_runs_in_a_new_worktree_from_origin_and_wakes_the_parent_once` (`tests/remote_worktree_tasks.rs`) times out in `support/peers.rs` about one run in four (6/25 on `b222836`, before REW1/NT1/NT2; 6/25 on `e881509`). Find out whether the test or the server loses the wake-up | todo |
 | FLK2 | kiln-client, kiln-server | Flaky tests, each failed once in a loaded full run on 2026-12-11 and passed alone: `thread_search::searches_messages_as_the_real_server_does`, `recovery::a_restart_does_not_read_delegations_that_were_already_delivered` | todo |
 | USE2 | kiln-server | Codex usage totals can overcount: `usage/transcripts.rs` does not de-duplicate repeated or forked token snapshots as T3 does | todo |
+| REL1 | scripts, assets, docs | A signed, notarised macOS release (`.dmg`). The final signing run needs the owner's Developer ID certificate and notary profile. Spec: [`REL1`](specs/REL1-macos-signed-release.md) | wip |
 | TTL1 | kiln-server, kiln-providers, kiln-app | Model-generated thread titles, model picked in settings. Spec: [`TTL1`](specs/TTL1-generated-thread-titles.md) | todo |
 | OPEN1 | kiln-server, kiln-app | Open the worktree or checkout in VS Code or Zed. Spec: [`OPEN1`](specs/OPEN1-open-in-editor.md) | todo |
 | IMG1 | kiln-app | View sent image attachments by clicking them. Spec: [`IMG1`](specs/IMG1-image-viewer.md) | todo |
@@ -62,4 +63,4 @@ Updated 2026-12-10.
   - the Keyboard Shortcuts icon in the Settings nav does not render.
 - Save drafts and the new-thread machine/workspace choice across restarts.
 - Auth scope checks for `projects.mutate` scripts and logout.
-- A signed, notarised macOS release; a CI job building the Linux packages (PKG1) on an old distribution.
+- A CI job building the Linux packages (PKG1) on an old distribution.
