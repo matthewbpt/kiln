@@ -13,6 +13,9 @@ use super::thread_view::{CONTENT_MAX_WIDTH, code_block};
 use crate::model::{ApprovalDecision, ComposerAction, ItemKind, RuntimeMode};
 use crate::theme::{ActiveTokens as _, Tokens};
 
+/// The tallest the approval card gets, or half the window if that is less.
+const APPROVAL_MAX_HEIGHT: f32 = 440.;
+
 impl Workspace {
     pub(super) fn render_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let tokens = *cx.tokens();
@@ -179,7 +182,9 @@ impl Workspace {
             .when_some(self.render_question_card(window, cx), |d, c| d.child(c))
             .when_some(self.render_secret_card(window, cx), |d, c| d.child(c))
             .when_some(self.render_link_card(window, cx), |d, c| d.child(c))
-            .when_some(self.render_approval_card(&tokens, cx), |d, c| d.child(c))
+            .when_some(self.render_approval_card(&tokens, window, cx), |d, c| {
+                d.child(c)
+            })
             .when_some(queue, |d, q| d.child(q))
             .when_some(background_work, |d, b| d.child(b))
             .when_some(usage_banner, |d, b| d.child(b))
@@ -190,8 +195,9 @@ impl Workspace {
     fn render_approval_card(
         &self,
         tokens: &Tokens,
+        window: &Window,
         cx: &mut Context<Self>,
-    ) -> Option<Stateful<Div>> {
+    ) -> Option<AnyElement> {
         let item = self.state.pending_approval()?;
         let ItemKind::Approval {
             request_id,
@@ -235,14 +241,41 @@ impl Workspace {
                         cx.notify();
                     }))
             });
+        // The request can be a whole script: it scrolls, so the buttons stay on screen. A new
+        // request starts at the top.
+        let body = div()
+            .id(SharedString::from(format!(
+                "approval-body-{}",
+                request_id.as_str()
+            )))
+            .test_support()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .min_h_0()
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .id("approval-summary")
+                    .test_support()
+                    .flex_none()
+                    .text_sm()
+                    .child(summary.clone()),
+            )
+            .when(!detail.is_empty(), |d| {
+                d.child(code_block(detail, tokens).flex_none())
+            });
+        let max_height = px(APPROVAL_MAX_HEIGHT).min(window.viewport_size().height * 0.5);
         Some(
             div()
                 .id("approval-card")
+                .test_support()
                 .flex()
                 .flex_col()
                 .gap_2()
                 .w_full()
                 .max_w(px(CONTENT_MAX_WIDTH))
+                .max_h(max_height)
                 .p_3()
                 .rounded_xl()
                 .border_1()
@@ -263,16 +296,17 @@ impl Workspace {
                                 .unwrap_or_else(|| "Approval required".into()),
                         ),
                 )
-                .child(div().text_sm().child(summary.clone()))
-                .when(!detail.is_empty(), |d| d.child(code_block(detail, tokens)))
+                .child(body)
                 .child(
                     div()
                         .flex()
+                        .flex_none()
                         .flex_wrap()
                         .justify_end()
                         .gap_2()
                         .children(buttons),
-                ),
+                )
+                .into_any_element(),
         )
     }
 }
