@@ -50,14 +50,14 @@ trap 'exit 130' INT TERM
 echo "$dmg"
 mkdir "$mnt"
 hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mnt" "$dmg" </dev/null >/dev/null 2>&1 ||
-  fail "the image does not mount"
+  fail "the image does not mount (if it is already open, eject it first)"
 mounted=1
 app=$mnt/Kiln.app
 
 [ "$(diskutil info "$mnt" | sed -n 's/^ *Volume Name: *//p')" = Kiln ] || fail "the volume is not named Kiln"
 [ -d "$app" ] && [ ! -L "$app" ] || fail "no Kiln.app in the image"
 [ "$(readlink "$mnt/Applications")" = /Applications ] || fail "no Applications link to /Applications"
-[ "$(ls "$mnt" | grep -cvx -e Kiln.app -e Applications)" = 0 ] || fail "unexpected files in the image"
+[ "$(ls -A "$mnt" | grep -cvx -e Kiln.app -e Applications)" = 0 ] || fail "unexpected files in the image"
 ok "mounts read-only as Kiln: Kiln.app and Applications"
 
 codesign --verify --strict --deep "$app" || fail "the app's signature does not verify"

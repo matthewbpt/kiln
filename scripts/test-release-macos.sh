@@ -115,7 +115,9 @@ stub cargo <<'EOF'
 echo "cargo $*" >> "$STUB_STATE/calls"
 case $1 in
   pkgid) echo "path+file:///stub/crates/kiln-app#${STUB_VERSION-1.2.3}" ;;
-  build) mkdir -p "$CARGO_TARGET_DIR/release" && cp "$STUB_STATE/kiln" "$CARGO_TARGET_DIR/release/kiln" ;;
+  build)
+    [ -z "${STUB_BUILDS_ELSEWHERE-}" ] || exit 0
+    mkdir -p "$CARGO_TARGET_DIR/release" && cp "$STUB_STATE/kiln" "$CARGO_TARGET_DIR/release/kiln" ;;
   *) echo "cargo stub: unexpected $*" >&2; exit 2 ;;
 esac
 EOF
@@ -240,6 +242,28 @@ release STUB_IDENTITIES="$two" KILN_SIGN_IDENTITY="Two (BBBB" "$repo/scripts/rel
 expect_status -eq
 expect_call '^codesign .*--sign 0000000000000000000000000000000000000002 '
 
+case_ "preflight: KILN_SIGN_IDENTITY ignores case (a SHA-1 copied in lower case)"
+fresh
+release STUB_IDENTITIES="Developer ID Application: Hex (AAAAAAAAAA)" \
+  KILN_SIGN_IDENTITY="developer id application: hex" "$repo/scripts/release-macos.sh"
+expect_status -eq
+
+case_ "an executable left from an earlier build is never released"
+fresh
+mkdir -p "$repo/target/release" && cp "$tmp/kiln" "$repo/target/release/kiln"
+release STUB_BUILDS_ELSEWHERE=1 "$repo/scripts/release-macos.sh"
+expect_status -ne
+refute_call 'notarytool submit'
+[ ! -e "$dmg" ] || bad "released a stale binary"
+
+case_ "untracked files count even when git status is told to hide them"
+fresh
+git -C "$repo" config status.showUntrackedFiles no
+echo change > "$repo/uncommitted"
+release "$repo/scripts/release-macos.sh"
+expect_status -ne
+expect_out "uncommitted changes"
+
 # ---- release --------------------------------------------------------------------------------------
 
 case_ "an accepted notarisation produces a stapled, verified image"
@@ -292,6 +316,9 @@ release "$repo/scripts/release-macos.sh" --publish
 expect_status -eq
 expect_order 'stapler staple .*\.dmg' 'stapler validate' '^spctl --assess' '^gh release create'
 expect_call '^gh release create v1\.2\.3 .*Kiln-1\.2\.3-arm64\.dmg .*\.sha256 .*--draft --verify-tag'
+# gh must look at the repository the tag goes to, not whichever one it would pick.
+expect_call "^gh release view v1\.2\.3 --repo $tmp/origin.git\$"
+expect_call "^gh release create .*--repo $tmp/origin.git "
 [ "$(git -C "$tmp/origin.git" rev-parse 'v1.2.3^{commit}')" = "$(git -C "$repo" rev-parse HEAD)" ] ||
   bad "origin lacks the tag on HEAD"
 
@@ -382,6 +409,17 @@ entitlements=$real_repo/assets/macos/Kiln.entitlements
 case_ "the check rejects an image without the Applications link"
 staged; rm "$tmp/stage/Applications"; image bad.dmg
 refused "Applications"
+
+case_ "the check rejects hidden files in the image"
+staged; echo secret > "$tmp/stage/.env"; image bad.dmg
+refused "unexpected files"
+
+case_ "the check says to eject an image that is already open"
+staged; image bad.dmg
+mkdir -p "$tmp/open"
+hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$tmp/open" "$tmp/bad.dmg" >/dev/null 2>&1
+refused "eject it first"
+hdiutil detach "$tmp/open" >/dev/null 2>&1
 
 case_ "the check rejects an app without the hardened runtime"
 staged; resign --entitlements "$entitlements"; image bad.dmg

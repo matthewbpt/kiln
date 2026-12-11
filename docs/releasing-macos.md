@@ -158,7 +158,7 @@ xcrun notarytool log <submission-id> --keychain-profile kiln-notary
 
 ```sh
 caffeinate -is scripts/release-macos.sh --rehearse
-scripts/check-macos-release.sh --rehearsal target/release/packages/Kiln-*-UNNOTARISED.dmg
+scripts/check-macos-release.sh --rehearsal target/release/packages/Kiln-<version>-arm64-UNNOTARISED.dmg
 ```
 
 The same build, bundle, hardened runtime, entitlements and image, signed ad hoc and not notarised.

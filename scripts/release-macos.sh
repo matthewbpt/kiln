@@ -59,7 +59,7 @@ if [ -z "$rehearse" ]; then
     identities=$(security find-identity -v -p codesigning 2>/dev/null |
       sed -n 's/^ *[0-9]*) \([0-9A-F]\{40\}\) "\(Developer ID Application: .*\)"$/\1 \2/p' | sort -u)
     wanted=${KILN_SIGN_IDENTITY:-Developer ID Application}
-    matches=$(printf '%s\n' "$identities" | grep -F -- "$wanted" || true)
+    matches=$(printf '%s\n' "$identities" | grep -iF -- "$wanted" || true)
     listed=$(printf '%s\n' "$identities" | sed 's/^/      /')
     case $(printf '%s\n' "$matches" | grep -c . || true) in
       1) identity=${matches%% *} ;;
@@ -86,9 +86,11 @@ $listed" ;;
   fi
 fi
 
+# Untracked files too, whatever status.showUntrackedFiles says: cargo would build them in.
+changes() { git status --porcelain --untracked-files=normal; }
 if ! git rev-parse -q --verify HEAD >/dev/null 2>&1; then
   problem "not a git checkout with a commit"
-elif [ -z "$allow_dirty" ] && [ -n "$(git status --porcelain)" ]; then
+elif [ -z "$allow_dirty" ] && [ -n "$(changes)" ]; then
   problem "uncommitted changes (commit them, or pass --allow-dirty)"
 fi
 
@@ -115,8 +117,10 @@ if [ -n "$publish" ]; then
     elif [ -n "$remote_tag" ]; then
       problem "tag $tag already exists on origin (raise the version in Cargo.toml)"
     fi
-    # A draft release has no tag yet, so look for it too.
-    if have gh && gh release view "$tag" >/dev/null 2>&1; then
+    # A draft release has no tag yet, so look for it too. --repo: the repository the tag goes to,
+    # not whichever one gh would pick among several remotes.
+    origin=$(git remote get-url origin 2>/dev/null) || origin=
+    if have gh && gh release view "$tag" --repo "$origin" >/dev/null 2>&1; then
       problem "release $tag already exists on GitHub"
     fi
   fi
@@ -140,9 +144,12 @@ rm -rf "$work" "$out/$name.dmg" "$out/$name.dmg.sha256"
 mkdir -p "$work/dmg"
 commit=$(git rev-parse HEAD)
 
-"$repo/scripts/bundle-macos.sh"
+# Only what this run builds: bundle-macos.sh takes $target/release/kiln, so a Cargo setting that
+# builds elsewhere (build.target) must fail rather than ship an executable left from before.
+rm -f "$target/release/kiln"
+CARGO_TARGET_DIR=$target "$repo/scripts/bundle-macos.sh"
 if [ -z "$allow_dirty" ]; then
-  [ "$(git rev-parse HEAD)" = "$commit" ] && [ -z "$(git status --porcelain)" ] ||
+  [ "$(git rev-parse HEAD)" = "$commit" ] && [ -z "$(changes)" ] ||
     die "the checkout changed during the build (an out-of-date Cargo.lock?)"
 fi
 
@@ -208,8 +215,8 @@ if [ -n "$publish" ]; then
   git tag -a "$tag" -m "Kiln $version" "$commit"
   git push origin "refs/tags/$tag" || { git tag -d "$tag"; die "could not push $tag to origin"; }
   gh release create "$tag" "$out/$name.dmg" "$out/$name.dmg.sha256" \
-    --draft --verify-tag --title "Kiln $version" --notes "$notes" ||
+    --repo "$origin" --draft --verify-tag --title "Kiln $version" --notes "$notes" ||
     die "$tag is pushed but the release was not created. Finish by hand:
-  gh release create $tag '$out/$name.dmg' '$out/$name.dmg.sha256' --draft --verify-tag --title 'Kiln $version' --notes '$notes'"
+  gh release create $tag '$out/$name.dmg' '$out/$name.dmg.sha256' --repo '$origin' --draft --verify-tag --title 'Kiln $version' --notes '$notes'"
   echo "drafted release $tag: try its download, then publish it on GitHub"
 fi
