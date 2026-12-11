@@ -18,7 +18,12 @@ use serde_json::json;
 use crate::orchestrator::Orchestrator;
 use crate::rpc::{Registry, RpcError};
 
-pub(crate) fn register(registry: &mut Registry, orchestrator: &Orchestrator) {
+pub(crate) fn register(
+    registry: &mut Registry,
+    orchestrator: &Orchestrator,
+    sessions: Option<sessions::SessionEnv>,
+) {
+    sessions::register(registry, orchestrator, sessions);
     let o = orchestrator.clone();
     registry.register_unary(
         "import.applyThread",

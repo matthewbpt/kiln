@@ -120,6 +120,8 @@ pub struct ServerOptions {
     pub terminal_env: Option<Vec<(String, String)>>,
     /// The transcripts `server.getUsageSummary` reads. `None`: the user's own.
     pub usage_roots: Option<usage::Roots>,
+    /// Where the CLI sessions of the session import are looked for. `None`: this computer's own.
+    pub session_env: Option<import::sessions::SessionEnv>,
     /// Where usage prices come from.
     pub usage_prices: Arc<dyn usage::PriceSource>,
 }
@@ -147,6 +149,7 @@ impl ServerOptions {
             settle_script_slot_timeout: settle_scripts::SLOT_TIMEOUT,
             terminal_env: None,
             usage_roots: None,
+            session_env: None,
             usage_prices: Arc::new(usage::LiteLlm),
         }
     }
@@ -306,7 +309,11 @@ impl App {
         access::register(&mut registry, self.state.clone());
         orchestration_rpc::register(&mut registry, &self.state.orchestrator);
         secrets::register(&mut registry, &self.state.orchestrator);
-        import::register(&mut registry, &self.state.orchestrator);
+        import::register(
+            &mut registry,
+            &self.state.orchestrator,
+            self.options.session_env.clone(),
+        );
         thread_search::register(&mut registry, &self.state.orchestrator);
         usage::register(
             &mut registry,
