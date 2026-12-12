@@ -120,6 +120,8 @@ pub struct ServerOptions {
     pub terminal_env: Option<Vec<(String, String)>>,
     /// The transcripts `server.getUsageSummary` reads. `None`: the user's own.
     pub usage_roots: Option<usage::Roots>,
+    /// Where the CLI sessions of the session import are looked for. `None`: this computer's own.
+    pub session_env: Option<import::sessions::SessionEnv>,
     /// Where usage prices come from.
     pub usage_prices: Arc<dyn usage::PriceSource>,
 }
@@ -147,6 +149,7 @@ impl ServerOptions {
             settle_script_slot_timeout: settle_scripts::SLOT_TIMEOUT,
             terminal_env: None,
             usage_roots: None,
+            session_env: None,
             usage_prices: Arc::new(usage::LiteLlm),
         }
     }
@@ -221,6 +224,7 @@ impl App {
             home: options.home.clone(),
             descriptor: environment::descriptor(&environment_id, &label, &options.version),
             providers: ProviderRegistry::new(&options.providers, &options.home),
+            session_env: options.session_env.clone(),
             terminals: terminals.clone(),
         });
         let links = peer::LinksFlag::new(options.linked_environments);

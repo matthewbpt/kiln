@@ -238,6 +238,7 @@ async fn import_thread(
     report: &mut ImportReport,
 ) -> Result<ThreadOutcome, ImportError> {
     let projection = source.thread(thread_id).await?;
+    report.notes.extend(source.drain_notes());
     for attachment in attachments_of(&projection) {
         match source.attachment(&attachment).await? {
             Some(bytes) => {

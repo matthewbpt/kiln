@@ -20,6 +20,8 @@ pub enum SourceKind {
     Local,
     /// Another environment, reached over its RPCs after pairing.
     Remote,
+    /// The Claude Code and Codex CLI sessions on this computer (IMP2).
+    Sessions,
 }
 
 /// What a source offers, before anything is chosen.
@@ -72,6 +74,22 @@ pub struct CatalogThread {
     pub root_thread_id: ThreadId,
     /// A delegated task, fork or side chat: imported with its root thread, not listed on its own.
     pub is_child: bool,
+    /// What a CLI session adds to the listing (IMP2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionFacts>,
+}
+
+/// A CLI session as the wizard lists it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionFacts {
+    /// `claudeAgent` or `codex`.
+    pub provider: String,
+    pub folder: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
+    pub started_by_app: bool,
+    pub status: SessionStatus,
 }
 
 /// What to do with a thread this server already has.
@@ -132,6 +150,8 @@ pub enum NoteKind {
     NativeSessionDropped,
     /// A turn that was running or queued at the source did not finish.
     RunsInterrupted,
+    /// A long CLI session kept its first request and its latest messages (IMP2).
+    HistoryTruncated,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -192,4 +212,78 @@ impl SettingsReport {
             note: note.into(),
         });
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Claude Code and Codex CLI sessions (IMP2, spec: `docs/specs/IMP2-cli-session-import.md`).
+
+/// `import.scanSessions` (scope `orchestration:operate`): the CLI sessions on this computer.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanSessionsInput {
+    /// Lift the 30-day limit.
+    #[serde(default)]
+    pub include_older: bool,
+}
+
+/// Where a session stands against this server's threads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionStatus {
+    /// Not imported yet.
+    New,
+    /// A thread here owns it and it has not changed since (or the thread has run here).
+    Imported,
+    /// A thread here owns it, has no runs, and the transcript has grown.
+    Changed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionEntry {
+    /// `claudeAgent` or `codex`.
+    pub provider: String,
+    pub provider_instance_id: String,
+    pub session_id: String,
+    pub title: String,
+    /// Where the session ran.
+    pub folder: String,
+    /// The project folder it belongs to: an existing project, else the repository's main
+    /// checkout, else the folder itself.
+    pub project_root: String,
+    /// The linked worktree the session ran in, and its branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// RFC 3339.
+    pub last_activity: String,
+    /// Kiln, T3 Code or another SDK app started it, not the user at a terminal.
+    pub started_by_app: bool,
+    pub status: SessionStatus,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanSessionsResult {
+    pub sessions: Vec<SessionEntry>,
+    /// A source held more files than were read.
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// `import.readSession` (scope `orchestration:operate`): one scanned session as a thread.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadSessionInput {
+    pub provider_instance_id: String,
+    pub session_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadSessionResult {
+    pub projection: ThreadProjection,
+    #[serde(default)]
+    pub notes: Vec<ImportNote>,
 }

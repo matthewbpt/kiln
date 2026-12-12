@@ -10,6 +10,7 @@
 pub mod engine;
 pub mod plan;
 pub mod remote;
+pub mod sessions;
 
 use async_trait::async_trait;
 use kiln_protocol::ids::ThreadId;
@@ -36,6 +37,10 @@ pub trait ImportSource: Send + Sync {
     async fn catalog(&self) -> Result<ImportCatalog, ImportError>;
     /// The whole thread, with tool outputs.
     async fn thread(&self, id: &ThreadId) -> Result<ThreadProjection, ImportError>;
+    /// What reading the last thread left out or changed (IMP2), for the result report.
+    fn drain_notes(&self) -> Vec<kiln_protocol::import::ImportNote> {
+        Vec::new()
+    }
     /// An attachment's bytes, `None` when the source no longer has them.
     async fn attachment(&self, attachment: &ChatAttachment)
     -> Result<Option<Vec<u8>>, ImportError>;

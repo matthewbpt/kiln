@@ -90,6 +90,8 @@ pub(crate) struct Inner {
     pub home: PathBuf,
     pub descriptor: ExecutionEnvironmentDescriptor,
     pub providers: ProviderRegistry,
+    /// Where CLI sessions are looked for (the session import); `None`: this computer's own.
+    pub session_env: Option<crate::import::sessions::SessionEnv>,
     /// The server's terminals: worktrunk runs in a thread's (see [`Orchestrator::worktree_manager_for`]).
     pub terminals: crate::terminal::TerminalManager,
     pub sessions: Sessions,
@@ -123,6 +125,7 @@ pub(crate) struct OrchestratorParts {
     pub home: PathBuf,
     pub descriptor: ExecutionEnvironmentDescriptor,
     pub providers: ProviderRegistry,
+    pub session_env: Option<crate::import::sessions::SessionEnv>,
     pub terminals: crate::terminal::TerminalManager,
 }
 
@@ -160,6 +163,7 @@ impl Orchestrator {
                 worktrees_dir: parts.worktrees_dir,
                 descriptor: parts.descriptor,
                 providers: parts.providers,
+                session_env: parts.session_env,
                 terminals: parts.terminals,
                 sessions: Sessions::default(),
                 mcp_tokens: McpTokens::new(),

@@ -28,6 +28,7 @@ pub use outbox::{
     PROCESS_BOUND_EFFECT_TYPES, REPLAY_SAFE_EFFECT_TYPES, ReconcileReport, RetryOutcome,
     retry_delay,
 };
+pub use projection::NativeSessionOwner;
 pub use resume::{
     PruneReport, SHELL_REPLAY_MAX_BYTES, SHELL_REPLAY_MAX_EVENTS, ShellResume,
     THREAD_REPLAY_MAX_BYTES, THREAD_REPLAY_MAX_EVENTS, ThreadResume,

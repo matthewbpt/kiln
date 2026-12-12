@@ -9,8 +9,12 @@ use std::collections::BTreeSet;
 
 use kiln_client::import::engine::{ImportReport, ThreadOutcome};
 use kiln_client::import::plan::{ImportPlan, ProjectTarget, default_plan, listed_threads};
+use kiln_client::import::sessions::is_tickable;
 use kiln_protocol::ids::{ProjectId as WireProjectId, ThreadId as WireThreadId};
-use kiln_protocol::import::{ImportCatalog, NoteKind, SettingsReport};
+use kiln_protocol::import::{
+    CatalogProject, CatalogThread, ImportCatalog, NoteKind, SessionStatus, SettingsReport,
+    SourceKind,
+};
 use serde_json::Value;
 
 use super::prefs::Preferences;
@@ -25,6 +29,8 @@ pub enum SourceRequest {
         target: String,
         code: Option<String>,
     },
+    /// The Claude Code and Codex CLI sessions on this computer (IMP2).
+    Sessions { include_older: bool },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -118,6 +124,22 @@ impl Step {
     }
 }
 
+/// The first step's choices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    Local,
+    Remote,
+    Sessions,
+}
+
+/// A session can be ticked when it is new, or changed since it was imported without running here.
+pub fn session_tickable(thread: &CatalogThread) -> bool {
+    thread
+        .session
+        .as_ref()
+        .is_none_or(|s| is_tickable(s.status))
+}
+
 /// One line of the dry-run summary.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SummaryLine {
@@ -129,6 +151,12 @@ pub struct SummaryLine {
 pub struct ImportWizard {
     pub step: Step,
     pub remote: bool,
+    /// The source is the CLI sessions on this computer (IMP2); `remote` is then `false`.
+    pub sessions: bool,
+    /// Sessions another app started (Kiln, T3 Code, an SDK program) are listed too.
+    pub include_app_sessions: bool,
+    /// Sessions older than 30 days are read too.
+    pub include_older: bool,
     pub other_machine: bool,
     pub error: Option<String>,
     pub loaded: Option<LoadedSource>,
@@ -147,6 +175,9 @@ impl ImportWizard {
         Self {
             step: Step::Source,
             remote,
+            sessions: false,
+            include_app_sessions: false,
+            include_older: false,
             other_machine: false,
             error: None,
             loaded: None,
@@ -161,7 +192,11 @@ impl ImportWizard {
 
     /// "Continue" on the source step.
     pub fn load(&mut self, path: &str, target: &str, code: &str) -> Option<ImportRequest> {
-        let request = if self.remote {
+        let request = if self.sessions {
+            SourceRequest::Sessions {
+                include_older: self.include_older,
+            }
+        } else if self.remote {
             let target = target.trim();
             if target.is_empty() {
                 self.error = Some("Paste a pairing link, or enter a host and a code.".into());
@@ -214,6 +249,26 @@ impl ImportWizard {
                         project_plan.target = ProjectTarget::Existing(found.id.clone());
                     }
                 }
+                // A reload (older sessions switched on) keeps what was ticked and is still there.
+                let previous: BTreeSet<WireThreadId> = self
+                    .plan
+                    .iter()
+                    .flat_map(|p| p.projects.iter())
+                    .flat_map(|p| p.thread_ids.iter().cloned())
+                    .collect();
+                if loaded.catalog.kind == SourceKind::Sessions {
+                    for (project_plan, project) in
+                        plan.projects.iter_mut().zip(&loaded.catalog.projects)
+                    {
+                        project_plan.thread_ids = project
+                            .threads
+                            .iter()
+                            .filter(|t| previous.contains(&t.id))
+                            .filter(|t| self.session_listed(t) && session_tickable(t))
+                            .map(|t| t.id.clone())
+                            .collect();
+                    }
+                }
                 self.plan = Some(plan);
                 self.loaded = Some(*loaded);
                 self.error = None;
@@ -246,6 +301,118 @@ impl ImportWizard {
             .find(|p| &p.id == id)
     }
 
+    /// Switches the source on the first step.
+    pub fn choose_source(&mut self, source: Source) {
+        self.remote = source == Source::Remote;
+        self.sessions = source == Source::Sessions;
+        self.import_settings = source != Source::Sessions;
+        self.error = None;
+    }
+
+    /// Whether the session shows in "Choose": the user's own, or any when the box is ticked.
+    pub fn session_listed(&self, thread: &CatalogThread) -> bool {
+        self.include_app_sessions || thread.session.as_ref().is_none_or(|s| !s.started_by_app)
+    }
+
+    /// The sessions of `project` that show, newest first.
+    pub fn listed_sessions<'a>(&self, project: &'a CatalogProject) -> Vec<&'a CatalogThread> {
+        project
+            .threads
+            .iter()
+            .filter(|t| self.session_listed(t))
+            .collect()
+    }
+
+    fn tickable_sessions(&self, project: &WireProjectId) -> Vec<WireThreadId> {
+        self.catalog_project(project)
+            .map(|p| {
+                self.listed_sessions(p)
+                    .into_iter()
+                    .filter(|t| session_tickable(t))
+                    .map(|t| t.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Whether every session of the folder that can be ticked is.
+    pub fn is_folder_picked(&self, project: &WireProjectId) -> bool {
+        let tickable = self.tickable_sessions(project);
+        !tickable.is_empty() && tickable.iter().all(|t| self.is_thread_picked(project, t))
+    }
+
+    /// Ticks a whole folder, or clears it when it is all ticked.
+    pub fn toggle_folder(&mut self, project: &WireProjectId) {
+        let wanted = if self.is_folder_picked(project) {
+            Vec::new()
+        } else {
+            self.tickable_sessions(project)
+        };
+        if let Some(plan) = self.project_plan_mut(project) {
+            plan.thread_ids = wanted;
+        }
+    }
+
+    fn all_projects(&self) -> Vec<WireProjectId> {
+        self.loaded
+            .iter()
+            .flat_map(|l| l.catalog.projects.iter().map(|p| p.id.clone()))
+            .collect()
+    }
+
+    pub fn is_everything_picked(&self) -> bool {
+        let projects = self.all_projects();
+        projects
+            .iter()
+            .any(|p| !self.tickable_sessions(p).is_empty())
+            && projects
+                .iter()
+                .all(|p| self.tickable_sessions(p).is_empty() || self.is_folder_picked(p))
+    }
+
+    /// "Select all", or "Clear" when everything that can be ticked already is.
+    pub fn toggle_select_all(&mut self) {
+        let clear = self.is_everything_picked();
+        for project in self.all_projects() {
+            let wanted = if clear {
+                Vec::new()
+            } else {
+                self.tickable_sessions(&project)
+            };
+            if let Some(plan) = self.project_plan_mut(&project) {
+                plan.thread_ids = wanted;
+            }
+        }
+    }
+
+    /// Sessions another app started show (or hide, and are unticked).
+    pub fn set_include_app_sessions(&mut self, include: bool) {
+        self.include_app_sessions = include;
+        for project in self.all_projects() {
+            let keep: Vec<WireThreadId> = self
+                .catalog_project(&project)
+                .map(|p| {
+                    self.listed_sessions(p)
+                        .into_iter()
+                        .map(|t| t.id.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(plan) = self.project_plan_mut(&project) {
+                plan.thread_ids.retain(|t| keep.contains(t));
+            }
+        }
+    }
+
+    /// Reads sessions older than 30 days too, or not: the list is read again.
+    pub fn set_include_older(&mut self, include: bool) -> Option<ImportRequest> {
+        self.include_older = include;
+        self.step = Step::Loading;
+        Some(ImportRequest::Load(SourceRequest::Sessions {
+            include_older: include,
+        }))
+    }
+
     pub fn is_included(&self, project: &WireProjectId) -> bool {
         !self.excluded.contains(project)
     }
@@ -262,6 +429,15 @@ impl ImportWizard {
     }
 
     pub fn toggle_thread(&mut self, project: &WireProjectId, thread: &WireThreadId) {
+        // An imported session is not ticked again.
+        if self.sessions
+            && self
+                .catalog_project(project)
+                .and_then(|p| p.threads.iter().find(|t| &t.id == thread))
+                .is_some_and(|t| !session_tickable(t))
+        {
+            return;
+        }
         if let Some(plan) = self.project_plan_mut(project) {
             if let Some(index) = plan.thread_ids.iter().position(|t| t == thread) {
                 plan.thread_ids.remove(index);
@@ -345,6 +521,10 @@ impl ImportWizard {
     /// Why "Continue" is not possible yet, if it is not.
     pub fn blocked(&self) -> Option<String> {
         match self.step {
+            Step::Choose if self.sessions => self
+                .chosen_projects()
+                .is_empty()
+                .then(|| "Pick at least one session.".into()),
             Step::Choose => (self.chosen_projects().is_empty() && !self.import_settings)
                 .then(|| "Pick at least one thread, or settings.".into()),
             Step::Map => {
@@ -411,6 +591,41 @@ impl ImportWizard {
                 continue;
             };
             let ids = kiln_client::import::plan::with_children(project, &plan.thread_ids);
+            if self.sessions {
+                let updates = project
+                    .threads
+                    .iter()
+                    .filter(|t| ids.contains(&t.id))
+                    .filter(|t| {
+                        t.session
+                            .as_ref()
+                            .is_some_and(|s| s.status == SessionStatus::Changed)
+                    })
+                    .count();
+                let target = match &plan.target {
+                    ProjectTarget::Existing(local) => format!(
+                        "into \"{}\"",
+                        loaded
+                            .local_projects
+                            .iter()
+                            .find(|p| &p.id == local)
+                            .map_or(local.as_str(), |p| p.title.as_str())
+                    ),
+                    ProjectTarget::Create { workspace_root } => {
+                        format!("new project at {workspace_root}")
+                    }
+                    ProjectTarget::Unmapped | ProjectTarget::Skip => "skipped".into(),
+                };
+                let mut detail = format!("{} session(s), {target}", ids.len());
+                if updates > 0 {
+                    detail.push_str(&format!("; {updates} already imported, updated"));
+                }
+                lines.push(SummaryLine {
+                    title: project.title.clone(),
+                    detail,
+                });
+                continue;
+            }
             let existing = ids
                 .iter()
                 .filter(|t| loaded.existing_threads.contains(*t))
@@ -436,6 +651,12 @@ impl ImportWizard {
             lines.push(SummaryLine {
                 title: project.title.clone(),
                 detail,
+            });
+        }
+        if self.sessions && !self.chosen_projects().is_empty() {
+            lines.push(SummaryLine {
+                title: "Before you continue a session here".into(),
+                detail: "Close a session in the terminal before continuing it here.".into(),
             });
         }
         if !loaded.catalog.same_machine && !self.chosen_projects().is_empty() {
@@ -523,6 +744,7 @@ impl ImportWizard {
             (NoteKind::CheckpointsDropped, "Checkpoints left behind"),
             (NoteKind::NativeSessionDropped, "Fresh provider sessions"),
             (NoteKind::RunsInterrupted, "Unfinished turns closed"),
+            (NoteKind::HistoryTruncated, "Long conversations cut down"),
         ] {
             let count = report.notes.iter().filter(|n| n.kind == kind).count();
             if count > 0 {
@@ -688,6 +910,157 @@ mod tests {
         assert!(settings);
         assert_eq!(plan.projects[0].target, ProjectTarget::Skip);
         assert_eq!(wizard.step, Step::Running);
+    }
+
+    fn sessions_loaded() -> LoadedSource {
+        let session = |id: &str, title: &str, by_app: bool, status: &str| {
+            json!({"id": format!("import:claudeAgent:{id}"), "title": title, "archived": false,
+                   "updatedAt": "2026-12-01T09:00:00.000Z",
+                   "rootThreadId": format!("import:claudeAgent:{id}"), "isChild": false,
+                   "session": {"provider": "claudeAgent", "folder": "/work/app",
+                               "startedByApp": by_app, "status": status}})
+        };
+        let catalog: ImportCatalog = serde_json::from_value(json!({
+            "kind": "sessions", "label": "Claude Code and Codex sessions",
+            "sourceId": "cli-sessions", "sameMachine": true,
+            "projects": [
+                {"id": "app", "title": "app", "workspaceRoot": "/work/app", "threads": [
+                    session("a", "Mine", false, "new"),
+                    session("b", "Made by an app", true, "new"),
+                    session("c", "Already here", false, "imported"),
+                ]},
+                {"id": "notes", "title": "notes", "workspaceRoot": "/notes", "threads": [
+                    session("d", "Grown", false, "changed"),
+                ]},
+            ],
+        }))
+        .unwrap();
+        LoadedSource {
+            catalog,
+            local_projects: vec![LocalProject {
+                id: WireProjectId::new("mine"),
+                title: "My app".into(),
+                workspace_root: "/work/app".into(),
+            }],
+            existing_threads: [WireThreadId::new("import:claudeAgent:c")].into(),
+            server_settings: SettingsReport::default(),
+            client_settings: None,
+            default_model: None,
+            existing_folders: ["/notes".to_owned()].into(),
+        }
+    }
+
+    #[test]
+    fn the_sessions_source_lists_the_users_own_sessions_and_ticks_nothing_to_start_with() {
+        let mut wizard = ImportWizard::new(false);
+        wizard.choose_source(Source::Sessions);
+        assert!(
+            !wizard.import_settings,
+            "settings do not come from sessions"
+        );
+        // There is nothing to type.
+        let request = wizard.load("", "", "").unwrap();
+        assert_eq!(
+            request,
+            ImportRequest::Load(SourceRequest::Sessions {
+                include_older: false
+            })
+        );
+        wizard.apply(ImportEvent::Loaded(Ok(Box::new(sessions_loaded()))));
+        assert_eq!(wizard.step, Step::Choose);
+        let (app, notes) = (WireProjectId::new("app"), WireProjectId::new("notes"));
+        let id = |s: &str| WireThreadId::new(format!("import:claudeAgent:{s}"));
+        assert!(wizard.chosen_projects().is_empty());
+        assert_eq!(
+            wizard.blocked().as_deref(),
+            Some("Pick at least one session.")
+        );
+        // Sessions an app started are hidden until asked for.
+        let listed = |w: &ImportWizard| -> Vec<String> {
+            let project = w.loaded.as_ref().unwrap().catalog.projects[0].clone();
+            w.listed_sessions(&project)
+                .iter()
+                .map(|t| t.title.clone())
+                .collect()
+        };
+        assert_eq!(listed(&wizard), ["Mine", "Already here"]);
+        wizard.set_include_app_sessions(true);
+        assert_eq!(listed(&wizard), ["Mine", "Made by an app", "Already here"]);
+
+        // An imported session cannot be ticked; a folder ticks what can be.
+        wizard.toggle_thread(&app, &id("c"));
+        assert!(!wizard.is_thread_picked(&app, &id("c")));
+        wizard.toggle_folder(&app);
+        assert!(wizard.is_thread_picked(&app, &id("a")));
+        assert!(wizard.is_thread_picked(&app, &id("b")));
+        assert!(!wizard.is_thread_picked(&app, &id("c")));
+        assert!(wizard.is_folder_picked(&app));
+        // Hiding app sessions unticks the ones that disappear.
+        wizard.set_include_app_sessions(false);
+        assert!(!wizard.is_thread_picked(&app, &id("b")));
+        assert!(wizard.is_thread_picked(&app, &id("a")));
+        // Select all takes the changed one too; again clears.
+        wizard.toggle_select_all();
+        assert!(wizard.is_thread_picked(&notes, &id("d")));
+        assert!(wizard.is_everything_picked());
+        wizard.toggle_select_all();
+        assert!(wizard.chosen_projects().is_empty());
+        wizard.toggle_select_all();
+
+        // The folder that is a project here is matched without asking.
+        assert_eq!(
+            wizard.target(&app),
+            Some(&ProjectTarget::Existing(WireProjectId::new("mine")))
+        );
+        assert_eq!(
+            wizard.target(&notes),
+            Some(&ProjectTarget::Create {
+                workspace_root: "/notes".into()
+            })
+        );
+        wizard.advance();
+        wizard.advance();
+        assert_eq!(wizard.step, Step::Review);
+        let summary = wizard.summary(&Preferences::default());
+        let app_line = summary.iter().find(|l| l.title == "app").unwrap();
+        assert_eq!(app_line.detail, "1 session(s), into \"My app\"");
+        let notes_line = summary.iter().find(|l| l.title == "notes").unwrap();
+        assert!(
+            notes_line.detail.contains("1 already imported, updated"),
+            "{notes_line:?}"
+        );
+        assert!(
+            summary
+                .iter()
+                .any(|l| l.detail == "Close a session in the terminal before continuing it here.")
+        );
+        assert!(!summary.iter().any(|l| l.title.starts_with("Settings")));
+        let Some(ImportRequest::Run { plan, settings }) = wizard.advance() else {
+            panic!("the last step starts the import");
+        };
+        assert!(!settings);
+        // A changed session updates its thread.
+        assert!(plan.update_existing);
+    }
+
+    #[test]
+    fn reading_older_sessions_keeps_what_was_ticked() {
+        let mut wizard = ImportWizard::new(false);
+        wizard.choose_source(Source::Sessions);
+        wizard.load("", "", "");
+        wizard.apply(ImportEvent::Loaded(Ok(Box::new(sessions_loaded()))));
+        let app = WireProjectId::new("app");
+        wizard.toggle_folder(&app);
+        let request = wizard.set_include_older(true);
+        assert_eq!(
+            request,
+            Some(ImportRequest::Load(SourceRequest::Sessions {
+                include_older: true
+            }))
+        );
+        assert_eq!(wizard.step, Step::Loading);
+        wizard.apply(ImportEvent::Loaded(Ok(Box::new(sessions_loaded()))));
+        assert!(wizard.is_thread_picked(&app, &WireThreadId::new("import:claudeAgent:a")));
     }
 
     #[test]

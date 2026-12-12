@@ -184,13 +184,16 @@ impl Orchestrator {
                 input.target_project_id
             )));
         }
-        let existing = self.projection(&thread_id).await?.is_some();
+        let held = self.projection(&thread_id).await?;
+        let existing = held.is_some();
+        // A thread the user deleted stays deleted: an import never brings it back (IMP2).
+        let deleted = held.as_ref().is_some_and(|p| p.thread.deleted_at.is_some());
         let skipped = |notes| ApplyThreadResult {
             thread_id: thread_id.clone(),
             outcome: ApplyOutcome::Skipped,
             notes,
         };
-        if existing && input.on_existing == kiln_protocol::import::OnExisting::Skip {
+        if existing && (deleted || input.on_existing == kiln_protocol::import::OnExisting::Skip) {
             return Ok(skipped(Vec::new()));
         }
         let update = existing;

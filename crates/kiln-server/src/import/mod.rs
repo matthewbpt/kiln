@@ -7,6 +7,7 @@
 mod apply;
 pub mod local;
 mod prepare;
+pub mod sessions;
 pub mod settings;
 pub(crate) mod transcript;
 
@@ -18,6 +19,7 @@ use crate::orchestrator::Orchestrator;
 use crate::rpc::{Registry, RpcError};
 
 pub(crate) fn register(registry: &mut Registry, orchestrator: &Orchestrator) {
+    sessions::register(registry, orchestrator);
     let o = orchestrator.clone();
     registry.register_unary(
         "import.applyThread",

@@ -219,3 +219,49 @@ The wizard is reachable from three places:
   source.
 - A very large thread is one commit. The reducer refreshes the visible timeline on each turn-item
   event, so that cost is O(n²) in the number of turn items. This was fine at the sizes we tried.
+
+## 8. CLI sessions (IMP2)
+
+A third source for the wizard: the Claude Code and Codex sessions on this computer. The spec is
+[`docs/specs/IMP2-cli-session-import.md`](../specs/IMP2-cli-session-import.md); T3's own version is
+`agentSessions.scan` / `import` (by project, not by session), which Kiln does not serve.
+
+Code: `kiln-server/src/import/sessions/` (`parse`, `scan`, `place`, `build`, and the two RPCs in
+`mod.rs`), `kiln-client/src/import/sessions.rs` (the source), and the wizard as above.
+
+**RPCs** (scope `orchestration:operate`; the client never sends a path):
+
+| RPC | Input → result |
+|---|---|
+| `import.scanSessions` | `{includeOlder}` → `{sessions[], truncated}`. Each: provider, instance id, session id, title, folder, project root, worktree path and branch, last activity, `startedByApp`, `status` (`new`, `imported`, `changed`). |
+| `import.readSession` | `{providerInstanceId, sessionId}` → `{projection, notes[]}`. Refuses a session whose thread has run here. |
+
+**Listing.** Roots are each enabled Claude and Codex instance's config folder (its own
+`CLAUDE_CONFIG_DIR` / `CODEX_HOME`, then the server's, then `~/.claude` / `~/.codex`); a shared folder
+is read once and the default instance owns it. The last 30 days by file time, unless
+`includeOlder`. At most 5000 files per root, newest first. Files are parsed once and kept until
+their size or time changes. Never listed: a session another thread's provider thread holds, the
+home folder, temp folders, `~/Downloads`, `~/Documents/Codex`, `~/.t3`, `~/.kiln` and Kiln's home,
+missing folders, subagent transcripts, and what T3's parser rejects. `startedByApp` is Claude
+entrypoint `sdk-*` or `t3-code`, or Codex originator `T3 Code`; the wizard hides them unless asked.
+
+**Projects.** The deepest existing project containing the folder; else the main checkout of its
+git repository; else the folder. A linked worktree maps by its main checkout and becomes the
+thread's `worktreePath` and branch.
+
+**The thread** (`build.rs`): id `import:<instance>:<session>`, receipt source `cli-sessions`;
+run-less messages and turn items (slot = the message's place in the whole conversation, so an
+update gives the same message the same id); the first user message and the latest 199, with a
+`system_notice` and a `history_truncated` note when messages were left out; one idle provider
+thread with a strong native ref; settled at the file's time. An update (`status: changed`)
+keeps the thread's title, settled and archived state. A deleted thread is never brought back.
+
+**Continuing it.** The thread's first run resumes the native id (`NativeThread::Resume`), pinned
+in `tests/import_sessions.rs`. `transcript::preamble` also carries messages that belong to no
+run, so a fresh session is told the whole conversation. Before the first run of an imported
+thread, `effects.rs` checks the transcript still exists; when it does not, the session starts
+fresh with the preamble and the run gets a notice. The wizard tells the user to close the session
+in the terminal first, as both programs would write to one session.
+
+**First run.** The offer also fires when a transcript from the last 30 days exists (file time
+only); the `import-offered` marker is written either way.
