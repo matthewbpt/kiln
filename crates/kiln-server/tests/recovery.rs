@@ -11,7 +11,8 @@ use kiln_protocol::ids::{RunId, ThreadId};
 use kiln_protocol::orchestration::{CheckpointStatus, EventBody};
 use kiln_protocol::peer::McpClientAccess;
 use kiln_store::{
-    EffectClaim, EffectStatus, MAX_ATTEMPTS, ManualClock, NewEffect, NewEvent, Store,
+    EffectClaim, EffectStatus, MAX_ATTEMPTS, ManualClock, NewEffect, NewEvent,
+    REPLAY_SAFE_EFFECT_TYPES, Store,
 };
 use serde_json::{Value, json};
 use support::fake_provider::*;
@@ -256,10 +257,12 @@ fn commit_as_crashed_process(store: &Store, thread: &str, input: ProviderInput) 
 /// Lose every attempt, leaving the last one leased by the dead process.
 fn leave_final_attempt_running(store: &Store, clock: &ManualClock, kind: &str) -> String {
     let claim = || {
-        let effect = store
-            .claim_next_effect("vanished", chrono::Duration::seconds(1))
+        let EffectClaim::Claimed(effect) = store
+            .claim_effect("vanished", chrono::Duration::seconds(1))
             .unwrap()
-            .unwrap();
+        else {
+            panic!("expected to claim {kind}");
+        };
         assert_eq!(effect.effect_type, kind);
         effect.effect_id
     };
@@ -268,6 +271,42 @@ fn leave_final_attempt_running(store: &Store, clock: &ManualClock, kind: &str) -
         clock.advance(chrono::Duration::seconds(2));
     }
     claim()
+}
+
+fn enqueue_crashed_capture(store: &Store, projection: &Value) -> RunId {
+    let run_id = RunId::new(projection["runs"][0]["id"].as_str().unwrap());
+    commit_as_crashed_process(
+        store,
+        "capture",
+        ProviderInput::TurnCompleted {
+            run_id: run_id.clone(),
+            outcome: TurnOutcome::Completed,
+        },
+    );
+    store
+        .enqueue_effect(&NewEffect {
+            effect_id: format!("effect:checkpoint.capture:{run_id}"),
+            thread_id: ThreadId::new("capture"),
+            effect_type: "checkpoint.capture".into(),
+            payload: json!({"type": "checkpoint.capture", "runId": run_id,
+                            "scopeId": projection["checkpointScopes"][0]["id"]}),
+        })
+        .unwrap();
+    run_id
+}
+
+fn error_checkpoint_count(store: &Store, run_id: &RunId) -> usize {
+    store
+        .read_events_after(0, Some(&ThreadId::new("capture")), None)
+        .unwrap()
+        .iter()
+        .filter(|logged| {
+            matches!(&logged.event, NewEvent::Thread(event)
+                if matches!(&event.body, EventBody::CheckpointCaptured(checkpoint)
+                    if checkpoint.run_id.as_ref() == Some(run_id)
+                        && checkpoint.status == CheckpointStatus::Error))
+        })
+        .count()
 }
 
 #[tokio::test]
@@ -316,24 +355,7 @@ async fn restart_settles_lost_final_attempts_for_turn_start_and_checkpoint_captu
     assert!(matches!(claimed, EffectClaim::Exhausted(effect) if effect.effect_id == start));
 
     // The restart must also retire a final attempt still marked running.
-    let run_id = RunId::new(running["runs"][0]["id"].as_str().unwrap());
-    commit_as_crashed_process(
-        &store,
-        "capture",
-        ProviderInput::TurnCompleted {
-            run_id: run_id.clone(),
-            outcome: TurnOutcome::Completed,
-        },
-    );
-    store
-        .enqueue_effect(&NewEffect {
-            effect_id: format!("effect:checkpoint.capture:{run_id}"),
-            thread_id: ThreadId::new("capture"),
-            effect_type: "checkpoint.capture".into(),
-            payload: json!({"type": "checkpoint.capture", "runId": run_id,
-                            "scopeId": running["checkpointScopes"][0]["id"]}),
-        })
-        .unwrap();
+    let run_id = enqueue_crashed_capture(&store, &running);
     let capture = leave_final_attempt_running(&store, &clock, "checkpoint.capture");
     drop(store);
     drop(orchestrator);
@@ -352,21 +374,75 @@ async fn restart_settles_lost_final_attempts_for_turn_start_and_checkpoint_captu
     })
     .await;
     // The next run can take its own baseline at the same ordinal. Check what recovery landed.
-    let events = harness
-        .server
-        .orchestrator()
-        .store()
-        .read_events_after(0, Some(&ThreadId::new("capture")), None)
-        .unwrap();
-    let error_checkpoints = events.iter().filter(|logged| {
-        matches!(&logged.event, NewEvent::Thread(event)
-            if matches!(&event.body, EventBody::CheckpointCaptured(checkpoint)
-                if checkpoint.run_id.as_ref() == Some(&run_id) && checkpoint.status == CheckpointStatus::Error))
-    });
-    assert_eq!(error_checkpoints.count(), 1);
+    assert_eq!(
+        error_checkpoint_count(harness.server.orchestrator().store(), &run_id),
+        1
+    );
     for effect in [start, capture] {
         wait_effect(&harness, &effect, EffectStatus::Failed).await;
     }
+}
+
+#[tokio::test]
+async fn restart_after_a_lost_acknowledgement_lands_only_one_error_checkpoint() {
+    let fake = FakeProvider::new();
+    let harness = Harness::start_fake(&fake).await;
+    let repo = init_repo();
+    let mut rpc = harness.rpc().await;
+    project(&mut rpc, repo.path()).await;
+    rpc.ok(
+        "orchestration.dispatchCommand",
+        create_thread("capture", "c-1"),
+    )
+    .await;
+    fake.script(|ctx| hold_at(ctx, "pending", "reply"));
+    rpc.ok(
+        "orchestration.dispatchCommand",
+        send("capture", "c-2", "first"),
+    )
+    .await;
+    let running = wait_for(&mut rpc, "capture", |p| p["runs"][0]["status"] == "running").await;
+    drop(rpc);
+    let home = harness.stop().await;
+
+    let path = home.path().join("state.sqlite");
+    let clock = Arc::new(ManualClock::new(chrono::Utc::now()));
+    let store = Store::open_with_clock(&path, clock.clone()).unwrap();
+    let run_id = enqueue_crashed_capture(&store, &running);
+    leave_final_attempt_running(&store, &clock, "checkpoint.capture");
+    drop(store);
+
+    // Let the handler commit its events and fail only the separate acknowledgement write.
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER lose_exhaustion_ack BEFORE UPDATE OF completed_at ON effect_outbox
+             WHEN OLD.status = 'failed' AND NEW.completed_at IS NOT NULL
+             BEGIN SELECT RAISE(FAIL, 'lost acknowledgement'); END;",
+        )
+        .unwrap();
+    let harness = Harness::start_fake_in(home, &FakeProvider::new()).await;
+    assert_eq!(
+        error_checkpoint_count(harness.server.orchestrator().store(), &run_id),
+        1
+    );
+    let home = harness.stop().await;
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("DROP TRIGGER lose_exhaustion_ack")
+        .unwrap();
+
+    let harness = Harness::start_fake_in(home, &FakeProvider::new()).await;
+    let home = harness.stop().await;
+    let store = store_of(home.path());
+    assert_eq!(error_checkpoint_count(&store, &run_id), 1);
+    assert!(
+        store
+            .reconcile_outbox(REPLAY_SAFE_EFFECT_TYPES)
+            .unwrap()
+            .exhausted
+            .is_empty()
+    );
 }
 
 #[tokio::test]

@@ -118,7 +118,7 @@ pub struct EffectRecord {
 pub enum RetryOutcome {
     /// Back to `pending`, claimable again at `available_at`.
     Retrying { available_at: Timestamp },
-    /// Out of attempts: now `failed`.
+    /// Out of attempts: now `failed`, with exhaustion ready to claim.
     Failed,
 }
 
@@ -254,17 +254,6 @@ impl Store {
         self.write(|conn| enqueue(conn, effect, None, &now))
     }
 
-    /// Claims the oldest effect to run. Use `claim_effect` to also handle exhausted effects.
-    pub fn claim_next_effect(&self, worker: &str, lease: Duration) -> Result<Option<EffectRecord>> {
-        loop {
-            match self.claim_effect(worker, lease)? {
-                EffectClaim::Claimed(record) => return Ok(Some(record)),
-                EffectClaim::Idle { .. } => return Ok(None),
-                EffectClaim::Exhausted(_) => {}
-            }
-        }
-    }
-
     /// Claims a lost final attempt for delivery, claims the oldest effect to run, or says how
     /// long until work may become claimable without a wake. Claims are held for `lease`.
     ///
@@ -396,7 +385,8 @@ impl Store {
             let Some(attempts) = attempts else { return Ok(None) };
             let outcome = if attempts as u32 >= MAX_ATTEMPTS {
                 tx.execute(
-                    "UPDATE effect_outbox SET status = 'failed', completed_at = ?1, updated_at = ?1, last_error = ?2, lease_owner = NULL, lease_expires_at = NULL WHERE effect_id = ?3",
+                    "UPDATE effect_outbox SET status = 'failed', updated_at = ?1, last_error = ?2,
+                       lease_owner = NULL, lease_expires_at = ?1 WHERE effect_id = ?3",
                     params![now_text, error, effect_id],
                 )?;
                 RetryOutcome::Failed
@@ -441,7 +431,10 @@ impl Store {
                 .prepare_cached(&format!(
                     "UPDATE effect_outbox SET status = 'failed', updated_at = ?1,
                       lease_owner = NULL, lease_expires_at = ?1,
-                      last_error = CASE WHEN status = 'failed' THEN last_error ELSE 'worker lost on restart' END
+                      last_error = CASE status
+                        WHEN 'running' THEN 'worker lost on restart'
+                        WHEN 'pending' THEN 'attempt limit reached before restart'
+                        ELSE last_error END
                      WHERE (status IN ('pending', 'running') AND attempt_count >= ?2)
                         OR (status = 'failed' AND completed_at IS NULL)
                      RETURNING {COLUMNS}"

@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use chrono::Duration;
 use kiln_server::effects::{EffectHandler, EffectWorker};
-use kiln_store::{Clock, EffectRecord, EffectStatus, MAX_ATTEMPTS, ManualClock, NewEffect, Store};
+use kiln_store::{
+    Clock, EffectClaim, EffectRecord, EffectStatus, MAX_ATTEMPTS, ManualClock, NewEffect, Store,
+};
 use serde_json::json;
 use tokio::sync::{Notify, watch};
 
@@ -33,11 +35,12 @@ impl EffectHandler for Recorder {
         }
     }
 
-    async fn exhausted(&self, effect: &EffectRecord, _error: &str) {
+    async fn exhausted(&self, effect: &EffectRecord, _error: &str) -> Result<(), String> {
         self.exhausted
             .lock()
             .unwrap()
             .push(effect.effect_id.clone());
+        Ok(())
     }
 }
 
@@ -124,10 +127,12 @@ async fn a_vanished_workers_final_attempt_is_reported_once() {
     let (store, clock, recorder, worker, _dir) = setup();
     enqueue(&store, "a1", "thread-a");
     for _ in 0..MAX_ATTEMPTS {
-        store
-            .claim_next_effect("vanished", Duration::seconds(1))
-            .unwrap()
-            .unwrap();
+        assert!(matches!(
+            store
+                .claim_effect("vanished", Duration::seconds(1))
+                .unwrap(),
+            EffectClaim::Claimed(_)
+        ));
         clock.advance(Duration::seconds(2));
     }
 
@@ -254,10 +259,12 @@ async fn an_expired_lease_is_recovered_without_a_wake() {
     // A worker of a process that vanished holds it (a lease off the safety net's 5s beat).
     // Claimed before this test first yields, so the running worker cannot take it first.
     enqueue(&r.store, "a1", "thread-a");
-    r.store
-        .claim_next_effect("vanished", Duration::seconds(122))
-        .unwrap()
-        .unwrap();
+    assert!(matches!(
+        r.store
+            .claim_effect("vanished", Duration::seconds(122))
+            .unwrap(),
+        EffectClaim::Claimed(_)
+    ));
     tokio::time::sleep(std::time::Duration::from_secs(121)).await;
     assert!(r.ran().is_empty());
     let took = r.until_ran(1).await;

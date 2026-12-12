@@ -173,6 +173,10 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
         format!("{FOUNDATION}\n{}", entity_table_ddl()),
         crate::search::migration(),
         SCHEDULED_TASKS.to_owned(),
+        // Earlier builds settled expired final leases without delivering exhaustion.
+        "UPDATE effect_outbox SET completed_at = NULL, lease_expires_at = updated_at
+         WHERE status = 'failed' AND last_error = 'lease expired' AND attempt_count >= 5"
+            .to_owned(),
     ];
     let applied = conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))? as usize;
     if applied > migrations.len() {

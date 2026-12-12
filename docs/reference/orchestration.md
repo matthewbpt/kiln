@@ -1410,11 +1410,11 @@ What runs today, and where it differs from upstream.
   (`EffectHandler` trait; tested with a manual clock). `provider-turn.start` returns once the
   provider has the prompt, so the thread's lane stays free for an interrupt; the turn's events
   arrive on the session's pump. A turn whose session cannot be opened is retried with the store's
-  backoff and, once exhausted, ends the run `failed`. A lease lost on the final attempt leaves a
-  failed row on the thread's lane until the worker delivers and acknowledges exhaustion.
-  `checkpoint.capture` always lands a
-  checkpoint (`error` status if git fails). The baseline for run *n* is ref ordinal *n-1*, taken
-  before the turn (10 s budget); turn counts in `getTurnDiff` are those ordinals.
+  backoff and, once exhausted, ends the run `failed`. A final failure or lost lease leaves a
+  failed row on the thread's lane until the worker acknowledges its idempotent settlement.
+  `checkpoint.capture` always lands a checkpoint (`error` status if git fails). The baseline for
+  run *n* is ref ordinal *n-1*, taken before the turn (10 s budget). Turn counts in `getTurnDiff`
+  are those ordinals.
 - **Sessions** (`sessions.rs`): one live provider session per thread, reopened when the working
   directory or instance changes, resumed (`NativeThread::Resume`) from the stored native thread
   after a restart. The T3 MCP token is minted per session and passed as `McpServerConfig`.

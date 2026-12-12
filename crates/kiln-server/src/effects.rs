@@ -20,11 +20,11 @@ use kiln_providers::provider::{
     McpServerConfig, NativeThread, OpenSessionInput, RuntimePolicy, RuntimeRequestResponse,
     SteerInput, TurnInput, TurnMessage,
 };
-use kiln_store::{EffectClaim, EffectRecord, REPLAY_SAFE_EFFECT_TYPES, RetryOutcome, Store};
+use kiln_store::{EffectClaim, EffectRecord, REPLAY_SAFE_EFFECT_TYPES, Store};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, watch};
 
-use crate::orchestrator::{EventMapper, Orchestrator, failure};
+use crate::orchestrator::{DispatchError, EventMapper, Orchestrator, failure};
 use crate::sessions::LiveSession;
 
 /// How long a claimed effect stays ours before another worker may take it.
@@ -42,8 +42,11 @@ const ERROR_RETRY: Duration = Duration::from_millis(250);
 pub trait EffectHandler: Send + Sync {
     /// Runs one effect. `Err` retries it with backoff, up to the store's attempt limit.
     async fn run(&self, effect: &EffectRecord) -> Result<(), String>;
-    /// Called once an effect has failed for the last time.
-    async fn exhausted(&self, _effect: &EffectRecord, _error: &str) {}
+    /// Settles an effect that ran out of attempts. An error or lost acknowledgement can cause
+    /// redelivery, so the settlement must be idempotent.
+    async fn exhausted(&self, _effect: &EffectRecord, _error: &str) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 pub struct EffectWorker {
@@ -117,13 +120,18 @@ impl EffectWorker {
             }
             Err(error) => {
                 tracing::warn!(effect = %record.effect_id, attempt = record.attempt_count, %error, "effect failed");
-                let (failed, message) = (record.clone(), error.clone());
-                let retry = tokio::task::spawn_blocking(move || {
-                    store.fail_effect_attempt(&failed, &message)
-                })
-                .await;
-                if matches!(retry, Ok(Ok(Some(RetryOutcome::Failed)))) {
-                    self.handler.exhausted(&record, &error).await;
+                let id = record.effect_id.clone();
+                let result =
+                    tokio::task::spawn_blocking(move || store.fail_effect_attempt(&record, &error))
+                        .await;
+                match result {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => {
+                        tracing::error!(effect = %id, %error, "recording effect failure failed")
+                    }
+                    Err(error) => {
+                        tracing::error!(effect = %id, %error, "recording effect failure panicked")
+                    }
                 }
             }
         }
@@ -158,15 +166,23 @@ impl EffectWorker {
 
 async fn deliver_exhaustion(store: &Store, handler: &dyn EffectHandler, record: EffectRecord) {
     let error = record.last_error.as_deref().unwrap_or("effect exhausted");
-    handler.exhausted(&record, error).await;
+    if let Err(error) = handler.exhausted(&record, error).await {
+        tracing::error!(effect = %record.effect_id, %error, "settling exhausted effect failed");
+        return;
+    }
+    let id = record.effect_id.clone();
     let store = store.clone();
     let result =
         tokio::task::spawn_blocking(move || store.complete_effect_exhaustion(&record.effect_id))
             .await;
     match result {
         Ok(Ok(())) => {}
-        Ok(Err(error)) => tracing::error!(%error, "acknowledging effect exhaustion failed"),
-        Err(error) => tracing::error!(%error, "acknowledging effect exhaustion panicked"),
+        Ok(Err(error)) => {
+            tracing::error!(effect = %id, %error, "acknowledging effect exhaustion failed")
+        }
+        Err(error) => {
+            tracing::error!(effect = %id, %error, "acknowledging effect exhaustion panicked")
+        }
     }
 }
 
@@ -197,7 +213,7 @@ pub(crate) fn spawn_workers(
 pub(crate) async fn recover(orchestrator: &Orchestrator) -> tokio::task::JoinHandle<()> {
     // Exhaustion can land a checkpoint and start a queued run. Only interrupt runs that were
     // active in the old process.
-    let orphaned = orchestrator.blocking(|store| store.shell_snapshot()).await;
+    let mut orphaned = orchestrator.blocking(|store| store.shell_snapshot()).await;
     match orchestrator
         .blocking(|store| store.reconcile_outbox(REPLAY_SAFE_EFFECT_TYPES))
         .await
@@ -213,6 +229,15 @@ pub(crate) async fn recover(orchestrator: &Orchestrator) -> tokio::task::JoinHan
                 orchestrator: orchestrator.clone(),
             };
             for record in report.exhausted {
+                // The exhaustion handler owns this run's failure, even if delivery needs a retry.
+                if let Ok(snapshot) = &mut orphaned
+                    && let Ok(Effect::ProviderTurnStart { run_id }) =
+                        serde_json::from_value(record.payload.clone())
+                {
+                    snapshot
+                        .threads
+                        .retain(|thread| thread.active_run_id.as_ref() != Some(&run_id));
+                }
                 deliver_exhaustion(orchestrator.store(), &handler, record).await;
             }
         }
@@ -351,22 +376,22 @@ impl EffectHandler for OrchestratorEffects {
         }
     }
 
-    async fn exhausted(&self, record: &EffectRecord, error: &str) {
+    async fn exhausted(&self, record: &EffectRecord, error: &str) -> Result<(), String> {
         match serde_json::from_value::<Effect>(record.payload.clone()) {
             // The run never reached its provider: end it, or the thread's queue stalls.
             Ok(Effect::ProviderTurnStart { run_id }) => {
-                self.fail_run(&record.thread_id, run_id, error).await
+                match self.fail_run(&record.thread_id, run_id, error).await {
+                    Err(DispatchError::Internal(error)) => Err(error),
+                    // A replay can find that the run was already settled or removed.
+                    Ok(()) | Err(DispatchError::Rejected(_)) => Ok(()),
+                }
             }
             // The domain starts the next queued run once a checkpoint lands, so land a failed one.
             Ok(Effect::CheckpointCapture { run_id, scope_id }) => {
-                if let Err(landing) = self
-                    .capture(&record.thread_id, &run_id, &scope_id, true)
+                self.capture(&record.thread_id, &run_id, &scope_id, true)
                     .await
-                {
-                    tracing::error!(thread = %record.thread_id, %landing, "could not land an error checkpoint");
-                }
             }
-            _ => {}
+            _ => Ok(()),
         }
     }
 }
@@ -399,14 +424,17 @@ impl RollbackFailure {
 const ROLLBACK_FAILED_MESSAGE: &str = "The provider could not roll back this conversation. Try again; if it keeps failing, check the provider and server logs.";
 
 impl OrchestratorEffects {
-    async fn fail_run(&self, thread_id: &ThreadId, run_id: RunId, message: &str) {
+    async fn fail_run(
+        &self,
+        thread_id: &ThreadId,
+        run_id: RunId,
+        message: &str,
+    ) -> Result<(), DispatchError> {
         let input = ProviderInput::TurnCompleted {
             run_id,
             outcome: TurnOutcome::Failed(failure(message)),
         };
-        if let Err(error) = self.orchestrator.ingest(thread_id, input).await {
-            tracing::warn!(%thread_id, %error, "could not fail the run");
-        }
+        self.orchestrator.ingest(thread_id, input).await
     }
 
     /// Whether `run` is the first of an imported CLI session whose transcript is gone.
@@ -577,10 +605,13 @@ impl OrchestratorEffects {
         } else {
             live.start_turn(input).await
         };
-        if let Err(error) = started {
-            // The run is already `running`; retrying the effect would not help it.
-            self.fail_run(thread_id, run_id.clone(), &error.to_string())
-                .await;
+        // The run is already `running`. End it if sending the prompt failed.
+        if let Err(error) = started
+            && let Err(error) = self
+                .fail_run(thread_id, run_id.clone(), &error.to_string())
+                .await
+        {
+            tracing::warn!(%thread_id, %error, "could not fail the run");
         }
         Ok(())
     }
@@ -1045,11 +1076,9 @@ impl OrchestratorEffects {
         give_up: bool,
     ) -> Result<(), String> {
         let orchestrator = &self.orchestrator;
-        let projection = orchestrator
-            .projection(thread_id)
-            .await
-            .map_err(text)?
-            .ok_or("The thread no longer exists.")?;
+        let Some(projection) = orchestrator.projection(thread_id).await.map_err(text)? else {
+            return Ok(());
+        };
         let Some(run) = projection.runs.iter().find(|r| &r.id == run_id) else {
             return Ok(());
         };
