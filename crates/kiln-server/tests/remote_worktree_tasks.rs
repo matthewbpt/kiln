@@ -148,13 +148,12 @@ async fn a_worktree_task_on_a_linked_kiln_runs_in_a_new_worktree_from_origin_and
     // would acknowledge the result and cancel its queued wake.
     let queued = a
         .until(&parent, |p| {
-            p["subagents"][0]["result"] == "worktree result"
+            p["subagents"][0]["result"] == "worktree result" && p["runs"][1]["status"] == "queued"
         })
         .await;
     let task_row = &queued["subagents"][0];
     assert_eq!(task_row["id"], task["taskId"]);
     assert_eq!(task_row["remoteChild"]["threadId"], remote);
-    assert_eq!(queued["runs"][1]["status"], "queued");
     a.fake.script(|ctx| reply(ctx, "noted"));
     a.fake.release("parent");
     let projection = a
