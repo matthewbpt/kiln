@@ -658,6 +658,10 @@ fn checkpoint_captured(
     checkpoint: &Checkpoint,
 ) -> Result<(), Rejection> {
     let run = find_run(ctx, run_id)?;
+    // Both an original capture and a redelivered exhaustion can reach the thread lock.
+    if run.checkpoint_id.is_some() {
+        return Ok(());
+    }
     let now = ctx.now;
     let meta = provider_meta(ctx, &run);
     let mut item = run_item(

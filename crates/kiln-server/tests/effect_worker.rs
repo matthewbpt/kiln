@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use chrono::Duration;
 use kiln_server::effects::{EffectHandler, EffectWorker};
-use kiln_store::{Clock, EffectRecord, EffectStatus, MAX_ATTEMPTS, ManualClock, NewEffect, Store};
+use kiln_store::{
+    Clock, EffectClaim, EffectRecord, EffectStatus, MAX_ATTEMPTS, ManualClock, NewEffect, Store,
+};
 use serde_json::json;
 use tokio::sync::{Notify, watch};
 
@@ -18,6 +20,7 @@ struct Recorder {
     /// Effect id → how many more times it fails.
     failures: Mutex<HashMap<String, u32>>,
     exhausted: Mutex<Vec<String>>,
+    fail_exhaustion_once: AtomicBool,
 }
 
 #[async_trait]
@@ -34,11 +37,15 @@ impl EffectHandler for Recorder {
         }
     }
 
-    async fn exhausted(&self, effect: &EffectRecord, _error: &str) {
+    async fn exhausted(&self, effect: &EffectRecord, _error: &str) -> Result<(), String> {
         self.exhausted
             .lock()
             .unwrap()
             .push(effect.effect_id.clone());
+        if self.fail_exhaustion_once.swap(false, Ordering::Relaxed) {
+            return Err("settlement temporarily unavailable".into());
+        }
+        Ok(())
     }
 }
 
@@ -120,6 +127,59 @@ async fn an_effect_that_never_succeeds_is_given_up_on_after_the_attempt_limit() 
     assert_eq!(*recorder.exhausted.lock().unwrap(), ["a1"]);
 }
 
+#[tokio::test]
+async fn a_vanished_workers_final_attempt_is_reported_once() {
+    let (store, clock, recorder, worker, _dir) = setup();
+    enqueue(&store, "a1", "thread-a");
+    for _ in 0..MAX_ATTEMPTS {
+        assert!(matches!(
+            store
+                .claim_effect("vanished", Duration::seconds(1))
+                .unwrap(),
+            EffectClaim::Claimed(_)
+        ));
+        clock.advance(Duration::seconds(2));
+    }
+
+    let other = EffectWorker::new(store.clone(), recorder.clone(), "other");
+    tokio::join!(drain(&worker), drain(&other));
+    assert!(recorder.ran.lock().unwrap().is_empty());
+    assert_eq!(*recorder.exhausted.lock().unwrap(), ["a1"]);
+    let failed = store.effect("a1").unwrap().unwrap();
+    assert_eq!(failed.status, EffectStatus::Failed);
+    assert_eq!(failed.last_error.as_deref(), Some("lease expired"));
+}
+
+#[tokio::test]
+async fn a_failed_exhaustion_is_redelivered_before_the_next_effect_on_the_thread() {
+    let (store, clock, recorder, worker, _dir) = setup();
+    recorder
+        .failures
+        .lock()
+        .unwrap()
+        .insert("a1".into(), MAX_ATTEMPTS);
+    recorder.fail_exhaustion_once.store(true, Ordering::Relaxed);
+    enqueue(&store, "a1", "thread-a");
+    enqueue(&store, "a2", "thread-a");
+    for _ in 0..MAX_ATTEMPTS {
+        drain(&worker).await;
+        clock.advance(Duration::seconds(2));
+    }
+
+    assert_eq!(*recorder.exhausted.lock().unwrap(), ["a1"]);
+    assert_eq!(
+        store.effect("a2").unwrap().unwrap().status,
+        EffectStatus::Pending
+    );
+    clock.advance(Duration::minutes(3));
+    drain(&worker).await;
+    assert_eq!(*recorder.exhausted.lock().unwrap(), ["a1", "a1"]);
+    assert_eq!(
+        store.effect("a2").unwrap().unwrap().status,
+        EffectStatus::Succeeded
+    );
+}
+
 /// Wall time that follows tokio's (paused) clock, so a worker's timers and the store's view of
 /// `available_at` and leases move together.
 struct TokioClock {
@@ -149,8 +209,9 @@ impl EffectHandler for SlowHandler {
         self.error.map_or(Ok(()), |error| Err(error.into()))
     }
 
-    async fn exhausted(&self, _effect: &EffectRecord, _error: &str) {
+    async fn exhausted(&self, _effect: &EffectRecord, _error: &str) -> Result<(), String> {
         self.exhausted.store(true, Ordering::Relaxed);
+        Ok(())
     }
 }
 
@@ -323,10 +384,12 @@ async fn an_expired_lease_is_recovered_without_a_wake() {
     // A worker of a process that vanished holds it (a lease off the safety net's 5s beat).
     // Claimed before this test first yields, so the running worker cannot take it first.
     enqueue(&r.store, "a1", "thread-a");
-    r.store
-        .claim_next_effect("vanished", Duration::seconds(122))
-        .unwrap()
-        .unwrap();
+    assert!(matches!(
+        r.store
+            .claim_effect("vanished", Duration::seconds(122))
+            .unwrap(),
+        EffectClaim::Claimed(_)
+    ));
     tokio::time::sleep(std::time::Duration::from_secs(121)).await;
     assert!(r.ran().is_empty());
     let took = r.until_ran(1).await;

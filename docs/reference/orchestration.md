@@ -1414,9 +1414,11 @@ What runs today, and where it differs from upstream.
   so every effect type uses the same duration. `provider-turn.start` returns once the
   provider has the prompt, so the thread's lane stays free for an interrupt; the turn's events
   arrive on the session's pump. A turn whose session cannot be opened is retried with the store's
-  backoff and, once exhausted, ends the run `failed`. `checkpoint.capture` always lands a
-  checkpoint (`error` status if git fails). The baseline for run *n* is ref ordinal *n-1*, taken
-  before the turn (10 s budget); turn counts in `getTurnDiff` are those ordinals.
+  backoff and, once exhausted, ends the run `failed`. A final failure or lost lease leaves a
+  failed row on the thread's lane until the worker acknowledges its idempotent settlement.
+  `checkpoint.capture` always lands a checkpoint (`error` status if git fails). The baseline for
+  run *n* is ref ordinal *n-1*, taken before the turn (10 s budget). Turn counts in `getTurnDiff`
+  are those ordinals.
 - **Sessions** (`sessions.rs`): one live provider session per thread, reopened when the working
   directory or instance changes, resumed (`NativeThread::Resume`) from the stored native thread
   after a restart. The T3 MCP token is minted per session and passed as `McpServerConfig`.
@@ -1424,11 +1426,11 @@ What runs today, and where it differs from upstream.
   `turn-item:provider:<driver>:native-item:<id>`; assistant items also write the
   `ConversationMessage`; a runtime request opens once both its record and its approval item have
   arrived; the provider's own `user_message` items are dropped.
-- **Recovery** (`effects::recover`): reconcile the outbox (replay-safe rows that were `running` go
-  back to `pending`; process-bound rows are cancelled whether `running` or still `pending`, as
-  upstream does: interrupt, steer, respond, turn start/restart, apply-model/title), then end every
-  run that was active as `interrupted` (which lands its checkpoint, cancels the requests it was
-  waiting on and starts any queued run), then replay delegation settlement
+- **Recovery** (`effects::recover`): reconcile the outbox. Lost final attempts and unacknowledged
+  exhaustion are delivered before workers start. Replay-safe running effects with attempts left go
+  back to `pending`. Other process-bound rows are cancelled whether running or pending, as upstream
+  does for interrupt, steer, respond, turn start/restart and apply-model/title. Then interrupt any
+  provider run left over from the old process and replay delegation settlement
   (`settle_delegations_after_restart`: `child_settled` / `wake_settled` for every thread with a
   delegation lineage; both are idempotent, so a result recorded before the crash is not recorded
   twice). Effects that act on a provider turn (`interrupt`, `steer`, `respond`) resolve the turn

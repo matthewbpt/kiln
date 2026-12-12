@@ -5,7 +5,8 @@ mod common;
 
 use chrono::Duration;
 use kiln_store::{
-    AggregateKind, CommandReceipt, Commit, EffectStatus, NewEffect, NewEvent, Store, StoreError,
+    AggregateKind, CommandReceipt, Commit, EffectClaim, EffectStatus, NewEffect, NewEvent, Store,
+    StoreError,
 };
 use serde_json::json;
 
@@ -51,12 +52,10 @@ fn a_failure_mid_commit_leaves_no_partial_rows() {
     assert!(t.store.thread_projection(&thread).unwrap().is_none());
     assert!(t.store.shell_snapshot().unwrap().threads.is_empty());
     assert!(t.store.effect("effect:1").unwrap().is_none());
-    assert_eq!(
-        t.store
-            .claim_next_effect("w", Duration::minutes(1))
-            .unwrap(),
-        None
-    );
+    assert!(matches!(
+        t.store.claim_effect("w", Duration::minutes(1)).unwrap(),
+        EffectClaim::Idle { .. }
+    ));
 
     // The receipt was rolled back too: the same command id commits normally (not a replay), and
     // the sequence counter was not advanced by the failed attempt.
