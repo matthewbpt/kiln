@@ -144,22 +144,24 @@ async fn a_worktree_task_on_a_linked_kiln_runs_in_a_new_worktree_from_origin_and
     assert!(branch.starts_with("kiln/"), "{branch}");
     // The project's own checkout is untouched.
     assert_eq!(git(&clone, &["rev-parse", "--abbrev-ref", "HEAD"]), "main");
-    // The task lists as remote and running or done, then wakes the parent exactly once.
-    let listed = agent
-        .tool("task_status", json!({"taskId": task["taskId"]}))
-        .await
-        .unwrap();
-    assert_eq!(listed["remoteChild"]["threadId"], remote);
-    a.until(&parent, |p| {
-        p["subagents"][0]["result"] == "worktree result"
-    })
-    .await;
+    // Observe the completed task while the parent is held. Calling task_status here
+    // would acknowledge the result and cancel its queued wake.
+    let queued = a
+        .until(&parent, |p| {
+            p["subagents"][0]["result"] == "worktree result" && p["runs"][1]["status"] == "queued"
+        })
+        .await;
+    let task_row = &queued["subagents"][0];
+    assert_eq!(task_row["id"], task["taskId"]);
+    assert_eq!(task_row["remoteChild"]["threadId"], remote);
     a.fake.script(|ctx| reply(ctx, "noted"));
     a.fake.release("parent");
-    a.until(&parent, |p| p["runs"][1]["status"] == "completed")
+    let projection = a
+        .until(&parent, |p| {
+            p["runs"][1]["status"] == "completed"
+                && p["subagents"][0]["completionDelivery"]["state"] == "delivered"
+        })
         .await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let projection = a.projection(&parent).await;
     assert_eq!(projection["runs"].as_array().unwrap().len(), 2, "one wake");
     let wake = a.fake.turns().last().unwrap().text.clone();
     assert!(wake.contains("worktree result"), "{wake}");
@@ -169,6 +171,7 @@ async fn a_worktree_task_on_a_linked_kiln_runs_in_a_new_worktree_from_origin_and
         .unwrap();
     assert_eq!(status["status"], "completed");
     assert_eq!(status["summary"], "worktree result");
+    assert_eq!(status["remoteChild"]["threadId"], remote);
     // A finished task's worktree stays there, as a local task's does.
     assert!(Path::new(&worktree).is_dir());
 }
