@@ -1407,7 +1407,11 @@ What runs today, and where it differs from upstream.
   re-read each touched thread's `ThreadShell`. Resume uses `Store::shell_resume` / `thread_resume`.
   No `accept*` opt-in is honoured; snapshots are always full.
 - **Effects** (`effects.rs`): `EffectWorker` is a generic loop over the store's outbox
-  (`EffectHandler` trait; tested with a manual clock). `provider-turn.start` returns once the
+  (`EffectHandler` trait; tested with an injectable clock). While an effect handler runs, the
+  worker renews its 120-second lease every 40 seconds. Renewal and settlement require the recorded
+  owner and attempt number. Passing the deadline makes the claim eligible for release, and the
+  owner can still renew or settle until the claim is released. The lease measures worker liveness,
+  so every effect type uses the same duration. `provider-turn.start` returns once the
   provider has the prompt, so the thread's lane stays free for an interrupt; the turn's events
   arrive on the session's pump. A turn whose session cannot be opened is retried with the store's
   backoff and, once exhausted, ends the run `failed`. `checkpoint.capture` always lands a

@@ -8,8 +8,9 @@
 //!   turn must not overtake a pending rollback).
 //! * **Retry.** Each claim counts as an attempt. After a failed attempt `n` the effect is
 //!   retried after `min(30s, 100ms * 2^(n-1))`; after [`MAX_ATTEMPTS`] it is `failed`.
-//! * **Leases.** A claim holds a lease; one that expires is released by the next claim, and
-//!   [`Store::reconcile_outbox`] releases or cancels everything left running by a dead process.
+//! * **Leases.** A worker can renew or settle its current claim until a claim sweep releases
+//!   its expired lease. [`Store::reconcile_outbox`] releases or cancels work left running by a
+//!   dead process.
 //!
 //! Deferred: upstream's separate lane for `thread-title.generate`, and pruning of settled rows.
 
@@ -111,6 +112,7 @@ pub struct EffectRecord {
     pub attempt_count: u32,
     pub available_at: Timestamp,
     pub last_error: Option<String>,
+    pub lease_owner: Option<String>,
 }
 
 /// What a failed attempt led to.
@@ -131,7 +133,7 @@ pub struct ReconcileReport {
 /// What [`Store::claim_effect`] found.
 #[derive(Clone, Debug, PartialEq)]
 pub enum EffectClaim {
-    Claimed(EffectRecord),
+    Claimed(Box<EffectRecord>),
     /// Nothing is claimable now. `next_due_in` is how long until the earliest waiting effect's
     /// `available_at` or running effect's lease passes; `None` when nothing will come due by
     /// itself, so only a wake (a new effect, a lane freed by a settle or cancel) brings work.
@@ -174,7 +176,7 @@ fn next_due_in(conn: &Connection, now: DateTime<Utc>, now_text: &str) -> Result<
     .transpose()
 }
 
-const COLUMNS: &str = "effect_id, command_id, thread_id, effect_type, payload_json, status, attempt_count, available_at, last_error";
+const COLUMNS: &str = "effect_id, command_id, thread_id, effect_type, payload_json, status, attempt_count, available_at, last_error, lease_owner";
 
 fn record(row: &Row<'_>) -> Result<EffectRecord> {
     let available_at: String = row.get(7)?;
@@ -190,6 +192,7 @@ fn record(row: &Row<'_>) -> Result<EffectRecord> {
             .parse()
             .map_err(|e| StoreError::Corrupt(format!("available_at: {e}")))?,
         last_error: row.get(8)?,
+        lease_owner: row.get(9)?,
     })
 }
 
@@ -248,7 +251,7 @@ impl Store {
     /// Claims the oldest claimable effect for `worker`, holding it for `lease`.
     pub fn claim_next_effect(&self, worker: &str, lease: Duration) -> Result<Option<EffectRecord>> {
         Ok(match self.claim_effect(worker, lease)? {
-            EffectClaim::Claimed(record) => Some(record),
+            EffectClaim::Claimed(record) => Some(*record),
             EffectClaim::Idle { .. } => None,
         })
     }
@@ -315,20 +318,42 @@ impl Store {
                 ))?
                 .query_row(params![id], |row| Ok(record(row)))??;
             tx.commit()?;
-            Ok(EffectClaim::Claimed(claimed))
+            Ok(EffectClaim::Claimed(Box::new(claimed)))
         })
     }
 
-    /// Marks a claimed effect done. `false` if this claim is no longer current: the effect was
-    /// cancelled, or its lease expired and another worker claimed it (each claim is a new
-    /// attempt, so a stale holder cannot settle the newer claim).
+    /// Extends the current claim's lease to at least `lease` from now. An expired claim can
+    /// still renew until a claim sweep releases it. Returns false if the claim has been retired
+    /// or replaced. The attempt number also fences successive claims by the same owner.
+    pub fn renew_effect_lease(&self, claimed: &EffectRecord, lease: Duration) -> Result<bool> {
+        self.write(|conn| {
+            let now = self.now();
+            let changed = conn
+                .prepare_cached(
+                    "UPDATE effect_outbox SET lease_expires_at = MAX(lease_expires_at, ?1), updated_at = ?2
+                     WHERE effect_id = ?3 AND status = 'running' AND attempt_count = ?4
+                       AND lease_owner = ?5",
+                )?
+                .execute(params![
+                    stamp(now + lease),
+                    stamp(now),
+                    claimed.effect_id,
+                    claimed.attempt_count,
+                    claimed.lease_owner
+                ])?;
+            Ok(changed > 0)
+        })
+    }
+
+    /// Marks an effect done for the owner of its current attempt.
+    /// Returns false if the claim has been retired or replaced.
     pub fn succeed_effect(&self, claimed: &EffectRecord) -> Result<bool> {
-        let now = self.now_text();
         self.write(|conn| {
             Ok(conn.execute(
                 "UPDATE effect_outbox SET status = 'succeeded', completed_at = ?1, updated_at = ?1, lease_owner = NULL, lease_expires_at = NULL, last_error = NULL
-                 WHERE effect_id = ?2 AND status = 'running' AND attempt_count = ?3",
-                params![now, claimed.effect_id, claimed.attempt_count],
+                 WHERE effect_id = ?2 AND status = 'running' AND attempt_count = ?3
+                   AND lease_owner = ?4",
+                params![self.now_text(), claimed.effect_id, claimed.attempt_count, claimed.lease_owner],
             )? > 0)
         })
     }
@@ -341,14 +366,16 @@ impl Store {
         error: &str,
     ) -> Result<Option<RetryOutcome>> {
         let effect_id = claimed.effect_id.as_str();
-        let now = self.now();
-        let now_text = stamp(now);
         self.write(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let now = self.now();
+            let now_text = stamp(now);
             let attempts: Option<i64> = tx
                 .query_row(
-                    "SELECT attempt_count FROM effect_outbox WHERE effect_id = ?1 AND status = 'running' AND attempt_count = ?2",
-                    params![effect_id, claimed.attempt_count],
+                    "SELECT attempt_count FROM effect_outbox
+                     WHERE effect_id = ?1 AND status = 'running' AND attempt_count = ?2
+                       AND lease_owner = ?3",
+                    params![effect_id, claimed.attempt_count, claimed.lease_owner],
                     |row| row.get(0),
                 )
                 .optional()?;

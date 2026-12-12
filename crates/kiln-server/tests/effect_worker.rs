@@ -2,6 +2,7 @@
 //! blocks the lane, and giving up after the attempt limit.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -129,6 +130,95 @@ struct TokioClock {
 impl Clock for TokioClock {
     fn now(&self) -> chrono::DateTime<chrono::Utc> {
         self.wall + Duration::from_std(self.start.elapsed()).unwrap()
+    }
+}
+
+#[derive(Default)]
+struct SlowHandler {
+    started: Notify,
+    finish: Notify,
+    error: Option<&'static str>,
+    exhausted: AtomicBool,
+}
+
+#[async_trait]
+impl EffectHandler for SlowHandler {
+    async fn run(&self, _effect: &EffectRecord) -> Result<(), String> {
+        self.started.notify_one();
+        self.finish.notified().await;
+        self.error.map_or(Ok(()), |error| Err(error.into()))
+    }
+
+    async fn exhausted(&self, _effect: &EffectRecord, _error: &str) {
+        self.exhausted.store(true, Ordering::Relaxed);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_handler_running_past_its_initial_lease_is_not_run_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(TokioClock {
+        start: tokio::time::Instant::now(),
+        wall: "2026-11-29T12:00:00.000Z".parse().unwrap(),
+    });
+    let store = Store::open_with_clock(dir.path().join("t3.sqlite"), clock).unwrap();
+    let handler = Arc::new(SlowHandler::default());
+    let first = EffectWorker::new(store.clone(), handler.clone(), "first");
+    let second = EffectWorker::new(store.clone(), Arc::new(Recorder::default()), "second");
+    enqueue(&store, "a1", "thread-a");
+
+    let running = tokio::spawn(async move { first.step().await });
+    handler.started.notified().await;
+    tokio::time::sleep(std::time::Duration::from_secs(250)).await;
+    assert!(!second.step().await, "the running effect was claimed again");
+
+    handler.finish.notify_one();
+    assert!(running.await.unwrap());
+    let effect = store.effect("a1").unwrap().unwrap();
+    assert_eq!(
+        (effect.status, effect.attempt_count),
+        (EffectStatus::Succeeded, 1)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_workers_late_result_cannot_settle_the_newer_claim() {
+    for error in [None, Some("late failure")] {
+        let (store, clock, _, _, _dir) = setup();
+        let stale_handler = Arc::new(SlowHandler {
+            error,
+            ..SlowHandler::default()
+        });
+        let current_handler = Arc::new(SlowHandler::default());
+        let first = EffectWorker::new(store.clone(), stale_handler.clone(), "first");
+        let second = EffectWorker::new(store.clone(), current_handler.clone(), "second");
+        enqueue(&store, "a1", "thread-a");
+
+        let stale = tokio::spawn(async move { first.step().await });
+        stale_handler.started.notified().await;
+        // Expire the claim in the store before the first worker's timer can fire.
+        clock.advance(Duration::seconds(121));
+        let current = tokio::spawn(async move { second.step().await });
+        current_handler.started.notified().await;
+
+        // Give the stale worker a heartbeat after the takeover, then let its handler finish.
+        tokio::time::sleep(std::time::Duration::from_secs(45)).await;
+        stale_handler.finish.notify_one();
+        assert!(stale.await.unwrap());
+        let effect = store.effect("a1").unwrap().unwrap();
+        assert_eq!(
+            (effect.status, effect.attempt_count),
+            (EffectStatus::Running, 2)
+        );
+        assert!(!stale_handler.exhausted.load(Ordering::Relaxed));
+
+        current_handler.finish.notify_one();
+        assert!(current.await.unwrap());
+        let effect = store.effect("a1").unwrap().unwrap();
+        assert_eq!(
+            (effect.status, effect.attempt_count),
+            (EffectStatus::Succeeded, 2)
+        );
     }
 }
 
