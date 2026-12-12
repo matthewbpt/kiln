@@ -1085,25 +1085,31 @@ impl OrchestratorEffects {
         if run.checkpoint_id.is_some() {
             return Ok(()); // a retry of an effect that already landed
         }
-        let Some(scope) = projection
+        let scope = projection
             .checkpoint_scopes
             .iter()
-            .find(|s| &s.id == scope_id)
-        else {
-            return Err("The checkpoint scope is missing.".into());
-        };
+            .find(|s| &s.id == scope_id);
         let ordinal = run.ordinal;
         let reference = kiln_git::checkpoint::checkpoint_ref(scope_id.as_str(), ordinal as u32);
         let baseline = kiln_git::checkpoint::checkpoint_ref(
             scope_id.as_str(),
             ordinal.saturating_sub(1) as u32,
         );
-        let cwd = PathBuf::from(&scope.cwd);
-        let captured = if give_up {
-            Ok(Err(kiln_git::GitError::Invalid(
-                "capture gave up after repeated failures".into(),
-            )))
+        let (node_id, status, files) = if give_up {
+            // Landing an error needs no workspace. The effect can outlive its scope, in which
+            // case the run's root node still identifies where to land the checkpoint.
+            let Some(node_id) = scope
+                .map(|scope| &scope.node_id)
+                .or(run.root_node_id.as_ref())
+            else {
+                return Ok(());
+            };
+            (node_id, CheckpointStatus::Error, Vec::new())
         } else {
+            let Some(scope) = scope else {
+                return Err("The checkpoint scope is missing.".into());
+            };
+            let cwd = PathBuf::from(&scope.cwd);
             let work = async {
                 kiln_git::checkpoint::capture_checkpoint(&cwd, &reference).await?;
                 // The baseline may be missing (no repository at the time); then there is no diff.
@@ -1128,22 +1134,22 @@ impl OrchestratorEffects {
                     .unwrap_or_default();
                 Ok::<_, kiln_git::GitError>(files)
             };
-            tokio::time::timeout(Duration::from_secs(60), work).await
-        };
-        let (status, files) = match captured {
-            Ok(Ok(files)) => (CheckpointStatus::Ready, files),
-            // A folder that is not a repository has no snapshot to take, by design.
-            Ok(Err(_)) if kiln_git::repo::repository_root(&cwd).await.is_none() => {
-                (CheckpointStatus::Missing, Vec::new())
-            }
-            Ok(Err(error)) => {
-                tracing::warn!(%error, "checkpoint capture failed; landing an error checkpoint");
-                (CheckpointStatus::Error, Vec::new())
-            }
-            Err(_) => {
-                tracing::warn!("checkpoint capture timed out; landing an error checkpoint");
-                (CheckpointStatus::Error, Vec::new())
-            }
+            let (status, files) = match tokio::time::timeout(Duration::from_secs(60), work).await {
+                Ok(Ok(files)) => (CheckpointStatus::Ready, files),
+                // A folder that is not a repository has no snapshot to take, by design.
+                Ok(Err(_)) if kiln_git::repo::repository_root(&cwd).await.is_none() => {
+                    (CheckpointStatus::Missing, Vec::new())
+                }
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "checkpoint capture failed; landing an error checkpoint");
+                    (CheckpointStatus::Error, Vec::new())
+                }
+                Err(_) => {
+                    tracing::warn!("checkpoint capture timed out; landing an error checkpoint");
+                    (CheckpointStatus::Error, Vec::new())
+                }
+            };
+            (&scope.node_id, status, files)
         };
         // The checkpoint before it: the previous run's, or the baseline taken before this run.
         let parent = projection
@@ -1160,7 +1166,7 @@ impl OrchestratorEffects {
             thread_id: thread_id.clone(),
             scope_id: scope_id.clone(),
             run_id: Some(run_id.clone()),
-            node_id: scope.node_id.clone(),
+            node_id: node_id.clone(),
             parent_checkpoint_id: parent,
             ordinal_within_scope: ordinal,
             app_run_ordinal: Some(ordinal),

@@ -2,6 +2,7 @@
 //! blocks the lane, and giving up after the attempt limit.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -19,6 +20,7 @@ struct Recorder {
     /// Effect id → how many more times it fails.
     failures: Mutex<HashMap<String, u32>>,
     exhausted: Mutex<Vec<String>>,
+    fail_exhaustion_once: AtomicBool,
 }
 
 #[async_trait]
@@ -40,6 +42,9 @@ impl EffectHandler for Recorder {
             .lock()
             .unwrap()
             .push(effect.effect_id.clone());
+        if self.fail_exhaustion_once.swap(false, Ordering::Relaxed) {
+            return Err("settlement temporarily unavailable".into());
+        }
         Ok(())
     }
 }
@@ -143,6 +148,36 @@ async fn a_vanished_workers_final_attempt_is_reported_once() {
     let failed = store.effect("a1").unwrap().unwrap();
     assert_eq!(failed.status, EffectStatus::Failed);
     assert_eq!(failed.last_error.as_deref(), Some("lease expired"));
+}
+
+#[tokio::test]
+async fn a_failed_exhaustion_is_redelivered_before_the_next_effect_on_the_thread() {
+    let (store, clock, recorder, worker, _dir) = setup();
+    recorder
+        .failures
+        .lock()
+        .unwrap()
+        .insert("a1".into(), MAX_ATTEMPTS);
+    recorder.fail_exhaustion_once.store(true, Ordering::Relaxed);
+    enqueue(&store, "a1", "thread-a");
+    enqueue(&store, "a2", "thread-a");
+    for _ in 0..MAX_ATTEMPTS {
+        drain(&worker).await;
+        clock.advance(Duration::seconds(2));
+    }
+
+    assert_eq!(*recorder.exhausted.lock().unwrap(), ["a1"]);
+    assert_eq!(
+        store.effect("a2").unwrap().unwrap().status,
+        EffectStatus::Pending
+    );
+    clock.advance(Duration::minutes(3));
+    drain(&worker).await;
+    assert_eq!(*recorder.exhausted.lock().unwrap(), ["a1", "a1"]);
+    assert_eq!(
+        store.effect("a2").unwrap().unwrap().status,
+        EffectStatus::Succeeded
+    );
 }
 
 /// Wall time that follows tokio's (paused) clock, so a worker's timers and the store's view of

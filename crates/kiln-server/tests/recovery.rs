@@ -359,6 +359,14 @@ async fn restart_settles_lost_final_attempts_for_turn_start_and_checkpoint_captu
     let capture = leave_final_attempt_running(&store, &clock, "checkpoint.capture");
     drop(store);
     drop(orchestrator);
+    // The failed effect can outlive its checkpoint scope. Its run still needs to be settled.
+    rusqlite::Connection::open(home.path().join("state.sqlite"))
+        .unwrap()
+        .execute(
+            "DELETE FROM projection_checkpoint_scopes WHERE thread_id = 'capture'",
+            [],
+        )
+        .unwrap();
 
     let harness = Harness::start_fake_in(home, &FakeProvider::new()).await;
     let mut rpc = harness.rpc().await;
@@ -369,15 +377,14 @@ async fn restart_settles_lost_final_attempts_for_turn_start_and_checkpoint_captu
         )
         .await;
     assert_eq!(started["runs"][0]["status"], "failed");
-    wait_for(&mut rpc, "capture", |p| {
-        p["runs"][1]["status"] == "completed"
-    })
-    .await;
-    // The next run can take its own baseline at the same ordinal. Check what recovery landed.
     assert_eq!(
         error_checkpoint_count(harness.server.orchestrator().store(), &run_id),
         1
     );
+    wait_for(&mut rpc, "capture", |p| {
+        p["runs"][1]["status"] == "completed"
+    })
+    .await;
     for effect in [start, capture] {
         wait_effect(&harness, &effect, EffectStatus::Failed).await;
     }
