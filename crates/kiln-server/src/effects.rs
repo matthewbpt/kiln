@@ -27,8 +27,10 @@ use tokio::sync::{Notify, watch};
 use crate::orchestrator::{EventMapper, Orchestrator, failure};
 use crate::sessions::LiveSession;
 
-/// How long a claimed effect stays ours before another worker may take it.
+/// How long another worker must wait after a claim or renewal to take the effect.
 const LEASE_SECONDS: i64 = 120;
+/// Renew early enough to leave time for another heartbeat if a write fails.
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs((LEASE_SECONDS / 3) as u64);
 /// The longest an idle worker waits without a wake. Work that comes due by itself (a retry's
 /// backoff, a lease running out) is waited for exactly; this is only a safety net for work that
 /// arrives without a wake (a write that bypasses the orchestrator, the wall clock jumping), and
@@ -76,7 +78,7 @@ impl EffectWorker {
         })
         .await;
         let record = match claimed {
-            Ok(Ok(EffectClaim::Claimed(record))) => record,
+            Ok(Ok(EffectClaim::Claimed(record))) => *record,
             Ok(Ok(EffectClaim::Idle { next_due_in })) => {
                 // Always after now; should it not be (a clock gone backwards), the cap stands
                 // rather than a zero wait that would spin.
@@ -95,14 +97,27 @@ impl EffectWorker {
                 return Some(ERROR_RETRY);
             }
         };
-        let outcome = self.handler.run(&record).await;
+        let outcome = {
+            let run = self.handler.run(&record);
+            tokio::pin!(run);
+            tokio::select! {
+                biased;
+                outcome = &mut run => outcome,
+                // Let the handler finish any in-flight side effects after lease loss. The store
+                // decides whether its result can still be recorded.
+                () = self.heartbeat(&record) => run.await,
+            }
+        };
         let store = self.store.clone();
         match outcome {
             Ok(()) => {
                 let record = record.clone();
                 let id = record.effect_id.clone();
                 match tokio::task::spawn_blocking(move || store.succeed_effect(&record)).await {
-                    Ok(Ok(_)) => {}
+                    Ok(Ok(true)) => {}
+                    Ok(Ok(false)) => {
+                        tracing::debug!(effect = %id, "ignored completion for a retired effect claim");
+                    }
                     Ok(Err(error)) => {
                         tracing::error!(effect = %id, %error, "marking an effect done failed")
                     }
@@ -118,12 +133,49 @@ impl EffectWorker {
                     store.fail_effect_attempt(&failed, &message)
                 })
                 .await;
-                if matches!(retry, Ok(Ok(Some(RetryOutcome::Failed)))) {
-                    self.handler.exhausted(&record, &error).await;
+                match retry {
+                    Ok(Ok(Some(RetryOutcome::Failed))) => {
+                        self.handler.exhausted(&record, &error).await;
+                    }
+                    Ok(Ok(Some(RetryOutcome::Retrying { .. }))) => {}
+                    Ok(Ok(None)) => {
+                        tracing::debug!(effect = %record.effect_id, "ignored failure for a retired effect claim");
+                    }
+                    Ok(Err(error)) => {
+                        tracing::error!(effect = %record.effect_id, %error, "recording an effect failure failed");
+                    }
+                    Err(error) => {
+                        tracing::error!(effect = %record.effect_id, %error, "recording an effect failure panicked");
+                    }
                 }
             }
         }
         None
+    }
+
+    async fn heartbeat(&self, record: &EffectRecord) {
+        loop {
+            tokio::time::sleep(HEARTBEAT_INTERVAL).await;
+            let store = self.store.clone();
+            let claim = record.clone();
+            let renewed = tokio::task::spawn_blocking(move || {
+                store.renew_effect_lease(&claim, chrono::Duration::seconds(LEASE_SECONDS))
+            })
+            .await;
+            match renewed {
+                Ok(Ok(true)) => {}
+                Ok(Ok(false)) => {
+                    tracing::debug!(effect = %record.effect_id, "stopped renewing a retired effect claim");
+                    return;
+                }
+                Ok(Err(error)) => {
+                    tracing::warn!(effect = %record.effect_id, %error, "renewing an effect lease failed");
+                }
+                Err(error) => {
+                    tracing::error!(effect = %record.effect_id, %error, "renewing an effect lease panicked");
+                }
+            }
+        }
     }
 
     /// Works until shutdown: runs effects back to back, then sleeps until woken (a commit), until

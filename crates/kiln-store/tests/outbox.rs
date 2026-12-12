@@ -293,6 +293,37 @@ fn an_expired_lease_is_released_by_the_next_claim() {
 }
 
 #[test]
+fn a_claim_can_renew_or_settle_past_its_deadline_until_taken_over() {
+    let t = common::open();
+    t.store
+        .enqueue_effect(&effect("a1", "a", "checkpoint.capture"))
+        .unwrap();
+    let claimed = t
+        .store
+        .claim_next_effect("slow", Duration::seconds(30))
+        .unwrap()
+        .unwrap();
+
+    t.clock.advance(Duration::seconds(31));
+    assert!(t.store.renew_effect_lease(&claimed, lease()).unwrap());
+    assert!(
+        t.store
+            .claim_next_effect("fast", lease())
+            .unwrap()
+            .is_none()
+    );
+
+    t.clock.advance(lease());
+    assert!(t.store.succeed_effect(&claimed).unwrap());
+    assert!(
+        t.store
+            .claim_next_effect("fast", lease())
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
 fn a_worker_whose_lease_expired_cannot_settle_the_newer_claim() {
     let t = common::open();
     t.store
@@ -307,10 +338,23 @@ fn a_worker_whose_lease_expired_cannot_settle_the_newer_claim() {
     let fresh = t.store.claim_next_effect("fast", lease()).unwrap().unwrap();
     assert_eq!(fresh.attempt_count, 2);
 
+    assert!(!t.store.renew_effect_lease(&stale, lease()).unwrap());
     assert!(!t.store.succeed_effect(&stale).unwrap());
     assert!(
         t.store
             .fail_effect_attempt(&stale, "late")
+            .unwrap()
+            .is_none()
+    );
+
+    // The attempt number alone cannot authorize a different worker to update this lease.
+    let mut wrong_owner = fresh.clone();
+    wrong_owner.lease_owner = stale.lease_owner;
+    assert!(!t.store.renew_effect_lease(&wrong_owner, lease()).unwrap());
+    assert!(!t.store.succeed_effect(&wrong_owner).unwrap());
+    assert!(
+        t.store
+            .fail_effect_attempt(&wrong_owner, "wrong owner")
             .unwrap()
             .is_none()
     );
