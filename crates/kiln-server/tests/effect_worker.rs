@@ -119,6 +119,27 @@ async fn an_effect_that_never_succeeds_is_given_up_on_after_the_attempt_limit() 
     assert_eq!(*recorder.exhausted.lock().unwrap(), ["a1"]);
 }
 
+#[tokio::test]
+async fn a_vanished_workers_final_attempt_is_reported_once() {
+    let (store, clock, recorder, worker, _dir) = setup();
+    enqueue(&store, "a1", "thread-a");
+    for _ in 0..MAX_ATTEMPTS {
+        store
+            .claim_next_effect("vanished", Duration::seconds(1))
+            .unwrap()
+            .unwrap();
+        clock.advance(Duration::seconds(2));
+    }
+
+    let other = EffectWorker::new(store.clone(), recorder.clone(), "other");
+    tokio::join!(drain(&worker), drain(&other));
+    assert!(recorder.ran.lock().unwrap().is_empty());
+    assert_eq!(*recorder.exhausted.lock().unwrap(), ["a1"]);
+    let failed = store.effect("a1").unwrap().unwrap();
+    assert_eq!(failed.status, EffectStatus::Failed);
+    assert_eq!(failed.last_error.as_deref(), Some("lease expired"));
+}
+
 /// Wall time that follows tokio's (paused) clock, so a worker's timers and the store's view of
 /// `available_at` and leases move together.
 struct TokioClock {

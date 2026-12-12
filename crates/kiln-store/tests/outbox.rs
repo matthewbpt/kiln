@@ -374,6 +374,7 @@ fn idle_for(t: &common::TestStore) -> Option<Duration> {
     match t.store.claim_effect("w", lease()).unwrap() {
         EffectClaim::Idle { next_due_in } => next_due_in,
         EffectClaim::Claimed(record) => panic!("claimed {}", record.effect_id),
+        EffectClaim::Exhausted(record) => panic!("exhausted {}", record.effect_id),
     }
 }
 
@@ -450,11 +451,13 @@ fn an_exhausted_expired_lease_is_failed_even_with_nothing_to_claim() {
             .unwrap();
         t.clock.advance(Duration::seconds(2));
     }
-    assert_eq!(idle_for(&t), None);
-    assert_eq!(
-        t.store.effect("a1").unwrap().unwrap().status,
-        EffectStatus::Failed
-    );
+    let EffectClaim::Exhausted(effect) = t.store.claim_effect("w", lease()).unwrap() else {
+        panic!("lost final attempt was not reported");
+    };
+    assert_eq!(effect.status, EffectStatus::Failed);
+    t.store
+        .complete_effect_exhaustion(&effect.effect_id)
+        .unwrap();
     // Once failed, nothing is left to do and the outbox stays read-only.
     let before = t.store.outbox_claim_transactions();
     assert_eq!(idle_for(&t), None);

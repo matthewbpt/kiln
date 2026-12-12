@@ -122,16 +122,20 @@ pub enum RetryOutcome {
     Failed,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ReconcileReport {
     pub requeued: u64,
     pub cancelled: u64,
+    pub exhausted: Vec<EffectRecord>,
 }
 
 /// What [`Store::claim_effect`] found.
 #[derive(Clone, Debug, PartialEq)]
 pub enum EffectClaim {
     Claimed(EffectRecord),
+    /// The last attempt was lost. Deliver exhaustion and acknowledge it with
+    /// `Store::complete_effect_exhaustion`. Until then the thread's lane stays occupied.
+    Exhausted(EffectRecord),
     /// Nothing is claimable now. `next_due_in` is how long until the earliest waiting effect's
     /// `available_at` or running effect's lease passes; `None` when nothing will come due by
     /// itself, so only a wake (a new effect, a lane freed by a settle or cancel) brings work.
@@ -140,8 +144,11 @@ pub enum EffectClaim {
     },
 }
 
-/// Whether some running effect's lease has run out.
-const EXPIRED_LEASE_EXISTS: &str = "SELECT EXISTS (SELECT 1 FROM effect_outbox WHERE status = 'running' AND lease_expires_at <= ?1)";
+// A failed row without completed_at still needs its exhaustion handler. It has a lease of its
+// own so one worker delivers it and another can pick it up if that worker disappears too.
+const EXPIRED_LEASE_EXISTS: &str = "SELECT EXISTS (
+    SELECT 1 FROM effect_outbox WHERE lease_expires_at <= ?1
+      AND (status = 'running' OR (status = 'failed' AND completed_at IS NULL)))";
 
 /// The oldest claimable effect: due, and nothing older pending or anything running on its thread.
 const CLAIMABLE: &str = "SELECT e.effect_id FROM effect_outbox e
@@ -149,7 +156,8 @@ const CLAIMABLE: &str = "SELECT e.effect_id FROM effect_outbox e
        AND NOT EXISTS (
          SELECT 1 FROM effect_outbox o
          WHERE o.thread_id = e.thread_id AND o.rowid <> e.rowid
-           AND (o.status = 'running' OR (o.status = 'pending' AND o.rowid < e.rowid)))
+           AND (o.status = 'running' OR (o.status = 'failed' AND o.completed_at IS NULL)
+                OR (o.status = 'pending' AND o.rowid < e.rowid)))
      ORDER BY e.rowid LIMIT 1";
 
 /// The earliest instant after `?1` at which a pending effect becomes available or a running
@@ -159,7 +167,8 @@ const CLAIMABLE: &str = "SELECT e.effect_id FROM effect_outbox e
 const NEXT_DUE: &str = "SELECT MIN(due) FROM (
        SELECT MIN(available_at) AS due FROM effect_outbox WHERE status = 'pending' AND available_at > ?1
        UNION ALL
-       SELECT MIN(lease_expires_at) FROM effect_outbox WHERE status = 'running' AND lease_expires_at > ?1)";
+       SELECT MIN(lease_expires_at) FROM effect_outbox WHERE lease_expires_at > ?1
+         AND (status = 'running' OR (status = 'failed' AND completed_at IS NULL)))";
 
 fn next_due_in(conn: &Connection, now: DateTime<Utc>, now_text: &str) -> Result<Option<Duration>> {
     let due: Option<String> = conn
@@ -245,16 +254,19 @@ impl Store {
         self.write(|conn| enqueue(conn, effect, None, &now))
     }
 
-    /// Claims the oldest claimable effect for `worker`, holding it for `lease`.
+    /// Claims the oldest effect to run. Use `claim_effect` to also handle exhausted effects.
     pub fn claim_next_effect(&self, worker: &str, lease: Duration) -> Result<Option<EffectRecord>> {
-        Ok(match self.claim_effect(worker, lease)? {
-            EffectClaim::Claimed(record) => Some(record),
-            EffectClaim::Idle { .. } => None,
-        })
+        loop {
+            match self.claim_effect(worker, lease)? {
+                EffectClaim::Claimed(record) => return Ok(Some(record)),
+                EffectClaim::Idle { .. } => return Ok(None),
+                EffectClaim::Exhausted(_) => {}
+            }
+        }
     }
 
-    /// Claims the oldest claimable effect for `worker`, holding it for `lease`, or says how long
-    /// until one may become claimable without a wake.
+    /// Claims a lost final attempt for delivery, claims the oldest effect to run, or says how
+    /// long until work may become claimable without a wake. Claims are held for `lease`.
     ///
     /// A read decides first whether there is anything to do (a claimable effect or an expired
     /// lease), so an idle outbox never takes the write lock. The write transaction checks again:
@@ -284,12 +296,26 @@ impl Store {
         self.count_outbox_claim_transaction();
         self.write(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            // A lease that ran out belonged to a worker that vanished: that attempt failed.
-            tx.prepare_cached(
-                "UPDATE effect_outbox SET status = 'failed', completed_at = ?1, updated_at = ?1, lease_owner = NULL, lease_expires_at = NULL, last_error = 'lease expired'
-                 WHERE status = 'running' AND lease_expires_at <= ?1 AND attempt_count >= ?2",
-            )?
-            .execute(params![now_text, MAX_ATTEMPTS])?;
+            let exhausted = tx
+                .prepare_cached(&format!(
+                    "UPDATE effect_outbox SET status = 'failed', updated_at = ?1,
+                       lease_owner = ?3, lease_expires_at = ?4,
+                       last_error = CASE WHEN status = 'running' THEN 'lease expired' ELSE last_error END
+                     WHERE rowid = (
+                       SELECT rowid FROM effect_outbox WHERE lease_expires_at <= ?1
+                         AND ((status = 'running' AND attempt_count >= ?2)
+                              OR (status = 'failed' AND completed_at IS NULL))
+                       ORDER BY rowid LIMIT 1)
+                     RETURNING {COLUMNS}"
+                ))?
+                .query_row(params![now_text, MAX_ATTEMPTS, worker, expires], |row| Ok(record(row)))
+                .optional()?
+                .transpose()?;
+            if let Some(record) = exhausted {
+                tx.commit()?;
+                return Ok(EffectClaim::Exhausted(record));
+            }
+            // The remaining expired running effects have attempts left.
             tx.prepare_cached(
                 "UPDATE effect_outbox SET status = 'pending', lease_owner = NULL, lease_expires_at = NULL, updated_at = ?1
                  WHERE status = 'running' AND lease_expires_at <= ?1",
@@ -316,6 +342,21 @@ impl Store {
                 .query_row(params![id], |row| Ok(record(row)))??;
             tx.commit()?;
             Ok(EffectClaim::Claimed(claimed))
+        })
+    }
+
+    /// Acknowledges delivery of an exhausted effect. A lost acknowledgement can cause replay,
+    /// so the handler's durable outcome must be idempotent.
+    pub fn complete_effect_exhaustion(&self, effect_id: &str) -> Result<()> {
+        let now = self.now_text();
+        self.write(|conn| {
+            conn.execute(
+                "UPDATE effect_outbox SET completed_at = ?1, updated_at = ?1,
+                   lease_owner = NULL, lease_expires_at = NULL
+                 WHERE effect_id = ?2 AND status = 'failed' AND completed_at IS NULL",
+                params![now, effect_id],
+            )?;
+            Ok(())
         })
     }
 
@@ -387,21 +428,34 @@ impl Store {
         })
     }
 
-    /// Startup recovery. A `running` effect belonged to a process that is gone: a replay-safe
-    /// type goes back to `pending`. Process-bound effects are cancelled whether they were running
-    /// or still waiting, since the provider session they target died with the process (the
-    /// server settles the affected runs and requests itself). Other pending rows are kept.
+    /// Startup recovery. Replay-safe running effects with attempts left go back to `pending`.
+    /// Process-bound effects are otherwise cancelled because the provider session died with
+    /// the process. Final attempts and unfinished exhaustion deliveries go to startup recovery.
     pub fn reconcile_outbox(&self, replay_safe: &[&str]) -> Result<ReconcileReport> {
         let now = self.now_text();
         self.write(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            // Older versions could requeue a final attempt at startup, leaving it pending at
+            // the limit. Settle those too. The server delivers these before starting workers.
+            let exhausted = tx
+                .prepare_cached(&format!(
+                    "UPDATE effect_outbox SET status = 'failed', updated_at = ?1,
+                      lease_owner = NULL, lease_expires_at = ?1,
+                      last_error = CASE WHEN status = 'failed' THEN last_error ELSE 'worker lost on restart' END
+                     WHERE (status IN ('pending', 'running') AND attempt_count >= ?2)
+                        OR (status = 'failed' AND completed_at IS NULL)
+                     RETURNING {COLUMNS}"
+                ))?
+                .query_map(params![now, MAX_ATTEMPTS], |row| Ok(record(row)))?
+                .map(|row| row?)
+                .collect::<Result<Vec<_>>>()?;
             let unsettled: Vec<(String, String, String)> = tx
                 .prepare(
                     "SELECT effect_id, effect_type, status FROM effect_outbox WHERE status IN ('pending', 'running')",
                 )?
                 .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
                 .collect::<std::result::Result<_, _>>()?;
-            let mut report = ReconcileReport::default();
+            let mut report = ReconcileReport { exhausted, ..ReconcileReport::default() };
             for (id, effect_type, status) in unsettled {
                 let running = status == "running";
                 if running && replay_safe.contains(&effect_type.as_str()) {

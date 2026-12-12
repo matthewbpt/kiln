@@ -61,12 +61,12 @@ impl EffectWorker {
         }
     }
 
-    /// Claims and runs at most one effect. Returns whether there was one.
+    /// Processes at most one outbox job. Returns whether there was one.
     pub async fn step(&self) -> bool {
         self.poll().await.is_none()
     }
 
-    /// Claims and runs at most one effect. `None` if it ran one, else how long to wait for work
+    /// Processes at most one outbox job. `None` if it did, else how long to wait for work
     /// that comes due by itself.
     async fn poll(&self) -> Option<Duration> {
         let store = self.store.clone();
@@ -77,6 +77,10 @@ impl EffectWorker {
         .await;
         let record = match claimed {
             Ok(Ok(EffectClaim::Claimed(record))) => record,
+            Ok(Ok(EffectClaim::Exhausted(record))) => {
+                deliver_exhaustion(&self.store, self.handler.as_ref(), record).await;
+                return None;
+            }
             Ok(Ok(EffectClaim::Idle { next_due_in })) => {
                 // Always after now; should it not be (a clock gone backwards), the cap stands
                 // rather than a zero wait that would spin.
@@ -152,6 +156,20 @@ impl EffectWorker {
     }
 }
 
+async fn deliver_exhaustion(store: &Store, handler: &dyn EffectHandler, record: EffectRecord) {
+    let error = record.last_error.as_deref().unwrap_or("effect exhausted");
+    handler.exhausted(&record, error).await;
+    let store = store.clone();
+    let result =
+        tokio::task::spawn_blocking(move || store.complete_effect_exhaustion(&record.effect_id))
+            .await;
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::error!(%error, "acknowledging effect exhaustion failed"),
+        Err(error) => tracing::error!(%error, "acknowledging effect exhaustion panicked"),
+    }
+}
+
 /// Starts the workers for an orchestrator. Returns their join handles.
 pub(crate) fn spawn_workers(
     orchestrator: &Orchestrator,
@@ -173,24 +191,34 @@ pub(crate) fn spawn_workers(
         .collect()
 }
 
-/// Startup recovery: requeue replay-safe effects that were running, retire the process-bound
-/// ones (running or still waiting: their provider session died with the process), interrupt
-/// every run whose provider turn died with the old process (which also cancels the requests it
-/// was waiting on), and start replaying delegation settlement the old process did not get to:
-/// the returned task, which a shutdown awaits with the other workers.
+/// Startup recovery: settle final attempts, requeue other replay-safe effects that were running,
+/// and retire the process-bound ones. Interrupt orphaned runs and start replaying delegation
+/// settlement in the returned task, which a shutdown awaits with the other workers.
 pub(crate) async fn recover(orchestrator: &Orchestrator) -> tokio::task::JoinHandle<()> {
+    // Exhaustion can land a checkpoint and start a queued run. Only interrupt runs that were
+    // active in the old process.
+    let orphaned = orchestrator.blocking(|store| store.shell_snapshot()).await;
     match orchestrator
         .blocking(|store| store.reconcile_outbox(REPLAY_SAFE_EFFECT_TYPES))
         .await
     {
-        Ok(report) => tracing::info!(
-            requeued = report.requeued,
-            cancelled = report.cancelled,
-            "outbox reconciled"
-        ),
+        Ok(report) => {
+            tracing::info!(
+                requeued = report.requeued,
+                cancelled = report.cancelled,
+                exhausted = report.exhausted.len(),
+                "outbox reconciled"
+            );
+            let handler = OrchestratorEffects {
+                orchestrator: orchestrator.clone(),
+            };
+            for record in report.exhausted {
+                deliver_exhaustion(orchestrator.store(), &handler, record).await;
+            }
+        }
         Err(error) => tracing::error!(%error, "outbox reconciliation failed"),
     }
-    match orchestrator.blocking(|store| store.shell_snapshot()).await {
+    match orphaned {
         Ok(snapshot) => interrupt_orphaned_runs(orchestrator, snapshot.threads).await,
         Err(error) => tracing::error!(%error, "could not list threads to interrupt their runs"),
     }
