@@ -692,6 +692,23 @@ impl Workspace {
                 &tokens,
             ))
             .child(div().flex().child(default_picker))
+            .child(heading("Text generation model", &tokens))
+            .child(hint("Writes thread titles.", &tokens))
+            .when_some(self.state.text_generation.as_ref(), |d, settings| {
+                d.child(div().flex().child(self.render_model_picker(
+                    super::model_picker::PickerTarget::TextGeneration, cx,
+                )))
+                .when(settings.catalog.model(&settings.selection.instance_id, &settings.selection.model).is_none(), |d| {
+                    d.child(hint("This model is unavailable for title generation. Another model will be used when available.", &tokens))
+                })
+            })
+            .when(self.state.text_generation.is_none(), |d| {
+                d.child(hint("Waiting for this computer's server…", &tokens))
+            })
+            .when_some(self.state.text_generation_error.as_ref(), |d, error| {
+                d.child(div().id("text-generation-model-error").test_support().text_sm()
+                    .text_color(tokens.error_foreground).child(error.clone()))
+            })
             .child(self.render_usage_limit_settings(cx))
             .child(self.render_worktree_settings(cx))
             .into_any_element()

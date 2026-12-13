@@ -652,6 +652,45 @@ pub(super) fn metadata_update(ctx: &mut Ctx, command: &Command) -> Result<(), Re
     Ok(())
 }
 
+pub(super) fn title_complete(ctx: &mut Ctx, command: &Command) {
+    let Command::ThreadTitleRegenerationComplete {
+        request_id,
+        title,
+        outcome,
+        ..
+    } = command
+    else {
+        unreachable!("title_complete is called for thread.title.regeneration.complete");
+    };
+    let pending = ctx
+        .projection
+        .thread
+        .title_regeneration
+        .as_ref()
+        .and_then(Option::as_ref);
+    if pending.is_none_or(|pending| &pending.request_id != request_id) {
+        return;
+    }
+    let now = ctx.now;
+    ctx.mutate_thread(ThreadChange::MetadataUpdated, |thread| {
+        if let Some(title) = title {
+            thread.title.clone_from(title);
+            thread.title_renamed = Some(false);
+        }
+        if let Some(outcome) = outcome {
+            thread.last_title_regeneration = Some(Some(serde_json::json!(
+                kiln_protocol::orchestration::LastTitleRegeneration {
+                    outcome: outcome.clone(),
+                    request_id: request_id.clone(),
+                    completed_at: now,
+                }
+            )));
+        }
+        thread.title_regeneration = Some(None);
+        thread.updated_at = now;
+    });
+}
+
 /// The checks T3 makes before a `limitRecovery` change: it must name the thread's current
 /// usage-limit failure and reset, on a thread that can still resume.
 fn check_limit_recovery(ctx: &Ctx, update: &LimitRecoveryUpdate) -> Result<(), Rejection> {

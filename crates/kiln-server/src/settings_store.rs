@@ -22,6 +22,8 @@ use tokio::sync::watch;
 use crate::peer::LinksFlag;
 use crate::provider_settings::{self, Mutation};
 
+pub const TEXT_GENERATION_MODEL: &str = "textGenerationModelSelection";
+
 const FILE: &str = "settings.json";
 const LINKED_ENVIRONMENTS: &str = "linkedEnvironmentsEnabled";
 
@@ -98,6 +100,7 @@ impl ServerSettings {
     /// Linked environments is on.
     pub fn current(&self) -> Value {
         let mut settings = defaults();
+        let default_model = settings[TEXT_GENERATION_MODEL].clone();
         if let (Some(settings), Value::Object(file)) =
             (settings.as_object_mut(), read_file(&self.path))
         {
@@ -109,6 +112,14 @@ impl ServerSettings {
                 }
             }
         }
+        settings[TEXT_GENERATION_MODEL] =
+            stored_model_selection(&settings[TEXT_GENERATION_MODEL]).unwrap_or(default_model);
+        settings["threadTitleInstructions"] = json!(
+            settings["threadTitleInstructions"]
+                .as_str()
+                .unwrap_or_default()
+                .trim()
+        );
         settings[LINKED_ENVIRONMENTS] = Value::Bool(self.links.get());
         provider_settings::redact(&mut settings[provider_settings::KEY]);
         settings
@@ -200,6 +211,21 @@ impl ServerSettings {
                 .iter()
                 .filter(|(key, _)| key.as_str() != "setModelFavorites")
             {
+                if key == TEXT_GENERATION_MODEL {
+                    let old = file
+                        .get(key)
+                        .and_then(stored_model_selection)
+                        .unwrap_or_else(|| defaults[key].clone());
+                    file.insert(key.clone(), patch_model_selection(&old, value)?);
+                    continue;
+                }
+                if key == "threadTitleInstructions" {
+                    file.insert(
+                        key.clone(),
+                        json!(value.as_str().unwrap_or_default().trim()),
+                    );
+                    continue;
+                }
                 match (file.get_mut(key), value) {
                     // Whole maps, so a driver's config is never half merged (T3).
                     (Some(Value::Object(old)), Value::Object(new))
@@ -289,6 +315,75 @@ fn same_kind(default: &Value, value: &Value) -> bool {
         Value::Array(_) => value.is_array(),
         Value::Object(_) => value.is_object(),
     }
+}
+
+/// Migrate the provider key and object-shaped options that older T3 settings used.
+fn stored_model_selection(value: &Value) -> Option<Value> {
+    let selection: kiln_protocol::orchestration::ModelSelection =
+        serde_json::from_value(value.clone()).ok()?;
+    let mut patch = json!({"instanceId": selection.instance_id, "model": selection.model});
+    if let Some(options) = selection.options {
+        patch["options"] = match options {
+            Value::Object(options) => Value::Array(
+                options
+                    .into_iter()
+                    .map(|(id, value)| json!({"id": id, "value": value}))
+                    .collect(),
+            ),
+            other => other,
+        };
+    }
+    patch_model_selection(&Value::Null, &patch).ok()
+}
+
+fn patch_model_selection(old: &Value, patch: &Value) -> Result<Value, SettingsError> {
+    let identity_changed = patch.get("instanceId").is_some() || patch.get("model").is_some();
+    let mut selection = json!({
+        "instanceId": patch.get("instanceId").unwrap_or(&old["instanceId"]),
+        "model": patch.get("model").unwrap_or(&old["model"]),
+    });
+    for key in ["instanceId", "model"] {
+        let value = selection[key]
+            .as_str()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| normalize(format!("Invalid {TEXT_GENERATION_MODEL}.{key}")))?;
+        selection[key] = json!(value);
+    }
+    let mut options = if identity_changed {
+        Vec::new()
+    } else {
+        old["options"].as_array().cloned().unwrap_or_default()
+    };
+    if let Some(changes) = patch.get("options") {
+        let changes = changes
+            .as_array()
+            .ok_or_else(|| normalize("Invalid model options"))?;
+        if changes.is_empty() {
+            options.clear();
+        }
+        for change in changes {
+            let id = change["id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| normalize("Invalid model option id"))?;
+            let value = &change["value"];
+            if !value.is_string() && !value.is_boolean() {
+                return Err(normalize("Invalid model option value"));
+            }
+            let option = json!({"id": id, "value": value});
+            if let Some(existing) = options.iter_mut().find(|old| old["id"] == id) {
+                *existing = option;
+            } else {
+                options.push(option);
+            }
+        }
+    }
+    if !options.is_empty() {
+        selection["options"] = json!(options);
+    }
+    Ok(selection)
 }
 
 fn merge(old: &mut Map<String, Value>, new: &Map<String, Value>) {

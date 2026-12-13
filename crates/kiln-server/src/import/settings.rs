@@ -30,6 +30,8 @@ const SHARED_KEYS: &[&str] = &[
     "sidebarAutoSettleKeepPullRequests",
     "autoResumeLimitedThreads",
     "snoozeLimitedThreads",
+    "textGenerationModelSelection",
+    "threadTitleInstructions",
 ];
 
 /// One of T3's provider instances, without its credentials: sensitive environment rows

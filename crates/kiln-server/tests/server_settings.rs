@@ -199,3 +199,57 @@ async fn the_worktree_manager_is_a_setting_settings_can_switch() {
     let config = rpc.ok("server.getConfig", json!({})).await;
     assert_eq!(config["settings"]["worktreeManager"], "worktrunk");
 }
+
+#[tokio::test]
+async fn title_model_patches_merge_options_only_when_the_model_is_omitted() {
+    let harness = Harness::start().await;
+    let mut rpc = harness.rpc().await;
+    let update = |selection| json!({"patch": {"textGenerationModelSelection": selection}});
+    let merged = rpc
+        .ok(
+            "server.updateSettings",
+            update(json!({
+                "options": [{"id": "style", "value": "short"}]
+            })),
+        )
+        .await;
+    assert_eq!(
+        merged["textGenerationModelSelection"]["instanceId"],
+        "codex"
+    );
+    assert_eq!(
+        merged["textGenerationModelSelection"]["options"],
+        json!([
+            {"id": "reasoningEffort", "value": "low"}, {"id": "style", "value": "short"}
+        ])
+    );
+    let replaced = rpc
+        .ok(
+            "server.updateSettings",
+            update(json!({
+                "instanceId": "claudeAgent", "model": "claude-haiku-5-5"
+            })),
+        )
+        .await;
+    assert_eq!(
+        replaced["textGenerationModelSelection"],
+        json!({
+            "instanceId": "claudeAgent", "model": "claude-haiku-5-5"
+        })
+    );
+    rpc.ok(
+        "server.updateSettings",
+        update(json!({
+            "options": [{"id": "effort", "value": "low"}]
+        })),
+    )
+    .await;
+    let cleared = rpc
+        .ok("server.updateSettings", update(json!({"options": []})))
+        .await;
+    assert!(
+        cleared["textGenerationModelSelection"]
+            .get("options")
+            .is_none()
+    );
+}

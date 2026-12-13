@@ -20,7 +20,7 @@ use kiln_providers::provider::{
     McpServerConfig, NativeThread, OpenSessionInput, RuntimePolicy, RuntimeRequestResponse,
     SteerInput, TurnInput, TurnMessage,
 };
-use kiln_store::{EffectClaim, EffectRecord, REPLAY_SAFE_EFFECT_TYPES, Store};
+use kiln_store::{EffectClaim, EffectLane, EffectRecord, REPLAY_SAFE_EFFECT_TYPES, Store};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, watch};
 
@@ -55,6 +55,7 @@ pub struct EffectWorker {
     store: Store,
     handler: Arc<dyn EffectHandler>,
     name: String,
+    lane: EffectLane,
 }
 
 impl EffectWorker {
@@ -63,21 +64,25 @@ impl EffectWorker {
             store,
             handler,
             name: name.into(),
+            lane: EffectLane::Both {
+                title_limit: usize::MAX,
+            },
         }
     }
 
     /// Processes at most one outbox job. Returns whether there was one.
     pub async fn step(&self) -> bool {
-        self.poll().await.is_none()
+        self.poll(None).await.is_none()
     }
 
     /// Processes at most one outbox job. `None` if it did, else how long to wait for work
     /// that comes due by itself.
-    async fn poll(&self) -> Option<Duration> {
+    async fn poll(&self, shutdown: Option<watch::Receiver<bool>>) -> Option<Duration> {
         let store = self.store.clone();
         let name = self.name.clone();
+        let lane = self.lane;
         let claimed = tokio::task::spawn_blocking(move || {
-            store.claim_effect(&name, chrono::Duration::seconds(LEASE_SECONDS))
+            store.claim_effect_in_lane(&name, chrono::Duration::seconds(LEASE_SECONDS), lane)
         })
         .await;
         let record = match claimed {
@@ -107,8 +112,20 @@ impl EffectWorker {
         let outcome = {
             let run = self.handler.run(&record);
             tokio::pin!(run);
+            let stop_title = async {
+                if record.effect_type == "thread-title.generate"
+                    && let Some(mut shutdown) = shutdown
+                {
+                    let _ = shutdown.wait_for(|stop| *stop).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
             tokio::select! {
                 biased;
+                // Keep the claim running. Startup reconciliation requeues it without waiting
+                // for its lease. Dropping the generation future stops the one-shot process.
+                () = stop_title => return None,
                 outcome = &mut run => outcome,
                 // Let the handler finish any in-flight side effects after lease loss. The store
                 // decides whether its result can still be recorded.
@@ -197,7 +214,7 @@ impl EffectWorker {
             let notified = wake.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let Some(idle) = self.poll().await else {
+            let Some(idle) = self.poll(Some(shutdown.clone())).await else {
                 continue;
             };
             tokio::select! {
@@ -236,17 +253,30 @@ pub(crate) fn spawn_workers(
     orchestrator: &Orchestrator,
     shutdown: watch::Receiver<bool>,
     count: usize,
+    handler: Arc<dyn EffectHandler>,
 ) -> Vec<tokio::task::JoinHandle<()>> {
-    let handler: Arc<dyn EffectHandler> = Arc::new(OrchestratorEffects {
-        orchestrator: orchestrator.clone(),
-    });
-    (0..count)
-        .map(|n| {
-            let worker = Arc::new(EffectWorker::new(
-                orchestrator.store().clone(),
-                handler.clone(),
-                format!("worker-{n}"),
-            ));
+    let lanes = if count == 1 {
+        [EffectLane::Regular, EffectLane::Titles].to_vec()
+    } else {
+        vec![
+            EffectLane::Both {
+                title_limit: count - 1
+            };
+            count
+        ]
+    };
+    lanes
+        .into_iter()
+        .enumerate()
+        .map(|(n, lane)| {
+            let worker = Arc::new(EffectWorker {
+                lane,
+                ..EffectWorker::new(
+                    orchestrator.store().clone(),
+                    handler.clone(),
+                    format!("worker-{n}"),
+                )
+            });
             tokio::spawn(worker.run(orchestrator.inner.wake.clone(), shutdown.clone()))
         })
         .collect()
@@ -255,7 +285,10 @@ pub(crate) fn spawn_workers(
 /// Startup recovery: settle final attempts, requeue other replay-safe effects that were running,
 /// and retire the process-bound ones. Interrupt orphaned runs and start replaying delegation
 /// settlement in the returned task, which a shutdown awaits with the other workers.
-pub(crate) async fn recover(orchestrator: &Orchestrator) -> tokio::task::JoinHandle<()> {
+pub(crate) async fn recover(
+    orchestrator: &Orchestrator,
+    handler: &dyn EffectHandler,
+) -> tokio::task::JoinHandle<()> {
     // Exhaustion can land a checkpoint and start a queued run. Only interrupt runs that were
     // active in the old process.
     let mut orphaned = orchestrator.blocking(|store| store.shell_snapshot()).await;
@@ -270,9 +303,6 @@ pub(crate) async fn recover(orchestrator: &Orchestrator) -> tokio::task::JoinHan
                 exhausted = report.exhausted.len(),
                 "outbox reconciled"
             );
-            let handler = OrchestratorEffects {
-                orchestrator: orchestrator.clone(),
-            };
             for record in report.exhausted {
                 // The exhaustion handler owns this run's failure, even if delivery needs a retry.
                 if let Ok(snapshot) = &mut orphaned
@@ -283,7 +313,7 @@ pub(crate) async fn recover(orchestrator: &Orchestrator) -> tokio::task::JoinHan
                         .threads
                         .retain(|thread| thread.active_run_id.as_ref() != Some(&run_id));
                 }
-                deliver_exhaustion(orchestrator.store(), &handler, record).await;
+                deliver_exhaustion(orchestrator.store(), handler, record).await;
             }
         }
         Err(error) => tracing::error!(%error, "outbox reconciliation failed"),
@@ -356,7 +386,8 @@ fn session_record(
 }
 
 pub(crate) struct OrchestratorEffects {
-    orchestrator: Orchestrator,
+    pub(crate) orchestrator: Orchestrator,
+    pub(crate) titles: crate::thread_titles::ThreadTitles,
 }
 
 /// A run that still owns its thread's provider turn (the domain's `isActiveRun`).
@@ -416,7 +447,7 @@ impl EffectHandler for OrchestratorEffects {
                 .await
             }
             Effect::ThreadTitleGenerate { kind } => {
-                self.title(thread_id, &record.effect_id, kind).await
+                self.titles.run(&self.orchestrator, record, kind).await
             }
         }
     }
@@ -435,6 +466,15 @@ impl EffectHandler for OrchestratorEffects {
             Ok(Effect::CheckpointCapture { run_id, scope_id }) => {
                 self.capture(&record.thread_id, &run_id, &scope_id, true)
                     .await
+            }
+            Ok(Effect::ThreadTitleGenerate { kind }) => {
+                crate::thread_titles::failed(
+                    &self.orchestrator,
+                    record,
+                    matches!(kind, TitleKind::Regenerate),
+                    error,
+                )
+                .await
             }
             _ => Ok(()),
         }
@@ -1438,41 +1478,6 @@ impl OrchestratorEffects {
             target_ordinal: target,
             provider_thread: rewound,
         })
-    }
-
-    /// Names a thread after the start of its first message (a stand-in for a model-written title).
-    async fn title(
-        &self,
-        thread_id: &ThreadId,
-        effect_id: &str,
-        kind: TitleKind,
-    ) -> Result<(), String> {
-        let projection = self
-            .orchestrator
-            .projection(thread_id)
-            .await
-            .map_err(text)?
-            .ok_or("The thread no longer exists.")?;
-        let source = match &kind {
-            TitleKind::Initial { message_id } => {
-                projection.messages.iter().find(|m| &m.id == message_id)
-            }
-            TitleKind::Regenerate => projection
-                .messages
-                .iter()
-                .find(|m| m.role == kiln_protocol::orchestration::MessageRole::User),
-        };
-        let Some(source) = source else { return Ok(()) };
-        let title = title_from(&source.text);
-        let command: kiln_protocol::orchestration::Command = serde_json::from_value(json!({
-            "type": "thread.metadata.update",
-            "commandId": format!("{effect_id}:title"),
-            "threadId": thread_id,
-            "title": title,
-        }))
-        .map_err(text)?;
-        self.orchestrator.dispatch(command).await.map_err(text)?;
-        Ok(())
     }
 }
 

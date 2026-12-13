@@ -23,6 +23,8 @@ pub(super) enum PickerTarget {
     Composer,
     /// Settings → Threads → Default model.
     DefaultModel,
+    /// Settings → Threads → Text generation model.
+    TextGeneration,
     /// A project's default model (its settings dialog).
     ProjectDefault(ProjectId),
 }
@@ -32,13 +34,14 @@ impl PickerTarget {
         match self {
             Self::Composer => "model-picker",
             Self::DefaultModel => "default-model",
+            Self::TextGeneration => "text-generation-model",
             Self::ProjectDefault(_) => "project-default-model",
         }
     }
 
     /// Defaults may be unset ("use the last pick"); the composer always has a model.
     fn clearable(&self) -> bool {
-        !matches!(self, Self::Composer)
+        matches!(self, Self::DefaultModel | Self::ProjectDefault(_))
     }
 }
 
@@ -79,7 +82,11 @@ impl Workspace {
             });
         let trigger = Button::new(target.trigger_id())
             .small()
-            .accessibility_label(format!("Choose model, {label}"))
+            .accessibility_label(if target == PickerTarget::TextGeneration {
+                format!("Choose text generation model, {label}")
+            } else {
+                format!("Choose model, {label}")
+            })
             .on_click(|event, window, cx| {
                 // GPUI sends AX presses through mouse down, which Popover already handles.
                 // Forward keyboard clicks through the popover's existing Confirm action.
@@ -104,6 +111,11 @@ impl Workspace {
                 "composer-model-popover",
                 Anchor::BottomLeft,
                 trigger.ghost(),
+            ),
+            PickerTarget::TextGeneration => (
+                "text-generation-model-popover",
+                Anchor::TopLeft,
+                trigger.outline(),
             ),
             _ => ("default-model-popover", Anchor::TopLeft, trigger.outline()),
         };
@@ -141,6 +153,12 @@ impl Workspace {
         match target {
             PickerTarget::Composer => self.state.composer_catalog(),
             PickerTarget::DefaultModel => self.state.settings_catalog(),
+            PickerTarget::TextGeneration => self
+                .state
+                .text_generation
+                .as_ref()
+                .map(|settings| &settings.catalog)
+                .unwrap_or_else(|| empty_catalog()),
             PickerTarget::ProjectDefault(project) => self.state.project_catalog(project),
         }
     }
@@ -150,6 +168,11 @@ impl Workspace {
         match target {
             PickerTarget::Composer => self.state.composer_model(),
             PickerTarget::DefaultModel => self.state.default_model().cloned(),
+            PickerTarget::TextGeneration => self
+                .state
+                .text_generation
+                .as_ref()
+                .map(|settings| settings.selection.clone()),
             PickerTarget::ProjectDefault(project) => self
                 .state
                 .project(project)
@@ -162,6 +185,11 @@ impl Workspace {
         match target {
             PickerTarget::Composer => self.state.composer_environment().cloned(),
             PickerTarget::DefaultModel => self.state.settings_environment().cloned(),
+            PickerTarget::TextGeneration => self
+                .state
+                .text_generation
+                .as_ref()
+                .map(|settings| settings.environment.clone()),
             PickerTarget::ProjectDefault(project) => self
                 .state
                 .project(project)
@@ -309,6 +337,15 @@ impl Workspace {
         match target {
             PickerTarget::Composer => {}
             PickerTarget::DefaultModel => self.set_default_model(selection, cx),
+            PickerTarget::TextGeneration => {
+                if self.state.text_generation.is_some() {
+                    self.state.text_generation_error = None;
+                    let selection =
+                        selection.unwrap_or_else(crate::model::default_text_generation_model);
+                    self.backend
+                        .execute(Command::SetTextGenerationModel { selection });
+                }
+            }
             PickerTarget::ProjectDefault(project) => {
                 self.set_project_default_model(project, selection, cx)
             }
@@ -748,6 +785,25 @@ impl Workspace {
                                         })),
                                 )
                             })
+                            .when(
+                                picker.target == PickerTarget::TextGeneration && !searching,
+                                |d| {
+                                    d.child(
+                                        Button::new("reset-text-generation-model")
+                                            .ghost()
+                                            .small()
+                                            .flex_none()
+                                            .justify_start()
+                                            .accessibility_label(
+                                                "Reset text generation model to default",
+                                            )
+                                            .label("Reset to default")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.clear_picker_default(cx)
+                                            })),
+                                    )
+                                },
+                            )
                             .when(rows.is_empty(), |d| {
                                 d.child(div().p_2().text_sm().child("No models found"))
                             })
@@ -922,4 +978,9 @@ fn highlighted_row<'a, 'm>(
             })
         })
         .or_else(|| usable.next())
+}
+
+fn empty_catalog() -> &'static Catalog {
+    static EMPTY: std::sync::LazyLock<Catalog> = std::sync::LazyLock::new(Catalog::default);
+    &EMPTY
 }

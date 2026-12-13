@@ -15,6 +15,8 @@ pub struct ProviderModel {
     pub is_legacy: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_default: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_text_generation: Option<bool>,
     pub capabilities: Option<ModelCapabilities>,
 }
 

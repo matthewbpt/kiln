@@ -56,8 +56,43 @@ pub struct GeneratedPullRequest {
     pub body: String,
 }
 
+/// A title request, including the model selection after server-side fallback.
+pub struct ThreadTitleInput<'a> {
+    pub request: &'a kiln_providers::text_generation::Request<'a>,
+    pub message: &'a str,
+    pub(crate) provider: &'a crate::providers::TextGenerationCandidate,
+    pub selection: &'a Value,
+}
+
 #[async_trait]
 pub trait TextGeneration: Debug + Send + Sync + 'static {
+    async fn thread_title(&self, input: &ThreadTitleInput<'_>) -> Result<String, String> {
+        use kiln_providers::text_generation::{Provider, TIMEOUT, generate};
+        let candidate = input.provider;
+        let config = candidate
+            .config
+            .as_ref()
+            .ok_or("The provider has no CLI configuration.")?;
+        let selection =
+            serde_json::from_value(input.selection.clone()).map_err(|error| error.to_string())?;
+        let answer = generate(
+            Provider {
+                driver: &candidate.driver,
+                config,
+                version: candidate.version.as_deref(),
+                models: &candidate.models,
+            },
+            &selection,
+            input.request,
+            TIMEOUT,
+        )
+        .await?;
+        answer["title"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| "The provider returned no title.".into())
+    }
+
     async fn commit_message(&self, input: &CommitInput<'_>) -> Result<GeneratedCommit, String>;
 
     async fn pull_request(
@@ -175,6 +210,10 @@ fn heuristic_pull_request(input: &PullRequestInput<'_>) -> GeneratedPullRequest 
 
 #[async_trait]
 impl TextGeneration for Heuristic {
+    async fn thread_title(&self, input: &ThreadTitleInput<'_>) -> Result<String, String> {
+        Ok(crate::effects::title_from(input.message))
+    }
+
     async fn commit_message(&self, input: &CommitInput<'_>) -> Result<GeneratedCommit, String> {
         Ok(heuristic_commit(input))
     }

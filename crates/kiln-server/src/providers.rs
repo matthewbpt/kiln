@@ -49,6 +49,22 @@ impl std::fmt::Debug for ProviderInstanceSpec {
     }
 }
 
+/// A title model and the process configuration of the account that will run it.
+#[derive(Clone)]
+pub(crate) struct TextGenerationCandidate {
+    pub selection: Value,
+    pub(crate) driver: String,
+    pub(crate) config: Option<InstanceConfig>,
+    pub(crate) models: Vec<ProviderModel>,
+    pub(crate) version: Option<String>,
+}
+
+const TEXT_DRIVERS: [(&str, &str); 3] = [
+    ("codex", "gpt-6-luna"),
+    ("claudeAgent", "claude-haiku-5-5"),
+    ("antigravity", "antigravity-default"),
+];
+
 /// A driver this server can run instances of.
 #[derive(Clone)]
 pub struct DriverSpec {
@@ -147,6 +163,37 @@ impl UsageLimits {
             wire["unavailable"] = unavailable.clone();
         }
         wire
+    }
+
+    fn exhausted_for(
+        &self,
+        driver: &str,
+        model: &str,
+        now: kiln_protocol::time::Timestamp,
+    ) -> bool {
+        let codex_plan = driver == "codex"
+            && self
+                .windows
+                .iter()
+                .any(|window| matches!(window["id"].as_str(), Some("primary" | "secondary")));
+        (self.zero_spend_cap && !codex_plan)
+            || self.windows.iter().any(|window| {
+                window["usedPercent"]
+                    .as_f64()
+                    .is_some_and(|used| used >= 100.0)
+                    && !(codex_plan && window["id"] == "individual")
+                    && window["modelIds"]
+                        .as_array()
+                        .is_none_or(|ids| ids.iter().any(|id| id == model))
+                    && window["providerIds"].as_array().is_none_or(|ids| {
+                        let prefix = model.split('/').next().unwrap_or_default();
+                        ids.iter().any(|id| id == prefix)
+                    })
+                    && window["resetsAt"]
+                        .as_str()
+                        .and_then(|reset| reset.parse::<kiln_protocol::time::Timestamp>().ok())
+                        .is_none_or(|reset| reset > now)
+            })
     }
 
     /// `makeUsageLimits`: session, weekly, monthly, other; then by id.
@@ -474,10 +521,104 @@ impl ProviderRegistry {
                 is_custom: true,
                 is_legacy: None,
                 is_default: None,
+                supports_text_generation: None,
                 capabilities: None,
             });
         }
         models
+    }
+
+    pub(crate) fn text_generation_candidates(
+        &self,
+        selection: &Value,
+        thread_model: &kiln_protocol::orchestration::ModelSelection,
+        now: kiln_protocol::time::Timestamp,
+    ) -> Vec<TextGenerationCandidate> {
+        let entries = self.entries.read().unwrap().clone();
+        let wanted = selection["instanceId"].as_str().unwrap_or_default();
+        let mut instances = entries
+            .iter()
+            .filter(|entry| {
+                entry.usable().is_some()
+                    && entry.failure.is_none()
+                    && supports_text_generation(entry)
+                    && self
+                        .auth
+                        .read()
+                        .unwrap()
+                        .get(&entry.instance_id)
+                        .is_none_or(|auth| auth["status"] != "unauthenticated")
+            })
+            .collect::<Vec<_>>();
+        instances.sort_by_key(|entry| {
+            let priority = TEXT_DRIVERS
+                .iter()
+                .position(|(driver, _)| entry.driver == *driver)
+                .unwrap_or(TEXT_DRIVERS.len());
+            let configured = entry.instance_id != entry.driver;
+            (configured, if configured { 0 } else { priority })
+        });
+        let candidate = |entry: &Entry, selected: Value| {
+            let models = self.models(&entry.instance_id);
+            let name = selected["model"]
+                .as_str()
+                .filter(|model| !model.trim().is_empty())?;
+            if models
+                .iter()
+                .any(|model| model.slug == name && model.supports_text_generation == Some(false))
+                || self
+                    .usage
+                    .read()
+                    .unwrap()
+                    .get(&entry.instance_id)
+                    .is_some_and(|usage| usage.exhausted_for(&entry.driver, name, now))
+            {
+                return None;
+            }
+            Some(TextGenerationCandidate {
+                selection: selected,
+                driver: entry.driver.clone(),
+                config: entry.config.clone(),
+                models: models
+                    .into_iter()
+                    .filter(|model| model.supports_text_generation != Some(false))
+                    .collect(),
+                version: entry.version.clone(),
+            })
+        };
+        let mut ordered = Vec::new();
+        if let Some(entry) = instances.iter().find(|entry| entry.instance_id == wanted)
+            && let Some(candidate) = candidate(entry, selection.clone())
+        {
+            ordered.push(candidate);
+        }
+        // Try a different account before trying another model under the selected account.
+        instances.sort_by_key(|entry| entry.instance_id == wanted);
+        for entry in instances {
+            let Some((_, default)) = TEXT_DRIVERS
+                .iter()
+                .find(|(driver, _)| entry.driver == *driver)
+            else {
+                continue;
+            };
+            let models = self.models(&entry.instance_id);
+            let custom = (thread_model.instance_id.as_str() == entry.instance_id
+                && models
+                    .iter()
+                    .any(|model| model.slug == thread_model.model && model.is_custom))
+            .then(|| json!(thread_model));
+            let default = json!({"instanceId": entry.instance_id, "model": default});
+            for selection in custom.into_iter().chain([default]) {
+                let already_tried = ordered.iter().any(|other| {
+                    other.selection["instanceId"] == selection["instanceId"]
+                        && other.selection["model"] == selection["model"]
+                });
+                if !already_tried && let Some(candidate) = candidate(entry, selection) {
+                    ordered.push(candidate);
+                }
+            }
+        }
+        ordered
     }
 
     /// The provider's first model, when a client names none.
@@ -652,6 +793,7 @@ impl ProviderRegistry {
                     "supportedRuntimeModes": ["approval-required", "auto-accept-edits", "auto", "full-access"],
                     "showInteractionModeToggle": true,
                     "supportsConversationRollback": can_rollback,
+                    "supportsTextGeneration": supports_text_generation(entry),
                     "runtimePaths": {"homePath": home.display().to_string(), "shadowHomePath": null},
                     "models": self.models(&entry.instance_id).iter()
                         .map(|m| serde_json::to_value(m).unwrap_or(Value::Null))
@@ -671,6 +813,17 @@ impl ProviderRegistry {
                 provider
             })
             .collect()
+    }
+}
+
+fn supports_text_generation(entry: &Entry) -> bool {
+    match entry.driver.as_str() {
+        "codex" | "claudeAgent" => true,
+        "antigravity" => entry
+            .config
+            .as_ref()
+            .is_none_or(kiln_providers::text_generation::antigravity_available),
+        _ => false,
     }
 }
 
@@ -976,6 +1129,7 @@ fn model(slug: &str, name: &str, default: bool) -> ProviderModel {
         is_custom: false,
         is_legacy: None,
         is_default: default.then_some(true),
+        supports_text_generation: None,
         capabilities: None,
     }
 }

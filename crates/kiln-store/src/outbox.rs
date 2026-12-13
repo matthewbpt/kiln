@@ -12,7 +12,7 @@
 //!   its expired lease. [`Store::reconcile_outbox`] releases or cancels work left running by a
 //!   dead process.
 //!
-//! Deferred: upstream's separate lane for `thread-title.generate`, and pruning of settled rows.
+//! Title generation has a separate lane. Settled rows are retained.
 
 use chrono::{DateTime, Duration, Utc};
 use kiln_protocol::ids::{CommandId, ThreadId};
@@ -146,18 +146,42 @@ pub enum EffectClaim {
     },
 }
 
+/// Which jobs a worker may claim.
+#[derive(Clone, Copy, Debug)]
+pub enum EffectLane {
+    Both { title_limit: usize },
+    Regular,
+    Titles,
+}
+
+impl EffectLane {
+    fn claim_limits(self) -> (Option<bool>, i64) {
+        match self {
+            Self::Both { title_limit } => (None, i64::try_from(title_limit).unwrap_or(i64::MAX)),
+            Self::Regular => (Some(false), 0),
+            Self::Titles => (Some(true), 1),
+        }
+    }
+}
+
 // A failed row without completed_at still needs its exhaustion handler. It has a lease of its
 // own so one worker delivers it and another can pick it up if that worker disappears too.
 const EXPIRED_LEASE_EXISTS: &str = "SELECT EXISTS (
     SELECT 1 FROM effect_outbox WHERE lease_expires_at <= ?1
+      AND (?2 IS NULL OR (effect_type = 'thread-title.generate') = ?2)
       AND (status = 'running' OR (status = 'failed' AND completed_at IS NULL)))";
 
 /// The oldest claimable effect: due, and nothing older pending or anything running on its thread.
 const CLAIMABLE: &str = "SELECT e.effect_id FROM effect_outbox e
      WHERE e.status = 'pending' AND e.available_at <= ?1
+       AND (?3 IS NULL OR (e.effect_type = 'thread-title.generate') = ?3)
+       AND (e.effect_type <> 'thread-title.generate' OR ?2 > (
+         SELECT COUNT(*) FROM effect_outbox
+         WHERE effect_type = 'thread-title.generate' AND status = 'running'))
        AND NOT EXISTS (
          SELECT 1 FROM effect_outbox o
          WHERE o.thread_id = e.thread_id AND o.rowid <> e.rowid
+           AND (o.effect_type = 'thread-title.generate') = (e.effect_type = 'thread-title.generate')
            AND (o.status = 'running' OR (o.status = 'failed' AND o.completed_at IS NULL)
                 OR (o.status = 'pending' AND o.rowid < e.rowid)))
      ORDER BY e.rowid LIMIT 1";
@@ -273,6 +297,22 @@ impl Store {
     /// lease), so an idle outbox never takes the write lock. The write transaction checks again:
     /// the read is only a fast path, and another worker may have claimed in between.
     pub fn claim_effect(&self, worker: &str, lease: Duration) -> Result<EffectClaim> {
+        self.claim_effect_in_lane(
+            worker,
+            lease,
+            EffectLane::Both {
+                title_limit: usize::MAX,
+            },
+        )
+    }
+
+    pub fn claim_effect_in_lane(
+        &self,
+        worker: &str,
+        lease: Duration,
+        lane: EffectLane,
+    ) -> Result<EffectClaim> {
+        let (titles_only, title_limit) = lane.claim_limits();
         self.count_outbox_claim_check();
         let now = self.now();
         let (now_text, expires) = (stamp(now), stamp(now + lease));
@@ -280,10 +320,12 @@ impl Store {
             let tx = conn.transaction()?;
             let busy = tx
                 .prepare_cached(EXPIRED_LEASE_EXISTS)?
-                .query_row(params![now_text], |row| row.get::<_, bool>(0))?
+                .query_row(params![now_text, titles_only], |row| row.get::<_, bool>(0))?
                 || tx
                     .prepare_cached(CLAIMABLE)?
-                    .query_row(params![now_text], |row| row.get::<_, String>(0))
+                    .query_row(params![now_text, title_limit, titles_only], |row| {
+                        row.get::<_, String>(0)
+                    })
                     .optional()?
                     .is_some();
             if busy {
@@ -304,12 +346,13 @@ impl Store {
                        last_error = CASE WHEN status = 'running' THEN 'lease expired' ELSE last_error END
                      WHERE rowid = (
                        SELECT rowid FROM effect_outbox WHERE lease_expires_at <= ?1
+                         AND (?5 IS NULL OR (effect_type = 'thread-title.generate') = ?5)
                          AND ((status = 'running' AND attempt_count >= ?2)
                               OR (status = 'failed' AND completed_at IS NULL))
                        ORDER BY rowid LIMIT 1)
                      RETURNING {COLUMNS}"
                 ))?
-                .query_row(params![now_text, MAX_ATTEMPTS, worker, expires], |row| Ok(record(row)))
+                .query_row(params![now_text, MAX_ATTEMPTS, worker, expires, titles_only], |row| Ok(record(row)))
                 .optional()?
                 .transpose()?;
             if let Some(record) = exhausted {
@@ -319,12 +362,13 @@ impl Store {
             // The remaining expired running effects have attempts left.
             tx.prepare_cached(
                 "UPDATE effect_outbox SET status = 'pending', lease_owner = NULL, lease_expires_at = NULL, updated_at = ?1
-                 WHERE status = 'running' AND lease_expires_at <= ?1",
+                 WHERE status = 'running' AND lease_expires_at <= ?1
+                   AND (?2 IS NULL OR (effect_type = 'thread-title.generate') = ?2)",
             )?
-            .execute(params![now_text])?;
+            .execute(params![now_text, titles_only])?;
             let id: Option<String> = tx
                 .prepare_cached(CLAIMABLE)?
-                .query_row(params![now_text], |row| row.get(0))
+                .query_row(params![now_text, title_limit, titles_only], |row| row.get(0))
                 .optional()?;
             let Some(id) = id else {
                 let next_due_in = next_due_in(&tx, now, &now_text)?;

@@ -48,7 +48,10 @@ pub fn decide(
     let projection = thread.ok_or_else(|| Rejection::ThreadNotFound(thread_id.clone()))?;
     if projection.thread.deleted_at.is_some() {
         // Stopping a deleted thread is a no-op, not an error.
-        if matches!(command, Command::ThreadStop { .. }) {
+        if matches!(
+            command,
+            Command::ThreadStop { .. } | Command::ThreadTitleRegenerationComplete { .. }
+        ) {
             return Ok(Plan::default());
         }
         return Err(Rejection::ThreadDeleted(thread_id.clone()));
@@ -98,6 +101,9 @@ pub fn decide(
             search_query.as_deref(),
         )?,
         Command::ThreadMetadataUpdate { .. } => thread::metadata_update(&mut ctx, command)?,
+        Command::ThreadTitleRegenerationComplete { .. } => {
+            thread::title_complete(&mut ctx, command)
+        }
         Command::ThreadPullRequestLink {
             host,
             repository,
@@ -319,6 +325,11 @@ fn target(
             thread_id,
         }
         | ThreadProjectAdoptFolder {
+            command_id,
+            thread_id,
+            ..
+        }
+        | ThreadTitleRegenerationComplete {
             command_id,
             thread_id,
             ..

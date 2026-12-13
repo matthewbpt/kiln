@@ -52,6 +52,7 @@ pub mod settle_scripts;
 pub mod settlement;
 pub mod terminal;
 mod thread_search;
+mod thread_titles;
 pub mod usage;
 mod vcs_rpc;
 mod workspace;
@@ -95,7 +96,7 @@ pub struct ServerOptions {
     pub heartbeat_interval: Duration,
     /// Which provider instances the server offers.
     pub providers: ProviderSetup,
-    /// Effect workers (provider turns, checkpoints, titles run here).
+    /// Effect workers. A single worker handles ordinary effects while titles use a dedicated worker.
     pub effect_workers: usize,
     /// Linked environments (`settings.linkedEnvironmentsEnabled`): links to other environments
     /// and from them. On by default here; upstream ships it off while in beta.
@@ -109,8 +110,7 @@ pub struct ServerOptions {
     pub tailscale_status: Option<peer::TailscaleStatus>,
     /// How pull requests are read from their code host. `None`: the GitHub CLI (`gh`).
     pub source_control: Option<Arc<dyn pull_requests::SourceControl>>,
-    /// Who writes commit messages and pull request text for git actions. `None`: the Claude CLI,
-    /// with plain words when it is missing or fails.
+    /// Overrides the writers for git actions and thread titles.
     pub text_generation: Option<Arc<dyn git_actions::text::TextGeneration>>,
     /// What scheduled tasks read time and their zone from. `None`: the system's.
     pub scheduler: Option<scheduled_tasks::SchedulerOptions>,
@@ -391,7 +391,18 @@ impl App {
         // Learn up front whether scratch threads are possible; configs read the answer.
         let _ = orchestrator.scratch_workspace_root().await;
         // Settled before the first request can start a run for recovery to interrupt.
-        let settling = effects::recover(&orchestrator).await;
+        let effect_handler = Arc::new(effects::OrchestratorEffects {
+            orchestrator: orchestrator.clone(),
+            titles: thread_titles::ThreadTitles {
+                settings: self.state.settings.subscribe(),
+                generator: self
+                    .options
+                    .text_generation
+                    .clone()
+                    .unwrap_or_else(|| Arc::new(git_actions::text::ClaudeCli::default())),
+            },
+        });
+        let settling = effects::recover(&orchestrator, effect_handler.as_ref()).await;
         let mcp = kiln_mcp::McpServer::new(
             std::sync::Arc::new(
                 crate::mcp_api::OrchestratorApi::new(orchestrator.clone())
@@ -436,6 +447,7 @@ impl App {
             &orchestrator,
             self.state.shutdown.clone(),
             self.options.effect_workers.max(1),
+            effect_handler,
         );
         workers.push(settling);
         workers.push(settlement::spawn(

@@ -446,6 +446,7 @@ produces. Mapping simple thread mutations to events is mechanical
 | `thread.metadata.update` | `title?`, `regenerateTitle?`, `branch?`, `worktreePath?`, `expectedWorktreePath?`, `expectedBranch?`, `continuation?{messageId,text}`, `expectedEmpty?`, `limitRecovery?`, `linkedPullRequest?` | `thread.metadata-updated`; `continuation` also dispatches a queued message in the same commit |
 | `thread.runtime-mode.set` / `thread.interaction-mode.set` / `thread.model-selection.set` | the mode or selection | `thread.runtime-mode-updated` / `thread.interaction-mode-updated` / `thread.model-selection-updated` |
 | `provider.switch` | `modelSelection` | `thread.provider-switched` plus a context handoff (defer) |
+| `thread.title.regeneration.complete` | `requestId`, `title?`, `outcome? {status, message?}` | `thread.metadata-updated` only for the current request. Clears `titleRegeneration`, records `lastTitleRegeneration` for explicit regeneration, and marks a generated title with `titleRenamed: false`. |
 | `provider-session.detach` | `providerSessionId`, `reason?` | `provider-session.detached` and a `provider-session.detach` effect |
 | `message.dispatch` | see §2.4 | `message.updated`, `turn-item.updated`, `run.created`/`run.updated`, `run-attempt.created`, `node.updated`, `provider-thread.updated`, `checkpoint-scope.created`, and effects such as `provider-turn.start` |
 | `prepared-run.release` | `runId` | run `preparing → starting`, root node, checkpoint scope, the workspace-preparation item set to `completed`, effect `provider-turn.start` (`Orchestrator.ts:12970-13060`) |
@@ -465,7 +466,7 @@ produces. Mapping simple thread mutations to events is mechanical
 | `thread.merge_back` | like fork | context transfer to the target (defer) |
 | `delegated_task.request` | `parentThreadId`, `parentRunId`, `parentNodeId`, `task`, `title?`, `modelSelection`, `runtimeMode`, `interactionMode`, `workspaceStrategy?`, `completionWake?`, `createdAt?` | child `thread.created` plus its first run, `subagent.updated` and a subagent turn item on the parent (defer) |
 | `delegated_task.wake-policy` / `.completion-delivery.acknowledge` / `.completion-delivery.dispose`, `thread.created.record` | — | delegation bookkeeping (defer) |
-| `thread.pull-request.*`, `thread.issue.*`, `thread.title.regeneration.complete`, `thread.guest-share.close`, `thread.guest-message.dismiss` | — | integrations (defer) |
+| `thread.pull-request.*`, `thread.issue.*`, `thread.guest-share.close`, `thread.guest-message.dismiss` | — | integrations (defer) |
 
 The **server-only internal commands** (`OrchestrationV2InternalCommand`, `:3858-4110`) are
 rejected from `dispatchCommand`: `run.output.submit`, `thread.guest-share.open/redeem`,
@@ -1411,7 +1412,12 @@ What runs today, and where it differs from upstream.
   worker renews its 120-second lease every 40 seconds. Renewal and settlement require the recorded
   owner and attempt number. Passing the deadline makes the claim eligible for release, and the
   owner can still renew or settle until the claim is released. The lease measures worker liveness,
-  so every effect type uses the same duration. `provider-turn.start` returns once the
+  so every effect type uses the same duration. Title generation uses a separate per-thread lane,
+  with at least one worker reserved for other effects. A single-worker configuration keeps its
+  ordinary effects serialized and gets a dedicated title worker. Titles can run alongside starts, steering,
+  interrupts, and approval responses. Initial title generation retries transient failures after
+  2 and 4 seconds. Explicit regeneration runs once and records a failed or unchanged outcome for
+  the client when appropriate. `provider-turn.start` returns once the
   provider has the prompt, so the thread's lane stays free for an interrupt; the turn's events
   arrive on the session's pump. A turn whose session cannot be opened is retried with the store's
   backoff and, once exhausted, ends the run `failed`. A final failure or lost lease leaves a
@@ -1428,7 +1434,8 @@ What runs today, and where it differs from upstream.
   arrived; the provider's own `user_message` items are dropped.
 - **Recovery** (`effects::recover`): reconcile the outbox. Lost final attempts and unacknowledged
   exhaustion are delivered before workers start. Replay-safe running effects with attempts left go
-  back to `pending`. Other process-bound rows are cancelled whether running or pending, as upstream
+  back to `pending`, including title generation. A deleted thread cancels its pending and running
+  title effects. Other process-bound rows are cancelled whether running or pending, as upstream
   does for interrupt, steer, respond, turn start/restart and apply-model/title. Then interrupt any
   provider run left over from the old process and replay delegation settlement
   (`settle_delegations_after_restart`: `child_settled` / `wake_settled` for every thread with a
@@ -1494,8 +1501,7 @@ What runs today, and where it differs from upstream.
 
 **Deferred**: `prepared-run.retry`, steer-restart, `provider.switch`, forks, rollback,
 `projects.listIgnoredFiles`, `workspace.*` task folders,
-`subscribeWorktreeSetup`, settled-row pruning of the outbox, the separate `thread-title.generate`
-lane, and re-running a `preparing` run's workspace preparation after a restart (recovery interrupts
+`subscribeWorktreeSetup`, settled-row pruning of the outbox, and re-running a `preparing` run's workspace preparation after a restart (recovery interrupts
 it).
 
 ## Sidebar read state, settle and repository identity (UI6)

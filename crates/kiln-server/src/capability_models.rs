@@ -187,6 +187,7 @@ mod tests {
             is_custom: false,
             is_legacy: None,
             is_default: None,
+            supports_text_generation: None,
             capabilities: None,
         }
     }

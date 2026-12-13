@@ -1886,7 +1886,9 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
                 text: text.clone(),
                 context: None,
                 attachments: Vec::new(),
-                title_seed: facts.untitled.then(|| text.clone()),
+                title_seed: facts
+                    .untitled
+                    .then(|| crate::model::draft::title_from(text)),
                 model_selection: Some(wire_model_selection(model, facts.model_selection.as_ref())),
                 source_plan_ref: None,
                 restart_continuation_of_run_id: None,
@@ -2169,6 +2171,7 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
         | Command::SetLinkedEnvironments { .. }
         | Command::SetLimitRecoverySetting { .. }
         | Command::SetWorktrunk { .. }
+        | Command::SetTextGenerationModel { .. }
         | Command::MutateProviderInstance { .. }
         | Command::RefreshProviders
         | Command::RefreshUsageLimits { .. }

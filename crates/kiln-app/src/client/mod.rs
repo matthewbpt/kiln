@@ -179,6 +179,7 @@ struct Hub {
     limit_recovery: Option<crate::model::LimitRecoverySettings>,
     /// Whether the local server makes worktrees with worktrunk, for late subscribers.
     worktrunk: Option<bool>,
+    text_generation: Option<crate::model::TextGenerationSettings>,
 }
 
 impl Hub {
@@ -223,6 +224,7 @@ impl Hub {
             Update::LinkedEnvironmentsSetting(on) => self.linked_environments = Some(*on),
             Update::LimitRecoverySettings(settings) => self.limit_recovery = Some(*settings),
             Update::WorktrunkSetting(on) => self.worktrunk = Some(*on),
+            Update::TextGenerationSettings(settings) => self.text_generation.clone_from(settings),
             Update::ProjectRemoved(id) => self.forget_project(id),
             Update::ThreadUpserted(shell) => {
                 if let Some(env) = self.project_env.get(&shell.project_id) {
@@ -583,6 +585,7 @@ async fn watch_environment(shared: Arc<Shared>, client: Arc<EnvironmentClient>) 
     let mut linked_setting: Option<bool> = None;
     let mut limit_settings: Option<crate::model::LimitRecoverySettings> = None;
     let mut worktrunk_setting: Option<bool> = None;
+    let mut title_model = None;
     let mut read_access_for: Option<(bool, Option<bool>)> = None;
     let mut provider_state: Option<crate::model::providers::ProviderSettings> = None;
     loop {
@@ -654,6 +657,13 @@ async fn watch_environment(shared: Arc<Shared>, client: Arc<EnvironmentClient>) 
             worktrunk_setting = Some(on);
             shared.broadcast(Update::WorktrunkSetting(on));
         }
+        if kind == EnvironmentKind::Local {
+            let next = ready.then(|| text_generation_settings(&client)).flatten();
+            if title_model != next {
+                title_model = next.clone();
+                shared.broadcast(Update::TextGenerationSettings(next));
+            }
+        }
         // Settings → Providers shows its provider instances.
         if kind == EnvironmentKind::Local
             && let Some(settings) = provider_settings(&client)
@@ -692,6 +702,24 @@ fn worktrunk_setting_of(client: &EnvironmentClient) -> Option<bool> {
 
 const WORKTREE_MANAGER_KEY: &str = kiln_server::server_settings::WORKTREE_MANAGER_KEY;
 const WORKTRUNK: &str = kiln_server::server_settings::WORKTREE_MANAGERS[1];
+
+const TEXT_GENERATION_MODEL: &str = kiln_server::settings_store::TEXT_GENERATION_MODEL;
+
+fn text_generation_settings(
+    client: &EnvironmentClient,
+) -> Option<crate::model::TextGenerationSettings> {
+    let config = client.config().read();
+    let config = config.as_ref()?;
+    let selection =
+        serde_json::from_value(config.settings.get(TEXT_GENERATION_MODEL)?.clone()).ok()?;
+    let mut catalog = Catalog::from_wire(&config.providers).for_text_generation();
+    catalog.preferences = crate::model::model_picker::Preferences::from_settings(&config.settings);
+    Some(crate::model::TextGenerationSettings {
+        selection: map::model_selection(&selection),
+        catalog,
+        environment: EnvironmentId::new(client.record().environment_id.as_str()),
+    })
+}
 
 /// Settings → Providers: an environment's provider instances and statuses, once its config is
 /// known.
@@ -1145,6 +1173,25 @@ impl ClientBackend {
                 if let Some(held) = worktrunk_setting_of(&client) {
                     shared.broadcast(Update::WorktrunkSetting(held));
                 }
+            }
+        });
+    }
+
+    fn set_text_generation_model(&self, selection: crate::model::ModelSelection) {
+        let shared = self.shared.clone();
+        let client = self.local_client();
+        self.shared.handle.spawn(async move {
+            let result = if let Some(client) = client {
+                client.call("server.updateSettings", serde_json::json!({
+                    "patch": {TEXT_GENERATION_MODEL: map::wire_model_selection(&selection, None)}
+                })).await.map(|_| ()).map_err(|error| error.to_string())
+            } else {
+                Err("this computer's server is not connected".into())
+            };
+            if let Err(error) = result {
+                shared.broadcast(Update::TextGenerationModelSaveFailed(format!(
+                    "Could not change the text generation model: {error}"
+                )));
             }
         });
     }
@@ -2386,6 +2433,7 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::SetLinkedEnvironments { .. }
         | Command::SetLimitRecoverySetting { .. }
         | Command::SetWorktrunk { .. }
+        | Command::SetTextGenerationModel { .. }
         | Command::MutateProviderInstance { .. }
         | Command::UpdateModelFavorites { .. }
         | Command::RefreshProviders
@@ -2472,21 +2520,110 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         if let kiln_protocol::orchestration::Command::MessageDispatch(message) = &mut wire_command {
             message.attachments = std::mem::take(&mut uploaded);
         }
-        if let Err(error) = client.dispatch(&wire_command).await {
-            // Reading a thread is bookkeeping: a refusal is nothing to tell the user.
-            if matches!(command, Command::VisitThread { .. }) {
+        let result = client.dispatch(&wire_command).await;
+        match result {
+            Ok(commit) => {
+                if let kiln_protocol::orchestration::Command::ThreadMetadataUpdate {
+                    command_id,
+                    regenerate_title: Some(true),
+                    ..
+                } = wire_command
+                {
+                    let (shared, client, thread_id) =
+                        (shared.clone(), client.clone(), thread_id.clone());
+                    tokio::spawn(async move {
+                        watch_title_outcome(
+                            &shared,
+                            &client,
+                            &thread_id,
+                            &command_id,
+                            commit.sequence,
+                        )
+                        .await;
+                    });
+                }
+            }
+            Err(error) => {
+                // Reading a thread is bookkeeping: a refusal is nothing to tell the user.
+                if matches!(command, Command::VisitThread { .. }) {
+                    return;
+                }
+                match map::action_failure_title(&command) {
+                    Some(title) => {
+                        shared.report_action_failure(Failed::Thread(&thread_id), title, error)
+                    }
+                    None => shared.report_failure(
+                        &thread_id,
+                        &format!("{} failed", wire_command.command_type()),
+                        error,
+                    ),
+                }
                 return;
             }
-            match map::action_failure_title(&command) {
-                Some(title) => {
-                    shared.report_action_failure(Failed::Thread(&thread_id), title, error)
+        }
+    }
+}
+
+async fn watch_title_outcome(
+    shared: &Shared,
+    client: &EnvironmentClient,
+    thread_id: &ThreadId,
+    request_id: &wire_ids::CommandId,
+    sequence: u64,
+) {
+    let shell = client.shell();
+    let id = wire_ids::ThreadId::new(thread_id.as_str());
+    let mut changes = shell.subscribe();
+    let mut connection = client.connection_state().subscribe();
+    loop {
+        {
+            let state = shell.read();
+            if state.cursor.is_some_and(|cursor| cursor >= sequence) {
+                let Some(thread) = state
+                    .threads
+                    .get(&id)
+                    .or_else(|| state.archived_threads.get(&id))
+                else {
+                    return;
+                };
+                if let Some(result) = thread
+                    .last_title_regeneration
+                    .as_ref()
+                    .and_then(Option::as_ref)
+                    && result["requestId"].as_str() == Some(request_id.as_str())
+                {
+                    let message = match result["status"].as_str() {
+                        Some("failed") => Some(
+                            result["message"]
+                                .as_str()
+                                .unwrap_or("Title generation failed."),
+                        ),
+                        Some("unchanged") => Some("The thread title was kept."),
+                        _ => None,
+                    };
+                    if let Some(message) = message {
+                        shared.broadcast(Update::TitleRegenerationNotice(message.to_owned()));
+                    }
+                    return;
                 }
-                None => shared.report_failure(
-                    &thread_id,
-                    &format!("{} failed", wire_command.command_type()),
-                    error,
-                ),
+                if thread
+                    .title_regeneration
+                    .as_ref()
+                    .and_then(Option::as_ref)
+                    .is_none_or(|pending| &pending.request_id != request_id)
+                {
+                    return;
+                }
             }
+        }
+        if client.connection_state().get() == kiln_client::supervisor::ConnectionState::Offline {
+            return;
+        }
+        let updated = tokio::select! {
+            updated = changes.changed() => updated,
+            updated = connection.changed() => updated,
+        };
+        if !updated {
             return;
         }
     }
@@ -2509,6 +2646,7 @@ impl Backend for ClientBackend {
         if let Some(on) = hub.worktrunk {
             let _ = tx.try_send(Update::WorktrunkSetting(on));
         }
+        let _ = tx.try_send(Update::TextGenerationSettings(hub.text_generation.clone()));
         hub.subscribers.push(tx);
         rx
     }
@@ -2565,6 +2703,9 @@ impl Backend for ClientBackend {
             }
             Command::SetLinkedEnvironments { enabled } => self.set_linked_environments(enabled),
             Command::SetWorktrunk { enabled } => self.set_worktrunk(enabled),
+            Command::SetTextGenerationModel { selection } => {
+                self.set_text_generation_model(selection)
+            }
             Command::SetLimitRecoverySetting { setting, enabled } => {
                 self.set_limit_recovery_setting(setting, enabled)
             }
