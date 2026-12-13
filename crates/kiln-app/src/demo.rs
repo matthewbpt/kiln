@@ -540,6 +540,7 @@ impl Backend for DemoBackend {
 
     fn execute(&self, command: Command) {
         match command {
+            Command::OpenEditor(_) => {}
             Command::SetLinkedEnvironments { enabled } => {
                 let mut inner = self.inner.lock().unwrap();
                 inner.linked_environments = enabled;

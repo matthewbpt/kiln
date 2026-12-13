@@ -114,7 +114,7 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .min_w(px(200.))
+                    .min_w_0()
                     .child(
                         div()
                             .id("thread-title")
@@ -167,6 +167,7 @@ impl Workspace {
                 claim_press(div().flex().flex_none().items_center().gap_3())
                     .children(self.tasks_button(&thread.id, &tokens, cx))
                     .children(self.git_actions_control(&thread.id, &tokens, cx))
+                    .children(self.editor_control(&thread.id, cx))
                     .child(
                         div()
                             .id("toggle-right-panel")

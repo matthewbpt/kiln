@@ -534,6 +534,9 @@ impl Workspace {
                 PaletteAction::NewThread => self.new_thread(&NewThread, window, cx),
                 PaletteAction::ToggleTerminal => self.toggle_terminal(&ToggleTerminal, window, cx),
                 PaletteAction::ToggleDiff => self.toggle_diff(&ToggleDiff, window, cx),
+                PaletteAction::OpenEditor => {
+                    self.open_preferred_editor(&super::OpenEditor, window, cx)
+                }
                 PaletteAction::ToggleFiles => self.toggle_files(&ToggleFiles, window, cx),
                 PaletteAction::AddProject => self.open_add_project(None, window, cx),
                 PaletteAction::AddEnvironment => self.open_add_environment(window, cx),

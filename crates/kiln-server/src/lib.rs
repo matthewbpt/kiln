@@ -15,6 +15,7 @@ pub mod attachments;
 pub mod auth;
 mod capability_models;
 pub mod cli;
+pub mod editor;
 pub mod effects;
 pub mod environment;
 pub mod git_actions;
@@ -107,6 +108,10 @@ pub struct ServerOptions {
     pub access_request_ttl: Duration,
     /// Names the Tailscale node an access request came from. `None`: not looked up.
     pub tailscale_status: Option<peer::TailscaleStatus>,
+    /// Host editor lookup and launch inputs. Defaults to this computer.
+    pub editor_host: Option<editor::EditorHost>,
+    /// SSH reachability probes. Defaults to this computer.
+    pub ssh_host: Option<editor::SshHost>,
     /// How pull requests are read from their code host. `None`: the GitHub CLI (`gh`).
     pub source_control: Option<Arc<dyn pull_requests::SourceControl>>,
     /// Who writes commit messages and pull request text for git actions. `None`: the Claude CLI,
@@ -143,6 +148,8 @@ impl ServerOptions {
             tailscale_status: Some(peer::TailscaleStatus(Arc::new(
                 peer::access_requests::system_tailscale_status,
             ))),
+            editor_host: None,
+            ssh_host: None,
             source_control: None,
             text_generation: None,
             scheduler: None,
@@ -172,6 +179,10 @@ pub(crate) struct ServerState {
     pub attachments: attachments::AttachmentStore,
     /// `ServerSettings` and `server.updateSettings`.
     pub settings: settings_store::ServerSettings,
+    pub editor: Arc<editor::EditorHost>,
+    pub editor_discovery: editor::EditorDiscovery,
+    pub ssh_host: editor::SshHost,
+    pub tailscale_status: Option<peer::TailscaleStatus>,
 }
 
 /// A server that has loaded its home directory but is not listening yet.
@@ -252,6 +263,18 @@ impl App {
             terminals,
             connections: Arc::new(access::Connections::new()),
             attachments,
+            editor: Arc::new(
+                options
+                    .editor_host
+                    .clone()
+                    .unwrap_or_else(editor::EditorHost::system),
+            ),
+            editor_discovery: editor::EditorDiscovery::default(),
+            ssh_host: options
+                .ssh_host
+                .clone()
+                .unwrap_or_else(editor::SshHost::system),
+            tailscale_status: options.tailscale_status.clone(),
             settings: settings_store::ServerSettings::open(
                 &options.home,
                 links.clone(),
@@ -307,6 +330,7 @@ impl App {
     pub fn default_registry(&self) -> Registry {
         let mut registry = Registry::default();
         methods::register(&mut registry, self.state.clone());
+        editor::register(&mut registry, self.state.editor.clone());
         access::register(&mut registry, self.state.clone());
         orchestration_rpc::register(&mut registry, &self.state.orchestrator);
         secrets::register(&mut registry, &self.state.orchestrator);

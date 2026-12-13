@@ -17,7 +17,7 @@ use super::workspaces::SwitchWorkspace;
 use super::{
     CloseFileTab, CloseOverlay, ComposerMenuAccept, ComposerMenuDismiss, ComposerMenuNext,
     ComposerMenuPrevious, FindInFile, NewTerminal, NewThread, NewThreadInCurrentProject,
-    NewThreadWithoutProject, NextFileTab, OpenFilePalette, OpenSettings, PaletteNext,
+    NewThreadWithoutProject, NextFileTab, OpenEditor, OpenFilePalette, OpenSettings, PaletteNext,
     PalettePrevious, PreviousFileTab, Quit, SelectNextThread, SelectPreviousThread,
     SettingsSectionFirst, SettingsSectionLast, SettingsSectionNext, SettingsSectionPrevious,
     ToggleCommandPalette, ToggleDiff, ToggleFiles, ToggleSettled, ToggleTerminal, ToggleUsage,
@@ -106,6 +106,12 @@ fn table() -> Vec<Spec> {
             .named("New Thread in Current Project"),
         spec("secondary-alt-n", NewThreadWithoutProject, None).named("New Thread Without Project"),
         spec("secondary-k", ToggleCommandPalette, None).named("Toggle Command Palette"),
+        spec(
+            "secondary-o",
+            OpenEditor,
+            Some("Workspace && !Settings && !Palette"),
+        )
+        .named("Open in Editor"),
         spec("secondary-j", ToggleTerminal, None).named("Toggle Terminal"),
         spec("secondary-d", ToggleDiff, None).named("Toggle Diff"),
         spec("secondary-shift-e", ToggleFiles, None).named("Toggle Files"),
@@ -247,6 +253,7 @@ pub(super) fn bindings(platform: Platform) -> Vec<Binding> {
         let letters: Vec<char> = specs
             .iter()
             .filter_map(|s| plain_secondary_letter(s.keys))
+            .filter(|letter| !matches!(letter, 'o' | 'u'))
             .collect();
         for s in &specs {
             let Some(letter) = plain_secondary_letter(s.keys) else {
@@ -258,8 +265,8 @@ pub(super) fn bindings(platform: Platform) -> Vec<Binding> {
                 label: None,
                 context: Some(TERMINAL.into()),
             });
-            // Usage stays out of the terminal altogether (as T3's `!terminalFocus`).
-            if letter == 'u' {
+            // Usage and Open in Editor stay out of the terminal.
+            if !letters.contains(&letter) {
                 continue;
             }
             out.push(Binding {
@@ -296,8 +303,8 @@ mod tests {
     // Not `super::*`: it would bring `gpui_kit::test` in over the built-in `#[test]`.
     use super::{
         Binding, CloseFileTab, FindInFile, NewTerminal, NewThread, NewThreadInCurrentProject,
-        OpenSettings, Platform, Quit, SelectNextThread, TERMINAL, ToggleCommandPalette, ToggleDiff,
-        ToggleFiles, ToggleTerminal, ToggleUsage, bindings,
+        OpenEditor, OpenSettings, Platform, Quit, SelectNextThread, TERMINAL, ToggleCommandPalette,
+        ToggleDiff, ToggleFiles, ToggleTerminal, ToggleUsage, bindings,
     };
     use gpui_kit::{Action, NoAction};
 
@@ -363,7 +370,7 @@ mod tests {
         letters.sort();
         assert_eq!(
             letters,
-            ["d", "f", "j", "k", "n", "p", "q", "u", "w"],
+            ["d", "f", "j", "k", "n", "o", "p", "q", "u", "w"],
             "the plain ctrl-letter chords the app binds"
         );
     }
@@ -395,6 +402,27 @@ mod tests {
             assert_eq!(usage[0].context.as_deref(), Some("Workspace && !Terminal"));
             assert!(find(&table, keys, Some(TERMINAL)).all(|b| is(b, NoAction)));
         }
+    }
+
+    #[test]
+    fn opening_the_editor_keeps_linux_terminal_ctrl_o_and_new_thread() {
+        let linux = bindings(Platform::Linux);
+        let mac = bindings(Platform::Mac);
+        let context = Some("Workspace && !Settings && !Palette");
+        assert!(find(&mac, "cmd-o", context).any(|b| is(b, OpenEditor)));
+        assert!(find(&linux, "ctrl-o", context).any(|b| is(b, OpenEditor)));
+        assert!(find(&linux, "ctrl-o", Some(TERMINAL)).any(|b| is(b, NoAction)));
+        assert!(find(&linux, "ctrl-shift-o", None).any(|b| is(b, NewThread)));
+        assert!(
+            find(&linux, "ctrl-shift-o", Some(TERMINAL))
+                .next()
+                .is_none()
+        );
+        assert!(
+            find(&linux, "ctrl-alt-shift-o", Some(TERMINAL))
+                .next()
+                .is_none()
+        );
     }
 
     #[test]

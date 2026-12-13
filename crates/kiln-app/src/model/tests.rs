@@ -2987,3 +2987,86 @@ fn an_external_checkout_joins_its_existing_repository_group() {
         Some(work.as_str())
     );
 }
+
+#[test]
+fn editor_control_resolves_the_thread_folder_and_keeps_the_saved_editor() {
+    use super::editor::{EditorConfig, EditorControl, EditorEffect, EditorUnavailable};
+    use kiln_protocol::editor::{EditorId, RemoteOpenTarget, RemoteOpenTargetKind};
+
+    let mut state = state();
+    let local = ThreadId::new("a1");
+    let remote = ThreadId::new("r1");
+    assert!(matches!(
+        state.editor_control(&remote),
+        EditorControl::Unavailable(EditorUnavailable::NoRoute(_))
+    ));
+    assert!(matches!(
+        state.editor_control(&local),
+        EditorControl::Unavailable(EditorUnavailable::NoEditors)
+    ));
+    state.apply(Update::EditorConfig {
+        environment_id: EnvironmentId::new("local"),
+        config: EditorConfig {
+            installed: vec![EditorId::Zed, EditorId::VsCode],
+            targets: Vec::new(),
+        },
+    });
+    let remote_config = EditorConfig {
+        installed: vec![EditorId::VsCodeInsiders],
+        targets: vec![RemoteOpenTarget {
+            kind: RemoteOpenTargetKind::Tailscale,
+            host: "sol.tail.ts.net".into(),
+            username: Some("dev".into()),
+        }],
+    };
+    state.apply(Update::EditorConfig {
+        environment_id: EnvironmentId::new("remote"),
+        config: remote_config,
+    });
+    let Some(Command::OpenEditor(EditorEffect::Local(input))) = state.open_editor(&local) else {
+        panic!("the local checkout should open via RPC");
+    };
+    assert_eq!(
+        (input.editor, input.cwd.as_str()),
+        (EditorId::VsCode, "/src/a")
+    );
+    assert!(state.choose_editor(&local, EditorId::Zed));
+    let mut worktree = state.thread(&remote).unwrap().clone();
+    worktree.worktree_path = Some("/worktrees/my branch".into());
+    state.apply(Update::ThreadUpserted(worktree));
+    assert!(matches!(
+        state.editor_control(&remote),
+        EditorControl::Ready {
+            ssh_hint: Some(_),
+            ..
+        }
+    ));
+    let Some(Command::OpenEditor(EditorEffect::Remote {
+        url,
+        environment_id,
+        ..
+    })) = state.open_editor(&remote)
+    else {
+        panic!("a remote worktree should open in a local editor using a URL");
+    };
+    assert_eq!(url, "zed://ssh/dev@sol.tail.ts.net/worktrees/my%20branch");
+    state.apply(Update::EditorOpened {
+        result: Ok(Some(environment_id)),
+    });
+    assert!(matches!(
+        state.editor_control(&remote),
+        EditorControl::Ready { ssh_hint: None, .. }
+    ));
+    state.apply(Update::EditorConfig {
+        environment_id: EnvironmentId::new("local"),
+        config: EditorConfig::default(),
+    });
+    assert!(matches!(
+        state.editor_control(&remote),
+        EditorControl::Ready {
+            preferred: EditorId::VsCode,
+            ..
+        }
+    ));
+    assert_eq!(state.last_editor(), Some(EditorId::Zed));
+}

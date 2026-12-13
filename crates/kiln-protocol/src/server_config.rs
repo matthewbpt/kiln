@@ -102,7 +102,9 @@ pub struct ServerConfig {
     pub keybindings: Vec<Value>,
     pub issues: Vec<Value>,
     pub providers: Vec<Value>,
-    pub available_editors: Vec<Value>,
+    pub available_editors: Vec<crate::editor::EditorId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_open_targets: Option<Vec<crate::editor::RemoteOpenTarget>>,
     pub observability: ServerObservability,
     /// `ServerSettings`; see [`default_server_settings`].
     pub settings: Value,

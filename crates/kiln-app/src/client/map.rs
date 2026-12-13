@@ -2198,7 +2198,8 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
         | Command::LoadMarkdownImage { .. }
         | Command::LoadHtmlRender { .. }
         | Command::UpdateModelFavorites { .. }
-        | Command::OpenHtmlRender { .. } => None,
+        | Command::OpenHtmlRender { .. }
+        | Command::OpenEditor(_) => None,
     }
 }
 

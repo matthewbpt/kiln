@@ -7722,3 +7722,53 @@ fn the_import_wizard_picks_cli_sessions_and_imports_the_ticked_one(cx: &mut Test
         ))
     );
 }
+
+#[gpui_kit::test]
+fn editor_header_menu_sets_preference_and_primary_button_opens_it(cx: &mut TestAppContext) {
+    use kiln_app::model::{
+        EnvironmentId,
+        editor::{EditorConfig, EditorEffect},
+    };
+    use kiln_protocol::editor::EditorId;
+
+    let (window, workspace, commands, _, pushed) = open_with_hooks(cx);
+    let tx = pushed.borrow().clone().unwrap();
+    tx.try_send(Update::EditorConfig {
+        environment_id: EnvironmentId::new("env-local"),
+        config: EditorConfig {
+            installed: vec![EditorId::VsCode, EditorId::Zed],
+            ..Default::default()
+        },
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("editor-open").label(), Some("Open in VS Code"));
+        assert_eq!(window.find("editor-choose").label(), Some("Choose editor"));
+        window.click("editor-choose", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("popup-menu").is_some());
+        window.press("down", cx);
+        window.press("down", cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            workspace.read(cx).state().last_editor(),
+            Some(EditorId::Zed)
+        );
+        assert_eq!(window.find("editor-open").label(), Some("Open in Zed"));
+        assert!(
+            !commands
+                .borrow()
+                .iter()
+                .any(|command| matches!(command, Command::OpenEditor(_)))
+        );
+        window.click("editor-open", cx);
+    })
+    .unwrap();
+    assert!(matches!(
+        commands.borrow().last(),
+        Some(Command::OpenEditor(EditorEffect::Local(input))) if input.editor == EditorId::Zed
+    ));
+}

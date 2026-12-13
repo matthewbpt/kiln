@@ -1,6 +1,7 @@
 //! Wire types shared with T3 Code (`packages/contracts`). No I/O.
 
 pub mod auth;
+pub mod editor;
 pub mod http;
 pub mod ids;
 pub mod import;
