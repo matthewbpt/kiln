@@ -60,6 +60,8 @@ impl Workspace {
     ) {
         let prefs = Preferences::load(&path);
         self.preferences_path = Some(path);
+        self.state.editor.last_editor = prefs.last_editor;
+        self.state.editor.opened_over_ssh = prefs.opened_over_ssh;
         self.state.set_default_model(prefs.default_model);
         self.state.set_list_mode(prefs.sidebar_mode);
         self.state.restore_workspace_preferences(prefs.workspaces);
@@ -92,6 +94,8 @@ impl Workspace {
     /// The preferences as they stand.
     pub(super) fn current_preferences(&self, cx: &App) -> Preferences {
         Preferences {
+            last_editor: self.state.last_editor(),
+            opened_over_ssh: self.state.editor.opened_over_ssh.clone(),
             theme: theme::preference(cx),
             sidebar_mode: self.state.list_mode(),
             confirmations: self.state.confirmations(),

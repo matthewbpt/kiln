@@ -7,6 +7,7 @@ use super::{EnvironmentId, ProjectId, ThreadId};
 pub enum PaletteAction {
     NewThread,
     ToggleTerminal,
+    OpenEditor,
     ToggleDiff,
     ToggleFiles,
     AddProject,

@@ -18,6 +18,7 @@ mod composer_state;
 pub mod diff;
 pub mod discovery;
 pub mod draft;
+pub mod editor;
 pub mod files;
 pub mod git_actions;
 pub mod import;
@@ -130,6 +131,13 @@ pub struct Snapshot {
 pub enum Update {
     Snapshot(Snapshot),
     EnvironmentUpserted(Environment),
+    EditorConfig {
+        environment_id: EnvironmentId,
+        config: editor::EditorConfig,
+    },
+    EditorOpened {
+        result: Result<Option<EnvironmentId>, String>,
+    },
     /// Drops the environment with everything under it (projects, threads).
     EnvironmentRemoved(EnvironmentId),
     /// The first shell snapshot may arrive after the backend's subscription snapshot.
@@ -374,6 +382,7 @@ pub enum Update {
 /// An intent for the backend, produced by [`AppState`] methods.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
+    OpenEditor(editor::EditorEffect),
     UpdateModelFavorites {
         environment_id: EnvironmentId,
         patch: serde_json::Value,
@@ -906,6 +915,7 @@ pub enum ProjectChange {
 /// What [`AppState::apply`] changed that a view may need to react to.
 #[derive(Debug, Default)]
 pub struct ApplyOutcome {
+    pub editor_preferences_changed: bool,
     /// A URL the browser should open ([`Update::OpenUrl`]).
     pub open_url: Option<String>,
     pub transcript_changes: Vec<(ThreadId, TranscriptChange)>,
@@ -961,6 +971,7 @@ pub enum ComposerAction {
 
 #[derive(Default)]
 pub struct AppState {
+    pub(crate) editor: editor::EditorState,
     thread_search: search::ThreadSearch,
     /// The message a search hit opened, until the user dismisses it.
     find_target: Option<search::FindTarget>,
@@ -1184,7 +1195,24 @@ impl AppState {
                     None => self.environments.push(env),
                 }
             }
+            Update::EditorConfig {
+                environment_id,
+                config,
+            } => {
+                self.editor.configs.insert(environment_id, config);
+            }
+            Update::EditorOpened { result } => match result {
+                Ok(Some(environment_id)) => {
+                    out.editor_preferences_changed = self
+                        .editor
+                        .opened_over_ssh
+                        .insert(environment_id.as_str().to_owned());
+                }
+                Ok(None) => {}
+                Err(message) => out.action_error = Some(message),
+            },
             Update::EnvironmentRemoved(id) => {
+                self.editor.configs.remove(&id);
                 self.forget_linked_via(&id);
                 self.environments.retain(|e| e.id != id);
                 self.pending_project_workspaces
@@ -2417,7 +2445,16 @@ impl AppState {
                 &shortcut("N"),
             ));
         }
-        if self.selected.is_some() {
+        if let Some(thread) = self.selected() {
+            if let editor::EditorControl::Ready { preferred, .. } = self.editor_control(thread)
+                && let Some(editor) = preferred.supported()
+            {
+                items.push(PaletteItem::action(
+                    A::OpenEditor,
+                    &format!("Open in {}", editor.label),
+                    &shortcut("O"),
+                ));
+            }
             items.push(PaletteItem::action(
                 A::ToggleTerminal,
                 "Toggle terminal",

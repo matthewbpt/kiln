@@ -13,6 +13,7 @@ mod composer_menu;
 mod confirm_settings;
 mod diff_panel;
 mod draft;
+mod editor;
 mod environment_dialog;
 mod files;
 mod git_actions;
@@ -87,6 +88,7 @@ actions!(
         ToggleTerminal,
         ToggleDiff,
         ToggleFiles,
+        OpenEditor,
         NewTerminal,
         CloseFileTab,
         NextFileTab,
@@ -630,7 +632,7 @@ impl Workspace {
         if environments_changed {
             self.usage_follow_environments();
         }
-        if outcome.workspace_membership_changed {
+        if outcome.workspace_membership_changed || outcome.editor_preferences_changed {
             self.save_preferences(cx);
         }
         for load in self.state.take_attachment_loads() {
@@ -1159,6 +1161,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::toggle_terminal))
             .on_action(cx.listener(Self::toggle_diff))
             .on_action(cx.listener(Self::toggle_files))
+            .on_action(cx.listener(Self::open_preferred_editor))
             .on_action(cx.listener(Self::new_terminal))
             .on_action(cx.listener(Self::close_overlay))
             .on_action(cx.listener(Self::close_file_tab_action))
@@ -1232,7 +1235,7 @@ impl Render for Workspace {
                     ),
             )
             .child(main)
-            .children(self.render_right_panel(cx))
+            .children(self.render_right_panel(window, cx))
             .children(window_controls)
             .when(self.settings_open, |d| {
                 d.child(self.render_settings(window, cx))

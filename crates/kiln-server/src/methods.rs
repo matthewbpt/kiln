@@ -82,7 +82,10 @@ pub(crate) fn register(registry: &mut Registry, state: Arc<ServerState>) {
         AuthScope::OrchestrationRead,
         move |_, _: AnyPayload| {
             let state = get_config_state.clone();
-            async move { Ok(server_config(&state)) }
+            async move {
+                refresh_editor_discovery(&state);
+                Ok(server_config(&state))
+            }
         },
     );
 
@@ -165,11 +168,21 @@ pub(crate) fn register(registry: &mut Registry, state: Arc<ServerState>) {
             // the snapshot is read, so no change falls between them).
             let mut settings = config_state.settings.subscribe();
             settings.mark_unchanged();
-            let mut config = server_config(&config_state);
-            if usage_command {
-                crate::providers::with_usage_limits_command(&mut config.providers);
-            }
-            let snapshot = ServerConfigStreamEvent::snapshot(config);
+            let editors = config_state.editor_discovery.editors();
+            let targets = config_state.editor_discovery.targets();
+            let initial = discovery_snapshot(&config_state, usage_command);
+            refresh_editor_discovery(&config_state);
+            let discovery = stream::unfold(
+                (config_state.clone(), editors, targets),
+                move |(state, mut editors, mut targets)| async move {
+                    tokio::select! {
+                        change = editors.changed() => change.ok()?,
+                        change = targets.changed() => change.ok()?,
+                    }
+                    let snapshot = discovery_snapshot(&state, usage_command);
+                    Some((Ok(snapshot), (state, editors, targets)))
+                },
+            );
             let state = config_state.clone();
             let settings_updates = stream::unfold(settings, |mut settings| async move {
                 settings.changed().await.ok()?;
@@ -204,8 +217,11 @@ pub(crate) fn register(registry: &mut Registry, state: Arc<ServerState>) {
                     },
                 })
             });
-            stream::iter([RpcResult::Ok(snapshot)])
-                .chain(stream::select(updates, settings_updates))
+            stream::iter([RpcResult::Ok(initial)])
+                .chain(stream::select(
+                    discovery,
+                    stream::select(updates, settings_updates),
+                ))
                 .chain(stream::pending())
         },
     );
@@ -249,6 +265,22 @@ fn now() -> String {
     Timestamp::from(chrono::Utc::now()).to_string()
 }
 
+fn refresh_editor_discovery(state: &ServerState) {
+    state.editor_discovery.refresh(
+        &state.editor,
+        &state.ssh_host,
+        state.tailscale_status.clone(),
+    );
+}
+
+fn discovery_snapshot(state: &ServerState, usage_command: bool) -> ServerConfigStreamEvent {
+    let mut config = server_config(state);
+    if usage_command {
+        crate::providers::with_usage_limits_command(&mut config.providers);
+    }
+    ServerConfigStreamEvent::snapshot(config)
+}
+
 fn server_config(state: &ServerState) -> ServerConfig {
     let home = state.home.display();
     let mut settings = state.settings.current();
@@ -268,7 +300,8 @@ fn server_config(state: &ServerState) -> ServerConfig {
             .inner
             .providers
             .server_providers(&state.home, &now()),
-        available_editors: Vec::new(),
+        available_editors: state.editor_discovery.editors().borrow().clone(),
+        remote_open_targets: state.editor_discovery.targets().borrow().clone(),
         observability: ServerObservability {
             logs_directory_path: format!("{home}/logs"),
             local_tracing_enabled: false,

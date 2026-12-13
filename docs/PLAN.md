@@ -20,7 +20,6 @@ Status: `todo` / `wip`. When a ticket is merged to main, move its row to [`DONE.
 | RUN1 | kiln-server, kiln-providers, kiln-app | Quitting Kiln can leave provider processes running. Seen on 2026-12-11 after a restart: a Claude CLI with parent PID 1 and `--permission-mode bypassPermissions` still alive, and a REL1 session that kept editing and committing in its worktree next to the resumed one. End provider process trees on shutdown, and clear survivors of an unclean exit before resuming a thread | todo |
 | DFT1 | kiln-app | Moving a new-thread draft to another machine drops its attachments (`set_draft_machine`, `model/draft.rs`: text, branch name and mode move, attachments do not). Also: if re-reading worktrees fails for a restored draft, sending stays blocked and the error does not say that reopening the picker retries (`model/draft/worktrees.rs`) | todo |
 | USE3 | kiln-client | Unverified: Settings → Usage may stay on "Scanning…" if a read never answers, as the requests have no timeout (`kiln-client/src/usage/mod.rs`) | todo |
-| OPEN1 | kiln-server, kiln-app | Open the worktree or checkout in VS Code or Zed. Spec: [`OPEN1`](specs/OPEN1-open-in-editor.md) | todo |
 | IMG1 | kiln-app | View sent image attachments by clicking them. Spec: [`IMG1`](specs/IMG1-image-viewer.md) | todo |
 
 ## Backlog

@@ -6,6 +6,7 @@
 //! *selected* thread's projection into transcript updates. Commands are mapped to protocol
 //! commands and dispatched on the tokio runtime.
 
+mod editor;
 mod git_actions;
 mod import;
 pub mod map;
@@ -180,6 +181,7 @@ struct Hub {
     /// Whether the local server makes worktrees with worktrunk, for late subscribers.
     worktrunk: Option<bool>,
     text_generation: Option<crate::model::TextGenerationSettings>,
+    editors: HashMap<EnvironmentId, crate::model::editor::EditorConfig>,
 }
 
 impl Hub {
@@ -205,7 +207,14 @@ impl Hub {
             Update::EnvironmentUpserted(env) => {
                 upsert(&mut s.environments, env.clone(), |e| &e.id);
             }
+            Update::EditorConfig {
+                environment_id,
+                config,
+            } => {
+                self.editors.insert(environment_id.clone(), config.clone());
+            }
             Update::EnvironmentRemoved(id) => {
+                self.editors.remove(id);
                 s.environments.retain(|e| &e.id != id);
                 s.catalogs.retain(|(env, _)| env != id);
                 let gone: Vec<ProjectId> = s
@@ -582,6 +591,7 @@ async fn watch_environment(shared: Arc<Shared>, client: Arc<EnvironmentClient>) 
     let mut config = client.config().subscribe();
     let mut mirror = EnvMirror::default();
     let mut catalog: Option<Catalog> = None;
+    let mut editors = None;
     let mut linked_setting: Option<bool> = None;
     let mut limit_settings: Option<crate::model::LimitRecoverySettings> = None;
     let mut worktrunk_setting: Option<bool> = None;
@@ -617,6 +627,22 @@ async fn watch_environment(shared: Arc<Shared>, client: Arc<EnvironmentClient>) 
         };
         for update in updates {
             shared.broadcast(update);
+        }
+        let next_editors = client
+            .config()
+            .read()
+            .as_ref()
+            .map(|config| crate::model::editor::EditorConfig {
+                installed: config.available_editors.clone(),
+                targets: config.remote_open_targets.clone().unwrap_or_default(),
+            })
+            .unwrap_or_default();
+        if editors.as_ref() != Some(&next_editors) {
+            editors = Some(next_editors.clone());
+            shared.broadcast(Update::EditorConfig {
+                environment_id: EnvironmentId::new(id.as_str()),
+                config: next_editors,
+            });
         }
         let next = client.config().read().as_ref().map(|c| {
             let mut catalog = Catalog::from_wire(&c.providers);
@@ -2395,6 +2421,7 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::SetThreadBranch { thread_id, .. }
         | Command::RenameThread { thread_id, .. } => thread_id.clone(),
         Command::AddEnvironment { .. }
+        | Command::OpenEditor(_)
         | Command::Import(_)
         | Command::CreateProject { .. }
         | Command::LaunchThread { .. }
@@ -2647,6 +2674,12 @@ impl Backend for ClientBackend {
             let _ = tx.try_send(Update::WorktrunkSetting(on));
         }
         let _ = tx.try_send(Update::TextGenerationSettings(hub.text_generation.clone()));
+        for (environment_id, config) in &hub.editors {
+            let _ = tx.try_send(Update::EditorConfig {
+                environment_id: environment_id.clone(),
+                config: config.clone(),
+            });
+        }
         hub.subscribers.push(tx);
         rx
     }
@@ -2654,6 +2687,7 @@ impl Backend for ClientBackend {
     fn execute(&self, command: Command) {
         match command {
             Command::AddEnvironment { target, code } => self.add_environment(target, code),
+            Command::OpenEditor(effect) => self.open_editor(effect),
             Command::Import(request) => self.import(request),
             Command::RemoveEnvironment { environment_id } => {
                 if self.shared.local_environment_id.as_deref() != Some(environment_id.as_str())

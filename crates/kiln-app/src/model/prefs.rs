@@ -112,6 +112,8 @@ impl Default for Confirmations {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Preferences {
+    pub last_editor: Option<kiln_protocol::editor::EditorId>,
+    pub opened_over_ssh: std::collections::BTreeSet<String>,
     pub theme: ThemePreference,
     pub sidebar_mode: SidebarListMode,
     pub confirmations: Confirmations,
@@ -240,6 +242,8 @@ impl Preferences {
     pub fn to_json(&self) -> Value {
         json!({
             "theme": self.theme.wire(),
+            "lastEditor": self.last_editor,
+            "editorSshOpened": self.opened_over_ssh,
             "sidebarListMode": self.sidebar_mode.wire(),
             "confirmThreadArchive": self.confirmations.thread_archive,
             "confirmThreadDelete": self.confirmations.thread_delete,
@@ -260,6 +264,9 @@ impl Preferences {
 
     pub fn from_json(value: &Value) -> Self {
         Self {
+            last_editor: serde_json::from_value(value["lastEditor"].clone()).unwrap_or_default(),
+            opened_over_ssh: serde_json::from_value(value["editorSshOpened"].clone())
+                .unwrap_or_default(),
             theme: value
                 .get("theme")
                 .and_then(Value::as_str)
@@ -349,6 +356,8 @@ mod tests {
     #[test]
     fn preferences_round_trip_through_json_and_the_file() {
         let prefs = Preferences {
+            last_editor: Some(kiln_protocol::editor::EditorId::Zed),
+            opened_over_ssh: ["remote".to_owned()].into(),
             theme: ThemePreference::Dark,
             sidebar_mode: SidebarListMode::ByProject,
             confirmations: Confirmations {

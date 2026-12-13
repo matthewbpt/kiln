@@ -448,9 +448,11 @@ nullable field.
   | `keybindings` | `ResolvedKeybindingsConfig`; `[]` is fine |
   | `issues` | `ServerConfigIssues`; `[]` |
   | `providers` | `ServerProviders`; `[]` |
-  | `availableEditors` | `EditorId[]`; `[]` |
+  | `availableEditors` | Installed `EditorId[]` in T3 order. Empty while discovery runs or if no supported editor is installed. |
   | `observability` | `{logsDirectoryPath, localTracingEnabled, otlpTracesEnabled, otlpMetricsEnabled, otlpLogsEnabled}` |
   | `settings` | `ServerSettings`, a large struct with defaults. Encode the TS `DEFAULT_SERVER_SETTINGS` as in the fixture. |
+
+  Optional `remoteOpenTargets` advertises SSH routes as `{kind: "tailscale" | "mdns", host, username?}[]` in preference order. Kiln serves cached discovery values for 60 s and sends a fresh `snapshot` when either result changes. See [Open in editor](open-in-editor.md).
 
   Optional feature flags (absent = unsupported) are `shellThreadFamilies`, `shellOlderSettled`,
   `shellResumeCompletionMarker`, `threadResumeCompletionMarker`, `threadSnapshotPagination`,
