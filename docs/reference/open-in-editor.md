@@ -16,7 +16,8 @@ new config snapshots so clients can connect while the probes run.
   after checking that it still exists. The RPC accepts a folder or file path and
   an optional line and column, requires `orchestration:operate`, and returns
   `null` after spawning the editor. Its errors use T3's
-  `ExternalLauncher*Error` tags.
+  `ExternalLauncher*Error` tags. Other valid T3 editor IDs return
+  `ExternalLauncherUnsupportedEditorError`.
 - Other environments use local editors and the first SSH route in
   `remoteOpenTargets`. The app uses the system URL opener. VS Code is the remote
   fallback when local discovery finds no editors. The menu explains the SSH key

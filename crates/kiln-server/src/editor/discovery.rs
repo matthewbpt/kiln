@@ -1,11 +1,12 @@
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use kiln_protocol::editor::{EditorId, RemoteOpenTarget, RemoteOpenTargetKind};
 use serde_json::Value;
 use tokio::sync::watch;
+use tokio::time::Instant;
 
 use super::EditorHost;
 use crate::peer::TailscaleStatus;
@@ -103,8 +104,8 @@ impl SshHost {
         }
 
         Self {
-            hostname: output("/bin/hostname", &[]).unwrap_or_default(),
-            username: output("/usr/bin/id", &["-un"]),
+            hostname: output("hostname", &[]).unwrap_or_default(),
+            username: output("id", &["-un"]),
             listening: Arc::new(|ip| {
                 TcpStream::connect_timeout(&SocketAddr::new(ip, 22), Duration::from_millis(250))
                     .is_ok()
@@ -214,9 +215,12 @@ impl EditorDiscovery {
         self.editors
             .start(async move { editor_host.available_editors().await });
         let (host, ssh) = (host.clone(), ssh.clone());
+        let already_advertised = self.targets.value.borrow().is_some();
         self.targets.start(async move {
             let targets = ssh.discover(host, tailscale).await;
-            (!targets.is_empty()).then_some(targets)
+            // Keep the initial empty result optional. Once advertised, send an empty list
+            // when the host loses its SSH routes so clients can clear the previous list.
+            (already_advertised || !targets.is_empty()).then_some(targets)
         });
     }
 

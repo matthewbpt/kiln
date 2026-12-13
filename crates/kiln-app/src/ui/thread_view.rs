@@ -165,9 +165,9 @@ impl Workspace {
             )
             .child(
                 claim_press(div().flex().flex_none().items_center().gap_3())
-                    .children(self.tasks_button(&thread.id, &tokens, cx))
-                    .children(self.git_actions_control(&thread.id, &tokens, cx))
                     .children(self.editor_control(&thread.id, cx))
+                    .children(self.git_actions_control(&thread.id, &tokens, cx))
+                    .children(self.tasks_button(&thread.id, &tokens, cx))
                     .child(
                         div()
                             .id("toggle-right-panel")

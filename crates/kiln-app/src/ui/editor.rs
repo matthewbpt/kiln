@@ -6,6 +6,9 @@ use gpui_kit::*;
 use super::{OpenEditor, Workspace};
 use crate::model::{ThreadId, editor::EditorControl};
 
+/// Width for the split button, header padding, and the back button on a tight thread pane.
+pub(super) const EDITOR_HEADER_WIDTH: f32 = 236.;
+
 impl Workspace {
     pub(super) fn open_preferred_editor(
         &mut self,
@@ -55,6 +58,7 @@ impl Workspace {
         let main = Button::new("editor-open")
             .outline()
             .small()
+            .compact()
             .label(label)
             .tab_stop(true)
             .accessibility_label(name)
@@ -66,6 +70,7 @@ impl Workspace {
         let menu = Button::new("editor-choose")
             .outline()
             .small()
+            .compact()
             .icon(IconName::ChevronDown)
             .tab_stop(true)
             .accessibility_label("Choose editor")

@@ -1,8 +1,8 @@
 //! Discover and launch the host's supported editors without a shell.
 
 use std::collections::{BTreeMap, HashSet};
-use std::ffi::{OsStr, OsString};
-use std::os::unix::fs::PermissionsExt;
+use std::ffi::{CString, OsStr, OsString};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -29,13 +29,22 @@ pub enum EditorPlatform {
     Linux,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct EditorHost {
     platform: EditorPlatform,
     env: BTreeMap<OsString, OsString>,
     home: PathBuf,
     /// Application bundle roots on macOS and system executable directories on Linux.
     roots: Vec<PathBuf>,
+}
+
+impl std::fmt::Debug for EditorHost {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("EditorHost")
+            .field("platform", &self.platform)
+            .finish_non_exhaustive()
+    }
 }
 
 struct ResolvedCommand {
@@ -110,8 +119,7 @@ impl EditorHost {
                 .filter(|path| executable(path))
                 .enumerate()
             {
-                let probe = candidate == Path::new("zed")
-                    || candidate.file_name() == Some(OsStr::new("zed"));
+                let probe = candidate.file_name() == Some(OsStr::new("zed"));
                 if !tested.insert(path.clone()) || (probe && !self.is_zed(&path).await) {
                     continue;
                 }
@@ -198,7 +206,10 @@ impl EditorHost {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        if self.env.contains_key(OsStr::new("APPIMAGE")) {
+        if ["APPIMAGE", "APPDIR"]
+            .iter()
+            .any(|key| self.env.contains_key(OsStr::new(key)))
+        {
             for key in ["APPIMAGE", "APPDIR", "ARGV0", "OWD"] {
                 command.env_remove(key);
             }
@@ -260,7 +271,12 @@ impl EditorHost {
             })?;
         let target = input.cwd.strip_prefix("~/").map_or_else(
             || input.cwd.clone(),
-            |rest| self.home.join(rest).to_string_lossy().into_owned(),
+            |rest| {
+                self.home
+                    .join(rest.trim_start_matches('/'))
+                    .to_string_lossy()
+                    .into_owned()
+            },
         );
         let args = editor_args(editor.style, target, &input);
         let mut process = self.command(&command.path);
@@ -284,7 +300,10 @@ impl EditorHost {
                 target: input.cwd,
                 command: command.name,
                 args,
-                cause: json!({"name": "PlatformError", "message": format!("ChildProcess.spawn: {detail}")}),
+                cause: Box::new(json!({
+                    "name": "PlatformError",
+                    "message": format!("ChildProcess.spawn: {detail}"),
+                })),
             }
         })?;
         tokio::spawn(async move {
@@ -295,8 +314,14 @@ impl EditorHost {
 }
 
 fn executable(path: &Path) -> bool {
-    path.metadata()
-        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+    if !path.is_file() {
+        return false;
+    }
+    let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: path is a NUL-terminated string valid for the duration of the call.
+    unsafe { libc::access(path.as_ptr(), libc::X_OK) == 0 }
 }
 
 fn is_versioned_bundle(filename: &OsStr, name: &str) -> bool {

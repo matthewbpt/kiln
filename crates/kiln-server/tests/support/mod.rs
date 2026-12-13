@@ -44,8 +44,21 @@ pub fn options(home: &std::path::Path) -> ServerOptions {
     ));
     // Never a model: commit messages and pull request text come from the plain-words writer.
     options.text_generation = Some(Arc::new(kiln_server::git_actions::text::Heuristic));
-    // Never the real `tailscale` CLI.
+    // Keep host discovery out of tests that expect a recorded config stream. Editor and SSH
+    // discovery tests override these with their own installation and listener fixtures.
     options.tailscale_status = None;
+    options.editor_host = Some(kiln_server::editor::EditorHost::new(
+        kiln_server::editor::EditorPlatform::Linux,
+        std::iter::empty::<(&str, &str)>(),
+        home.to_path_buf(),
+        Vec::new(),
+    ));
+    options.ssh_host = Some(kiln_server::editor::SshHost::new(
+        "test-host".into(),
+        None,
+        |_| false,
+        || false,
+    ));
     // Never the user's own transcripts, and never the price list on the network.
     options.usage_roots = Some(kiln_server::usage::Roots::within(&home.join("agents")));
     options.usage_prices = Arc::new(kiln_server::usage::StaticPrices::default());

@@ -1235,7 +1235,7 @@ impl Render for Workspace {
                     ),
             )
             .child(main)
-            .children(self.render_right_panel(cx))
+            .children(self.render_right_panel(window, cx))
             .children(window_controls)
             .when(self.settings_open, |d| {
                 d.child(self.render_settings(window, cx))

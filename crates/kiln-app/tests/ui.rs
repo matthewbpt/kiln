@@ -7731,21 +7731,29 @@ fn editor_header_menu_sets_preference_and_primary_button_opens_it(cx: &mut TestA
     };
     use kiln_protocol::editor::EditorId;
 
-    let (window, workspace, commands, _, pushed) = open_with_hooks(cx);
+    let (window, workspace, commands, _, pushed) = open_sized(cx, size(px(880.), px(800.)));
     let tx = pushed.borrow().clone().unwrap();
     tx.try_send(Update::EditorConfig {
         environment_id: EnvironmentId::new("env-local"),
         config: EditorConfig {
-            installed: vec![EditorId::VsCode, EditorId::Zed],
+            installed: vec![EditorId::VsCodeInsiders, EditorId::Zed],
             ..Default::default()
         },
     })
     .unwrap();
     cx.run_until_parked();
     cx.update_window(window.into(), |_, window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.show_right_panel(kiln_app::model::PanelView::Files, cx);
+        });
         window.render_frame(cx);
-        assert_eq!(window.find("editor-open").label(), Some("Open in VS Code"));
-        assert_eq!(window.find("editor-choose").label(), Some("Choose editor"));
+        assert_eq!(
+            window.find("editor-open").label(),
+            Some("Open in VS Code Insiders")
+        );
+        let chevron = window.find("editor-choose");
+        assert_eq!(chevron.label(), Some("Choose editor"));
+        assert!(chevron.bounds().right() <= window.find("right-panel").bounds().left());
         window.click("editor-choose", cx);
         window.render_frame(cx);
         assert!(window.try_find("popup-menu").is_some());

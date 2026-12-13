@@ -60,7 +60,7 @@ enum Destination<'a> {
     Ssh(&'a RemoteOpenTarget),
 }
 
-struct Ready<'a> {
+struct EditorChoice<'a> {
     root: WorkspaceRoot,
     destination: Destination<'a>,
     machine: &'a str,
@@ -69,7 +69,10 @@ struct Ready<'a> {
 }
 
 impl AppState {
-    fn editor_ready(&self, thread: &ThreadId) -> Result<Option<Ready<'_>>, EditorUnavailable> {
+    fn editor_ready(
+        &self,
+        thread: &ThreadId,
+    ) -> Result<Option<EditorChoice<'_>>, EditorUnavailable> {
         if self.is_drafting() {
             return Ok(None);
         }
@@ -115,7 +118,7 @@ impl AppState {
             .last_editor
             .filter(|editor| editors.contains(editor))
             .unwrap_or(first);
-        Ok(Some(Ready {
+        Ok(Some(EditorChoice {
             root,
             destination,
             machine: &environment.label,

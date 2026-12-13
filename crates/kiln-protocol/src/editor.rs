@@ -1,6 +1,6 @@
 //! T3's external editor contract (`packages/contracts/src/editor.ts`).
 
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::num::NonZeroU64;
 
 use serde::{Deserialize, Deserializer, Serialize};
@@ -169,7 +169,7 @@ fn optional_value<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     T::deserialize(de).map(Some)
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "_tag")]
 pub enum LauncherError {
     #[serde(rename = "ExternalLauncherCommandNotFoundError")]
@@ -178,12 +178,46 @@ pub enum LauncherError {
     Unsupported { editor: EditorId },
     #[serde(rename = "ExternalLauncherEditorSpawnError")]
     Spawn {
-        editor: EditorId,
-        target: String,
         command: String,
         args: Vec<String>,
-        cause: Value,
+        cause: Box<Value>,
+        editor: EditorId,
+        target: String,
     },
+}
+
+impl fmt::Display for EditorId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let wire_id = serde_json::to_string(self).map_err(|_| fmt::Error)?;
+        formatter.write_str(wire_id.trim_matches('"'))
+    }
+}
+
+impl fmt::Display for LauncherError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CommandNotFound { command, .. } => {
+                write!(formatter, "Editor command not found: {command}")
+            }
+            Self::Unsupported { editor } => write!(formatter, "Unsupported editor: {editor}"),
+            Self::Spawn {
+                command,
+                args,
+                editor,
+                target,
+                ..
+            } => {
+                write!(
+                    formatter,
+                    "Failed to launch '{target}' in {editor} with '{command}"
+                )?;
+                for arg in args {
+                    write!(formatter, " {arg}")?;
+                }
+                formatter.write_char('\'')
+            }
+        }
+    }
 }
 
 fn encode_component(value: &str) -> String {
@@ -212,10 +246,8 @@ pub fn build_remote_open_url(
     } else {
         format!("/{posix}")
     };
-    let path = if editor.id == EditorId::Zed
-        && (rooted.starts_with("/C:/") || rooted.starts_with("/c:/"))
-        && !path.starts_with('/')
-    {
+    let windows_system_drive = matches!(path.as_bytes(), [b'c' | b'C', b':', b'/' | b'\\', ..]);
+    let path = if editor.id == EditorId::Zed && windows_system_drive {
         &rooted[3..]
     } else {
         &rooted

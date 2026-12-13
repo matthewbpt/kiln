@@ -90,6 +90,7 @@ impl Workspace {
 
     pub(super) fn render_right_panel(
         &mut self,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
         let panel = self.state.right_panel();
@@ -137,6 +138,14 @@ impl Workspace {
                 .child(label)
         };
 
+        let window_width = window.viewport_size().width;
+        let mut max_width = window_width * 0.55;
+        if self.state.selected_file_root().is_some() && !self.state.is_drafting() {
+            max_width = max_width.min(
+                (window_width - self.sidebar_width - px(super::editor::EDITOR_HEADER_WIDTH))
+                    .max(px(0.)),
+            );
+        }
         Some(
             div()
                 .id("right-panel")
@@ -146,7 +155,7 @@ impl Workspace {
                 .flex_none()
                 .w(self.right_panel_width)
                 // A narrow window never pushes the panel (and its close button) off screen.
-                .max_w(relative(0.55))
+                .max_w(max_width)
                 .h_full()
                 .border_l_1()
                 .border_color(tokens.border)
