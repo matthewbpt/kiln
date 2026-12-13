@@ -17,5 +17,6 @@ pub mod provider;
 pub mod replay;
 pub mod skills;
 pub mod transport;
+pub mod vibe;
 
 pub use error::{ProviderError, Result};

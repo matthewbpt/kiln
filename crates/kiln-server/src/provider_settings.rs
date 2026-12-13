@@ -37,7 +37,7 @@ pub struct DriverInfo {
     pub launch_args: bool,
 }
 
-pub const DRIVERS: [DriverInfo; 3] = [
+pub const DRIVERS: [DriverInfo; 4] = [
     DriverInfo {
         kind: "claudeAgent",
         display_name: "Claude",
@@ -59,6 +59,13 @@ pub const DRIVERS: [DriverInfo; 3] = [
         home_env: None,
         launch_args: false,
     },
+    DriverInfo {
+        kind: "vibe",
+        display_name: "Vibe",
+        binary: "vibe-acp",
+        home_env: Some("VIBE_HOME"),
+        launch_args: false,
+    },
 ];
 
 pub fn driver_info(kind: &str) -> Option<DriverInfo> {
@@ -69,7 +76,7 @@ pub fn driver_info(kind: &str) -> Option<DriverInfo> {
 fn default_enabled_for_driver(driver: &str) -> bool {
     !matches!(
         driver,
-        "cursor" | "grok" | "fx" | "kiro" | "muse" | "pi" | "opencode" | "antigravity"
+        "cursor" | "grok" | "fx" | "kiro" | "muse" | "pi" | "opencode" | "antigravity" | "vibe"
     )
 }
 

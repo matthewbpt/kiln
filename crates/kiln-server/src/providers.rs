@@ -992,7 +992,7 @@ fn locate(binary: &str) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-/// Claude, Codex and Antigravity, with the models shown before they report their own.
+/// Claude, Codex, Antigravity and Vibe, with the models shown before they report their own.
 fn real_drivers() -> Vec<DriverSpec> {
     provider_settings::DRIVERS
         .iter()
@@ -1009,6 +1009,10 @@ fn real_drivers() -> Vec<DriverSpec> {
                 driver_kind::CODEX => (
                     Arc::new(kiln_providers::codex::CodexDriver),
                     vec![model("gpt-5.4", "GPT-5.4", true)],
+                ),
+                driver_kind::VIBE => (
+                    Arc::new(kiln_providers::vibe::VibeDriver),
+                    vec![model("mistral-large-4", "Mistral Large 4", true)],
                 ),
                 _ => (
                     Arc::new(kiln_providers::antigravity::AntigravityDriver),
