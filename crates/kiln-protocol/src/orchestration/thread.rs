@@ -281,6 +281,30 @@ pub struct TitleRegeneration {
     pub started_at: Timestamp,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TitleRegenerationStatus {
+    Renamed,
+    Unchanged,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TitleRegenerationOutcome {
+    pub status: TitleRegenerationStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LastTitleRegeneration {
+    #[serde(flatten)]
+    pub outcome: TitleRegenerationOutcome,
+    pub request_id: CommandId,
+    pub completed_at: Timestamp,
+}
+
 /// The payload of `thread.visit-recorded`: read state only.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

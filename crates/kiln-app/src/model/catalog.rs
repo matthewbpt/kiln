@@ -53,6 +53,7 @@ pub struct ModelEntry {
     pub is_default: bool,
     pub custom: bool,
     pub legacy: bool,
+    pub supports_text_generation: bool,
     pub short_name: Option<String>,
     pub sub_provider: Option<String>,
     pub options: Vec<OptionDescriptor>,
@@ -78,6 +79,7 @@ pub struct ProviderInstance {
     /// The provider can rewind a conversation (`supportsConversationRollback`), which "edit from
     /// here" needs.
     pub supports_rollback: bool,
+    pub supports_text_generation: bool,
     /// The account's allowance windows (`usageLimits`), when the server reports them.
     pub usage_limits: Option<super::usage::UsageLimits>,
     /// Who it is signed in as, for grouping limits by account.
@@ -186,6 +188,7 @@ fn model(v: &Value) -> Option<ModelEntry> {
         is_default: v["isDefault"] == true,
         custom: v["isCustom"] == true,
         legacy: v["isLegacy"] == true,
+        supports_text_generation: v["supportsTextGeneration"] != false,
         short_name: str_of(v, "shortName").map(str::to_owned),
         sub_provider: str_of(v, "subProvider").map(str::to_owned),
         options: v
@@ -291,6 +294,8 @@ fn instance(v: &Value) -> Option<ProviderInstance> {
             .unwrap_or_default(),
         skills: skills(v),
         supports_rollback: flag("supportsConversationRollback", false),
+        supports_text_generation: flag("supportsTextGeneration", true)
+            && !v["usageLimits"]["zeroSpendCap"].as_bool().unwrap_or(false),
         usage_limits: super::usage::UsageLimits::from_wire(v),
         account: {
             let auth = |key: &str| {
@@ -341,6 +346,7 @@ impl Catalog {
                     accent_color: None,
                     usable: true,
                     supports_rollback: false,
+                    supports_text_generation: true,
                     usage_limits: None,
                     account: ProviderAccount::default(),
                     note: None,
@@ -354,6 +360,7 @@ impl Catalog {
                             is_default: i == 0,
                             custom: false,
                             legacy: false,
+                            supports_text_generation: true,
                             short_name: None,
                             sub_provider: None,
                             options: Vec::new(),
@@ -364,6 +371,33 @@ impl Catalog {
                 })
                 .collect(),
         }
+    }
+
+    pub fn for_text_generation(&self) -> Self {
+        let now = chrono::Utc::now();
+        let mut catalog = self.clone();
+        catalog.instances.retain(|provider| {
+            provider.usable
+                && provider.supports_text_generation
+                && provider.usage_limits.as_ref().is_none_or(|limits| {
+                    !limits.windows.iter().any(|window| {
+                        window.used_percent >= 100.0
+                            && window.resets_at.is_none_or(|reset| reset > now)
+                    })
+                })
+        });
+        for provider in &mut catalog.instances {
+            provider
+                .models
+                .retain(|model| model.supports_text_generation);
+            for model in &mut provider.models {
+                model.options.retain(|option| {
+                    matches!(option.id(), "effort" | "reasoningEffort")
+                        || option.id().to_ascii_lowercase().contains("think")
+                });
+            }
+        }
+        catalog
     }
 
     pub fn is_empty(&self) -> bool {

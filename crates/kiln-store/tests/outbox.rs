@@ -520,3 +520,42 @@ fn an_exhausted_expired_lease_is_failed_even_with_nothing_to_claim() {
     assert_eq!(idle_for(&t), None);
     assert_eq!(t.store.outbox_claim_transactions(), before);
 }
+
+#[test]
+fn title_claims_leave_capacity_and_the_thread_lane_free() {
+    let t = common::open();
+    for row in [
+        effect("title-a", "a", "thread-title.generate"),
+        effect("title-b", "b", "thread-title.generate"),
+        effect("turn-a", "a", "provider-turn.start"),
+    ] {
+        t.store.enqueue_effect(&row).unwrap();
+    }
+    let take = |worker| match t
+        .store
+        .claim_effect_in_lane(
+            worker,
+            lease(),
+            kiln_store::EffectLane::Both { title_limit: 1 },
+        )
+        .unwrap()
+    {
+        kiln_store::EffectClaim::Claimed(record) => *record,
+        claim => panic!("expected a claim, found {claim:?}"),
+    };
+    let title = take("first");
+    assert_eq!(title.effect_id, "title-a");
+    assert_eq!(take("second").effect_id, "turn-a");
+    assert!(matches!(
+        t.store
+            .claim_effect_in_lane(
+                "third",
+                lease(),
+                kiln_store::EffectLane::Both { title_limit: 1 }
+            )
+            .unwrap(),
+        kiln_store::EffectClaim::Idle { .. }
+    ));
+    t.store.succeed_effect(&title).unwrap();
+    assert_eq!(take("first").effect_id, "title-b");
+}

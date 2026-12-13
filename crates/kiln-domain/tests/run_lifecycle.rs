@@ -995,3 +995,44 @@ fn background_work_lands_on_the_provider_thread_and_the_shell() {
         .unwrap();
     assert_eq!(h.shell().pending_background_tasks, Some(vec![]));
 }
+
+#[test]
+fn title_completion_only_applies_to_the_current_request() {
+    let mut h = Harness::with_thread();
+    let regenerate = |id: &str| {
+        json!({
+            "type": "thread.metadata.update", "threadId": "thread-1",
+            "commandId": id, "regenerateTitle": true,
+        })
+    };
+    let complete = |id: &str| {
+        json!({
+            "type": "thread.title.regeneration.complete", "threadId": "thread-1",
+            "commandId": format!("{id}:title-complete"), "requestId": id,
+            "title": "Generated title", "outcome": {"status": "renamed"},
+        })
+    };
+    h.dispatch(regenerate("old")).unwrap();
+    h.dispatch(json!({
+        "type": "thread.metadata.update", "threadId": "thread-1",
+        "commandId": "rename", "title": "My title",
+    }))
+    .unwrap();
+    assert!(h.dispatch(complete("old")).unwrap().events.is_empty());
+    assert_eq!(h.projection().thread.title, "My title");
+    h.dispatch(regenerate("current")).unwrap();
+    assert_eq!(h.dispatch(complete("current")).unwrap().events.len(), 1);
+    let thread = &h.projection().thread;
+    assert_eq!(thread.title, "Generated title");
+    assert_eq!(thread.title_renamed, Some(false));
+    assert_eq!(thread.title_regeneration, Some(None));
+    let outcome = thread
+        .last_title_regeneration
+        .as_ref()
+        .unwrap()
+        .as_ref()
+        .unwrap();
+    assert_eq!(outcome["status"], "renamed");
+    assert_eq!(outcome["requestId"], "current");
+    assert!(outcome["completedAt"].is_string());
+}

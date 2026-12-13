@@ -7722,3 +7722,89 @@ fn the_import_wizard_picks_cli_sessions_and_imports_the_ticked_one(cx: &mut Test
         ))
     );
 }
+
+#[gpui_kit::test]
+fn the_title_model_picker_filters_models_and_saves_or_resets_the_local_setting(
+    cx: &mut TestAppContext,
+) {
+    use kiln_app::model::{
+        EnvironmentId, TextGenerationSettings, catalog::Catalog, default_text_generation_model,
+        settings_nav::SettingsSection,
+    };
+    let (window, workspace, commands, _, pushed) = open_with_hooks(cx);
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        workspace.update(cx, |ws, cx| {
+            ws.open_settings_at(SettingsSection::Threads, window, cx)
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("text-generation-model").is_none());
+    });
+    let wire = serde_json::json!([
+        {"instanceId": "codex", "models": [
+            {"slug": "codex-text", "name": "Codex Text"},
+            {"slug": "session-only", "supportsTextGeneration": false}
+        ]},
+        {"instanceId": "antigravity", "supportsTextGeneration": false, "models": [
+            {"slug": "g-model"}
+        ]}
+    ]);
+    let catalog = Catalog::from_wire(wire.as_array().unwrap()).for_text_generation();
+    assert!(catalog.model("codex", "session-only").is_none());
+    assert!(catalog.instance("antigravity").is_none());
+    let tx = pushed.borrow().clone().unwrap();
+    tx.try_send(Update::TextGenerationSettings(Some(
+        TextGenerationSettings {
+            selection: default_text_generation_model(),
+            environment: EnvironmentId::new("local"),
+            catalog,
+        },
+    )))
+    .unwrap();
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.click("text-generation-model", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("picker-model-none").is_none());
+        assert!(window.try_find("reset-text-generation-model").is_some());
+        // The text model does not have a built-in favorite.
+        window.click(("model-provider", 1usize), cx);
+        window.render_frame(cx);
+        window.click(("picker-model", 0usize), cx);
+        window.render_frame(cx);
+        assert!(commands.borrow().iter().any(|command| matches!(command,
+            Command::SetTextGenerationModel { selection } if selection.model == "codex-text")));
+        window.click("text-generation-model", cx);
+        window.render_frame(cx);
+        window.click("reset-text-generation-model", cx);
+        assert!(commands.borrow().iter().any(|command| matches!(command,
+            Command::SetTextGenerationModel { selection } if selection == &default_text_generation_model())));
+    });
+    tx.try_send(Update::TextGenerationModelSaveFailed(
+        "Could not save.".into(),
+    ))
+    .unwrap();
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("text-generation-model-error").is_some());
+        assert_eq!(
+            workspace
+                .read(cx)
+                .state()
+                .text_generation
+                .as_ref()
+                .unwrap()
+                .selection,
+            default_text_generation_model()
+        );
+    });
+    tx.try_send(Update::TitleRegenerationNotice("Sign in again.".into()))
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read(|cx| workspace.read(cx).notice().map(str::to_owned)),
+        Some("Sign in again.".into())
+    );
+}

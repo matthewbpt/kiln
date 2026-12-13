@@ -33,7 +33,7 @@ pub struct DriverInfo {
     pub binary: &'static str,
     /// The variable `config.homePath` sets.
     pub home_env: Option<&'static str>,
-    /// Whether `config.launchArgs` applies (T3's Claude and Codex settings have it).
+    /// Whether `config.launchArgs` applies.
     pub launch_args: bool,
 }
 
@@ -56,8 +56,8 @@ pub const DRIVERS: [DriverInfo; 3] = [
         kind: "antigravity",
         display_name: "Antigravity",
         binary: "agy",
-        home_env: None,
-        launch_args: false,
+        home_env: Some("GEMINI_HOME"),
+        launch_args: true,
     },
 ];
 

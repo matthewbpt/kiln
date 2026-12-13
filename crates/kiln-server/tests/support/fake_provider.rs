@@ -155,6 +155,7 @@ impl FakeProvider {
             is_custom: false,
             is_legacy: None,
             is_default: Some(true),
+            supports_text_generation: None,
             capabilities: Some(ModelCapabilities {
                 option_descriptors: vec![OptionDescriptor::Select {
                     id: "effort".into(),

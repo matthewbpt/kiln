@@ -16,6 +16,7 @@ pub mod pending;
 pub mod provider;
 pub mod replay;
 pub mod skills;
+pub mod text_generation;
 pub mod transport;
 
 pub use error::{ProviderError, Result};

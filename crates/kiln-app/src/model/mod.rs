@@ -239,6 +239,10 @@ pub enum Update {
     /// Whether this computer's server makes worktrees with worktrunk (`worktreeManager` is
     /// `"worktrunk"`, Settings → Threads), as its config reports it.
     WorktrunkSetting(bool),
+    /// The local server's text generation model and its available choices.
+    TextGenerationSettings(Option<TextGenerationSettings>),
+    TextGenerationModelSaveFailed(String),
+    TitleRegenerationNotice(String),
     /// The answer to a [`Command::CreatePairingLink`].
     PairingLinkCreated(Result<CreatedPairing, String>),
     /// The machines a [`Command::DiscoverMachines`] found.
@@ -794,6 +798,9 @@ pub enum Command {
     SetWorktrunk {
         enabled: bool,
     },
+    SetTextGenerationModel {
+        selection: ModelSelection,
+    },
     /// Make a one-time pairing link for `base_url` (one of the server's addresses); answered by
     /// [`Update::PairingLinkCreated`].
     CreatePairingLink {
@@ -1056,6 +1063,8 @@ pub struct AppState {
     limit_recovery_settings: Option<LimitRecoverySettings>,
     /// Whether the local server makes worktrees with worktrunk; `None` until it reports.
     worktrunk_enabled: Option<bool>,
+    pub text_generation: Option<TextGenerationSettings>,
+    pub text_generation_error: Option<String>,
     scheduled: ScheduledTasks,
     created_pairing: Option<Result<CreatedPairing, String>>,
     /// Threads the user confirmed deleting, until the server reports them gone.
@@ -1083,6 +1092,22 @@ pub struct AppState {
     git: HashMap<ThreadId, ThreadGit>,
     /// Settings → Providers: the local server's provider instances; `None` until it reports.
     provider_settings: Option<providers::ProviderSettings>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextGenerationSettings {
+    pub selection: ModelSelection,
+    pub catalog: Catalog,
+    pub environment: EnvironmentId,
+}
+
+pub fn default_text_generation_model() -> ModelSelection {
+    let settings = kiln_protocol::server_config::default_server_settings();
+    let selection = serde_json::from_value(
+        settings[kiln_server::settings_store::TEXT_GENERATION_MODEL].clone(),
+    )
+    .expect("bundled text generation selection");
+    crate::client::map::model_selection(&selection)
 }
 
 fn fallback_catalog() -> &'static Catalog {
@@ -1406,6 +1431,11 @@ impl AppState {
                 self.limit_recovery_settings = Some(settings)
             }
             Update::WorktrunkSetting(on) => self.worktrunk_enabled = Some(on),
+            Update::TextGenerationSettings(settings) => self.text_generation = settings,
+            Update::TextGenerationModelSaveFailed(error) => {
+                self.text_generation_error = Some(error)
+            }
+            Update::TitleRegenerationNotice(message) => out.action_error = Some(message),
             Update::ProviderSettings(settings) => self.provider_settings = Some(settings),
             Update::PairingLinkCreated(result) => self.created_pairing = Some(result),
             Update::MachinesDiscovered(machines) => {

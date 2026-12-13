@@ -1,7 +1,7 @@
 //! `OrchestrationV2Command`: what clients send to `orchestration.dispatchCommand`.
 //!
 //! Every command has a client-generated `commandId`, the idempotency key. Integration commands
-//! this build does not interpret (pull requests, issues, title regeneration) keep their fields
+//! this build does not interpret (pull requests and issues) keep their fields
 //! as raw JSON. A `type` that is not a public command fails to decode, as upstream rejects it.
 //! The server-only `OrchestrationV2InternalCommand`s are not modelled here.
 
@@ -282,7 +282,15 @@ commands! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         linked_pull_request: Option<LinkedPullRequest>,
     },
-    ThreadTitleRegenerationComplete = "thread.title.regeneration.complete" (Map<String, Value>),
+    ThreadTitleRegenerationComplete = "thread.title.regeneration.complete" {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        request_id: CommandId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outcome: Option<super::thread::TitleRegenerationOutcome>,
+    },
     ThreadRuntimeModeSet = "thread.runtime-mode.set" {
         command_id: CommandId,
         thread_id: ThreadId,

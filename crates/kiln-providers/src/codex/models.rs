@@ -28,6 +28,7 @@ fn listed_model(model: &Value) -> Option<ProviderModel> {
         is_custom: false,
         is_legacy: None,
         is_default: model["isDefault"].as_bool().filter(|d| *d),
+        supports_text_generation: model["supportsTextGeneration"].as_bool(),
         capabilities: Some(ModelCapabilities {
             option_descriptors: option_descriptors(model),
         }),

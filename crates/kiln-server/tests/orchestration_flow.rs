@@ -398,3 +398,279 @@ async fn a_thread_subscription_resumes_after_a_disconnect_without_losing_events(
         "{first}"
     );
 }
+
+type TitleCall = (
+    Value,
+    String,
+    tokio::sync::oneshot::Sender<Result<String, String>>,
+);
+
+#[derive(Debug)]
+struct ScriptedTitles(tokio::sync::mpsc::UnboundedSender<TitleCall>);
+
+#[async_trait::async_trait]
+impl kiln_server::git_actions::text::TextGeneration for ScriptedTitles {
+    async fn thread_title(
+        &self,
+        input: &kiln_server::git_actions::text::ThreadTitleInput<'_>,
+    ) -> Result<String, String> {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        self.0
+            .send((input.selection.clone(), input.request.prompt.into(), reply))
+            .unwrap();
+        result.await.unwrap()
+    }
+
+    async fn commit_message(
+        &self,
+        _: &kiln_server::git_actions::text::CommitInput<'_>,
+    ) -> Result<kiln_server::git_actions::text::GeneratedCommit, String> {
+        unreachable!("these tests only write titles")
+    }
+
+    async fn pull_request(
+        &self,
+        _: &kiln_server::git_actions::text::PullRequestInput<'_>,
+    ) -> Result<kiln_server::git_actions::text::GeneratedPullRequest, String> {
+        unreachable!("these tests only write titles")
+    }
+}
+
+async fn title_harness(
+    home: tempfile::TempDir,
+    fake: &FakeProvider,
+) -> (Harness, tokio::sync::mpsc::UnboundedReceiver<TitleCall>) {
+    let (send, receive) = tokio::sync::mpsc::unbounded_channel();
+    let harness = Harness::start_fake_in_with(home, fake, |options| {
+        options.effect_workers = 1;
+        options.text_generation = Some(std::sync::Arc::new(ScriptedTitles(send)));
+    })
+    .await;
+    (harness, receive)
+}
+
+async fn title_call(receive: &mut tokio::sync::mpsc::UnboundedReceiver<TitleCall>) -> TitleCall {
+    tokio::time::timeout(Duration::from_secs(8), receive.recv())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn title_outcome(rpc: &mut Rpc, stream: u64, request: &str) -> Value {
+    rpc.next_matching(stream, |item| {
+        event_type(item) == Some("thread.metadata-updated")
+            && item["event"]["payload"]["lastTitleRegeneration"]["requestId"] == request
+    })
+    .await["event"]["payload"]
+        .clone()
+}
+
+#[tokio::test]
+async fn title_generation_leaves_a_stand_in_and_lets_the_turn_handle_approvals() {
+    let fake = FakeProvider::new();
+    let (harness, mut titles) = title_harness(tempfile::tempdir().unwrap(), &fake).await;
+    let repo = init_repo();
+    let mut rpc = harness.rpc().await;
+    let project = create_project(&mut rpc, repo.path()).await;
+    rpc.ok(
+        "server.updateSettings",
+        json!({"patch": {"threadTitleInstructions": "  Use sentence case.  "}}),
+    )
+    .await;
+    fake.script(|ctx| approval_then_reply(ctx, "req-title", "the assistant answer"));
+    let launched = rpc
+        .ok(
+            "orchestration.launchThread",
+            launch(&project, "launch-title", Some("inspect the caching bug")),
+        )
+        .await;
+    let thread = launched["threadId"].as_str().unwrap();
+    let (selection, prompt, complete) = title_call(&mut titles).await;
+    assert_eq!(
+        selection,
+        json!({"instanceId": "claudeAgent", "model": "claude-haiku-5-5"})
+    );
+    assert!(prompt.contains("Use sentence case."));
+    assert_eq!(
+        launched["projection"]["thread"]["title"],
+        "inspect the caching bug"
+    );
+    let stream = rpc
+        .subscribe("orchestration.subscribeThread", json!({"threadId": thread}))
+        .await;
+    let snapshot = rpc.next(stream).await;
+    assert!(snapshot["projection"]["thread"]["titleRegeneration"].is_object());
+    if !snapshot["projection"]["runtimeRequests"]
+        .as_array()
+        .is_some_and(|requests| {
+            requests
+                .iter()
+                .any(|request| request["id"] == "req-title" && request["status"] == "pending")
+        })
+    {
+        rpc.next_matching(stream, |item| {
+            event_type(item) == Some("runtime-request.updated")
+                && item["event"]["payload"]["status"] == "pending"
+        })
+        .await;
+    }
+
+    rpc.ok(
+        "orchestration.dispatchCommand",
+        json!({
+            "type": "runtime-request.respond", "commandId": "approve-title", "threadId": thread,
+            "requestId": "req-title", "decision": "accept",
+        }),
+    )
+    .await;
+    rpc.next_matching(stream, |item| {
+        event_type(item) == Some("run.updated") && item["event"]["payload"]["status"] == "completed"
+    })
+    .await;
+    complete.send(Ok("\"Caching regression\"".into())).unwrap();
+    let result = rpc
+        .next_matching(stream, |item| {
+            event_type(item) == Some("thread.metadata-updated")
+                && item["event"]["payload"]["title"] == "Caching regression"
+        })
+        .await;
+    assert_eq!(result["event"]["payload"]["titleRenamed"], false);
+    assert_eq!(result["event"]["payload"]["titleRegeneration"], Value::Null);
+
+    for (id, answer, status) in [
+        ("rename-title", Ok("Cache key regression".into()), "renamed"),
+        ("keep-title", Ok("Cache key regression".into()), "unchanged"),
+        (
+            "fail-title",
+            Err("connection failed\nSign in again.\n".into()),
+            "failed",
+        ),
+    ] {
+        rpc.ok("orchestration.dispatchCommand", json!({
+            "type": "thread.metadata.update", "threadId": thread, "commandId": id, "regenerateTitle": true,
+        })).await;
+        let (_, prompt, reply) = title_call(&mut titles).await;
+        assert!(prompt.contains("the assistant answer"));
+        assert!(prompt.contains("The previous title was"));
+        reply.send(answer).unwrap();
+        let result = title_outcome(&mut rpc, stream, id).await;
+        assert_eq!(result["lastTitleRegeneration"]["status"], status);
+        assert_eq!(result["title"], "Cache key regression");
+        if status == "failed" {
+            assert_eq!(result["lastTitleRegeneration"]["message"], "Sign in again.");
+        }
+    }
+
+    rpc.ok("orchestration.dispatchCommand", json!({
+        "type": "thread.metadata.update", "threadId": thread, "commandId": "race-title", "regenerateTitle": true,
+    })).await;
+    let (_, _, late) = title_call(&mut titles).await;
+    rpc.ok("orchestration.dispatchCommand", json!({
+        "type": "thread.metadata.update", "threadId": thread, "commandId": "user-rename", "title": "My cache notes",
+    })).await;
+    let _ = late.send(Ok("Late answer".into()));
+    let stream = rpc
+        .subscribe("orchestration.subscribeThread", json!({"threadId": thread}))
+        .await;
+    let state = rpc.next(stream).await;
+    assert_eq!(state["projection"]["thread"]["title"], "My cache notes");
+    assert_eq!(state["projection"]["thread"]["titleRenamed"], true);
+    assert_eq!(
+        state["projection"]["thread"]["titleRegeneration"],
+        Value::Null
+    );
+}
+
+#[tokio::test]
+async fn pending_title_generation_restarts_and_deletion_cancels_the_model() {
+    let fake = FakeProvider::new();
+    let (harness, mut titles) = title_harness(tempfile::tempdir().unwrap(), &fake).await;
+    let repo = init_repo();
+    let mut rpc = harness.rpc().await;
+    let project = create_project(&mut rpc, repo.path()).await;
+    fake.script(|ctx| reply(ctx, "done"));
+    let launched = rpc
+        .ok(
+            "orchestration.launchThread",
+            launch(&project, "launch-again", Some("Find the leak")),
+        )
+        .await;
+    let thread = launched["threadId"].as_str().unwrap();
+    let (_, _, mut reply) = title_call(&mut titles).await;
+    drop(rpc);
+    let home = tokio::time::timeout(Duration::from_secs(8), harness.stop())
+        .await
+        .unwrap();
+    reply.closed().await;
+    let (harness, mut titles) = title_harness(home, &fake).await;
+    let (_, _, reply) = title_call(&mut titles).await;
+    let mut rpc = harness.rpc().await;
+    let stream = rpc
+        .subscribe("orchestration.subscribeThread", json!({"threadId": thread}))
+        .await;
+    rpc.next(stream).await;
+    reply.send(Ok("Allocation leak".into())).unwrap();
+    rpc.next_matching(stream, |item| {
+        event_type(item) == Some("thread.metadata-updated")
+            && item["event"]["payload"]["title"] == "Allocation leak"
+    })
+    .await;
+
+    rpc.ok("orchestration.dispatchCommand", json!({
+        "type": "thread.metadata.update", "threadId": thread, "commandId": "title-before-delete", "regenerateTitle": true,
+    })).await;
+    let (_, _, mut reply) = title_call(&mut titles).await;
+    rpc.ok(
+        "orchestration.dispatchCommand",
+        json!({
+            "type": "thread.delete", "threadId": thread, "commandId": "delete-with-title",
+        }),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(8), reply.closed())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn initial_titles_retry_transient_failures_and_keep_the_seed_after_a_refusal() {
+    let fake = FakeProvider::new();
+    let (harness, mut titles) = title_harness(tempfile::tempdir().unwrap(), &fake).await;
+    let repo = init_repo();
+    let mut rpc = harness.rpc().await;
+    let project = create_project(&mut rpc, repo.path()).await;
+    fake.script(|ctx| reply(ctx, "done"));
+    let launched = rpc
+        .ok(
+            "orchestration.launchThread",
+            launch(&project, "launch-retry", Some("Investigate checkout lag")),
+        )
+        .await;
+    let thread = launched["threadId"].as_str().unwrap();
+    let stream = rpc
+        .subscribe("orchestration.subscribeThread", json!({"threadId": thread}))
+        .await;
+    rpc.next(stream).await;
+    for answer in [
+        "Temporary connection error",
+        "Temporary process error",
+        "401 Unauthorized",
+    ] {
+        let (_, _, reply) = title_call(&mut titles).await;
+        reply.send(Err(answer.into())).unwrap();
+    }
+    let complete = rpc
+        .next_matching(stream, |item| {
+            event_type(item) == Some("thread.metadata-updated")
+                && item["event"]["payload"]["titleRegeneration"] == Value::Null
+        })
+        .await;
+    assert_eq!(
+        complete["event"]["payload"]["title"],
+        "Investigate checkout lag"
+    );
+    assert_eq!(
+        complete["event"]["payload"]["lastTitleRegeneration"],
+        Value::Null
+    );
+}
