@@ -1615,6 +1615,8 @@ fn settings_show_built_in_tailscale_with_its_sign_in_link_and_address(cx: &mut T
                 .try_find("address-https://kiln.tail1234.ts.net")
                 .is_some()
         );
+        let copy = window.find_by_label("Copy address https://kiln.tail1234.ts.net");
+        assert_eq!(copy.role(), Some(gpui::Role::Button));
         // The pairing link is made for the tailnet device.
         window.click("create-pairing-link", cx);
     });

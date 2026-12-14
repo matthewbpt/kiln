@@ -144,15 +144,18 @@ async fn poll_status(node: std::sync::Weak<EmbeddedNode>) {
         let mut pause = Duration::from_secs(1);
         if let Ok(Ok(json)) = read
             && let Some(status) = Status::from_ipn_json(&json)
-            && !strong.settled()
         {
             if matches!(status, Status::Running { .. }) {
                 pause = Duration::from_secs(5);
             }
             *strong.last_json.lock().unwrap() = Some(json);
+            // Checked under the watch's lock: a close meanwhile is never overwritten.
             strong.status.send_if_modified(|current| {
-                let changed = *current != status;
-                *current = status;
+                let settled = matches!(current, Status::Stopped | Status::Failed { .. });
+                let changed = !settled && *current != status;
+                if changed {
+                    *current = status;
+                }
                 changed
             });
         }
@@ -224,7 +227,13 @@ impl Node for EmbeddedNode {
 
 impl Drop for EmbeddedNode {
     fn drop(&mut self) {
-        // Closing twice is harmless: Go forgets the handle on the first close.
-        unsafe { KilnTsClose(self.handle) };
+        // Closing twice is harmless: Go forgets the handle on the first close. Off the async
+        // runtime's threads, since closing may wait on the network.
+        let handle = self.handle;
+        let _ = std::thread::Builder::new()
+            .name("kiln-tailnet-close".into())
+            .spawn(move || unsafe {
+                KilnTsClose(handle);
+            });
     }
 }

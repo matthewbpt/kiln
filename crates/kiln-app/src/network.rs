@@ -54,13 +54,13 @@ pub struct DesktopSettings {
         rename = "kilnBuiltInTailscale",
         skip_serializing_if = "Option::is_none"
     )]
-    pub built_in_tailscale: Option<BuiltInTailscale>,
+    pub built_in_tailscale: Option<TailscaleSetting>,
 }
 
 /// The server as its own tailnet device (Settings → Sharing & access → Built-in Tailscale).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct BuiltInTailscale {
+pub struct TailscaleSetting {
     pub enabled: bool,
     /// The device name: `kiln` → `https://kiln.<tailnet>.ts.net`.
     #[serde(default = "default_tailnet_hostname")]
@@ -71,9 +71,9 @@ fn default_tailnet_hostname() -> String {
     kiln_tailnet::DEFAULT_HOSTNAME.to_owned()
 }
 
-impl Default for BuiltInTailscale {
+impl Default for TailscaleSetting {
     fn default() -> Self {
-        BuiltInTailscale {
+        TailscaleSetting {
             enabled: false,
             hostname: default_tailnet_hostname(),
         }
@@ -82,7 +82,7 @@ impl Default for BuiltInTailscale {
 
 impl DesktopSettings {
     /// Built-in Tailscale's setting, off when never set.
-    pub fn tailscale(&self) -> BuiltInTailscale {
+    pub fn tailscale(&self) -> TailscaleSetting {
         self.built_in_tailscale.clone().unwrap_or_default()
     }
 

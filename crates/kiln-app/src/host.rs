@@ -19,7 +19,7 @@ use crate::network::{self, DesktopSettings, Endpoint, Exposure, PortProbe};
 
 /// Built-in Tailscale as the app shows it.
 #[derive(Debug, Clone, PartialEq)]
-pub struct TailscaleState {
+pub struct TailnetDevice {
     /// This build has Tailscale built in.
     pub available: bool,
     /// The saved switch.
@@ -53,7 +53,7 @@ pub struct HostStatus {
     pub endpoints: Vec<Endpoint>,
     /// Network access is being switched.
     pub switching: bool,
-    pub tailscale: TailscaleState,
+    pub tailscale: TailnetDevice,
 }
 
 impl HostStatus {
@@ -97,13 +97,13 @@ impl ServerControl {
         let settings = DesktopSettings::load(&options.home);
         let exposure = options.exposure.unwrap_or(settings.server_exposure_mode);
         let saved_tailscale = settings.tailscale();
-        let tailscale_state = TailscaleState {
+        let tailscale_state = TailnetDevice {
             available: kiln_tailnet::AVAILABLE || options.tailnet_launcher.is_some(),
             enabled: saved_tailscale.enabled,
             hostname: saved_tailscale.hostname.clone(),
             status: None,
         };
-        let embedded = Embedded {
+        let embedded = EmbeddedSetup {
             session_env: options.session_env.clone(),
             tailscale: saved_tailscale
                 .enabled
@@ -134,10 +134,7 @@ impl ServerControl {
                         )),
                         endpoints: Vec::new(),
                         switching: false,
-                        tailscale: TailscaleState {
-                            available: false,
-                            ..tailscale_state
-                        },
+                        tailscale: attached_tailnet(&options.home, port),
                     };
                     return Ok(Self::finish(options.home, status, None, tailscale));
                 }
@@ -236,13 +233,17 @@ impl ServerControl {
             .then(|| SocketAddr::from(([127, 0, 0, 1], status.port)))
     }
 
-    /// Looks at the network interfaces again (a phone joined Wi-Fi, Tailscale came up).
+    /// Looks at the network interfaces again (a phone joined Wi-Fi, Tailscale came up), and at
+    /// an attached server's tailnet device.
     pub async fn refresh_addresses(&self) {
         let tailscale = tokio::task::spawn_blocking(network::tailscale_addresses)
             .await
             .unwrap_or_default();
         *self.tailscale.lock().unwrap() = tailscale.clone();
         self.status.send_modify(|status| {
+            if status.hosting == Hosting::Attached {
+                status.tailscale = attached_tailnet(&self.home, status.port);
+            }
             status.endpoints = endpoints(status, &tailscale);
         });
     }
@@ -322,7 +323,7 @@ impl ServerControl {
             status.endpoints = endpoints(status, &addresses);
         });
         DesktopSettings::update(&self.home, |settings| {
-            settings.built_in_tailscale = Some(network::BuiltInTailscale { enabled, hostname });
+            settings.built_in_tailscale = Some(network::TailscaleSetting { enabled, hostname });
         })
         .map_err(|error| format!("Could not save the setting: {error}"))
     }
@@ -332,6 +333,24 @@ impl ServerControl {
         if let Some(server) = self.running.lock().await.take() {
             server.shutdown().await;
         }
+    }
+}
+
+/// An attached `kiln-server`'s tailnet device, from its runtime file: shown, not switchable here.
+fn attached_tailnet(home: &std::path::Path, port: u16) -> TailnetDevice {
+    let status = runtime_state::read(home)
+        .filter(|state| state.port == port)
+        .and_then(|state| state.tailscale);
+    TailnetDevice {
+        available: status.is_some(),
+        enabled: status.is_some(),
+        hostname: match &status {
+            Some(kiln_tailnet::Status::Running { dns_name, .. }) => {
+                dns_name.split('.').next().unwrap_or_default().to_owned()
+            }
+            _ => kiln_tailnet::DEFAULT_HOSTNAME.to_owned(),
+        },
+        status,
     }
 }
 
@@ -403,7 +422,7 @@ async fn follow_tailnet(
 }
 
 /// What the in-process server starts with besides its address.
-struct Embedded {
+struct EmbeddedSetup {
     session_env: Option<kiln_server::import::sessions::SessionEnv>,
     tailscale: Option<kiln_server::TailscaleOptions>,
     launcher: Option<Arc<dyn kiln_tailnet::Launcher>>,
@@ -413,7 +432,7 @@ async fn start_embedded(
     home: &std::path::Path,
     exposure: Exposure,
     port: u16,
-    embedded: &Embedded,
+    embedded: &EmbeddedSetup,
 ) -> anyhow::Result<RunningServer> {
     let mut options = ServerOptions::new(home.to_path_buf());
     options.session_env = embedded.session_env.clone();

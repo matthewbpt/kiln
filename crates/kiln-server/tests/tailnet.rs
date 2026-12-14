@@ -165,7 +165,10 @@ async fn a_caller_through_the_tailnet_is_seen_at_its_tailnet_address_and_named_b
         .next_matching(stream, |s| s["incoming"][0]["tailscaleNode"].is_string())
         .await;
     assert_eq!(snapshot["incoming"][0]["sourceAddress"], "100.64.0.5");
-    assert_eq!(snapshot["incoming"][0]["tailscaleNode"], "linux-box");
+    assert_eq!(
+        snapshot["incoming"][0]["tailscaleNode"],
+        "linux-box (ada@example.com)"
+    );
 }
 
 #[tokio::test]
@@ -232,6 +235,38 @@ async fn the_sign_in_link_and_a_tailnet_without_https_show_in_the_runtime_state(
             reason: "tsnet: you must enable HTTPS in the admin panel to proceed".into()
         }
     );
+    // A device that cannot serve leaves the tailnet rather than idling on it.
+    assert_eq!(*node.status().borrow(), Status::Stopped);
+}
+
+/// Signed in is not yet serving: until the TLS listener is up (the certificate can take half a
+/// minute) the device reads as starting, the server is not remotely reachable, and pairing links
+/// do not point at it.
+#[tokio::test]
+async fn the_device_counts_as_serving_only_once_its_listener_is_up() {
+    let launcher = FakeLauncher::new(Status::Starting);
+    let harness = start(launcher.clone(), on()).await;
+    let node = launcher.last().unwrap();
+    node.hold_listen(true);
+    node.set_status(FakeLauncher::running(DNS_NAME));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(tailnet_status(&harness), Some(Status::Starting));
+    let local: Value = harness
+        .http
+        .get(harness.url("/api/auth/session"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(local["auth"]["policy"], "loopback-browser");
+
+    node.hold_listen(false);
+    eventually("the device serves", || {
+        (tailnet_status(&harness) == Some(FakeLauncher::running(DNS_NAME))).then_some(())
+    })
+    .await;
 }
 
 #[tokio::test]

@@ -362,12 +362,14 @@ fn pairing_create(home: &Path, args: PairingCreateArgs) -> anyhow::Result<String
     Ok(out)
 }
 
-/// The running server's address: its tailnet device's `https://…ts.net` while that serves, else
+/// The running server's address: its tailnet device's `https://…ts.net` while that serves (and
+/// the server that said so still runs), else
 /// its port, reachable from other devices when it listens on every interface.
 fn resolve_base_url(home: &Path) -> (Url, Option<String>) {
     let state = runtime_state::read(home);
     if let Some(url) = state
         .as_ref()
+        .filter(|state| process_alive(state.pid))
         .and_then(runtime_state::RuntimeState::tailnet_url)
         .and_then(|url| Url::parse(&url).ok())
     {

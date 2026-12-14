@@ -254,6 +254,7 @@ pub struct IncomingRequest {
     pub linked_back: bool,
     pub source_address: String,
     /// Tailscale's name for the source address: the one thing here the network vouches for.
+    /// Through the server's own tailnet device, also its owner (`linux-box (ada@example.com)`).
     pub tailscale_node: Option<String>,
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
@@ -667,7 +668,10 @@ async fn create(
         tokio::task::spawn_blocking(move || {
             let named = device
                 .and_then(|device| device.whois(ip))
-                .map(|whois| whois.node)
+                .map(|whois| match whois.user {
+                    Some(user) => format!("{} ({user})", whois.node),
+                    None => whois.node,
+                })
                 .or_else(|| {
                     tailscale
                         .and_then(|tailscale| (tailscale.0)())

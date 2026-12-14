@@ -4687,7 +4687,6 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum",
- "libc",
  "serde",
  "serde_json",
  "tempfile",

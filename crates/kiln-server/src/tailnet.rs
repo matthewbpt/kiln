@@ -126,30 +126,42 @@ impl Tailnet {
 }
 
 /// Publishes the node's state as it changes, and serves the router on it once it is signed in.
+/// The device counts as running only once its TLS listener is up: until then (the first
+/// certificate can take half a minute) it reads as starting. A device that cannot serve is taken
+/// off the tailnet, and the reason published.
 async fn run(
     node: Arc<dyn Node>,
     router: axum::Router,
     state: Arc<ServerState>,
     stopping: watch::Receiver<bool>,
 ) {
+    let (listening_tx, mut listening) = watch::channel(false);
     let mut status = node.status();
     let following = {
         let state = state.clone();
         async move {
             loop {
-                let now = status.borrow_and_update().clone();
+                let now = match status.borrow_and_update().clone() {
+                    Status::Running { .. } if !*listening.borrow_and_update() => Status::Starting,
+                    now => now,
+                };
                 state.publish_tailnet(Some(now));
-                if status.changed().await.is_err() {
-                    return std::future::pending::<()>().await;
+                tokio::select! {
+                    changed = status.changed() => if changed.is_err() {
+                        return std::future::pending::<()>().await;
+                    },
+                    _ = listening.changed() => {}
                 }
             }
         }
     };
     let serving = {
+        let node = node.clone();
         let mut stop = stopping.clone();
         let mut server_stop = state.shutdown.clone();
         async move {
             let listener = node.listen_tls(HTTPS_PORT).await?;
+            listening_tx.send_replace(true);
             axum::serve(
                 listener,
                 router.into_make_service_with_connect_info::<RemoteAddr>(),
@@ -170,6 +182,7 @@ async fn run(
                 && !*stopping.borrow()
             {
                 tracing::warn!(%reason, "the tailnet device is not serving");
+                node.close().await;
                 state.publish_tailnet(Some(Status::Failed { reason }));
             }
         }

@@ -229,6 +229,21 @@ fn pairing_links_use_the_tailnet_device_when_it_serves() {
         format!("https://kiln.tail1234.ts.net/pair#token={token}")
     );
     assert!(!out.contains("points at loopback"), "{out}");
+
+    // A device whose server has gone is no address to pair with.
+    let mut state = kiln_server::runtime_state::read(home.path()).unwrap();
+    state.pid = dead_pid();
+    kiln_server::runtime_state::write(home.path(), &state).unwrap();
+    let out = pairing_create(home.path(), &[]);
+    assert!(line(&out, "Pairing URL: ").starts_with("http://"), "{out}");
+}
+
+/// The pid of a process that has exited.
+fn dead_pid() -> u32 {
+    let mut child = Command::new("true").spawn().unwrap();
+    let pid = child.id();
+    child.wait().unwrap();
+    pid
 }
 
 #[test]

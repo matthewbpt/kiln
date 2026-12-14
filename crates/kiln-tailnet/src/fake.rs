@@ -75,6 +75,7 @@ impl Launcher for FakeLauncher {
             listeners: Mutex::new(Vec::new()),
             peers: Mutex::new(HashMap::new()),
             listen_error: Mutex::new(None),
+            listen_gate: watch::channel(true).0,
         });
         self.started.lock().unwrap().push((config, node.clone()));
         Ok(node)
@@ -87,9 +88,16 @@ pub struct FakeNode {
     listeners: Mutex<Vec<mpsc::Sender<Incoming>>>,
     peers: Mutex<HashMap<IpAddr, WhoIs>>,
     listen_error: Mutex<Option<String>>,
+    /// `listen_tls` returns only while this is open, as the real one waits on a certificate.
+    listen_gate: watch::Sender<bool>,
 }
 
 impl FakeNode {
+    /// Holds `listen_tls` (`false`) until let go (`true`).
+    pub fn hold_listen(&self, hold: bool) {
+        self.listen_gate.send_replace(!hold);
+    }
+
     pub fn set_status(&self, status: Status) {
         self.status.send_replace(status);
     }
@@ -139,6 +147,7 @@ impl Node for FakeNode {
             Ok(Status::Running { ips, .. }) => ips.first().copied(),
             _ => return Err("the node was closed".to_owned()),
         };
+        let _ = self.listen_gate.subscribe().wait_for(|open| *open).await;
         if let Some(reason) = self.listen_error.lock().unwrap().take() {
             return Err(reason);
         }

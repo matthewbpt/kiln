@@ -349,6 +349,7 @@ impl Workspace {
                             .ghost()
                             .small()
                             .label("Copy")
+                            .accessibility_label(format!("Copy address {}", address.url))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.copy_text(&copy, "Address copied", cx);

@@ -662,3 +662,54 @@ async fn built_in_tailscale_switches_without_a_restart_and_is_remembered() {
     assert_eq!(again_launcher.configs()[0].hostname, "kiln");
     again.shutdown().await;
 }
+
+/// A `kiln-server serve --tailscale` the app attaches to: its device's state comes from the
+/// server's runtime file, so its `ts.net` address is listed (first) for pairing, but the switch is
+/// that server's to set.
+#[tokio::test]
+async fn an_attached_kiln_server_shows_its_tailnet_device_read_only() {
+    use kiln_tailnet::fake::FakeLauncher;
+    let home = tempfile::tempdir().unwrap();
+    let mut server_options = ServerOptions::new(home.path().to_path_buf());
+    server_options.host = "127.0.0.1".into();
+    server_options.port = 0;
+    server_options.tailnet_launcher =
+        FakeLauncher::new(FakeLauncher::running("kiln.tail1234.ts.net"));
+    server_options.tailscale = Some(kiln_server::TailscaleOptions::default());
+    let app = App::open(server_options).unwrap();
+    let registry = app.default_registry();
+    let server = app.serve(registry).await.unwrap();
+    let port = server.local_addr().port();
+    let mut serving = server.tailnet_status();
+    within(
+        "the device serving",
+        serving.wait_for(|s| matches!(s, Some(kiln_tailnet::Status::Running { .. }))),
+    )
+    .await
+    .unwrap();
+
+    let host = ServerControl::start(HostOptions {
+        home: home.path().to_path_buf(),
+        port,
+        exposure: None,
+        session_env: None,
+        tailnet_launcher: None,
+    })
+    .await
+    .unwrap();
+    let status = host.status();
+    assert_eq!(status.hosting, Hosting::Attached);
+    assert_eq!(
+        status.tailscale.status,
+        Some(FakeLauncher::running("kiln.tail1234.ts.net"))
+    );
+    assert_eq!(status.endpoints[0].url, "https://kiln.tail1234.ts.net");
+    assert!(
+        host.set_tailscale(false)
+            .await
+            .unwrap_err()
+            .contains("kiln-server")
+    );
+    host.shutdown().await;
+    server.shutdown().await;
+}
