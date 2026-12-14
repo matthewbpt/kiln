@@ -26,6 +26,7 @@ Status: `todo` / `wip`. When a ticket is merged to main, move its row to [`DONE.
 | TTL1 | kiln-server, kiln-providers, kiln-app | Model-generated thread titles, model picked in settings. Spec: [`TTL1`](specs/TTL1-generated-thread-titles.md) | todo |
 | OPEN1 | kiln-server, kiln-app | Open the worktree or checkout in VS Code or Zed. Spec: [`OPEN1`](specs/OPEN1-open-in-editor.md) | todo |
 | IMG1 | kiln-app | View sent image attachments by clicking them. Spec: [`IMG1`](specs/IMG1-image-viewer.md) | todo |
+| TSN1 | kiln-tailnet (new), kiln-server, kiln-client, kiln-app | Built-in Tailscale: the server joins the tailnet as its own device (`https://kiln.<tailnet>.ts.net`, real certificate, no Tailscale install), as Rex does. libtailscale behind a cargo feature; spike first. Spec: [`TSN1`](specs/TSN1-built-in-tailscale.md) | todo |
 
 ## Backlog
 
