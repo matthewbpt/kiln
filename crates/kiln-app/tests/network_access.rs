@@ -345,6 +345,7 @@ async fn switching_network_access_moves_the_listener_without_a_restart_and_remem
         port: 0,
         exposure: None,
         session_env: None,
+        tailnet_launcher: None,
     })
     .await
     .unwrap();
@@ -401,6 +402,7 @@ async fn switching_network_access_moves_the_listener_without_a_restart_and_remem
         port: 0,
         exposure: None,
         session_env: None,
+        tailnet_launcher: None,
     })
     .await
     .unwrap();
@@ -474,6 +476,7 @@ async fn a_port_held_by_something_else_falls_back_to_a_free_port_and_says_so() {
         port: taken,
         exposure: None,
         session_env: None,
+        tailnet_launcher: None,
     })
     .await
     .unwrap();
@@ -576,4 +579,191 @@ impl IntoModel for Hosting {
             Hosting::Stopped => kiln_app::model::network::Hosting::Stopped,
         }
     }
+}
+
+/// Built-in Tailscale (TSN1): a switch of its own beside network access. It puts the server on the
+/// tailnet as its own device without a restart, lists the device's `https://…ts.net` address
+/// first (pairing links default to it), and is remembered under a Kiln-only key.
+#[tokio::test]
+async fn built_in_tailscale_switches_without_a_restart_and_is_remembered() {
+    use kiln_tailnet::Status;
+    use kiln_tailnet::fake::FakeLauncher;
+
+    let home = tempfile::tempdir().unwrap();
+    let launcher = FakeLauncher::new(Status::NeedsLogin {
+        url: Some("https://login.tailscale.com/a/abc".into()),
+    });
+    let start = |launcher: Arc<FakeLauncher>| {
+        ServerControl::start(HostOptions {
+            home: home.path().to_path_buf(),
+            port: 0,
+            exposure: None,
+            session_env: None,
+            tailnet_launcher: Some(launcher),
+        })
+    };
+    let host = start(launcher.clone()).await.unwrap();
+    assert!(!host.status().tailscale.enabled, "off until asked for");
+    let default = kiln_server::tailnet::default_hostname();
+    assert_eq!(host.status().tailscale.hostname, default);
+    let mut kept = tokio::net::TcpStream::connect(("127.0.0.1", host.status().port))
+        .await
+        .unwrap();
+
+    host.set_tailscale(true).await.unwrap();
+    let mut changes = host.watch();
+    let signing_in = within(
+        "the sign-in link",
+        changes.wait_for(|s| matches!(s.tailscale.status, Some(Status::NeedsLogin { .. }))),
+    )
+    .await
+    .unwrap()
+    .clone();
+    assert!(signing_in.tailscale.enabled);
+    launcher
+        .last()
+        .unwrap()
+        .set_status(FakeLauncher::running("kiln.tail1234.ts.net"));
+    let serving = within(
+        "the tailnet address",
+        changes.wait_for(|s| matches!(s.tailscale.status, Some(Status::Running { .. }))),
+    )
+    .await
+    .unwrap()
+    .clone();
+    let first = &serving.endpoints[0];
+    assert_eq!(first.url, "https://kiln.tail1234.ts.net");
+    assert_eq!(first.kind, kiln_app::network::EndpointKind::Tailscale);
+    assert!(keep_alive_get(&mut kept).await.starts_with("HTTP/1.1 200"));
+
+    // Network access is a separate switch, and saving one keeps the other.
+    host.set_remote_access(true).await.unwrap();
+    host.set_remote_access(false).await.unwrap();
+    let saved = std::fs::read_to_string(home.path().join(DESKTOP_SETTINGS_FILE)).unwrap();
+    assert!(
+        saved.contains(r#""serverExposureMode": "local-only""#),
+        "{saved}"
+    );
+    assert!(saved.contains("kilnBuiltInTailscale"), "{saved}");
+
+    host.set_tailscale(false).await.unwrap();
+    let off = host.status();
+    assert!(!off.tailscale.enabled);
+    assert_eq!(off.tailscale.status, None);
+    assert!(off.endpoints.iter().all(|e| !e.url.starts_with("https://")));
+    assert!(keep_alive_get(&mut kept).await.starts_with("HTTP/1.1 200"));
+
+    host.set_tailscale(true).await.unwrap();
+    host.shutdown().await;
+    // The next run puts the device back on the tailnet.
+    let again_launcher = FakeLauncher::new(FakeLauncher::running("kiln.tail1234.ts.net"));
+    let again = start(again_launcher.clone()).await.unwrap();
+    assert!(again.status().tailscale.enabled);
+    assert_eq!(again_launcher.configs().len(), 1);
+    assert_eq!(again_launcher.configs()[0].hostname, default);
+    again.shutdown().await;
+}
+
+/// A `kiln-server serve --tailscale` the app attaches to: its device's state comes from the
+/// server's runtime file, so its `ts.net` address is listed (first) for pairing, but the switch is
+/// that server's to set.
+#[tokio::test]
+async fn an_attached_kiln_server_shows_its_tailnet_device_read_only() {
+    use kiln_tailnet::fake::FakeLauncher;
+    let home = tempfile::tempdir().unwrap();
+    let mut server_options = ServerOptions::new(home.path().to_path_buf());
+    server_options.host = "127.0.0.1".into();
+    server_options.port = 0;
+    server_options.tailnet_launcher =
+        FakeLauncher::new(FakeLauncher::running("kiln.tail1234.ts.net"));
+    server_options.tailscale = Some(kiln_server::TailscaleOptions::default());
+    let app = App::open(server_options).unwrap();
+    let registry = app.default_registry();
+    let server = app.serve(registry).await.unwrap();
+    let port = server.local_addr().port();
+    let mut serving = server.tailnet_status();
+    within(
+        "the device serving",
+        serving.wait_for(|s| matches!(s, Some(kiln_tailnet::Status::Running { .. }))),
+    )
+    .await
+    .unwrap();
+
+    let host = ServerControl::start(HostOptions {
+        home: home.path().to_path_buf(),
+        port,
+        exposure: None,
+        session_env: None,
+        tailnet_launcher: None,
+    })
+    .await
+    .unwrap();
+    let status = host.status();
+    assert_eq!(status.hosting, Hosting::Attached);
+    assert_eq!(
+        status.tailscale.status,
+        Some(FakeLauncher::running("kiln.tail1234.ts.net"))
+    );
+    assert_eq!(status.endpoints[0].url, "https://kiln.tail1234.ts.net");
+    assert!(
+        host.set_tailscale(false)
+            .await
+            .unwrap_err()
+            .contains("kiln-server")
+    );
+    host.shutdown().await;
+    server.shutdown().await;
+}
+
+/// The device is `kiln-<this machine>` unless renamed in Settings; renaming a device that is on
+/// puts it back on the tailnet under the new name, and clearing the name goes back to the default.
+#[tokio::test]
+async fn the_tailnet_device_is_named_after_the_machine_and_can_be_renamed() {
+    use kiln_tailnet::fake::FakeLauncher;
+    let home = tempfile::tempdir().unwrap();
+    let launcher = FakeLauncher::new(FakeLauncher::running("x.tail1234.ts.net"));
+    let host = ServerControl::start(HostOptions {
+        home: home.path().to_path_buf(),
+        port: 0,
+        exposure: None,
+        session_env: None,
+        tailnet_launcher: Some(launcher.clone()),
+    })
+    .await
+    .unwrap();
+    let default = kiln_tailnet::default_device_name(&kiln_server::environment::default_label());
+    assert!(default.starts_with("kiln-"), "{default}");
+    assert_eq!(host.status().tailscale.hostname, default);
+
+    // Renaming while off only saves the name.
+    host.set_tailscale_hostname(Some("Work Mac".into()))
+        .await
+        .unwrap();
+    assert_eq!(host.status().tailscale.hostname, "work-mac");
+    assert!(launcher.configs().is_empty());
+
+    host.set_tailscale(true).await.unwrap();
+    assert_eq!(launcher.configs()[0].hostname, "work-mac");
+    host.set_tailscale_hostname(Some("studio".into()))
+        .await
+        .unwrap();
+    assert_eq!(launcher.configs()[1].hostname, "studio");
+    assert!(host.status().tailscale.enabled);
+    let saved = std::fs::read_to_string(home.path().join(DESKTOP_SETTINGS_FILE)).unwrap();
+    assert!(saved.contains(r#""hostname": "studio""#), "{saved}");
+
+    assert!(
+        host.set_tailscale_hostname(Some(" ✓ ".into()))
+            .await
+            .is_err()
+    );
+    host.set_tailscale_hostname(None).await.unwrap();
+    assert_eq!(host.status().tailscale.hostname, default);
+    assert_eq!(launcher.configs()[2].hostname, default);
+    let saved = std::fs::read_to_string(home.path().join(DESKTOP_SETTINGS_FILE)).unwrap();
+    assert!(
+        !saved.contains("hostname"),
+        "the default is not pinned: {saved}"
+    );
+    host.shutdown().await;
 }

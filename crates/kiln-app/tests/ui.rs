@@ -1433,6 +1433,7 @@ fn settings_show_network_access_make_a_pairing_link_and_revoke_a_device(cx: &mut
             expires_at: Utc::now() + chrono::Duration::minutes(4),
         }],
         devices_error: None,
+        tailscale: None,
     };
     step(cx, &|window, cx| {
         window.click("open-settings", cx);
@@ -1508,6 +1509,147 @@ fn settings_show_network_access_make_a_pairing_link_and_revoke_a_device(cx: &mut
             },
             Command::RevokePairingLink {
                 id: "link-1".into()
+            },
+        ]
+    );
+}
+
+/// Built-in Tailscale (TSN1): its own switch in Sharing & access, a sign-in button while the
+/// device waits for a login, and its `ts.net` address listed first once it serves. The switch
+/// and the button are named for screen readers, and their accessible Click is `on_click`.
+#[gpui_kit::test]
+fn settings_show_built_in_tailscale_with_its_sign_in_link_and_address(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestQueryExt as _;
+    use kiln_app::model::network::{
+        Address, AddressKind, BuiltInTailscale, Hosting, NetworkAccess, TailnetState,
+    };
+    let (window, _workspace, commands, _, pushed) = open_sized(cx, size(px(1200.), px(2600.)));
+    let step = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+        cx.update_window(window.into(), |_, window, cx| f(window, cx))
+            .unwrap();
+    };
+    let network = |state: TailnetState, enabled: bool| NetworkAccess {
+        hosting: Hosting::Embedded,
+        port: 3774,
+        remote_access: false,
+        switching: false,
+        notice: None,
+        addresses: vec![Address {
+            kind: AddressKind::ThisMachine,
+            label: "This machine".into(),
+            description: String::new(),
+            url: "http://127.0.0.1:3774".into(),
+        }],
+        devices: Vec::new(),
+        pending: Vec::new(),
+        devices_error: None,
+        tailscale: Some(BuiltInTailscale {
+            enabled,
+            hostname: "kiln".into(),
+            state,
+            can_toggle: true,
+        }),
+    };
+    step(cx, &|window, cx| {
+        window.click("open-settings", cx);
+        window.render_frame(cx);
+    });
+    let tx = pushed.borrow().clone().unwrap();
+    tx.try_send(Update::NetworkAccessChanged(Box::new(network(
+        TailnetState::Off,
+        false,
+    ))))
+    .unwrap();
+    cx.run_until_parked();
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        window.click("settings-nav-access", cx);
+        window.render_frame(cx);
+        let switch = window.find_by_label("Built-in Tailscale");
+        assert_eq!(switch.checked(), Some(false));
+        // The device name, editable; Enter saves it.
+        assert!(window.try_find_by_label("Tailscale device name").is_some());
+        window.click("tailscale-device-name", cx);
+        window.press("secondary-a", cx);
+        window.input("Studio", cx);
+        window.press("enter", cx);
+    });
+    step(cx, &|window, cx| {
+        assert!(window.try_find_by_label("Sign in to Tailscale").is_none());
+        window.click("tailscale-switch", cx);
+    });
+
+    tx.try_send(Update::NetworkAccessChanged(Box::new(network(
+        TailnetState::SignIn {
+            url: Some("https://login.tailscale.com/a/abc".into()),
+        },
+        true,
+    ))))
+    .unwrap();
+    cx.run_until_parked();
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find_by_label("Built-in Tailscale").checked(),
+            Some(true)
+        );
+        let sign_in = window.find_by_label("Sign in to Tailscale");
+        assert_eq!(sign_in.role(), Some(gpui::Role::Button));
+    });
+
+    let mut serving = network(
+        TailnetState::Serving {
+            url: "https://kiln.tail1234.ts.net".into(),
+        },
+        true,
+    );
+    serving.addresses.insert(
+        0,
+        Address {
+            kind: AddressKind::Tailscale,
+            label: "Tailscale (built in)".into(),
+            description: String::new(),
+            url: "https://kiln.tail1234.ts.net".into(),
+        },
+    );
+    tx.try_send(Update::NetworkAccessChanged(Box::new(serving)))
+        .unwrap();
+    cx.run_until_parked();
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find_by_label("Sign in to Tailscale").is_none());
+        assert!(
+            window
+                .try_find("address-https://kiln.tail1234.ts.net")
+                .is_some()
+        );
+        let copy = window.find_by_label("Copy address https://kiln.tail1234.ts.net");
+        assert_eq!(copy.role(), Some(gpui::Role::Button));
+        // The pairing link is made for the tailnet device.
+        window.click("create-pairing-link", cx);
+    });
+    let sent: Vec<Command> = commands
+        .borrow()
+        .iter()
+        .filter(|c| {
+            matches!(
+                c,
+                Command::SetBuiltInTailscale { .. }
+                    | Command::SetTailscaleHostname { .. }
+                    | Command::CreatePairingLink { .. }
+            )
+        })
+        .cloned()
+        .collect();
+    assert_eq!(
+        sent,
+        vec![
+            Command::SetTailscaleHostname {
+                name: "Studio".into()
+            },
+            Command::SetBuiltInTailscale { enabled: true },
+            Command::CreatePairingLink {
+                base_url: "https://kiln.tail1234.ts.net".into()
             },
         ]
     );

@@ -51,6 +51,7 @@ mod sessions;
 pub mod settings_store;
 pub mod settle_scripts;
 pub mod settlement;
+pub mod tailnet;
 pub mod terminal;
 mod thread_search;
 mod thread_titles;
@@ -79,6 +80,7 @@ use crate::rpc::Registry;
 /// Default port. T3 Code uses 3773; we stay off it so both can run side by side.
 pub const DEFAULT_PORT: u16 = 3774;
 pub use home::{HOME_ENV, default_home, env_var};
+pub use tailnet::TailscaleOptions;
 
 #[derive(Debug, Clone)]
 pub struct ServerOptions {
@@ -129,6 +131,11 @@ pub struct ServerOptions {
     pub session_env: Option<import::sessions::SessionEnv>,
     /// Where usage prices come from.
     pub usage_prices: Arc<dyn usage::PriceSource>,
+    /// Built-in Tailscale (Kiln-only): the server is also its own device on the tailnet.
+    /// `None`: off. [`RunningServer::set_tailscale`] changes it while running.
+    pub tailscale: Option<TailscaleOptions>,
+    /// What starts the tailnet device: Tailscale built into this binary, or a fake in tests.
+    pub tailnet_launcher: Arc<dyn kiln_tailnet::Launcher>,
 }
 
 impl ServerOptions {
@@ -158,6 +165,8 @@ impl ServerOptions {
             usage_roots: None,
             session_env: None,
             usage_prices: Arc::new(usage::LiteLlm),
+            tailscale: None,
+            tailnet_launcher: kiln_tailnet::embedded(),
         }
     }
 }
@@ -183,6 +192,39 @@ pub(crate) struct ServerState {
     pub editor_discovery: editor::EditorDiscovery,
     pub ssh_host: editor::SshHost,
     pub tailscale_status: Option<peer::TailscaleStatus>,
+    /// What `server-runtime.json` says; the auth policy follows it.
+    pub runtime: std::sync::Mutex<runtime_state::RuntimeState>,
+    /// The tailnet device's state (`None`: off).
+    pub tailnet_status: watch::Sender<Option<kiln_tailnet::Status>>,
+    /// The tailnet device while there is one, to name who calls from the tailnet.
+    pub tailnet_node: tailnet::NodeSlot,
+}
+
+impl ServerState {
+    /// Writes `server-runtime.json` after `change`, and has the auth policy follow: other
+    /// machines can reach the server through a host that is not loopback, or the tailnet device.
+    fn update_runtime(
+        &self,
+        change: impl FnOnce(&mut runtime_state::RuntimeState),
+    ) -> std::io::Result<()> {
+        let mut runtime = self.runtime.lock().unwrap();
+        change(&mut runtime);
+        let tailnet_serving = matches!(
+            runtime.tailscale,
+            Some(kiln_tailnet::Status::Running { .. })
+        );
+        *self.auth.write().unwrap() =
+            environment::auth_descriptor(is_loopback_host(&runtime.host) && !tailnet_serving);
+        runtime_state::write(&self.home, &runtime)
+    }
+
+    /// Publishes the tailnet device's state to `server-runtime.json` and watchers.
+    pub(crate) fn publish_tailnet(&self, status: Option<kiln_tailnet::Status>) {
+        self.tailnet_status.send_replace(status.clone());
+        if let Err(error) = self.update_runtime(|runtime| runtime.tailscale = status) {
+            tracing::warn!(%error, "writing the runtime state");
+        }
+    }
 }
 
 /// A server that has loaded its home directory but is not listening yet.
@@ -280,6 +322,14 @@ impl App {
                 links.clone(),
                 options.linked_environments,
             ),
+            runtime: std::sync::Mutex::new(runtime_state::RuntimeState {
+                host: options.host.clone(),
+                port: options.port,
+                pid: std::process::id(),
+                tailscale: None,
+            }),
+            tailnet_status: watch::channel(None).0,
+            tailnet_node: Default::default(),
         };
         let state = Arc::new(state);
         let peer = Arc::new(
@@ -290,6 +340,7 @@ impl App {
                     enabled: options.kiln_peer_extensions,
                     access_request_ttl: options.access_request_ttl,
                     tailscale: options.tailscale_status.clone(),
+                    tailnet: state.tailnet_node.clone(),
                 },
             )
             .context("setting up peer links")?,
@@ -398,15 +449,9 @@ impl App {
                 .await
                 .with_context(|| format!("binding {}:{}", self.options.host, self.options.port))?;
         let addr = listener.local_addr()?;
-        runtime_state::write(
-            &self.options.home,
-            &runtime_state::RuntimeState {
-                host: self.options.host.clone(),
-                port: addr.port(),
-                pid: std::process::id(),
-            },
-        )
-        .context("writing runtime state")?;
+        self.state
+            .update_runtime(|runtime| runtime.port = addr.port())
+            .context("writing runtime state")?;
         let orchestrator = self.state.orchestrator.clone();
         let _ = orchestrator
             .inner
@@ -450,6 +495,17 @@ impl App {
             .merge(mcp.router());
         if let Some(extra) = self.extra_routes {
             router = router.merge(extra);
+        }
+        let tailnet = Arc::new(tailnet::Tailnet::new(
+            self.options.tailnet_launcher.clone(),
+            self.state.clone(),
+            router.clone(),
+        ));
+        if let Some(options) = self.options.tailscale.clone()
+            && let Err(error) = tailnet.set(Some(options)).await
+        {
+            // The server serves anyway; the runtime state says why the device is missing.
+            tracing::error!(%error, "built-in Tailscale did not start");
         }
         let (listener, rebinder) = listener::switchable(listener);
         let mut stopping = self.state.shutdown.clone();
@@ -523,6 +579,7 @@ impl App {
         Ok(RunningServer {
             addr: std::sync::Mutex::new(addr),
             rebinder,
+            tailnet,
             registry,
             state: self.state.clone(),
             shutdown: self.shutdown,
@@ -540,6 +597,7 @@ impl App {
 pub struct RunningServer {
     addr: std::sync::Mutex<SocketAddr>,
     rebinder: listener::RebindHandle,
+    tailnet: Arc<tailnet::Tailnet>,
     registry: Arc<Registry>,
     state: Arc<ServerState>,
     shutdown: watch::Sender<bool>,
@@ -621,21 +679,30 @@ impl RunningServer {
             .await
             .with_context(|| format!("listening on {host}:{}", self.local_addr().port()))?;
         *self.addr.lock().unwrap() = addr;
-        *self.state.auth.write().unwrap() = environment::auth_descriptor(is_loopback_host(host));
-        runtime_state::write(
-            &self.state.home,
-            &runtime_state::RuntimeState {
-                host: host.to_owned(),
-                port: addr.port(),
-                pid: std::process::id(),
-            },
-        )
-        .context("writing runtime state")?;
+        self.state
+            .update_runtime(|runtime| {
+                runtime.host = host.to_owned();
+                runtime.port = addr.port();
+            })
+            .context("writing runtime state")?;
         Ok(addr)
+    }
+
+    /// Puts the server's own device on the tailnet (built-in Tailscale) with `options`, or
+    /// (`None`) takes it off, without stopping anything else. Its progress (a sign-in link, the
+    /// `ts.net` address, a failure) is in [`Self::tailnet_status`] and `server-runtime.json`.
+    pub async fn set_tailscale(&self, options: Option<TailscaleOptions>) -> anyhow::Result<()> {
+        self.tailnet.set(options).await
+    }
+
+    /// The tailnet device's state, now and as it changes (`None`: off).
+    pub fn tailnet_status(&self) -> watch::Receiver<Option<kiln_tailnet::Status>> {
+        self.state.tailnet_status.subscribe()
     }
 
     /// Closes every RPC socket and stops listening.
     pub async fn shutdown(self) {
+        let _ = self.tailnet.set(None).await;
         let _ = self.shutdown.send(true);
         let _ = self.task.await;
         for worker in self.workers {

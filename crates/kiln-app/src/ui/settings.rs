@@ -418,7 +418,7 @@ impl Workspace {
             SettingsSection::Threads => self.settings_threads(cx),
             SettingsSection::ScheduledTasks => self.render_scheduled_section(cx).into_any_element(),
             SettingsSection::Environments => self.settings_environments(cx),
-            SettingsSection::Access => self.settings_access(cx),
+            SettingsSection::Access => self.settings_access(window, cx),
             SettingsSection::Workspaces => self.settings_workspaces(cx),
             SettingsSection::Labs => self.settings_labs(cx),
             SettingsSection::Archive => self.render_archived_threads(cx).into_any_element(),
@@ -1080,9 +1080,9 @@ impl Workspace {
     }
 
     /// Sharing & access: this computer's server on the network, pairing and paired devices.
-    fn settings_access(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn settings_access(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let tokens = *cx.tokens();
-        let network = self.render_network_section(cx).unwrap_or_else(|| {
+        let network = self.render_network_section(window, cx).unwrap_or_else(|| {
             hint("Waiting for this computer's server…", &tokens).into_any_element()
         });
         div()

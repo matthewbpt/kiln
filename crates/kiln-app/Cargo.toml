@@ -16,6 +16,7 @@ kiln-protocol = { path = "../kiln-protocol" }
 kiln-search = { path = "../kiln-search" }
 kiln-client = { path = "../kiln-client" }
 kiln-server = { path = "../kiln-server" }
+kiln-tailnet = { path = "../kiln-tailnet" }
 kiln-html = { path = "../kiln-html" }
 async-trait.workspace = true
 kiln-terminal = { path = "../kiln-terminal" }
@@ -33,6 +34,10 @@ qrcode.workspace = true
 serde.workspace = true
 url.workspace = true
 reqwest.workspace = true
+
+[features]
+# Tailscale built in (Settings → Sharing & access → Built-in Tailscale). Needs Go to build.
+tailscale = ["kiln-server/tailscale"]
 
 # gpui-kit only forwards `x11` on Linux. Enable Wayland on the platform crate
 # directly (feature unification turns it on for the whole graph).

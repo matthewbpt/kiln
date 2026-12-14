@@ -2168,6 +2168,8 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
         | Command::ReconnectEnvironment { .. }
         | Command::RefreshNetworkAccess
         | Command::SetRemoteAccess { .. }
+        | Command::SetBuiltInTailscale { .. }
+        | Command::SetTailscaleHostname { .. }
         | Command::SetLinkedEnvironments { .. }
         | Command::SetLimitRecoverySetting { .. }
         | Command::SetWorktrunk { .. }

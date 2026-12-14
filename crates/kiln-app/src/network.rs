@@ -42,12 +42,53 @@ impl Exposure {
     }
 }
 
-/// `<home>/desktop-settings.json`, with T3's key (`serverExposureMode`).
+/// `<home>/desktop-settings.json`, with T3's key (`serverExposureMode`) and Kiln's own.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DesktopSettings {
     #[serde(default)]
     pub server_exposure_mode: Exposure,
+    /// Kiln-only: built-in Tailscale (T3 has no such key).
+    #[serde(
+        default,
+        rename = "kilnBuiltInTailscale",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub built_in_tailscale: Option<TailscaleSetting>,
+}
+
+/// The server as its own tailnet device (Settings → Sharing & access → Built-in Tailscale).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TailscaleSetting {
+    pub enabled: bool,
+    /// The device name chosen in Settings; `None`: `kiln-<this machine's name>`, which follows
+    /// the machine if it is renamed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+}
+
+impl TailscaleSetting {
+    /// The name the device asks for.
+    pub fn effective_hostname(&self) -> String {
+        self.hostname
+            .clone()
+            .unwrap_or_else(kiln_server::tailnet::default_hostname)
+    }
+}
+
+impl DesktopSettings {
+    /// Built-in Tailscale's setting, off when never set.
+    pub fn tailscale(&self) -> TailscaleSetting {
+        self.built_in_tailscale.clone().unwrap_or_default()
+    }
+
+    /// Loads the settings, changes them and saves them, keeping what `change` does not touch.
+    pub fn update(home: &Path, change: impl FnOnce(&mut DesktopSettings)) -> std::io::Result<()> {
+        let mut settings = DesktopSettings::load(home);
+        change(&mut settings);
+        settings.save(home)
+    }
 }
 
 pub const DESKTOP_SETTINGS_FILE: &str = "desktop-settings.json";
@@ -152,6 +193,16 @@ fn url(ip: IpAddr, port: u16) -> String {
         IpAddr::V4(ip) => format!("http://{ip}:{port}"),
         IpAddr::V6(ip) => format!("http://[{ip}]:{port}"),
     }
+}
+
+/// The server's own tailnet device's address (built-in Tailscale), once it serves.
+pub fn tailnet_endpoint(status: &kiln_tailnet::Status) -> Option<Endpoint> {
+    Some(Endpoint {
+        kind: EndpointKind::Tailscale,
+        label: "Tailscale (built in)".to_owned(),
+        description: "This server's own device on your tailnet, with HTTPS".to_owned(),
+        url: status.https_url()?,
+    })
 }
 
 /// The addresses to offer for pairing: loopback always; with network access also the LAN
@@ -478,6 +529,7 @@ mod tests {
         );
         DesktopSettings {
             server_exposure_mode: Exposure::NetworkAccessible,
+            ..DesktopSettings::default()
         }
         .save(dir.path())
         .unwrap();

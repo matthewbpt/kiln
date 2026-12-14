@@ -90,6 +90,8 @@ pub struct Extensions {
     pub enabled: bool,
     pub access_request_ttl: std::time::Duration,
     pub tailscale: Option<TailscaleStatus>,
+    /// The server's own tailnet device, which names tailnet callers when it runs.
+    pub(crate) tailnet: crate::tailnet::NodeSlot,
 }
 
 impl PeerSupport {
@@ -102,6 +104,7 @@ impl PeerSupport {
             &state.home,
             extensions.access_request_ttl,
             extensions.tailscale.clone(),
+            extensions.tailnet.clone(),
         ));
         let extensions = extensions.enabled;
         let store = LinkStore::open(&state.home).map_err(|e| anyhow::anyhow!(e.message))?;

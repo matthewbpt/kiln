@@ -109,6 +109,35 @@ is **3774**, so a real T3 Code install on 3773 is unaffected. `--base-url http:/
 overrides the address put in the link (e.g. a Tailscale name). Home directory contents:
 `environment-id`, `auth.sqlite` (pairing codes, sessions, signing key), `server-runtime.json`.
 
+### Built-in Tailscale
+
+The server can join your tailnet as its own device, with Tailscale built into Kiln, so the machine
+needs no Tailscale install (a VPS, a container, a work laptop signed in to another tailnet):
+
+```sh
+kiln-server serve --host 127.0.0.1 --tailscale          # https://kiln-<machine>.<tailnet>.ts.net
+kiln-server serve --host 127.0.0.1 --tailscale --tailscale-hostname kiln-vps \
+  --tailscale-auth-key-file key.txt                     # or `-` to read the key from stdin
+kiln-server status                                      # the address, or the sign-in link
+```
+
+The device is named `kiln-<this machine's name>` (as a DNS label: `kiln-matts-macbook`) unless
+`--tailscale-hostname` or the app's *Device name* field says otherwise; renaming a device that is
+on puts it back on the tailnet under the new name. The first start prints a sign-in link (also in `kiln-server status`); an auth key signs in without
+a browser. The login is kept in `<home>/tailscale/` (owner-only), so the key is needed once. The
+device serves HTTPS with a real certificate, which the hosted web app, `/mcp` OAuth and phone video
+need; your tailnet must have **MagicDNS** and **HTTPS certificates** turned on. `--host 127.0.0.1`
+keeps the normal port off every other network, so the tailnet device is the only way in from
+outside; pairing still gates every client. While the device serves, `auth pairing create` puts its
+`https://…ts.net` address in the link. In the app: Settings → Sharing & access → *Built-in
+Tailscale*.
+
+It is a cargo feature because Tailscale's tsnet is Go: build with `--features tailscale`
+(`kiln-server`) or `--features kiln-app/tailscale` (the app), which needs Go 1.27.4 or newer on
+`PATH` or `KILN_GO`. The packaging scripts turn it on when Go is found. The embedded node uploads
+no logs to Tailscale (`ts_omit_logtail`); `KILN_TAILSCALE_VERBOSE=1` prints its log to stderr.
+`cargo run -p kiln-tailnet --features tailscale --example hello -- <dir>` tries the node alone.
+
 ## Machines: environments and links
 
 Settings → Connections lists every other machine this app knows of, one row each, with three

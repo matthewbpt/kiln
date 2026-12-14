@@ -1,5 +1,5 @@
-//! The `kiln-server` command line: `serve`, `auth pairing create` and `environment …` (links to
-//! other environments).
+//! The `kiln-server` command line: `serve`, `status`, `auth pairing create` and
+//! `environment …` (links to other environments).
 
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::path::{Path, PathBuf};
@@ -34,6 +34,8 @@ pub struct Cli {
 enum Command {
     /// Run the server.
     Serve(ServeArgs),
+    /// Whether the server of this home runs, where it listens, and its tailnet device.
+    Status,
     /// Manage environment access.
     Auth {
         #[command(subcommand)]
@@ -107,6 +109,18 @@ struct ServeArgs {
     /// Environment label shown to clients (default: host name).
     #[arg(long)]
     label: Option<String>,
+    /// Also put the server on your tailnet as its own device, with Tailscale built into Kiln:
+    /// `https://<hostname>.<tailnet>.ts.net`. The tailnet needs MagicDNS and HTTPS certificates.
+    /// Pair with `--host 127.0.0.1` to keep the normal port off every other network.
+    #[arg(long)]
+    tailscale: bool,
+    /// The device's name on the tailnet. Default: kiln-<this machine's name>.
+    #[arg(long, value_name = "NAME", requires = "tailscale")]
+    tailscale_hostname: Option<String>,
+    /// Sign the device in with the Tailscale auth key in FILE (`-`: standard input) instead of
+    /// a browser. Needed once: the login is kept in <home>/tailscale.
+    #[arg(long, value_name = "FILE", requires = "tailscale")]
+    tailscale_auth_key_file: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -145,6 +159,12 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
     let home = cli.home.unwrap_or_else(default_home);
     match cli.command {
         Command::Serve(args) => serve(home, args).await,
+        Command::Status => {
+            let (running, report) = status(&home);
+            print!("{report}");
+            anyhow::ensure!(running, "the server is not running");
+            Ok(())
+        }
         Command::Auth {
             command:
                 AuthCommand::Pairing {
@@ -163,6 +183,27 @@ async fn serve(home: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
     options.host = args.host;
     options.port = args.port;
     options.label = args.label;
+    if args.tailscale {
+        anyhow::ensure!(
+            kiln_tailnet::AVAILABLE,
+            "--tailscale: this kiln-server was built without the `tailscale` feature"
+        );
+        let auth_key = match &args.tailscale_auth_key_file {
+            Some(source) => Some(read_auth_key(source, std::io::stdin().lock())?),
+            None => None,
+        };
+        let hostname = match &args.tailscale_hostname {
+            Some(name) => kiln_tailnet::device_name(name).with_context(|| {
+                format!("--tailscale-hostname {name:?}: a device name needs letters or digits")
+            })?,
+            None => crate::tailnet::default_hostname(),
+        };
+        options.tailscale = Some(crate::TailscaleOptions {
+            hostname,
+            auth_key,
+            control_url: None,
+        });
+    }
     let app = App::open(options)?;
     let environment_id = app.environment().environment_id.clone();
     let registry = app.default_registry();
@@ -187,9 +228,81 @@ async fn serve(home: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
         println!("Providers: {}", providers.join(", "));
     }
     println!("Pair a device: kiln-server auth pairing create");
+    let mut tailnet = server.tailnet_status();
+    tokio::spawn(async move {
+        let mut said = None;
+        loop {
+            let now = tailnet.borrow_and_update().clone();
+            if let Some(line) = now.as_ref().and_then(tailnet_line)
+                && said.as_ref() != Some(&line)
+            {
+                println!("Tailscale: {line}");
+                said = Some(line);
+            }
+            if tailnet.changed().await.is_err() {
+                return;
+            }
+        }
+    });
     tokio::signal::ctrl_c().await?;
     server.shutdown().await;
     Ok(())
+}
+
+/// The auth key in the file `source`, or on `stdin` for `-`. Never echoed anywhere.
+fn read_auth_key(source: &str, stdin: impl std::io::Read) -> anyhow::Result<kiln_tailnet::AuthKey> {
+    let text = if source == "-" {
+        std::io::read_to_string(stdin).context("reading the Tailscale auth key from stdin")?
+    } else {
+        std::fs::read_to_string(source)
+            .with_context(|| format!("reading the Tailscale auth key from {source}"))?
+    };
+    kiln_tailnet::AuthKey::new(&text).context("the Tailscale auth key is empty")
+}
+
+/// What to tell the user about the tailnet device; `None` while there is nothing to do or see.
+fn tailnet_line(status: &kiln_tailnet::Status) -> Option<String> {
+    use kiln_tailnet::Status;
+    Some(match status {
+        Status::Starting | Status::Stopped | Status::NeedsLogin { url: None } => return None,
+        Status::NeedsLogin { url: Some(url) } => format!("sign in at {url}"),
+        Status::NeedsApproval => {
+            "signed in; approve the device in the Tailscale admin console".to_owned()
+        }
+        Status::Running { dns_name, .. } => format!("https://{dns_name}"),
+        Status::Failed { reason } => format!("not serving: {reason}"),
+    })
+}
+
+/// `kiln-server status`: whether the server runs, and the report.
+fn status(home: &Path) -> (bool, String) {
+    let Some(state) = runtime_state::read(home).filter(|state| process_alive(state.pid)) else {
+        return (
+            false,
+            format!("The server of {} is not running.\n", home.display()),
+        );
+    };
+    let mut out = format!(
+        "Running (pid {}, home {})\nListening: {}:{}\n",
+        state.pid,
+        home.display(),
+        state.host,
+        state.port
+    );
+    match &state.tailscale {
+        None => out.push_str("Tailscale: off\n"),
+        Some(status) => out.push_str(&format!(
+            "Tailscale: {}\n",
+            tailnet_line(status).unwrap_or_else(|| "starting".to_owned())
+        )),
+    }
+    (true, out)
+}
+
+fn process_alive(pid: u32) -> bool {
+    // SAFETY: signal 0 only checks that the process exists.
+    let alive = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0;
+    alive || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 fn pairing_create(home: &Path, args: PairingCreateArgs) -> anyhow::Result<String> {
@@ -255,9 +368,20 @@ fn pairing_create(home: &Path, args: PairingCreateArgs) -> anyhow::Result<String
     Ok(out)
 }
 
-/// The running server's address, reachable from other devices when it listens on every interface.
+/// The running server's address: its tailnet device's `https://…ts.net` while that serves (and
+/// the server that said so still runs), else
+/// its port, reachable from other devices when it listens on every interface.
 fn resolve_base_url(home: &Path) -> (Url, Option<String>) {
-    let (host, port, note) = match runtime_state::read(home) {
+    let state = runtime_state::read(home);
+    if let Some(url) = state
+        .as_ref()
+        .filter(|state| process_alive(state.pid))
+        .and_then(runtime_state::RuntimeState::tailnet_url)
+        .and_then(|url| Url::parse(&url).ok())
+    {
+        return (url, None);
+    }
+    let (host, port, note) = match state {
         Some(state) => {
             let wildcard = state
                 .host
@@ -474,4 +598,26 @@ async fn link(home: &Path, args: LinkArgs) -> anyhow::Result<()> {
     }
     anyhow::ensure!(!failed, "some links failed");
     Ok(())
+}
+
+#[cfg(test)]
+mod tailscale_tests {
+    use super::*;
+
+    #[test]
+    fn the_auth_key_comes_from_a_file_or_standard_input_and_is_never_printed() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("key");
+        std::fs::write(&file, "tskey-auth-from-file\n").unwrap();
+        let key = read_auth_key(file.to_str().unwrap(), std::io::empty()).unwrap();
+        assert_eq!(key.expose(), "tskey-auth-from-file");
+        assert!(!format!("{key:?}").contains("tskey"));
+
+        let key = read_auth_key("-", "tskey-auth-from-stdin\n".as_bytes()).unwrap();
+        assert_eq!(key.expose(), "tskey-auth-from-stdin");
+
+        assert!(read_auth_key("-", "\n".as_bytes()).is_err());
+        let missing = read_auth_key("/nonexistent/key", std::io::empty()).unwrap_err();
+        assert!(!format!("{missing:#}").contains("tskey"));
+    }
 }

@@ -1155,6 +1155,8 @@ impl Backend for DemoBackend {
             | Command::ReconnectEnvironment { .. }
             | Command::RefreshNetworkAccess
             | Command::SetRemoteAccess { .. }
+            | Command::SetBuiltInTailscale { .. }
+            | Command::SetTailscaleHostname { .. }
             | Command::CreatePairingLink { .. }
             | Command::RevokeDevice { .. }
             | Command::RevokePairingLink { .. }

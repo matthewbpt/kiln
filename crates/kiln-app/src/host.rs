@@ -4,7 +4,8 @@
 //!
 //! Like T3's desktop app it listens on loopback only until network access is switched on (saved in
 //! `desktop-settings.json`); switching moves the listener on the same port without restarting
-//! anything else.
+//! anything else. Built-in Tailscale (Kiln-only) is a second switch: the server also becomes its
+//! own device on the tailnet, again without a restart.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -15,6 +16,19 @@ use kiln_server::{App, RunningServer, ServerOptions, environment, runtime_state}
 use tokio::sync::watch;
 
 use crate::network::{self, DesktopSettings, Endpoint, Exposure, PortProbe};
+
+/// Built-in Tailscale as the app shows it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TailnetDevice {
+    /// This build has Tailscale built in.
+    pub available: bool,
+    /// The saved switch.
+    pub enabled: bool,
+    /// The device name.
+    pub hostname: String,
+    /// What the device is doing (`None`: off).
+    pub status: Option<kiln_tailnet::Status>,
+}
 
 /// How this machine's server is run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +53,7 @@ pub struct HostStatus {
     pub endpoints: Vec<Endpoint>,
     /// Network access is being switched.
     pub switching: bool,
+    pub tailscale: TailnetDevice,
 }
 
 impl HostStatus {
@@ -59,6 +74,8 @@ pub struct HostOptions {
     /// Where the session import looks for Claude Code and Codex transcripts (tests); `None`:
     /// this computer's own.
     pub session_env: Option<kiln_server::import::sessions::SessionEnv>,
+    /// What starts the tailnet device (tests); `None`: Tailscale built into this build.
+    pub tailnet_launcher: Option<Arc<dyn kiln_tailnet::Launcher>>,
 }
 
 pub struct ServerControl {
@@ -77,9 +94,23 @@ impl ServerControl {
         std::fs::create_dir_all(&options.home)
             .with_context(|| format!("creating {}", options.home.display()))?;
         let environment_id = environment::load_or_create_environment_id(&options.home)?;
-        let exposure = options
-            .exposure
-            .unwrap_or_else(|| DesktopSettings::load(&options.home).server_exposure_mode);
+        let settings = DesktopSettings::load(&options.home);
+        let exposure = options.exposure.unwrap_or(settings.server_exposure_mode);
+        let saved_tailscale = settings.tailscale();
+        let hostname = saved_tailscale.effective_hostname();
+        let tailscale_state = TailnetDevice {
+            available: kiln_tailnet::AVAILABLE || options.tailnet_launcher.is_some(),
+            enabled: saved_tailscale.enabled,
+            hostname: hostname.clone(),
+            status: None,
+        };
+        let embedded = EmbeddedSetup {
+            session_env: options.session_env.clone(),
+            tailscale: saved_tailscale
+                .enabled
+                .then(|| kiln_server::TailscaleOptions::named(hostname)),
+            launcher: options.tailnet_launcher.clone(),
+        };
         let tailscale = tokio::task::spawn_blocking(network::tailscale_addresses)
             .await
             .unwrap_or_default();
@@ -101,6 +132,7 @@ impl ServerControl {
                         )),
                         endpoints: Vec::new(),
                         switching: false,
+                        tailscale: attached_tailnet(&options.home, port),
                     };
                     return Ok(Self::finish(options.home, status, None, tailscale));
                 }
@@ -122,9 +154,10 @@ impl ServerControl {
             notice,
             endpoints: Vec::new(),
             switching: false,
+            tailscale: tailscale_state,
         };
         let mut server = None;
-        match start_embedded(&options.home, exposure, port, options.session_env.clone()).await {
+        match start_embedded(&options.home, exposure, port, &embedded).await {
             Ok(running) => {
                 status.hosting = Hosting::Embedded;
                 status.port = running.local_addr().port();
@@ -132,8 +165,7 @@ impl ServerControl {
             }
             // A port taken between the probe and the bind: same fallback.
             Err(error) if port != 0 && is_address_in_use(&error) => {
-                match start_embedded(&options.home, exposure, 0, options.session_env.clone()).await
-                {
+                match start_embedded(&options.home, exposure, 0, &embedded).await {
                     Ok(running) => {
                         status.hosting = Hosting::Embedded;
                         status.port = running.local_addr().port();
@@ -159,19 +191,19 @@ impl ServerControl {
         server: Option<RunningServer>,
         tailscale: Vec<std::net::Ipv4Addr>,
     ) -> Arc<ServerControl> {
-        status.endpoints = network::endpoints(
-            status.port,
-            status.exposure,
-            &network::interfaces(),
-            &tailscale,
-        );
+        status.endpoints = endpoints(&status, &tailscale);
+        let tailnet = server.as_ref().map(RunningServer::tailnet_status);
         let (status, _) = watch::channel(status);
-        Arc::new(ServerControl {
+        let control = Arc::new(ServerControl {
             home,
             status,
             running: tokio::sync::Mutex::new(server),
             tailscale: std::sync::Mutex::new(tailscale),
-        })
+        });
+        if let Some(tailnet) = tailnet {
+            tokio::spawn(follow_tailnet(Arc::downgrade(&control), tailnet));
+        }
+        control
     }
 
     pub fn status(&self) -> HostStatus {
@@ -199,19 +231,18 @@ impl ServerControl {
             .then(|| SocketAddr::from(([127, 0, 0, 1], status.port)))
     }
 
-    /// Looks at the network interfaces again (a phone joined Wi-Fi, Tailscale came up).
+    /// Looks at the network interfaces again (a phone joined Wi-Fi, Tailscale came up), and at
+    /// an attached server's tailnet device.
     pub async fn refresh_addresses(&self) {
         let tailscale = tokio::task::spawn_blocking(network::tailscale_addresses)
             .await
             .unwrap_or_default();
         *self.tailscale.lock().unwrap() = tailscale.clone();
         self.status.send_modify(|status| {
-            status.endpoints = network::endpoints(
-                status.port,
-                status.exposure,
-                &network::interfaces(),
-                &tailscale,
-            );
+            if status.hosting == Hosting::Attached {
+                status.tailscale = attached_tailnet(&self.home, status.port);
+            }
+            status.endpoints = endpoints(status, &tailscale);
         });
     }
 
@@ -238,10 +269,9 @@ impl ServerControl {
         }
         self.status.send_modify(|status| status.switching = true);
         let result = match server.rebind(exposure.bind_host()).await {
-            Ok(_) => DesktopSettings {
-                server_exposure_mode: exposure,
-            }
-            .save(&self.home)
+            Ok(_) => DesktopSettings::update(&self.home, |settings| {
+                settings.server_exposure_mode = exposure;
+            })
             .map_err(|error| format!("Could not save the setting: {error}")),
             Err(error) => Err(format!("Could not change who can connect: {error:#}")),
         };
@@ -251,14 +281,93 @@ impl ServerControl {
         self.status.send_modify(|status| {
             status.switching = false;
             status.exposure = applied;
-            status.endpoints = network::endpoints(
-                status.port,
-                status.exposure,
-                &network::interfaces(),
-                &tailscale,
-            );
+            status.endpoints = endpoints(status, &tailscale);
         });
         result
+    }
+
+    /// Saves the choice and puts the in-process server on the tailnet as its own device, or takes
+    /// it off, without a restart. Its progress (sign-in link, address) follows in the status.
+    /// Refused when another process runs the server.
+    pub async fn set_tailscale(&self, enabled: bool) -> Result<(), String> {
+        let running = self.running.lock().await;
+        let server = self.tailnet_server(running.as_ref())?;
+        let setting = DesktopSettings::load(&self.home).tailscale();
+        self.apply_tailnet(server, enabled, setting.effective_hostname())
+            .await?;
+        self.save_tailscale(network::TailscaleSetting { enabled, ..setting })
+    }
+
+    /// Saves the device name (`None`: `kiln-<this machine>`), made a valid one (`Work Mac` →
+    /// `work-mac`). A device that is on rejoins the tailnet under it, without a restart.
+    pub async fn set_tailscale_hostname(&self, name: Option<String>) -> Result<(), String> {
+        let name = match name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+            Some(name) => Some(kiln_tailnet::device_name(name).ok_or_else(|| {
+                format!("{name:?} is not a device name: use letters, digits and dashes.")
+            })?),
+            None => None,
+        };
+        let running = self.running.lock().await;
+        let server = self.tailnet_server(running.as_ref())?;
+        let setting = network::TailscaleSetting {
+            hostname: name.filter(|name| *name != kiln_server::tailnet::default_hostname()),
+            ..DesktopSettings::load(&self.home).tailscale()
+        };
+        let hostname = setting.effective_hostname();
+        if hostname != self.status().tailscale.hostname && setting.enabled {
+            self.apply_tailnet(server, true, hostname.clone()).await?;
+        }
+        self.status
+            .send_modify(|status| status.tailscale.hostname = hostname);
+        self.save_tailscale(setting)
+    }
+
+    /// The in-process server, whose tailnet device this app may change.
+    fn tailnet_server<'a>(
+        &self,
+        running: Option<&'a RunningServer>,
+    ) -> Result<&'a RunningServer, String> {
+        match (self.status().hosting, running) {
+            (Hosting::Embedded, Some(server)) => Ok(server),
+            (Hosting::Attached, _) => Err(
+                "This server is run by kiln-server, not by the app: start it with `--tailscale` \
+                 (and `--tailscale-hostname`) to put it on your tailnet."
+                    .to_owned(),
+            ),
+            _ => Err("The server is not running.".to_owned()),
+        }
+    }
+
+    /// Puts the device on the tailnet as `hostname` (again, when it was on), or takes it off,
+    /// and shows what the server has now.
+    async fn apply_tailnet(
+        &self,
+        server: &RunningServer,
+        enabled: bool,
+        hostname: String,
+    ) -> Result<(), String> {
+        let options = enabled.then(|| kiln_server::TailscaleOptions::named(hostname.clone()));
+        server
+            .set_tailscale(options)
+            .await
+            .map_err(|error| format!("Built-in Tailscale did not start: {error:#}"))?;
+        // As the server has it now, not when the follower next wakes.
+        let now = server.tailnet_status().borrow().clone();
+        let addresses = self.tailscale.lock().unwrap().clone();
+        self.status.send_modify(|status| {
+            status.tailscale.enabled = enabled;
+            status.tailscale.hostname = hostname;
+            status.tailscale.status = now;
+            status.endpoints = endpoints(status, &addresses);
+        });
+        Ok(())
+    }
+
+    fn save_tailscale(&self, setting: network::TailscaleSetting) -> Result<(), String> {
+        DesktopSettings::update(&self.home, |settings| {
+            settings.built_in_tailscale = Some(setting);
+        })
+        .map_err(|error| format!("Could not save the setting: {error}"))
     }
 
     /// Stops the in-process server (if any).
@@ -266,6 +375,24 @@ impl ServerControl {
         if let Some(server) = self.running.lock().await.take() {
             server.shutdown().await;
         }
+    }
+}
+
+/// An attached `kiln-server`'s tailnet device, from its runtime file: shown, not switchable here.
+fn attached_tailnet(home: &std::path::Path, port: u16) -> TailnetDevice {
+    let status = runtime_state::read(home)
+        .filter(|state| state.port == port)
+        .and_then(|state| state.tailscale);
+    TailnetDevice {
+        available: status.is_some(),
+        enabled: status.is_some(),
+        hostname: match &status {
+            Some(kiln_tailnet::Status::Running { dns_name, .. }) => {
+                dns_name.split('.').next().unwrap_or_default().to_owned()
+            }
+            _ => kiln_server::tailnet::default_hostname(),
+        },
+        status,
     }
 }
 
@@ -292,14 +419,69 @@ fn is_address_in_use(error: &anyhow::Error) -> bool {
     })
 }
 
+/// The addresses to show: the tailnet device's first (pairing links default to it), then the
+/// machine's own.
+fn endpoints(status: &HostStatus, tailscale: &[std::net::Ipv4Addr]) -> Vec<Endpoint> {
+    status
+        .tailscale
+        .status
+        .as_ref()
+        .and_then(network::tailnet_endpoint)
+        .into_iter()
+        .chain(network::endpoints(
+            status.port,
+            status.exposure,
+            &network::interfaces(),
+            tailscale,
+        ))
+        .collect()
+}
+
+/// Mirrors the server's tailnet device into the status as it changes.
+async fn follow_tailnet(
+    control: std::sync::Weak<ServerControl>,
+    mut tailnet: watch::Receiver<Option<kiln_tailnet::Status>>,
+) {
+    loop {
+        let now = tailnet.borrow_and_update().clone();
+        let Some(control) = control.upgrade() else {
+            return;
+        };
+        let addresses = control.tailscale.lock().unwrap().clone();
+        control.status.send_if_modified(|status| {
+            if status.tailscale.status == now {
+                return false;
+            }
+            status.tailscale.status = now;
+            status.endpoints = endpoints(status, &addresses);
+            true
+        });
+        drop(control);
+        if tailnet.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// What the in-process server starts with besides its address.
+struct EmbeddedSetup {
+    session_env: Option<kiln_server::import::sessions::SessionEnv>,
+    tailscale: Option<kiln_server::TailscaleOptions>,
+    launcher: Option<Arc<dyn kiln_tailnet::Launcher>>,
+}
+
 async fn start_embedded(
     home: &std::path::Path,
     exposure: Exposure,
     port: u16,
-    session_env: Option<kiln_server::import::sessions::SessionEnv>,
+    embedded: &EmbeddedSetup,
 ) -> anyhow::Result<RunningServer> {
     let mut options = ServerOptions::new(home.to_path_buf());
-    options.session_env = session_env;
+    options.session_env = embedded.session_env.clone();
+    options.tailscale = embedded.tailscale.clone();
+    if let Some(launcher) = &embedded.launcher {
+        options.tailnet_launcher = launcher.clone();
+    }
     options.host = exposure.bind_host().into();
     options.port = port;
     let app = App::open(options)?;

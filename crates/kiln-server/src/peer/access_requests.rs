@@ -254,6 +254,7 @@ pub struct IncomingRequest {
     pub linked_back: bool,
     pub source_address: String,
     /// Tailscale's name for the source address: the one thing here the network vouches for.
+    /// Through the server's own tailnet device, also its owner (`linux-box (ada@example.com)`).
     pub tailscale_node: Option<String>,
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
@@ -309,6 +310,7 @@ pub struct AccessRequests {
     file: PathBuf,
     ttl: Duration,
     tailscale: Option<TailscaleStatus>,
+    tailnet: crate::tailnet::NodeSlot,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -322,7 +324,12 @@ fn refusal(status: StatusCode, error: &str) -> Response {
 }
 
 impl AccessRequests {
-    pub fn new(home: &std::path::Path, ttl: Duration, tailscale: Option<TailscaleStatus>) -> Self {
+    pub(crate) fn new(
+        home: &std::path::Path,
+        ttl: Duration,
+        tailscale: Option<TailscaleStatus>,
+        tailnet: crate::tailnet::NodeSlot,
+    ) -> Self {
         let file = home.join("access-requests.json");
         let saved: Saved = std::fs::read_to_string(&file)
             .ok()
@@ -337,6 +344,7 @@ impl AccessRequests {
             file,
             ttl,
             tailscale,
+            tailnet,
         }
     }
 
@@ -650,12 +658,26 @@ async fn create(
         inner.incoming.push(created.clone());
         created
     };
-    // Who the tailnet says it is, looked up off the request's path.
-    if let Some(tailscale) = requests.tailscale.clone() {
+    // Who the tailnet says it is, looked up off the request's path: by the server's own tailnet
+    // device when it runs, else by the Tailscale installed here.
+    let device = requests.tailnet.read().unwrap().clone();
+    let tailscale = requests.tailscale.clone();
+    if device.is_some() || tailscale.is_some() {
         let requests = requests.clone();
         let id = created.request_id.clone();
         tokio::task::spawn_blocking(move || {
-            if let Some(node) = (tailscale.0)().and_then(|status| tailscale_node(&status, ip)) {
+            let named = device
+                .and_then(|device| device.whois(ip))
+                .map(|whois| match whois.user {
+                    Some(user) => format!("{} ({user})", whois.node),
+                    None => whois.node,
+                })
+                .or_else(|| {
+                    tailscale
+                        .and_then(|tailscale| (tailscale.0)())
+                        .and_then(|status| tailscale_node(&status, ip))
+                });
+            if let Some(node) = named {
                 if let Some(r) = requests
                     .inner
                     .lock()
