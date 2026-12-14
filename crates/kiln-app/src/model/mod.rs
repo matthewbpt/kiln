@@ -777,6 +777,11 @@ pub enum Command {
     SetRemoteAccess {
         enabled: bool,
     },
+    /// Put this computer's server on the tailnet as its own device (built-in Tailscale), or take
+    /// it off, without a restart. Failures come back as [`Update::ActionFailed`].
+    SetBuiltInTailscale {
+        enabled: bool,
+    },
     /// Turn Linked environments on or off on this computer's server (`server.updateSettings`).
     /// Its config confirms with [`Update::LinkedEnvironmentsSetting`]; a failure comes back as
     /// [`Update::ActionFailed`] and the setting it still holds.

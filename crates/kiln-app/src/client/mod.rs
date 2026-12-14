@@ -2383,6 +2383,7 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::RefreshLinks
         | Command::RefreshNetworkAccess
         | Command::SetRemoteAccess { .. }
+        | Command::SetBuiltInTailscale { .. }
         | Command::SetLinkedEnvironments { .. }
         | Command::SetLimitRecoverySetting { .. }
         | Command::SetWorktrunk { .. }
@@ -2605,6 +2606,7 @@ impl Backend for ClientBackend {
             } => self.refresh_limits(environment_ids, automatic),
             command @ (Command::RefreshNetworkAccess
             | Command::SetRemoteAccess { .. }
+            | Command::SetBuiltInTailscale { .. }
             | Command::CreatePairingLink { .. }
             | Command::RevokeDevice { .. }
             | Command::RevokePairingLink { .. }

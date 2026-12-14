@@ -1,5 +1,5 @@
 //! `<home>/server-runtime.json`: where the running server listens, so the CLI can build pairing
-//! links without being told the address.
+//! links without being told the address, and its tailnet device's state (Kiln-only).
 
 use std::path::Path;
 
@@ -13,6 +13,16 @@ pub struct RuntimeState {
     pub host: String,
     pub port: u16,
     pub pid: u32,
+    /// The server's own tailnet device (built-in Tailscale), when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailscale: Option<kiln_tailnet::Status>,
+}
+
+impl RuntimeState {
+    /// The address to give other devices on the tailnet: `https://<name>.<tailnet>.ts.net`.
+    pub fn tailnet_url(&self) -> Option<String> {
+        self.tailscale.as_ref()?.https_url()
+    }
 }
 
 pub fn write(home: &Path, state: &RuntimeState) -> std::io::Result<()> {

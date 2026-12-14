@@ -1,7 +1,7 @@
 # TSN1: Built-in Tailscale (the server joins the tailnet as its own device)
 
-Status: needs a spike first (step 1 below), then ready-for-agent. Written 2026-12-14 against
-T3 Code `1068d8a6`. Kiln-only: T3 has nothing like it, and nothing changes on the wire.
+Status: implemented 2026-12-14 (see *As built* at the end). Written 2026-12-14 against T3 Code
+`1068d8a6`. Kiln-only: T3 has nothing like it, and nothing changes on the wire.
 
 ## Problem Statement
 
@@ -153,3 +153,45 @@ LocalAPI (`/localapi/v0/cert/<domain>?type=pair`) and terminate TLS in Rust with
 - Tailscale Services / tags management, Taildrop, Tailscale SSH.
 - Using tailnet identity to skip pairing.
 - Builds without Go: the feature is off there; the release builds turn it on.
+
+## As built (2026-12-14)
+
+Deviations from the decisions above, and why:
+
+- **Our own Go shim instead of vendoring libtailscale** (`kiln-tailnet/go/kiln_tailnet.go`, on
+  `tailscale.com` v1.106.3, modelled on libtailscale). It lets tsnet's own `ListenTLS` terminate TLS:
+  tsnet fetches and renews the certificate and checks MagicDNS and HTTPS itself, so there is no
+  rustls reload loop. Accept is a blocking call that returns a socket-pair end plus the caller's
+  `ip:port` (libtailscale drops the port). Errors come back per call, not per node.
+- **No WhoIs call**: `whois` reads the peer list of the node's own status (the JSON of
+  `tailscale status --json`), polled each second until signed in and every 5 s after.
+- **`Status` gains `NeedsApproval`** (signed in, the admin must approve the device) and `Stopped`.
+- **Built with `ts_omit_logtail`**: the embedded node uploads no logs to Tailscale.
+  `KILN_TAILSCALE_VERBOSE=1` prints them to stderr.
+- **The auth policy is `RemoteReachable` while the device serves** (`Running`), not while it is
+  merely switched on.
+- **A launcher that fails does not stop the server**: it serves on, and `server-runtime.json` (and
+  `status`, the app) say why the device is missing. The CLI still refuses `--tailscale` up front
+  in a build without the feature.
+- **Discovery** probes a tailnet peer's MagicDNS name at `https://<name>` before its ports, so an
+  https answer (this feature, or T3's `--tailscale-serve`) is the address kept.
+- The packaging scripts turn the feature on when Go (or `KILN_GO`) is found.
+
+Spike results (macOS 26 arm64, Go 1.27.5, this machine's tailnet):
+
+- Real sign-in through the link, then `https://kiln-tsn1-test.<tailnet>.ts.net` served the T3
+  descriptor with a Let's Encrypt certificate. The first request waited about 35 s for the
+  certificate; later ones were immediate. Pairing over it worked (`/oauth/token`, bearer session,
+  WebSocket ticket), and so did a `wss://` upgrade (101). The policy read `remote-reachable` there
+  and `loopback-browser` before sign-in.
+- Size: release `kiln-server` 48.9 MB → 71.5 MB (+22.6 MB). Cold Go build of the archive: about
+  18 s; a warm cargo rebuild doesn't touch it.
+- Go runtime with tokio: SIGTERM and Ctrl-C end the process normally (the server took the device
+  off the tailnet and exited within a second); no signal trouble seen.
+- Not done: the T3 mobile app on a phone over the `ts.net` address, Linux, Headscale, and the
+  `agent-desktop` accessibility check (the switch and sign-in button are checked by accessible
+  name in the GPUI test instead).
+
+Known limits: linking back to a caller that came in through the device dials its tailnet address
+from the OS network, which fails on a machine without Tailscale installed; and *Find machines* only
+sees tailnet peers when the Tailscale CLI is installed.

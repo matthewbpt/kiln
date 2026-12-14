@@ -4451,6 +4451,7 @@ dependencies = [
  "kiln-protocol",
  "kiln-search",
  "kiln-server",
+ "kiln-tailnet",
  "kiln-terminal",
  "notify-rust",
  "objc2 0.6.5",
@@ -4642,6 +4643,7 @@ dependencies = [
  "kiln-providers",
  "kiln-search",
  "kiln-store",
+ "kiln-tailnet",
  "libc",
  "portable-pty",
  "qrcode",
@@ -4677,6 +4679,20 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "kiln-tailnet"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

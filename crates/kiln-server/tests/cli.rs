@@ -198,3 +198,87 @@ async fn environment_link_code_and_link_connect_two_homes() {
         "{err}"
     );
 }
+
+fn write_runtime(home: &std::path::Path, tailscale: Option<kiln_tailnet::Status>) {
+    kiln_server::runtime_state::write(
+        home,
+        &kiln_server::runtime_state::RuntimeState {
+            host: "127.0.0.1".into(),
+            port: 3774,
+            pid: std::process::id(),
+            tailscale,
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn pairing_links_use_the_tailnet_device_when_it_serves() {
+    let home = tempfile::tempdir().unwrap();
+    write_runtime(
+        home.path(),
+        Some(kiln_tailnet::Status::Running {
+            dns_name: "kiln.tail1234.ts.net".into(),
+            ips: vec!["100.100.100.100".parse().unwrap()],
+        }),
+    );
+    let out = pairing_create(home.path(), &[]);
+    let token = line(&out, "Token: ");
+    assert_eq!(
+        line(&out, "Pairing URL: "),
+        format!("https://kiln.tail1234.ts.net/pair#token={token}")
+    );
+    assert!(!out.contains("points at loopback"), "{out}");
+}
+
+#[test]
+fn status_shows_the_address_and_the_tailnet_device_or_its_sign_in_link() {
+    let home = tempfile::tempdir().unwrap();
+    let (ok, out, _) = kiln(home.path(), &["status"]);
+    assert!(!ok);
+    assert!(out.contains("not running"), "{out}");
+
+    write_runtime(
+        home.path(),
+        Some(kiln_tailnet::Status::NeedsLogin {
+            url: Some("https://login.tailscale.com/a/abc".into()),
+        }),
+    );
+    let (ok, out, _) = kiln(home.path(), &["status"]);
+    assert!(ok, "{out}");
+    assert!(out.contains("Listening: 127.0.0.1:3774"), "{out}");
+    assert!(
+        out.contains("Tailscale: sign in at https://login.tailscale.com/a/abc"),
+        "{out}"
+    );
+
+    write_runtime(
+        home.path(),
+        Some(kiln_tailnet::Status::Running {
+            dns_name: "kiln.tail1234.ts.net".into(),
+            ips: vec!["100.100.100.100".parse().unwrap()],
+        }),
+    );
+    let (_, out, _) = kiln(home.path(), &["status"]);
+    assert!(
+        out.contains("Tailscale: https://kiln.tail1234.ts.net"),
+        "{out}"
+    );
+}
+
+#[test]
+fn tailscale_in_a_build_without_it_is_refused_up_front() {
+    if kiln_tailnet::AVAILABLE {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let (ok, _, err) = kiln(
+        home.path(),
+        &["serve", "--port", "0", "--host", "127.0.0.1", "--tailscale"],
+    );
+    assert!(!ok);
+    assert!(
+        err.contains("built without the `tailscale` feature"),
+        "{err}"
+    );
+}

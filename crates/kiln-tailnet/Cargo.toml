@@ -1,0 +1,24 @@
+[package]
+name = "kiln-tailnet"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The server's own device on the user's tailnet: Tailscale's tsnet built in (Kiln-only)."
+build = "build.rs"
+
+[features]
+# Builds Tailscale's tsnet (Go, in go/) into the binary. Needs Go 1.27.4 or newer, or KILN_GO.
+# Off: `embedded()` refuses to start a node, and everything else works.
+tailscale = []
+
+[dependencies]
+async-trait.workspace = true
+axum.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

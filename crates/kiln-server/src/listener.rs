@@ -189,6 +189,19 @@ impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, Swit
     }
 }
 
+/// A caller through the tailnet device is seen at its tailnet address, never as this machine.
+impl
+    axum::extract::connect_info::Connected<
+        axum::serve::IncomingStream<'_, kiln_tailnet::TailnetListener>,
+    > for RemoteAddr
+{
+    fn connect_info(
+        stream: axum::serve::IncomingStream<'_, kiln_tailnet::TailnetListener>,
+    ) -> Self {
+        RemoteAddr(*stream.remote_addr())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

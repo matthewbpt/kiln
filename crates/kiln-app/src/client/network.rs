@@ -13,7 +13,8 @@ use kiln_protocol::auth::{
 use super::{ClientBackend, Shared};
 use crate::host::{self, HostStatus, ServerControl};
 use crate::model::network::{
-    Address, AddressKind, Hosting, NetworkAccess, PairedDevice, PendingPairing,
+    Address, AddressKind, BuiltInTailscale, Hosting, NetworkAccess, PairedDevice, PendingPairing,
+    TailnetState,
 };
 use crate::model::{Command, CreatedPairing, Update};
 use crate::network::EndpointKind;
@@ -84,6 +85,12 @@ pub fn view(status: &HostStatus, access: Option<&AccessState>) -> NetworkAccess 
             (Some(access), None) => access.error.clone(),
             _ => None,
         },
+        tailscale: status.tailscale.available.then(|| BuiltInTailscale {
+            enabled: status.tailscale.enabled,
+            hostname: status.tailscale.hostname.clone(),
+            state: TailnetState::from_status(status.tailscale.status.as_ref()),
+            can_toggle: status.controllable(),
+        }),
     }
 }
 
@@ -110,6 +117,11 @@ impl ClientBackend {
                 Command::RefreshNetworkAccess => host.refresh_addresses().await,
                 Command::SetRemoteAccess { enabled } => {
                     if let Err(message) = host.set_remote_access(enabled).await {
+                        shared.broadcast(Update::ActionFailed { message });
+                    }
+                }
+                Command::SetBuiltInTailscale { enabled } => {
+                    if let Err(message) = host.set_tailscale(enabled).await {
                         shared.broadcast(Update::ActionFailed { message });
                     }
                 }

@@ -17,6 +17,7 @@ kiln-git = { path = "../kiln-git" }
 kiln-mcp = { path = "../kiln-mcp" }
 kiln-html = { path = "../kiln-html" }
 kiln-search = { path = "../kiln-search" }
+kiln-tailnet = { path = "../kiln-tailnet" }
 async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -53,3 +54,7 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite.workspace = true
 jsonschema.workspace = true
+
+[features]
+# Tailscale built in (`serve --tailscale`): builds Tailscale's tsnet with Go (see kiln-tailnet).
+tailscale = ["kiln-tailnet/tailscale"]

@@ -1,5 +1,5 @@
 //! Network access to this computer's own server, as Settings shows it: the addresses it answers
-//! on, the paired devices (with revoke), and the link that pairs another one.
+//! on, built-in Tailscale, the paired devices (with revoke), and the link that pairs another one.
 
 use chrono::{DateTime, Utc};
 
@@ -73,6 +73,76 @@ pub struct NetworkAccess {
     /// The device list could not be read (this app's session lacks the access scope, or the
     /// server is unreachable).
     pub devices_error: Option<String>,
+    /// Built-in Tailscale; `None` when this build has no Tailscale built in.
+    pub tailscale: Option<BuiltInTailscale>,
+}
+
+/// The server as its own device on the tailnet (Kiln-only).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuiltInTailscale {
+    /// The switch as saved.
+    pub enabled: bool,
+    /// The device name (`kiln` → `kiln.<tailnet>.ts.net`).
+    pub hostname: String,
+    pub state: TailnetState,
+    /// Only when this app runs the server.
+    pub can_toggle: bool,
+}
+
+/// What the tailnet device is doing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TailnetState {
+    Off,
+    Starting,
+    /// Waiting for someone to sign in at `url` (on its way when `None`).
+    SignIn {
+        url: Option<String>,
+    },
+    /// The tailnet's admin has to approve the device.
+    Approval,
+    /// On the tailnet at `url` (`https://kiln.tail1234.ts.net`).
+    Serving {
+        url: String,
+    },
+    Failed {
+        reason: String,
+    },
+}
+
+impl TailnetState {
+    pub fn from_status(status: Option<&kiln_tailnet::Status>) -> TailnetState {
+        use kiln_tailnet::Status;
+        match status {
+            None | Some(Status::Stopped) => TailnetState::Off,
+            Some(Status::Starting) => TailnetState::Starting,
+            Some(Status::NeedsLogin { url }) => TailnetState::SignIn { url: url.clone() },
+            Some(Status::NeedsApproval) => TailnetState::Approval,
+            Some(status @ Status::Running { .. }) => match status.https_url() {
+                Some(url) => TailnetState::Serving { url },
+                None => TailnetState::Starting,
+            },
+            Some(Status::Failed { reason }) => TailnetState::Failed {
+                reason: reason.clone(),
+            },
+        }
+    }
+
+    /// One line for Settings.
+    pub fn describe(&self) -> String {
+        match self {
+            TailnetState::Off => "Off.".to_owned(),
+            TailnetState::Starting => "Connecting to Tailscale…".to_owned(),
+            TailnetState::SignIn { url: Some(_) } => {
+                "Sign in to add this server to your tailnet.".to_owned()
+            }
+            TailnetState::SignIn { url: None } => "Waiting for a sign-in link…".to_owned(),
+            TailnetState::Approval => {
+                "Signed in. Approve the device in the Tailscale admin console.".to_owned()
+            }
+            TailnetState::Serving { url } => format!("On your tailnet at {url}"),
+            TailnetState::Failed { reason } => format!("Not serving: {reason}"),
+        }
+    }
 }
 
 impl NetworkAccess {

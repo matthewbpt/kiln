@@ -345,6 +345,7 @@ async fn switching_network_access_moves_the_listener_without_a_restart_and_remem
         port: 0,
         exposure: None,
         session_env: None,
+        tailnet_launcher: None,
     })
     .await
     .unwrap();
@@ -401,6 +402,7 @@ async fn switching_network_access_moves_the_listener_without_a_restart_and_remem
         port: 0,
         exposure: None,
         session_env: None,
+        tailnet_launcher: None,
     })
     .await
     .unwrap();
@@ -474,6 +476,7 @@ async fn a_port_held_by_something_else_falls_back_to_a_free_port_and_says_so() {
         port: taken,
         exposure: None,
         session_env: None,
+        tailnet_launcher: None,
     })
     .await
     .unwrap();
@@ -576,4 +579,86 @@ impl IntoModel for Hosting {
             Hosting::Stopped => kiln_app::model::network::Hosting::Stopped,
         }
     }
+}
+
+/// Built-in Tailscale (TSN1): a switch of its own beside network access. It puts the server on the
+/// tailnet as its own device without a restart, lists the device's `https://…ts.net` address
+/// first (pairing links default to it), and is remembered under a Kiln-only key.
+#[tokio::test]
+async fn built_in_tailscale_switches_without_a_restart_and_is_remembered() {
+    use kiln_tailnet::Status;
+    use kiln_tailnet::fake::FakeLauncher;
+
+    let home = tempfile::tempdir().unwrap();
+    let launcher = FakeLauncher::new(Status::NeedsLogin {
+        url: Some("https://login.tailscale.com/a/abc".into()),
+    });
+    let start = |launcher: Arc<FakeLauncher>| {
+        ServerControl::start(HostOptions {
+            home: home.path().to_path_buf(),
+            port: 0,
+            exposure: None,
+            session_env: None,
+            tailnet_launcher: Some(launcher),
+        })
+    };
+    let host = start(launcher.clone()).await.unwrap();
+    assert!(!host.status().tailscale.enabled, "off until asked for");
+    assert_eq!(host.status().tailscale.hostname, "kiln");
+    let mut kept = tokio::net::TcpStream::connect(("127.0.0.1", host.status().port))
+        .await
+        .unwrap();
+
+    host.set_tailscale(true).await.unwrap();
+    let mut changes = host.watch();
+    let signing_in = within(
+        "the sign-in link",
+        changes.wait_for(|s| matches!(s.tailscale.status, Some(Status::NeedsLogin { .. }))),
+    )
+    .await
+    .unwrap()
+    .clone();
+    assert!(signing_in.tailscale.enabled);
+    launcher
+        .last()
+        .unwrap()
+        .set_status(FakeLauncher::running("kiln.tail1234.ts.net"));
+    let serving = within(
+        "the tailnet address",
+        changes.wait_for(|s| matches!(s.tailscale.status, Some(Status::Running { .. }))),
+    )
+    .await
+    .unwrap()
+    .clone();
+    let first = &serving.endpoints[0];
+    assert_eq!(first.url, "https://kiln.tail1234.ts.net");
+    assert_eq!(first.kind, kiln_app::network::EndpointKind::Tailscale);
+    assert!(keep_alive_get(&mut kept).await.starts_with("HTTP/1.1 200"));
+
+    // Network access is a separate switch, and saving one keeps the other.
+    host.set_remote_access(true).await.unwrap();
+    host.set_remote_access(false).await.unwrap();
+    let saved = std::fs::read_to_string(home.path().join(DESKTOP_SETTINGS_FILE)).unwrap();
+    assert!(
+        saved.contains(r#""serverExposureMode": "local-only""#),
+        "{saved}"
+    );
+    assert!(saved.contains("kilnBuiltInTailscale"), "{saved}");
+
+    host.set_tailscale(false).await.unwrap();
+    let off = host.status();
+    assert!(!off.tailscale.enabled);
+    assert_eq!(off.tailscale.status, None);
+    assert!(off.endpoints.iter().all(|e| !e.url.starts_with("https://")));
+    assert!(keep_alive_get(&mut kept).await.starts_with("HTTP/1.1 200"));
+
+    host.set_tailscale(true).await.unwrap();
+    host.shutdown().await;
+    // The next run puts the device back on the tailnet.
+    let again_launcher = FakeLauncher::new(FakeLauncher::running("kiln.tail1234.ts.net"));
+    let again = start(again_launcher.clone()).await.unwrap();
+    assert!(again.status().tailscale.enabled);
+    assert_eq!(again_launcher.configs().len(), 1);
+    assert_eq!(again_launcher.configs()[0].hostname, "kiln");
+    again.shutdown().await;
 }

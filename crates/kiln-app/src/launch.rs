@@ -85,6 +85,7 @@ pub async fn launch(handle: Handle, options: LaunchOptions) -> anyhow::Result<La
             port: options.port,
             exposure: options.exposure,
             session_env: options.session_env.clone(),
+            tailnet_launcher: None,
         })
         .await
         {

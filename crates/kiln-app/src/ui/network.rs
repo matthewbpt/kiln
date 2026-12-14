@@ -1,6 +1,7 @@
 //! Settings → Network access: this computer's server, as T3's desktop settings show it. The
-//! addresses it answers on, a switch for letting other devices connect, a pairing link with a QR
-//! code for the T3 mobile app, and the paired devices with revoke.
+//! addresses it answers on, a switch for letting other devices connect, built-in Tailscale
+//! (Kiln-only), a pairing link with a QR code for the T3 mobile app, and the paired devices with
+//! revoke.
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::switch::Switch;
@@ -11,7 +12,8 @@ use gpui_kit::*;
 
 use super::Workspace;
 use crate::model::network::{
-    Address, AddressKind, Hosting, NetworkAccess, PairedDevice, PendingPairing, last_seen,
+    Address, AddressKind, BuiltInTailscale, Hosting, NetworkAccess, PairedDevice, PendingPairing,
+    TailnetState, last_seen,
 };
 use crate::model::{Command, CreatedPairing};
 use crate::theme::{ActiveTokens as _, Tokens};
@@ -82,6 +84,87 @@ fn qr_element(text: &str, side: f32) -> Option<impl IntoElement + use<>> {
         )
         .size(px(side)),
     )
+}
+
+/// Built-in Tailscale: its switch, what the device is doing, and the sign-in button while it waits
+/// for a login. Its address joins the address list once it serves.
+fn render_tailscale(
+    tailscale: &BuiltInTailscale,
+    tokens: &Tokens,
+    cx: &mut Context<Workspace>,
+) -> AnyElement {
+    let hint = |text: String| {
+        div()
+            .text_xs()
+            .text_color(tokens.muted_foreground)
+            .child(text)
+    };
+    let detail = if tailscale.enabled || tailscale.state != TailnetState::Off {
+        tailscale.state.describe()
+    } else {
+        format!(
+            "Puts this server on your tailnet as its own device, `{}`, with an HTTPS address, \
+             without installing Tailscale. Your tailnet needs MagicDNS and HTTPS certificates.",
+            tailscale.hostname
+        )
+    };
+    let failed = matches!(tailscale.state, TailnetState::Failed { .. });
+    let sign_in = match &tailscale.state {
+        TailnetState::SignIn { url: Some(url) } => Some(url.clone()),
+        _ => None,
+    };
+    div()
+        .id("tailscale-settings")
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().child("Built-in Tailscale"))
+                        .child(if failed {
+                            div()
+                                .text_xs()
+                                .text_color(tokens.error_foreground)
+                                .child(detail)
+                        } else {
+                            hint(detail)
+                        }),
+                )
+                .child(
+                    Switch::new("tailscale-switch")
+                        .accessibility_label("Built-in Tailscale")
+                        .checked(tailscale.enabled)
+                        .disabled(!tailscale.can_toggle)
+                        .on_click(cx.listener(|this, enabled: &bool, _, cx| {
+                            this.backend
+                                .execute(Command::SetBuiltInTailscale { enabled: *enabled });
+                            cx.notify();
+                        })),
+                ),
+        )
+        .when_some(sign_in, |d, url| {
+            d.child(
+                div().flex().child(
+                    Button::new("tailscale-sign-in")
+                        .primary()
+                        .small()
+                        .icon(IconName::ExternalLink)
+                        .label("Sign in to Tailscale")
+                        .tooltip(url.clone())
+                        .on_click(move |_, _, cx| cx.open_url(&url)),
+                ),
+            )
+        })
+        .into_any_element()
 }
 
 impl Workspace {
@@ -164,6 +247,10 @@ impl Workspace {
                     })),
             );
 
+        let tailscale = network
+            .tailscale
+            .as_ref()
+            .map(|tailscale| render_tailscale(tailscale, &tokens, cx));
         let mut section = div()
             .id("settings-network-access")
             .test_support()
@@ -183,7 +270,8 @@ impl Workspace {
                         .child(notice),
                 )
             })
-            .child(toggle);
+            .child(toggle)
+            .children(tailscale);
 
         if network.hosting != Hosting::Stopped {
             section = section.child(self.render_addresses(&network, &tokens, cx));
@@ -216,6 +304,7 @@ impl Workspace {
             list = list.child(
                 div()
                     .id(SharedString::from(format!("address-{}", address.url)))
+                    .test_support()
                     .flex()
                     .items_center()
                     .gap_2()

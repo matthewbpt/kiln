@@ -29,6 +29,9 @@ pub enum Found {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Candidate {
     pub host: String,
+    /// A MagicDNS name that may serve HTTPS on 443 (`tailscale serve`, or a Kiln server that is
+    /// its own tailnet device), probed before `host`'s ports.
+    pub https_name: Option<String>,
     pub found: Found,
 }
 
@@ -129,7 +132,8 @@ pub fn tailscale_peers(status: &str) -> Vec<Candidate> {
                 .map(|d| d.trim_end_matches('.').to_owned())
                 .filter(|d| !d.is_empty());
             Some(Candidate {
-                host: ip.or(dns)?,
+                host: ip.or(dns.clone())?,
+                https_name: dns,
                 found: Found::Tailscale { node },
             })
         })
@@ -384,6 +388,7 @@ pub fn ssh_hosts(
         }
         hosts.push(Candidate {
             host: hostname.unwrap_or_else(|| alias.clone()),
+            https_name: None,
             found: Found::SshConfig {
                 alias: alias.clone(),
             },
@@ -394,6 +399,7 @@ pub fn ssh_hosts(
             if named.insert(host.to_lowercase()) {
                 hosts.push(Candidate {
                     host,
+                    https_name: None,
                     found: Found::KnownHosts,
                 });
             }
@@ -438,6 +444,16 @@ pub fn known_hosts(text: &str) -> Vec<String> {
 
 /// Kiln's access-request route: a `GET` says whether this is Kiln and whether it takes requests.
 pub const ACCESS_REQUEST_ROUTE: &str = "/api/kiln/peer-link/access-requests";
+
+/// Where to probe `candidate`, in order of preference: its HTTPS name, then each port.
+fn origins(candidate: &Candidate, ports: &[u16]) -> Vec<String> {
+    candidate
+        .https_name
+        .iter()
+        .map(|name| format!("https://{name}"))
+        .chain(ports.iter().map(|port| origin(&candidate.host, *port)))
+        .collect()
+}
 
 fn origin(host: &str, port: u16) -> String {
     if host.contains(':') && !host.starts_with('[') {
@@ -527,10 +543,9 @@ pub async fn discover_among(
         .into_iter()
         .filter(|c| seen_hosts.insert(c.host.to_lowercase()))
         .flat_map(|candidate| {
-            options
-                .ports
-                .iter()
-                .map(move |port| (candidate.clone(), origin(&candidate.host, *port)))
+            origins(&candidate, &options.ports)
+                .into_iter()
+                .map(move |url| (candidate.clone(), url))
         })
         .map(|(candidate, url)| {
             let http = http.clone();
@@ -586,12 +601,14 @@ mod tests {
             [
                 Candidate {
                     host: "100.64.0.5".into(),
+                    https_name: Some("linux-box.tail1.ts.net".into()),
                     found: Found::Tailscale {
                         node: "linux-box".into()
                     }
                 },
                 Candidate {
                     host: "nas.tail1.ts.net".into(),
+                    https_name: Some("nas.tail1.ts.net".into()),
                     found: Found::Tailscale {
                         node: "nas.tail1.ts.net.".into()
                     }
@@ -599,6 +616,33 @@ mod tests {
             ]
         );
         assert!(tailscale_peers("not json").is_empty());
+    }
+
+    /// A Kiln server with built-in Tailscale is a device of its own that answers only on
+    /// `https://<name>.ts.net`: a tailnet peer is tried there first, then on the usual ports.
+    #[test]
+    fn a_tailnet_peer_is_probed_at_its_https_name_first() {
+        let peer = Candidate {
+            host: "100.64.0.5".into(),
+            https_name: Some("kiln.tail1.ts.net".into()),
+            found: Found::Tailscale {
+                node: "kiln".into(),
+            },
+        };
+        assert_eq!(
+            origins(&peer, &[3773, 3774]),
+            [
+                "https://kiln.tail1.ts.net",
+                "http://100.64.0.5:3773",
+                "http://100.64.0.5:3774"
+            ]
+        );
+        let ssh = Candidate {
+            host: "devbox.lan".into(),
+            https_name: None,
+            found: Found::KnownHosts,
+        };
+        assert_eq!(origins(&ssh, &[3774]), ["http://devbox.lan:3774"]);
     }
 
     #[test]

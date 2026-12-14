@@ -30,7 +30,15 @@ done
 cd "$repo"
 target=${CARGO_TARGET_DIR:-$repo/target}
 if [ -n "$build" ]; then
-  cargo build --release -p kiln-app --bin kiln
+  # Built-in Tailscale (TSN1) is compiled from Go: on when Go (or $KILN_GO) is found.
+  features=
+  if command -v "${KILN_GO:-go}" >/dev/null 2>&1; then
+    features="--features kiln-app/tailscale"
+  else
+    echo "note: Go not found, so this build has no built-in Tailscale (https://go.dev/dl/)" >&2
+  fi
+  # shellcheck disable=SC2086
+  cargo build --release -p kiln-app --bin kiln $features
 fi
 exe=$target/release/kiln
 [ -x "$exe" ] || die "$exe not found (build it, or drop --skip-build)"
