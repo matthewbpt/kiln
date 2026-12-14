@@ -2384,6 +2384,7 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::RefreshNetworkAccess
         | Command::SetRemoteAccess { .. }
         | Command::SetBuiltInTailscale { .. }
+        | Command::SetTailscaleHostname { .. }
         | Command::SetLinkedEnvironments { .. }
         | Command::SetLimitRecoverySetting { .. }
         | Command::SetWorktrunk { .. }
@@ -2607,6 +2608,7 @@ impl Backend for ClientBackend {
             command @ (Command::RefreshNetworkAccess
             | Command::SetRemoteAccess { .. }
             | Command::SetBuiltInTailscale { .. }
+            | Command::SetTailscaleHostname { .. }
             | Command::CreatePairingLink { .. }
             | Command::RevokeDevice { .. }
             | Command::RevokePairingLink { .. }

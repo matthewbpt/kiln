@@ -782,6 +782,11 @@ pub enum Command {
     SetBuiltInTailscale {
         enabled: bool,
     },
+    /// Name the tailnet device (empty: `kiln-<this machine>`). A device that is on rejoins under
+    /// the new name. Failures come back as [`Update::ActionFailed`].
+    SetTailscaleHostname {
+        name: String,
+    },
     /// Turn Linked environments on or off on this computer's server (`server.updateSettings`).
     /// Its config confirms with [`Update::LinkedEnvironmentsSetting`]; a failure comes back as
     /// [`Update::ActionFailed`] and the setting it still holds.

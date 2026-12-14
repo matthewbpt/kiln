@@ -17,7 +17,7 @@ pub const HTTPS_PORT: u16 = 443;
 /// Built-in Tailscale's settings (`serve --tailscale`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct TailscaleOptions {
-    /// The device name: `kiln` → `https://kiln.<tailnet>.ts.net`.
+    /// The device name: `kiln-mac` → `https://kiln-mac.<tailnet>.ts.net`.
     pub hostname: String,
     /// Signs the device in without a browser; needed once, the login is kept.
     pub auth_key: Option<AuthKey>,
@@ -25,13 +25,25 @@ pub struct TailscaleOptions {
     pub control_url: Option<String>,
 }
 
-impl Default for TailscaleOptions {
-    fn default() -> Self {
+/// The device name when none is chosen: `kiln-<this machine's name>`.
+pub fn default_hostname() -> String {
+    kiln_tailnet::default_device_name(&crate::environment::default_label())
+}
+
+impl TailscaleOptions {
+    /// The device `hostname`, signed in through the browser, on Tailscale's coordination server.
+    pub fn named(hostname: String) -> TailscaleOptions {
         TailscaleOptions {
-            hostname: kiln_tailnet::DEFAULT_HOSTNAME.to_owned(),
+            hostname,
             auth_key: None,
             control_url: None,
         }
+    }
+}
+
+impl Default for TailscaleOptions {
+    fn default() -> Self {
+        TailscaleOptions::named(default_hostname())
     }
 }
 

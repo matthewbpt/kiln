@@ -115,13 +115,15 @@ The server can join your tailnet as its own device, with Tailscale built into Ki
 needs no Tailscale install (a VPS, a container, a work laptop signed in to another tailnet):
 
 ```sh
-kiln-server serve --host 127.0.0.1 --tailscale          # https://kiln.<tailnet>.ts.net
+kiln-server serve --host 127.0.0.1 --tailscale          # https://kiln-<machine>.<tailnet>.ts.net
 kiln-server serve --host 127.0.0.1 --tailscale --tailscale-hostname kiln-vps \
   --tailscale-auth-key-file key.txt                     # or `-` to read the key from stdin
 kiln-server status                                      # the address, or the sign-in link
 ```
 
-The first start prints a sign-in link (also in `kiln-server status`); an auth key signs in without
+The device is named `kiln-<this machine's name>` (as a DNS label: `kiln-matts-macbook`) unless
+`--tailscale-hostname` or the app's *Device name* field says otherwise; renaming a device that is
+on puts it back on the tailnet under the new name. The first start prints a sign-in link (also in `kiln-server status`); an auth key signs in without
 a browser. The login is kept in `<home>/tailscale/` (owner-only), so the key is needed once. The
 device serves HTTPS with a real certificate, which the hosted web app, `/mcp` OAuth and phone video
 need; your tailnet must have **MagicDNS** and **HTTPS certificates** turned on. `--host 127.0.0.1`

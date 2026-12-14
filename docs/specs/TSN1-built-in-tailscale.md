@@ -176,6 +176,12 @@ Deviations from the decisions above, and why:
 - **Discovery** probes a tailnet peer's MagicDNS name at `https://<name>` before its ports, so an
   https answer (this feature, or T3's `--tailscale-serve`) is the address kept.
 - The packaging scripts turn the feature on when Go (or `KILN_GO`) is found.
+- **Default name `kiln-<machine>`** instead of `kiln` (story 3), so several machines on one tailnet
+  don't all ask for `kiln` and end up as `kiln-1`, `kiln-2`. Names are made DNS labels
+  (`Work Mac` → `work-mac`). The app has a *Device name* field (saved only when changed from the
+  default, so the default follows a renamed machine); renaming a device that is on restarts the
+  node, and tsnet's start sends the new name (`ipn.Options.UpdatePrefs` overrides the stored
+  prefs), unless the name was set by hand in the admin console.
 
 Spike results (macOS 26 arm64, Go 1.27.5, this machine's tailnet):
 

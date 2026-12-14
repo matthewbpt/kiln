@@ -1567,6 +1567,14 @@ fn settings_show_built_in_tailscale_with_its_sign_in_link_and_address(cx: &mut T
         window.render_frame(cx);
         let switch = window.find_by_label("Built-in Tailscale");
         assert_eq!(switch.checked(), Some(false));
+        // The device name, editable; Enter saves it.
+        assert!(window.try_find_by_label("Tailscale device name").is_some());
+        window.click("tailscale-device-name", cx);
+        window.press("secondary-a", cx);
+        window.input("Studio", cx);
+        window.press("enter", cx);
+    });
+    step(cx, &|window, cx| {
         assert!(window.try_find_by_label("Sign in to Tailscale").is_none());
         window.click("tailscale-switch", cx);
     });
@@ -1626,7 +1634,9 @@ fn settings_show_built_in_tailscale_with_its_sign_in_link_and_address(cx: &mut T
         .filter(|c| {
             matches!(
                 c,
-                Command::SetBuiltInTailscale { .. } | Command::CreatePairingLink { .. }
+                Command::SetBuiltInTailscale { .. }
+                    | Command::SetTailscaleHostname { .. }
+                    | Command::CreatePairingLink { .. }
             )
         })
         .cloned()
@@ -1634,6 +1644,9 @@ fn settings_show_built_in_tailscale_with_its_sign_in_link_and_address(cx: &mut T
     assert_eq!(
         sent,
         vec![
+            Command::SetTailscaleHostname {
+                name: "Studio".into()
+            },
             Command::SetBuiltInTailscale { enabled: true },
             Command::CreatePairingLink {
                 base_url: "https://kiln.tail1234.ts.net".into()

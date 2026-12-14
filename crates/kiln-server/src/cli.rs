@@ -114,9 +114,9 @@ struct ServeArgs {
     /// Pair with `--host 127.0.0.1` to keep the normal port off every other network.
     #[arg(long)]
     tailscale: bool,
-    /// The device's name on the tailnet.
-    #[arg(long, default_value = kiln_tailnet::DEFAULT_HOSTNAME, requires = "tailscale")]
-    tailscale_hostname: String,
+    /// The device's name on the tailnet. Default: kiln-<this machine's name>.
+    #[arg(long, value_name = "NAME", requires = "tailscale")]
+    tailscale_hostname: Option<String>,
     /// Sign the device in with the Tailscale auth key in FILE (`-`: standard input) instead of
     /// a browser. Needed once: the login is kept in <home>/tailscale.
     #[arg(long, value_name = "FILE", requires = "tailscale")]
@@ -192,8 +192,14 @@ async fn serve(home: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
             Some(source) => Some(read_auth_key(source, std::io::stdin().lock())?),
             None => None,
         };
+        let hostname = match &args.tailscale_hostname {
+            Some(name) => kiln_tailnet::device_name(name).with_context(|| {
+                format!("--tailscale-hostname {name:?}: a device name needs letters or digits")
+            })?,
+            None => crate::tailnet::default_hostname(),
+        };
         options.tailscale = Some(crate::TailscaleOptions {
-            hostname: args.tailscale_hostname,
+            hostname,
             auth_key,
             control_url: None,
         });

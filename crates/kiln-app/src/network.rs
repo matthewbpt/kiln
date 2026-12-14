@@ -58,25 +58,22 @@ pub struct DesktopSettings {
 }
 
 /// The server as its own tailnet device (Settings → Sharing & access → Built-in Tailscale).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TailscaleSetting {
     pub enabled: bool,
-    /// The device name: `kiln` → `https://kiln.<tailnet>.ts.net`.
-    #[serde(default = "default_tailnet_hostname")]
-    pub hostname: String,
+    /// The device name chosen in Settings; `None`: `kiln-<this machine's name>`, which follows
+    /// the machine if it is renamed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
 }
 
-fn default_tailnet_hostname() -> String {
-    kiln_tailnet::DEFAULT_HOSTNAME.to_owned()
-}
-
-impl Default for TailscaleSetting {
-    fn default() -> Self {
-        TailscaleSetting {
-            enabled: false,
-            hostname: default_tailnet_hostname(),
-        }
+impl TailscaleSetting {
+    /// The name the device asks for.
+    pub fn effective_hostname(&self) -> String {
+        self.hostname
+            .clone()
+            .unwrap_or_else(kiln_server::tailnet::default_hostname)
     }
 }
 

@@ -604,7 +604,8 @@ async fn built_in_tailscale_switches_without_a_restart_and_is_remembered() {
     };
     let host = start(launcher.clone()).await.unwrap();
     assert!(!host.status().tailscale.enabled, "off until asked for");
-    assert_eq!(host.status().tailscale.hostname, "kiln");
+    let default = kiln_server::tailnet::default_hostname();
+    assert_eq!(host.status().tailscale.hostname, default);
     let mut kept = tokio::net::TcpStream::connect(("127.0.0.1", host.status().port))
         .await
         .unwrap();
@@ -659,7 +660,7 @@ async fn built_in_tailscale_switches_without_a_restart_and_is_remembered() {
     let again = start(again_launcher.clone()).await.unwrap();
     assert!(again.status().tailscale.enabled);
     assert_eq!(again_launcher.configs().len(), 1);
-    assert_eq!(again_launcher.configs()[0].hostname, "kiln");
+    assert_eq!(again_launcher.configs()[0].hostname, default);
     again.shutdown().await;
 }
 
@@ -712,4 +713,57 @@ async fn an_attached_kiln_server_shows_its_tailnet_device_read_only() {
     );
     host.shutdown().await;
     server.shutdown().await;
+}
+
+/// The device is `kiln-<this machine>` unless renamed in Settings; renaming a device that is on
+/// puts it back on the tailnet under the new name, and clearing the name goes back to the default.
+#[tokio::test]
+async fn the_tailnet_device_is_named_after_the_machine_and_can_be_renamed() {
+    use kiln_tailnet::fake::FakeLauncher;
+    let home = tempfile::tempdir().unwrap();
+    let launcher = FakeLauncher::new(FakeLauncher::running("x.tail1234.ts.net"));
+    let host = ServerControl::start(HostOptions {
+        home: home.path().to_path_buf(),
+        port: 0,
+        exposure: None,
+        session_env: None,
+        tailnet_launcher: Some(launcher.clone()),
+    })
+    .await
+    .unwrap();
+    let default = kiln_tailnet::default_device_name(&kiln_server::environment::default_label());
+    assert!(default.starts_with("kiln-"), "{default}");
+    assert_eq!(host.status().tailscale.hostname, default);
+
+    // Renaming while off only saves the name.
+    host.set_tailscale_hostname(Some("Work Mac".into()))
+        .await
+        .unwrap();
+    assert_eq!(host.status().tailscale.hostname, "work-mac");
+    assert!(launcher.configs().is_empty());
+
+    host.set_tailscale(true).await.unwrap();
+    assert_eq!(launcher.configs()[0].hostname, "work-mac");
+    host.set_tailscale_hostname(Some("studio".into()))
+        .await
+        .unwrap();
+    assert_eq!(launcher.configs()[1].hostname, "studio");
+    assert!(host.status().tailscale.enabled);
+    let saved = std::fs::read_to_string(home.path().join(DESKTOP_SETTINGS_FILE)).unwrap();
+    assert!(saved.contains(r#""hostname": "studio""#), "{saved}");
+
+    assert!(
+        host.set_tailscale_hostname(Some(" ✓ ".into()))
+            .await
+            .is_err()
+    );
+    host.set_tailscale_hostname(None).await.unwrap();
+    assert_eq!(host.status().tailscale.hostname, default);
+    assert_eq!(launcher.configs()[2].hostname, default);
+    let saved = std::fs::read_to_string(home.path().join(DESKTOP_SETTINGS_FILE)).unwrap();
+    assert!(
+        !saved.contains("hostname"),
+        "the default is not pinned: {saved}"
+    );
+    host.shutdown().await;
 }

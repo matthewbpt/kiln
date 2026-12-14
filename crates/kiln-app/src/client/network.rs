@@ -125,6 +125,12 @@ impl ClientBackend {
                         shared.broadcast(Update::ActionFailed { message });
                     }
                 }
+                Command::SetTailscaleHostname { name } => {
+                    let name = Some(name).filter(|name| !name.trim().is_empty());
+                    if let Err(message) = host.set_tailscale_hostname(name).await {
+                        shared.broadcast(Update::ActionFailed { message });
+                    }
+                }
                 Command::CreatePairingLink { base_url } => {
                     let result = create_pairing_link(client, &base_url).await;
                     shared.broadcast(Update::PairingLinkCreated(result));

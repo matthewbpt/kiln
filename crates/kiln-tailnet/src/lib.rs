@@ -21,8 +21,27 @@ pub use status::{Status, WhoIs};
 /// Whether this build has Tailscale built in (the `tailscale` feature).
 pub const AVAILABLE: bool = cfg!(feature = "tailscale");
 
-/// The device name used when none is chosen.
-pub const DEFAULT_HOSTNAME: &str = "kiln";
+/// A valid device name made of `text`: a DNS label (`Work Mac` → `work-mac`); `None` when nothing
+/// is left of it.
+pub fn device_name(text: &str) -> Option<String> {
+    let mut name = String::new();
+    for c in text.trim().chars() {
+        if c.is_ascii_alphanumeric() {
+            name.push(c.to_ascii_lowercase());
+        } else if c.is_ascii() && !name.is_empty() && !name.ends_with('-') {
+            name.push('-');
+        }
+    }
+    name.truncate(63);
+    let name = name.trim_end_matches('-');
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+/// The device name when none is chosen: `kiln-<machine>` (`kiln-matthew-macbook`), so the
+/// machines of one tailnet do not all ask for `kiln`.
+pub fn default_device_name(machine: &str) -> String {
+    device_name(&format!("kiln-{machine}")).unwrap_or_else(|| "kiln".to_owned())
+}
 
 /// A Tailscale auth key. Never printed: `Debug` shows only that there is one.
 #[derive(Clone, PartialEq, Eq)]
@@ -183,6 +202,33 @@ impl axum::serve::Listener for TailnetListener {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_device_name_is_a_dns_label() {
+        assert_eq!(device_name("Work Mac").as_deref(), Some("work-mac"));
+        assert_eq!(
+            device_name("  kiln_mbp.local ").as_deref(),
+            Some("kiln-mbp-local")
+        );
+        assert_eq!(device_name("--a  --b--").as_deref(), Some("a-b"));
+        assert_eq!(device_name("Café").as_deref(), Some("caf"));
+        assert_eq!(device_name(&"x".repeat(80)).unwrap().len(), 63);
+        assert_eq!(device_name(" ✓ "), None);
+    }
+
+    #[test]
+    fn the_default_device_name_carries_the_machine_name() {
+        assert_eq!(
+            default_device_name("matthew-macbook"),
+            "kiln-matthew-macbook"
+        );
+        assert_eq!(
+            default_device_name("Matt's MacBook Pro"),
+            "kiln-matt-s-macbook-pro"
+        );
+        assert_eq!(default_device_name(""), "kiln");
+        assert!(default_device_name(&"m".repeat(80)).len() <= 63);
+    }
 
     #[test]
     fn an_auth_key_never_shows_in_debug_output() {

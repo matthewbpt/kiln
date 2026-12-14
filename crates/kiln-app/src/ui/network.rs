@@ -4,6 +4,7 @@
 //! revoke.
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::component::{Icon, IconName};
@@ -25,6 +26,15 @@ pub(super) struct NetworkUi {
     pub address: Option<String>,
     /// A pairing link was asked for and has not come back.
     pub creating: bool,
+    /// Built-in Tailscale's device name field, made when first shown.
+    pub device_name: Option<DeviceNameField>,
+}
+
+pub(super) struct DeviceNameField {
+    input: Entity<InputState>,
+    /// The name the server has, which the field shows unless being edited.
+    shown: String,
+    _subscription: Subscription,
 }
 
 /// The QR code's modules, row by row (`true` is dark), or `None` when the text does not fit.
@@ -90,6 +100,7 @@ fn qr_element(text: &str, side: f32) -> Option<impl IntoElement + use<>> {
 /// for a login. Its address joins the address list once it serves.
 fn render_tailscale(
     tailscale: &BuiltInTailscale,
+    device_name: Entity<InputState>,
     tokens: &Tokens,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
@@ -151,6 +162,26 @@ fn render_tailscale(
                         })),
                 ),
         )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(div().text_sm().child("Device name"))
+                .child(
+                    div()
+                        .id("tailscale-device-name")
+                        .test_support()
+                        .w(px(220.))
+                        .child(
+                            Input::new(&device_name)
+                                .small()
+                                .aria_label("Tailscale device name")
+                                .disabled(!tailscale.can_toggle),
+                        ),
+                )
+                .child(hint(format!("{}.<tailnet>.ts.net", tailscale.hostname))),
+        )
         .when_some(sign_in, |d, url| {
             d.child(
                 div().flex().child(
@@ -169,7 +200,56 @@ fn render_tailscale(
 
 impl Workspace {
     /// The section, or `None` when this app has no server of its own (demo).
-    pub(super) fn render_network_section(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// The device name field, showing `hostname` unless it is being edited. Enter or leaving the
+    /// field saves a changed name; an empty one goes back to `kiln-<this machine>`.
+    fn device_name_input(
+        &mut self,
+        hostname: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        if let Some(field) = &mut self.network_ui.device_name {
+            if field.shown != hostname {
+                field.shown = hostname.to_owned();
+                field.input.update(cx, |input, cx| {
+                    input.set_value(hostname.to_owned(), window, cx)
+                });
+            }
+            return field.input.clone();
+        }
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("kiln-<this machine>")
+                .default_value(hostname.to_owned())
+        });
+        let subscription =
+            cx.subscribe_in(&input, window, |this, input, event: &InputEvent, _, cx| {
+                if !matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    return;
+                }
+                let name = input.read(cx).value().trim().to_owned();
+                let shown = this
+                    .network_ui
+                    .device_name
+                    .as_ref()
+                    .map(|f| f.shown.as_str());
+                if Some(name.as_str()) != shown {
+                    this.backend.execute(Command::SetTailscaleHostname { name });
+                }
+            });
+        self.network_ui.device_name = Some(DeviceNameField {
+            input: input.clone(),
+            shown: hostname.to_owned(),
+            _subscription: subscription,
+        });
+        input
+    }
+
+    pub(super) fn render_network_section(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let network = self.state.network_access()?.clone();
         let tokens = *cx.tokens();
         let created = self.state.created_pairing().cloned();
@@ -247,10 +327,10 @@ impl Workspace {
                     })),
             );
 
-        let tailscale = network
-            .tailscale
-            .as_ref()
-            .map(|tailscale| render_tailscale(tailscale, &tokens, cx));
+        let tailscale = network.tailscale.as_ref().map(|tailscale| {
+            let device_name = self.device_name_input(&tailscale.hostname, window, cx);
+            render_tailscale(tailscale, device_name, &tokens, cx)
+        });
         let mut section = div()
             .id("settings-network-access")
             .test_support()
