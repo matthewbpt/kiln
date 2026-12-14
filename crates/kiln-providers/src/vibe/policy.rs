@@ -1,10 +1,12 @@
 //! Vibe's runtime-mode to approval-policy mapping and its permission answers.
 //!
-//! Vibe enforces its own approval policies (ask, accept-edits, smart-approve, auto-approve
-//! in the CLI; SPIKE: the ids vibe-acp reports as ACP session modes). Kiln requests the
-//! policy its runtime mode needs and falls back to the agent's default when the mode is
-//! not offered; whatever still asks is answered by [permission_disposition], which keeps
-//! the generic ACP table (reads allowed, workspace edits auto-accepted in
+//! Vibe enforces its own approval policies (ask, accept-edits, smart-approve,
+//! auto-approve; the ids the live vibe-acp 3.2.3 reports as ACP session modes). Kiln
+//! requests the policy its runtime mode needs and falls back to the agent's default when
+//! the mode is not offered — at session open the reported list can omit smart-approve
+//! (it appears once the account's first mode switch returns), so Auto may keep the
+//! agent's default there. Whatever still asks is answered by [permission_disposition],
+//! which keeps the generic ACP table (reads allowed, workspace edits auto-accepted in
 //! auto-accept-edits, everything the runtime mode allows allowed).
 
 use serde_json::Value;
@@ -47,9 +49,9 @@ pub fn runtime_mode_for_session_mode(mode_id: &str) -> Option<RuntimeMode> {
 }
 
 /// Who answers a session/request_permission: the generic ACP table. Vibe has already
-/// screened what it sends with its own approval policy (SPIKE: confirm), so no flavour
-/// overrides are added until the spike says otherwise. In particular the T3 MCP tools of
-/// the thread's server are answered exactly as the table decides.
+/// screened what it sends with its own approval policy (the spike saw only ordinary
+/// permission requests), so no flavour overrides are added. In particular the T3 MCP
+/// tools of the thread's server are answered exactly as the table decides.
 pub fn permission_disposition(ctx: &PolicyContext<'_>, tool_call: &Value) -> Disposition {
     disposition_for_tool_call(ctx, tool_call)
 }
@@ -78,8 +80,16 @@ mod tests {
         ];
         for (mode, policy) in table {
             assert_eq!(approval_policy(mode), policy, "{mode:?}");
-            assert_eq!(session_mode_for(mode, &all), Some(policy.to_owned()), "{mode:?}");
-            assert_eq!(runtime_mode_for_session_mode(policy), Some(mode), "{mode:?}");
+            assert_eq!(
+                session_mode_for(mode, &all),
+                Some(policy.to_owned()),
+                "{mode:?}"
+            );
+            assert_eq!(
+                runtime_mode_for_session_mode(policy),
+                Some(mode),
+                "{mode:?}"
+            );
         }
         assert_eq!(runtime_mode_for_session_mode("plan"), None);
     }

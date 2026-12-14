@@ -17,6 +17,21 @@
 //! auto-approve). ['policy'][self::policy] maps Kiln's runtime modes onto them as ACP
 //! session modes when the handshake offers them; whatever still asks is answered from the
 //! generic ACP table.
+//!
+//! # What the spike against a live vibe-acp 3.2.3 settled
+//!
+//! No `authenticate` is needed (the only auth method is `browser-auth`, and an
+//! already-signed-in install works without it; a session that cannot reach the model
+//! fails the prompt loudly, e.g. `-31202 model_requires_upgrade`). The handshake reports
+//! `loadSession: true` and `mcpCapabilities.http: true`: resume replays history through
+//! `session/load`, and the thread's T3 MCP server goes over HTTP in `session/new`
+//! exactly as the generic adapter sends it (a per-session `VIBE_HOME` config also
+//! works, but is not needed). Session modes arrive as `modes` (ids below in
+//! [policy][self::policy]) *and* a `mode` select config option, which
+//! `session/set_config_option` applies live; models ride only in a `model` select
+//! config option (`session/set_model` does not exist), and the server rejects unknown
+//! ids with the account's available list. `session/new` answers `_meta.workspace_trust`
+//! and nothing else: T3's instructions ride in the first prompt.
 
 pub mod policy;
 
@@ -24,6 +39,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use serde_json::Value;
 
 use crate::acp::capabilities::ACP_BASE;
 use crate::acp::{
@@ -38,9 +54,8 @@ use crate::provider::{
 };
 use crate::transport::{Launcher, ProcessLauncher};
 
-/// SPIKE: the first vibe-acp assumed to offer the session modes, model report and
-/// session/load below. Vibe 3.1.3 is the current line (its default model became Mistral
-/// Large 4); refuse older majors rather than guess at their ACP surface.
+/// The vibe-acp checked against the spike (VIB1); refuse older majors rather than guess
+/// at their ACP surface. The recorded fixtures carry 3.2.3.
 pub const MIN_VERSION: [u64; 3] = [3, 0, 0];
 
 /// "No explicit choice"; the agent's own default stands.
@@ -54,7 +69,10 @@ fn parse_version(version: &str) -> Option<[u64; 3]> {
     let major = parts.next()?.parse().ok()?;
     let minor = parts.next()?.parse().ok()?;
     let patch_text = parts.next()?;
-    let digits: String = patch_text.chars().take_while(char::is_ascii_digit).collect();
+    let digits: String = patch_text
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
     Some([major, minor, digits.parse().ok()?])
 }
 
@@ -76,31 +94,46 @@ pub fn check_version(version: Option<&str>) -> std::result::Result<(), String> {
     Ok(())
 }
 
-/// Model resolution: the session model is set with session/set_model when the requested
-/// model is in the list the handshake reported and is not already current. SPIKE: whether
-/// vibe-acp reports models.availableModels at all; until it does, unknown models are
-/// simply not switched.
+/// Model resolution: the session model is the `model` select config option (vibe-acp has
+/// no `session/set_model`), so a requested model the option lists and does not already
+/// hold becomes an option write; anything else is unavailable.
 fn resolve_model(request: &ModelRequest<'_>) -> std::result::Result<Vec<ConfigWrite>, String> {
     let wanted = request.requested.trim();
-    if wanted.is_empty()
-        || wanted == DEFAULT_MODEL
-        || request.current_model == Some(wanted)
-        || !request.available_models.iter().any(|m| m == wanted)
-    {
+    if wanted.is_empty() || wanted == DEFAULT_MODEL {
         return Ok(Vec::new());
     }
-    Ok(vec![ConfigWrite::Model(wanted.to_string())])
+    let Some(model_option) = request
+        .config_options
+        .iter()
+        .find(|o| o["id"] == "model" && o["type"] == "select")
+    else {
+        return Ok(Vec::new());
+    };
+    let options = crate::acp::config_values(model_option);
+    if options.iter().any(|o| o == wanted) {
+        return Ok(vec![ConfigWrite::Option {
+            id: "model".into(),
+            value: Value::String(wanted.to_string()),
+        }]);
+    }
+    Err(format!(
+        "Vibe model '{wanted}' is unavailable for this Mistral account. Select an available model."
+    ))
 }
 
-/// The ACP base with in-session model and runtime-mode switching. SPIKE: both ride on the
-/// session/new config options vibe-acp reports; drop them if the spike finds neither.
-/// MCP tools stay off until the per-thread server injection works (SPIKE); subagents are
-/// unknown over ACP and stay off.
+/// The ACP base with in-session model and runtime-mode switching (vibe-acp reports both
+/// as config options that `session/set_config_option` applies live) and MCP tools on:
+/// the spike watched it connect to an HTTP MCP server handed to `session/new`.
+/// Subagents are unknown over ACP and stay off.
 pub static VIBE_CAPABILITIES: ProviderCapabilities = ProviderCapabilities {
     sessions: SessionCapabilities {
         supports_model_switch_in_session: true,
         supports_runtime_mode_switch_in_session: true,
         ..ACP_BASE.sessions
+    },
+    tools: ToolCapabilities {
+        supports_mcp_tools: true,
+        ..ACP_BASE.tools
     },
     ..ACP_BASE
 };
@@ -110,28 +143,32 @@ pub static VIBE: AcpFlavor = AcpFlavor {
     driver: driver_kind::VIBE,
     harness: "Vibe",
     capabilities: &VIBE_CAPABILITIES,
-    // vibe-acp advertises a terminal-auth method that would run its setup in the *client's*
-    // terminal. Kiln is headless and cannot, so no authenticate is sent: the user signs in
-    // through vibe or sets MISTRAL_API_KEY. SPIKE: whether an unauthenticated session fails
-    // loudly enough for the registry's "not signed in" message.
+    // vibe-acp's only auth method is `browser-auth`, which runs a browser sign-in the
+    // user does themselves; an install signed in through `vibe` (or the OS keyring's
+    // tokens, shared across VIBE_HOMEs) works with no authenticate sent. A session that
+    // cannot reach the model fails its prompt loudly (e.g. -31202
+    // model_requires_upgrade), which the registry surfaces.
     authenticate_method: None,
     client_title: Some("Kiln"),
     client_read_text_file: true,
-    // SPIKE: session/load (history replay on resume) assumed, as for a standard ACP agent;
-    // check whether vibe-acp implements it or only session/resume.
+    // Settled by the spike: `loadSession: true` in the handshake and `session/load`
+    // answers (a bogus id gets a clean "Session not found" error); `session/resume`
+    // exists too, but `session/load` replays history, which is what Kiln wants.
     resume_method: ResumeMethod::Load,
     check_version: Some(check_version),
-    // SPIKE: whether vibe-acp accepts type http MCP servers in session/new without
-    // advertising mcpCapabilities.http. Until per-thread MCP injection works, none is sent.
+    // vibe-acp advertises `mcpCapabilities.http: true` and the spike confirmed it
+    // connects to a `type: http` server from `session/new`, headers included, so the
+    // generic adapter's HTTP path needs no flavour override.
     mcp_http_without_capability: false,
-    // SPIKE: whether vibe-acp reads a system prompt from session/new _meta; until then
-    // T3's instructions ride in the first prompt's t3-code-instructions block.
+    // The spike saw only `_meta.workspace_trust` in session/new's answer: no system
+    // prompt channel, so T3's instructions ride in the first prompt's
+    // t3-code-instructions block.
     system_prompt_via_meta: false,
     mcp_tool_exposure: None,
     permission_disposition: policy::permission_disposition,
     session_mode: Some(policy::session_mode_for),
     // Vibe's questions arrive as ordinary permission requests; the generic ACP elicitation
-    // handles them. SPIKE: whether it has Antigravity-style interaction_* requests.
+    // handles them (the spike saw none of the Antigravity-style interaction_* requests).
     permission_question: None,
     resolve_model,
 };
@@ -161,9 +198,8 @@ impl Default for VibeConfig {
 }
 
 impl VibeConfig {
-    /// vibe-acp takes no arguments today. SPIKE: per-thread MCP injection will need a
-    /// per-session config home holding a generated config with the thread's MCP server, and
-    /// perhaps arguments to point at it.
+    /// vibe-acp takes no arguments today (the spike ran it bare). The thread's MCP server
+    /// rides in `session/new`, so no per-session config home is needed.
     pub fn args(&self) -> Vec<String> {
         Vec::new()
     }
@@ -263,6 +299,7 @@ impl ProviderInstance for VibeInstance {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn versions_below_three_are_refused() {
@@ -295,24 +332,43 @@ mod tests {
     }
 
     #[test]
-    fn models_resolve_against_the_reported_list() {
-        let empty: Vec<serde_json::Value> = Vec::new();
-        let available = ["mistral-large-4".to_owned(), "devstral-2".to_owned()];
+    fn models_resolve_against_the_model_config_option() {
+        let options = [json!({
+            "id": "model",
+            "type": "select",
+            "currentValue": "mistral-large-4-0",
+            "options": [
+                {"value": "mistral-large-4-0", "name": "Mistral Large 4"},
+                {"value": "devstral-2", "name": "Devstral 2"}
+            ]
+        })];
         let resolve = |model: &str| {
             resolve_model(&ModelRequest {
                 requested: model,
-                config_options: &empty,
-                available_models: &available,
-                current_model: None,
+                config_options: &options,
+                available_models: &[],
+                current_model: Some("mistral-large-4-0"),
             })
         };
         assert_eq!(resolve("default"), Ok(vec![]));
         assert_eq!(resolve(""), Ok(vec![]));
         assert_eq!(
             resolve("devstral-2"),
-            Ok(vec![ConfigWrite::Model("devstral-2".into())])
+            Ok(vec![ConfigWrite::Option {
+                id: "model".into(),
+                value: json!("devstral-2"),
+            }])
         );
-        // A model the handshake did not report is not switched; the probe decides what exists.
-        assert_eq!(resolve("gpt-9"), Ok(vec![]));
+        // A model the option does not list is unavailable; the probe decides what exists.
+        assert!(resolve("gpt-9").is_err());
+        // No model option reported: nothing to switch.
+        let empty: Vec<Value> = Vec::new();
+        let no_options = ModelRequest {
+            requested: "devstral-2",
+            config_options: &empty,
+            available_models: &[],
+            current_model: None,
+        };
+        assert_eq!(resolve_model(&no_options), Ok(vec![]));
     }
 }

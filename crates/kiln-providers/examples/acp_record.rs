@@ -1,13 +1,17 @@
-//! Records a live Antigravity (`agy acp`) session as a replayable transcript.
+//! Records a live ACP session (Antigravity `agy acp`, or vibe-acp) as a replayable
+//! transcript.
 //!
 //! ```text
-//! cargo run -p kiln-providers --example acp_record -- <scenario> <out.ndjson> [agy-binary]
+//! cargo run -p kiln-providers --example acp_record -- <provider> <scenario> <out.ndjson> [binary]
 //! ```
 //!
-//! Scenarios: `simple` (one prompt, one reply), `tool_permission` (a shell command that
-//! needs approval; the example approves it), `cancel` (Stop after the reply starts
-//! streaming). Runs in a fresh scratch directory (never a real project) and records
-//! through [`RecordingLauncher`], which redacts the workspace and home paths.
+//! Providers: `antigravity` (the original one-argument form, `<scenario> <out> [agy]`,
+//! still accepted), `vibe` (runs `vibe-acp` with an isolated `VIBE_HOME` so the
+//! recording never touches the user's live config or session list). Scenarios: `simple`
+//! (one prompt, one reply), `tool_permission` (a shell command that needs approval; the
+//! example approves it), `cancel` (Stop after the reply starts streaming). Runs in a
+//! fresh scratch directory (never a real project) and records through
+//! [`RecordingLauncher`], which redacts the workspace and home paths.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -22,56 +26,112 @@ use kiln_providers::provider::{
     RuntimeRequestResponse, TurnInput, TurnMessage,
 };
 use kiln_providers::transport::ProcessLauncher;
+use kiln_providers::vibe::{VibeConfig, vibe_adapter};
 use serde_json::json;
 
 #[tokio::main]
 async fn main() {
     let mut args = std::env::args().skip(1);
-    let scenario = args
+    let mut scenario = args
         .next()
         .expect("scenario: simple | tool_permission | cancel");
+    // The original form was `<scenario> <out> [binary]`; `<provider> <scenario> <out>
+    // [binary]` prepends a provider name that is not a scenario.
+    let (provider, binary_default) = match scenario.as_str() {
+        "antigravity" => {
+            scenario = args.next().expect("scenario");
+            ("antigravity", "agy")
+        }
+        "vibe" => {
+            scenario = args.next().expect("scenario");
+            ("vibe", "vibe-acp")
+        }
+        _ => ("antigravity", "agy"),
+    };
     let out: PathBuf = args.next().expect("output file").into();
-    let binary: PathBuf = args.next().unwrap_or_else(|| "agy".into()).into();
+    let binary: PathBuf = args.next().unwrap_or_else(|| binary_default.into()).into();
 
     let prompt = match scenario.as_str() {
-        "simple" => "Reply with exactly: t3r antigravity fixture ok",
+        "simple" => format!("Reply with exactly: t3r {provider} fixture ok"),
         "tool_permission" => {
-            "Run the shell command `echo t3r-permission-fixture` and then reply with exactly the command's output."
+            if provider == "vibe" {
+                // `echo` alone is allowlisted even in ask mode; a file write is not.
+                "Run the shell command `touch kiln-fixture.txt && cat kiln-fixture.txt`, then reply with exactly its output."
+            } else {
+                "Run the shell command `echo t3r-permission-fixture` and then reply with exactly the command's output."
+            }
+            .to_owned()
         }
         "cancel" => {
             "Write a detailed 1500 word essay about the history of the lighthouse. Do not use any tools."
+                .to_owned()
         }
         other => panic!("unknown scenario {other}"),
     };
-    let cwd = std::env::temp_dir().join(format!("kiln-agy-record-{}", uuid::Uuid::new_v4()));
+    let cwd = std::env::temp_dir().join(format!("kiln-{provider}-record-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&cwd).unwrap();
     let cwd = std::fs::canonicalize(cwd).unwrap();
 
-    let config = AntigravityConfig {
-        binary_path: binary,
-        ..Default::default()
+    let (recording, launcher) = if provider == "vibe" {
+        let config = VibeConfig {
+            binary_path: binary.clone(),
+            // Isolated so the recording never lands in the user's live ~/.vibe.
+            config_home: Some(
+                std::env::temp_dir().join(format!("kiln-vibe-home-{}", uuid::Uuid::new_v4())),
+            ),
+            ..Default::default()
+        };
+        let home = config.config_home.clone().unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let version = std::process::Command::new(&config.binary_path)
+            .arg("--version")
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        let recording = Recording::new(
+            &format!("vibe_{scenario}"),
+            "vibe",
+            &cwd.to_string_lossy(),
+            json!({"generatedBy": "kiln-providers acp_record example", "vibeVersion": version,
+                   "vibeHomeIsolated": true, "args": config.args(), "prompts": [prompt]}),
+        );
+        let launcher: Arc<dyn kiln_providers::transport::Launcher> = Arc::new(
+            RecordingLauncher::new(Arc::new(ProcessLauncher), recording.clone()),
+        );
+        let adapter = vibe_adapter(config, launcher.clone());
+        (recording, adapter)
+    } else {
+        let config = AntigravityConfig {
+            binary_path: binary.clone(),
+            ..Default::default()
+        };
+        let version = std::process::Command::new(&config.binary_path)
+            .arg("--version")
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        let recording = Recording::new(
+            &format!("antigravity_{scenario}"),
+            "antigravity",
+            &cwd.to_string_lossy(),
+            json!({"generatedBy": "kiln-providers acp_record example", "agyVersion": version,
+                   "args": config.args(), "prompts": [prompt]}),
+        );
+        let launcher: Arc<dyn kiln_providers::transport::Launcher> = Arc::new(
+            RecordingLauncher::new(Arc::new(ProcessLauncher), recording.clone()),
+        );
+        let adapter = antigravity_adapter(config, launcher.clone());
+        (recording, adapter)
     };
-    let version = std::process::Command::new(&config.binary_path)
-        .arg("--version")
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default();
-    let recording = Recording::new(
-        &format!("antigravity_{scenario}"),
-        "antigravity",
-        &cwd.to_string_lossy(),
-        json!({"generatedBy": "kiln-providers acp_record example", "agyVersion": version,
-               "args": config.args(), "prompts": [prompt]}),
-    );
-    let launcher = Arc::new(RecordingLauncher::new(
-        Arc::new(ProcessLauncher),
-        recording.clone(),
-    ));
-    let adapter = antigravity_adapter(config, launcher);
+    let model = if provider == "vibe" {
+        "default"
+    } else {
+        "gemini-3.8-flash-low"
+    };
     let input = OpenSessionInput {
         thread_id: "record-thread".into(),
         cwd: cwd.clone(),
-        model_selection: ModelSelection::new("gemini-3.8-flash-low"),
+        model_selection: ModelSelection::new(model),
         runtime_policy: RuntimePolicy {
             runtime_mode: RuntimeMode::ApprovalRequired,
             interaction_mode: InteractionMode::Default,
@@ -83,13 +143,13 @@ async fn main() {
         title: None,
         resume_session_at: None,
     };
-    let (session, mut events) = adapter.open_session(input).await.expect("session opens");
+    let (session, mut events) = launcher.open_session(input).await.expect("session opens");
     session
         .start_turn(TurnInput {
             provider_turn_id: "turn-1".into(),
             message: TurnMessage {
                 message_id: "msg-1".into(),
-                text: prompt.into(),
+                text: prompt,
                 ..Default::default()
             },
         })
