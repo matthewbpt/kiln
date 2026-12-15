@@ -2403,6 +2403,8 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::DismissQuestion { thread_id, .. }
         | Command::AnswerSecret { thread_id, .. }
         | Command::AnswerLinkRequest { thread_id, .. }
+        | Command::StartMcpSignIn { thread_id, .. }
+        | Command::CompleteMcpSignIn { thread_id, .. }
         | Command::LoadDiff { thread_id, .. }
         | Command::RevertToTurn { thread_id, .. }
         | Command::ArchiveThread { thread_id }
@@ -2486,6 +2488,28 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::RetryLinkedThread { .. }
         | Command::LoadEarlierLinked { .. } => return,
     };
+    if let Command::StartMcpSignIn { server, .. } | Command::CompleteMcpSignIn { server, .. } =
+        &command
+    {
+        let callback_url = match &command {
+            Command::CompleteMcpSignIn { callback_url, .. } => Some(callback_url.as_str()),
+            _ => None,
+        };
+        let result = mcp_sign_in_call(shared, &thread_id, server, callback_url).await;
+        shared.broadcast(match callback_url {
+            None => Update::McpSignInStarted {
+                thread_id,
+                server: server.clone(),
+                result,
+            },
+            Some(_) => Update::McpSignInCompleted {
+                thread_id,
+                server: server.clone(),
+                result: result.map(|_| ()),
+            },
+        });
+        return;
+    }
     let Some(client) = shared.environment_of(&thread_id) else {
         shared.report_failure(&thread_id, "Could not send", "environment unavailable");
         return;
@@ -3065,3 +3089,39 @@ impl Backend for Arc<ClientBackend> {
 
 #[cfg(test)]
 mod tests;
+
+/// `provider.mcpSignIn.start` (no `callback_url`) or `.complete` on the thread's live agent
+/// session. `Ok` carries the address to sign in at, if the server still needs one. `Err` is a
+/// sentence for the card.
+async fn mcp_sign_in_call(
+    shared: &Shared,
+    thread_id: &ThreadId,
+    server: &str,
+    callback_url: Option<&str>,
+) -> Result<Option<String>, String> {
+    let Some(client) = shared.environment_of(thread_id) else {
+        return Err("The environment is not available.".to_owned());
+    };
+    let provider_thread_id = {
+        let id = wire_ids::ThreadId::new(thread_id.as_str());
+        let shell = client.shell().read();
+        shell
+            .threads
+            .get(&id)
+            .and_then(|thread| thread.active_provider_thread_id.clone())
+    };
+    let Some(provider_thread_id) = provider_thread_id else {
+        return Err(map::MCP_SESSION_ENDED.to_owned());
+    };
+    let (tag, payload) = map::mcp_sign_in_rpc(
+        thread_id.as_str(),
+        provider_thread_id.as_str(),
+        server,
+        callback_url,
+    );
+    client
+        .call(tag, payload)
+        .await
+        .map(|value| map::mcp_sign_in_authorization_url(&value))
+        .map_err(|error| map::mcp_sign_in_error(server, &error))
+}

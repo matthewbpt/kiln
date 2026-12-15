@@ -24,6 +24,7 @@ mod link_card;
 mod linked;
 mod machines;
 mod manage;
+mod mcp_sign_in;
 mod model_picker;
 mod network;
 mod notifications;
@@ -200,6 +201,8 @@ pub struct Workspace {
     secret_inputs: HashMap<(String, usize), (Entity<InputState>, Subscription)>,
     /// The open `t3_environment_link` card's form.
     link_card_form: Option<link_card::LinkCardForm>,
+    /// The paste field of the open MCP sign-in dialog.
+    mcp_sign_in_input: Option<mcp_sign_in::McpSignInInput>,
     /// How linking back went, shown under Settings' links until Settings closes.
     settings_link_notice: Option<String>,
     /// What is ticked on each access-request prompt, until answered.
@@ -422,6 +425,7 @@ impl Workspace {
             question_inputs: HashMap::new(),
             secret_inputs: HashMap::new(),
             link_card_form: None,
+            mcp_sign_in_input: None,
             settings_link_notice: None,
             access_prompt_choice: HashMap::new(),
             machine_pending: None,
@@ -991,6 +995,7 @@ impl Workspace {
             || self.branch_picker.is_some()
             || self.state.draft_worktrees_open()
             || self.add_environment.is_some()
+            || self.state.pending_mcp_sign_in().is_some()
             || self.import_wizard.is_some()
             || self.add_project.is_some()
             || self.rename.is_some()
@@ -1020,6 +1025,8 @@ impl Workspace {
             self.close_rename(window, cx);
         } else if self.import_wizard.is_some() {
             self.close_import_wizard(cx);
+        } else if self.state.pending_mcp_sign_in().is_some() {
+            self.cancel_mcp_sign_in(cx);
         } else if self.add_environment.is_some() {
             self.add_environment = None;
             cx.notify();
@@ -1253,6 +1260,9 @@ impl Render for Workspace {
             })
             .when(self.add_environment.is_some(), |d| {
                 d.child(self.render_add_environment(window, cx))
+            })
+            .when_some(self.state.pending_mcp_sign_in(), |d, prompt| {
+                d.child(self.render_mcp_sign_in_dialog(prompt, window, cx))
             })
             .when(self.import_wizard.is_some(), |d| {
                 d.child(self.render_import_wizard(window, cx))

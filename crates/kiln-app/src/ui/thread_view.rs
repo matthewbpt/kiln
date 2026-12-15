@@ -1387,6 +1387,7 @@ impl Workspace {
                 .child(Icon::new(IconName::CircleAlert).small())
                 .child(div().flex_1().child(message.clone()))
                 .into_any_element(),
+            ItemKind::McpSignIn(card) => self.render_mcp_sign_in_card(item, card, tokens, cx),
             ItemKind::HtmlRender(reference) => self.render_html_card(item, reference, tokens, cx),
             ItemKind::SecretRequest(card) => {
                 let (status, color) = match card.status {

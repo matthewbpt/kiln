@@ -8008,3 +8008,86 @@ fn editor_header_menu_sets_preference_and_primary_button_opens_it(cx: &mut TestA
         Some(Command::OpenEditor(EditorEffect::Local(input))) if input.editor == EditorId::Zed
     ));
 }
+
+#[gpui_kit::test]
+fn the_mcp_sign_in_card_opens_a_dialog_that_takes_the_address_and_settles(cx: &mut TestAppContext) {
+    use kiln_app::model::{ItemId, ItemKind, McpSignInCard, TranscriptItem};
+    let (window, _workspace, commands, _, pushed) = open_with_hooks(cx);
+    let step = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+        cx.update_window(window.into(), |_, window, cx| f(window, cx))
+            .unwrap();
+    };
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        window.click("thread-t-flaky", cx);
+        window.render_frame(cx);
+    });
+    let thread_id = ThreadId::new("t-flaky");
+    let tx = pushed.borrow().clone().unwrap();
+    tx.try_send(Update::ItemUpserted {
+        thread_id: thread_id.clone(),
+        item: Arc::new(TranscriptItem {
+            turn: Default::default(),
+            id: ItemId::new("notice-1"),
+            created_at: Utc::now(),
+            kind: ItemKind::McpSignIn(McpSignInCard {
+                server: "linear".into(),
+            }),
+        }),
+    })
+    .unwrap();
+    cx.run_until_parked();
+    commands.borrow_mut().clear();
+
+    // The button asks the agent's session for the address.
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("mcp-sign-in-notice-1").is_some());
+        window.click("mcp-sign-in-button-notice-1", cx);
+    });
+    assert_eq!(
+        commands.borrow().clone(),
+        vec![Command::StartMcpSignIn {
+            thread_id: thread_id.clone(),
+            server: "linear".into()
+        }]
+    );
+
+    // The server's address opens the dialog; the pasted address finishes the sign-in.
+    tx.try_send(Update::McpSignInStarted {
+        thread_id: thread_id.clone(),
+        server: "linear".into(),
+        result: Ok(Some("https://linear.app/oauth".into())),
+    })
+    .unwrap();
+    cx.run_until_parked();
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("mcp-sign-in-dialog").is_some());
+        window.input("http://localhost:1/callback?code=x", cx);
+        window.render_frame(cx);
+        window.click("mcp-sign-in-finish", cx);
+    });
+    assert_eq!(
+        commands.borrow().last().cloned(),
+        Some(Command::CompleteMcpSignIn {
+            thread_id: thread_id.clone(),
+            server: "linear".into(),
+            callback_url: "http://localhost:1/callback?code=x".into(),
+        })
+    );
+
+    tx.try_send(Update::McpSignInCompleted {
+        thread_id,
+        server: "linear".into(),
+        result: Ok(()),
+    })
+    .unwrap();
+    cx.run_until_parked();
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("mcp-sign-in-dialog").is_none());
+        assert!(window.try_find("mcp-sign-in-button-notice-1").is_none());
+        assert!(window.try_find("mcp-sign-in-notice-1").is_some());
+    });
+}

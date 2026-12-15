@@ -203,6 +203,7 @@ fn kinds(items: &[TranscriptItem]) -> Vec<&'static str> {
             ItemKind::Notice { .. } => "notice",
             ItemKind::SecretRequest(_) => "secret",
             ItemKind::LinkRequest(_) => "link request",
+            ItemKind::McpSignIn(_) => "mcp sign-in",
             ItemKind::ProposedPlan { .. } => "proposed plan",
             ItemKind::Task(_) => "task",
             ItemKind::Interrupted => "interrupted",
@@ -3172,5 +3173,67 @@ fn a_held_usage_limit_hides_the_rows_that_repeat_it() {
             "run-error",
             "m-next"
         ]
+    );
+}
+
+#[test]
+fn a_notice_with_mcp_sign_in_is_a_sign_in_card_not_an_error() {
+    // The shape MSI1 raises: no `level`, `mcpSignIn` names the server.
+    let items = transcript(&projection_with_row(json!({
+        "type": "system_notice", "status": "completed",
+        "title": "MCP server linear needs a sign-in",
+        "message": "The linear MCP server needs a sign-in before Claude can use it.",
+        "mcpSignIn": {"server": "linear"},
+    })));
+    assert_eq!(items.len(), 1, "{items:?}");
+    let ItemKind::McpSignIn(card) = &items[0].kind else {
+        panic!("{items:?}")
+    };
+    assert_eq!(card.server, "linear");
+    assert_eq!(card.title(), "Sign in to linear");
+    assert_eq!(card.signed_in_line(), "Signed in to linear");
+}
+
+#[test]
+fn mcp_sign_in_calls_the_provider_rpcs_and_shows_the_servers_detail() {
+    use kiln_client::environment::MutationError;
+    assert_eq!(
+        mcp_sign_in_rpc("thread-1", "pt-1", "linear", None),
+        (
+            "provider.mcpSignIn.start",
+            json!({"threadId": "thread-1", "providerThreadId": "pt-1", "server": "linear"})
+        )
+    );
+    assert_eq!(
+        mcp_sign_in_rpc("thread-1", "pt-1", "linear", Some("localhost:1/cb")),
+        (
+            "provider.mcpSignIn.complete",
+            json!({"threadId": "thread-1", "providerThreadId": "pt-1", "server": "linear",
+                   "callbackUrl": "localhost:1/cb"})
+        )
+    );
+    assert_eq!(
+        mcp_sign_in_authorization_url(
+            &json!({"authorizationUrl": "https://x/auth", "signedInAt": null})
+        ),
+        Some("https://x/auth".into())
+    );
+    assert_eq!(
+        mcp_sign_in_authorization_url(&json!({"authorizationUrl": null, "signedInAt": "t"})),
+        None
+    );
+    // A typed failure (frame shape from the MSI1 oracle test).
+    let rejected = MutationError::Rejected {
+        message: "x".into(),
+        error: json!({"_tag": "ProviderMcpSignInError", "server": "linear",
+            "detail": "That isn't an address. Paste the whole address from your browser."}),
+    };
+    assert_eq!(
+        mcp_sign_in_error("linear", &rejected),
+        "That isn't an address. Paste the whole address from your browser."
+    );
+    assert_eq!(
+        mcp_sign_in_error("linear", &MutationError::Defect(json!("boom"))),
+        "Couldn't sign in to linear."
     );
 }
