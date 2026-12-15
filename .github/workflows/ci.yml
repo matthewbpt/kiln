@@ -1,0 +1,153 @@
+# Tests the workspace and builds the desktop app on Linux and macOS (README, "CI").
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# A new push to a pull request replaces its running build; every commit on main gets its own.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # Debug info would fill the runner's disk and slow linking down.
+  CARGO_PROFILE_DEV_DEBUG: 0
+  # The pull request's own commit, not the merge commit GitHub checks out for it.
+  COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+
+jobs:
+  linux:
+    name: Linux
+    runs-on: ubuntu-24.04
+    # The packages need the builder's glibc or newer, so this image sets the floor: glibc 2.35
+    # (Ubuntu 22.04, Debian 12). A container, as GitHub retires its ubuntu-22.04 runner in April 2027.
+    container: ubuntu:22.04
+    timeout-minutes: 120
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      # Before checkout, which needs git. Chrome is for kiln-html's tests, which skip without it.
+      - name: Install system packages
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential clang cmake pkg-config ca-certificates curl git file procps xz-utils zsh \
+            libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev \
+            libvulkan1 mesa-vulkan-drivers libssl-dev libzstd-dev libglib2.0-dev libasound2-dev \
+            dpkg-dev squashfs-tools desktop-file-utils appstream fonts-dejavu-core
+          curl -fsSL -o /tmp/chrome.deb \
+            https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
+          apt-get install -y --no-install-recommends /tmp/chrome.deb
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: |
+          curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "${CARGO_HOME:-$HOME/.cargo}/bin" >> "$GITHUB_PATH"
+
+      # libghostty-vt is built from source on Linux; ghostty-vt-sys 0.9.0 needs Zig 0.17.
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.0
+
+      # Built-in Tailscale: the packaging scripts include it when Go is found.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: crates/kiln-tailnet/go/go.mod
+          cache-dependency-path: crates/kiln-tailnet/go/go.sum
+
+      # Saved from main only: pull requests read that cache and would otherwise push it out.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Test
+        timeout-minutes: 60
+        run: cargo test --workspace --no-fail-fast
+
+      - name: Build packages
+        run: scripts/package-linux.sh
+
+      - name: Check packages
+        run: |
+          scripts/check-linux-package.sh
+          dpkg-deb -f target/release/packages/*.deb Depends
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kiln-linux-x86_64-${{ env.COMMIT }}
+          path: |
+            target/release/packages/*.deb
+            target/release/packages/*.AppImage
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  macos:
+    name: macOS
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      # gpui compiles its shaders at build time; Xcode 26 ships the Metal compiler separately.
+      - name: Install the Metal toolchain
+        run: xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: crates/kiln-tailnet/go/go.mod
+          cache-dependency-path: crates/kiln-tailnet/go/go.sum
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Test
+        timeout-minutes: 60
+        run: cargo test --workspace --no-fail-fast
+
+      - name: Build Kiln.app
+        run: scripts/bundle-macos.sh
+
+      # ditto keeps the executable bit and the signature, which upload-artifact's own zip would not.
+      # The copy checked is the one unpacked from the zip, as a download is.
+      - name: Zip and verify the bundle
+        run: |
+          zip="$RUNNER_TEMP/Kiln-macos-arm64-$COMMIT.zip"
+          ditto -c -k --keepParent target/release/Kiln.app "$zip"
+          ditto -x -k "$zip" "$RUNNER_TEMP/unpacked"
+          app="$RUNNER_TEMP/unpacked/Kiln.app"
+          plutil -lint "$app/Contents/Info.plist"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          codesign -dv "$app" 2>&1 | tee /dev/stderr | grep -qx 'Signature=adhoc'
+          test "$(lipo -archs "$app/Contents/MacOS/kiln")" = arm64
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ runner.temp }}/Kiln-macos-arm64-${{ env.COMMIT }}.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 7

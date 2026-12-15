@@ -87,7 +87,8 @@ linked statically, so nothing else ships. The .deb installs under `/usr`; its `D
 the Wayland client library); Mesa's EGL and Vulkan drivers are recommended. The AppImage
 (`chmod +x Kiln-*.AppImage && ./Kiln-*.AppImage`) uses AppImage's static runtime, so FUSE 3 alone
 is enough, and expects the same libraries on the host. Both need the glibc of the machine that
-built them or newer (`libc6 (>= …)` in the .deb): build on the oldest distribution you target.
+built them or newer (`libc6 (>= …)` in the .deb): build on the oldest distribution you target. CI
+builds them on Ubuntu 22.04, so its packages run with glibc 2.35 or newer (Ubuntu 22.04, Debian 12).
 
 `--deb`, `--appimage` and `--skip-build` (reuse the release binaries) narrow it down;
 `CARGO_TARGET_DIR` is respected. Building needs `dpkg-dev`, `squashfs-tools`, and `curl` once to
@@ -96,6 +97,21 @@ fetch the pinned AppImage runtime (checked against its sha256 and cached in the 
 Unlike T3 Code (`t3code://`), Kiln registers no URL scheme, so the packages declare none. If you ran
 `kiln --install-desktop-entry` before, delete `~/.local/share/applications/kiln.desktop`: it
 shadows the package's entry and launches the build it was written from.
+
+## CI
+
+`.github/workflows/ci.yml` runs on pull requests to `main` and on pushes to it, with one job per
+platform. Each runs `cargo test --workspace --no-fail-fast`, then builds the app; a run's page has
+the results under *Artifacts* for 7 days:
+
+| Job | Builder | Artifact |
+| --- | --- | --- |
+| Linux | `ubuntu:22.04` container, x86_64 (glibc 2.35) | the `.deb` and AppImage, checked by `scripts/check-linux-package.sh` |
+| macOS | `macos-26`, arm64 | `Kiln.app`, signed ad hoc, zipped |
+
+The container image sets the oldest distribution the packages run on. No provider CLIs or logins
+are there, so tests that need them stay `#[ignore]`d. The macOS app isn't notarised: after
+downloading it, clear the quarantine flag with `xattr -dr com.apple.quarantine Kiln.app`.
 
 ## Running the server and pairing a phone
 
