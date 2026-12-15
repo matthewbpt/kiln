@@ -14,6 +14,7 @@ Status: `todo` / `wip`. When a ticket is merged to main, move its row to [`DONE.
 
 | Id    | Crate          | Ticket                                                                                         | Status |
 | ----- | -------------- | ---------------------------------------------------------------------------------------------- | ------ |
+| CI1 | workspace, scripts | **Linux and macOS CI.** Run workspace tests and build downloadable desktop apps on both platforms. Spec: [`CI1`](specs/CI1-linux-macos-ci.md) | todo |
 | FLK2 | kiln-client, kiln-server | Flaky tests, each failed once in a loaded full run on 2026-12-11 and passed alone: `thread_search::searches_messages_as_the_real_server_does`, `recovery::a_restart_does_not_read_delegations_that_were_already_delivered` | todo |
 | USE2 | kiln-server | Codex usage totals can overcount: `usage/transcripts.rs` does not de-duplicate repeated or forked token snapshots as T3 does | todo |
 | REL1 | scripts, assets, docs | A signed, notarised macOS release (`.dmg`). The final signing run needs the owner's Developer ID certificate and notary profile. Built and rehearsed on `matthewbpt/you-are-a-kiln-implementor-4`, **not merged** (owner's request); no real signing or notarisation yet. Spec: [`REL1`](specs/REL1-macos-signed-release.md) | wip |
@@ -62,4 +63,3 @@ Updated 2026-12-10.
   - the Keyboard Shortcuts icon in the Settings nav does not render.
 - Save drafts and the new-thread machine/workspace choice across restarts.
 - Auth scope checks for `projects.mutate` scripts and logout.
-- A CI job building the Linux packages (PKG1) on an old distribution.
