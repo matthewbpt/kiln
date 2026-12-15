@@ -594,7 +594,7 @@ fn consecutive_calls_group_under_one_summary_that_opens_into_lines() {
     assert_eq!(anchor.as_str(), "c1");
     assert!(!expanded);
     let labels: Vec<&str> = lines.iter().map(|l| l.label.as_str()).collect();
-    assert_eq!(labels, ["cargo build", "cargo test", "Read a T3 thread"]);
+    assert_eq!(labels, ["cargo build", "cargo test", "Read a thread"]);
 
     let mut open = Rows::working();
     open.expanded_groups.insert(ItemId::new("c1"));
@@ -1006,7 +1006,7 @@ fn t3_tools_get_friendly_lines_never_raw_json() {
             ToolStatus::Running,
             &no_title
         ),
-        "Sending to a T3 thread"
+        "Sending to a thread"
     );
     assert_eq!(
         line(

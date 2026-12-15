@@ -351,7 +351,7 @@ pub enum PortProbe {
     Free,
     /// A Kiln server of this home (a `kiln-server serve` already running).
     OurServer,
-    /// Something else: another T3 environment or an unrelated program.
+    /// Something else: another Kiln or T3 Code server, or an unrelated program.
     Occupied { what: String },
 }
 
@@ -376,7 +376,7 @@ pub async fn probe_port(port: u16, environment_id: &str) -> PortProbe {
             match body.get("environmentId").and_then(|id| id.as_str()) {
                 Some(id) if id == environment_id => PortProbe::OurServer,
                 Some(_) => PortProbe::Occupied {
-                    what: "another T3 environment".into(),
+                    what: "another Kiln or T3 Code server".into(),
                 },
                 None => PortProbe::Occupied {
                     what: "another program".into(),

@@ -1,4 +1,4 @@
-//! "Add environment": pair with another T3 server from a pairing link, or host + code.
+//! "Add environment": pair with another Kiln or T3 Code server from a pairing link, or host + code.
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -127,7 +127,7 @@ impl Workspace {
                 div()
                     .text_sm()
                     .text_color(tokens.muted_foreground)
-                    .child("Paste a pairing link from another T3 server, or enter its address and a pairing code."),
+                    .child("Paste a pairing link from another Kiln or T3 Code server, or enter its address and a pairing code."),
             )
             .child(label("Link or host"))
             .child(Input::new(&dialog.target))

@@ -495,7 +495,7 @@ impl Workspace {
                 div()
                     .text_xs()
                     .text_color(tokens.muted_foreground)
-                    .child("Pair another device: scan the QR code with the T3 mobile app, or paste the link into another T3."),
+                    .child("Pair another device: scan the QR code with the T3 mobile app, or paste the link into Kiln or T3 Code on another computer."),
             )
             .child(div().flex().child(create));
 
