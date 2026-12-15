@@ -35,6 +35,8 @@
 
 pub mod policy;
 
+mod usage;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -48,7 +50,7 @@ use crate::acp::{
 };
 use crate::capabilities::*;
 use crate::error::Result;
-use crate::models::ProviderModel;
+use crate::models::{ProviderModel, ProviderProbe, UsageProbe};
 use crate::provider::{
     EventStream, InstanceConfig, NativeThread, OpenSessionInput, ProviderAdapter, ProviderDriver,
     ProviderInstance, ProviderSession, RuntimeMode, driver_kind,
@@ -248,10 +250,12 @@ impl ProviderDriver for VibeDriver {
             env: config.env.clone(),
             ..Default::default()
         };
-        Ok(Arc::new(VibeInstance::new(
-            config.instance_id,
-            vibe_adapter(adapter_config, Arc::new(ProcessLauncher)),
-        )))
+        let adapter = vibe_adapter(adapter_config.clone(), Arc::new(ProcessLauncher));
+        Ok(Arc::new(VibeInstance {
+            id: config.instance_id,
+            adapter: Arc::new(adapter),
+            quota: Some((adapter_config.binary_path, adapter_config.env)),
+        }))
     }
 }
 
@@ -262,6 +266,7 @@ impl ProviderDriver for VibeDriver {
 const PROBE_SETTLE: Duration = Duration::from_secs(1);
 
 pub struct VibeInstance {
+    quota: Option<(PathBuf, Vec<(String, String)>)>,
     id: String,
     adapter: Arc<AcpAdapter>,
 }
@@ -271,6 +276,7 @@ impl VibeInstance {
     pub fn new(id: String, adapter: AcpAdapter) -> Self {
         Self {
             id,
+            quota: None,
             adapter: Arc::new(adapter),
         }
     }
@@ -278,6 +284,25 @@ impl VibeInstance {
 
 #[async_trait]
 impl ProviderInstance for VibeInstance {
+    async fn usage_limits(&self, cwd: PathBuf) -> Result<Option<UsageProbe>> {
+        let Some((binary, env)) = &self.quota else {
+            return Ok(None);
+        };
+        Ok(Some(usage::probe(binary, env, cwd).await))
+    }
+
+    async fn probe(&self, cwd: PathBuf) -> Result<ProviderProbe> {
+        let (models, usage) = tokio::join!(self.list_models(cwd.clone()), self.usage_limits(cwd));
+        Ok(ProviderProbe {
+            models: models.unwrap_or_else(|error| {
+                tracing::warn!(instance = %self.id, %error, "provider model probe failed");
+                Vec::new()
+            }),
+            usage: usage?,
+            ..ProviderProbe::default()
+        })
+    }
+
     fn id(&self) -> &str {
         &self.id
     }

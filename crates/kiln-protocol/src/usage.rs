@@ -22,6 +22,7 @@ pub enum UsageProviderKind {
     Muse,
     Opencode,
     Pi,
+    Vibe,
 }
 
 impl UsageProviderKind {
@@ -36,6 +37,7 @@ impl UsageProviderKind {
             Self::Muse => "muse",
             Self::Opencode => "opencode",
             Self::Pi => "pi",
+            Self::Vibe => "vibe",
         }
     }
 }

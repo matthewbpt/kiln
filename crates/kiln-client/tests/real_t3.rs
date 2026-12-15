@@ -518,6 +518,12 @@ async fn composer_commands_and_queue_run_against_a_real_t3_server() {
     wait_for(client.connection_state(), |s| *s == ConnectionState::Ready).await;
 
     // Providers: slashCommands / skills are arrays on every provider.
+    let usage: kiln_protocol::usage::UsageSummary = serde_json::from_value(
+        client.call("server.getUsageSummary", json!({
+            "sinceDay":"2026-12-01","untilDay":"2026-12-15","timeZone":"UTC","awaitRefresh":true
+        })).await.unwrap()
+    ).unwrap();
+    assert!(usage.contract_version >= kiln_protocol::usage::USAGE_MERGE_COMPATIBLE_SINCE);
     let config = client.call("server.getConfig", json!({})).await.unwrap();
     for provider in config["providers"].as_array().unwrap() {
         println!(

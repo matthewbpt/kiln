@@ -4,6 +4,7 @@
 //! Data and rules are `model::usage`.
 
 use chrono::{DateTime, Local, Offset as _, Utc};
+use gpui_kit::base::TestTextExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Icon, IconName, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -82,7 +83,13 @@ fn row(label: String, bar: Div, value: String, tokens: &Tokens) -> Div {
                 .child(label),
         )
         .child(bar)
-        .child(div().w(px(56.)).text_right().child(value))
+        .child(
+            div()
+                .w(px(56.))
+                .text_right()
+                .test_text(value.clone())
+                .child(value),
+        )
 }
 
 /// A limit window as a row: room left, with the pace marker.
@@ -114,7 +121,8 @@ pub(super) fn limit_detail(window: &LimitWindow, now: DateTime<Utc>, tokens: &To
         ));
     }
     if let Some(resets) = window.resets_at.filter(|at| *at > now) {
-        lines = lines.child(reset_text(resets, now, local_offset(now)));
+        let text = reset_text(resets, now, local_offset(now));
+        lines = lines.child(div().test_text(text.clone()).child(text));
     }
     lines
 }
@@ -136,7 +144,10 @@ fn context_row(context: &ContextWindow, tokens: &Tokens) -> Div {
     };
     row(
         "Context".into(),
-        bar(used.unwrap_or(0.0), context.compact_tick(), tone, tokens),
+        used.map_or_else(
+            || div().flex_1(),
+            |fill| bar(fill, context.compact_tick(), tone, tokens),
+        ),
         value,
         tokens,
     )
@@ -225,23 +236,23 @@ impl Workspace {
         };
         Some(
             div()
-                .id("usage-chip")
-                .test_support()
-                .flex()
-                .items_center()
-                .gap_1()
-                .px_2()
-                .h(px(24.))
-                .rounded_md()
-                .text_xs()
-                .text_color(tone)
-                .cursor_pointer()
-                .hover(|s| s.bg(tokens.accent))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.state.toggle_usage_strip();
-                    this.refresh_opened_usage_strip();
-                    cx.notify();
-                }))
+                .id("usage-chip-tooltip")
+                .child(
+                    Button::new("usage-chip")
+                        .accessibility_id("usage-chip")
+                        .accessibility_label(format!("Context and usage limits, {label}"))
+                        .aria_expanded(self.state.usage_strip_open())
+                        .ghost()
+                        .small()
+                        .compact()
+                        .label(label)
+                        .text_color(tone)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state.toggle_usage_strip();
+                            this.refresh_opened_usage_strip();
+                            cx.notify();
+                        })),
+                )
                 .tooltip(move |window, cx| {
                     let (context, limits) = (context.clone(), limits.clone());
                     gpui_kit::component::tooltip::Tooltip::element(move |_, _| {
@@ -249,7 +260,6 @@ impl Workspace {
                     })
                     .build(window, cx)
                 })
-                .child(label)
                 .into_any_element(),
         )
     }
@@ -260,17 +270,24 @@ impl Workspace {
             return None;
         }
         let thread = self.state.selected_thread()?.id.clone();
-        let limits = self.state.thread_limits(&thread)?;
+        let context = self.state.context_window(&thread);
+        let limits = self.state.thread_limits(&thread);
+        if limits.is_none() && context.is_none() {
+            return None;
+        }
         let tokens = *cx.tokens();
         let now = Utc::now();
-        let title = match limits.limits.checked_at {
-            Some(at) => format!(
-                "Usage limits · {} · checked {} ago",
-                limits.provider,
-                crate::model::usage::format_duration((now - at).num_milliseconds())
-            ),
-            None => format!("Usage limits · {}", limits.provider),
-        };
+        let title = limits.as_ref().map_or_else(
+            || "Context usage".to_owned(),
+            |limits| match limits.limits.checked_at {
+                Some(at) => format!(
+                    "Usage limits · {} · checked {} ago",
+                    limits.provider,
+                    crate::model::usage::format_duration((now - at).num_milliseconds())
+                ),
+                None => format!("Usage limits · {}", limits.provider),
+            },
+        );
         Some(
             div()
                 .id("usage-strip")
@@ -291,12 +308,19 @@ impl Workspace {
                         .items_center()
                         .gap_2()
                         .child(Icon::new(IconName::Info).small())
-                        .child(div().flex_1().text_sm().child(title))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_sm()
+                                .test_text(title.clone())
+                                .child(title),
+                        )
                         .child(
                             Button::new("usage-strip-dismiss")
                                 .ghost()
                                 .small()
                                 .icon(IconName::Close)
+                                .accessibility_label("Dismiss usage limits")
                                 .tooltip("Dismiss usage limits")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.state.toggle_usage_strip();
@@ -304,7 +328,12 @@ impl Workspace {
                                 })),
                         ),
                 )
-                .child(limit_rows(&limits, now, &tokens))
+                .children(context.map(|context| context_row(context, &tokens)))
+                .children(
+                    limits
+                        .as_ref()
+                        .map(|limits| limit_rows(limits, now, &tokens)),
+                )
                 .into_any_element(),
         )
     }

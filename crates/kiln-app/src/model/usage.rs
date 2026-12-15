@@ -15,6 +15,7 @@ pub struct LimitWindow {
     pub used_percent: f64,
     pub resets_at: Option<DateTime<Utc>>,
     pub window_duration_mins: Option<u64>,
+    pub model_ids: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,6 +98,9 @@ impl LimitWindow {
     /// Whether the window blocks the thread's model (`windowLimitsModel`): a model-scoped weekly
     /// allowance blocks only its own model.
     fn limits_model(&self, model: Option<&str>) -> bool {
+        if !self.model_ids.is_empty() {
+            return model.is_some_and(|model| self.model_ids.iter().any(|id| id == model));
+        }
         match self.id.strip_prefix("seven_day_") {
             None => true,
             Some(scope) => model.is_some_and(|m| scope_token(m).contains(scope)),
@@ -236,6 +240,13 @@ impl UsageLimits {
                     used_percent: w["usedPercent"].as_f64()?,
                     resets_at: time(w, "resetsAt"),
                     window_duration_mins: w["windowDurationMins"].as_u64(),
+                    model_ids: w["modelIds"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect(),
                 })
             })
             .collect();
@@ -343,6 +354,7 @@ mod tests {
             used_percent: used,
             resets_at: Some(at("2026-12-09T00:00:00Z")),
             window_duration_mins: Some(7 * 24 * 60),
+            model_ids: Vec::new(),
         }
     }
 
@@ -571,12 +583,13 @@ impl AppState {
     /// The allowance windows of the provider the thread runs on, when the server reports any.
     pub fn thread_limits(&self, thread: &ThreadId) -> Option<ThreadLimits> {
         let shell = self.threads.get(thread)?;
+        let (selection, _) = self.composer_selection(thread)?;
         let instance = self
             .catalog_of_project(&shell.project_id)
-            .instance(&shell.model.instance_id)?;
+            .instance(&selection.instance_id)?;
         Some(ThreadLimits {
             provider: instance.name.clone(),
-            model: shell.model.model.clone(),
+            model: selection.model,
             limits: instance.usage_limits.clone()?,
         })
     }
@@ -620,7 +633,7 @@ impl AppState {
         if checked_at.is_some_and(|at| now - at < STRIP_REFRESH_AFTER) {
             return None;
         }
-        let instance_id = self.threads.get(&thread)?.model.instance_id.clone();
+        let instance_id = self.composer_selection(&thread)?.0.instance_id;
         Some(super::Command::RefreshUsageLimits {
             thread_id: thread,
             instance_id,

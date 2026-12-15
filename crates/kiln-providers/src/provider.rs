@@ -62,6 +62,11 @@ pub trait ProviderInstance: Send + Sync {
             ..ProviderProbe::default()
         })
     }
+
+    /// Refreshes account allowance without opening a model probe, when supported.
+    async fn usage_limits(&self, cwd: PathBuf) -> Result<Option<crate::models::UsageProbe>> {
+        Ok(self.probe(cwd).await?.usage)
+    }
 }
 
 /// Opens sessions for one instance.

@@ -5001,9 +5001,7 @@ mod composer_f2 {
     }
 
     #[gpui_kit::test]
-    fn the_context_chip_shows_and_usage_limits_opens_the_strip_instead_of_sending(
-        cx: &mut TestAppContext,
-    ) {
+    fn the_context_chip_opens_the_context_strip_without_account_limits(cx: &mut TestAppContext) {
         let (window, workspace, commands, tx) = open_composer(cx);
         step_in(cx, window, &|window, cx| {
             window.render_frame(cx);
@@ -5024,13 +5022,11 @@ mod composer_f2 {
         step_in(cx, window, &|window, cx| {
             window.render_frame(cx);
             assert!(window.try_find("usage-chip").is_some());
-            // This thread's provider has no limits, so there is no strip to open and the
-            // command is an ordinary prompt.
             window.click("usage-chip", cx);
         });
         step_in(cx, window, &|window, cx| {
             window.render_frame(cx);
-            assert!(window.try_find("usage-strip").is_none());
+            assert!(window.try_find("usage-strip").is_some());
         });
         cx.read(|cx| {
             assert!(
@@ -5042,6 +5038,127 @@ mod composer_f2 {
             )
         });
         let _ = commands;
+    }
+
+    #[gpui_kit::test]
+    fn acp_usage_chips_show_the_selected_environment_limits(cx: &mut TestAppContext) {
+        let (window, workspace, commands, tx) = open_composer(cx);
+        for (thread, environment, instance, driver, name, max) in [
+            (
+                "t-relay",
+                "env-local",
+                "agy-personal",
+                "antigravity",
+                "Antigravity",
+                None,
+            ),
+            (
+                "t-remote",
+                "env-devbox",
+                "vibe-team",
+                "vibe",
+                "Vibe Team",
+                Some(100_000),
+            ),
+        ] {
+            let id = ThreadId::new(thread);
+            tx.try_send(Update::ProvidersUpdated {
+                environment_id: EnvironmentId::new(environment),
+                catalog: kiln_app::model::catalog::Catalog::from_wire(&[serde_json::json!({
+                    "instanceId":instance,"driver":driver,"displayName":name,
+                    "enabled":true,"installed":true,"status":"ready",
+                    "models":[{"slug":"chosen","name":"Chosen","isCustom":false}],
+                    "usageLimits":{"checkedAt":"2026-01-01T00:00:00Z","windows":[{
+                        "id":"allowance","kind":"weekly","label":"Weekly allowance",
+                        "usedPercent":25,"resetsAt":"2090-01-01T00:00:00Z",
+                        "modelIds":["chosen"]
+                    }]}
+                })]),
+            })
+            .unwrap();
+            let mut shell = cx.update(|cx| workspace.read(cx).state().thread(&id).unwrap().clone());
+            shell.model.instance_id = instance.into();
+            shell.model.model = "chosen".into();
+            tx.try_send(Update::ThreadUpserted(shell)).unwrap();
+            if let Some(max) = max {
+                tx.try_send(Update::ContextLoaded {
+                    thread_id: id.clone(),
+                    context: Some(kiln_app::model::usage::ContextWindow {
+                        used_tokens: 25_000,
+                        max_tokens: Some(max),
+                        auto_compact_threshold: None,
+                        updated_at: None,
+                    }),
+                })
+                .unwrap();
+            }
+            cx.run_until_parked();
+            step_in(cx, window, &|window, cx| {
+                window.render_frame(cx);
+                window.click(
+                    if thread == "t-relay" {
+                        "thread-t-relay"
+                    } else {
+                        "thread-t-remote"
+                    },
+                    cx,
+                );
+            });
+            step_in(cx, window, &|window, cx| {
+                window.render_frame(cx);
+                let chip = window.try_find("usage-chip").expect("usage button");
+                let label = if max.is_some() {
+                    "25k · 25%"
+                } else {
+                    "Limits"
+                };
+                assert_eq!(
+                    chip.label(),
+                    Some(format!("Context and usage limits, {label}").as_str())
+                );
+                assert_eq!(chip.role(), Some(gpui_kit::Role::Button));
+                window.hover("usage-chip", cx);
+            });
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+            step_in(cx, window, &|window, cx| {
+                window.render_frame(cx);
+                let texts = gpui_kit::base::test_support::texts(window);
+                assert!(
+                    texts.iter().any(|entry| entry.text() == "75% left"),
+                    "{thread}: tooltip limits"
+                );
+                assert!(
+                    texts
+                        .iter()
+                        .any(|entry| entry.text().starts_with("Resets in "))
+                );
+                window.click("usage-chip", cx);
+            });
+            step_in(cx, window, &|window, cx| {
+                window.render_frame(cx);
+                assert!(window.try_find("usage-strip").is_some());
+                let texts = gpui_kit::base::test_support::texts(window);
+                assert!(
+                    texts.iter().any(|entry| entry.text() == "75% left"),
+                    "{thread}: {:?}",
+                    texts.iter().map(|t| t.text()).collect::<Vec<_>>()
+                );
+                assert!(
+                    texts
+                        .iter()
+                        .any(|entry| entry.text().starts_with(&format!("Usage limits · {name}")))
+                );
+                assert_eq!(
+                    window.try_find("usage-chip").unwrap().expanded(),
+                    Some(true)
+                );
+            });
+            assert!(commands.borrow().iter().any(|command| matches!(
+                command, Command::RefreshUsageLimits { thread_id, instance_id }
+                    if thread_id == &id && instance_id == instance
+            )));
+        }
     }
 
     #[gpui_kit::test]
@@ -7450,6 +7567,73 @@ mod usage_page {
             summary: Some(Arc::new(summary)),
             ..Reading::default()
         }
+    }
+
+    #[gpui_kit::test]
+    fn settings_usage_reads_acp_history_and_allowances_across_environments(
+        cx: &mut TestAppContext,
+    ) {
+        use kiln_protocol::usage::UsageProviderKind;
+
+        let page = Page::open(cx);
+        let window = page.open_on_cost(cx);
+        for (environment, kind, model, name) in [
+            (
+                "env-local",
+                UsageProviderKind::Antigravity,
+                "gemini-2.5-pro",
+                "Antigravity",
+            ),
+            (
+                "env-devbox",
+                UsageProviderKind::Vibe,
+                "devstral-2",
+                "Mistral Vibe",
+            ),
+        ] {
+            let mut history = reading(environment, &window);
+            let summary = Arc::make_mut(history.summary.as_mut().unwrap());
+            summary.buckets[0].provider = kind;
+            summary.buckets[0].model = model.into();
+            summary.sources[0].fingerprint.provider = kind;
+            page.push(
+                cx,
+                Update::UsageRead {
+                    environment_id: EnvironmentId::new(environment),
+                    window: window.clone(),
+                    reading: history,
+                },
+            );
+            page.push(
+                cx,
+                Update::ProvidersUpdated {
+                    environment_id: EnvironmentId::new(environment),
+                    catalog: kiln_app::model::catalog::Catalog::from_wire(&[json!({
+                        "instanceId":kind.as_str(), "driver":kind.as_str(), "displayName":name,
+                        "enabled":true, "installed":true, "status":"ready",
+                        "usageLimits":{"checkedAt":"2026-12-10T00:00:00Z","windows":[{
+                            "id":"plan","kind":"monthly","label":"Monthly plan","usedPercent":20
+                        }]}
+                    })]),
+                },
+            );
+        }
+        for metric in ["usage-metric-cost", "usage-metric-tokens"] {
+            page.click(cx, metric);
+            page.step(cx, |window, _| {
+                assert!(
+                    window
+                        .try_find("usage-model-antigravity-gemini-2.5-pro")
+                        .is_some()
+                );
+                assert!(window.try_find("usage-model-vibe-devstral-2").is_some());
+            });
+        }
+        page.click(cx, "usage-metric-limits");
+        page.step(cx, |window, _| {
+            assert!(shows(window, "Antigravity"));
+            assert!(shows(window, "Mistral Vibe"));
+        });
     }
 
     #[gpui_kit::test]
