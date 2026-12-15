@@ -170,6 +170,63 @@ fn mark_follow_ups(tasks: &mut [Task]) {
 }
 
 impl AppState {
+    /// Parents with task work that can proceed without a known request for the user.
+    pub(super) fn working_task_parents(&self) -> HashSet<&ThreadId> {
+        let mut parents: HashSet<_> = self
+            .threads
+            .values()
+            .filter(|thread| thread.activity.running_subagent_count.unwrap_or(0) > 0)
+            .map(|thread| &thread.id)
+            .collect();
+        let mut waiting = HashSet::new();
+        let selected = self.selected();
+        for child in self.threads.values() {
+            if let Some(parent) = self.task_parent(&child.id)
+                && selected != Some(&parent.id)
+                && !child.archived
+                && !self.is_linked(&child.id)
+                && let Some(status) = self.thread_status(&child.id)
+            {
+                match TaskStatus::of_shell(child, status) {
+                    TaskStatus::Waiting => {
+                        waiting.insert(&parent.id);
+                    }
+                    TaskStatus::Working if parent.activity.running_subagent_count.is_none() => {
+                        parents.insert(&parent.id);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Only the selected thread's projection is subscribed. The other cached task rows can
+        // be stale, so they cannot keep a parent in Working.
+        if let Some(parent) = self.selected_thread() {
+            let projected = self
+                .tasks
+                .get(&parent.id)
+                .into_iter()
+                .flatten()
+                .map(|task| task.status);
+            let shells = self
+                .shell_tasks(&parent.id)
+                .filter(|(child, _)| !child.archived)
+                .map(|(child, status)| TaskStatus::of_shell(child, status));
+            for status in projected.chain(shells) {
+                match status {
+                    TaskStatus::Waiting => {
+                        waiting.insert(&parent.id);
+                    }
+                    TaskStatus::Working if parent.activity.running_subagent_count.is_none() => {
+                        parents.insert(&parent.id);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        parents.retain(|parent| !waiting.contains(parent));
+        parents
+    }
+
     /// Replaces the subagent rows the thread's projection lists.
     pub(super) fn set_tasks(&mut self, thread: ThreadId, tasks: Vec<Task>) {
         if tasks.is_empty() {

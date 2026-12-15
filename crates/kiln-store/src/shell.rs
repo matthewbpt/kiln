@@ -148,20 +148,30 @@ pub(crate) fn derive(conn: &Connection, thread: AppThread) -> Result<ThreadShell
         |row| row.get(0),
     )?;
 
-    let pending_background_tasks = match &thread.active_provider_thread_id {
-        Some(provider_thread_id) => conn
-            .query_row(
-                "SELECT json_extract(payload_json, '$.pendingBackgroundTasks') FROM projection_provider_threads
-                 WHERE thread_id = ?1 AND id = ?2",
-                params![id, provider_thread_id.as_str()],
-                |row| row.get::<_, Option<String>>(0),
-            )
-            .optional()?
-            .flatten()
-            .map(|json| serde_json::from_str(&json))
-            .transpose()?
-            .unwrap_or_default(),
-        None => Vec::new(),
+    let provider_background_tasks = decode_all::<Vec<_>>(payloads(
+        conn,
+        "SELECT json_extract(payload_json, '$.pendingBackgroundTasks') FROM projection_provider_threads
+         WHERE thread_id = ?1 AND (?2 IS NULL OR id = ?2)
+           AND json_type(payload_json, '$.pendingBackgroundTasks') = 'array'
+         ORDER BY ord, rowid",
+        params![id, thread.active_provider_thread_id.as_ref().map(|provider| provider.as_str())],
+    )?)?;
+
+    let subagent_items: Vec<TurnItem> = decode_all(payloads(
+        conn,
+        "SELECT payload_json FROM projection_turn_items
+         WHERE thread_id = ?1 AND kind = 'subagent' AND status IN ('pending', 'running', 'waiting')",
+        params![id],
+    )?)?;
+    let running_subagent_count = kiln_domain::running_subagent_count(
+        &runs,
+        provider_background_tasks.iter().flatten(),
+        &subagent_items,
+    );
+    let pending_background_tasks = if thread.active_provider_thread_id.is_some() {
+        provider_background_tasks.into_iter().flatten().collect()
+    } else {
+        Vec::new()
     };
 
     let item_count: u64 = conn.query_row(
@@ -224,6 +234,7 @@ pub(crate) fn derive(conn: &Connection, thread: AppThread) -> Result<ThreadShell
         ),
         has_actionable_proposed_plan,
         pending_background_tasks: Some(pending_background_tasks),
+        running_subagent_count,
         provider_instance_history: None,
         goal: None,
         item_count,
@@ -248,6 +259,21 @@ pub(crate) fn derive(conn: &Connection, thread: AppThread) -> Result<ThreadShell
         last_title_regeneration: t.last_title_regeneration,
         deleted_at: t.deleted_at,
     })
+}
+
+/// Backfills shells for work already in flight when the tally was added.
+pub(crate) fn backfill_running_subagents(conn: &Connection) -> Result<()> {
+    let thread_ids = payloads(
+        conn,
+        "SELECT thread_id FROM projection_turn_items
+         WHERE kind = 'subagent' AND status IN ('pending', 'running', 'waiting')
+         UNION
+         SELECT provider.thread_id FROM projection_provider_threads provider
+         JOIN json_each(provider.payload_json, '$.pendingBackgroundTasks') task
+         WHERE json_extract(task.value, '$.kind') = 'subagent'",
+        [],
+    )?;
+    refresh(conn, &thread_ids.into_iter().collect())
 }
 
 /// Rebuilds the stored shell of each touched thread (those that exist).

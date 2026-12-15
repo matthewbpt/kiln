@@ -146,6 +146,8 @@ pub struct ThreadShell {
     /// Absent from older servers; read as empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_background_tasks: Option<Vec<PendingBackgroundTask>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_subagent_count: Option<u64>,
     /// Absent from older servers; read as empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_instance_history: Option<Vec<ProviderInstanceId>>,

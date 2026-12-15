@@ -10,7 +10,7 @@
 //!   its own after a week without activity (`thread.auto-settle`); any new message brings it
 //!   back. This client only reads the state and sends the user's commands.
 //! - **Pinned**: the user pinned it. A section above the list, in pin order.
-//! - **Working**: a run is going (T3's `isThreadWorking`, and for two seconds after it stops, so
+//! - **Working**: a run or task is going (and for two seconds after it stops, so
 //!   a run that ends just before its continuation starts does not flicker). A shelf pinned to
 //!   the bottom of the list, collapsed by default. Plan-mode threads with a plan to act on are
 //!   not working: they wait on the user.
@@ -20,7 +20,7 @@
 //!   completion). Finishing also moves it to the top: the sort key is the latest run request or
 //!   completion, as in T3's inbox.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use chrono::{DateTime, Duration, Utc};
 
@@ -268,11 +268,11 @@ impl AppState {
         })
     }
 
-    /// Whether the thread is in Working: running now, or stopped within the exit grace.
-    fn is_working_now(&self, thread: &ThreadShell) -> bool {
-        self.working_holds
-            .get(&thread.id)
-            .map_or_else(|| self.is_working(&thread.id), |hold| hold.working)
+    fn working_on_tasks(&self, thread: &ThreadShell, parents: &HashSet<&ThreadId>) -> bool {
+        parents.contains(&thread.id)
+            && self.thread_status(&thread.id) == Some(ThreadStatus::Idle)
+            && !thread.activity.plan_ready
+            && thread.activity.pending_guest_messages == 0
     }
 
     /// Moves the sidebar's clock to `now`: threads that stopped working keep reading as working
@@ -282,9 +282,10 @@ impl AppState {
         // Updated in place: this runs on every frame, and most threads already have a hold.
         let mut holds = std::mem::take(&mut self.working_holds);
         holds.retain(|id, _| self.threads.contains_key(id));
+        let parents = self.working_task_parents();
         for thread in self.threads.values() {
             let previous = holds.get(&thread.id);
-            let actual = self.is_working(&thread.id);
+            let actual = self.is_working(&thread.id) || self.working_on_tasks(thread, &parents);
             let a = &thread.activity;
             let placement = (actual || previous.is_some_and(|p| p.working)).then(|| Placement {
                 archived: thread.archived,
@@ -399,6 +400,7 @@ impl AppState {
         let mut working: Vec<SidebarRow<'_>> = Vec::new();
         let mut snoozed: Vec<SidebarRow<'_>> = Vec::new();
         let mut settled: Vec<SidebarRow<'_>> = Vec::new();
+        let parents = self.working_task_parents();
         for thread in self.threads.values() {
             // Tasks and subagents live in their parent's Tasks view, not in the list.
             if !self.is_listed(thread) {
@@ -414,7 +416,12 @@ impl AppState {
                 archived_hidden += 1;
                 continue;
             }
-            let status = self.thread_status(&thread.id).unwrap_or(ThreadStatus::Idle);
+            let working_on_tasks = self.working_on_tasks(thread, &parents);
+            let status = if working_on_tasks {
+                ThreadStatus::Running
+            } else {
+                self.thread_status(&thread.id).unwrap_or(ThreadStatus::Idle)
+            };
             let triage = if thread.archived {
                 RowTriage::Archived
             } else if thread
@@ -452,7 +459,12 @@ impl AppState {
                 settled.push(row(both()));
             } else if thread.activity.pinned_at.is_some() {
                 pinned.push(row(both()));
-            } else if self.is_working_now(thread) {
+            } else if working_on_tasks
+                || self
+                    .working_holds
+                    .get(&thread.id)
+                    .map_or_else(|| self.is_working(&thread.id), |hold| hold.working)
+            {
                 working.push(row(both()));
             } else {
                 main.push(row(String::new()));

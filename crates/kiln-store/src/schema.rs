@@ -177,6 +177,8 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
         "UPDATE effect_outbox SET completed_at = NULL, lease_expires_at = updated_at
          WHERE status = 'failed' AND last_error = 'lease expired' AND attempt_count >= 5"
             .to_owned(),
+        // Version 5 backfills projected shell JSON in Rust.
+        String::new(),
     ];
     let applied = conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))? as usize;
     if applied > migrations.len() {
@@ -188,6 +190,9 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
     for (index, sql) in migrations.iter().enumerate().skip(applied) {
         let tx = conn.transaction()?;
         tx.execute_batch(sql)?;
+        if index + 1 == 5 {
+            crate::shell::backfill_running_subagents(&tx)?;
+        }
         tx.pragma_update(None, "user_version", (index + 1) as i64)?;
         tx.commit()?;
     }

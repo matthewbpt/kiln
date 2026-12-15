@@ -5,13 +5,73 @@
 //! checkpoint capture is still pending reads `completed` here; only command decisions treat it
 //! as `waiting` (see `query::blocking_run`).
 
+use std::collections::{HashMap, HashSet};
+
 use kiln_protocol::orchestration::{
-    ErrorItem, MessageRole, PendingRuntimeRequestSummary, ProviderFailure, ProviderFailureClass,
-    ResponseCapability, Run, RunStatus, RuntimeRequest, RuntimeRequestKind, RuntimeRequestStatus,
-    ShellThreadStatus, ThreadProjection, ThreadShell, TurnItemBody, TurnItemVisibility,
+    ErrorItem, ItemStatus, MessageRole, PendingBackgroundTask, PendingBackgroundTaskKind,
+    PendingRuntimeRequestSummary, ProviderFailure, ProviderFailureClass, ResponseCapability, Run,
+    RunStatus, RuntimeRequest, RuntimeRequestKind, RuntimeRequestStatus, ShellThreadStatus,
+    SubagentOrigin, ThreadProjection, ThreadShell, TurnItem, TurnItemBody, TurnItemVisibility,
 };
 
 use crate::query::{latest_executed_run, stop_reached};
+
+/// T3's shell tally includes unfinished app-owned and native work after the parent run ends.
+pub fn running_subagent_count<'a>(
+    runs: &[Run],
+    background: impl IntoIterator<Item = &'a PendingBackgroundTask>,
+    items: &'a [TurnItem],
+) -> Option<u64> {
+    let mut tasks = HashMap::new();
+    for task in background {
+        if task.kind == PendingBackgroundTaskKind::Subagent && !task.task_id.is_empty() {
+            let child = tasks.entry(task.task_id.as_str()).or_insert(None);
+            *child = child.or(task.child_thread_id.as_ref());
+        }
+    }
+    if latest_unheld_run(runs).is_some_and(|run| run.status == RunStatus::RolledBack) {
+        return (!tasks.is_empty()).then_some(0);
+    }
+
+    let rolled_back: HashSet<_> = runs
+        .iter()
+        .filter(|run| run.status == RunStatus::RolledBack)
+        .map(|run| &run.id)
+        .collect();
+    for item in items.iter().filter_map(TurnItem::known) {
+        if let TurnItemBody::Subagent(task) = &item.body
+            && matches!(
+                item.status,
+                ItemStatus::Pending | ItemStatus::Running | ItemStatus::Waiting
+            )
+            && !item
+                .run_id
+                .as_ref()
+                .is_some_and(|id| rolled_back.contains(id))
+        {
+            let id = if task.origin == SubagentOrigin::AppOwned
+                && !task.subagent_id.as_str().is_empty()
+            {
+                task.subagent_id.as_str()
+            } else {
+                item.native_item_ref
+                    .as_ref()
+                    .and_then(|reference| reference.native_id.as_deref())
+                    .filter(|id| !id.is_empty())
+                    .unwrap_or(item.id.as_str())
+            };
+            let child = tasks.entry(id).or_insert(None);
+            *child = child.or(task.child_thread_id.as_ref());
+        }
+    }
+
+    let mut children = HashSet::new();
+    let count = tasks
+        .into_values()
+        .filter(|child| child.is_none_or(|id| children.insert(id)))
+        .count() as u64;
+    (count > 0).then_some(count)
+}
 
 pub fn thread_shell(projection: &ThreadProjection) -> ThreadShell {
     let thread = &projection.thread;
@@ -48,6 +108,17 @@ pub fn thread_shell(projection: &ThreadProjection) -> ThreadShell {
     let failure = latest_root_provider_failure(projection, latest_run);
     let (last_error, last_error_class, last_error_code, usage_limit_reset_at) =
         error_summary(failure, session_error);
+    let provider_threads = projection.provider_threads.iter().filter(|pt| {
+        thread
+            .active_provider_thread_id
+            .as_ref()
+            .is_none_or(|id| &pt.id == id)
+    });
+    let running_subagent_count = running_subagent_count(
+        runs,
+        provider_threads.flat_map(|pt| pt.pending_background_tasks.iter().flatten()),
+        &projection.turn_items,
+    );
 
     ThreadShell {
         created_by: thread.created_by,
@@ -110,6 +181,7 @@ pub fn thread_shell(projection: &ThreadProjection) -> ThreadShell {
                 .and_then(|pt| pt.pending_background_tasks.clone())
                 .unwrap_or_default(),
         ),
+        running_subagent_count,
         provider_instance_history: Some(provider_instance_history(projection)),
         goal: Some(
             projection

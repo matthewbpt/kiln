@@ -298,6 +298,58 @@ fn running_threads_leave_the_list_for_a_collapsed_working_shelf() {
 }
 
 #[test]
+fn an_idle_parent_is_working_until_its_delegated_child_finishes() {
+    let parent = finished("parent", "app-mac", 1, 2);
+    let mut child = working("child", "app-mac", 1);
+    child.lineage.subagent = true;
+    child.lineage.parent = Some(parent.id.clone());
+    let mut s = world(vec![parent, child.clone()]);
+    s.toggle_working_expanded();
+    s.tick(t(10));
+    let list = s.sidebar_list_at(t(10));
+    assert_eq!(row_ids(&list.working.rows), ids(&["parent"]));
+    assert_eq!(list.working.rows[0].status, ThreadStatus::Running);
+
+    child.session = Some(SessionStatus::Ready);
+    child.activity.run_completed_at = Some(t(11));
+    s.apply(Update::ThreadUpserted(child));
+    s.tick(t(11));
+    s.tick(t(12));
+    let list = s.sidebar_list_at(t(12));
+    assert_eq!(list.working.count, 0);
+    assert_eq!(row_ids(&list.groups[0].rows), ids(&["parent"]));
+}
+
+#[test]
+fn the_shell_tally_keeps_an_unopened_parent_working_without_a_child_shell() {
+    let mut parent = finished("parent", "app-mac", 1, 2);
+    parent.activity.running_subagent_count = Some(1);
+    let mut s = world(vec![parent.clone()]);
+    s.tick(t(10));
+    assert_eq!(s.sidebar_list_at(t(10)).working.count, 1);
+
+    parent.activity.running_subagent_count = Some(0);
+    s.apply(Update::ThreadUpserted(parent));
+    s.tick(t(11));
+    s.tick(t(12));
+    assert_eq!(s.sidebar_list_at(t(12)).working.count, 0);
+}
+
+#[test]
+fn a_child_approval_keeps_an_idle_parent_in_the_main_list() {
+    let mut parent = finished("parent", "app-mac", 1, 2);
+    parent.activity.running_subagent_count = Some(1);
+    let mut child = working("child", "app-mac", 1);
+    child.lineage.subagent = true;
+    child.lineage.parent = Some(parent.id.clone());
+    child.has_pending_approval = true;
+    let s = world(vec![parent, child]);
+    let list = s.sidebar_list_at(t(10));
+    assert_eq!(list.working.count, 0);
+    assert_eq!(row_ids(&list.groups[0].rows), ids(&["parent"]));
+}
+
+#[test]
 fn a_collapsed_shelf_still_shows_the_open_thread() {
     let mut s = world(vec![working("w1", "app-mac", 5), working("w2", "notes", 8)]);
     s.select(&ThreadId::new("w1"));
@@ -952,6 +1004,7 @@ fn delegated_children_are_in_no_list_mode() {
         finished("parent", "app-mac", 1, 5),
         task_of("child", "app-mac", "parent"),
     ]);
+    s.toggle_working_expanded();
     for mode in [
         SidebarListMode::Merged,
         SidebarListMode::ByMachine,
@@ -978,24 +1031,27 @@ fn delegated_children_are_not_in_working_settled_pinned_or_snoozed() {
     pinned.activity.pinned_at = Some(t(2));
     let mut snoozed = task_of("snoozed", "app-mac", "parent");
     snoozed.activity.snoozed_until = Some(t(10_000));
-    let s = world(vec![
+    let mut s = world(vec![
         finished("parent", "app-mac", 1, 5),
         running,
         done,
         pinned,
         snoozed,
     ]);
+    s.toggle_working_expanded();
     let list = s.sidebar_list_at(t(6));
     assert_eq!(every_row_id(&list), ids(&["parent"]));
-    assert_eq!(list.working.count, 0);
+    assert_eq!(list.working.count, 1);
     assert_eq!(list.settled.count, 0);
 }
 
 #[test]
 fn keyboard_navigation_skips_delegated_children() {
+    let mut child = task_of("child", "app-mac", "a");
+    child.activity.run_completed_at = Some(t(3));
     let mut s = world(vec![
         finished("a", "app-mac", 1, 5),
-        task_of("child", "app-mac", "a"),
+        child,
         finished("b", "app-mac", 1, 4),
     ]);
     assert_eq!(
@@ -1037,11 +1093,12 @@ fn a_task_delegated_from_a_known_thread_is_under_it_and_otherwise_listed() {
         });
         shell
     };
-    let s = world(vec![
+    let mut s = world(vec![
         thread("parent", "app-mac"),
         delegated("under", "notes", "parent"),
         delegated("orphan", "notes", "elsewhere"),
     ]);
+    s.toggle_working_expanded();
     assert_eq!(
         every_row_id(&s.sidebar_list()).len(),
         2,

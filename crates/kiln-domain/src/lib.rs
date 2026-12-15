@@ -43,7 +43,7 @@ pub use rejection::Rejection;
 pub use settlement::{
     AutoSettleRules, auto_settlement_at, is_auto_settlement_candidate, is_snoozed,
 };
-pub use shell::thread_shell;
+pub use shell::{running_subagent_count, thread_shell};
 
 use kiln_protocol::orchestration::DomainEvent;
 

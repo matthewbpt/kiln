@@ -202,6 +202,16 @@ async fn cancelling_a_remote_worktree_task_stops_its_thread_there() {
     let remote = task["remoteChild"]["threadId"].as_str().unwrap().to_owned();
     let projection = b.until(&remote, running).await;
     assert!(projection["thread"]["worktreePath"].is_string());
+    let parent_id = kiln_protocol::ids::ThreadId::new(&parent);
+    let store = a.harness.server.orchestrator().store();
+    assert_eq!(
+        store
+            .thread_shell(&parent_id)
+            .unwrap()
+            .unwrap()
+            .running_subagent_count,
+        Some(1)
+    );
     let status = agent
         .tool("task_status", json!({"taskId": task["taskId"]}))
         .await
@@ -222,6 +232,17 @@ async fn cancelling_a_remote_worktree_task_stops_its_thread_there() {
         .await
         .unwrap();
     assert_eq!(after["status"], "cancelled");
+    assert_eq!(
+        a.harness
+            .server
+            .orchestrator()
+            .store()
+            .thread_shell(&parent_id)
+            .unwrap()
+            .unwrap()
+            .running_subagent_count,
+        None
+    );
 }
 
 #[tokio::test]

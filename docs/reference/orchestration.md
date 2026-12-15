@@ -1509,9 +1509,10 @@ it).
 What the desktop sidebar (`crates/kiln-app/src/model/sidebar.rs`) takes from the shell, after
 `apps/web/src/components/Sidebar.logic.ts` and `packages/client-runtime/src/state/{threadInbox,threadSort}.ts`:
 
-- **Working** = a run is going (`status` preparing/queued/starting/running/waiting) and nothing waits on the
-  user. T3 also holds a thread there for 2 s after it stops (an orchestrator run can end just before its
-  continuation); we do not.
+- **Working** = a run is going or the thread has unfinished subagent work, and the thread has no
+  request for the user. The sidebar reads the shell's `runningSubagentCount`, with child shells
+  and the open thread's task projection as a fallback for servers that omit the field. The
+  thread stays in Working for 2 s when work ends to cover short gaps before a continuation.
 - **Settled** = `settledOverride == "settled"`; ordered by `settledAt` desc. `thread.settle` (refused while a
   run is going, a request is pending or a message is queued) and `thread.unsettle {reason:"user"}` are the
   user's commands. The *server* settles on its own (`ThreadSettlementService`): after

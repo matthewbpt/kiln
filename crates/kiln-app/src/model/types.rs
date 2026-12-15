@@ -356,6 +356,7 @@ pub struct ThreadActivity {
     pub plan_ready: bool,
     /// A run is going (preparing, starting, running or waiting), as the server counts it.
     pub run_active: bool,
+    pub running_subagent_count: Option<u64>,
     /// A run is still preparing its workspace.
     pub preparing: bool,
     /// What desktop notifications key on (T3's `ThreadNotificationCoordinator`):

@@ -590,6 +590,13 @@ fn thread_activity(shell: &wire::ThreadShell) -> ThreadActivity {
         plan_ready: shell.interaction_mode == wire::InteractionMode::Plan
             && shell.has_actionable_proposed_plan,
         run_active: shell.activity_run_status.flatten().is_some(),
+        running_subagent_count: shell.running_subagent_count.or_else(|| {
+            let count = tasks
+                .iter()
+                .filter(|task| task.kind == wire::PendingBackgroundTaskKind::Subagent)
+                .count();
+            (count > 0).then_some(count as u64)
+        }),
         preparing: shell.activity_run_status.flatten() == Some(wire::RunStatus::Preparing),
         pending_request_id: shell
             .pending_runtime_request
