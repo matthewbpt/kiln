@@ -20,8 +20,27 @@ pub(super) struct Record {
     /// Names the billed message, which may be written several times over.
     pub dedupe_key: Option<String>,
     pub aliases: Vec<String>,
-    pub model_quality: u8,
-    pub timestamp_quality: u8,
+    pub model_quality: ModelQuality,
+    pub timestamp_quality: TimestampQuality,
+    pub antigravity_model_id: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum ModelQuality {
+    #[default]
+    Unknown,
+    Named,
+    Offline,
+    Learned,
+    Concrete,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum TimestampQuality {
+    #[default]
+    File,
+    Conversation,
+    Request,
 }
 
 impl Record {
@@ -33,7 +52,7 @@ impl Record {
             self.model_quality = copy.model_quality;
         }
         if copy.timestamp_quality > self.timestamp_quality
-            || (copy.timestamp_quality > 0
+            || (copy.timestamp_quality > TimestampQuality::File
                 && copy.timestamp_quality == self.timestamp_quality
                 && copy.at < self.at)
         {
@@ -54,6 +73,7 @@ impl Record {
 pub(super) struct Transcript {
     pub records: Vec<Record>,
     pub malformed: u64,
+    pub antigravity_models: super::antigravity::ModelNames,
 }
 
 /// A transcript as read from a file of this size and modification time.
@@ -187,8 +207,9 @@ fn claude(text: &str, file: &str) -> Transcript {
             cache_write_1h: count(&usage["cache_creation"]["ephemeral_1h_input_tokens"]),
             session: entry["sessionId"].as_str().unwrap_or(file).to_owned(),
             aliases: Vec::new(),
-            timestamp_quality: 0,
-            model_quality: 0,
+            timestamp_quality: TimestampQuality::File,
+            model_quality: ModelQuality::Unknown,
+            antigravity_model_id: 0,
             dedupe_key: (id.is_some() || request.is_some())
                 .then(|| format!("{}:{}", id.unwrap_or_default(), request.unwrap_or_default())),
         });
@@ -245,8 +266,9 @@ fn codex(text: &str, mut session: String) -> Transcript {
                     cache_write_1h: 0,
                     session: session.clone(),
                     aliases: Vec::new(),
-                    timestamp_quality: 0,
-                    model_quality: 0,
+                    timestamp_quality: TimestampQuality::File,
+                    model_quality: ModelQuality::Unknown,
+                    antigravity_model_id: 0,
                     dedupe_key: None,
                 });
             }

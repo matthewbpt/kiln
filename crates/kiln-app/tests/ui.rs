@@ -5062,23 +5062,30 @@ mod composer_f2 {
             ),
         ] {
             let id = ThreadId::new(thread);
+            let mut windows = vec![serde_json::json!({
+                "id":"gemini-allowance", "kind":"weekly", "label":"Weekly allowance",
+                "usedPercent":25, "resetsAt":"2090-01-01T00:00:00Z",
+                "modelIds":["gemini-choice"]
+            })];
+            if driver == "antigravity" {
+                windows.push(serde_json::json!({
+                    "id":"3p-allowance","kind":"weekly","label":"Third-party allowance",
+                    "usedPercent":100
+                }));
+            }
             tx.try_send(Update::ProvidersUpdated {
                 environment_id: EnvironmentId::new(environment),
                 catalog: kiln_app::model::catalog::Catalog::from_wire(&[serde_json::json!({
                     "instanceId":instance,"driver":driver,"displayName":name,
                     "enabled":true,"installed":true,"status":"ready",
-                    "models":[{"slug":"chosen","name":"Chosen","isCustom":false}],
-                    "usageLimits":{"checkedAt":"2026-01-01T00:00:00Z","windows":[{
-                        "id":"allowance","kind":"weekly","label":"Weekly allowance",
-                        "usedPercent":25,"resetsAt":"2090-01-01T00:00:00Z",
-                        "modelIds":["chosen"]
-                    }]}
+                    "models":[{"slug":"gemini-choice","name":"Chosen","isCustom":false}],
+                    "usageLimits":{"checkedAt":"2026-01-01T00:00:00Z","windows":windows}
                 })]),
             })
             .unwrap();
             let mut shell = cx.update(|cx| workspace.read(cx).state().thread(&id).unwrap().clone());
             shell.model.instance_id = instance.into();
-            shell.model.model = "chosen".into();
+            shell.model.model = "gemini-choice".into();
             tx.try_send(Update::ThreadUpserted(shell)).unwrap();
             if let Some(max) = max {
                 tx.try_send(Update::ContextLoaded {
@@ -7631,8 +7638,20 @@ mod usage_page {
         }
         page.click(cx, "usage-metric-limits");
         page.step(cx, |window, _| {
-            assert!(shows(window, "Antigravity"));
-            assert!(shows(window, "Mistral Vibe"));
+            let labels = ["usage-limit-0-plan", "usage-limit-1-plan"]
+                .map(|id| window.find(id).label().unwrap().to_owned());
+            assert!(
+                labels
+                    .iter()
+                    .any(|label| label == "Antigravity Monthly plan: 80% left"),
+                "{labels:?}"
+            );
+            assert!(
+                labels
+                    .iter()
+                    .any(|label| label == "Mistral Vibe Monthly plan: 80% left"),
+                "{labels:?}"
+            );
         });
     }
 

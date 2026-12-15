@@ -42,6 +42,16 @@ impl UsageProviderKind {
     }
 }
 
+/// Antigravity's Gemini and third-party allowance pools meter different model families.
+pub fn antigravity_window_applies(id: &str, model: &str) -> bool {
+    let pool = id.split_once('-').map(|(pool, _)| pool);
+    let family = model.split_once('-').map(|(family, _)| family);
+    !matches!(
+        (pool, family),
+        (Some("gemini"), Some("claude" | "gpt")) | (Some("3p"), Some("gemini"))
+    )
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UsageResolution {

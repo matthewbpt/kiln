@@ -564,7 +564,21 @@ pub struct ThreadLimits {
     /// The provider instance's name ("Claude").
     pub provider: String,
     pub model: String,
+    antigravity_model: Option<String>,
     pub limits: UsageLimits,
+}
+
+impl ThreadLimits {
+    pub fn windows(&self) -> impl Iterator<Item = &LimitWindow> {
+        self.limits
+            .windows_for(Some(&self.model))
+            .into_iter()
+            .filter(|window| {
+                self.antigravity_model.as_deref().is_none_or(|model| {
+                    kiln_protocol::usage::antigravity_window_applies(&window.id, model)
+                })
+            })
+    }
 }
 
 impl AppState {
@@ -580,15 +594,38 @@ impl AppState {
         self.contexts.get(thread)
     }
 
+    /// Account status survives even if the provider failed to load its model catalog.
+    pub fn providers_reporting_status(
+        &self,
+        environment: &super::EnvironmentId,
+    ) -> &[super::catalog::ProviderInstance] {
+        self.catalogs
+            .get(environment)
+            .map_or(&[], super::catalog::Catalog::instances)
+    }
+
     /// The allowance windows of the provider the thread runs on, when the server reports any.
     pub fn thread_limits(&self, thread: &ThreadId) -> Option<ThreadLimits> {
         let shell = self.threads.get(thread)?;
         let (selection, _) = self.composer_selection(thread)?;
+        let environment = &self.project(&shell.project_id)?.environment_id;
         let instance = self
-            .catalog_of_project(&shell.project_id)
-            .instance(&selection.instance_id)?;
+            .providers_reporting_status(environment)
+            .iter()
+            .find(|provider| provider.instance_id == selection.instance_id)?;
         Some(ThreadLimits {
             provider: instance.name.clone(),
+            antigravity_model: matches!(instance.driver.as_str(), "antigravity" | "antigravityCli")
+                .then(|| {
+                    instance
+                        .models
+                        .iter()
+                        .find(|model| {
+                            model.aliases.contains(&selection.model)
+                                || (selection.model == "default" && model.is_default)
+                        })
+                        .map_or_else(|| selection.model.clone(), |model| model.slug.clone())
+                }),
             model: selection.model,
             limits: instance.usage_limits.clone()?,
         })

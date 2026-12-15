@@ -40,10 +40,10 @@ pub(super) async fn probe(binary: &Path, env: &[(String, String)], cwd: &Path) -
     .iter()
     .any(|name| var(name).is_some_and(|value| !value.is_empty()))
     {
-        return unavailable(
-            Unsupported,
-            "Antigravity account limits require a Google sign-in.",
-        );
+        return UsageProbe::Unavailable {
+            reason: Unsupported,
+            message: None,
+        };
     }
 
     let profile = var("GEMINI_HOME")

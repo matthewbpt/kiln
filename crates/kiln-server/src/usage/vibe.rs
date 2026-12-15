@@ -8,7 +8,7 @@ use chrono::DateTime;
 use kiln_protocol::usage::UsageTokenTotals;
 use serde_json::Value;
 
-use super::transcripts::{Record, Transcript};
+use super::transcripts::{ModelQuality, Record, TimestampQuality, Transcript};
 
 pub(super) const JOURNAL_ROOT: &str = "logs/session/unified";
 
@@ -123,8 +123,9 @@ fn completion(session: &str, model: &str, input: &Value, usage: &Value) -> Optio
         cache_write_1h: 0,
         session: session.to_owned(),
         aliases: Vec::new(),
-        timestamp_quality: 0,
-        model_quality: 0,
+        timestamp_quality: TimestampQuality::Request,
+        model_quality: ModelQuality::Concrete,
+        antigravity_model_id: 0,
         dedupe_key: Some(format!("{session}:{action}")),
     })
 }

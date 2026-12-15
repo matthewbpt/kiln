@@ -181,6 +181,11 @@ impl UsageLimits {
                     .as_f64()
                     .is_some_and(|used| used >= 100.0)
                     && !(codex_plan && window["id"] == "individual")
+                    && (driver != "antigravity"
+                        || kiln_protocol::usage::antigravity_window_applies(
+                            window["id"].as_str().unwrap_or_default(),
+                            model,
+                        ))
                     && window["modelIds"]
                         .as_array()
                         .is_none_or(|ids| ids.iter().any(|id| id == model))
@@ -208,16 +213,20 @@ impl UsageLimits {
                 let id = window["id"].as_str().unwrap_or_default();
                 let prefix = id
                     .rsplit_once('-')
-                    .map_or(id, |(prefix, _)| prefix)
-                    .to_lowercase();
+                    .filter(|(prefix, suffix)| !prefix.is_empty() && !suffix.is_empty())
+                    .map_or(String::new(), |(prefix, _)| prefix.to_lowercase());
                 let label = window["label"]
                     .as_str()
                     .unwrap_or_default()
                     .split_once(" · ")
                     .map_or(String::new(), |(group, _)| group.trim().to_lowercase());
-                let rank = if prefix.starts_with("gemini") || label.starts_with("gemini") {
+                let rank = if prefix == "gemini"
+                    || prefix.starts_with("gemini-")
+                    || label.starts_with("gemini")
+                {
                     0
-                } else if prefix.starts_with("3p")
+                } else if prefix == "3p"
+                    || prefix.starts_with("3p-")
                     || label.contains("claude")
                     || label.contains("gpt")
                 {
@@ -226,7 +235,11 @@ impl UsageLimits {
                     2
                 };
                 let key = if label.is_empty() || label == "antigravity" {
-                    prefix
+                    if prefix.is_empty() {
+                        id.to_lowercase()
+                    } else {
+                        prefix
+                    }
                 } else {
                     label
                 };
@@ -536,6 +549,16 @@ impl ProviderRegistry {
             .collect()
     }
 
+    pub(crate) fn disabled_instance_ids(&self, driver: &str) -> Vec<String> {
+        self.entries
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry.driver == driver && !entry.enabled)
+            .map(|entry| entry.instance_id.clone())
+            .collect()
+    }
+
     /// The instances new work may start on, in order.
     pub fn specs(&self) -> Vec<ProviderInstanceSpec> {
         self.entries
@@ -621,6 +644,16 @@ impl ProviderRegistry {
             let name = selected["model"]
                 .as_str()
                 .filter(|model| !model.trim().is_empty())?;
+            let allowance_model = if entry.driver == "antigravity"
+                && matches!(name, "default" | "antigravity-default")
+            {
+                models
+                    .iter()
+                    .find(|model| model.is_default == Some(true) && model.slug != name)
+                    .map_or(name, |model| model.slug.as_str())
+            } else {
+                name
+            };
             if models
                 .iter()
                 .any(|model| model.slug == name && model.supports_text_generation == Some(false))
@@ -629,7 +662,7 @@ impl ProviderRegistry {
                     .read()
                     .unwrap()
                     .get(&entry.instance_id)
-                    .is_some_and(|usage| usage.exhausted_for(&entry.driver, name, now))
+                    .is_some_and(|usage| usage.exhausted_for(&entry.driver, allowance_model, now))
             {
                 return None;
             }

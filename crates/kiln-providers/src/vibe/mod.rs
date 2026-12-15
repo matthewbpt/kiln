@@ -292,15 +292,7 @@ impl ProviderInstance for VibeInstance {
     }
 
     async fn probe(&self, cwd: PathBuf) -> Result<ProviderProbe> {
-        let (models, usage) = tokio::join!(self.list_models(cwd.clone()), self.usage_limits(cwd));
-        Ok(ProviderProbe {
-            models: models.unwrap_or_else(|error| {
-                tracing::warn!(instance = %self.id, %error, "provider model probe failed");
-                Vec::new()
-            }),
-            usage: usage?,
-            ..ProviderProbe::default()
-        })
+        crate::acp::probe_with_usage(self, cwd).await
     }
 
     fn id(&self) -> &str {

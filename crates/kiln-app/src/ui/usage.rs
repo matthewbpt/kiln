@@ -193,7 +193,7 @@ fn limit_rows(limits: &ThreadLimits, now: DateTime<Utc>, tokens: &Tokens) -> Div
                 .child(notice),
         );
     }
-    for window in limits.limits.windows_for(Some(&limits.model)) {
+    for window in limits.windows() {
         rows = rows
             .child(limit_row(window, now, tokens))
             .child(limit_detail(window, now, tokens));
@@ -277,6 +277,11 @@ impl Workspace {
         }
         let tokens = *cx.tokens();
         let now = Utc::now();
+        let dismiss_label = if limits.is_some() {
+            "Dismiss usage limits"
+        } else {
+            "Dismiss context usage"
+        };
         let title = limits.as_ref().map_or_else(
             || "Context usage".to_owned(),
             |limits| match limits.limits.checked_at {
@@ -320,8 +325,8 @@ impl Workspace {
                                 .ghost()
                                 .small()
                                 .icon(IconName::Close)
-                                .accessibility_label("Dismiss usage limits")
-                                .tooltip("Dismiss usage limits")
+                                .accessibility_label(dismiss_label)
+                                .tooltip(dismiss_label)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.state.toggle_usage_strip();
                                     cx.notify();

@@ -380,6 +380,33 @@ fn deduplicate(histories: &mut [(UsageSource, u64, Vec<Record>)]) -> Vec<Vec<Rec
     unique
 }
 
+fn canonical_model_filter(filter: Option<Value>) -> Option<Value> {
+    let filter = filter?;
+    let mut result = serde_json::Map::new();
+    for key in ["include", "exclude"] {
+        let Some(selectors) = filter[key].as_array() else {
+            continue;
+        };
+        let selectors: BTreeMap<_, _> = selectors
+            .iter()
+            .filter_map(|selector| {
+                let model = selector["model"].as_str()?.trim();
+                let provider = selector["provider"].as_str().map(str::trim);
+                let order = json!([provider, model]).to_string();
+                let value = match provider {
+                    Some(provider) => json!({"provider":provider,"model":model}),
+                    None => json!({"model":model}),
+                };
+                Some((order, value))
+            })
+            .collect();
+        if key == "include" || !selectors.is_empty() {
+            result.insert(key.into(), Value::Array(selectors.into_values().collect()));
+        }
+    }
+    (!result.is_empty()).then_some(Value::Object(result))
+}
+
 fn matches_model(filter: Option<&Value>, provider: UsageProviderKind, model: &str) -> bool {
     let Some(filter) = filter else {
         return true;
@@ -439,7 +466,8 @@ impl UsageService {
             (Claude, self.roots.claude.clone()),
             (Codex, self.roots.codex.clone()),
         ];
-        let instances = self.orchestrator.inner.providers.enabled_environments();
+        let registry = &self.orchestrator.inner.providers;
+        let instances = registry.enabled_environments();
         let mut has_antigravity = false;
         for (_, driver, environment) in &instances {
             let env = |key: &str| {
@@ -456,11 +484,14 @@ impl UsageService {
                     let configured = env("ANTIGRAVITY_DATA_DIR")
                         .map(str::to_owned)
                         .or_else(|| std::env::var("ANTIGRAVITY_DATA_DIR").ok());
+                    let gemini_home = env("GEMINI_HOME")
+                        .map(str::to_owned)
+                        .or_else(|| std::env::var("GEMINI_HOME").ok());
                     roots.extend(
                         antigravity::roots(
                             &self.roots.antigravity,
                             configured.as_deref(),
-                            env("GEMINI_HOME"),
+                            gemini_home.as_deref(),
                             env("HOME"),
                         )
                         .into_iter()
@@ -474,6 +505,7 @@ impl UsageService {
                         .map(|home| home.join(vibe::JOURNAL_ROOT))
                         .or_else(|| {
                             env("HOME")
+                                .filter(|_| std::env::var_os("VIBE_HOME").is_none())
                                 .map(|home| Path::new(home).join(".vibe").join(vibe::JOURNAL_ROOT))
                         })
                         .unwrap_or_else(|| self.roots.vibe.clone());
@@ -485,14 +517,11 @@ impl UsageService {
         if has_antigravity {
             use sha2::{Digest as _, Sha256};
             let profiles = self.home.join("providers/antigravity");
-            let disabled: HashSet<_> =
-                crate::provider_settings::resolve(&self.home, &["antigravity"])
-                    .into_iter()
-                    .filter(|instance| instance.driver == "antigravity" && !instance.enabled)
-                    .map(|instance| {
-                        format!("{:x}", Sha256::digest(instance.instance_id.as_bytes()))
-                    })
-                    .collect();
+            let disabled: HashSet<_> = registry
+                .disabled_instance_ids("antigravity")
+                .into_iter()
+                .map(|id| format!("{:x}", Sha256::digest(id.as_bytes())))
+                .collect();
             let mut managed: Vec<_> = std::fs::read_dir(profiles)
                 .into_iter()
                 .flatten()
@@ -520,10 +549,12 @@ impl UsageService {
     ) -> UsageSummary {
         let started = std::time::Instant::now();
         let host = host_id(&self.home);
+        let model_filter = canonical_model_filter(input.model_filter);
         let mut buckets = BTreeMap::new();
         let mut sources = Vec::new();
         let mut seen_paths = HashSet::new();
         let mut histories = Vec::new();
+        let mut antigravity_models = antigravity::ModelNames::default();
         for (provider, root) in self.history_roots() {
             let dir = std::fs::canonicalize(&root).unwrap_or(root);
             if !seen_paths.insert((provider, dir.clone())) {
@@ -553,20 +584,29 @@ impl UsageService {
                 };
                 source.scanned_files += 1;
                 source.malformed_records += transcript.malformed;
+                antigravity_models.absorb(&transcript.antigravity_models);
                 records.extend(transcript.records.iter().cloned());
             }
             histories.push((source, unread, records));
+        }
+        for (_, _, records) in histories
+            .iter_mut()
+            .filter(|(source, _, _)| source.fingerprint.provider == UsageProviderKind::Antigravity)
+        {
+            for record in records {
+                antigravity_models.resolve(record);
+            }
         }
         let unique = deduplicate(&mut histories);
         for ((mut source, unread, _), records) in histories.into_iter().zip(unique) {
             let provider = source.fingerprint.provider;
             let mut sessions = HashSet::new();
             for record in records.iter().filter(|r| window.holds(r.at)) {
+                if !matches_model(model_filter.as_ref(), provider, &record.model) {
+                    continue;
+                }
                 if !record.session.is_empty() {
                     sessions.insert(record.session.as_str());
-                }
-                if !matches_model(input.model_filter.as_ref(), provider, &record.model) {
-                    continue;
                 }
                 let day = record.at.with_timezone(&window.zone).format("%Y-%m-%d");
                 let key = (
@@ -664,7 +704,7 @@ impl UsageService {
             sources,
             pricing,
             scan_duration_ms: started.elapsed().as_millis() as u64,
-            model_filter: input.model_filter,
+            model_filter,
             access_requests: Vec::new(),
         }
     }

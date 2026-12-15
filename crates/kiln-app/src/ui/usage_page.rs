@@ -94,7 +94,10 @@ impl Workspace {
                 id: environment.id.clone(),
                 label: environment.label.clone(),
                 connection: environment.connection,
-                providers: self.state.catalog_for(&environment.id).instances().to_vec(),
+                providers: self
+                    .state
+                    .providers_reporting_status(&environment.id)
+                    .to_vec(),
             })
             .collect()
     }

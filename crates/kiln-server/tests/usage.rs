@@ -549,6 +549,21 @@ async fn antigravity_history_counts_a_conversation_once() {
         .unwrap();
     db.execute("INSERT INTO steps VALUES (0, ?1)", [&step])
         .unwrap();
+    // A later conversation can supply the name of an enum unknown to the offline map.
+    let name = b"Gemini 9 Pro";
+    let learned = [vec![24, 208, 15, 154, 1, name.len() as u8], name.to_vec()].concat();
+    let learned_db = rusqlite::Connection::open(root.join("later.db")).unwrap();
+    learned_db
+        .execute_batch("CREATE TABLE gen_metadata (idx INTEGER, data BLOB)")
+        .unwrap();
+    let learned = [vec![10, learned.len() as u8], learned].concat();
+    learned_db
+        .execute("INSERT INTO gen_metadata VALUES (0, ?1)", [&learned])
+        .unwrap();
+    let anonymous: &[u8] = &[10, 7, 24, 208, 15, 34, 2, 16, 31];
+    db.execute("INSERT INTO gen_metadata VALUES (1, ?1)", [anonymous])
+        .unwrap();
+    drop(learned_db);
     drop(db);
     let harness =
         Harness::start_fake_drivers_in(home, &FakeProvider::new(), &["antigravity"]).await;
@@ -556,7 +571,12 @@ async fn antigravity_history_counts_a_conversation_once() {
     let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
     let usage = summary(&mut rpc, days(&today, &today)).await;
     let buckets = usage["buckets"].as_array().unwrap();
-    assert_eq!(buckets.len(), 2);
+    assert_eq!(buckets.len(), 3);
+    let learned = buckets
+        .iter()
+        .find(|bucket| bucket["model"] == "gemini-9-pro")
+        .unwrap();
+    assert_eq!(learned["totals"]["uncachedInputTokens"], 31);
     let main = buckets
         .iter()
         .find(|bucket| bucket["model"] == "gemini-2.5-pro")
@@ -640,6 +660,21 @@ async fn vibe_journals_keep_distinct_homes_and_report_partial_coverage() {
         }
     }
     let mut filtered = input;
-    filtered["modelFilter"] = json!({"exclude":[{"provider":"vibe","model":"devstral-2"}]});
-    assert_eq!(summary(&mut rpc, filtered).await["buckets"], json!([]));
+    filtered["modelFilter"] = json!({"exclude":[
+        {"provider":"vibe","model":"devstral-2"},
+        {"provider":"vibe","model":"devstral-2"}
+    ]});
+    let filtered = summary(&mut rpc, filtered).await;
+    assert_eq!(filtered["buckets"], json!([]));
+    assert_eq!(
+        filtered["modelFilter"],
+        json!({"exclude":[{"provider":"vibe","model":"devstral-2"}]})
+    );
+    assert!(
+        filtered["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|source| source["distinctSessions"] == 0)
+    );
 }

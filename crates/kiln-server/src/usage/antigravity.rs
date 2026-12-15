@@ -1,6 +1,7 @@
 //! Read-only Antigravity conversation SQLite reader. Field numbers follow T3's
 //! antigravityUsageReader.ts, which decodes only the metadata needed for usage.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -8,7 +9,7 @@ use chrono::{DateTime, Utc};
 use kiln_protocol::usage::UsageTokenTotals;
 use rusqlite::{Connection, OpenFlags};
 
-use super::transcripts::{Record, Transcript};
+use super::transcripts::{ModelQuality, Record, TimestampQuality, Transcript};
 
 pub(super) fn roots(
     default: &Path,
@@ -394,20 +395,14 @@ pub(super) fn read(path: &Path) -> Option<Transcript> {
         .iter()
         .map(|(idx, entry)| (*idx, entry))
         .collect();
-    let mut models = std::collections::HashMap::new();
     for (_, entry) in steps
         .iter()
         .chain(&generations)
         .filter(|(_, entry)| entry.model_id > 0 && concrete(&entry.model))
     {
-        models
-            .entry(entry.model_id)
-            .and_modify(|previous: &mut Option<&str>| {
-                if previous.is_some_and(|name| rate_model(name) != rate_model(&entry.model)) {
-                    *previous = None;
-                }
-            })
-            .or_insert(Some(entry.model.as_str()));
+        transcript
+            .antigravity_models
+            .remember(entry.model_id, Some(&entry.model));
     }
     for (kind, entries) in [("step", &steps), ("generation", &generations)] {
         for (index, (idx, entry)) in entries.iter().enumerate() {
@@ -430,25 +425,11 @@ pub(super) fn read(path: &Path) -> Option<Transcript> {
                     .flatten()
                     .find(matching_model)
                     .map(|entry| entry.model.as_str());
-                let learned = models.get(&id).copied().flatten();
-                let offline = if models.contains_key(&id) {
-                    None
+                let model = name.unwrap_or_default().to_owned();
+                let model_quality = if concrete(&model) {
+                    ModelQuality::Concrete
                 } else {
-                    fallback_model(id)
-                };
-                let (model, model_quality) = if let Some(name) = name.filter(|name| concrete(name))
-                {
-                    (name.to_owned(), 4)
-                } else if let Some(name) = learned {
-                    (name.to_owned(), 3)
-                } else if let Some(name) = offline {
-                    (name.to_owned(), 2)
-                } else if let Some(name) = name {
-                    (name.to_owned(), 1)
-                } else if id == 0 {
-                    ("antigravity-unknown".into(), 0)
-                } else {
-                    (format!("antigravity-model-{id}"), 0)
+                    ModelQuality::Named
                 };
                 let dedupe_key = usage
                     .keys
@@ -464,16 +445,65 @@ pub(super) fn read(path: &Path) -> Option<Transcript> {
                     dedupe_key: Some(dedupe_key),
                     aliases: usage.keys.iter().skip(1).cloned().collect(),
                     timestamp_quality: if entry.time.is_some() {
-                        2
+                        TimestampQuality::Request
+                    } else if trajectory_time.is_some() {
+                        TimestampQuality::Conversation
                     } else {
-                        u8::from(trajectory_time.is_some())
+                        TimestampQuality::File
                     },
                     model_quality,
+                    antigravity_model_id: id,
                 });
             }
         }
     }
     Some(transcript)
+}
+
+/// Names learned across all databases in this refresh. A conflict leaves the ID ambiguous.
+#[derive(Debug, Default)]
+pub(super) struct ModelNames(HashMap<u64, Option<String>>);
+
+impl ModelNames {
+    fn remember(&mut self, id: u64, candidate: Option<&str>) {
+        self.0
+            .entry(id)
+            .and_modify(|previous| match (previous.as_deref(), candidate) {
+                (Some(previous_name), Some(candidate))
+                    if rate_model(previous_name) == rate_model(candidate) => {}
+                _ => *previous = None,
+            })
+            .or_insert_with(|| candidate.map(str::to_owned));
+    }
+
+    pub(super) fn absorb(&mut self, file: &Self) {
+        for (&id, name) in &file.0 {
+            self.remember(id, name.as_deref());
+        }
+    }
+
+    pub(super) fn resolve(&self, record: &mut Record) {
+        if record.model_quality == ModelQuality::Concrete {
+            return;
+        }
+        let id = record.antigravity_model_id;
+        let (model, quality) = match self.0.get(&id) {
+            Some(Some(name)) => (Some(name.as_str()), ModelQuality::Learned),
+            Some(None) => (None, record.model_quality),
+            None => (fallback_model(id), ModelQuality::Offline),
+        };
+        if let Some(model) = model {
+            record.model = model.to_owned();
+            record.model_quality = quality;
+        } else if record.model.is_empty() {
+            record.model = if id == 0 {
+                "antigravity-unknown".into()
+            } else {
+                format!("antigravity-model-{id}")
+            };
+            record.model_quality = ModelQuality::Unknown;
+        }
+    }
 }
 
 pub(super) fn rate_model(model: &str) -> &str {
