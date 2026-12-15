@@ -1,0 +1,13 @@
+# USE4 — Antigravity and Mistral Vibe usage
+
+Show Antigravity and Mistral Vibe in Settings → Usage and on the composer context indicator for the local machine and connected environments. Follow the existing Cost, Tokens, Limits and composer views described in [the usage reference](../reference/usage.md).
+
+## Acceptance criteria
+
+- Antigravity appears in Tokens and Cost when history is available. Match T3's Antigravity usage reader and instance-specific source discovery where applicable. Use T3's Antigravity fixtures to verify token counts and source attribution.
+- Vibe appears in Tokens and Cost when history is available. Inspect the session data under the configured `VIBE_HOME` for reliable token and model records. If the persisted data is insufficient, verify what ACP reports and capture available usage for future runs. Surface the resulting history coverage in the source state.
+- Reuse the existing date, environment and model filters. Attribute records to the environment and configured provider source, and count each record once across refreshes and instances that share a data directory. Apply the existing pricing rules and show unpriced models as unpriced.
+- Show Antigravity account allowance windows and reset times when available, following T3's `antigravityUsageLimits.ts`. Verify whether Vibe exposes account limits through a supported interface. Show an unavailable state when quota data cannot be obtained.
+- Use provider-reported context usage to populate the number in the composer footer. Hovering over it shows context fill and the active provider instance's available allowance windows and reset times for the selected model. Clicking it toggles the existing usage panel above the composer, with the same provider details and refresh behavior. If context size is unavailable but account limits are available, keep the usage control reachable without inventing a context percentage.
+- Preserve T3 compatibility for `server.getUsageSummary` and provider status payloads. Antigravity already has a T3 usage kind. Vibe is absent from the reference contract, so verify that real T3 clients can still read known usage sources and buckets from an environment with Vibe enabled, and that Kiln can read summaries from real T3 servers.
+- Cover missing or partial data, shared and separate provider homes, and a mixed-provider refresh in tests. Verify Settings → Usage and the composer tooltip and click behavior for both providers, including a connected environment. Verify the control's accessible name and Click action in the accessibility tree, and confirm that invoking the action opens the panel.
