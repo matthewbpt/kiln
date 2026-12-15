@@ -1502,6 +1502,12 @@ fn transcript_item(
                 ),
             },
         ),
+        B::SystemNotice(n) if n.mcp_sign_in.is_some() => (
+            item.id.as_str(),
+            ItemKind::McpSignIn(crate::model::McpSignInCard {
+                server: n.mcp_sign_in.as_ref().expect("checked").server.clone(),
+            }),
+        ),
         B::SystemNotice(n) => {
             if n.level == Some(wire::NoticeLevel::Info) {
                 return None;
@@ -2200,6 +2206,8 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
         | Command::LoadDiff { .. }
         | Command::AnswerSecret { .. }
         | Command::AnswerLinkRequest { .. }
+        | Command::StartMcpSignIn { .. }
+        | Command::CompleteMcpSignIn { .. }
         | Command::LoadMarkdownImage { .. }
         | Command::LoadHtmlRender { .. }
         | Command::UpdateModelFavorites { .. }
@@ -2946,5 +2954,54 @@ pub fn scheduled_tasks(
         tasks: state.tasks.iter().map(scheduled_task).collect(),
         time_zone: state.time_zone.clone(),
         error: state.error.clone(),
+    }
+}
+
+/// What the card says when the thread has no agent session to ask.
+pub const MCP_SESSION_ENDED: &str =
+    "The agent session has ended. Send a message, then sign in again.";
+
+/// The RPC and payload for starting (no `callback_url`) or finishing a sign-in to an MCP server
+/// (`provider.mcpSignIn.start` / `.complete`).
+pub fn mcp_sign_in_rpc(
+    thread_id: &str,
+    provider_thread_id: &str,
+    server: &str,
+    callback_url: Option<&str>,
+) -> (&'static str, Value) {
+    let mut payload = serde_json::json!({
+        "threadId": thread_id,
+        "providerThreadId": provider_thread_id,
+        "server": server,
+    });
+    match callback_url {
+        None => ("provider.mcpSignIn.start", payload),
+        Some(url) => {
+            payload["callbackUrl"] = Value::from(url);
+            ("provider.mcpSignIn.complete", payload)
+        }
+    }
+}
+
+/// The address `provider.mcpSignIn.start` answered with; `None` for a server that needs no
+/// sign-in any more (and for `complete`'s answer, which has none).
+pub fn mcp_sign_in_authorization_url(value: &Value) -> Option<String> {
+    value
+        .get("authorizationUrl")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+/// A sentence for the sign-in card: the server's `ProviderMcpSignInError.detail` (written to be
+/// shown), else a plain account of what went wrong.
+pub fn mcp_sign_in_error(server: &str, error: &kiln_client::environment::MutationError) -> String {
+    use kiln_client::environment::MutationError as E;
+    match error {
+        E::Rejected { error, .. } => error
+            .get("detail")
+            .and_then(Value::as_str)
+            .map_or_else(|| format!("Couldn't sign in to {server}."), str::to_owned),
+        E::NotConnected | E::Disconnected(_) => "Not connected to the server.".to_owned(),
+        _ => format!("Couldn't sign in to {server}."),
     }
 }

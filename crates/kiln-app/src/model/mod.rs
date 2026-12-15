@@ -29,6 +29,7 @@ pub mod links;
 pub mod machines;
 pub mod manage;
 pub mod markdown_images;
+pub mod mcp_sign_in;
 pub mod model_picker;
 pub mod network;
 pub mod notifications;
@@ -89,6 +90,7 @@ pub use linked::{LinkedHistory, LinkedRead, LinkedThread, RemoteOpening, linked_
 pub use links::{LinkAccess, LinkStatus, LinkedEnvironment};
 pub use machines::{EnvironmentAccess, LinkDirection, Machine, MachinePart, Reverse, TurnOn};
 pub use manage::{Confirmation, ConfirmedAction};
+pub use mcp_sign_in::{McpSignInCard, McpSignInPhase, McpSignInPrompt};
 pub use network::{CreatedPairing, NetworkAccess};
 pub use notifications::{Alert, NotificationMode, NotificationSettings};
 pub use prefs::{
@@ -332,6 +334,19 @@ pub enum Update {
         action_id: String,
         result: Result<GitActionResult, String>,
     },
+    /// The answer to a [`Command::StartMcpSignIn`]: the address to sign in at, or `None` when the
+    /// server needs no sign-in any more.
+    McpSignInStarted {
+        thread_id: ThreadId,
+        server: String,
+        result: Result<Option<String>, String>,
+    },
+    /// The answer to a [`Command::CompleteMcpSignIn`].
+    McpSignInCompleted {
+        thread_id: ThreadId,
+        server: String,
+        result: Result<(), String>,
+    },
     /// A URL to open in the browser, or why there is none ([`Command::OpenHtmlRender`]).
     OpenUrl(Result<String, String>),
     /// An image's bytes (`assets.createUrl` then the signed GET), answering a
@@ -491,6 +506,19 @@ pub enum Command {
         thread_id: ThreadId,
         turn_item_id: String,
         answer: LinkAnswer,
+    },
+    /// Asks the agent's session to start signing in to an MCP server
+    /// (`provider.mcpSignIn.start`); answered by [`Update::McpSignInStarted`].
+    StartMcpSignIn {
+        thread_id: ThreadId,
+        server: String,
+    },
+    /// Finishes the sign-in with the address the browser ended on
+    /// (`provider.mcpSignIn.complete`); answered by [`Update::McpSignInCompleted`].
+    CompleteMcpSignIn {
+        thread_id: ThreadId,
+        server: String,
+        callback_url: String,
     },
     ArchiveThread {
         thread_id: ThreadId,
@@ -991,6 +1019,8 @@ pub struct AppState {
     projects: Vec<Project>,
     threads: HashMap<ThreadId, ThreadShell>,
     transcripts: HashMap<ThreadId, Transcript>,
+    /// How far each MCP server's sign-in has got, per thread.
+    mcp_sign_ins: HashMap<(ThreadId, String), McpSignInPhase>,
     /// The subagent rows each thread's projection lists (see [`tasks`]).
     tasks: HashMap<ThreadId, Vec<Task>>,
     /// Threads of linked environments read through another (see [`linked`]).
@@ -1392,6 +1422,42 @@ impl AppState {
             Update::ContextLoaded { thread_id, context } => self.set_context(thread_id, context),
             Update::BackgroundWorkLoaded { thread_id, tasks } => {
                 self.set_background_work(thread_id, tasks)
+            }
+            Update::McpSignInStarted {
+                thread_id,
+                server,
+                result,
+            } => {
+                let phase = match result {
+                    Ok(Some(authorization_url)) => {
+                        out.open_url = Some(authorization_url.clone());
+                        McpSignInPhase::AwaitingAddress {
+                            authorization_url,
+                            error: None,
+                        }
+                    }
+                    Ok(None) => McpSignInPhase::SignedIn,
+                    Err(detail) => McpSignInPhase::Failed(detail),
+                };
+                self.mcp_sign_ins.insert((thread_id, server), phase);
+            }
+            Update::McpSignInCompleted {
+                thread_id,
+                server,
+                result,
+            } => {
+                let key = (thread_id, server);
+                let phase = match (result, self.mcp_sign_ins.get(&key)) {
+                    (Ok(()), _) => McpSignInPhase::SignedIn,
+                    (Err(error), Some(McpSignInPhase::Completing { authorization_url })) => {
+                        McpSignInPhase::AwaitingAddress {
+                            authorization_url: authorization_url.clone(),
+                            error: Some(error),
+                        }
+                    }
+                    (Err(error), _) => McpSignInPhase::Failed(error),
+                };
+                self.mcp_sign_ins.insert(key, phase);
             }
             Update::OpenUrl(Ok(url)) => out.open_url = Some(url),
             Update::OpenUrl(Err(error)) => out.action_error = Some(error),
@@ -2792,6 +2858,109 @@ impl AppState {
             turn_item_id: turn_item_id.to_owned(),
             answer,
         })
+    }
+
+    /// Where signing in to `server` stands in the selected thread.
+    pub fn mcp_sign_in_phase(&self, server: &str) -> McpSignInPhase {
+        self.selected
+            .as_ref()
+            .and_then(|id| self.mcp_sign_ins.get(&(id.clone(), server.to_owned())))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// The sign-in of the selected thread that waits for the address the browser ended on.
+    pub fn pending_mcp_sign_in(&self) -> Option<McpSignInPrompt> {
+        let thread_id = self.selected.as_ref()?;
+        self.transcripts
+            .get(thread_id)?
+            .items()
+            .iter()
+            .find_map(|item| {
+                let ItemKind::McpSignIn(card) = &item.kind else {
+                    return None;
+                };
+                match self
+                    .mcp_sign_ins
+                    .get(&(thread_id.clone(), card.server.clone()))?
+                {
+                    McpSignInPhase::AwaitingAddress {
+                        authorization_url,
+                        error,
+                    } => Some(McpSignInPrompt {
+                        server: card.server.clone(),
+                        authorization_url: authorization_url.clone(),
+                        error: error.clone(),
+                        completing: false,
+                    }),
+                    McpSignInPhase::Completing { authorization_url } => Some(McpSignInPrompt {
+                        server: card.server.clone(),
+                        authorization_url: authorization_url.clone(),
+                        error: None,
+                        completing: true,
+                    }),
+                    _ => None,
+                }
+            })
+    }
+
+    /// Starts signing in to `server` for the selected thread. `None` unless it is waiting for
+    /// the user (or failed before, so "Try again" works).
+    pub fn start_mcp_sign_in(&mut self, server: &str) -> Option<Command> {
+        let thread_id = self.selected.clone()?;
+        if !matches!(
+            self.mcp_sign_in_phase(server),
+            McpSignInPhase::Needed | McpSignInPhase::Failed(_)
+        ) {
+            return None;
+        }
+        self.mcp_sign_ins.insert(
+            (thread_id.clone(), server.to_owned()),
+            McpSignInPhase::Starting,
+        );
+        Some(Command::StartMcpSignIn {
+            thread_id,
+            server: server.to_owned(),
+        })
+    }
+
+    /// Finishes signing in with the pasted address. `None` when the address is blank or no
+    /// sign-in waits for one.
+    pub fn complete_mcp_sign_in(&mut self, server: &str, address: &str) -> Option<Command> {
+        let thread_id = self.selected.clone()?;
+        let callback_url = address.trim();
+        if callback_url.is_empty() {
+            return None;
+        }
+        let McpSignInPhase::AwaitingAddress {
+            authorization_url, ..
+        } = self.mcp_sign_in_phase(server)
+        else {
+            return None;
+        };
+        self.mcp_sign_ins.insert(
+            (thread_id.clone(), server.to_owned()),
+            McpSignInPhase::Completing { authorization_url },
+        );
+        Some(Command::CompleteMcpSignIn {
+            thread_id,
+            server: server.to_owned(),
+            callback_url: callback_url.to_owned(),
+        })
+    }
+
+    /// Closes the paste dialog; the card offers "Sign in" again.
+    pub fn cancel_mcp_sign_in(&mut self, server: &str) {
+        let Some(thread_id) = self.selected.clone() else {
+            return;
+        };
+        let key = (thread_id, server.to_owned());
+        if matches!(
+            self.mcp_sign_ins.get(&key),
+            Some(McpSignInPhase::AwaitingAddress { .. })
+        ) {
+            self.mcp_sign_ins.remove(&key);
+        }
     }
 
     /// The selected thread's first link card still waiting for the user.

@@ -125,6 +125,7 @@ fn in_turn(item: &TranscriptItem) -> bool {
         | ItemKind::Task(_)
         | ItemKind::SecretRequest(_)
         | ItemKind::LinkRequest(_)
+        | ItemKind::McpSignIn(_)
         | ItemKind::Notice {
             notification: false,
             ..
@@ -392,6 +393,7 @@ pub fn timeline_rows(input: &TimelineInput<'_>) -> Vec<TimelineRow> {
                     &item.kind,
                     ItemKind::SecretRequest(_)
                         | ItemKind::LinkRequest(_)
+                        | ItemKind::McpSignIn(_)
                         | ItemKind::Question { .. }
                 )
                 || matches!(&item.kind, ItemKind::Task(card) if card.status.is_active())

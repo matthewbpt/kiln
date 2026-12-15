@@ -613,6 +613,8 @@ pub enum ItemKind {
     SecretRequest(SecretCard),
     /// An agent asks the user to link another machine (`t3_environment_link`).
     LinkRequest(super::LinkCard),
+    /// An MCP server needs a sign-in (`system_notice` with `mcpSignIn`).
+    McpSignIn(super::McpSignInCard),
     /// A page the agent showed with `html_render` (chart, diagram, mockup). GPUI cannot run
     /// HTML, so the card draws a picture of the page taken with headless Chrome, and opens the
     /// live page in the browser. Never folded into its turn, as T3 keeps it above the reply.

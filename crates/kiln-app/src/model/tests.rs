@@ -3070,3 +3070,146 @@ fn editor_control_resolves_the_thread_folder_and_keeps_the_saved_editor() {
     ));
     assert_eq!(state.last_editor(), Some(EditorId::Zed));
 }
+
+// ---- MCP sign-in cards -------------------------------------------------------
+
+fn sign_in_state() -> (AppState, ThreadId) {
+    let mut s = state();
+    let a1 = ThreadId::new("a1");
+    s.select(&a1);
+    s.apply(Update::ItemUpserted {
+        thread_id: a1.clone(),
+        item: Arc::new(item(
+            "notice-1",
+            ItemKind::McpSignIn(McpSignInCard {
+                server: "linear".into(),
+            }),
+        )),
+    });
+    (s, a1)
+}
+
+#[test]
+fn a_sign_in_starts_once_and_opens_the_address_it_is_given() {
+    let (mut s, a1) = sign_in_state();
+    assert_eq!(s.mcp_sign_in_phase("linear"), McpSignInPhase::Needed);
+    assert_eq!(
+        s.start_mcp_sign_in("linear"),
+        Some(Command::StartMcpSignIn {
+            thread_id: a1.clone(),
+            server: "linear".into()
+        })
+    );
+    assert_eq!(s.mcp_sign_in_phase("linear"), McpSignInPhase::Starting);
+    // A second click while it starts does nothing.
+    assert_eq!(s.start_mcp_sign_in("linear"), None);
+
+    let out = s.apply(Update::McpSignInStarted {
+        thread_id: a1,
+        server: "linear".into(),
+        result: Ok(Some("https://linear.app/oauth".into())),
+    });
+    assert_eq!(out.open_url.as_deref(), Some("https://linear.app/oauth"));
+    let prompt = s.pending_mcp_sign_in().unwrap();
+    assert_eq!(prompt.server, "linear");
+    assert_eq!(prompt.authorization_url, "https://linear.app/oauth");
+    assert!(!prompt.completing);
+}
+
+#[test]
+fn a_server_that_needs_no_sign_in_any_more_settles_at_once() {
+    let (mut s, a1) = sign_in_state();
+    s.start_mcp_sign_in("linear");
+    let out = s.apply(Update::McpSignInStarted {
+        thread_id: a1,
+        server: "linear".into(),
+        result: Ok(None),
+    });
+    assert_eq!(out.open_url, None);
+    assert_eq!(s.mcp_sign_in_phase("linear"), McpSignInPhase::SignedIn);
+    assert!(s.pending_mcp_sign_in().is_none());
+    assert_eq!(s.start_mcp_sign_in("linear"), None);
+}
+
+#[test]
+fn a_failed_start_offers_another_try() {
+    let (mut s, a1) = sign_in_state();
+    s.start_mcp_sign_in("linear");
+    s.apply(Update::McpSignInStarted {
+        thread_id: a1,
+        server: "linear".into(),
+        result: Err("The agent session has ended. Send a message, then sign in again.".into()),
+    });
+    assert!(matches!(
+        s.mcp_sign_in_phase("linear"),
+        McpSignInPhase::Failed(_)
+    ));
+    assert!(s.start_mcp_sign_in("linear").is_some());
+}
+
+#[test]
+fn the_pasted_address_finishes_the_sign_in_or_reports_why_not() {
+    let (mut s, a1) = sign_in_state();
+    s.start_mcp_sign_in("linear");
+    s.apply(Update::McpSignInStarted {
+        thread_id: a1.clone(),
+        server: "linear".into(),
+        result: Ok(Some("https://linear.app/oauth".into())),
+    });
+    assert_eq!(s.complete_mcp_sign_in("linear", "   "), None);
+    assert_eq!(
+        s.complete_mcp_sign_in("linear", " localhost:1/cb?code=x "),
+        Some(Command::CompleteMcpSignIn {
+            thread_id: a1.clone(),
+            server: "linear".into(),
+            callback_url: "localhost:1/cb?code=x".into(),
+        })
+    );
+    assert!(s.pending_mcp_sign_in().unwrap().completing);
+    assert_eq!(s.complete_mcp_sign_in("linear", "again"), None);
+
+    // The server refused it: the dialog stays, with the reason, and takes another address.
+    s.apply(Update::McpSignInCompleted {
+        thread_id: a1.clone(),
+        server: "linear".into(),
+        result: Err("That isn't an address. Paste the whole address from your browser.".into()),
+    });
+    let prompt = s.pending_mcp_sign_in().unwrap();
+    assert!(!prompt.completing);
+    assert_eq!(prompt.authorization_url, "https://linear.app/oauth");
+    assert!(prompt.error.unwrap().starts_with("That isn't an address"));
+
+    assert!(
+        s.complete_mcp_sign_in("linear", "http://localhost:1/cb")
+            .is_some()
+    );
+    s.apply(Update::McpSignInCompleted {
+        thread_id: a1,
+        server: "linear".into(),
+        result: Ok(()),
+    });
+    assert_eq!(s.mcp_sign_in_phase("linear"), McpSignInPhase::SignedIn);
+    assert!(s.pending_mcp_sign_in().is_none());
+}
+
+#[test]
+fn cancelling_the_dialog_puts_the_card_back() {
+    let (mut s, a1) = sign_in_state();
+    s.start_mcp_sign_in("linear");
+    s.apply(Update::McpSignInStarted {
+        thread_id: a1,
+        server: "linear".into(),
+        result: Ok(Some("https://linear.app/oauth".into())),
+    });
+    s.cancel_mcp_sign_in("linear");
+    assert_eq!(s.mcp_sign_in_phase("linear"), McpSignInPhase::Needed);
+    assert!(s.pending_mcp_sign_in().is_none());
+}
+
+#[test]
+fn sign_in_progress_is_kept_per_thread() {
+    let (mut s, _) = sign_in_state();
+    s.start_mcp_sign_in("linear");
+    s.select(&ThreadId::new("b1"));
+    assert_eq!(s.mcp_sign_in_phase("linear"), McpSignInPhase::Needed);
+}

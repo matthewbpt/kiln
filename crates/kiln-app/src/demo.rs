@@ -1524,6 +1524,29 @@ impl Backend for DemoBackend {
             | Command::DismissQuestion { .. }
             | Command::AnswerSecret { .. }
             | Command::AnswerLinkRequest { .. } => {}
+            // The scripted threads have no agent session: the sign-in card plays along.
+            Command::StartMcpSignIn { thread_id, server } => {
+                self.inner
+                    .lock()
+                    .unwrap()
+                    .broadcast(Update::McpSignInStarted {
+                        thread_id,
+                        server,
+                        result: Ok(Some("https://example.com/oauth/authorize".into())),
+                    });
+            }
+            Command::CompleteMcpSignIn {
+                thread_id, server, ..
+            } => {
+                self.inner
+                    .lock()
+                    .unwrap()
+                    .broadcast(Update::McpSignInCompleted {
+                        thread_id,
+                        server,
+                        result: Ok(()),
+                    });
+            }
             // The scripted threads have no checkpoints to rewind.
             Command::RevertToTurn { .. } => {}
             Command::LoadDiff {
@@ -2257,6 +2280,12 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
                 title: "Weekly test runs".into(),
                 height: 280,
                 heights: None,
+            }),
+        ),
+        item(
+            "g9",
+            ItemKind::McpSignIn(crate::model::McpSignInCard {
+                server: "linear".into(),
             }),
         ),
     ];
