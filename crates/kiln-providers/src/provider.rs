@@ -125,6 +125,30 @@ pub trait ProviderSession: Send + Sync {
             operation: "apply_runtime_policy",
         })
     }
+    /// Starts an MCP server's sign-in in this live session. Returns the page to approve it on,
+    /// or `None` when the server needs no sign-in any more. Failures are
+    /// [`ProviderError::McpSignIn`] with text safe to show.
+    async fn mcp_sign_in_start(&self, _server: &str) -> Result<Option<String>> {
+        Err(ProviderError::Unsupported {
+            driver: "unknown",
+            operation: "mcp_sign_in_start",
+        })
+    }
+    /// Finishes a sign-in `callback_url` (the address the browser reached after approving) belongs
+    /// to, unless the provider already finished it, and connects the server in this session.
+    async fn mcp_sign_in_complete(&self, _server: &str, _callback_url: &str) -> Result<()> {
+        Err(ProviderError::Unsupported {
+            driver: "unknown",
+            operation: "mcp_sign_in_complete",
+        })
+    }
+    /// Connects an MCP server again in this live session, so a new sign-in takes effect.
+    async fn mcp_sign_in_reconnect(&self, _server: &str) -> Result<()> {
+        Err(ProviderError::Unsupported {
+            driver: "unknown",
+            operation: "mcp_sign_in_reconnect",
+        })
+    }
     /// Stops the provider process.
     async fn close(self: Box<Self>);
 }

@@ -884,6 +884,9 @@ impl OrchestratorEffects {
                             &now.to_string(),
                         );
                     }
+                    if is_dismissed_sign_in_notice(&event, &orchestrator.inner.home) {
+                        continue;
+                    }
                     let inputs = live.mapper.lock().unwrap().map(event, now);
                     for input in inputs {
                         if let Err(error) = orchestrator.ingest(&thread_id, input).await {
@@ -1577,4 +1580,23 @@ fn provider_model_selection(
         }
     }
     out
+}
+
+/// A sign-in notice for an MCP server whose notice the user turned off (`dismissedMcpSignIns`).
+fn is_dismissed_sign_in_notice(
+    event: &kiln_providers::events::ProviderEvent,
+    home: &std::path::Path,
+) -> bool {
+    use kiln_providers::events::{ProviderEvent, TurnItemKind};
+    let ProviderEvent::TurnItemUpdated { turn_item } = event else {
+        return false;
+    };
+    let TurnItemKind::SystemNotice {
+        mcp_sign_in: Some(sign_in),
+        ..
+    } = &turn_item.kind
+    else {
+        return false;
+    };
+    crate::server_settings::dismissed_mcp_sign_ins(home).contains(&sign_in.server)
 }

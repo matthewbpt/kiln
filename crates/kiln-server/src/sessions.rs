@@ -99,6 +99,16 @@ impl LiveSession {
             .await
     }
 
+    pub async fn mcp_sign_in_start(&self, server: String) -> Result<Option<String>> {
+        self.with(|s| Box::pin(async move { s.mcp_sign_in_start(&server).await }))
+            .await
+    }
+
+    pub async fn mcp_sign_in_complete(&self, server: String, callback_url: String) -> Result<()> {
+        self.with(|s| Box::pin(async move { s.mcp_sign_in_complete(&server, &callback_url).await }))
+            .await
+    }
+
     /// Stops the provider process and the event pump.
     pub async fn close(&self) {
         if let Some(pump) = self.pump.lock().unwrap().take() {

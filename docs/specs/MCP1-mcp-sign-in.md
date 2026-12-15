@@ -48,6 +48,47 @@ Out of scope: T3's Labs MCP gateway (T3 holding tokens itself) and Settings -> T
 4. Tests: replay fixtures of the control requests (copy shapes from the TS tests where they exist),
    and a real-T3-oracle frame comparison for the RPC payloads.
 
+### What MCP1 built (for MCP2 and MCP3)
+
+Verified against a real T3 server (`cargo test -p kiln-server --test mcp_sign_in_oracle -- --ignored --nocapture`)
+and the installed `claude` 2.1.347 (which has `mcp_status`, `mcp_authenticate`,
+`mcp_oauth_callback_url` and `mcp_reconnect`; the TS method `mcpServerStatus` sends `mcp_status`,
+and its reply is `{mcpServers: [{name, status, scope?}]}`).
+
+- **Notice item.** A `system_notice` turn item, `status: "completed"`, `title: "MCP server <s> needs a
+  sign-in"`, `message: "The <s> MCP server needs a sign-in before Claude can use it."`,
+  `mcpSignIn: {"server": "<s>"}` (no `requested`, no `level`). Id derives from
+  `mcp-sign-in:<providerTurnId>:<server>`. One per Claude session and server until the server reports
+  `connected`. It belongs to the turn that was running (or the next one to start) when the status
+  was seen. The wire type `McpSignIn` in `kiln-protocol` still has no `requested` field (T3's
+  gateway-only `requested: true`).
+- **`provider.mcpSignIn.start`** `{threadId, providerThreadId, server}` ->
+  `{authorizationUrl: string|null, signedInAt: iso|null}`. `signedInAt` is set only when
+  `authorizationUrl` is null. Take `providerThreadId` from the thread's `providerThreads[]` (the
+  item's own `providerThreadId` is null in Kiln, so the client picks the thread's active provider
+  thread: `thread.activeProviderThreadId`).
+- **`provider.mcpSignIn.complete`** `{…same, callbackUrl}` -> `{signedInAt: iso}`. `callbackUrl` may
+  omit `http://`. Succeeds at once if the CLI's own localhost page already connected the server.
+- **Errors** are the typed failure `{_tag: "ProviderMcpSignInError", server, detail}` (at
+  `cause[0].error` in the exit). Details the UI can show verbatim: "The agent session has ended.
+  Send a message, then sign in again." (known thread, no live session: the thread was idle long
+  enough to be released or the server restarted), "This agent can't sign MCP servers in from T3
+  Code." (T3's wording, not the shorter one above), "That isn't an address. Paste the whole address
+  from your browser.", "Claude didn't accept that address. …", "Signed in, but <s> didn't reconnect.
+  Restart the agent session to use it.", and "Couldn't start|finish the sign-in to <s>." (also what an
+  unknown thread gets). A blank `server` is a defect, as in T3.
+- **Settings.** `dismissedMcpSignIns: string[]` is now in the default server settings. A server in it
+  gets no notice; a sign-in that succeeds removes the server from it. There is no RPC to dismiss: the
+  client patches it with `server.updateSettings`.
+- **Provider trait (MCP3).** Implement `ProviderSession::mcp_sign_in_start/complete/reconnect` and
+  return `ProviderError::McpSignIn(detail)` for failures whose text is safe to show
+  (`SessionClosed` becomes the "session has ended" detail, `Unsupported` the "can't sign in" one),
+  and emit `TurnItemKind::SystemNotice { message, mcp_sign_in }` events for the notice.
+
+Deferred: T3 also raises the notice for a `failed` server its gateway must sign in again; the
+gateway is out of scope. No periodic status refresh while idle: statuses are read from `system/init`,
+and `mcp_status` once more while a server is `pending`.
+
 ## MCP2: the sign-in card
 
 Depends on MCP1. In `kiln-client` and `kiln-app`: render the `system_notice` `mcpSignIn` item as a
