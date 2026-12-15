@@ -826,4 +826,26 @@ mod tests {
         assert_eq!(resolved[2].binary_path.as_deref(), Some("/opt/codex"));
         assert!(!resolved[2].enabled);
     }
+
+    #[test]
+    fn vibe_starts_off_and_its_home_path_sets_vibe_home() {
+        assert!(!instance_enabled(&json!({"driver": "vibe"})));
+        let home = tempfile::tempdir().unwrap();
+        let resolved = resolve(home.path(), &["vibe"]);
+        assert_eq!(resolved[0].instance_id, "vibe");
+        assert!(!resolved[0].enabled, "vibe is opt-in");
+        assert!(resolved[0].env.is_empty());
+
+        std::fs::write(
+            home.path().join("settings.json"),
+            json!({"providerInstances": {"vibe": {"driver": "vibe", "enabled": true,
+                "config": {"homePath": "/w/.vibe", "binaryPath": "/opt/vibe-acp"}}}})
+            .to_string(),
+        )
+        .unwrap();
+        let vibe = &resolve(home.path(), &["vibe"])[0];
+        assert!(vibe.enabled);
+        assert_eq!(vibe.binary_path.as_deref(), Some("/opt/vibe-acp"));
+        assert_eq!(vibe.env, [("VIBE_HOME".to_owned(), "/w/.vibe".to_owned())]);
+    }
 }

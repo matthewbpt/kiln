@@ -1166,7 +1166,7 @@ fn real_drivers() -> Vec<DriverSpec> {
                 ),
                 driver_kind::VIBE => (
                     Arc::new(kiln_providers::vibe::VibeDriver),
-                    vec![model("mistral-large-4", "Mistral Large 4", true)],
+                    vec![model("mistral-large-4-0", "Mistral Large 4", true)],
                 ),
                 _ => (
                     Arc::new(kiln_providers::antigravity::AntigravityDriver),

@@ -49,7 +49,7 @@ pub fn runtime_mode_for_session_mode(mode_id: &str) -> Option<RuntimeMode> {
 }
 
 /// Who answers a session/request_permission: the generic ACP table. Vibe has already
-/// screened what it sends with its own approval policy (the spike saw only ordinary
+/// screened what it sends with its own approval policy (vibe-acp sends only ordinary
 /// permission requests), so no flavour overrides are added. In particular the T3 MCP
 /// tools of the thread's server are answered exactly as the table decides.
 pub fn permission_disposition(ctx: &PolicyContext<'_>, tool_call: &Value) -> Disposition {

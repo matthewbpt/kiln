@@ -10,11 +10,16 @@ use gpui_kit::{AssetSource, Result, SharedString};
 pub(crate) const OPENAI: &str = "icons/openai.svg";
 pub(crate) const CLAUDE: &str = "icons/claude.svg";
 pub(crate) const ANTIGRAVITY: &str = "icons/antigravity.svg";
+pub(crate) const MISTRAL: &str = "icons/mistral.svg";
 pub(crate) const FILLED_STAR: &str = "icons/star-filled.svg";
 
-const PICKER_ICONS: [(&str, &[u8]); 4] = [
+const PICKER_ICONS: [(&str, &[u8]); 5] = [
     (OPENAI, include_bytes!("../assets/model-picker/openai.svg")),
     (CLAUDE, include_bytes!("../assets/model-picker/claude.svg")),
+    (
+        MISTRAL,
+        include_bytes!("../assets/model-picker/mistral.svg"),
+    ),
     (
         ANTIGRAVITY,
         include_bytes!("../assets/model-picker/antigravity.svg"),
@@ -114,7 +119,7 @@ mod tests {
     #[test]
     fn picker_assets_rasterize_with_their_fills_and_colors() {
         let renderer = gpui_kit::SvgRenderer::new(std::sync::Arc::new(AppAssets));
-        for path in [OPENAI, CLAUDE, ANTIGRAVITY, FILLED_STAR] {
+        for path in [OPENAI, CLAUDE, ANTIGRAVITY, MISTRAL, FILLED_STAR] {
             let asset = AppAssets.load(path).unwrap().unwrap();
             let image = renderer.render_single_frame(&asset, 1.).unwrap();
             let (pixels, _) = image.as_bytes(0).unwrap().as_chunks::<4>();

@@ -3,6 +3,7 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -40,7 +41,9 @@ const PLAN_MODE_INSTRUCTIONS: &str = "## T3 Code interaction mode: Plan\n\nInves
 /// What the orchestrator holds for one ACP session.
 pub struct AcpSessionHandle {
     native_thread_id: String,
-    models: Vec<ProviderModel>,
+    /// The models the agent offers, kept current by the actor: an agent can report a new
+    /// list after setup (`config_option_update`), e.g. once its model catalog has loaded.
+    models: Arc<Mutex<Vec<ProviderModel>>>,
     commands: mpsc::Sender<Command>,
     actor: JoinHandle<()>,
 }
@@ -54,7 +57,6 @@ enum Command {
 
 struct Ready {
     session_id: String,
-    models: Vec<ProviderModel>,
 }
 
 pub(super) async fn open(
@@ -67,6 +69,7 @@ pub(super) async fn open(
     let (peer, inbound) = JsonRpcPeer::start_versioned(transport);
     let (commands, command_rx) = mpsc::channel(16);
     let (ready_tx, ready_rx) = oneshot::channel();
+    let models = Arc::new(Mutex::new(Vec::new()));
     let mut file_roots = vec![input.cwd.clone()];
     file_roots.extend(extra_file_roots.iter().cloned());
     let actor = Actor {
@@ -83,6 +86,7 @@ pub(super) async fn open(
         interaction_mode: input.runtime_policy.interaction_mode,
         modes: None,
         config_options: Vec::new(),
+        models: models.clone(),
         model: Some(input.model_selection.model.clone()).filter(|m| !m.is_empty()),
         instructions_carried: false,
         instruction_state: None,
@@ -98,7 +102,7 @@ pub(super) async fn open(
     match tokio::time::timeout(HANDSHAKE_TIMEOUT, ready_rx).await {
         Ok(Ok(Ok(ready))) => Ok(AcpSessionHandle {
             native_thread_id: ready.session_id,
-            models: ready.models,
+            models,
             commands,
             actor,
         }),
@@ -131,7 +135,7 @@ impl ProviderSession for AcpSessionHandle {
     }
 
     fn models(&self) -> Vec<ProviderModel> {
-        self.models.clone()
+        self.models.lock().expect("models").clone()
     }
 
     async fn start_turn(&self, input: TurnInput) -> Result<()> {
@@ -175,6 +179,8 @@ struct Actor {
     interaction_mode: InteractionMode,
     modes: Option<ModeState>,
     config_options: Vec<Value>,
+    /// Shared with the handle; see [AcpSessionHandle::models].
+    models: Arc<Mutex<Vec<ProviderModel>>>,
     model: Option<String>,
     /// The system prompt append travelled in `session/new._meta`, not in prompts.
     instructions_carried: bool,
@@ -220,11 +226,10 @@ impl Actor {
         ready: oneshot::Sender<Result<Ready>>,
     ) {
         match self.handshake(&input).await {
-            Ok(models) => {
+            Ok(()) => {
                 self.session_status(SessionStatus::Ready, None);
                 let _ = ready.send(Ok(Ready {
                     session_id: self.session_id.clone(),
-                    models,
                 }));
             }
             Err(error) => {
@@ -315,7 +320,7 @@ impl Actor {
 
     // ---- handshake ----------------------------------------------------------------------
 
-    async fn handshake(&mut self, input: &OpenSessionInput) -> Result<Vec<ProviderModel>> {
+    async fn handshake(&mut self, input: &OpenSessionInput) -> Result<()> {
         let flavor = self.flavor;
         let read_files = flavor.client_read_text_file;
         let mut client_info = json!({"name": "t3-code", "version": env!("CARGO_PKG_VERSION")});
@@ -432,7 +437,7 @@ impl Actor {
             .filter_map(|m| m["modelId"].as_str().map(String::from))
             .collect();
         let current_model = setup["models"]["currentModelId"].as_str().map(String::from);
-        let models = provider_models(&setup);
+        *self.models.lock().expect("models") = provider_models(&setup);
         self.apply_model_selection(
             &input.model_selection,
             &available_models,
@@ -443,7 +448,7 @@ impl Actor {
             .await?;
         self.apply_interaction_mode(input.runtime_policy.interaction_mode)
             .await?;
-        Ok(models)
+        Ok(())
     }
 
     fn mcp_servers(&self, input: &OpenSessionInput, capabilities: &Value) -> Value {
@@ -518,6 +523,19 @@ impl Actor {
         Ok(())
     }
 
+    /// Takes a new full list of config options from the agent; when it carries a `model`
+    /// option, the session's models follow it.
+    fn replace_config_options(&mut self, options: Vec<Value>) {
+        if options
+            .iter()
+            .any(|o| o["id"] == "model" && o["type"] == "select")
+        {
+            *self.models.lock().expect("models") =
+                provider_models(&json!({"configOptions": options}));
+        }
+        self.config_options = options;
+    }
+
     async fn set_config_option(&mut self, id: &str, value: Value) -> Result<()> {
         if let Some(config) = self.config_options.iter().find(|c| c["id"] == id)
             && config["currentValue"] == value
@@ -531,7 +549,7 @@ impl Actor {
             )
             .await?;
         match response["configOptions"].as_array() {
-            Some(options) => self.config_options = options.clone(),
+            Some(options) => self.replace_config_options(options.clone()),
             None => {
                 if let Some(config) = self.config_options.iter_mut().find(|c| c["id"] == id) {
                     config["currentValue"] = value;
@@ -793,7 +811,7 @@ impl Actor {
             }
             "config_option_update" => {
                 if let Some(options) = update["configOptions"].as_array() {
-                    self.config_options = options.clone();
+                    self.replace_config_options(options.clone());
                     if let Some(modes) = parse_modes(&json!({"configOptions": options})) {
                         self.modes = Some(modes);
                     }

@@ -11,12 +11,12 @@ use kiln_providers::acp::replay::AcpReplay;
 use kiln_providers::events::{
     ApprovalDecision, ProviderEvent, RequestKind, RuntimeRequestStatus, TurnItemKind, TurnStatus,
 };
-use kiln_providers::models::ModelSelection;
+use kiln_providers::models::{ModelSelection, OptionDescriptor};
 use kiln_providers::provider::{
-    EventStream, NativeThread, OpenSessionInput, ProviderAdapter, ProviderSession, RuntimeMode,
-    RuntimeRequestResponse,
+    EventStream, McpServerConfig, NativeThread, OpenSessionInput, ProviderAdapter,
+    ProviderInstance, ProviderSession, RuntimeMode, RuntimeRequestResponse,
 };
-use kiln_providers::vibe::{VibeConfig, vibe_adapter};
+use kiln_providers::vibe::{VibeConfig, VibeInstance, vibe_adapter};
 use serde_json::json;
 use support::*;
 
@@ -290,5 +290,150 @@ async fn stop_sends_session_cancel_and_the_turn_is_interrupted() {
     );
     let written = replay.script.outbound_frames();
     assert_eq!(written.last().unwrap()["method"], "session/cancel");
+    session.close().await;
+}
+
+#[tokio::test]
+async fn the_probe_lists_the_models_the_catalog_reports_once_it_lands() {
+    // Recorded in a cold VIBE_HOME: session/new answers a placeholder `model` option
+    // (mistral-large-4-0), and the account's catalog follows in config_option_updates.
+    let replay = replay_text(&fixture("probe"));
+    let instance = VibeInstance::new("vibe".into(), adapter(&replay));
+    let models = instance
+        .list_models(WORKSPACE.into())
+        .await
+        .expect("probe answers");
+    replay.script.finished().await.unwrap();
+
+    let slugs: Vec<_> = models.iter().map(|m| m.slug.as_str()).collect();
+    assert_eq!(slugs, ["zai-glm-5-3-flash-vibe-free"]);
+    assert_eq!(models[0].name, "GLM 5.3 Flash (Mistral Hosted)");
+    assert_eq!(models[0].is_default, Some(true));
+    // The `thinking` option (category thought_level) becomes the model's option.
+    let descriptor = &models[0].capabilities.as_ref().unwrap().option_descriptors[0];
+    let OptionDescriptor::Select { id, options, .. } = descriptor else {
+        panic!("{descriptor:?}")
+    };
+    assert_eq!(id, "thinking");
+    let levels: Vec<_> = options.iter().map(|o| o.id.as_str()).collect();
+    assert_eq!(levels, ["low", "high", "max"]);
+}
+
+#[tokio::test]
+async fn resume_reopens_the_session_with_session_load() {
+    let replay = replay_text(&fixture("resume"));
+    let native = replay.native_session_id();
+    let mut resumed = input(RuntimeMode::ApprovalRequired);
+    resumed.native_thread = NativeThread::Resume(native.clone());
+    let (session, mut events) = adapter(&replay)
+        .open_session(resumed)
+        .await
+        .expect("resumes");
+    assert_eq!(session.native_thread_id(), native);
+    let prompt = replay.transcript.metadata["prompts"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    session
+        .start_turn(turn("turn-2", "msg-2", &prompt))
+        .await
+        .unwrap();
+    let seen = collect_turn(&mut events).await;
+    replay.script.finished().await.unwrap();
+
+    // The reply draws on the history session/load restored.
+    let lines = describe_all(&seen);
+    assert!(
+        lines.contains(&"item assistant_message turn-2:assistant:0 completed: kilnresume".into()),
+        "{lines:#?}"
+    );
+    assert_eq!(lines.last().unwrap(), "terminal turn-2 completed");
+    let written = replay.script.outbound_frames();
+    assert_eq!(written[1]["method"], "session/load");
+    assert_eq!(written[1]["params"]["sessionId"], native.as_str());
+    session.close().await;
+}
+
+/// The `simple` recording with a second model in the `model` option and the write that
+/// selects it spliced in before the mode write. The account it was recorded on has one
+/// unlocked model, so a live switch could not be recorded.
+fn simple_with_a_model_switch(to: &str) -> String {
+    let text = fixture("simple");
+    let listed = r#"{"value":"mistral-large-4-0","name":"Mistral Large 4","description":"mistral-large-4-0","_meta":{"thinking_levels":["low","medium","high"]}}"#;
+    let second = format!(
+        r#"{listed},{{"value":"{to}","name":"Other","description":"{to}","_meta":{{"thinking_levels":["low","high"]}}}}"#
+    );
+    let session_id = "e8af781f-9032-35f2-41c9-07fce71c4b61";
+    let write = format!(
+        r#"{{"type":"expect_outbound","frame":{{"kind":"request","method":"session/set_config_option","params":{{"sessionId":"{session_id}","configId":"model","value":"{to}"}}}}}}
+{{"type":"emit_inbound","frame":{{"kind":"response","method":"session/set_config_option","result":{{}}}}}}
+"#
+    );
+    let mut out = String::new();
+    for line in text.lines() {
+        if line.contains(r#""method":"session/new""#) && line.contains("emit_inbound") {
+            out.push_str(&line.replacen(listed, &second, 1));
+        } else {
+            if line.contains(r#""configId":"mode""#) {
+                out.push_str(&write);
+            }
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+#[tokio::test]
+async fn picking_a_listed_model_writes_the_model_config_option() {
+    let replay = replay_text(&simple_with_a_model_switch("zai-glm-5-3-flash-vibe-free"));
+    let mut picked = input(RuntimeMode::ApprovalRequired);
+    picked.model_selection = ModelSelection::new("zai-glm-5-3-flash-vibe-free");
+    let (session, _events) = adapter(&replay).open_session(picked).await.unwrap();
+    let written = replay.script.outbound_frames();
+    assert_eq!(
+        written[2]["params"],
+        json!({"sessionId": session.native_thread_id(), "configId": "model",
+               "value": "zai-glm-5-3-flash-vibe-free"})
+    );
+    assert_eq!(written[3]["params"]["configId"], "mode");
+    session.close().await;
+}
+
+#[tokio::test]
+async fn an_unlisted_model_fails_the_open_with_a_clear_message() {
+    let replay = replay_text(&fixture("simple"));
+    let mut picked = input(RuntimeMode::ApprovalRequired);
+    picked.model_selection = ModelSelection::new("devstral-9");
+    let error = match adapter(&replay).open_session(picked).await {
+        Ok(_) => panic!("opened with an unlisted model"),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        error.contains("Vibe model 'devstral-9' is unavailable"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn the_threads_mcp_server_rides_in_session_new_over_http() {
+    let endpoint = "http://127.0.0.1:3790/mcp";
+    let mcp_servers = format!(
+        r#""mcpServers":[{{"type":"http","name":"t3-code","url":"{endpoint}","headers":[{{"name":"Authorization","value":"Bearer t0k"}}]}}]"#
+    );
+    let text = fixture("simple").replacen(r#""mcpServers":[]"#, &mcp_servers, 1);
+    let replay = replay_text(&text);
+    let mut with_mcp = input(RuntimeMode::ApprovalRequired);
+    with_mcp.mcp = Some(McpServerConfig {
+        endpoint: endpoint.into(),
+        authorization_header: "Bearer t0k".into(),
+    });
+    let (session, _events) = adapter(&replay).open_session(with_mcp).await.unwrap();
+    let written = replay.script.outbound_frames();
+    assert_eq!(
+        written[1]["params"]["mcpServers"],
+        json!([{"type": "http", "name": "t3-code", "url": endpoint,
+                "headers": [{"name": "Authorization", "value": "Bearer t0k"}]}])
+    );
     session.close().await;
 }

@@ -1,42 +1,43 @@
 //! Mistral Vibe (vibe-acp) as an ACP flavour: how to launch its Agent Client Protocol
 //! server, how runtime modes map onto Vibe's approval policies, and how models are chosen.
-//! This is a skeleton: every point marked SPIKE needs checking against a live vibe-acp
-//! before the driver ships (see the PR description and docs/reference/providers.md).
+//! Checked against a live vibe-acp 3.2.3; docs/reference/providers.md §4b has the detail.
 //!
 //! # Invocation
 //!
 //! Vibe ships a separate ACP entry point, vibe-acp (JSON-RPC 2.0 over stdio: the same
-//! server Zed and JetBrains drive). Kiln runs it in the thread's directory with the
-//! instance's environment; VIBE_HOME selects the config home when settings set one. The
-//! Mistral API key comes from the environment (MISTRAL_API_KEY) or the user's vibe
-//! sign-in; Kiln never handles one itself.
+//! server Zed and JetBrains drive). Kiln runs it bare in the thread's directory with the
+//! instance's environment, VIBE_HOME included when settings set a home path. Sign-in is
+//! the user's: an install signed in through `vibe` (tokens in the OS keyring) or a
+//! MISTRAL_API_KEY works as-is, so no `authenticate` is sent (the only method vibe-acp
+//! offers is a browser sign-in).
+//!
+//! # Session
+//!
+//! `loadSession: true` and `mcpCapabilities.http: true`: resume replays history through
+//! `session/load`, and the thread's T3 MCP server goes over HTTP in `session/new` exactly
+//! as the generic adapter sends it. `session/new` answers `_meta.workspace_trust` and
+//! nothing else, so T3's instructions ride in the first prompt.
 //!
 //! # Approval policies
 //!
-//! vibe enforces its own approval policies (ask, accept-edits, smart-approve,
-//! auto-approve). ['policy'][self::policy] maps Kiln's runtime modes onto them as ACP
-//! session modes when the handshake offers them; whatever still asks is answered from the
-//! generic ACP table.
+//! Vibe enforces its own approval policies (ask, accept-edits, smart-approve,
+//! auto-approve), reported as `modes` *and* a `mode` select config option that
+//! `session/set_config_option` applies live. [policy] maps Kiln's runtime modes onto them;
+//! whatever still asks is answered from the generic ACP table.
 //!
-//! # What the spike against a live vibe-acp 3.2.3 settled
+//! # Models
 //!
-//! No `authenticate` is needed (the only auth method is `browser-auth`, and an
-//! already-signed-in install works without it; a session that cannot reach the model
-//! fails the prompt loudly, e.g. `-31202 model_requires_upgrade`). The handshake reports
-//! `loadSession: true` and `mcpCapabilities.http: true`: resume replays history through
-//! `session/load`, and the thread's T3 MCP server goes over HTTP in `session/new`
-//! exactly as the generic adapter sends it (a per-session `VIBE_HOME` config also
-//! works, but is not needed). Session modes arrive as `modes` (ids below in
-//! [policy][self::policy]) *and* a `mode` select config option, which
-//! `session/set_config_option` applies live; models ride only in a `model` select
-//! config option (`session/set_model` does not exist), and the server rejects unknown
-//! ids with the account's available list. `session/new` answers `_meta.workspace_trust`
-//! and nothing else: T3's instructions ride in the first prompt.
+//! Models ride only in a `model` select config option (`session/set_model` does not
+//! exist) listing the account's unlocked models; a `thinking` option (category
+//! `thought_level`) becomes each model's option descriptor. Kiln selects only ids the
+//! option lists. On a cold VIBE_HOME the setup answer holds a placeholder model and the
+//! real catalog follows in `config_option_update`s, which the probe waits for.
 
 pub mod policy;
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -54,8 +55,8 @@ use crate::provider::{
 };
 use crate::transport::{Launcher, ProcessLauncher};
 
-/// The vibe-acp checked against the spike (VIB1); refuse older majors rather than guess
-/// at their ACP surface. The recorded fixtures carry 3.2.3.
+/// Kiln was built against vibe-acp 3.2.3 (the recorded fixtures); refuse older majors
+/// rather than guess at their ACP surface.
 pub const MIN_VERSION: [u64; 3] = [3, 0, 0];
 
 /// "No explicit choice"; the agent's own default stands.
@@ -123,7 +124,7 @@ fn resolve_model(request: &ModelRequest<'_>) -> std::result::Result<Vec<ConfigWr
 
 /// The ACP base with in-session model and runtime-mode switching (vibe-acp reports both
 /// as config options that `session/set_config_option` applies live) and MCP tools on:
-/// the spike watched it connect to an HTTP MCP server handed to `session/new`.
+/// vibe-acp connects to the HTTP MCP server handed to `session/new`.
 /// Subagents are unknown over ACP and stay off.
 pub static VIBE_CAPABILITIES: ProviderCapabilities = ProviderCapabilities {
     sessions: SessionCapabilities {
@@ -151,16 +152,15 @@ pub static VIBE: AcpFlavor = AcpFlavor {
     authenticate_method: None,
     client_title: Some("Kiln"),
     client_read_text_file: true,
-    // Settled by the spike: `loadSession: true` in the handshake and `session/load`
-    // answers (a bogus id gets a clean "Session not found" error); `session/resume`
-    // exists too, but `session/load` replays history, which is what Kiln wants.
+    // `loadSession: true` in the handshake and `session/load` answers (a bogus id gets a
+    // clean "Session not found" error); `session/resume` exists too, but `session/load`
+    // replays history, which is what Kiln wants.
     resume_method: ResumeMethod::Load,
     check_version: Some(check_version),
-    // vibe-acp advertises `mcpCapabilities.http: true` and the spike confirmed it
-    // connects to a `type: http` server from `session/new`, headers included, so the
+    // vibe-acp advertises `mcpCapabilities.http: true` and connects to a `type: http` server from `session/new`, headers included, so the
     // generic adapter's HTTP path needs no flavour override.
     mcp_http_without_capability: false,
-    // The spike saw only `_meta.workspace_trust` in session/new's answer: no system
+    // session/new answers only `_meta.workspace_trust`: no system
     // prompt channel, so T3's instructions ride in the first prompt's
     // t3-code-instructions block.
     system_prompt_via_meta: false,
@@ -168,7 +168,7 @@ pub static VIBE: AcpFlavor = AcpFlavor {
     permission_disposition: policy::permission_disposition,
     session_mode: Some(policy::session_mode_for),
     // Vibe's questions arrive as ordinary permission requests; the generic ACP elicitation
-    // handles them (the spike saw none of the Antigravity-style interaction_* requests).
+    // handles them (vibe-acp sends none of the Antigravity-style interaction_* requests).
     permission_question: None,
     resolve_model,
 };
@@ -198,8 +198,8 @@ impl Default for VibeConfig {
 }
 
 impl VibeConfig {
-    /// vibe-acp takes no arguments today (the spike ran it bare). The thread's MCP server
-    /// rides in `session/new`, so no per-session config home is needed.
+    /// vibe-acp takes no arguments. The thread's MCP server rides in `session/new`, so no
+    /// per-session config home is needed.
     pub fn args(&self) -> Vec<String> {
         Vec::new()
     }
@@ -248,16 +248,32 @@ impl ProviderDriver for VibeDriver {
             env: config.env.clone(),
             ..Default::default()
         };
-        Ok(Arc::new(VibeInstance {
-            id: config.instance_id,
-            adapter: Arc::new(vibe_adapter(adapter_config, Arc::new(ProcessLauncher))),
-        }))
+        Ok(Arc::new(VibeInstance::new(
+            config.instance_id,
+            vibe_adapter(adapter_config, Arc::new(ProcessLauncher)),
+        )))
     }
 }
+
+/// How long the model probe waits after session setup for a late model catalog. On a cold
+/// `VIBE_HOME` vibe-acp answers `session/new` with a built-in placeholder model and sends
+/// the account's catalog in `config_option_update`s about 0.3 s later; once the catalog is
+/// cached the setup answer is already right.
+const PROBE_SETTLE: Duration = Duration::from_secs(1);
 
 pub struct VibeInstance {
     id: String,
     adapter: Arc<AcpAdapter>,
+}
+
+impl VibeInstance {
+    /// An instance over `adapter` (the [VIBE] flavour; a replay script in tests).
+    pub fn new(id: String, adapter: AcpAdapter) -> Self {
+        Self {
+            id,
+            adapter: Arc::new(adapter),
+        }
+    }
 }
 
 #[async_trait]
@@ -270,8 +286,9 @@ impl ProviderInstance for VibeInstance {
         self.adapter.clone()
     }
 
-    /// Opens a throwaway session with no MCP servers and reads the models its setup lists;
-    /// no model call is made.
+    /// Opens a throwaway session with no MCP servers and reads the models its `model`
+    /// config option lists once a late catalog has had [PROBE_SETTLE] to arrive; no model
+    /// call is made.
     async fn list_models(&self, cwd: PathBuf) -> Result<Vec<ProviderModel>> {
         let input = OpenSessionInput {
             thread_id: "model-probe".into(),
@@ -290,6 +307,7 @@ impl ProviderInstance for VibeInstance {
         };
         let (session, _events): (Box<dyn ProviderSession>, EventStream) =
             self.adapter.open_session(input).await?;
+        tokio::time::sleep(PROBE_SETTLE).await;
         let models = session.models();
         session.close().await;
         Ok(models)

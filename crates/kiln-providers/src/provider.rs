@@ -17,8 +17,10 @@ pub mod driver_kind {
     pub const CLAUDE_AGENT: &str = "claudeAgent";
     pub const CODEX: &str = "codex";
     pub const ANTIGRAVITY: &str = "antigravity";
-    /// Mistral Vibe (vibe-acp). Not yet a T3 driver kind: check how T3 clients render an
-    /// unknown driver before relying on this over the wire.
+    /// Mistral Vibe (vibe-acp). Kiln-only: T3's `ProviderDriverKind` is an open slug, and
+    /// the compatibility oracle (VIB1, T3 v0.1.14 web client) shows a `"vibe"` provider
+    /// generically (slug name, "VI" monogram, "not available in this build" in its
+    /// settings) and still picks its models and runs its threads.
     pub const VIBE: &str = "vibe";
 }
 

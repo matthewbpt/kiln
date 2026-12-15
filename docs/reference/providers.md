@@ -749,9 +749,9 @@ Agent to client:
 
 Mistral Vibe is not a T3 provider: T3 has no Vibe driver, so this section documents our own
 adapter (`crates/kiln-providers/src/vibe/`), a flavour of the shared ACP adapter exactly as
-Antigravity is. `"vibe"` is not in T3's `ProviderDriverKind`; it passes Kiln's own
-`is_slug` checks, the provider setting ships off by default, and a real T3 client rendering a
-`driver: "vibe"` `ServerProvider` is still untested (compatibility oracle, PROV-side).
+Antigravity is. `"vibe"` is not one of T3's known drivers, but `ProviderDriverKind` is an open
+slug (`packages/contracts/src/providerInstance.ts:17`); the provider setting ships off by
+default. See §4b.2 for how a real T3 client handles it.
 
 ### 4b.1 Verified against `vibe-acp` 3.2.3 (2026-12-14)
 
@@ -805,7 +805,34 @@ Probed live in an isolated `VIBE_HOME`; recorded by
   allow_always_permanent, reject_once]}`; the answer is
   `{outcome: {outcome: "selected", optionId: "allow_once"}}`. The generic table maps
   accept → `allow_once`, decline → `reject_once`. `echo` alone is allowlisted even in `ask`
-  mode. No Antigravity-style `interaction_*` requests were seen.
+  mode. No Antigravity-style `interaction_*` requests were seen. The thread's own T3 MCP
+  tools ask too in `ask` mode (the generic table answers them).
+- **Late model catalog (found while finishing VIB1):** the `model` option lists only the
+  account's *unlocked* models (vibe's `build_model_config` drops `requires` entries) and the
+  `thinking` option the active model's levels. On a **cold** `VIBE_HOME` `session/new` answers
+  a built-in placeholder (`mistral-large-4-0`, which a free account cannot even use) and the
+  catalog arrives ~0.3 s later as one or two `config_option_update`s, which can also switch
+  the active model and add `smart-approve` to the modes; with the catalog cached, the setup
+  answer is already right. The `set_config_option` error's "Available: …" list includes
+  locked models. Hence: the ACP session's models follow every reported options list
+  (`config_option_update` and `set_config_option` answers, generic), and the Vibe probe
+  waits 1 s before reading them (fixture `probe.ndjson`, recorded cold). A thread opened on
+  a cold home in its first ~0.3 s still resolves against the placeholder list.
+
+### 4b.2 Compatibility oracle (2026-12-15, T3 v0.1.14)
+
+A Kiln server with Vibe enabled (isolated `KILN_HOME`, `VIBE_HOME`, port 3792) added as a
+remote environment in the web client of an isolated `t3 serve`:
+
+- Settings → Providers lists it generically: "vibe" (the slug, not our `displayName`), a "VI"
+  monogram, version and status; its detail says *This instance uses vibe, which is not
+  available in this build. Its configuration is preserved.* No console errors.
+- The model picker has a "Vibe" tab with the probed model and its thinking option; a thread
+  run from T3's web client streamed, called `t3_thread_list` over the injected MCP server,
+  asked for approval of the MCP call and of a shell command (approved, the file was made),
+  stopped with *Run interrupted*, and after a Kiln restart resumed the same Vibe session
+  (`session/load`; one session in `VIBE_HOME`) with its history.
+- Our client against a real T3 server: `kiln-client/tests/real_t3.rs --ignored` passes.
 
 ---
 
