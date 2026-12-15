@@ -17,6 +17,9 @@ pub mod driver_kind {
     pub const CLAUDE_AGENT: &str = "claudeAgent";
     pub const CODEX: &str = "codex";
     pub const ANTIGRAVITY: &str = "antigravity";
+    /// Mistral Vibe (vibe-acp). Not yet a T3 driver kind: check how T3 clients render an
+    /// unknown driver before relying on this over the wire.
+    pub const VIBE: &str = "vibe";
 }
 
 /// A session's single-consumer event stream. It ends when the session's actor stops.

@@ -1,6 +1,6 @@
-# Provider adapters: Claude Code, Codex, Antigravity
+# Provider adapters: Claude Code, Codex, Antigravity, Vibe
 
-Research notes for Kiln: how T3 Code drives its three agent providers, and how a Rust
+Research notes for Kiln: how T3 Code drives its agent providers, and how a Rust
 server should do the same while staying wire-compatible with the T3 mobile app.
 
 - Reference checkout: `/Users/matthew/Projects/reference/t3code` at `1068d8a6`. Every path below
@@ -16,6 +16,7 @@ server should do the same while staying wire-compatible with the T3 mobile app.
 2. [Claude driver](#2-claude-driver)
 3. [Codex driver](#3-codex-driver)
 4. [Antigravity driver](#4-antigravity-driver-acp)
+4b. [Vibe driver](#4b-vibe-driver-acp-kilns-flavour)
 5. [Injecting T3's MCP server](#5-how-t3-injects-its-own-mcp-server)
 6. [Model manifest and catalogs](#6-model-manifest-model-lists-and-options)
 7. [Recommended Rust design and replay tests](#7-recommended-rust-design)
@@ -741,6 +742,70 @@ Agent to client:
 - Model list: the session's `configOptions` entry with id `model` (`type: select`) and the entry
   with category `thought_level` (`AntigravityAcpSupport.ts:258-271`). 1.3 encoded thinking level in
   the model id, as in `gemini-3.8-flash-high`; 1.4+ has a separate option.
+
+---
+
+## 4b. Vibe driver (ACP): Kiln's flavour
+
+Mistral Vibe is not a T3 provider: T3 has no Vibe driver, so this section documents our own
+adapter (`crates/kiln-providers/src/vibe/`), a flavour of the shared ACP adapter exactly as
+Antigravity is. `"vibe"` is not in T3's `ProviderDriverKind`; it passes Kiln's own
+`is_slug` checks, the provider setting ships off by default, and a real T3 client rendering a
+`driver: "vibe"` `ServerProvider` is still untested (compatibility oracle, PROV-side).
+
+### 4b.1 Verified against `vibe-acp` 3.2.3 (2026-12-14)
+
+Probed live in an isolated `VIBE_HOME`; recorded by
+`crates/kiln-providers/examples/acp_record.rs` (transcripts in
+`crates/kiln-providers/tests/fixtures/vibe/`, replayed by `tests/vibe_replay.rs`).
+
+- **Spawn:** `vibe-acp` takes no arguments; run it with `cwd` = thread cwd. `VIBE_HOME`
+  overrides the config home (a per-session temp home works and keeps the recording out of the
+  user's live session list, but is not required for MCP — see below).
+- **Handshake:** `initialize` takes the negotiating request (v2 fields next to the v1 ones) and
+  answers v1-shaped: `protocolVersion: 1`, `agentInfo {name: "@mistralai/mistral-vibe", version}`,
+  `agentCapabilities {loadSession: true, promptCapabilities{image: true, embeddedContext: true},
+  mcpCapabilities{http: true, sse: false}, sessionCapabilities{list, delete, fork, resume, close},
+  auth{logout}}`. `authMethods` holds exactly one entry, `browser-auth` ("Sign in through
+  Mistral AI Studio") — there is no terminal-auth on 3.2.3.
+- **Auth:** no `authenticate` is sent. An install signed in through `vibe` (tokens in the OS
+  keyring, shared across `VIBE_HOME`s) works as-is; `MISTRAL_API_KEY` also works via
+  `VIBE_AUTH_MECHANISM=api_key`. A prompt the account cannot serve fails loudly, e.g.
+  `-31202 {message: "Mistral Large 4 requires a plan upgrade…", data: {reason:
+  "model_requires_upgrade", model}}` — the registry surfaces that rather than hanging.
+- **MCP:** the thread's T3 server goes straight into `session/new.mcpServers` as
+  `{type: "http", name: "t3-code", url, headers: [{name: "Authorization", value}]}`: the spike
+  watched vibe-acp connect at once (`initialize`, `notifications/initialized`, `tools/list`).
+  A `[[mcp_servers]]` entry in a generated `config.toml` under a per-session `VIBE_HOME` works
+  too, but is not needed. `supports_mcp_tools` is on.
+- **Session modes:** `session/new` answers `modes {currentModeId: "accept-edits",
+  availableModes: [{id: "ask"}, {id: "accept-edits"}, {id: "auto-approve"}]}` *and* a
+  `configOptions` entry `id: "mode", type: "select"`. Note both quirks: the account's
+  `smart-approve` policy is missing from the open-time list (it appears once a first
+  `session/set_config_option` answer returns), and the current mode can differ from the
+  config's `default_approval_policy`. `session/set_config_option {configId: "mode", value}`
+  applies live (the answer updates `configOptions`); `session/set_mode` also exists and
+  answers `{}`, but the config-option write is what the generic adapter prefers.
+- **Models:** there is no `models.availableModels`; the model list is the `configOptions`
+  entry `id: "model"`, `type: "select"` (`currentValue` + `options[].value`, `_meta
+  .thinking_levels` on each). `session/set_model` does **not** exist (`-32601`); switching is
+  another `session/set_config_option {configId: "model", value}`. Unknown ids are rejected with
+  `-32602 "Unknown model: <id>. Available: …"` — the account's real list, which can be larger
+  than the advertised options. Kiln resolves only against the advertised list and errors like
+  Antigravity does otherwise.
+- **Resume:** `loadSession: true` and `session/load` answers (a bogus id gets a clean
+  `-32602 "Session not found: <id>"`); `session/resume` exists too, but `session/load` replays
+  history, which is what Kiln wants (`ResumeMethod::Load`).
+- **System prompt:** `session/new` answers `_meta {workspace_trust}` and nothing else — no
+  system-prompt channel — so T3's instructions ride in the first prompt's
+  `t3-code-instructions` block, as for the plain ACP base.
+- **Permissions:** a non-allowlisted command in `ask` mode arrives as `tool_call` (kind
+  `execute`) followed by `session/request_permission {toolCall: {toolCallId}, options:
+  [allow_once, allow_always (with `_meta.required_permissions` command patterns),
+  allow_always_permanent, reject_once]}`; the answer is
+  `{outcome: {outcome: "selected", optionId: "allow_once"}}`. The generic table maps
+  accept → `allow_once`, decline → `reject_once`. `echo` alone is allowlisted even in `ask`
+  mode. No Antigravity-style `interaction_*` requests were seen.
 
 ---
 
