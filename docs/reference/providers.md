@@ -77,7 +77,7 @@ and a missing one means "unsupported".
 | `respondToRuntimeRequest({requestId, decision?, feedback?, answers?})` | req | Answer approvals and user-input questions (`:651-656`). |
 | `readThreadSnapshot`, `rollbackThread`, `forkThread` | req | History operations (`:658-699`). Rollback targets `thread_start` or a `provider_turn`. |
 | `resumeTurn`, `compactThread`, `injectHistory`, `applyModelSelection`, `applyThreadTitle`, `stopTask`, `awaitBackgroundTasks`, `stopSubagent`, `unloadThread`, `uploadFeedback`, `nativeTurnKept`, `getModelContextWindow`, `canReuseContextUsage`, `normalizeThreadLoadModelSelection`, `hasPendingBackgroundWork[ForThread]` | opt | Feature-gated extras (`:780-874`). |
-| `mcpApps {listTools, callTool, readResource}`, `mcpSignIn {start, complete, reconnect}` | opt | Interactive MCP apps and MCP OAuth (`:726-762`). Claude's control requests: `mcp_status`, `mcp_authenticate`, `mcp_oauth_callback_url`, `mcp_reconnect` (spec `MCP1`). |
+| `mcpApps {listTools, callTool, readResource}`, `mcpSignIn {start, complete, reconnect}` | opt | Interactive MCP apps and MCP OAuth (`:726-762`). Claude's control requests: `mcp_status`, `mcp_authenticate`, `mcp_oauth_callback_url`, `mcp_reconnect` (spec `MSI1`). Codex: see §Codex MCP sign-in. |
 | Fields `instanceId`, `driver`, `providerSessionId`, `providerSession`, `canResumeAfterRestart`, `backgroundTasksEndWithProcess` | | Session identity and flags. |
 
 Key inputs:
@@ -548,6 +548,33 @@ Client to server requests T3 uses:
 - `turn/start` (below), `turn/steer {threadId, expectedTurnId, input[], clientUserMessageId?}` returns `{turnId}`, `turn/interrupt {threadId, turnId}`
 - `model/list {cursor?}` (paginated), `account/read`, `account/rateLimits/read`, `skills/list`, `mcpServerStatus/list`, `feedback/upload`
 
+### Codex MCP sign-in (`MSI3`)
+
+Verified against the installed Codex 0.177 schema (`codex app-server generate-json-schema`) and
+`CodexAdapterV2.ts:1087-1103`, `:2938-2965`, `:5780-5815`, `:9913-10040`.
+
+- **Detect.** `mcpServer/startupStatus/updated` with `status: "failed"` and either
+  `failureReason: "reauthenticationRequired"` (expired sign-in) or an `error` containing `mcp login`
+  (never signed in; Codex has no better flag). Codex sends it on thread start, usually before a turn
+  exists, so hold it and raise the `system_notice` in the next turn: id `mcp-startup-failed:<turn>:<server>`,
+  title `MCP server <s> failed to start`, message = the `error` text (or `MCP server <s> failed to start.`),
+  `mcpSignIn: {server}`. Tell it once per distinct message; a `ready` status forgets it. T3 raises the
+  same notice for every failed server (without `mcpSignIn`); Kiln only raises the sign-in ones.
+- **Start.** `mcpServerStatus/list {serverName, threadId, detail: "toolsAndAuthOnly"}`: if an entry has
+  `runtimeStatus: "connected"` there is nothing to sign in (`authorizationUrl: null`). Otherwise
+  `mcpServer/oauth/login {name, threadId}` -> `{authorizationUrl, loginId?}`. With `threadId`, Codex
+  reconnects the server in that thread once the sign-in succeeds. Codex starts a listener on the
+  authorization URL's `redirect_uri` (loopback, on the machine Codex runs on); remember its `redirect_uri`
+  and `state` query parameters by server name.
+- **Complete.** Codex reports `mcpServer/oauthLogin/completed {name, success}` when a browser reached its
+  listener. If that has not happened, validate the pasted address (the redirect's origin and path, exactly
+  one `state` equal to ours, exactly one non-empty `code` or `error`, no userinfo or fragment, at most 16 KiB;
+  scheme optional), refuse non-loopback hosts, GET it on the listener without following redirects (10 s;
+  a refusal is fine, a browser may have got there first), then wait for the notification (30 s, or 2 s
+  if the GET failed). No reconnect is needed after this.
+- **Reconnect** (gateway sign-ins only in T3) is `config/mcpServer/reload` with no params.
+- Errors are `ProviderMcpSignInError {server, detail}`; Kiln's wording is in `codex/mcp_sign_in.rs`.
+
 `turn/start` is built in `buildCodexTurnStartParams` (`CodexAdapterV2.ts:921-1034`):
 
 ```jsonc
@@ -584,7 +611,8 @@ Notifications handled (`CodexAdapterV2.ts:5300-7900`):
 | `thread/tokenUsage/updated` | `provider_thread.updated.contextUsage`, turn token usage |
 | `account/rateLimits/updated` | usage-limit update |
 | `model/rerouted` | turn `model` |
-| `mcpServer/startupStatus/updated` | `startupPhase: "mcp"` and `system_notice` on failure |
+| `mcpServer/startupStatus/updated {threadId, name, status: starting\|ready\|failed\|cancelled, error?, failureReason?: "reauthenticationRequired"}` | `startupPhase: "mcp"`; a `failed` one that needs a sign-in becomes a `system_notice` with `mcpSignIn` (§Codex MCP sign-in) |
+| `mcpServer/oauthLogin/completed {name, success, error?, loginId?, threadId?}` | Ends a sign-in. The app-server is shared by every thread, so sign-ins are matched by server `name` (as T3 does), not by thread |
 | `thread/goal/*`, `thread/settings/updated`, `thread/closed`, `hook/completed`, `error` | goal, selection, failure items |
 | `turn/completed {threadId, turn}` | `turn.terminal` (`:7888`) |
 

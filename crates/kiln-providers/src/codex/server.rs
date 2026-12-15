@@ -10,6 +10,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use super::elicitation;
+use super::mcp_sign_in::SignIns;
 use super::reset::{Zone, merge_rate_limits, snapshot_of_read};
 use super::usage::usage_windows;
 use crate::error::{ProviderError, Result};
@@ -73,6 +74,8 @@ pub(crate) struct AppServer {
     pub peer: JsonRpcPeer,
     pub zone: Zone,
     routes: Arc<Mutex<Routes>>,
+    /// MCP sign-ins in flight, by server name: the app-server serves every thread.
+    pub(super) sign_ins: Arc<SignIns>,
     router: JoinHandle<()>,
 }
 
@@ -101,11 +104,18 @@ impl AppServer {
         let transport = launcher.launch(spec).await?;
         let (peer, inbound) = JsonRpcPeer::start(transport);
         let routes = Arc::new(Mutex::new(Routes::default()));
-        let router = tokio::spawn(route(peer.clone(), inbound, routes.clone()));
+        let sign_ins = Arc::new(SignIns::default());
+        let router = tokio::spawn(route(
+            peer.clone(),
+            inbound,
+            routes.clone(),
+            sign_ins.clone(),
+        ));
         let server = Arc::new(Self {
             peer,
             zone: Zone::from_env(tz.as_deref()),
             routes,
+            sign_ins,
             router,
         });
         server.initialize().await?;
@@ -248,6 +258,7 @@ async fn route(
     peer: JsonRpcPeer,
     mut inbound: mpsc::Receiver<Inbound>,
     routes: Arc<Mutex<Routes>>,
+    sign_ins: Arc<SignIns>,
 ) {
     while let Some(message) = inbound.recv().await {
         match message {
@@ -260,6 +271,16 @@ async fn route(
                         for route in routes.threads.values() {
                             let _ = route.sender.send(Routed::Usage(windows.clone()));
                         }
+                    }
+                    continue;
+                }
+                if method == "mcpServer/oauthLogin/completed" {
+                    if let Some(name) = params["name"].as_str() {
+                        sign_ins.finish(
+                            params["threadId"].as_str(),
+                            name,
+                            params["success"] == true,
+                        );
                     }
                     continue;
                 }

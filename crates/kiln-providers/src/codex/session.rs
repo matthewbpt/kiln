@@ -9,6 +9,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use super::elicitation;
+use super::mcp_sign_in;
 use super::policy::{ThreadParams, thread_params, turn_policy, turn_start_params};
 use super::reset::{is_sharing_cap_code, message_reset_at, usage_limit_reset_at};
 use super::server::{AppServer, Routed};
@@ -43,6 +44,7 @@ fn in_future(reset: Option<String>) -> Option<String> {
 }
 
 pub(crate) struct CodexSession {
+    server: Arc<AppServer>,
     native_thread_id: String,
     commands: mpsc::Sender<Command>,
     actor: JoinHandle<()>,
@@ -90,7 +92,7 @@ impl CodexSession {
         let routed = server.register(&native_thread_id);
 
         let actor = Actor {
-            server,
+            server: server.clone(),
             native_thread_id: native_thread_id.clone(),
             cwd,
             model_selection: input.model_selection.clone(),
@@ -102,11 +104,13 @@ impl CodexSession {
             turn: None,
             unreset_limit: None,
             allowance: Vec::new(),
+            mcp_notices: McpNotices::default(),
         };
         actor.session_status(SessionStatus::Ready, None);
         let (commands, command_rx) = mpsc::channel(16);
         let actor = tokio::spawn(actor.run(command_rx, routed));
         Ok(Self {
+            server,
             native_thread_id,
             commands,
             actor,
@@ -153,6 +157,18 @@ impl ProviderSession for CodexSession {
 
     async fn apply_runtime_policy(&self, policy: RuntimePolicy) -> Result<()> {
         self.call(|tx| Command::ApplyPolicy(policy, tx)).await
+    }
+
+    async fn mcp_sign_in_start(&self, server: &str) -> Result<Option<String>> {
+        mcp_sign_in::start(&self.server, &self.native_thread_id, server).await
+    }
+
+    async fn mcp_sign_in_complete(&self, server: &str, callback_url: &str) -> Result<()> {
+        mcp_sign_in::complete(&self.server, &self.native_thread_id, server, callback_url).await
+    }
+
+    async fn mcp_sign_in_reconnect(&self, server: &str) -> Result<()> {
+        mcp_sign_in::reconnect(&self.server, server).await
     }
 
     async fn close(self: Box<Self>) {
@@ -238,6 +254,56 @@ struct Actor {
     turn: Option<ActiveTurn>,
     /// Request kinds the user approved "for the session".
     allowance: Vec<RequestKind>,
+    mcp_notices: McpNotices,
+}
+
+/// MCP servers that failed to start for want of a sign-in, and which the thread was told about.
+#[derive(Default)]
+struct McpNotices {
+    /// Failures waiting for a turn to show them in, by server name.
+    pending: std::collections::BTreeMap<String, String>,
+    /// What each server's last notice said, so the same failure is not told twice.
+    shown: std::collections::HashMap<String, String>,
+}
+
+impl McpNotices {
+    /// `mcpServer/startupStatus/updated`. Codex reports a server's startup on thread start,
+    /// usually before any turn exists.
+    fn observe(&mut self, params: &Value) {
+        let Some(name) = params["name"].as_str() else {
+            return;
+        };
+        let status = params["status"].as_str().unwrap_or_default();
+        if status == "failed" && mcp_sign_in::startup_needs_sign_in(params) {
+            let message = params["error"]
+                .as_str()
+                .map(str::trim)
+                .filter(|error| !error.is_empty())
+                .map_or_else(
+                    || format!("MCP server {name} failed to start."),
+                    str::to_owned,
+                );
+            self.pending.insert(name.to_owned(), message);
+            return;
+        }
+        self.pending.remove(name);
+        if status == "ready" {
+            self.shown.remove(name);
+        }
+    }
+
+    /// The notices not yet shown, as `(server, message)`.
+    fn take_unshown(&mut self) -> Vec<(String, String)> {
+        let pending = std::mem::take(&mut self.pending);
+        let mut unshown = Vec::new();
+        for (name, message) in pending {
+            if self.shown.get(&name) != Some(&message) {
+                self.shown.insert(name.clone(), message.clone());
+                unshown.push((name, message));
+            }
+        }
+        unshown
+    }
 }
 
 impl Actor {
@@ -397,8 +463,19 @@ impl Actor {
             &input.message,
             &mut out,
         ));
+        self.announce_mcp_sign_ins(&mut out);
         self.emit(out);
         Ok(())
+    }
+
+    /// Shows the turn the sign-ins its MCP servers wait for.
+    fn announce_mcp_sign_ins(&mut self, out: &mut Vec<ProviderEvent>) {
+        let Some(turn) = self.turn.as_mut() else {
+            return;
+        };
+        for (server, message) in self.mcp_notices.take_unshown() {
+            turn.announce_mcp_sign_in(&server, &message, out);
+        }
     }
 
     fn active_turn(&mut self, turn_id: &str) -> Result<&mut ActiveTurn> {
@@ -490,6 +567,12 @@ impl Actor {
         match message {
             Routed::Notification { method, params } => {
                 let mut out = Vec::new();
+                if method == "mcpServer/startupStatus/updated" {
+                    self.mcp_notices.observe(&params);
+                    self.announce_mcp_sign_ins(&mut out);
+                    self.emit(out);
+                    return;
+                }
                 let terminal = self
                     .turn
                     .as_mut()
@@ -676,6 +759,31 @@ async fn codex_input(message: &TurnMessage) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failure_is_told_once_and_again_after_the_server_recovers() {
+        let sign_in = |error: &str| json!({"name": "linear", "status": "failed", "error": error});
+        let mut notices = McpNotices::default();
+        notices.observe(&sign_in("run `codex mcp login linear`"));
+        assert_eq!(notices.take_unshown().len(), 1);
+        // The same failure again (a retry) is not told twice.
+        notices.observe(&sign_in("run `codex mcp login linear`"));
+        assert!(notices.take_unshown().is_empty());
+        // Ready clears it, so a lapse is told again.
+        notices.observe(&json!({"name": "linear", "status": "ready"}));
+        notices.observe(&sign_in("run `codex mcp login linear`"));
+        assert_eq!(notices.take_unshown().len(), 1);
+    }
+
+    #[test]
+    fn a_server_that_recovers_before_a_turn_gets_no_notice() {
+        let mut notices = McpNotices::default();
+        notices.observe(
+            &json!({"name": "a", "status": "failed", "failureReason": "reauthenticationRequired"}),
+        );
+        notices.observe(&json!({"name": "a", "status": "starting"}));
+        assert!(notices.take_unshown().is_empty());
+    }
     use crate::codex::{CodexAdapter, replay::CodexReplay};
 
     #[tokio::test]
@@ -706,6 +814,7 @@ mod tests {
             turn: None,
             unreset_limit: None,
             allowance: Vec::new(),
+            mcp_notices: McpNotices::default(),
         };
         actor
             .on_request(

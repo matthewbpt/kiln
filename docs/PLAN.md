@@ -21,7 +21,7 @@ Status: `todo` / `wip`. When a ticket is merged to main, move its row to [`DONE.
 | DFT1 | kiln-app | Moving a new-thread draft to another machine drops its attachments (`set_draft_machine`, `model/draft.rs`: text, branch name and mode move, attachments do not). Also: if re-reading worktrees fails for a restored draft, sending stays blocked and the error does not say that reopening the picker retries (`model/draft/worktrees.rs`) | todo |
 | USE3 | kiln-client | Unverified: Settings → Usage may stay on "Scanning…" if a read never answers, as the requests have no timeout (`kiln-client/src/usage/mod.rs`) | todo |
 | IMG1 | kiln-app | View sent image attachments by clicking them. Spec: [`IMG1`](specs/IMG1-image-viewer.md) | todo |
-| MSI3 | kiln-providers | MCP sign-in for Codex. After MSI1. Spec: [`MSI1`](specs/MSI1-mcp-sign-in.md) | todo |
+| FLK3 | kiln-app | Intermittent hang: `cargo test --workspace --no-fail-fast` sat ~17 min in `tests/client_backend.rs` `a_remote_terminal_streams_a_servers_shell_into_the_vt_and_takes_input` (seen once on 2026-12-15, MSI3 branch; the same run also failed `kiln-server` `http_orchestration::snapshots_over_http_match_the_ts_schemas_and_the_socket` once with a timestamp mismatch, 3/3 green on rerun). Not reproduced: the test alone passes in ~1 s, and the whole `client_backend` binary passed 3/3 on the branch and 3/3 on a clean `main`, so the machine was probably under load from other sessions' builds. Repro to try: run the full workspace tests while another heavy build runs; the test awaits terminal output with no deadline (check `kiln-app/tests/client_backend.rs`), so give it one | todo |
 
 ## Backlog
 

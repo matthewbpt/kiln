@@ -45,18 +45,7 @@ pub(super) fn parse_statuses(list: &Value) -> Vec<McpStatus> {
 
 /// A URL copied from an address bar, which can hide its `http://` (`pastedUrl`).
 pub(super) fn pasted_url(value: &str) -> Option<String> {
-    let pasted = value.trim();
-    let has_scheme = pasted.split_once("://").is_some_and(|(scheme, _)| {
-        let mut chars = scheme.chars();
-        chars.next().is_some_and(|c| c.is_ascii_alphabetic())
-            && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
-    });
-    let full = if has_scheme {
-        pasted.to_owned()
-    } else {
-        format!("http://{pasted}")
-    };
-    url::Url::parse(&full).ok().map(|url| url.to_string())
+    crate::oauth::pasted_url(value, "http").map(String::from)
 }
 
 #[cfg(test)]

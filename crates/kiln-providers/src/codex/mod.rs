@@ -2,6 +2,7 @@
 //! newline-delimited JSON-RPC. See providers.md §3.
 
 mod elicitation;
+mod mcp_sign_in;
 pub mod models;
 pub mod policy;
 pub mod replay;
