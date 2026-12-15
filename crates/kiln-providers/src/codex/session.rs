@@ -164,7 +164,7 @@ impl ProviderSession for CodexSession {
     }
 
     async fn mcp_sign_in_complete(&self, server: &str, callback_url: &str) -> Result<()> {
-        mcp_sign_in::complete(&self.server, server, callback_url).await
+        mcp_sign_in::complete(&self.server, &self.native_thread_id, server, callback_url).await
     }
 
     async fn mcp_sign_in_reconnect(&self, server: &str) -> Result<()> {

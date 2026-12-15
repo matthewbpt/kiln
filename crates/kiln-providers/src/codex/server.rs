@@ -276,7 +276,11 @@ async fn route(
                 }
                 if method == "mcpServer/oauthLogin/completed" {
                     if let Some(name) = params["name"].as_str() {
-                        sign_ins.finish(name, params["success"] == true);
+                        sign_ins.finish(
+                            params["threadId"].as_str(),
+                            name,
+                            params["success"] == true,
+                        );
                     }
                     continue;
                 }

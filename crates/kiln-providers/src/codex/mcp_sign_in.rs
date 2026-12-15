@@ -34,14 +34,15 @@ pub(super) struct SignIn {
     outcome: watch::Sender<Option<bool>>,
 }
 
-/// The sign-ins in flight, by server name.
+/// The sign-ins in flight, by native thread and server name: each thread signs in on its own,
+/// and a second thread's start must not spoil the first one's `state`.
 #[derive(Default)]
 pub(super) struct SignIns {
-    by_server: Mutex<HashMap<String, Arc<SignIn>>>,
+    by_server: Mutex<HashMap<(String, String), Arc<SignIn>>>,
 }
 
 impl SignIns {
-    fn begin(&self, server: &str, redirect_uri: Url, state: String) {
+    fn begin(&self, thread: &str, server: &str, redirect_uri: Url, state: String) {
         let sign_in = Arc::new(SignIn {
             redirect_uri,
             state,
@@ -50,32 +51,37 @@ impl SignIns {
         self.by_server
             .lock()
             .expect("sign-ins")
-            .insert(server.to_owned(), sign_in);
+            .insert((thread.to_owned(), server.to_owned()), sign_in);
     }
 
-    fn get(&self, server: &str) -> Option<Arc<SignIn>> {
+    fn get(&self, thread: &str, server: &str) -> Option<Arc<SignIn>> {
         self.by_server
             .lock()
             .expect("sign-ins")
-            .get(server)
+            .get(&(thread.to_owned(), server.to_owned()))
             .cloned()
     }
 
     /// A newer start may have replaced this sign-in while it finished.
-    fn forget(&self, server: &str, sign_in: &Arc<SignIn>) {
+    fn forget(&self, thread: &str, server: &str, sign_in: &Arc<SignIn>) {
         let mut by_server = self.by_server.lock().expect("sign-ins");
+        let key = (thread.to_owned(), server.to_owned());
         if by_server
-            .get(server)
+            .get(&key)
             .is_some_and(|current| Arc::ptr_eq(current, sign_in))
         {
-            by_server.remove(server);
+            by_server.remove(&key);
         }
     }
 
-    /// `mcpServer/oauthLogin/completed`.
-    pub fn finish(&self, server: &str, success: bool) {
-        if let Some(sign_in) = self.get(server) {
-            sign_in.outcome.send_replace(Some(success));
+    /// `mcpServer/oauthLogin/completed`. Older Codex omits the thread, then every thread's
+    /// sign-in to the server hears of it.
+    pub fn finish(&self, thread: Option<&str>, server: &str, success: bool) {
+        let by_server = self.by_server.lock().expect("sign-ins");
+        for ((sign_in_thread, name), sign_in) in by_server.iter() {
+            if name == server && thread.is_none_or(|thread| thread == sign_in_thread) {
+                sign_in.outcome.send_replace(Some(success));
+            }
         }
     }
 }
@@ -144,17 +150,23 @@ pub(super) async fn start(
     if let (Some(redirect), Some(state)) = (query("redirect_uri"), query("state"))
         && let Ok(redirect) = Url::parse(&redirect)
     {
-        app.sign_ins.begin(server, redirect, state);
+        app.sign_ins
+            .begin(native_thread_id, server, redirect, state);
     }
     Ok(Some(authorization_url.to_owned()))
 }
 
 /// `mcpSignIn.complete`: hands the pasted address to Codex's listener (unless a browser on this
 /// machine already did) and waits for Codex to report the outcome.
-pub(super) async fn complete(app: &AppServer, server: &str, callback_url: &str) -> Result<()> {
+pub(super) async fn complete(
+    app: &AppServer,
+    native_thread_id: &str,
+    server: &str,
+    callback_url: &str,
+) -> Result<()> {
     let sign_in = app
         .sign_ins
-        .get(server)
+        .get(native_thread_id, server)
         .ok_or_else(|| failure(format!("Start the sign-in to {server} again.")))?;
     let mut outcome = sign_in.outcome.subscribe();
     let mut delivered = true;
@@ -193,7 +205,7 @@ pub(super) async fn complete(app: &AppServer, server: &str, callback_url: &str) 
             )));
         }
     };
-    app.sign_ins.forget(server, &sign_in);
+    app.sign_ins.forget(native_thread_id, server, &sign_in);
     if succeeded {
         Ok(())
     } else {
@@ -286,7 +298,8 @@ async fn deliver(callback: &Url) -> bool {
         stream.write_all(request.as_bytes()).await.ok()?;
         let mut head = [0u8; 12];
         stream.read_exact(&mut head).await.ok()?;
-        Some(())
+        // `HTTP/1.1 200`: a listener that turned the address down has not taken it.
+        matches!(head[9], b'2' | b'3').then_some(())
     };
     tokio::time::timeout(DELIVERY_DEADLINE, send)
         .await
