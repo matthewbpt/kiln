@@ -551,9 +551,11 @@ impl Actor {
         match response["configOptions"].as_array() {
             Some(options) => self.replace_config_options(options.clone()),
             None => {
-                if let Some(config) = self.config_options.iter_mut().find(|c| c["id"] == id) {
+                let mut options = std::mem::take(&mut self.config_options);
+                if let Some(config) = options.iter_mut().find(|c| c["id"] == id) {
                     config["currentValue"] = value;
                 }
+                self.replace_config_options(options);
             }
         }
         Ok(())

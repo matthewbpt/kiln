@@ -640,7 +640,7 @@ mod tests {
         let empty = Catalog::from_wire(&[]);
         assert!(empty.is_empty());
         let fb = Catalog::fallback();
-        assert_eq!(fb.picker(None).len(), 3);
+        assert_eq!(fb.picker(None).len(), 4);
         assert_eq!(
             fb.default_selection().unwrap().provider,
             ProviderKind::Codex

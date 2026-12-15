@@ -1,6 +1,6 @@
 # VIB1: Mistral Vibe as a provider
 
-Status: ready for an agent. Written 2026-12-15 against T3 Code `1068d8a6`. Crates: `kiln-providers`,
+Status: implemented 2026-12-15 (see *As built* at the end). Written 2026-12-15 against T3 Code `1068d8a6`. Crates: `kiln-providers`,
 `kiln-server`, `kiln-app`. Kiln-only: T3 has no Vibe driver, but nothing new is invented on the wire
 (`ProviderDriverKind` is an open slug in T3's contracts, `packages/contracts/src/providerInstance.ts:17`).
 
@@ -178,3 +178,54 @@ Test external behaviour at existing seams; no new seams expected.
 - `echo` is allowlisted in Vibe's `ask` mode; use another command to trigger a permission request.
 - Never point recordings or the smoke test at the user's real `~/.vibe` session list: use an
   isolated `VIBE_HOME` (sign-in tokens live in the OS keyring and are shared).
+
+## As built (2026-12-15)
+
+Branch `kiln/vib1-mistral-vibe`: PR #4 merged as is, then finished.
+
+- **Late model catalog (new finding).** vibe-acp's `model` option lists only the account's
+  unlocked models. On a cold `VIBE_HOME`, `session/new` answers with a placeholder
+  (`mistral-large-4-0`), and the real list arrives about 0.3 s later in `config_option_update`s.
+  Those updates can also switch the active model and add `smart-approve`. To handle this:
+  - The ACP base now keeps the session's models current from every reported options list
+    (generic, `acp/session.rs` `replace_config_options`).
+  - `VibeInstance::list_models` waits 1 s (`PROBE_SETTLE`) before reading the models, on
+    every probe.
+
+  Known limits:
+  - A thread opened in a cold home's first ~0.3 s still resolves its model against the
+    placeholder.
+  - Every model shows the active model's thinking levels; per-model
+    `_meta.thinking_levels` is ignored.
+- **Thinking levels** needed no new code. The base already turns the `thought_level` option
+  (`thinking`) into a model option descriptor; the probe test checks it.
+- **Tests:**
+  - Recorded live with `acp_record`, which gained the vibe `probe` and `resume` scenarios:
+    `probe.ndjson` (cold home) and `resume.ndjson` (`session/load` after an unrecorded
+    seed session).
+  - Derived from `simple`, because the account has a single unlocked model, so a live
+    switch can't be recorded: the model-switch test (model write before the mode write) and
+    the MCP-over-HTTP test.
+  - A mid-thread switch reopens the session with the new selection (the server's path), so it
+    goes through the same open-time code these tests cover; no live-session switch test was
+    added.
+  - Also added: an unlisted-model error test, a server settings test (default off,
+    `homePath` → `VIBE_HOME`), and app tests (`from_instance`, `DRIVERS` / `runtime_fields`).
+- **App.** The Add provider form offers *Binary path* and *VIBE_HOME path*. The icon is Simple
+  Icons' `mistralai.svg` (CC0, noted in `assets/model-picker/LICENSES.md`). It is
+  monochrome, so it is tinted Mistral orange (`#fa520f`) the way Claude's mark is, instead of
+  using the theme foreground like Codex's. The picker and Add-provider entries take their
+  accessible names ("Vibe") from the existing shared code.
+- **Oracle and live smoke** (one run, providers.md §4b.2): an isolated Kiln (port 3792) with
+  Vibe enabled, added to an isolated `t3 serve` v0.1.14 web client.
+  - T3 lists the provider as `vibe` (slug, "VI" monogram, "not available in this build") and
+    nothing errors.
+  - From T3's client a Vibe thread:
+    - streamed its reply;
+    - called `t3_thread_list` over the injected MCP server;
+    - had both that call and a shell command approved;
+    - stopped (*Run interrupted*);
+    - resumed the same Vibe session after a Kiln restart.
+  - `kiln-client` `real_t3 --ignored` passes against a real T3 server.
+- **Not verified:** the `agent-desktop` accessibility check. macOS denied the Accessibility
+  permission.

@@ -37,17 +37,6 @@ pub fn session_mode_for(runtime_mode: RuntimeMode, modes: &ModeState) -> Option<
         .then(|| wanted.to_owned())
 }
 
-/// The inverse of [approval_policy]: the runtime mode a reported session mode stands for.
-pub fn runtime_mode_for_session_mode(mode_id: &str) -> Option<RuntimeMode> {
-    match mode_id {
-        "ask" => Some(RuntimeMode::ApprovalRequired),
-        "accept-edits" => Some(RuntimeMode::AutoAcceptEdits),
-        "smart-approve" => Some(RuntimeMode::Auto),
-        "auto-approve" => Some(RuntimeMode::FullAccess),
-        _ => None,
-    }
-}
-
 /// Who answers a session/request_permission: the generic ACP table. Vibe has already
 /// screened what it sends with its own approval policy (vibe-acp sends only ordinary
 /// permission requests), so no flavour overrides are added. In particular the T3 MCP
@@ -85,13 +74,7 @@ mod tests {
                 Some(policy.to_owned()),
                 "{mode:?}"
             );
-            assert_eq!(
-                runtime_mode_for_session_mode(policy),
-                Some(mode),
-                "{mode:?}"
-            );
         }
-        assert_eq!(runtime_mode_for_session_mode("plan"), None);
     }
 
     #[test]
