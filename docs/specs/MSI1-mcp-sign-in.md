@@ -1,7 +1,7 @@
-# MCP1: Sign in to MCP servers from a thread
+# MSI1: Sign in to MCP servers from a thread
 
 Crates: `kiln-protocol`, `kiln-providers`, `kiln-server`, `kiln-client`, `kiln-app`.
-Slices: MCP1 (Claude, server side), MCP2 (the sign-in card), MCP3 (Codex).
+Slices: MSI1 (Claude, server side), MSI2 (the sign-in card), MSI3 (Codex).
 Wire-compatible with T3: the T3 mobile app and real T3 servers must work with these RPCs and items.
 
 ## Problem
@@ -37,7 +37,7 @@ Notice dedupe and "dismissed" setting: `apps/server/src/mcp/McpSignInNotices.ts`
 
 Out of scope: T3's Labs MCP gateway (T3 holding tokens itself) and Settings -> Tools.
 
-## MCP1: server side, Claude
+## MSI1: server side, Claude
 
 1. Parse MCP server statuses from `system/init` and `mcp_server_status`; raise one `system_notice`
    with `mcpSignIn` per run and server for `needs-auth`, honouring `dismissedMcpSignIns`.
@@ -48,7 +48,7 @@ Out of scope: T3's Labs MCP gateway (T3 holding tokens itself) and Settings -> T
 4. Tests: replay fixtures of the control requests (copy shapes from the TS tests where they exist),
    and a real-T3-oracle frame comparison for the RPC payloads.
 
-### What MCP1 built (for MCP2 and MCP3)
+### What MSI1 built (for MSI2 and MSI3)
 
 Verified against a real T3 server (`cargo test -p kiln-server --test mcp_sign_in_oracle -- --ignored --nocapture`)
 and the installed `claude` 2.1.347 (which has `mcp_status`, `mcp_authenticate`,
@@ -80,7 +80,7 @@ and its reply is `{mcpServers: [{name, status, scope?}]}`).
 - **Settings.** `dismissedMcpSignIns: string[]` is now in the default server settings. A server in it
   gets no notice; a sign-in that succeeds removes the server from it. There is no RPC to dismiss: the
   client patches it with `server.updateSettings`.
-- **Provider trait (MCP3).** Implement `ProviderSession::mcp_sign_in_start/complete/reconnect` and
+- **Provider trait (MSI3).** Implement `ProviderSession::mcp_sign_in_start/complete/reconnect` and
   return `ProviderError::McpSignIn(detail)` for failures whose text is safe to show
   (`SessionClosed` becomes the "session has ended" detail, `Unsupported` the "can't sign in" one),
   and emit `TurnItemKind::SystemNotice { message, mcp_sign_in }` events for the notice.
@@ -89,16 +89,16 @@ Deferred: T3 also raises the notice for a `failed` server its gateway must sign 
 gateway is out of scope. No periodic status refresh while idle: statuses are read from `system/init`,
 and `mcp_status` once more while a server is `pending`.
 
-## MCP2: the sign-in card
+## MSI2: the sign-in card
 
-Depends on MCP1. In `kiln-client` and `kiln-app`: render the `system_notice` `mcpSignIn` item as a
+Depends on MSI1. In `kiln-client` and `kiln-app`: render the `system_notice` `mcpSignIn` item as a
 "Sign in to <server>" card. Button opens `authorizationUrl` in the browser and shows a dialog with a
 "paste the address from your browser" field that calls `complete`. The card settles into a quiet
 "Signed in to <server>" row. Follow the UI accessibility rules in `CLAUDE.md` (names, Click action,
 verify with `agent-desktop`).
 
-## MCP3: Codex
+## MSI3: Codex
 
-Depends on MCP1. Same flow for Codex (app-server): `mcpServerStatus/list`, the login/OAuth request and
+Depends on MSI1. Same flow for Codex (app-server): `mcpServerStatus/list`, the login/OAuth request and
 `mcpServer/oauthLogin/completed`-style notifications. Research the exact methods in the TS
 `CodexAdapterV2.ts` and `docs/reference/providers.md` first; correct the docs where wrong.

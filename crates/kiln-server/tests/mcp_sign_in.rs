@@ -1,4 +1,4 @@
-//! MCP sign-in over RPC (MCP1): a live Claude session (scripted CLI) reports a server that needs
+//! MCP sign-in over RPC (MSI1): a live Claude session (scripted CLI) reports a server that needs
 //! a sign-in, the thread shows the notice, and `provider.mcpSignIn.start` / `.complete` drive the
 //! CLI's `mcp_authenticate` / `mcp_oauth_callback_url` / `mcp_reconnect` control requests.
 
