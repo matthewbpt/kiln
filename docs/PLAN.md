@@ -21,7 +21,6 @@ Status: `todo` / `wip`. When a ticket is merged to main, move its row to [`DONE.
 | DFT1 | kiln-app | Moving a new-thread draft to another machine drops its attachments (`set_draft_machine`, `model/draft.rs`: text, branch name and mode move, attachments do not). Also: if re-reading worktrees fails for a restored draft, sending stays blocked and the error does not say that reopening the picker retries (`model/draft/worktrees.rs`) | todo |
 | USE3 | kiln-client | Unverified: Settings → Usage may stay on "Scanning…" if a read never answers, as the requests have no timeout (`kiln-client/src/usage/mod.rs`) | todo |
 | IMG1 | kiln-app | View sent image attachments by clicking them. Spec: [`IMG1`](specs/IMG1-image-viewer.md) | todo |
-| VIB1 | kiln-providers, kiln-server, kiln-app | Mistral Vibe as an opt-in provider (ACP flavour, from the spike in [#4](https://github.com/matthewbpt/kiln/pull/4)). Spec: [`VIB1`](specs/VIB1-mistral-vibe-provider.md) | todo |
 
 ## Backlog
 

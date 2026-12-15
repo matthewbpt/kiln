@@ -9,7 +9,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::Workspace;
-use crate::assets::{ANTIGRAVITY, CLAUDE, FILLED_STAR, OPENAI};
+use crate::assets::{ANTIGRAVITY, CLAUDE, FILLED_STAR, MISTRAL, OPENAI};
 use crate::model::catalog::with_option;
 use crate::model::catalog::{Catalog, OptionDescriptor, ProviderInstance};
 use crate::model::model_picker::{Row, visible};
@@ -845,6 +845,7 @@ fn provider_icon(
         "codex" => Some(ProviderKind::Codex),
         "claudeAgent" => Some(ProviderKind::ClaudeAgent),
         "antigravity" => Some(ProviderKind::Antigravity),
+        "vibe" => Some(ProviderKind::Vibe),
         _ => None,
     });
     provider_mark(kind, side, foreground)
@@ -873,6 +874,13 @@ pub(super) fn provider_mark(
         Some(ProviderKind::Antigravity) => {
             img(ANTIGRAVITY).size(side).flex_none().into_any_element()
         }
+        // Monochrome: tinted with Mistral's orange, as Claude's mark is with its own.
+        Some(ProviderKind::Vibe) => svg()
+            .path(MISTRAL)
+            .size(side)
+            .flex_none()
+            .text_color(rgb(0xfa520f))
+            .into_any_element(),
         None => Icon::new(Glyph::Bot)
             .size(side)
             .flex_none()

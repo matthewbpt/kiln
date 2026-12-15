@@ -168,16 +168,23 @@ pub enum ProviderKind {
     Codex,
     ClaudeAgent,
     Antigravity,
+    Vibe,
 }
 
 impl ProviderKind {
-    pub const ALL: [ProviderKind; 3] = [Self::Codex, Self::ClaudeAgent, Self::Antigravity];
+    pub const ALL: [ProviderKind; 4] = [
+        Self::Codex,
+        Self::ClaudeAgent,
+        Self::Antigravity,
+        Self::Vibe,
+    ];
 
     pub fn default_instance_id(self) -> &'static str {
         match self {
             Self::Codex => "codex",
             Self::ClaudeAgent => "claudeAgent",
             Self::Antigravity => "antigravity",
+            Self::Vibe => "vibe",
         }
     }
 
@@ -189,6 +196,8 @@ impl ProviderKind {
             Self::ClaudeAgent
         } else if id.contains("antigravity") || id.contains("gemini") {
             Self::Antigravity
+        } else if id.contains("vibe") || id.contains("mistral") {
+            Self::Vibe
         } else {
             Self::Codex
         }
@@ -199,6 +208,7 @@ impl ProviderKind {
             Self::Codex => "Codex",
             Self::ClaudeAgent => "Claude",
             Self::Antigravity => "Antigravity",
+            Self::Vibe => "Vibe",
         }
     }
 
@@ -209,6 +219,7 @@ impl ProviderKind {
             Self::Codex => &["gpt-5.5-codex", "gpt-5.5"],
             Self::ClaudeAgent => &["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],
             Self::Antigravity => &["gemini-3-pro"],
+            Self::Vibe => &["mistral-large-4-0"],
         }
     }
 }
@@ -856,5 +867,24 @@ impl LimitRecoverySetting {
             Self::AutoResume => "Resume after usage limits",
             Self::Snooze => "Snooze until limits reset",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ProviderKind;
+
+    #[test]
+    fn vibe_instances_are_vibe_not_codex() {
+        for id in ["vibe", "vibe_work", "mistral"] {
+            assert_eq!(ProviderKind::from_instance(id), ProviderKind::Vibe, "{id}");
+        }
+        assert_eq!(
+            ProviderKind::from_instance("codex_work"),
+            ProviderKind::Codex
+        );
+        assert!(ProviderKind::ALL.contains(&ProviderKind::Vibe));
+        assert_eq!(ProviderKind::Vibe.default_instance_id(), "vibe");
+        assert_eq!(ProviderKind::Vibe.label(), "Vibe");
     }
 }

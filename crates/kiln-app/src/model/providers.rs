@@ -17,10 +17,11 @@ pub struct ProviderSettings {
 }
 
 /// The drivers this build can add instances of, with T3's labels.
-pub const DRIVERS: [(&str, &str); 3] = [
+pub const DRIVERS: [(&str, &str); 4] = [
     ("claudeAgent", "Claude"),
     ("codex", "Codex"),
     ("antigravity", "Antigravity"),
+    ("vibe", "Vibe"),
 ];
 
 pub fn driver_label(driver: &str) -> Option<&'static str> {
@@ -111,10 +112,25 @@ pub fn runtime_fields(driver: &str) -> &'static [RuntimeField] {
         description: "Custom ACP executable. Leave empty to select automatically.",
         placeholder: "Automatic",
     }];
+    const VIBE: &[RuntimeField] = &[
+        RuntimeField {
+            key: "binaryPath",
+            title: "Binary path",
+            description: "Custom vibe-acp executable. Leave empty to select automatically.",
+            placeholder: "Automatic",
+        },
+        RuntimeField {
+            key: "homePath",
+            title: "VIBE_HOME path",
+            description: "Custom Vibe home and config directory.",
+            placeholder: "~/.vibe",
+        },
+    ];
     match driver {
         "claudeAgent" => CLAUDE,
         "codex" => CODEX,
         "antigravity" => ANTIGRAVITY,
+        "vibe" => VIBE,
         _ => &[],
     }
 }
@@ -807,6 +823,14 @@ mod tests {
         );
         let removed = s.remove_custom_model("claudeAgent_work", "m1");
         assert!(removed["instance"]["config"].get("customModels").is_none());
+    }
+
+    #[test]
+    fn vibe_can_be_added_with_its_binary_and_home() {
+        assert_eq!(driver_label("vibe"), Some("Vibe"));
+        assert!(DRIVERS.iter().any(|(driver, _)| *driver == "vibe"));
+        let keys: Vec<_> = runtime_fields("vibe").iter().map(|f| f.key).collect();
+        assert_eq!(keys, ["binaryPath", "homePath"]);
     }
 
     #[test]

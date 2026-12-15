@@ -810,7 +810,7 @@ fn the_composer_offers_the_selected_threads_environment_catalog() {
     let mut s = state();
     s.select(&ThreadId::new("a1"));
     // No catalog reported yet: the built-in list.
-    assert_eq!(s.composer_catalog().picker(None).len(), 3);
+    assert_eq!(s.composer_catalog().picker(None).len(), 4);
     s.apply(Update::ProvidersUpdated {
         environment_id: EnvironmentId::new("local"),
         catalog: server_catalog(),
@@ -820,7 +820,7 @@ fn the_composer_offers_the_selected_threads_environment_catalog() {
     assert_eq!(groups[0].label, "Claude");
     // A thread in another environment still sees its own (fallback) list.
     s.select(&ThreadId::new("r1"));
-    assert_eq!(s.composer_catalog().picker(None).len(), 3);
+    assert_eq!(s.composer_catalog().picker(None).len(), 4);
 }
 
 #[test]

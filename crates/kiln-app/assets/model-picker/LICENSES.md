@@ -24,6 +24,10 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
+The Mistral mark (used for Vibe) is Simple Icons' `mistralai.svg` from
+simple-icons 16.41.0, released under CC0 1.0 Universal. Mistral AI is a trademark
+of its owner.
+
 The filled star adapts Lucide's `star.svg` from gpui-kit-assets.
 
 ISC License
