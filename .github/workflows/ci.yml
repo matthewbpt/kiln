@@ -142,7 +142,8 @@ jobs:
           app="$RUNNER_TEMP/unpacked/Kiln.app"
           plutil -lint "$app/Contents/Info.plist"
           codesign --verify --deep --strict --verbose=2 "$app"
-          codesign -dv "$app" 2>&1 | tee /dev/stderr | grep -qx 'Signature=adhoc'
+          signature=$(codesign -dv "$app" 2>&1)
+          grep -x 'Signature=adhoc' <<<"$signature"
           test "$(lipo -archs "$app/Contents/MacOS/kiln")" = arm64
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
