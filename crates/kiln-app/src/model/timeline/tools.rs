@@ -221,32 +221,32 @@ const T3_TOOLS: &[T3Tool] = &[
     ),
     (
         "create_threads",
-        ["Create", "Creating", "Created", "T3 threads"],
+        ["Create", "Creating", "Created", "threads"],
         "thread-create",
     ),
     (
         "t3_thread_start",
-        ["Start", "Starting", "Started", "a T3 thread"],
+        ["Start", "Starting", "Started", "a thread"],
         "thread-create",
     ),
     (
         "t3_thread_list",
-        ["List", "Listing", "Listed", "T3 threads"],
+        ["List", "Listing", "Listed", "threads"],
         "thread-list",
     ),
     (
         "t3_thread_read",
-        ["Read", "Reading", "Read", "a T3 thread"],
+        ["Read", "Reading", "Read", "a thread"],
         "thread-read",
     ),
     (
         "t3_thread_send",
-        ["Send", "Sending", "Sent", "to a T3 thread"],
+        ["Send", "Sending", "Sent", "to a thread"],
         "thread-send",
     ),
     (
         "t3_thread_wait",
-        ["Wait", "Waiting", "Waited", "for a T3 thread"],
+        ["Wait", "Waiting", "Waited", "for a thread"],
         "thread-wait",
     ),
     (
@@ -265,7 +265,7 @@ const T3_TOOLS: &[T3Tool] = &[
             "Interrupt",
             "Interrupting",
             "Requested an interrupt of",
-            "a T3 thread",
+            "a thread",
         ],
         "thread-interrupt",
     ),
@@ -571,7 +571,7 @@ const T3_TOOLS: &[T3Tool] = &[
     ),
     (
         "t3_thread_update",
-        ["Update", "Updating", "Updated", "T3 thread metadata"],
+        ["Update", "Updating", "Updated", "thread metadata"],
         "thread-update",
     ),
     (
@@ -1835,7 +1835,7 @@ fn lower_first(text: &str) -> String {
 
 // ---- one call's line -------------------------------------------------------------------------
 
-/// A T3 tool's sentence for its status: "Delegated a child task", "Reading a T3 thread".
+/// A T3 tool's sentence for its status: "Delegated a child task", "Reading a thread".
 fn t3_sentence(tool: &T3Tool, status: Outcome) -> String {
     let (_, [action, running, completed, detail], _) = tool;
     match status {
