@@ -99,6 +99,13 @@ verify with `agent-desktop`).
 
 ## MSI3: Codex
 
-Depends on MSI1. Same flow for Codex (app-server): `mcpServerStatus/list`, the login/OAuth request and
-`mcpServer/oauthLogin/completed`-style notifications. Research the exact methods in the TS
-`CodexAdapterV2.ts` and `docs/reference/providers.md` first; correct the docs where wrong.
+Done. Codex (app-server) implements the trait methods with `mcpServerStatus/list`,
+`mcpServer/oauth/login`, the `mcpServer/oauthLogin/completed` notification and
+`config/mcpServer/reload`; the notice comes from `mcpServer/startupStatus/updated`. The exact
+methods, shapes and rules are in `docs/reference/providers.md` §Codex MCP sign-in.
+
+Deferred: T3 also raises a "failed to start" notice for servers that fail for other reasons and
+for gateway sign-ins; Kiln raises it only for sign-ins. A `thread/resume` of an unloaded thread
+before sign-in (T3's `withLoadedThread`) is not needed: Kiln's session keeps its thread loaded.
+A sign-in's completion notification that arrives before `start` returns is dropped (T3 has the
+same gap; a person takes seconds to approve).

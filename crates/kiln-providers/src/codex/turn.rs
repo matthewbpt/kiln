@@ -9,10 +9,10 @@ use serde_json::{Map, Value, json};
 use super::elicitation::Elicitation;
 use crate::error::{ProviderError, Result};
 use crate::events::{
-    ApprovalDecision, FailureClass, FileChangeEntry, InputIntent, ItemStatus, PlanStep,
-    PlanStepStatus, ProviderEvent, ProviderFailure, ProviderTurn, RequestKind, RuntimeRequest,
-    RuntimeRequestStatus, SteerStatus, ThreadDisposition, TokenUsage, TurnItem, TurnItemKind,
-    TurnStatus, TurnTerminal, UserInputOption, UserInputQuestion,
+    ApprovalDecision, FailureClass, FileChangeEntry, InputIntent, ItemStatus, McpSignInNotice,
+    PlanStep, PlanStepStatus, ProviderEvent, ProviderFailure, ProviderTurn, RequestKind,
+    RuntimeRequest, RuntimeRequestStatus, SteerStatus, ThreadDisposition, TokenUsage, TurnItem,
+    TurnItemKind, TurnStatus, TurnTerminal, UserInputOption, UserInputQuestion,
 };
 use crate::pending::PendingRequests;
 use crate::provider::{RuntimeMode, RuntimeRequestResponse, TurnMessage};
@@ -174,6 +174,25 @@ impl ActiveTurn {
             title: None,
             kind,
         }
+    }
+
+    /// Tells the user an MCP server failed to start for want of a sign-in
+    /// (`emitMcpStartupFailures`).
+    pub fn announce_mcp_sign_in(&mut self, server: &str, message: &str, out: &mut Events) {
+        let id = format!("mcp-startup-failed:{}:{server}", self.turn_id);
+        let mut item = self.item(
+            id.clone(),
+            Some(&id),
+            ItemStatus::Completed,
+            TurnItemKind::SystemNotice {
+                message: message.to_owned(),
+                mcp_sign_in: Some(McpSignInNotice {
+                    server: server.to_owned(),
+                }),
+            },
+        );
+        item.title = Some(format!("MCP server {server} failed to start"));
+        self.publish(item, out);
     }
 
     fn publish(&mut self, item: TurnItem, out: &mut Events) {

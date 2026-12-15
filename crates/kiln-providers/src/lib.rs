@@ -12,6 +12,7 @@ pub mod error;
 pub mod events;
 pub mod jsonrpc;
 pub mod models;
+mod oauth;
 pub mod pending;
 pub mod provider;
 pub mod replay;
