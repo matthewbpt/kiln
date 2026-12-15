@@ -54,6 +54,16 @@ pub fn worktree_manager(home: &Path) -> WorktreeManager {
     }
 }
 
+/// `settings.json` key: MCP servers whose sign-in notice the user turned off.
+pub const DISMISSED_MCP_SIGN_INS_KEY: &str = "dismissedMcpSignIns";
+
+/// The MCP servers whose sign-in notice the user turned off (`dismissedMcpSignIns`).
+pub fn dismissed_mcp_sign_ins(home: &Path) -> Vec<String> {
+    setting(home, DISMISSED_MCP_SIGN_INS_KEY)
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or_default()
+}
+
 /// One key of `<home>/settings.json`, if the file holds it.
 fn setting(home: &Path, key: &str) -> Option<Value> {
     let text = std::fs::read_to_string(home.join("settings.json")).ok()?;

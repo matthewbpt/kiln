@@ -77,7 +77,7 @@ and a missing one means "unsupported".
 | `respondToRuntimeRequest({requestId, decision?, feedback?, answers?})` | req | Answer approvals and user-input questions (`:651-656`). |
 | `readThreadSnapshot`, `rollbackThread`, `forkThread` | req | History operations (`:658-699`). Rollback targets `thread_start` or a `provider_turn`. |
 | `resumeTurn`, `compactThread`, `injectHistory`, `applyModelSelection`, `applyThreadTitle`, `stopTask`, `awaitBackgroundTasks`, `stopSubagent`, `unloadThread`, `uploadFeedback`, `nativeTurnKept`, `getModelContextWindow`, `canReuseContextUsage`, `normalizeThreadLoadModelSelection`, `hasPendingBackgroundWork[ForThread]` | opt | Feature-gated extras (`:780-874`). |
-| `mcpApps {listTools, callTool, readResource}`, `mcpSignIn {start, complete}` | opt | Interactive MCP apps and MCP OAuth (`:726-762`). |
+| `mcpApps {listTools, callTool, readResource}`, `mcpSignIn {start, complete, reconnect}` | opt | Interactive MCP apps and MCP OAuth (`:726-762`). Claude's control requests: `mcp_status`, `mcp_authenticate`, `mcp_oauth_callback_url`, `mcp_reconnect` (spec `MCP1`). |
 | Fields `instanceId`, `driver`, `providerSessionId`, `providerSession`, `canResumeAfterRestart`, `backgroundTasksEndWithProcess` | | Session identity and flags. |
 
 Key inputs:

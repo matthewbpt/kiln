@@ -19,6 +19,10 @@ pub enum ProviderError {
     SignInRequired(String),
     #[error("provider protocol error: {0}")]
     Protocol(String),
+    /// An MCP sign-in step failed. The text is safe to show: it never carries URLs, codes or
+    /// tokens (`ProviderMcpSignInError.detail`).
+    #[error("{0}")]
+    McpSignIn(String),
     #[error("the provider session has closed")]
     SessionClosed,
 }

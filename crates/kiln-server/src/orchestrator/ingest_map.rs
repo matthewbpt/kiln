@@ -771,6 +771,16 @@ mod tests {
                 text: "hi".into(),
                 streaming: false,
             },
+            TurnItemKind::SystemNotice {
+                message: "plain".into(),
+                mcp_sign_in: None,
+            },
+            TurnItemKind::SystemNotice {
+                message: "sign in".into(),
+                mcp_sign_in: Some(kiln_providers::events::McpSignInNotice {
+                    server: "linear".into(),
+                }),
+            },
             TurnItemKind::Reasoning {
                 text: "hmm".into(),
                 streaming: false,

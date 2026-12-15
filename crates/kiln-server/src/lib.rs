@@ -32,6 +32,7 @@ mod mcp_manage;
 mod mcp_projects;
 mod mcp_pull_requests;
 mod mcp_secrets;
+mod mcp_sign_in;
 mod methods;
 pub mod oauth;
 mod orchestration_rpc;
@@ -381,6 +382,7 @@ impl App {
     pub fn default_registry(&self) -> Registry {
         let mut registry = Registry::default();
         methods::register(&mut registry, self.state.clone());
+        mcp_sign_in::register(&mut registry, self.state.clone());
         editor::register(&mut registry, self.state.editor.clone());
         access::register(&mut registry, self.state.clone());
         orchestration_rpc::register(&mut registry, &self.state.orchestrator);

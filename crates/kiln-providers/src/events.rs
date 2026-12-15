@@ -269,6 +269,13 @@ pub enum TurnItemKind {
     Error {
         failure: ProviderFailure,
     },
+    /// A notice for the user (`system_notice`). With `mcp_sign_in`, an MCP server needs a
+    /// sign-in the thread can offer.
+    SystemNotice {
+        message: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        mcp_sign_in: Option<McpSignInNotice>,
+    },
     /// The provider compacted the conversation's context (`compaction`).
     Compaction {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -276,6 +283,12 @@ pub enum TurnItemKind {
         #[serde(skip_serializing_if = "Option::is_none")]
         after_token_count: Option<u64>,
     },
+}
+
+/// `OrchestrationV2McpSignIn`: the MCP server a notice offers to sign in to.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct McpSignInNotice {
+    pub server: String,
 }
 
 /// One file touched by a `file_change` item.

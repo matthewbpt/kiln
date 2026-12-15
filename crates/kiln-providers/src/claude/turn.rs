@@ -8,8 +8,8 @@ use serde_json::{Map, Value, json};
 use super::usage;
 use crate::error::{ProviderError, Result};
 use crate::events::{
-    ApprovalDecision, FailureClass, InputIntent, ItemStatus, PlanStep, PlanStepStatus,
-    ProviderEvent, ProviderFailure, ProviderTurn, RequestKind, RuntimeRequest,
+    ApprovalDecision, FailureClass, InputIntent, ItemStatus, McpSignInNotice, PlanStep,
+    PlanStepStatus, ProviderEvent, ProviderFailure, ProviderTurn, RequestKind, RuntimeRequest,
     RuntimeRequestStatus, SteerStatus, ThreadDisposition, TokenUsage, TurnItem, TurnItemKind,
     TurnStatus, TurnTerminal, UserInputOption, UserInputQuestion,
 };
@@ -181,6 +181,27 @@ impl ActiveTurn {
         });
         out.push(self.steer_event(&message.message_id, SteerStatus::Pending));
         self.user_message(message, InputIntent::Steer, out);
+    }
+
+    /// Tells the user the MCP server needs a sign-in (`announceMcpSignIns`).
+    pub fn announce_mcp_sign_in(&mut self, server: &str, out: &mut Events) {
+        let id = format!("mcp-sign-in:{}:{server}", self.turn_id);
+        let mut item = self.item(
+            id.clone(),
+            Some(&id),
+            None,
+            ItemStatus::Completed,
+            TurnItemKind::SystemNotice {
+                message: format!(
+                    "The {server} MCP server needs a sign-in before Claude can use it."
+                ),
+                mcp_sign_in: Some(McpSignInNotice {
+                    server: server.to_owned(),
+                }),
+            },
+        );
+        item.title = Some(format!("MCP server {server} needs a sign-in"));
+        self.publish(item, out);
     }
 
     pub fn mark_interrupted(&mut self) {

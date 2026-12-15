@@ -1,7 +1,7 @@
 //! The per-thread Claude session: one CLI process, driven by an actor task that owns the
 //! transport, the control protocol (providers.md §2.3) and the active turn.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -11,6 +11,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use super::args::permission_mode;
+use super::mcp::{McpStatus, parse_statuses, pasted_url};
 use super::models::reported_models;
 use super::turn::{ActiveTurn, Events};
 use super::usage;
@@ -46,7 +47,12 @@ enum Command {
     Interrupt(String, oneshot::Sender<Result<()>>),
     Respond(RuntimeRequestResponse, oneshot::Sender<Result<()>>),
     ApplyPolicy(RuntimePolicy, oneshot::Sender<Result<()>>),
+    /// A control request whose reply the caller wants (`mcp_authenticate`, …).
+    Control(Value, oneshot::Sender<Result<Value>>),
 }
+
+/// How long the CLI gets to answer a control request a caller waits on.
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl ClaudeSession {
     /// Starts the actor over a launched transport and waits for the `initialize` reply.
@@ -79,6 +85,8 @@ impl ClaudeSession {
             background: Vec::new(),
             ended: HashMap::new(),
             reports: Vec::new(),
+            controls: HashMap::new(),
+            mcp: McpSignIns::default(),
         };
         let initialize = initialize_request(input);
         let actor = tokio::spawn(actor.run(command_rx, initialize));
@@ -100,6 +108,28 @@ impl ClaudeSession {
         }
     }
 
+    /// Sends a control request and waits for the CLI's reply. A CLI that answers with an error
+    /// yields `ProviderError::Protocol`; callers turn that into text safe to show.
+    async fn control(&self, request: Value) -> Result<Value> {
+        let (tx, rx) = oneshot::channel();
+        self.commands
+            .send(Command::Control(request, tx))
+            .await
+            .map_err(|_| ProviderError::SessionClosed)?;
+        match tokio::time::timeout(CONTROL_TIMEOUT, rx).await {
+            Ok(reply) => reply.map_err(|_| ProviderError::SessionClosed)?,
+            Err(_) => Err(ProviderError::Protocol(
+                "Claude did not answer a control request".into(),
+            )),
+        }
+    }
+
+    /// The statuses `mcp_status` reports.
+    async fn mcp_statuses(&self) -> Result<Vec<McpStatus>> {
+        let reply = self.control(json!({"subtype": "mcp_status"})).await?;
+        Ok(parse_statuses(&reply["mcpServers"]))
+    }
+
     async fn call(&self, make: impl FnOnce(oneshot::Sender<Result<()>>) -> Command) -> Result<()> {
         let (tx, rx) = oneshot::channel();
         self.commands
@@ -107,6 +137,18 @@ impl ClaudeSession {
             .await
             .map_err(|_| ProviderError::SessionClosed)?;
         rx.await.map_err(|_| ProviderError::SessionClosed)?
+    }
+}
+
+/// A failed sign-in step as the user may see it: the CLI's own words can echo URLs, codes or
+/// tokens, so only `detail` is kept. A session that ended stays an ended session.
+fn sign_in_error(error: ProviderError, detail: impl FnOnce() -> String) -> ProviderError {
+    match error {
+        ProviderError::SessionClosed => ProviderError::SessionClosed,
+        other => {
+            tracing::warn!(%other, "MCP sign-in step failed");
+            ProviderError::McpSignIn(detail())
+        }
     }
 }
 
@@ -172,6 +214,70 @@ impl ProviderSession for ClaudeSession {
         self.call(|tx| Command::ApplyPolicy(policy, tx)).await
     }
 
+    async fn mcp_sign_in_start(&self, server: &str) -> Result<Option<String>> {
+        let reply = self
+            .control(json!({"subtype": "mcp_authenticate", "serverName": server}))
+            .await
+            .map_err(|e| {
+                sign_in_error(e, || {
+                    format!("Claude couldn't start the sign-in to {server}.")
+                })
+            })?;
+        match (
+            reply["requiresUserAction"] == true,
+            reply["authUrl"].as_str(),
+        ) {
+            (true, Some(url)) => Ok(Some(url.to_owned())),
+            (false, _) => Ok(None),
+            // It wants a sign-in but gave no page: not the same as needing none.
+            (true, None) => Err(ProviderError::McpSignIn(format!(
+                "Claude couldn't start the sign-in to {server}."
+            ))),
+        }
+    }
+
+    async fn mcp_sign_in_complete(&self, server: &str, callback_url: &str) -> Result<()> {
+        let unfinished = || format!("Claude couldn't finish the sign-in to {server}.");
+        let statuses = self
+            .mcp_statuses()
+            .await
+            .map_err(|e| sign_in_error(e, unfinished))?;
+        // A browser on this machine may already have finished it on Claude's own page.
+        if statuses
+            .iter()
+            .any(|status| status.name == server && status.status == "connected")
+        {
+            return Ok(());
+        }
+        let pasted = pasted_url(callback_url).ok_or_else(|| {
+            ProviderError::McpSignIn(
+                "That isn't an address. Paste the whole address from your browser.".into(),
+            )
+        })?;
+        self.control(json!({
+            "subtype": "mcp_oauth_callback_url", "serverName": server, "callbackUrl": pasted,
+        }))
+        .await
+        .map_err(|e| {
+            sign_in_error(e, || {
+                "Claude didn't accept that address. Paste the address your browser went to after you approved, or start again.".into()
+            })
+        })?;
+        // The CLI reconnects after its own callback page, but not after a pasted address.
+        self.mcp_sign_in_reconnect(server).await
+    }
+
+    async fn mcp_sign_in_reconnect(&self, server: &str) -> Result<()> {
+        self.control(json!({"subtype": "mcp_reconnect", "serverName": server}))
+            .await
+            .map_err(|e| {
+                sign_in_error(e, || {
+                    format!("Signed in, but {server} didn't reconnect. Restart the agent session to use it.")
+                })
+            })?;
+        Ok(())
+    }
+
     async fn close(self: Box<Self>) {
         let Self {
             commands, actor, ..
@@ -208,6 +314,40 @@ struct Actor {
     ended: HashMap<String, BackgroundTask>,
     /// What background work reported while no turn ran: what the next wake is about.
     reports: Vec<BackgroundReport>,
+    /// Callers waiting on a control request's reply, by request id.
+    controls: HashMap<String, oneshot::Sender<Result<Value>>>,
+    mcp: McpSignIns,
+}
+
+/// Which MCP servers need a sign-in, and which of those the thread was told about.
+#[derive(Default)]
+struct McpSignIns {
+    /// Servers told about, until they connect (so a lapse is told again).
+    announced: HashSet<String>,
+    /// Servers that need a sign-in and wait for a turn to show it in.
+    unannounced: Vec<String>,
+    /// A server was `pending` at last look: its status may still settle.
+    watching: bool,
+    /// The id of the `mcp_status` request asked for the actor's own sake.
+    status_request: Option<String>,
+}
+
+impl McpSignIns {
+    /// Takes in the statuses Claude reported.
+    fn observe(&mut self, statuses: &[McpStatus]) {
+        for status in statuses {
+            if status.status == "connected" {
+                self.announced.remove(&status.name);
+                self.unannounced.retain(|name| name != &status.name);
+            } else if status.needs_sign_in()
+                && !self.announced.contains(&status.name)
+                && !self.unannounced.contains(&status.name)
+            {
+                self.unannounced.push(status.name.clone());
+            }
+        }
+        self.watching = statuses.iter().any(McpStatus::may_still_settle);
+    }
 }
 
 /// Frames Claude sent while no turn ran (`wakeBuffers` in T3's adapter).
@@ -284,10 +424,44 @@ impl Actor {
     }
 
     async fn control_request(&mut self, request: Value) -> Result<()> {
+        self.control_request_id(request).await.map(|_| ())
+    }
+
+    /// Writes a control request; returns its id, which the CLI's reply carries.
+    async fn control_request_id(&mut self, request: Value) -> Result<String> {
         self.next_request += 1;
         let request_id = format!("kiln_{}", self.next_request);
-        self.write(json!({"type": "control_request", "request_id": request_id, "request": request}))
+        self.write(
+            json!({"type": "control_request", "request_id": request_id, "request": request}),
+        )
+        .await?;
+        Ok(request_id)
+    }
+
+    /// Asks Claude where its MCP servers stand, once at a time.
+    async fn request_mcp_status(&mut self) {
+        if self.mcp.status_request.is_some() {
+            return;
+        }
+        if let Ok(id) = self
+            .control_request_id(json!({"subtype": "mcp_status"}))
             .await
+        {
+            self.mcp.status_request = Some(id);
+        }
+    }
+
+    /// Shows the running turn the MCP servers that need a sign-in, each once.
+    fn announce_mcp_sign_ins(&mut self) {
+        let Some(turn) = self.turn.as_mut() else {
+            return;
+        };
+        let mut out = Vec::new();
+        for server in std::mem::take(&mut self.mcp.unannounced) {
+            turn.announce_mcp_sign_in(&server, &mut out);
+            self.mcp.announced.insert(server);
+        }
+        self.emit(out);
     }
 
     async fn on_command(&mut self, command: Command) {
@@ -312,6 +486,18 @@ impl Actor {
             }
             Command::ApplyPolicy(policy, reply) => {
                 let _ = reply.send(self.apply_policy(policy).await);
+            }
+            Command::Control(request, reply) => {
+                // Callers that gave up (a timeout) leave their entry behind.
+                self.controls.retain(|_, waiting| !waiting.is_closed());
+                match self.control_request_id(request).await {
+                    Ok(id) => {
+                        self.controls.insert(id, reply);
+                    }
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
+                    }
+                }
             }
         }
     }
@@ -343,6 +529,12 @@ impl Actor {
         self.emit(out);
         for frame in absorbed.unwrap_or_default() {
             self.feed_turn(&frame);
+        }
+        self.announce_mcp_sign_ins();
+        if self.mcp.watching {
+            // A reply that never came must not stop the asking for good.
+            self.mcp.status_request = None;
+            self.request_mcp_status().await;
         }
         let uuid = uuid::Uuid::new_v4().to_string();
         self.write(user_message(content, &uuid, false)).await
@@ -415,6 +607,10 @@ impl Actor {
                         self.tool_names.insert(id.to_owned(), name.to_owned());
                     }
                 }
+            }
+            ("system", "init") => {
+                // Recorded frames from older CLIs can omit the list.
+                self.mcp.observe(&parse_statuses(&frame["mcp_servers"]));
             }
             ("system", "task_started") if frame["is_backgrounded"] == true => {
                 let Some(task_id) = frame["task_id"].as_str() else {
@@ -633,6 +829,12 @@ impl Actor {
             }
             _ => {
                 self.observe(&frame);
+                self.announce_mcp_sign_ins();
+                // A server still `pending` when Claude starts settles later: ask once more then,
+                // and again at the next turn (not on every frame).
+                if self.mcp.watching && frame["subtype"] == "init" {
+                    self.request_mcp_status().await;
+                }
                 if self.turn.is_none() {
                     self.on_idle_frame(frame);
                 } else {
@@ -643,6 +845,32 @@ impl Actor {
     }
 
     fn on_control_response(&mut self, response: &Value) {
+        let request_id = response["request_id"].as_str().unwrap_or_default();
+        if let Some(reply) = self.controls.remove(request_id) {
+            let _ = reply.send(if response["subtype"] == "success" {
+                Ok(response["response"].clone())
+            } else {
+                Err(ProviderError::Protocol(
+                    response["error"]
+                        .as_str()
+                        .unwrap_or("control request failed")
+                        .to_owned(),
+                ))
+            });
+            return;
+        }
+        if self.mcp.status_request.as_deref() == Some(request_id) {
+            self.mcp.status_request = None;
+            if response["subtype"] == "success" {
+                // One that is still pending is looked at again at the next turn.
+                self.mcp
+                    .observe(&parse_statuses(&response["response"]["mcpServers"]));
+                self.announce_mcp_sign_ins();
+            } else {
+                self.mcp.watching = false;
+            }
+            return;
+        }
         if response["request_id"] != INITIALIZE_ID {
             if response["subtype"] == "error" {
                 tracing::warn!(error = %response["error"], "Claude rejected a control request");

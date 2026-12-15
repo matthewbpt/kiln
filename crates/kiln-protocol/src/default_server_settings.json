@@ -88,6 +88,7 @@
   "workflowsEnabled": false,
   "workflowSkippedRunsKept": 500,
   "promptSuggestionsEnabled": false,
+  "dismissedMcpSignIns": [],
   "sidebarAutoSettleKeepPullRequests": false,
   "sidebarAutoSettleOnMerge": true,
   "backgroundActivity": {

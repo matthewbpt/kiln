@@ -3,6 +3,7 @@
 
 pub mod args;
 mod auth;
+mod mcp;
 pub mod models;
 pub mod replay;
 mod session;
