@@ -1,4 +1,5 @@
-# Tests the workspace and builds the desktop app on Linux and macOS (README, "CI").
+# Pull requests run the tests on Linux. Pushes to main also test macOS and build the desktop app on
+# both (README, "CI").
 name: CI
 
 on:
@@ -24,8 +25,6 @@ env:
   CARGO_INCREMENTAL: 0
   # Debug info would fill the runner's disk and slow linking down.
   CARGO_PROFILE_DEV_DEBUG: 0
-  # The pull request's own commit, not the merge commit GitHub checks out for it.
-  COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
 
 jobs:
   linux:
@@ -72,6 +71,7 @@ jobs:
 
   linux-packages:
     name: Linux packages
+    if: github.event_name == 'push'
     runs-on: ubuntu-24.04
     # The packages need the builder's glibc or newer, so this image sets the floor: glibc 2.35
     # (Ubuntu 22.04, Debian 12). A container, as GitHub retires its ubuntu-22.04 runner in April 2027.
@@ -135,7 +135,7 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: kiln-linux-x86_64-${{ env.COMMIT }}
+          name: kiln-linux-x86_64-${{ github.sha }}
           path: |
             target/release/packages/*.deb
             target/release/packages/*.AppImage
@@ -145,6 +145,7 @@ jobs:
 
   macos:
     name: macOS
+    if: github.event_name == 'push'
     runs-on: macos-26
     timeout-minutes: 120
     steps:
@@ -181,7 +182,7 @@ jobs:
       # The copy checked is the one unpacked from the zip, as a download is.
       - name: Zip and verify the bundle
         run: |
-          zip="$RUNNER_TEMP/Kiln-macos-arm64-$COMMIT.zip"
+          zip="$RUNNER_TEMP/Kiln-macos-arm64-$GITHUB_SHA.zip"
           ditto -c -k --keepParent target/release/Kiln.app "$zip"
           ditto -x -k "$zip" "$RUNNER_TEMP/unpacked"
           app="$RUNNER_TEMP/unpacked/Kiln.app"
@@ -193,7 +194,7 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          path: ${{ runner.temp }}/Kiln-macos-arm64-${{ env.COMMIT }}.zip
+          path: ${{ runner.temp }}/Kiln-macos-arm64-${{ github.sha }}.zip
           archive: false
           if-no-files-found: error
           retention-days: 7

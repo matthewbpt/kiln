@@ -100,7 +100,8 @@ shadows the package's entry and launches the build it was written from.
 
 ## CI
 
-`.github/workflows/ci.yml` runs on pull requests to `main` and on pushes to it:
+`.github/workflows/ci.yml` runs the Linux job on pull requests to
+`main`, and every job on pushes to it:
 
 | Job | Runner | Does | Artifact |
 | --- | --- | --- | --- |
