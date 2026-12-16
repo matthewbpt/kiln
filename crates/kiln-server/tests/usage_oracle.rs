@@ -193,7 +193,8 @@ async fn kiln_and_t3_agree_over_the_same_transcripts() {
     options.usage_roots = Some(kiln_server::usage::Roots::within(&home));
     options.usage_prices = std::sync::Arc::new(kiln_server::usage::LiteLlm);
     let app = kiln_server::App::open(options).unwrap();
-    let server = app.serve(app.default_registry()).await.unwrap();
+    let registry = app.default_registry();
+    let server = app.serve(registry).await.unwrap();
     let harness = support::Harness {
         home: kiln_home,
         base: format!("http://{}", server.local_addr()),
