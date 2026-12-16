@@ -633,15 +633,29 @@ async fn vibe_journals_keep_distinct_homes_and_report_partial_coverage() {
         &separate.join("logs/session/unified/partial/journal/0000000000000001.jsonl"),
         &[completion],
     );
-    let harness = Harness::start_fake_drivers_in(home, &FakeProvider::new(), &["vibe"]).await;
+    write(
+        &home
+            .path()
+            .join("agents/.claude/projects/demo/session.jsonl"),
+        &[assistant(
+            "claude-1",
+            "2026-12-15T11:00:00Z",
+            "claude-opus-5-5",
+            [10, 0, 0, 5],
+        )],
+    );
+    let harness =
+        Harness::start_fake_drivers_in(home, &FakeProvider::new(), &["vibe", "claudeAgent"]).await;
     let mut rpc = harness.rpc().await;
     let input = days("2026-12-15", "2026-12-15");
     for _ in 0..2 {
         let usage = summary(&mut rpc, input.clone()).await;
         let buckets = usage["buckets"].as_array().unwrap();
-        assert_eq!(buckets.len(), 2);
-        for bucket in buckets {
-            assert_eq!(bucket["provider"], "vibe");
+        assert_eq!(buckets.len(), 3);
+        let claude = bucket(&usage, "claude-opus-5-5");
+        assert_eq!(claude["provider"], "claude");
+        assert_eq!(claude["totals"]["outputTokens"], 5);
+        for bucket in buckets.iter().filter(|bucket| bucket["provider"] == "vibe") {
             assert_eq!(bucket["model"], "devstral-2");
             assert_eq!(bucket["records"], 1);
             assert_eq!(bucket["totals"]["uncachedInputTokens"], 4602);
@@ -665,7 +679,8 @@ async fn vibe_journals_keep_distinct_homes_and_report_partial_coverage() {
         {"provider":"vibe","model":"devstral-2"}
     ]});
     let filtered = summary(&mut rpc, filtered).await;
-    assert_eq!(filtered["buckets"], json!([]));
+    assert_eq!(filtered["buckets"].as_array().unwrap().len(), 1);
+    assert_eq!(bucket(&filtered, "claude-opus-5-5")["provider"], "claude");
     assert_eq!(
         filtered["modelFilter"],
         json!({"exclude":[{"provider":"vibe","model":"devstral-2"}]})
@@ -675,6 +690,7 @@ async fn vibe_journals_keep_distinct_homes_and_report_partial_coverage() {
             .as_array()
             .unwrap()
             .iter()
+            .filter(|source| source["fingerprint"]["provider"] == "vibe")
             .all(|source| source["distinctSessions"] == 0)
     );
 }

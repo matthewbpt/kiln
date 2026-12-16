@@ -167,7 +167,10 @@ async fn kiln_and_t3_agree_over_the_same_transcripts() {
     let t3_home = home.join("t3");
     let oracle =
         Oracle::start_with_env(cli, &[("HOME", &home), ("T3CODE_HOME", &t3_home)], &unset).await;
-    let mut t3 = oracle.rpc().await;
+    // Cold price-list fetches can outlast the usual frame deadline.
+    let mut socket = oracle.rpc().await.into_ws();
+    socket.timeout = std::time::Duration::from_secs(30);
+    let mut t3 = support::Rpc::new(socket);
     for instance in ["claudeAgent", "codex", "antigravity"] {
         t3.ok(
             "server.updateSettings",
@@ -201,7 +204,9 @@ async fn kiln_and_t3_agree_over_the_same_transcripts() {
         server,
         http: reqwest::Client::new(),
     };
-    let mut kiln = harness.rpc().await;
+    let mut socket = harness.rpc().await.into_ws();
+    socket.timeout = std::time::Duration::from_secs(30);
+    let mut kiln = support::Rpc::new(socket);
 
     let minute = chrono::DateTime::from_timestamp(now.timestamp() / 60 * 60, 0).unwrap();
     let iso =
