@@ -122,6 +122,8 @@ async fn reading_what_would_be_committed_leaves_the_real_index_alone() {
 async fn only_the_chosen_files_are_committed() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = init_repo(tmp.path());
+    git(&repo, &["config", "user.name", "t"]);
+    git(&repo, &["config", "user.email", "t@example.com"]);
     std::fs::write(repo.join("a.txt"), "a\n").unwrap();
     std::fs::write(repo.join("b.txt"), "b\n").unwrap();
     let mut lines = vec![];

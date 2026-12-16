@@ -31,25 +31,64 @@ jobs:
   linux:
     name: Linux
     runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      # The workspace's debug build outgrows the space the runner starts with.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          df -h /
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang cmake pkg-config zsh \
+            libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev \
+            libvulkan1 mesa-vulkan-drivers libssl-dev libzstd-dev libglib2.0-dev libasound2-dev
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      # libghostty-vt is built from source on Linux; ghostty-vt-sys 0.9.0 needs Zig 0.17.
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.0
+
+      # Saved from main only: pull requests read that cache and would otherwise push it out.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Test
+        timeout-minutes: 60
+        run: cargo test --workspace --no-fail-fast
+
+  linux-packages:
+    name: Linux packages
+    runs-on: ubuntu-24.04
     # The packages need the builder's glibc or newer, so this image sets the floor: glibc 2.35
     # (Ubuntu 22.04, Debian 12). A container, as GitHub retires its ubuntu-22.04 runner in April 2027.
     container: ubuntu:22.04
-    timeout-minutes: 120
+    timeout-minutes: 90
     env:
       DEBIAN_FRONTEND: noninteractive
     steps:
-      # Before checkout, which needs git. Chrome is for kiln-html's tests, which skip without it.
+      # Before checkout, which needs git.
       - name: Install system packages
         run: |
           apt-get update
           apt-get install -y --no-install-recommends \
-            build-essential clang cmake pkg-config ca-certificates curl git file procps xz-utils zsh \
+            build-essential clang cmake pkg-config ca-certificates curl git file xz-utils \
             libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev \
-            libvulkan1 mesa-vulkan-drivers libssl-dev libzstd-dev libglib2.0-dev libasound2-dev \
-            dpkg-dev squashfs-tools desktop-file-utils appstream fonts-dejavu-core
-          curl -fsSL -o /tmp/chrome.deb \
-            https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
-          apt-get install -y --no-install-recommends /tmp/chrome.deb
+            libvulkan1 libssl-dev libzstd-dev libglib2.0-dev libasound2-dev \
+            dpkg-dev squashfs-tools desktop-file-utils appstream
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -76,10 +115,6 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Test
-        timeout-minutes: 60
-        run: cargo test --workspace --no-fail-fast
-
       - name: Build packages
         run: scripts/package-linux.sh
 
@@ -87,6 +122,12 @@ jobs:
         run: |
           scripts/check-linux-package.sh
           dpkg-deb -f target/release/packages/*.deb Depends
+
+      # This distribution's git (2.34) is the oldest Kiln runs.
+      - name: Test against the oldest git
+        run: |
+          git --version
+          cargo test -p kiln-git --no-fail-fast
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

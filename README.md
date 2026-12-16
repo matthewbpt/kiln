@@ -100,18 +100,18 @@ shadows the package's entry and launches the build it was written from.
 
 ## CI
 
-`.github/workflows/ci.yml` runs on pull requests to `main` and on pushes to it, with one job per
-platform. Each runs `cargo test --workspace --no-fail-fast`, then builds the app; a run's page has
-the results under *Artifacts* for 7 days:
+`.github/workflows/ci.yml` runs on pull requests to `main` and on pushes to it:
 
-| Job | Builder | Artifact |
-| --- | --- | --- |
-| Linux | `ubuntu:22.04` container, x86_64 (glibc 2.35) | the `.deb` and AppImage, checked by `scripts/check-linux-package.sh` |
-| macOS | `macos-26`, arm64 | `Kiln.app`, signed ad hoc, zipped |
+| Job | Runner | Does | Artifact |
+| --- | --- | --- | --- |
+| Linux | `ubuntu-24.04` | `cargo test --workspace --no-fail-fast` | |
+| Linux packages | `ubuntu:22.04` container, x86_64 | `scripts/package-linux.sh`, `scripts/check-linux-package.sh`, and `kiln-git`'s tests against that release's git | the `.deb` and AppImage |
+| macOS | `macos-26`, arm64 | the same tests, then `scripts/bundle-macos.sh` | `Kiln.app`, signed ad hoc, zipped |
 
-The container image sets the oldest distribution the packages run on. No provider CLIs or logins
-are there, so tests that need them stay `#[ignore]`d. The macOS app isn't notarised: after
-downloading it, clear the quarantine flag with `xattr -dr com.apple.quarantine Kiln.app`.
+Artifacts are on the run's page for 7 days. The container sets the oldest distribution the packages
+run on (glibc 2.35, git 2.34). The runners have no provider CLIs or logins: tests that need them are
+`#[ignore]`d. `Kiln.app` isn't notarised: after downloading it, clear the quarantine flag with
+`xattr -dr com.apple.quarantine Kiln.app`.
 
 ## Running the server and pairing a phone
 

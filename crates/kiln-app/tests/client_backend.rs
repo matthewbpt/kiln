@@ -16,6 +16,16 @@ fn local_options(home: &std::path::Path) -> LaunchOptions {
     options
 }
 
+/// Settings that point Claude and Codex at a program that exits at once: threads can be made for
+/// them on a machine without their CLIs, and a run never reaches a real one.
+fn stub_providers(home: &std::path::Path) {
+    let stub = |driver: &str| serde_json::json!({"driver": driver, "config": {"binaryPath": "/usr/bin/false"}});
+    let settings = serde_json::json!({
+        "providerInstances": {"claudeAgent": stub("claudeAgent"), "codex": stub("codex")}
+    });
+    std::fs::write(home.join("settings.json"), settings.to_string()).unwrap();
+}
+
 /// Reads updates until `pick` accepts one.
 async fn next<T>(
     rx: &async_channel::Receiver<Update>,
@@ -355,6 +365,7 @@ async fn a_remote_terminal_streams_a_servers_shell_into_the_vt_and_takes_input()
 #[tokio::test]
 async fn renaming_archiving_and_removing_projects_and_threads_works_against_a_real_server() {
     let home = tempfile::tempdir().unwrap();
+    stub_providers(home.path());
     let launched = launch(
         tokio::runtime::Handle::current(),
         local_options(home.path()),
@@ -476,8 +487,7 @@ fn repository() -> tempfile::TempDir {
     dir
 }
 
-/// The embedded server always has the Claude instance (its CLI need not be installed for a thread
-/// to be created), unlike Codex, which it only offers when installed.
+/// The embedded server offers Claude when its CLI is found: see `stub_providers`.
 fn claude() -> ModelSelection {
     ModelSelection::new(ProviderKind::ClaudeAgent, "claude-sonnet-5-5")
 }
@@ -485,6 +495,7 @@ fn claude() -> ModelSelection {
 #[tokio::test]
 async fn a_drafts_first_send_launches_a_thread_in_a_new_worktree_and_in_no_project() {
     let home = tempfile::tempdir().unwrap();
+    stub_providers(home.path());
     let launched = launch(
         tokio::runtime::Handle::current(),
         local_options(home.path()),
@@ -1160,6 +1171,7 @@ fn message_with_attachments(
 #[tokio::test]
 async fn a_drafts_attachments_are_uploaded_with_the_launch_and_a_followup_can_fetch_them_back() {
     let home = tempfile::tempdir().unwrap();
+    stub_providers(home.path());
     let launched = launch(
         tokio::runtime::Handle::current(),
         local_options(home.path()),

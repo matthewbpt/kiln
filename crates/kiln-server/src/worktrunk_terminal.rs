@@ -169,7 +169,7 @@ mod tests {
         }
         std::fs::write(dir.join(".zshrc"), "export KILN_RC_TOKEN=from-rc\n").unwrap();
         let base_env = std::env::vars()
-            .filter(|(key, _)| key != "KILN_RC_TOKEN")
+            .filter(|(key, _)| !["KILN_RC_TOKEN", "SHELL", "ZDOTDIR"].contains(&key.as_str()))
             .chain([
                 ("SHELL".to_owned(), "/bin/zsh".to_owned()),
                 ("ZDOTDIR".to_owned(), dir.display().to_string()),

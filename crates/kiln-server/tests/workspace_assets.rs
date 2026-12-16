@@ -305,8 +305,9 @@ async fn a_media_file_is_any_image_the_message_names_by_path() {
 async fn a_media_url_stops_serving_a_replaced_file() {
     let (harness, mut rpc, root, _base) = setup().await;
     let asset = media_url(&mut rpc, "thread-1", "pixel.png").await.unwrap();
-    std::fs::remove_file(root.join("pixel.png")).unwrap();
-    std::fs::write(root.join("pixel.png"), PNG).unwrap();
+    // Renamed over it, so both files exist at once: a deleted file's inode may be reused.
+    std::fs::write(root.join("new.png"), PNG).unwrap();
+    std::fs::rename(root.join("new.png"), root.join("pixel.png")).unwrap();
     let fetched = harness
         .http
         .get(harness.url(asset["relativeUrl"].as_str().unwrap()))

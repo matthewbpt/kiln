@@ -16,6 +16,16 @@ pub struct TestServer {
     pub addr: SocketAddr,
 }
 
+/// Settings that point Claude and Codex at a program that exits at once: threads can be made for
+/// them on a machine without their CLIs, and a run never reaches a real one.
+fn stub_providers(home: &std::path::Path) {
+    let stub = |driver: &str| serde_json::json!({"driver": driver, "config": {"binaryPath": "/usr/bin/false"}});
+    let settings = serde_json::json!({
+        "providerInstances": {"claudeAgent": stub("claudeAgent"), "codex": stub("codex")}
+    });
+    std::fs::write(home.join("settings.json"), settings.to_string()).unwrap();
+}
+
 fn options(home: &std::path::Path, port: u16) -> ServerOptions {
     let mut options = ServerOptions::new(home.to_path_buf());
     options.host = "127.0.0.1".into();
@@ -39,6 +49,7 @@ impl TestServer {
         extend: impl FnOnce(&mut Registry),
     ) -> Self {
         let home = tempfile::tempdir().unwrap();
+        stub_providers(home.path());
         let mut options = options(home.path(), 0);
         tweak(&mut options);
         let app = App::open(options).unwrap();
