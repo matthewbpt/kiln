@@ -119,6 +119,12 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      # This distribution's git (2.34) is the oldest Kiln runs.
+      - name: Test against the oldest git
+        run: |
+          git --version
+          cargo test -p kiln-git --no-fail-fast
+
       - name: Build packages
         run: scripts/package-linux.sh
 
@@ -126,12 +132,6 @@ jobs:
         run: |
           scripts/check-linux-package.sh
           dpkg-deb -f target/release/packages/*.deb Depends
-
-      # This distribution's git (2.34) is the oldest Kiln runs.
-      - name: Test against the oldest git
-        run: |
-          git --version
-          cargo test -p kiln-git --no-fail-fast
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
