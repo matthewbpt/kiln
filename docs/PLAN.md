@@ -23,6 +23,7 @@ Status: `todo` / `wip`. When a ticket is merged to main, move its row to [`DONE.
 | USE4 | kiln-providers, kiln-protocol, kiln-server, kiln-client, kiln-app | **Antigravity and Mistral Vibe usage.** Show history and account limits in Settings → Usage, and surface current usage on hover and click of the composer context number. Spec: [`USE4`](specs/USE4-antigravity-vibe-usage.md) | todo |
 | IMG1 | kiln-app | View sent image attachments by clicking them. Spec: [`IMG1`](specs/IMG1-image-viewer.md) | todo |
 | FLK3 | kiln-app | Intermittent hang: `cargo test --workspace --no-fail-fast` sat ~17 min in `tests/client_backend.rs` `a_remote_terminal_streams_a_servers_shell_into_the_vt_and_takes_input` (seen once on 2026-12-15, MSI3 branch; the same run also failed `kiln-server` `http_orchestration::snapshots_over_http_match_the_ts_schemas_and_the_socket` once with a timestamp mismatch, 3/3 green on rerun). Not reproduced: the test alone passes in ~1 s, and the whole `client_backend` binary passed 3/3 on the branch and 3/3 on a clean `main`, so the machine was probably under load from other sessions' builds. Repro to try: run the full workspace tests while another heavy build runs; the test awaits terminal output with no deadline (check `kiln-app/tests/client_backend.rs`), so give it one | todo |
+| PRW1 | kiln-protocol, kiln-domain, kiln-store, kiln-server, kiln-client, kiln-app | Pull request watches wake the agent, as T3's `PullRequestWatchReactor` does | wip |
 
 ## Backlog
 
@@ -31,7 +32,7 @@ Updated 2026-12-10.
 
 **Dogfooding gaps, nice to have** (MCP tools T3 has and Kiln lacks; checked 2026-12-03):
 
-- Pull-request tools: `pull_request_create` / `read` / `review` / `respond` / `merge` / `update`, `write_pull_request_guides`, `ci_logs`, `ci_rerun`. Watches that wake the agent are under Later.
+- Pull-request tools: `pull_request_create` / `read` / `review` / `respond` / `merge` / `update`, `write_pull_request_guides`, `ci_logs`, `ci_rerun`.
 - Scheduled-task tools (F10 left them out): `schedule_task`, `list_scheduled_tasks`, `run_scheduled_task_now`, `delete_scheduled_task`; webhook triggers.
 - More thread and orchestration tools: `t3_thread_configure`, `t3_thread_transfer`, `t3_thread_send_attachments`, `t3_queue`, `t3_pending_request`, `t3_environment_preferences_update`, `t3_workflow_stop`, `t3_attachment_*`, `t3_theme_read` / `t3_theme_set`.
 - Visual tools: the browser `preview_*` tools and `device_*` (`html_preview` / `html_render`: HTML1).
@@ -47,7 +48,6 @@ Updated 2026-12-10.
 **Later:**
 
 - Pull requests:
-  - watches that wake the agent;
   - a dialog to link a pull request by URL;
   - auto-settling threads whose pull request was found only from the branch;
   - providers other than GitHub.
