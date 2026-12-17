@@ -168,8 +168,11 @@ mod tests {
             return None;
         }
         std::fs::write(dir.join(".zshrc"), "export KILN_RC_TOKEN=from-rc\n").unwrap();
+        // Ubuntu's /etc/zsh/zshrc runs compinit, which asks a question, and so eats the command,
+        // when a system completion directory is writable by others (GitHub's runners).
+        std::fs::write(dir.join(".zshenv"), "skip_global_compinit=1\n").unwrap();
         let base_env = std::env::vars()
-            .filter(|(key, _)| key != "KILN_RC_TOKEN")
+            .filter(|(key, _)| !["KILN_RC_TOKEN", "SHELL", "ZDOTDIR"].contains(&key.as_str()))
             .chain([
                 ("SHELL".to_owned(), "/bin/zsh".to_owned()),
                 ("ZDOTDIR".to_owned(), dir.display().to_string()),

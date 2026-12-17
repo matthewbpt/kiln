@@ -87,7 +87,8 @@ linked statically, so nothing else ships. The .deb installs under `/usr`; its `D
 the Wayland client library); Mesa's EGL and Vulkan drivers are recommended. The AppImage
 (`chmod +x Kiln-*.AppImage && ./Kiln-*.AppImage`) uses AppImage's static runtime, so FUSE 3 alone
 is enough, and expects the same libraries on the host. Both need the glibc of the machine that
-built them or newer (`libc6 (>= …)` in the .deb): build on the oldest distribution you target.
+built them or newer (`libc6 (>= …)` in the .deb): build on the oldest distribution you target. CI
+builds them on Ubuntu 22.04, so its packages run with glibc 2.35 or newer (Ubuntu 22.04, Debian 12).
 
 `--deb`, `--appimage` and `--skip-build` (reuse the release binaries) narrow it down;
 `CARGO_TARGET_DIR` is respected. Building needs `dpkg-dev`, `squashfs-tools`, and `curl` once to
@@ -96,6 +97,22 @@ fetch the pinned AppImage runtime (checked against its sha256 and cached in the 
 Unlike T3 Code (`t3code://`), Kiln registers no URL scheme, so the packages declare none. If you ran
 `kiln --install-desktop-entry` before, delete `~/.local/share/applications/kiln.desktop`: it
 shadows the package's entry and launches the build it was written from.
+
+## CI
+
+`.github/workflows/ci.yml` runs the Linux job on pull requests to
+`main`, and every job on pushes to it:
+
+| Job | Runner | Does | Artifact |
+| --- | --- | --- | --- |
+| Linux | `ubuntu-24.04` | `cargo test --workspace --no-fail-fast` | |
+| Linux packages | `ubuntu:22.04` container, x86_64 | `scripts/package-linux.sh`, `scripts/check-linux-package.sh`, and `kiln-git`'s tests against that release's git | the `.deb` and AppImage |
+| macOS | `macos-26`, arm64 | the same tests, then `scripts/bundle-macos.sh` | `Kiln.app`, signed ad hoc, zipped |
+
+Artifacts are on the run's page for 7 days. The container sets the oldest distribution the packages
+run on (glibc 2.35, git 2.34). The runners have no provider CLIs or logins: tests that need them are
+`#[ignore]`d. `Kiln.app` isn't notarised: after downloading it, clear the quarantine flag with
+`xattr -dr com.apple.quarantine Kiln.app`.
 
 ## Running the server and pairing a phone
 

@@ -459,11 +459,23 @@ pub async fn add_worktree_for_branch(
     })
 }
 
+/// `git worktree list --porcelain -z`. Git before 2.36 (Ubuntu 22.04 has 2.34) has no `-z` there
+/// and exits with its usage status; its lines are the same fields.
+async fn porcelain_list(git: &Git) -> Result<String> {
+    match git.run(["worktree", "list", "--porcelain", "-z"]).await {
+        Err(GitError::Command {
+            code: Some(129), ..
+        }) => Ok(git
+            .run(["worktree", "list", "--porcelain"])
+            .await?
+            .replace('\n', "\0")),
+        listed => listed,
+    }
+}
+
 /// `git worktree list` for the repository containing `repo`, main checkout first.
 pub async fn list_worktrees(repo: &Path) -> Result<Vec<WorktreeEntry>> {
-    let out = Git::new(repo)
-        .run(["worktree", "list", "--porcelain", "-z"])
-        .await?;
+    let out = porcelain_list(&Git::new(repo)).await?;
     let mut entries = Vec::new();
     let mut current: Option<WorktreeEntry> = None;
     for field in out.split('\0') {
@@ -614,7 +626,7 @@ pub async fn is_worktree_container(root: &Path) -> bool {
         }
         Err(_) => return false,
     }
-    let Ok(worktrees) = git.run(["worktree", "list", "--porcelain", "-z"]).await else {
+    let Ok(worktrees) = porcelain_list(&git).await else {
         return false;
     };
     for worktree in worktrees

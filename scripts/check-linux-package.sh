@@ -59,7 +59,7 @@ check_tree() {
   [ -f "$metainfo" ] || fail "metainfo missing"
   if command -v appstreamcli >/dev/null 2>&1; then
     appstreamcli validate --no-net --pedantic "$metainfo" >/dev/null 2>&1 ||
-      appstreamcli validate --no-net "$metainfo" >/dev/null || fail "metainfo does not validate"
+      appstreamcli validate --no-net "$metainfo" >&2 || fail "metainfo does not validate"
     ok "metainfo validates"
   fi
 }
