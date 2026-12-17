@@ -397,6 +397,7 @@ impl App {
                 .clone()
                 .unwrap_or_else(|| usage::Roots::of_home(&user_home())),
             self.options.usage_prices.clone(),
+            self.state.orchestrator.clone(),
         );
         self.peer.register(&mut registry);
         workspace::register(&mut registry, &self.state.orchestrator);

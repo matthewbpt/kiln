@@ -22,14 +22,36 @@ use tokio::sync::mpsc;
 use crate::capabilities::ProviderCapabilities;
 use crate::error::Result;
 use crate::events::{ProviderEvent, ProviderSessionState, SessionStatus, UserInputQuestion};
+use crate::models::ProviderProbe;
 use crate::provider::{
-    EventStream, NativeThread, OpenSessionInput, ProviderAdapter, ProviderSession, RuntimeMode,
+    EventStream, NativeThread, OpenSessionInput, ProviderAdapter, ProviderInstance,
+    ProviderSession, RuntimeMode,
 };
 use crate::transport::{LaunchSpec, Launcher};
 use policy::{Disposition, PolicyContext};
 
 pub use session::AcpSessionHandle;
 pub(crate) use session::config_values;
+
+/// Read models and allowance independently. Account quotas may be available even if ACP
+/// session setup fails.
+pub(crate) async fn probe_with_usage(
+    instance: &dyn ProviderInstance,
+    cwd: PathBuf,
+) -> Result<ProviderProbe> {
+    let (models, usage) = tokio::join!(
+        instance.list_models(cwd.clone()),
+        instance.usage_limits(cwd)
+    );
+    Ok(ProviderProbe {
+        models: models.unwrap_or_else(|error| {
+            tracing::warn!(instance = %instance.id(), %error, "provider model probe failed");
+            Vec::new()
+        }),
+        usage: usage?,
+        ..ProviderProbe::default()
+    })
+}
 
 /// How a flavour reloads a native session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

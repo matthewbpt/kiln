@@ -44,6 +44,7 @@ fn provider_color(provider: UsageProviderKind, tokens: &Tokens) -> Hsla {
         UsageProviderKind::Antigravity => hex(0x8c7bd1),
         UsageProviderKind::Pi => hex(0x4d9f8a),
         UsageProviderKind::Muse => hex(0x0866ff),
+        UsageProviderKind::Vibe => hex(0xfa8517),
     }
 }
 
@@ -93,7 +94,10 @@ impl Workspace {
                 id: environment.id.clone(),
                 label: environment.label.clone(),
                 connection: environment.connection,
-                providers: self.state.catalog_for(&environment.id).instances().to_vec(),
+                providers: self
+                    .state
+                    .providers_reporting_status(&environment.id)
+                    .to_vec(),
             })
             .collect()
     }

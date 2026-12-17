@@ -20,6 +20,8 @@
 
 pub mod policy;
 
+mod usage;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -33,7 +35,7 @@ use crate::acp::{
 use crate::capabilities::*;
 use crate::error::Result;
 use crate::events::{UserInputOption, UserInputQuestion};
-use crate::models::ProviderModel;
+use crate::models::{ProviderModel, ProviderProbe, UsageProbe};
 use crate::provider::{
     EventStream, InstanceConfig, NativeThread, OpenSessionInput, ProviderAdapter, ProviderDriver,
     ProviderInstance, ProviderSession, RuntimeMode, driver_kind,
@@ -287,11 +289,21 @@ impl ProviderDriver for AntigravityDriver {
                 .binary_path
                 .clone()
                 .unwrap_or_else(|| PathBuf::from("agy")),
+            gemini_dir: config
+                .env
+                .iter()
+                .rev()
+                .find(|(key, _)| key == "GEMINI_HOME")
+                .map(|(_, value)| PathBuf::from(value)),
             env: config.env.clone(),
             ..Default::default()
         };
         Ok(Arc::new(AntigravityInstance {
             id: config.instance_id,
+            quota: (
+                adapter_config.binary_path.clone(),
+                adapter_config.env.clone(),
+            ),
             adapter: Arc::new(antigravity_adapter(
                 adapter_config,
                 Arc::new(ProcessLauncher),
@@ -301,12 +313,21 @@ impl ProviderDriver for AntigravityDriver {
 }
 
 pub struct AntigravityInstance {
+    quota: (PathBuf, Vec<(String, String)>),
     id: String,
     adapter: Arc<AcpAdapter>,
 }
 
 #[async_trait]
 impl ProviderInstance for AntigravityInstance {
+    async fn usage_limits(&self, cwd: PathBuf) -> Result<Option<UsageProbe>> {
+        Ok(Some(usage::probe(&self.quota.0, &self.quota.1, &cwd).await))
+    }
+
+    async fn probe(&self, cwd: PathBuf) -> Result<ProviderProbe> {
+        crate::acp::probe_with_usage(self, cwd).await
+    }
+
     fn id(&self) -> &str {
         &self.id
     }

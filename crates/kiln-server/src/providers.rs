@@ -17,8 +17,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use kiln_providers::models::{
-    ProviderModel, ProviderProbe, ProviderSkill, ProviderSlashCommand, UsageProbe,
-    UsageUnavailableReason,
+    ProviderModel, ProviderSkill, ProviderSlashCommand, UsageProbe, UsageUnavailableReason,
 };
 use kiln_providers::provider::{InstanceConfig, ProviderDriver, ProviderInstance, driver_kind};
 use serde_json::{Value, json};
@@ -182,6 +181,11 @@ impl UsageLimits {
                     .as_f64()
                     .is_some_and(|used| used >= 100.0)
                     && !(codex_plan && window["id"] == "individual")
+                    && (driver != "antigravity"
+                        || kiln_protocol::usage::antigravity_window_applies(
+                            window["id"].as_str().unwrap_or_default(),
+                            model,
+                        ))
                     && window["modelIds"]
                         .as_array()
                         .is_none_or(|ids| ids.iter().any(|id| id == model))
@@ -197,7 +201,7 @@ impl UsageLimits {
     }
 
     /// `makeUsageLimits`: session, weekly, monthly, other; then by id.
-    fn sort(&mut self) {
+    fn sort(&mut self, antigravity: bool) {
         let order = |window: &Value| match window["kind"].as_str() {
             Some("session") => 0,
             Some("weekly") => 1,
@@ -205,8 +209,49 @@ impl UsageLimits {
             _ => 3,
         };
         self.windows.sort_by(|a, b| {
-            order(a)
-                .cmp(&order(b))
+            let group = |window: &Value| {
+                let id = window["id"].as_str().unwrap_or_default();
+                let prefix = id
+                    .rsplit_once('-')
+                    .filter(|(prefix, suffix)| !prefix.is_empty() && !suffix.is_empty())
+                    .map_or(String::new(), |(prefix, _)| prefix.to_lowercase());
+                let label = window["label"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .split_once(" · ")
+                    .map_or(String::new(), |(group, _)| group.trim().to_lowercase());
+                let rank = if prefix == "gemini"
+                    || prefix.starts_with("gemini-")
+                    || label.starts_with("gemini")
+                {
+                    0
+                } else if prefix == "3p"
+                    || prefix.starts_with("3p-")
+                    || label.contains("claude")
+                    || label.contains("gpt")
+                {
+                    1
+                } else {
+                    2
+                };
+                let key = if label.is_empty() || label == "antigravity" {
+                    if prefix.is_empty() {
+                        id.to_lowercase()
+                    } else {
+                        prefix
+                    }
+                } else {
+                    label
+                };
+                (rank, key)
+            };
+            let grouped = if antigravity {
+                group(a).cmp(&group(b))
+            } else {
+                std::cmp::Ordering::Equal
+            };
+            grouped
+                .then_with(|| order(a).cmp(&order(b)))
                 .then_with(|| a["id"].as_str().cmp(&b["id"].as_str()))
         });
     }
@@ -332,7 +377,7 @@ impl ProviderRegistry {
                 return;
             }
             next.checked_at = checked_at.to_owned();
-            next.sort();
+            next.sort(false);
             usage.insert(instance_id.to_owned(), next);
         }
         self.changes.send_modify(|revision| *revision += 1);
@@ -341,7 +386,13 @@ impl ProviderRegistry {
     /// Takes what a probe read of the account's allowance (`resolveUsageLimitsAfterProbe`): a
     /// reading replaces the windows, an account without windows clears them, and a probe that
     /// failed keeps the last good reading.
-    fn apply_usage_probe(&self, instance_id: &str, probe: &UsageProbe, checked_at: &str) {
+    fn apply_usage_probe(
+        &self,
+        instance_id: &str,
+        driver: &str,
+        probe: &UsageProbe,
+        checked_at: &str,
+    ) {
         let probed = match probe {
             UsageProbe::Windows {
                 windows,
@@ -368,7 +419,7 @@ impl ProviderRegistry {
             }
         };
         let mut probed = probed;
-        probed.sort();
+        probed.sort(driver == "antigravity");
         let mut usage = self.usage.write().unwrap();
         let keep = usage.get(instance_id).is_some_and(|published| {
             published.unavailable.is_none()
@@ -380,6 +431,21 @@ impl ProviderRegistry {
         usage.insert(instance_id.to_owned(), probed);
         drop(usage);
         self.changes.send_modify(|revision| *revision += 1);
+    }
+
+    fn publish_usage(&self, spec: &ProviderInstanceSpec, probe: &UsageProbe) {
+        let entries = self.entries.read().unwrap();
+        if entries.iter().filter_map(Entry::usable).any(|current| {
+            current.instance_id == spec.instance_id
+                && Arc::ptr_eq(&current.instance, &spec.instance)
+        }) {
+            self.apply_usage_probe(
+                &spec.instance_id,
+                &spec.driver,
+                probe,
+                &kiln_protocol::time::Timestamp::from(chrono::Utc::now()).to_string(),
+            );
+        }
     }
 
     /// Re-reads the provider instance settings. Instances whose adapter settings (binary,
@@ -424,8 +490,13 @@ impl ProviderRegistry {
                     };
                     self.composer.write().unwrap().remove(&entry.instance_id);
                     self.auth.write().unwrap().remove(&entry.instance_id);
+                    self.usage.write().unwrap().remove(&entry.instance_id);
                 }
             }
+            self.usage.write().unwrap().retain(|id, _| {
+                next.iter()
+                    .any(|entry| entry.enabled && entry.instance_id == *id)
+            });
             *entries = next;
             changed
         };
@@ -475,6 +546,16 @@ impl ProviderRegistry {
                     e.config.as_ref().map(|c| c.env.clone()).unwrap_or_default(),
                 )
             })
+            .collect()
+    }
+
+    pub(crate) fn disabled_instance_ids(&self, driver: &str) -> Vec<String> {
+        self.entries
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry.driver == driver && !entry.enabled)
+            .map(|entry| entry.instance_id.clone())
             .collect()
     }
 
@@ -563,6 +644,16 @@ impl ProviderRegistry {
             let name = selected["model"]
                 .as_str()
                 .filter(|model| !model.trim().is_empty())?;
+            let allowance_model = if entry.driver == "antigravity"
+                && matches!(name, "default" | "antigravity-default")
+            {
+                models
+                    .iter()
+                    .find(|model| model.is_default == Some(true) && model.slug != name)
+                    .map_or(name, |model| model.slug.as_str())
+            } else {
+                name
+            };
             if models
                 .iter()
                 .any(|model| model.slug == name && model.supports_text_generation == Some(false))
@@ -571,7 +662,7 @@ impl ProviderRegistry {
                     .read()
                     .unwrap()
                     .get(&entry.instance_id)
-                    .is_some_and(|usage| usage.exhausted_for(&entry.driver, name, now))
+                    .is_some_and(|usage| usage.exhausted_for(&entry.driver, allowance_model, now))
             {
                 return None;
             }
@@ -665,11 +756,7 @@ impl ProviderRegistry {
                         }
                     }
                     if let Some(usage) = &probe.usage {
-                        self.apply_usage_probe(
-                            &spec.instance_id,
-                            usage,
-                            &kiln_protocol::time::Timestamp::from(chrono::Utc::now()).to_string(),
-                        );
+                        self.publish_usage(spec, usage);
                     }
                     if let Some(auth) = probe.auth {
                         let mut known = self.auth.write().unwrap();
@@ -707,14 +794,8 @@ impl ProviderRegistry {
     pub async fn probe_usage(&self, cwd: PathBuf, instance: Option<&str>) {
         let specs = self.specs().into_iter();
         for spec in specs.filter(|spec| instance.is_none_or(|id| spec.instance_id == id)) {
-            match spec.instance.probe(cwd.clone()).await {
-                Ok(ProviderProbe {
-                    usage: Some(usage), ..
-                }) => self.apply_usage_probe(
-                    &spec.instance_id,
-                    &usage,
-                    &kiln_protocol::time::Timestamp::from(chrono::Utc::now()).to_string(),
-                ),
+            match spec.instance.usage_limits(cwd.clone()).await {
+                Ok(Some(usage)) => self.publish_usage(&spec, &usage),
                 Ok(_) => {}
                 Err(error) => {
                     tracing::warn!(instance = %spec.instance_id, %error, "usage probe failed")
@@ -1213,6 +1294,7 @@ mod tests {
         let registry = registry();
         registry.apply_usage_probe(
             "i",
+            "codex",
             &UsageProbe::Windows {
                 windows: vec![
                     window("monthly_spend", UsageWindowKind::Monthly, 3.0, None),
@@ -1252,6 +1334,7 @@ mod tests {
         let registry = registry();
         registry.apply_usage_probe(
             "i",
+            "codex",
             &UsageProbe::Windows {
                 windows: vec![window(
                     "five_hour",
@@ -1288,6 +1371,7 @@ mod tests {
         let registry = registry();
         registry.apply_usage_probe(
             "i",
+            "codex",
             &UsageProbe::Unavailable {
                 reason: UsageUnavailableReason::Unsupported,
                 message: None,
@@ -1325,6 +1409,7 @@ mod tests {
         let registry = registry();
         registry.apply_usage_probe(
             "i",
+            "codex",
             &UsageProbe::Windows {
                 windows: vec![window("five_hour", UsageWindowKind::Session, 71.0, None)],
                 zero_spend_cap: false,
@@ -1333,6 +1418,7 @@ mod tests {
         );
         registry.apply_usage_probe(
             "i",
+            "codex",
             &UsageProbe::Unavailable {
                 reason: UsageUnavailableReason::ProbeFailed,
                 message: Some("timed out".into()),
