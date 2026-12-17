@@ -1,0 +1,233 @@
+{
+ "data": {
+  "viewer": {
+   "login": "octo"
+  },
+  "repository": {
+   "pullRequest": {
+    "url": "https://github.com/acme/app/pull/5",
+    "state": "OPEN",
+    "baseRefName": "main",
+    "headRefOid": "c875dd69e1387455a0b0d1d6856a862995536bc1",
+    "mergeable": "CONFLICTING",
+    "mergeCommit": null,
+    "mergedBy": null,
+    "author": {
+     "login": "octo"
+    },
+    "mergeQueueRemovals": {
+     "nodes": [
+      {
+       "__typename": "RemovedFromMergeQueueEvent",
+       "id": "RFMQE_1",
+       "createdAt": "2026-12-16T11:00:00Z",
+       "reason": "Merge conflict"
+      }
+     ]
+    },
+    "commits": {
+     "nodes": [
+      {
+       "commit": {
+        "statusCheckRollup": {
+         "contexts": {
+          "pageInfo": {
+           "hasNextPage": false
+          },
+          "nodes": [
+           {
+            "__typename": "CheckRun",
+            "name": "Linux",
+            "status": "COMPLETED",
+            "conclusion": "SUCCESS",
+            "detailsUrl": "https://github.com/acme/app/actions/runs/49766415743/job/153313879228",
+            "isRequired": true,
+            "startedAt": "2026-12-16T09:40:36Z",
+            "completedAt": "2026-12-16T10:15:52Z",
+            "checkSuite": {
+             "workflowRun": {
+              "workflow": {
+               "name": "CI"
+              }
+             }
+            }
+           },
+           {
+            "__typename": "CheckRun",
+            "name": "Linux packages",
+            "status": "COMPLETED",
+            "conclusion": "SKIPPED",
+            "detailsUrl": "https://github.com/acme/app/actions/runs/49766415743/job/153313882692",
+            "isRequired": false,
+            "startedAt": "2026-12-16T09:40:33Z",
+            "completedAt": "2026-12-16T09:40:33Z",
+            "checkSuite": {
+             "workflowRun": {
+              "workflow": {
+               "name": "CI"
+              }
+             }
+            }
+           },
+           {
+            "__typename": "CheckRun",
+            "name": "macOS",
+            "status": "COMPLETED",
+            "conclusion": "SKIPPED",
+            "detailsUrl": "https://github.com/acme/app/actions/runs/49766415743/job/153313881949",
+            "isRequired": false,
+            "startedAt": "2026-12-16T09:40:33Z",
+            "completedAt": "2026-12-16T09:40:33Z",
+            "checkSuite": {
+             "workflowRun": {
+              "workflow": {
+               "name": "CI"
+              }
+             }
+            }
+           },
+           {
+            "__typename": "CheckRun",
+            "name": "Linux",
+            "status": "COMPLETED",
+            "conclusion": "FAILURE",
+            "detailsUrl": "https://github.com/acme/app/actions/runs/49766400000/job/153313800000",
+            "isRequired": true,
+            "startedAt": "2026-12-16T09:00:00Z",
+            "completedAt": "2026-12-16T09:30:00Z",
+            "checkSuite": {
+             "workflowRun": {
+              "workflow": {
+               "name": "CI"
+              }
+             }
+            }
+           },
+           {
+            "__typename": "StatusContext",
+            "context": "ci/deploy",
+            "state": "PENDING",
+            "targetUrl": "https://deploy.example/5",
+            "isRequired": false,
+            "createdAt": "2026-12-16T10:00:00Z"
+           },
+           {
+            "__typename": "CheckRun",
+            "name": "Approve me",
+            "status": "COMPLETED",
+            "conclusion": "ACTION_REQUIRED",
+            "detailsUrl": "https://github.com/acme/app/actions/runs/49766499999",
+            "isRequired": false,
+            "startedAt": null,
+            "completedAt": "2026-12-16T10:01:00Z",
+            "checkSuite": {
+             "workflowRun": {
+              "workflow": {
+               "name": "Gated"
+              }
+             }
+            }
+           }
+          ]
+         }
+        }
+       }
+      }
+     ]
+    },
+    "comments": {
+     "totalCount": 2,
+     "nodes": [
+      {
+       "id": "IC_1",
+       "author": {
+        "login": "reviewer"
+       },
+       "body": "Looks good, one nit.",
+       "createdAt": "2026-12-16T10:20:00Z",
+       "lastEditedAt": null,
+       "url": "https://github.com/acme/app/pull/5#issuecomment-1",
+       "isMinimized": false
+      },
+      {
+       "id": "IC_2",
+       "author": {
+        "login": "spammer"
+       },
+       "body": "buy now",
+       "createdAt": "2026-12-16T10:21:00Z",
+       "lastEditedAt": null,
+       "url": "https://github.com/acme/app/pull/5#issuecomment-2",
+       "isMinimized": true
+      }
+     ]
+    },
+    "reviews": {
+     "totalCount": 3,
+     "nodes": [
+      {
+       "id": "PRR_1",
+       "author": {
+        "login": "reviewer"
+       },
+       "body": "",
+       "state": "CHANGES_REQUESTED",
+       "submittedAt": "2026-12-16T10:30:00Z",
+       "lastEditedAt": null,
+       "url": "https://github.com/acme/app/pull/5#pullrequestreview-1",
+       "isMinimized": false
+      },
+      {
+       "id": "PRR_2",
+       "author": {
+        "login": "reviewer"
+       },
+       "body": "",
+       "state": "COMMENTED",
+       "submittedAt": "2026-12-16T10:31:00Z",
+       "lastEditedAt": null,
+       "url": "https://github.com/acme/app/pull/5#pullrequestreview-2",
+       "isMinimized": false
+      },
+      {
+       "id": "PRR_3",
+       "author": {
+        "login": "reviewer"
+       },
+       "body": "Pending draft",
+       "state": "PENDING",
+       "submittedAt": null,
+       "lastEditedAt": null,
+       "url": "https://github.com/acme/app/pull/5#pullrequestreview-3",
+       "isMinimized": false
+      }
+     ]
+    },
+    "reviewThreads": {
+     "totalCount": 1,
+     "nodes": [
+      {
+       "path": "src/lib.rs",
+       "comments": {
+        "totalCount": 1,
+        "nodes": [
+         {
+          "id": "PRRC_1",
+          "author": {
+           "login": "reviewer"
+          },
+          "body": "Rename this.",
+          "createdAt": "2026-12-16T10:31:00Z",
+          "lastEditedAt": "2026-12-16T10:40:00Z",
+          "url": "https://github.com/acme/app/pull/5#discussion_r1",
+          "isMinimized": false
+         }
+        ]
+       }
+      }
+     ]
+    }
+   }
+  }
+ }
+}

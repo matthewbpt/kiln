@@ -155,6 +155,21 @@ pub struct CreatedIssue {
     pub url: String,
 }
 
+/// What a watch reads of a pull request: its state, how it ended, and (while open) what the
+/// watch rules judge ([`kiln_domain::pull_request_watch::WatchRead`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct WatchDetail {
+    pub state: PullRequestState,
+    pub base_branch: String,
+    pub merge_commit_sha: Option<String>,
+    /// The login of whoever merged it.
+    pub merged_by: Option<String>,
+    pub read: kiln_domain::pull_request_watch::WatchRead,
+    /// Every comment and review on the pull request, oldest first; `None` when the host could
+    /// not list them, so the watch keeps its watermark.
+    pub remarks: Option<Vec<kiln_domain::pull_request_watch::Remark>>,
+}
+
 /// Why the host could not answer.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum SourceError {
@@ -229,6 +244,17 @@ pub trait SourceControl: Debug + Send + Sync + 'static {
     ) -> Result<String, SourceError>;
 
     async fn availability(&self, host: &str) -> Availability;
+
+    /// Reads what a watch needs of one pull request: checks with their required flags, comments
+    /// and reviews, mergeability, the merge queue, and who the server reads as.
+    async fn watch_detail(
+        &self,
+        _cwd: &Path,
+        _key: &PullRequestKey,
+        _url: &str,
+    ) -> Result<WatchDetail, SourceError> {
+        Err(SourceError::UnknownProvider)
+    }
 
     /// Reads one issue and its comments. `cwd` is a checkout of the project that serves it.
     async fn issue(&self, cwd: &Path, target: &IssueTarget) -> Result<IssueRead, SourceError>;

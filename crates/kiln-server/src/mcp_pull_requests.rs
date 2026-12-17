@@ -321,8 +321,9 @@ impl OrchestratorApi {
     }
 
     /// `PullRequestWatchService.setWatching`: records the watch (linking the pull request first
-    /// if needed). A pull request that already ended is reported instead of watched. Nothing wakes
-    /// the agent from a watch yet (see `docs/reference/pull-requests.md` §8).
+    /// if needed); the watch reactor wakes the agent from it. A pull request that already ended
+    /// is reported instead of watched. A start never registers after a later stop
+    /// ([`crate::pull_requests::WatchCalls`]).
     async fn set_watching(
         &self,
         caller: &CallerContext,
@@ -336,6 +337,10 @@ impl OrchestratorApi {
             .await?;
         let host = self.project_host(&thread.thread.project_id).await;
         let target = resolve(&target, host.as_deref())?;
+        let mut call = self.watch_calls.begin(
+            format!("{}\u{0}{}", thread.thread.id, target.key.id()),
+            watching,
+        );
         if watching && is_subagent(&thread) {
             return Err(McpFailure::invalid_request(
                 "This thread is a subagent; its parent thread watches pull requests.",
@@ -373,6 +378,32 @@ impl OrchestratorApi {
             checks_pending = Some(read.checks_state == Some(ChecksState::Pending));
             checks_state = read.checks_state;
         }
+        let watching_now = |links: &[kiln_protocol::orchestration::PullRequestLink]| {
+            visible_links(links).any(|l| l.key().same_as(&target.key) && l.watch.is_some())
+        };
+        if watching && call.overtaken() {
+            // A stop that arrived after this start already ran; it stands.
+            let current = self.projection(&thread.thread.id).await?;
+            let mut result = identity(&target);
+            result["watching"] = json!(watching_now(&current.thread.links()));
+            result["wasWatching"] = json!(was_watching);
+            return Ok(result);
+        }
+        let expected_ended_watch = watching.then(|| {
+            call.expected_ended_watch(
+                before
+                    .as_ref()
+                    .and_then(|l| l.watch.as_ref())
+                    .map(|w| w.started_at.as_str()),
+                before
+                    .as_ref()
+                    .and_then(|l| l.ended_watch.as_ref())
+                    .map(|w| w.started_at.as_str()),
+            )
+        });
+        if !watching {
+            call.stopping();
+        }
         self.dispatch_pull_request(Command::ThreadPullRequestWatch {
             command_id: format!(
                 "server:mcp-pr-watch:{}:{}",
@@ -390,6 +421,7 @@ impl OrchestratorApi {
                 PullRequestWatchUntil::Merged => WatchUntil::Merged,
             }),
             checks_pending: if watching { checks_pending } else { None },
+            expected_ended_watch,
             link: watching.then(|| WatchLinkRequest {
                 url: target.url.clone(),
                 source: LinkSource::Agent,
@@ -398,9 +430,8 @@ impl OrchestratorApi {
         })
         .await?;
         let after = self.projection(&thread.thread.id).await?;
-        let links = after.thread.links();
-        let now_watching =
-            visible_links(&links).any(|l| l.key().same_as(&target.key) && l.watch.is_some());
+        let now_watching = watching_now(&after.thread.links());
+        drop(call);
         let mut result = identity(&target);
         result["watching"] = json!(now_watching);
         result["wasWatching"] = json!(was_watching);
