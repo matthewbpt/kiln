@@ -9,6 +9,7 @@ use tokio::process::Command;
 
 use crate::events::{UsageWindow, UsageWindowKind};
 use crate::models::{UsageProbe, UsageUnavailableReason};
+use crate::process::Supervisor;
 
 const FAILED: &str = "Could not read Antigravity limits. Refresh provider status to retry.";
 const UPDATE: &str = "Update Antigravity to 1.5.22 or newer to see limits.";
@@ -21,7 +22,12 @@ fn unavailable(reason: UsageUnavailableReason, message: &str) -> UsageProbe {
     }
 }
 
-pub(super) async fn probe(binary: &Path, env: &[(String, String)], cwd: &Path) -> UsageProbe {
+pub(super) async fn probe(
+    binary: &Path,
+    env: &[(String, String)],
+    processes: &Supervisor,
+    cwd: &Path,
+) -> UsageProbe {
     use UsageUnavailableReason::{ProbeFailed, Unsupported};
 
     let var = |name: &str| {
@@ -57,8 +63,7 @@ pub(super) async fn probe(binary: &Path, env: &[(String, String)], cwd: &Path) -
         .current_dir(cwd)
         .envs(env.iter().map(|(key, value)| (key, value)))
         .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
+        .stdin(Stdio::null());
     let mut isolated_home = None;
     if let Some(token) = gemini.map(|dir| dir.join("antigravity-acp/antigravity-oauth-token")) {
         if token.is_file() {
@@ -82,7 +87,7 @@ pub(super) async fn probe(binary: &Path, env: &[(String, String)], cwd: &Path) -
             return unavailable(Unsupported, SIGN_IN);
         }
     }
-    let output = tokio::time::timeout(Duration::from_secs(30), cli.output()).await;
+    let output = tokio::time::timeout(Duration::from_secs(30), processes.output(cli)).await;
     drop(isolated_home);
     let Ok(Ok(output)) = output else {
         return unavailable(ProbeFailed, FAILED);
@@ -213,7 +218,9 @@ JSON
             "GEMINI_HOME".into(),
             profile.parent().unwrap().display().to_string(),
         ));
-        let UsageProbe::Windows { windows, .. } = probe(&binary, &env, temp.path()).await else {
+        let UsageProbe::Windows { windows, .. } =
+            probe(&binary, &env, &Default::default(), temp.path()).await
+        else {
             panic!("expected quota windows");
         };
         assert_eq!(windows[0].label, "Gemini Models · 5-hour");

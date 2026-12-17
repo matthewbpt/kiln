@@ -7,15 +7,21 @@ use serde_json::{Value, json};
 
 use crate::events::{UsageWindow, UsageWindowKind};
 use crate::models::{UsageProbe, UsageUnavailableReason};
+use crate::process::Supervisor;
 use crate::transport::{LaunchSpec, Launcher, ProcessLauncher, Transport};
 
-pub(super) async fn probe(binary: &Path, env: &[(String, String)], cwd: PathBuf) -> UsageProbe {
+pub(super) async fn probe(
+    binary: &Path,
+    env: &[(String, String)],
+    processes: &Supervisor,
+    cwd: PathBuf,
+) -> UsageProbe {
     let mut program = binary.with_file_name("vibe-app-server");
     if program.components().count() > 1 && !program.is_file() {
         program = PathBuf::from("vibe-app-server");
     }
     let reading = tokio::time::timeout(Duration::from_secs(15), async {
-        let mut wire = ProcessLauncher
+        let mut wire = ProcessLauncher::new(processes.clone())
             .launch(LaunchSpec {
                 program,
                 args: Vec::new(),
@@ -122,8 +128,13 @@ case "$account" in *'"method":"account/read"'*'"sessionId":"fixture"'*) ;; *) ex
 printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"account":{"status":"ready","budget":{"usagePercentage":34,"resetAt":"2027-01-11T00:00:00Z"}}}}'
 "#).unwrap();
         std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let UsageProbe::Windows { windows, .. } =
-            probe(&dir.path().join("vibe-acp"), &[], dir.path().to_owned()).await
+        let UsageProbe::Windows { windows, .. } = probe(
+            &dir.path().join("vibe-acp"),
+            &[],
+            &Default::default(),
+            dir.path().to_owned(),
+        )
+        .await
         else {
             panic!("expected an account budget");
         };

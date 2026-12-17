@@ -370,9 +370,10 @@ impl ServerControl {
         .map_err(|error| format!("Could not save the setting: {error}"))
     }
 
-    /// Stops the in-process server (if any).
+    /// Stops the in-process server (if any) and its providers. A second call waits for the first.
     pub async fn shutdown(&self) {
-        if let Some(server) = self.running.lock().await.take() {
+        let mut running = self.running.lock().await;
+        if let Some(server) = running.take() {
             server.shutdown().await;
         }
     }

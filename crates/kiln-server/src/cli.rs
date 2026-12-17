@@ -204,6 +204,8 @@ async fn serve(home: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
             control_url: None,
         });
     }
+    // Listening before anything starts, so that no signal ends the server with providers running.
+    let stop = stop_signal()?;
     let app = App::open(options)?;
     let environment_id = app.environment().environment_id.clone();
     let registry = app.default_registry();
@@ -244,9 +246,22 @@ async fn serve(home: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
             }
         }
     });
-    tokio::signal::ctrl_c().await?;
+    stop.await;
     server.shutdown().await;
     Ok(())
+}
+
+/// Resolves on SIGINT or SIGTERM. The signals are caught from this call on.
+pub fn stop_signal() -> std::io::Result<impl Future<Output = i32>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    Ok(async move {
+        tokio::select! {
+            _ = interrupt.recv() => libc::SIGINT,
+            _ = terminate.recv() => libc::SIGTERM,
+        }
+    })
 }
 
 /// The auth key in the file `source`, or on `stdin` for `-`. Never echoed anywhere.

@@ -44,6 +44,8 @@ pub struct InstanceConfig {
     pub env: Vec<(String, String)>,
     /// Extra CLI arguments for each session's process (T3's `launchArgs`, already split).
     pub launch_args: Vec<String>,
+    /// What this instance's processes run under.
+    pub processes: crate::process::Supervisor,
 }
 
 /// One configured provider instance.

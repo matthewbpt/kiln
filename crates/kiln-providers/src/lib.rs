@@ -14,6 +14,7 @@ pub mod jsonrpc;
 pub mod models;
 mod oauth;
 pub mod pending;
+pub mod process;
 pub mod provider;
 pub mod replay;
 pub mod skills;

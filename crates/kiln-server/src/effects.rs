@@ -828,6 +828,8 @@ impl OrchestratorEffects {
             title: Some(thread.title.clone()),
             resume_session_at,
         };
+        // Before a thread is resumed, nothing of an earlier run may still be working in it.
+        orchestrator.inner.providers.processes().recover().await;
         let (session, mut events) = spec
             .instance
             .adapter()

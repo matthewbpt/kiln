@@ -78,6 +78,9 @@ use crate::orchestrator::Orchestrator;
 use crate::providers::{ProviderRegistry, ProviderSetup};
 use crate::rpc::Registry;
 
+/// How long a shutdown waits for requests and effects, and then for sessions, to finish.
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
+
 /// Default port. T3 Code uses 3773; we stay off it so both can run side by side.
 pub const DEFAULT_PORT: u16 = 3774;
 pub use home::{HOME_ENV, default_home, env_var};
@@ -411,11 +414,13 @@ impl App {
             &mut registry,
             git_actions::Deps {
                 source: self.pull_requests.source().clone(),
-                text: self
-                    .options
-                    .text_generation
-                    .clone()
-                    .unwrap_or_else(|| Arc::new(git_actions::text::ClaudeCli::default())),
+                text: self.options.text_generation.clone().unwrap_or_else(|| {
+                    Arc::new(
+                        git_actions::text::ClaudeCli::default().supervised(
+                            self.state.orchestrator.inner.providers.processes().clone(),
+                        ),
+                    )
+                }),
                 orchestrator: self.state.orchestrator.clone(),
                 sync: self.pull_requests.clone(),
             },
@@ -462,16 +467,20 @@ impl App {
             .set(kiln_mcp::mcp_endpoint(addr));
         // Learn up front whether scratch threads are possible; configs read the answer.
         let _ = orchestrator.scratch_workspace_root().await;
+        // Providers that a crash or `kill -9` left running would go on working in the threads'
+        // checkouts.
+        orchestrator.inner.providers.processes().recover().await;
         // Settled before the first request can start a run for recovery to interrupt.
         let effect_handler = Arc::new(effects::OrchestratorEffects {
             orchestrator: orchestrator.clone(),
             titles: thread_titles::ThreadTitles {
                 settings: self.state.settings.subscribe(),
-                generator: self
-                    .options
-                    .text_generation
-                    .clone()
-                    .unwrap_or_else(|| Arc::new(git_actions::text::ClaudeCli::default())),
+                generator: self.options.text_generation.clone().unwrap_or_else(|| {
+                    Arc::new(
+                        git_actions::text::ClaudeCli::default()
+                            .supervised(orchestrator.inner.providers.processes().clone()),
+                    )
+                }),
             },
         });
         let settling = effects::recover(&orchestrator, effect_handler.as_ref()).await;
@@ -703,26 +712,43 @@ impl RunningServer {
         self.state.tailnet_status.subscribe()
     }
 
-    /// Closes every RPC socket and stops listening.
+    /// Closes every RPC socket, stops listening, and ends every provider process. Bounded: a
+    /// request or an effect that does not finish cannot keep the providers running.
     pub async fn shutdown(self) {
+        let processes = self.orchestrator.inner.providers.processes().clone();
         let _ = self.tailnet.set(None).await;
         let _ = self.shutdown.send(true);
-        let _ = self.task.await;
-        for worker in self.workers {
-            let _ = worker.await;
+        let mut tasks = self.workers;
+        tasks.push(self.task);
+        let running: Vec<_> = tasks.iter().map(|task| task.abort_handle()).collect();
+        let finished = async {
+            for task in tasks {
+                let _ = task.await;
+            }
+        };
+        if tokio::time::timeout(SHUTDOWN_WAIT, finished).await.is_err() {
+            tracing::warn!("still busy; stopping anyway");
+            running.iter().for_each(|task| task.abort());
         }
         self.terminals.shutdown();
-        for (thread_id, session) in self.orchestrator.inner.sessions.drain() {
-            self.orchestrator
-                .record_session_end(
-                    &kiln_protocol::ids::ThreadId::new(thread_id),
-                    &session,
-                    kiln_protocol::orchestration::ProviderSessionStatus::Stopped,
-                    None,
-                )
-                .await;
-            session.close().await;
+        let sessions = async {
+            for (thread_id, session) in self.orchestrator.inner.sessions.drain() {
+                self.orchestrator
+                    .record_session_end(
+                        &kiln_protocol::ids::ThreadId::new(thread_id),
+                        &session,
+                        kiln_protocol::orchestration::ProviderSessionStatus::Stopped,
+                        None,
+                    )
+                    .await;
+                session.close().await;
+            }
+        };
+        if tokio::time::timeout(SHUTDOWN_WAIT, sessions).await.is_err() {
+            tracing::warn!("a provider session did not close");
         }
+        // Whatever is left: probes and one-shot calls in flight, and stragglers of the above.
+        processes.shutdown().await;
     }
 
     pub fn orchestrator(&self) -> &Orchestrator {

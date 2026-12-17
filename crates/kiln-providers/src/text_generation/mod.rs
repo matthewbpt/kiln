@@ -12,6 +12,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use tokio::{io::AsyncWriteExt as _, process::Command};
 
+use crate::process::Supervisor;
 use crate::{
     models::{ModelSelection, ProviderModel},
     provider::{InstanceConfig, driver_kind},
@@ -76,15 +77,20 @@ fn process(config: &InstanceConfig, binary: &str, cwd: &Path) -> Command {
         .envs(config.env.iter().map(|(key, value)| (key, value)))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(Stdio::piped());
     command
 }
 
-async fn output(mut command: Command, input: &str) -> Result<Output, String> {
-    let mut child = command.spawn().map_err(|error| error.to_string())?;
-    let mut stdin = child.stdin.take().expect("piped stdin");
-    let (result, written) = tokio::join!(child.wait_with_output(), async move {
+async fn output(
+    processes: &Supervisor,
+    mut command: Command,
+    input: &str,
+) -> Result<Output, String> {
+    let mut process = processes
+        .spawn(&mut command)
+        .map_err(|error| error.to_string())?;
+    let mut stdin = process.child().stdin.take().expect("piped stdin");
+    let (result, written) = tokio::join!(process.wait_with_output(), async move {
         stdin.write_all(input.as_bytes()).await?;
         stdin.shutdown().await
     });
@@ -179,9 +185,13 @@ async fn claude(
         if persistence_flag {
             command.arg("--no-session-persistence");
         }
-        let result = output(command, if images { &stream } else { request.prompt })
-            .await
-            .and_then(|output| claude_answer(&String::from_utf8_lossy(&output.stdout)));
+        let result = output(
+            &config.processes,
+            command,
+            if images { &stream } else { request.prompt },
+        )
+        .await
+        .and_then(|output| claude_answer(&String::from_utf8_lossy(&output.stdout)));
         match result {
             Err(error)
                 if persistence_flag
@@ -283,7 +293,7 @@ async fn codex(
     let mut list = process(config, "codex", request.cwd);
     list.args(codex_args(&config.launch_args, false))
         .args(["mcp", "list", "--json"]);
-    let list = tokio::time::timeout(Duration::from_secs(10), output(list, ""))
+    let list = tokio::time::timeout(Duration::from_secs(10), output(&config.processes, list, ""))
         .await
         .map_err(|_| "Timed out listing Codex MCP servers.".to_owned())?
         .map_err(|error| format!("Could not list Codex MCP servers. {error}"))?;
@@ -367,7 +377,7 @@ async fn codex(
         command.arg("--image").arg(&image.path);
     }
     command.arg("-");
-    output(command, request.prompt).await?;
+    output(&config.processes, command, request.prompt).await?;
     let text = tokio::fs::read_to_string(answer)
         .await
         .map_err(|error| format!("Could not read Codex answer. {error}"))?;

@@ -36,6 +36,7 @@ use crate::capabilities::*;
 use crate::error::Result;
 use crate::events::{UserInputOption, UserInputQuestion};
 use crate::models::{ProviderModel, ProviderProbe, UsageProbe};
+use crate::process::Supervisor;
 use crate::provider::{
     EventStream, InstanceConfig, NativeThread, OpenSessionInput, ProviderAdapter, ProviderDriver,
     ProviderInstance, ProviderSession, RuntimeMode, driver_kind,
@@ -303,17 +304,18 @@ impl ProviderDriver for AntigravityDriver {
             quota: (
                 adapter_config.binary_path.clone(),
                 adapter_config.env.clone(),
+                config.processes.clone(),
             ),
             adapter: Arc::new(antigravity_adapter(
                 adapter_config,
-                Arc::new(ProcessLauncher),
+                Arc::new(ProcessLauncher::new(config.processes.clone())),
             )),
         }))
     }
 }
 
 pub struct AntigravityInstance {
-    quota: (PathBuf, Vec<(String, String)>),
+    quota: (PathBuf, Vec<(String, String)>, Supervisor),
     id: String,
     adapter: Arc<AcpAdapter>,
 }
@@ -321,7 +323,9 @@ pub struct AntigravityInstance {
 #[async_trait]
 impl ProviderInstance for AntigravityInstance {
     async fn usage_limits(&self, cwd: PathBuf) -> Result<Option<UsageProbe>> {
-        Ok(Some(usage::probe(&self.quota.0, &self.quota.1, &cwd).await))
+        Ok(Some(
+            usage::probe(&self.quota.0, &self.quota.1, &self.quota.2, &cwd).await,
+        ))
     }
 
     async fn probe(&self, cwd: PathBuf) -> Result<ProviderProbe> {

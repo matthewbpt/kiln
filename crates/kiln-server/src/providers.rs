@@ -19,6 +19,7 @@ use std::time::Duration;
 use kiln_providers::models::{
     ProviderModel, ProviderSkill, ProviderSlashCommand, UsageProbe, UsageUnavailableReason,
 };
+use kiln_providers::process::Supervisor;
 use kiln_providers::provider::{InstanceConfig, ProviderDriver, ProviderInstance, driver_kind};
 use serde_json::{Value, json};
 
@@ -271,6 +272,8 @@ pub(crate) struct ProviderRegistry {
     auth: RwLock<HashMap<String, Value>>,
     /// Bumped whenever what `server_providers` reports changes.
     changes: tokio::sync::watch::Sender<u64>,
+    /// What every process of every instance runs under.
+    processes: Supervisor,
 }
 
 impl ProviderRegistry {
@@ -310,10 +313,15 @@ impl ProviderRegistry {
             composer: RwLock::new(HashMap::new()),
             usage: RwLock::new(HashMap::new()),
             auth: RwLock::new(HashMap::new()),
+            processes: Supervisor::persistent(home.join("processes")),
             changes: tokio::sync::watch::channel(0).0,
         };
         registry.reconfigure();
         registry
+    }
+
+    pub fn processes(&self) -> &Supervisor {
+        &self.processes
     }
 
     /// Fires when provider statuses (models, usage limits) change.
@@ -473,6 +481,7 @@ impl ProviderRegistry {
                 driver,
                 instance.clone(),
                 previous.get(&instance.instance_id),
+                &self.processes,
             ));
         }
         let changed = {
@@ -996,7 +1005,12 @@ pub(crate) fn spawn_health_refresher(
 
 /// The registry entry for `instance`: the previous one's adapter when nothing it was made with
 /// changed, else a new adapter (none when the binary is missing).
-fn entry_for(driver: &DriverSpec, instance: ResolvedInstance, previous: Option<&Entry>) -> Entry {
+fn entry_for(
+    driver: &DriverSpec,
+    instance: ResolvedInstance,
+    previous: Option<&Entry>,
+    processes: &Supervisor,
+) -> Entry {
     let binary = instance
         .binary_path
         .clone()
@@ -1015,6 +1029,7 @@ fn entry_for(driver: &DriverSpec, instance: ResolvedInstance, previous: Option<&
         binary_path: Some(located.clone().unwrap_or_else(|| PathBuf::from(&binary))),
         env: instance.env.clone(),
         launch_args: instance.launch_args.clone(),
+        processes: processes.clone(),
     };
     let reuse = previous.filter(|p| p.config.as_ref() == Some(&config) && p.spec.is_some());
     let (spec, version, failure) = match (reuse, located) {
@@ -1107,9 +1122,8 @@ async fn check_version(config: &InstanceConfig, cwd: &Path) -> (Option<String>, 
         .arg("--version")
         .envs(config.env.iter().cloned())
         .current_dir(cwd)
-        .stdin(std::process::Stdio::null())
-        .kill_on_drop(true);
-    match tokio::time::timeout(Duration::from_secs(20), command.output()).await {
+        .stdin(std::process::Stdio::null());
+    match tokio::time::timeout(Duration::from_secs(20), config.processes.output(command)).await {
         Err(_) => (
             None,
             Some("The CLI is installed but failed to run. Timed out while running command.".into()),
