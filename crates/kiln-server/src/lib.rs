@@ -716,7 +716,12 @@ impl RunningServer {
     /// request or an effect that does not finish cannot keep the providers running.
     pub async fn shutdown(self) {
         let processes = self.orchestrator.inner.providers.processes().clone();
-        let _ = self.tailnet.set(None).await;
+        if tokio::time::timeout(SHUTDOWN_WAIT, self.tailnet.set(None))
+            .await
+            .is_err()
+        {
+            tracing::warn!("the tailnet device did not stop");
+        }
         let _ = self.shutdown.send(true);
         let mut tasks = self.workers;
         tasks.push(self.task);
@@ -731,9 +736,12 @@ impl RunningServer {
             running.iter().for_each(|task| task.abort());
         }
         self.terminals.shutdown();
-        let sessions = async {
-            for (thread_id, session) in self.orchestrator.inner.sessions.drain() {
-                self.orchestrator
+        // Together, so that one slow session does not keep the others from being closed.
+        let mut sessions = tokio::task::JoinSet::new();
+        for (thread_id, session) in self.orchestrator.inner.sessions.drain() {
+            let orchestrator = self.orchestrator.clone();
+            sessions.spawn(async move {
+                orchestrator
                     .record_session_end(
                         &kiln_protocol::ids::ThreadId::new(thread_id),
                         &session,
@@ -742,9 +750,10 @@ impl RunningServer {
                     )
                     .await;
                 session.close().await;
-            }
-        };
-        if tokio::time::timeout(SHUTDOWN_WAIT, sessions).await.is_err() {
+            });
+        }
+        let closed = async { while sessions.join_next().await.is_some() {} };
+        if tokio::time::timeout(SHUTDOWN_WAIT, closed).await.is_err() {
             tracing::warn!("a provider session did not close");
         }
         // Whatever is left: probes and one-shot calls in flight, and stragglers of the above.

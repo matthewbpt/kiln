@@ -201,7 +201,8 @@ generation, version and usage checks) starts through the registry's `Supervisor`
   agent CLIs put shell tools in groups of their own: SIGTERM, 2 s, SIGKILL. Dropping the handle
   does this on a plain thread; `Supervisor::shutdown` does it for everything and waits.
 - The server ends them on `RunningServer::shutdown` (bounded, even with a request or effect stuck).
-  `kiln-server serve` and `kiln` shut down on SIGINT and SIGTERM; `kiln` also on quit, from
+  `kiln-server serve` and `kiln` shut down on SIGINT, SIGTERM and SIGHUP (a second signal stops
+  waiting); `kiln` also on quit, from
   `on_app_quit` (macOS quit ends the process inside `run`).
 - `<home>/processes/<pid>-<start>.json` records each one and the server that owns it: pid, group,
   start time (plus boot id on Linux), executable, and a count and hash of the arguments (they can

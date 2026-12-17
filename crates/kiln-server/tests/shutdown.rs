@@ -137,6 +137,12 @@ fn sigint_ends_the_providers() {
     ends_its_providers_on(libc::SIGINT);
 }
 
+/// The terminal or SSH session that ran the server went away.
+#[test]
+fn sighup_ends_the_providers() {
+    ends_its_providers_on(libc::SIGHUP);
+}
+
 #[test]
 fn a_restart_ends_the_providers_a_killed_server_left() {
     let world = World::new();

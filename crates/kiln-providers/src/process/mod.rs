@@ -21,6 +21,9 @@ use tokio::process::{Child, Command};
 
 use tree::Tree;
 
+/// How long a launcher script is given to become the program it launches.
+const SETTLE: Duration = Duration::from_millis(500);
+
 /// Who a process is, beyond its pid, which the system reuses.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Identity {
@@ -201,6 +204,17 @@ impl Supervisor {
                 ending: false,
             },
         );
+        // For a launcher script that says nothing before it becomes something else.
+        if self.inner.registry.is_some() {
+            let inner = Arc::downgrade(&self.inner);
+            std::thread::spawn(move || {
+                std::thread::sleep(SETTLE);
+                if let Some(inner) = inner.upgrade() {
+                    refresh(&inner, id);
+                }
+            });
+        }
+        drop(state);
         Ok(Supervised {
             child: Some(child),
             id,
@@ -411,10 +425,15 @@ impl Drop for Supervised {
         let Some(mut child) = self.child.take() else {
             return;
         };
-        let start = self.inner.state().live.get_mut(&self.id).and_then(|live| {
+        let entry = self.inner.state().live.get_mut(&self.id).map(|live| {
             live.ending = true;
             live.start
         });
+        // A shutdown already ended it, and its pid may be someone else's by now.
+        let Some(start) = entry else {
+            let _ = child.try_wait();
+            return;
+        };
         // The child is not reaped yet (or its group still has members), so its pid is its own.
         let tree = Tree::of(&[(self.pid, start)]);
         tree.terminate();

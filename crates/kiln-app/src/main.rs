@@ -38,6 +38,7 @@ use kiln_app::launch::{Launch, LaunchOptions, launch};
 use kiln_app::network::Exposure;
 use kiln_app::theme;
 use kiln_app::ui::Workspace;
+use kiln_server::cli::StopSignals;
 
 /// Flags and env → how to start. `None` means the demo backend.
 fn launch_options() -> Option<LaunchOptions> {
@@ -105,19 +106,27 @@ fn init_logging() {
         .init();
 }
 
-/// Stops the server and exits on SIGINT or SIGTERM. Send it the server once it has started; a
+/// Stops the server and exits on SIGINT, SIGTERM or SIGHUP. Send it the server once it has started; a
 /// signal that arrives earlier waits for that.
 fn stop_on_signal(
     runtime: &tokio::runtime::Runtime,
 ) -> tokio::sync::oneshot::Sender<Option<Arc<ServerControl>>> {
     let (server, started) = tokio::sync::oneshot::channel::<Option<Arc<ServerControl>>>();
     let _guard = runtime.enter();
-    match kiln_server::cli::stop_signal() {
-        Ok(stop) => {
+    match StopSignals::listen() {
+        Ok(mut stop) => {
             runtime.spawn(async move {
-                let signal = stop.await;
-                if let Ok(Some(server)) = started.await {
-                    server.shutdown().await;
+                let signal = stop.next().await;
+                let stopped = async {
+                    if let Ok(Some(server)) = started.await {
+                        server.shutdown().await;
+                    }
+                };
+                // Asked again (a start or a stop that hangs): leave. The next start ends any
+                // provider left behind.
+                tokio::select! {
+                    () = stopped => {}
+                    _ = stop.next() => {}
                 }
                 std::process::exit(128 + signal);
             });
