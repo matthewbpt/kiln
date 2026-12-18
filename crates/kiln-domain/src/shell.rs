@@ -173,14 +173,16 @@ pub fn thread_shell(projection: &ThreadProjection) -> ThreadShell {
                 kiln_protocol::orchestration::PlanBody::ProposedPlan { .. }
             ) && plan.status == kiln_protocol::orchestration::PlanStatus::Active
         }),
-        pending_background_tasks: Some(
+        pending_background_tasks: Some(crate::pull_request_watch::with_watch_tasks(
             projection
                 .provider_threads
                 .iter()
                 .find(|pt| Some(&pt.id) == thread.active_provider_thread_id.as_ref())
                 .and_then(|pt| pt.pending_background_tasks.clone())
                 .unwrap_or_default(),
-        ),
+            thread.pull_requests.as_deref().unwrap_or_default(),
+            active_run.is_some(),
+        )),
         running_subagent_count,
         provider_instance_history: Some(provider_instance_history(projection)),
         goal: Some(

@@ -168,11 +168,15 @@ pub(crate) fn derive(conn: &Connection, thread: AppThread) -> Result<ThreadShell
         provider_background_tasks.iter().flatten(),
         &subagent_items,
     );
-    let pending_background_tasks = if thread.active_provider_thread_id.is_some() {
-        provider_background_tasks.into_iter().flatten().collect()
-    } else {
-        Vec::new()
-    };
+    let pending_background_tasks = kiln_domain::pull_request_watch::with_watch_tasks(
+        if thread.active_provider_thread_id.is_some() {
+            provider_background_tasks.into_iter().flatten().collect()
+        } else {
+            Vec::new()
+        },
+        thread.pull_requests.as_deref().unwrap_or_default(),
+        active.is_some(),
+    );
 
     let item_count: u64 = conn.query_row(
         "SELECT COUNT(*) FROM projection_turn_items WHERE thread_id = ?1",

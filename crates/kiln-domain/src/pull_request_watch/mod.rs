@@ -9,6 +9,7 @@
 //! T3 clients read them.
 
 mod message;
+mod tasks;
 
 use std::collections::HashSet;
 
@@ -19,6 +20,7 @@ pub use message::{
     READ_FAILURE_LIMIT, Wake, combine_wakes, end_message, give_up_message, unusable_host_message,
     watch_message,
 };
+pub use tasks::{WATCH_TASK_PREFIX, with_watch_tasks};
 
 /// Bounds consecutive comment-only wakes to stop bot reply loops; check, conflict, or push news
 /// resets it (`PULL_REQUEST_WATCH_WAKE_LIMIT`).

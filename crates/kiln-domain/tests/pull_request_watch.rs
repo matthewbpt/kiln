@@ -1261,3 +1261,102 @@ fn several_wakes_combine_with_the_closing_said_once() {
     );
     assert_eq!(combine_wakes(std::slice::from_ref(&one)), one);
 }
+
+// --- Pending background work (`orchestrationV2PendingBackgroundWork.ts` `pullRequestWatchTasks`) ---
+
+use kiln_domain::pull_request_watch::with_watch_tasks;
+use kiln_protocol::orchestration::{
+    PendingBackgroundTask, PendingBackgroundTaskKind, PullRequestLink, WatchUntil,
+};
+
+fn pr_link(number: u64, source: &str, watch: Option<PullRequestWatch>) -> PullRequestLink {
+    let mut link: PullRequestLink = serde_json::from_value(json!({
+        "host": "GitHub.com",
+        "repository": "Acme/App",
+        "number": number,
+        "url": format!("https://github.com/Acme/App/pull/{number}"),
+        "source": source,
+        "linkedAt": STARTED,
+        "snapshot": null,
+        "stack": null,
+    }))
+    .unwrap();
+    link.watch = watch;
+    link
+}
+
+fn watch_task(number: u64, awaited: bool) -> PendingBackgroundTask {
+    serde_json::from_value(json!({
+        "kind": "monitor",
+        "taskId": format!("pull-request-watch:github.com/acme/app#{number}"),
+        "description": format!("Watching pull request #{number}"),
+    }))
+    .map(|mut task: PendingBackgroundTask| {
+        task.awaited = awaited.then_some(true);
+        task
+    })
+    .unwrap()
+}
+
+#[test]
+fn a_watched_pull_request_is_pending_work_that_holds_while_its_checks_run() {
+    let finished = PullRequestWatch {
+        checks_pending: Some(false),
+        ..watch()
+    };
+    let until_merged = PullRequestWatch {
+        until: Some(WatchUntil::Merged),
+        ..finished.clone()
+    };
+    let links = [
+        pr_link(1, "manual", Some(watch())),
+        pr_link(2, "manual", Some(finished)),
+        pr_link(3, "agent", Some(until_merged)),
+        pr_link(4, "manual", None),
+        pr_link(5, "stack-dismissed", Some(watch())),
+    ];
+    let provider = serde_json::from_value::<PendingBackgroundTask>(json!({
+        "kind": "command", "taskId": "bash-1",
+    }))
+    .unwrap();
+
+    assert_eq!(
+        with_watch_tasks(vec![provider.clone()], &links, false),
+        vec![
+            provider,
+            watch_task(1, true),
+            watch_task(2, false),
+            watch_task(3, true)
+        ]
+    );
+    assert_eq!(watch_task(1, true).kind, PendingBackgroundTaskKind::Monitor);
+}
+
+#[test]
+fn a_merged_pull_requests_watch_holds_until_its_read_wakes_the_agent() {
+    let mut link = pr_link(
+        7,
+        "manual",
+        Some(PullRequestWatch {
+            checks_pending: Some(false),
+            ..watch()
+        }),
+    );
+    link.snapshot = Some(
+        serde_json::from_value(json!({
+            "state": "merged", "title": "t", "headBranch": "h", "baseBranch": "main",
+            "isDraft": false, "updatedAt": null, "syncedAt": STARTED,
+        }))
+        .unwrap(),
+    );
+    assert_eq!(
+        with_watch_tasks(vec![], &[link], false),
+        vec![watch_task(7, true)]
+    );
+}
+
+#[test]
+fn an_active_run_reports_no_watch_work() {
+    let links = [pr_link(1, "manual", Some(watch()))];
+    assert_eq!(with_watch_tasks(vec![], &links, true), vec![]);
+}
