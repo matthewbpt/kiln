@@ -581,7 +581,7 @@ fn resolve_one(instance_id: &str, instance: &Value, secrets: &Path) -> ResolvedI
     }
 }
 
-fn expand_home(path: &str) -> String {
+pub(crate) fn expand_home(path: &str) -> String {
     match path.strip_prefix('~') {
         Some(rest) if rest.is_empty() || rest.starts_with('/') => std::env::var("HOME")
             .map(|home| format!("{home}{rest}"))

@@ -44,6 +44,8 @@ pub struct InstanceConfig {
     pub env: Vec<(String, String)>,
     /// Extra CLI arguments for each session's process (T3's `launchArgs`, already split).
     pub launch_args: Vec<String>,
+    /// What this instance's processes run under.
+    pub processes: crate::process::Supervisor,
 }
 
 /// One configured provider instance.
@@ -61,6 +63,11 @@ pub trait ProviderInstance: Send + Sync {
             models: self.list_models(cwd).await?,
             ..ProviderProbe::default()
         })
+    }
+
+    /// Refreshes account allowance without opening a model probe, when supported.
+    async fn usage_limits(&self, cwd: PathBuf) -> Result<Option<crate::models::UsageProbe>> {
+        Ok(self.probe(cwd).await?.usage)
     }
 }
 

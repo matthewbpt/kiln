@@ -358,7 +358,10 @@ impl Harness {
             self.server.local_addr()
         );
         let (socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
-        Ws { socket }
+        Ws {
+            socket,
+            timeout: TIMEOUT,
+        }
     }
 }
 
@@ -370,6 +373,7 @@ pub async fn serve(home: &std::path::Path, extend: impl FnOnce(&mut Registry)) -
 }
 
 pub struct Ws {
+    pub timeout: Duration,
     pub socket: tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >,
@@ -386,7 +390,7 @@ impl Ws {
     /// Next text frame, raw.
     pub async fn recv_text(&mut self) -> String {
         loop {
-            let message = tokio::time::timeout(TIMEOUT, self.socket.next())
+            let message = tokio::time::timeout(self.timeout, self.socket.next())
                 .await
                 .expect("timed out waiting for a frame")
                 .expect("socket closed")
@@ -399,7 +403,7 @@ impl Ws {
 
     /// Next frame that is not a heartbeat `Pong`.
     pub async fn recv(&mut self) -> Value {
-        let deadline = tokio::time::Instant::now() + TIMEOUT;
+        let deadline = tokio::time::Instant::now() + self.timeout;
         loop {
             let text = tokio::time::timeout_at(deadline, self.recv_text())
                 .await
