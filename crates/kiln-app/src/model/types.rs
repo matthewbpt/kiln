@@ -78,6 +78,9 @@ pub struct Environment {
     /// `Some` means it can start a thread without a project, and the project whose folder this
     /// is *is* that "No project" project.
     pub scratch_root: Option<String>,
+    /// It wakes agents from pull request watches (`threadPullRequestWatch` in its descriptor),
+    /// so its threads offer Watch for changes / Stop watching.
+    pub pull_request_watch: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]

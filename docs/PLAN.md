@@ -23,7 +23,6 @@ Status: `todo` / `wip`. When a ticket is merged to main, move its row to [`DONE.
 | USE4 | kiln-providers, kiln-protocol, kiln-server, kiln-client, kiln-app | **Antigravity and Mistral Vibe usage.** Show history and account limits in Settings → Usage, and surface current usage on hover and click of the composer context number. Spec: [`USE4`](specs/USE4-antigravity-vibe-usage.md) | todo |
 | IMG1 | kiln-app | View sent image attachments by clicking them. Spec: [`IMG1`](specs/IMG1-image-viewer.md) | todo |
 | FLK3 | kiln-app | Intermittent hang: `cargo test --workspace --no-fail-fast` sat ~17 min in `tests/client_backend.rs` `a_remote_terminal_streams_a_servers_shell_into_the_vt_and_takes_input` (seen once on 2026-12-15, MSI3 branch; the same run also failed `kiln-server` `http_orchestration::snapshots_over_http_match_the_ts_schemas_and_the_socket` once with a timestamp mismatch, 3/3 green on rerun). Not reproduced: the test alone passes in ~1 s, and the whole `client_backend` binary passed 3/3 on the branch and 3/3 on a clean `main`, so the machine was probably under load from other sessions' builds. Repro to try: run the full workspace tests while another heavy build runs; the test awaits terminal output with no deadline (check `kiln-app/tests/client_backend.rs`), so give it one | todo |
-| PRW1 | kiln-protocol, kiln-domain, kiln-store, kiln-server, kiln-client, kiln-app | Pull request watches wake the agent, as T3's `PullRequestWatchReactor` does | wip |
 
 ## Backlog
 

@@ -46,6 +46,7 @@ fn state() -> AppState {
             kind: EnvironmentKind::Local,
             connection: ConnectionState::Connected,
             scratch_root: None,
+            pull_request_watch: false,
         }],
         projects: vec![Project {
             id: ProjectId::new("p"),

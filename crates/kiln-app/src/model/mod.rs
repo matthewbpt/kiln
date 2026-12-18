@@ -615,6 +615,13 @@ pub enum Command {
         thread_id: ThreadId,
         url: String,
     },
+    /// `thread.pull-request.watch`: start or stop waking the agent when this pull request (by
+    /// its URL) changes.
+    SetPullRequestWatching {
+        thread_id: ThreadId,
+        url: String,
+        watching: bool,
+    },
     RenameThread {
         thread_id: ThreadId,
         title: String,
