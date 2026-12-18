@@ -79,7 +79,7 @@ pub(super) async fn generate(
             .filter(|arg| matches!(arg.as_str(), "--debug" | "--verbose"))
             .cloned(),
     );
-    let transport = ProcessLauncher
+    let transport = ProcessLauncher::new(config.processes.clone())
         .launch(LaunchSpec {
             program: config.binary_path.clone().unwrap_or_else(|| "agy".into()),
             args,

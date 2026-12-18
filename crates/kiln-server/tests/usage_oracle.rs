@@ -122,37 +122,91 @@ async fn kiln_and_t3_agree_over_the_same_transcripts() {
         ],
     );
 
+    let agy = home.join(".gemini/antigravity/conversations");
+    std::fs::create_dir_all(&agy).unwrap();
+    let db = rusqlite::Connection::open(agy.join("sample.db")).unwrap();
+    db.execute_batch("CREATE TABLE gen_metadata (idx INTEGER, data BLOB)")
+        .unwrap();
+    let mut seconds = (now - chrono::Duration::hours(1)).timestamp() as u64;
+    let mut stamp = vec![8];
+    while seconds >= 128 {
+        stamp.push((seconds as u8 & 127) | 128);
+        seconds >>= 7;
+    }
+    stamp.push(seconds as u8);
+    let mut generation = vec![
+        24,
+        246,
+        1,
+        34,
+        6,
+        16,
+        100,
+        24,
+        20,
+        40,
+        10,
+        74,
+        (stamp.len() + 2) as u8,
+        34,
+        stamp.len() as u8,
+    ];
+    generation.extend(stamp);
+    let metadata = [vec![10, generation.len() as u8], generation].concat();
+    db.execute("INSERT INTO gen_metadata VALUES (0, ?1)", [&metadata])
+        .unwrap();
+    drop(db);
+
     let unset = [
         "CLAUDE_CONFIG_DIR",
         "CODEX_HOME",
         "GROK_HOME",
         "XDG_DATA_HOME",
+        "ANTIGRAVITY_DATA_DIR",
     ];
     let t3_home = home.join("t3");
     let oracle =
         Oracle::start_with_env(cli, &[("HOME", &home), ("T3CODE_HOME", &t3_home)], &unset).await;
-    let mut t3 = oracle.rpc().await;
-    for instance in ["claudeAgent", "codex"] {
+    // Cold price-list fetches can outlast the usual frame deadline.
+    let mut socket = oracle.rpc().await.into_ws();
+    socket.timeout = std::time::Duration::from_secs(30);
+    let mut t3 = support::Rpc::new(socket);
+    for instance in ["claudeAgent", "codex", "antigravity"] {
         t3.ok(
             "server.updateSettings",
             json!({"patch": {}, "providerInstanceMutation": {"operation": "create", "instanceId": instance,
-                   "instance": {"driver": instance, "usageAccess": "allowed"}}}),
+                   "instance": {"driver": instance, "enabled": true, "usageAccess": "allowed"}}}),
         )
         .await;
     }
 
     let kiln_home = tempfile::tempdir().unwrap();
-    let roots = kiln_server::usage::Roots::within(&home);
-    let harness = support::Harness::start_fake_in_with(
-        kiln_home,
-        &support::fake_provider::FakeProvider::new(),
-        |options| {
-            options.usage_roots = Some(roots);
-            options.usage_prices = std::sync::Arc::new(kiln_server::usage::LiteLlm);
-        },
+    std::fs::write(
+        kiln_home.path().join("settings.json"),
+        json!({
+            "providerInstances":{"antigravity":{"driver":"antigravity","enabled":true}}
+        })
+        .to_string(),
     )
-    .await;
-    let mut kiln = harness.rpc().await;
+    .unwrap();
+    let mut options = support::options(kiln_home.path());
+    options.providers = kiln_server::providers::ProviderSetup::Drivers(vec![
+        support::fake_provider::FakeProvider::new().driver_spec("antigravity"),
+    ]);
+    options.usage_roots = Some(kiln_server::usage::Roots::within(&home));
+    options.usage_prices = std::sync::Arc::new(kiln_server::usage::LiteLlm);
+    let app = kiln_server::App::open(options).unwrap();
+    let registry = app.default_registry();
+    let server = app.serve(registry).await.unwrap();
+    let harness = support::Harness {
+        home: kiln_home,
+        base: format!("http://{}", server.local_addr()),
+        server,
+        http: reqwest::Client::new(),
+    };
+    let mut socket = harness.rpc().await.into_ws();
+    socket.timeout = std::time::Duration::from_secs(30);
+    let mut kiln = support::Rpc::new(socket);
 
     let minute = chrono::DateTime::from_timestamp(now.timestamp() / 60 * 60, 0).unwrap();
     let iso =
@@ -170,7 +224,7 @@ async fn kiln_and_t3_agree_over_the_same_transcripts() {
         println!("{label} t3: {theirs}");
         println!("{label} kiln: {ours}");
         let buckets = |s: &Value| -> Vec<Value> {
-            s["buckets"]
+            let mut result: Vec<_> = s["buckets"]
                 .as_array()
                 .unwrap()
                 .iter()
@@ -189,10 +243,12 @@ async fn kiln_and_t3_agree_over_the_same_transcripts() {
                         b["sessions"]
                     ])
                 })
-                .collect()
+                .collect();
+            result.sort_by_key(Value::to_string);
+            result
         };
         assert_eq!(buckets(&ours), buckets(&theirs), "{label} buckets");
-        for provider in ["claude", "codex"] {
+        for provider in ["claude", "codex", "antigravity"] {
             let source = |s: &Value| {
                 let source = s["sources"]
                     .as_array()

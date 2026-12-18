@@ -192,6 +192,26 @@ Sources: Claude `ClaudeAdapterV2.ts:656-751`, Codex `CodexAdapterV2.ts:355-452`,
    then streams `turn_item.updated` and `message.updated`. It ends with exactly one `turn.terminal`.
 5. Stopping calls `interruptTurn`. Teardown closes the scope, and the process is killed.
 
+### 1.5a Process lifecycle (Kiln, `kiln-providers/src/process`)
+
+Internal; nothing here is on the wire. Every provider process (sessions, probes, one-shot text
+generation, version and usage checks) starts through the registry's `Supervisor`.
+
+- Each starts in its own process group. Ending it covers the group **and** its descendants, since
+  agent CLIs put shell tools in groups of their own: SIGTERM, 2 s, SIGKILL. Dropping the handle
+  does this on a plain thread; `Supervisor::shutdown` does it for everything and waits.
+- The server ends them on `RunningServer::shutdown` (bounded, even with a request or effect stuck).
+  `kiln-server serve` and `kiln` shut down on SIGINT, SIGTERM and SIGHUP (a second signal stops
+  waiting); `kiln` also on quit, from
+  `on_app_quit` (macOS quit ends the process inside `run`).
+- `<home>/processes/<pid>-<start>.json` records each one and the server that owns it: pid, group,
+  start time (plus boot id on Linux), executable, and a count and hash of the arguments (they can
+  hold tokens). At startup, and before opening a thread's session, records whose owner is gone are
+  checked: a process is ended only if start time, group and executable or arguments still match.
+  Other records are just removed.
+- Not covered: a descendant that left the group and whose parent had already exited, and group
+  members that outlive a recorded process which is itself gone (nothing proves the group is ours).
+
 ### 1.6 Pending requests (approvals and questions)
 
 Every adapter does the same thing (see Claude `canUseToolEffect`, `ClaudeAdapterV2.ts:13475-13738`,

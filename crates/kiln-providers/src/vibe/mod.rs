@@ -35,6 +35,8 @@
 
 pub mod policy;
 
+mod usage;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -48,7 +50,8 @@ use crate::acp::{
 };
 use crate::capabilities::*;
 use crate::error::Result;
-use crate::models::ProviderModel;
+use crate::models::{ProviderModel, ProviderProbe, UsageProbe};
+use crate::process::Supervisor;
 use crate::provider::{
     EventStream, InstanceConfig, NativeThread, OpenSessionInput, ProviderAdapter, ProviderDriver,
     ProviderInstance, ProviderSession, RuntimeMode, driver_kind,
@@ -248,10 +251,19 @@ impl ProviderDriver for VibeDriver {
             env: config.env.clone(),
             ..Default::default()
         };
-        Ok(Arc::new(VibeInstance::new(
-            config.instance_id,
-            vibe_adapter(adapter_config, Arc::new(ProcessLauncher)),
-        )))
+        let adapter = vibe_adapter(
+            adapter_config.clone(),
+            Arc::new(ProcessLauncher::new(config.processes.clone())),
+        );
+        Ok(Arc::new(VibeInstance {
+            id: config.instance_id,
+            adapter: Arc::new(adapter),
+            quota: Some((
+                adapter_config.binary_path,
+                adapter_config.env,
+                config.processes,
+            )),
+        }))
     }
 }
 
@@ -261,7 +273,11 @@ impl ProviderDriver for VibeDriver {
 /// cached the setup answer is already right.
 const PROBE_SETTLE: Duration = Duration::from_secs(1);
 
+/// What reading the account's allowance takes: the binary, its environment, and what to run it under.
+type Quota = (PathBuf, Vec<(String, String)>, Supervisor);
+
 pub struct VibeInstance {
+    quota: Option<Quota>,
     id: String,
     adapter: Arc<AcpAdapter>,
 }
@@ -271,6 +287,7 @@ impl VibeInstance {
     pub fn new(id: String, adapter: AcpAdapter) -> Self {
         Self {
             id,
+            quota: None,
             adapter: Arc::new(adapter),
         }
     }
@@ -278,6 +295,17 @@ impl VibeInstance {
 
 #[async_trait]
 impl ProviderInstance for VibeInstance {
+    async fn usage_limits(&self, cwd: PathBuf) -> Result<Option<UsageProbe>> {
+        let Some((binary, env, processes)) = &self.quota else {
+            return Ok(None);
+        };
+        Ok(Some(usage::probe(binary, env, processes, cwd).await))
+    }
+
+    async fn probe(&self, cwd: PathBuf) -> Result<ProviderProbe> {
+        crate::acp::probe_with_usage(self, cwd).await
+    }
+
     fn id(&self) -> &str {
         &self.id
     }

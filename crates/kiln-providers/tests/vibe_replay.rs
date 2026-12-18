@@ -93,6 +93,18 @@ async fn a_simple_prompt_streams_the_reply() {
         panic!()
     };
     assert_eq!(terminal.usage.as_ref().unwrap()["outputTokens"], 8);
+    let context = seen
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            ProviderEvent::TurnUpdated { turn } => turn.token_usage.as_ref(),
+            _ => None,
+        })
+        .expect("Vibe measured context");
+    assert_eq!(
+        (context.used_tokens, context.max_tokens),
+        (11_474, Some(202_144))
+    );
 
     // The handshake: no authenticate (vibe-acp has only a browser sign-in), and the
     // approval policy `ask` rides in a session/set_config_option for the mode option.

@@ -1,0 +1,459 @@
+//! The lifecycle of provider processes: each starts in its own process group, ends with its
+//! whole tree (SIGTERM, a grace period, SIGKILL), and is recorded on disk so that the next run
+//! can end what a crash or `kill -9` left behind.
+//!
+//! A [`Supervisor`] only ever signals processes it started or recorded itself; a recorded one
+//! only while its start time and command still match.
+
+mod os;
+mod tree;
+
+use std::collections::HashMap;
+use std::io;
+use std::path::PathBuf;
+use std::process::{Output, Stdio};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::{Child, Command};
+
+use tree::Tree;
+
+/// How long a launcher script is given to become the program it launches.
+const SETTLE: Duration = Duration::from_millis(500);
+
+/// Who a process is, beyond its pid, which the system reuses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Identity {
+    pid: i32,
+    group: i32,
+    start: u64,
+    boot: String,
+}
+
+impl Identity {
+    fn of(pid: i32) -> Option<Identity> {
+        os::read(pid).map(|now| Identity {
+            pid,
+            group: now.group,
+            start: now.start,
+            boot: os::boot_id(),
+        })
+    }
+
+    /// The same process still runs. Its group is not part of that: a shell can move a server.
+    fn is_alive(&self) -> bool {
+        Identity::of(self.pid).is_some_and(|now| now.start == self.start && now.boot == self.boot)
+    }
+}
+
+/// A process as recorded: its identity, and what it was running.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Recorded {
+    #[serde(flatten)]
+    identity: Identity,
+    exe: String,
+    /// The arguments it was launched with, as a count and a hash: they can hold tokens.
+    args: usize,
+    args_hash: u64,
+}
+
+impl Recorded {
+    /// Still the recorded process: same identity, and running the same executable or, for a
+    /// launcher script that has since become its interpreter, the same arguments.
+    fn matches_live_process(&self) -> bool {
+        self.identity.is_alive()
+            && Identity::of(self.identity.pid).is_some_and(|now| now.group == self.identity.group)
+            && (os::executable(self.identity.pid).as_deref() == Some(self.exe.as_str())
+                || (self.args > 0
+                    && os::arguments(self.identity.pid).is_some_and(|now| {
+                        now.len() >= self.args
+                            && hash(&now[now.len() - self.args..]) == self.args_hash
+                    })))
+    }
+}
+
+/// FNV-1a: the same across builds, unlike the standard hasher.
+fn hash(args: &[impl AsRef<[u8]>]) -> u64 {
+    args.iter()
+        .flat_map(|arg| arg.as_ref().iter().copied().chain([0]))
+        .fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        })
+}
+
+/// One file in the registry: a process and the server that started it.
+#[derive(Debug, Serialize, Deserialize)]
+struct Entry {
+    owner: Identity,
+    process: Recorded,
+}
+
+struct Live {
+    pid: i32,
+    start: Option<u64>,
+    record: Option<PathBuf>,
+    /// A dropped [`Supervised`] has a thread ending it.
+    ending: bool,
+}
+
+impl Live {
+    fn forget(&self) {
+        if let Some(path) = &self.record {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+#[derive(Default)]
+struct State {
+    next: u64,
+    live: HashMap<u64, Live>,
+    closed: bool,
+}
+
+#[derive(Default)]
+struct Inner {
+    registry: Option<PathBuf>,
+    state: Mutex<State>,
+}
+
+impl Inner {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn forget(&self, id: u64) {
+        if let Some(live) = self.state().live.remove(&id) {
+            live.forget();
+        }
+    }
+}
+
+/// Starts processes and sees them ended. Clones share it.
+#[derive(Clone, Default)]
+pub struct Supervisor {
+    inner: Arc<Inner>,
+}
+
+impl std::fmt::Debug for Supervisor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Supervisor")
+            .field("registry", &self.inner.registry)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Equal when they are the same supervisor.
+impl PartialEq for Supervisor {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+}
+
+impl Eq for Supervisor {}
+
+impl Supervisor {
+    /// One that records its processes in `registry`, for [`Supervisor::recover`].
+    /// [`Supervisor::default`] records nothing.
+    pub fn persistent(registry: PathBuf) -> Self {
+        Supervisor {
+            inner: Arc::new(Inner {
+                registry: Some(registry),
+                state: Mutex::default(),
+            }),
+        }
+    }
+
+    /// Starts `command` in a process group of its own. Fails once shut down.
+    pub fn spawn(&self, command: &mut Command) -> io::Result<Supervised> {
+        command.process_group(0).kill_on_drop(true);
+        let program = command.as_std().get_program().to_owned();
+        let args: Vec<Vec<u8>> = command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.as_encoded_bytes().to_vec())
+            .collect();
+        // Held across the spawn, so that a shutdown cannot miss the new process.
+        let mut state = self.inner.state();
+        if state.closed {
+            return Err(io::Error::other("Kiln is shutting down"));
+        }
+        let child = command.spawn()?;
+        let pid = child.id().map_or(0, |pid| pid as i32);
+        let identity = Identity::of(pid);
+        state.next += 1;
+        let id = state.next;
+        let record = identity.as_ref().and_then(|identity| {
+            let exe = os::executable(pid).unwrap_or_else(|| program.to_string_lossy().into_owned());
+            self.write(Recorded {
+                identity: identity.clone(),
+                exe,
+                args: args.len(),
+                args_hash: hash(&args),
+            })
+        });
+        state.live.insert(
+            id,
+            Live {
+                pid,
+                start: identity.map(|identity| identity.start),
+                record,
+                ending: false,
+            },
+        );
+        // For a launcher script that says nothing before it becomes something else.
+        if self.inner.registry.is_some() {
+            let inner = Arc::downgrade(&self.inner);
+            std::thread::spawn(move || {
+                std::thread::sleep(SETTLE);
+                if let Some(inner) = inner.upgrade() {
+                    refresh(&inner, id);
+                }
+            });
+        }
+        drop(state);
+        Ok(Supervised {
+            child: Some(child),
+            id,
+            pid,
+            inner: self.inner.clone(),
+        })
+    }
+
+    /// Writes a process's record; `None` without a registry, or when it cannot be written.
+    fn write(&self, process: Recorded) -> Option<PathBuf> {
+        let registry = self.inner.registry.as_ref()?;
+        let owner = Identity::of(std::process::id() as i32)?;
+        let path = registry.join(format!(
+            "{}-{}.json",
+            process.identity.pid, process.identity.start
+        ));
+        match write_private(&path, &Entry { owner, process }) {
+            Ok(()) => Some(path),
+            Err(error) => {
+                tracing::warn!(%error, path = %path.display(), "could not record a process");
+                None
+            }
+        }
+    }
+
+    /// `command.output()`, supervised.
+    pub async fn output(&self, mut command: Command) -> io::Result<Output> {
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        self.spawn(&mut command)?.wait_with_output().await
+    }
+
+    /// Ends every process still running and refuses to start more. Returns once they are gone.
+    pub async fn shutdown(&self) {
+        let supervisor = self.clone();
+        let _ = tokio::task::spawn_blocking(move || supervisor.end_all()).await;
+    }
+
+    fn end_all(&self) {
+        let (ids, roots): (Vec<u64>, Vec<(i32, Option<u64>)>) = {
+            let mut state = self.inner.state();
+            state.closed = true;
+            state
+                .live
+                .iter()
+                .filter(|(_, live)| !live.ending)
+                .map(|(id, live)| (*id, (live.pid, live.start)))
+                .unzip()
+        };
+        let tree = Tree::of(&roots);
+        tree.terminate();
+        if tree.finish(|| ()) {
+            for id in ids {
+                self.inner.forget(id);
+            }
+        }
+        // Those already being ended: their threads know members that only they have seen.
+        let started = Instant::now();
+        while self.inner.state().live.values().any(|live| live.ending)
+            && started.elapsed() < tree::LONGEST_END
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Ends the recorded processes of servers that are gone, if they are still the processes
+    /// that were recorded, and clears their records. Returns how many it ended.
+    pub async fn recover(&self) -> usize {
+        let Some(registry) = self.inner.registry.clone() else {
+            return 0;
+        };
+        tokio::task::spawn_blocking(move || recover(&registry))
+            .await
+            .unwrap_or(0)
+    }
+}
+
+fn recover(registry: &std::path::Path) -> usize {
+    let Ok(files) = std::fs::read_dir(registry) else {
+        return 0;
+    };
+    let mut survivors = Vec::new();
+    for path in files.filter_map(|file| Some(file.ok()?.path())) {
+        if path.extension().is_none_or(|extension| extension != "json") {
+            continue;
+        }
+        let entry: Option<Entry> = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        let Some(Entry { owner, process }) = entry else {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        };
+        // That server, or this one, still looks after its process.
+        if owner.is_alive() {
+            continue;
+        }
+        if process.matches_live_process() {
+            tracing::warn!(pid = process.identity.pid, exe = %process.exe, "ending a process left by an earlier run");
+            survivors.push((path, process.identity));
+        } else {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    let roots: Vec<_> = survivors
+        .iter()
+        .map(|(_, identity)| (identity.pid, Some(identity.start)))
+        .collect();
+    let tree = Tree::of(&roots);
+    tree.terminate();
+    // What could not be ended stays recorded, to be tried again.
+    if !tree.finish(|| ()) {
+        return 0;
+    }
+    for (path, _) in &survivors {
+        let _ = std::fs::remove_file(path);
+    }
+    survivors.len()
+}
+
+/// Written whole or not at all, readable by the user only.
+fn write_private(path: &std::path::Path, entry: &Entry) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let Some(dir) = path.parent() else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    std::fs::create_dir_all(dir)?;
+    let temporary = path.with_extension("tmp");
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&temporary)?;
+    file.write_all(&serde_json::to_vec(entry)?)?;
+    std::fs::rename(temporary, path)
+}
+
+/// A running process. Dropping it ends its whole tree.
+pub struct Supervised {
+    child: Option<Child>,
+    id: u64,
+    pid: i32,
+    inner: Arc<Inner>,
+}
+
+impl Supervised {
+    pub fn child(&mut self) -> &mut Child {
+        self.child.as_mut().expect("held until drop")
+    }
+
+    /// Something that records again what the process runs, without holding it: a launcher
+    /// script has become its interpreter by the time it first says something.
+    pub fn refresher(&self) -> impl FnOnce() + Send + 'static {
+        let (inner, id) = (Arc::downgrade(&self.inner), self.id);
+        move || {
+            if let Some(inner) = inner.upgrade() {
+                refresh(&inner, id);
+            }
+        }
+    }
+
+    /// Like [`Child::wait_with_output`].
+    pub async fn wait_with_output(mut self) -> io::Result<Output> {
+        async fn read(pipe: Option<impl AsyncRead + Unpin>) -> io::Result<Vec<u8>> {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                pipe.read_to_end(&mut bytes).await?;
+            }
+            Ok(bytes)
+        }
+        let child = self.child();
+        child.stdin.take();
+        let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+        let (status, stdout, stderr) = tokio::try_join!(child.wait(), read(stdout), read(stderr))?;
+        Ok(Output {
+            status,
+            stdout,
+            stderr,
+        })
+    }
+}
+
+fn refresh(inner: &Inner, id: u64) {
+    let state = inner.state();
+    let Some(path) = state.live.get(&id).and_then(|live| live.record.as_ref()) else {
+        return;
+    };
+    let entry: Option<Entry> = std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    if let Some(mut entry) = entry
+        && entry.process.identity.is_alive()
+        && let Some(exe) = os::executable(entry.process.identity.pid)
+        && exe != entry.process.exe
+    {
+        entry.process.exe = exe;
+        if let Err(error) = write_private(path, &entry) {
+            tracing::warn!(%error, "could not update a process record");
+        }
+    }
+}
+
+impl Drop for Supervised {
+    /// Sends SIGTERM here; a thread of its own escalates, so no runtime shutting down or task
+    /// being cancelled can skip the SIGKILL. [`Supervisor::shutdown`] waits for stragglers.
+    fn drop(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        let entry = self.inner.state().live.get_mut(&self.id).map(|live| {
+            live.ending = true;
+            live.start
+        });
+        // A shutdown already ended it, and its pid may be someone else's by now.
+        let Some(start) = entry else {
+            let _ = child.try_wait();
+            return;
+        };
+        // The child is not reaped yet (or its group still has members), so its pid is its own.
+        let tree = Tree::of(&[(self.pid, start)]);
+        tree.terminate();
+        if tree.is_empty() {
+            let _ = child.try_wait();
+            self.inner.forget(self.id);
+            return;
+        }
+        let (inner, id) = (self.inner.clone(), self.id);
+        std::thread::spawn(move || {
+            let gone = tree.finish(|| {
+                let _ = child.try_wait();
+            });
+            if gone {
+                // Zombies are not members; wait out the reap before the handle goes.
+                while matches!(child.try_wait(), Ok(None)) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                inner.forget(id);
+            }
+        });
+    }
+}

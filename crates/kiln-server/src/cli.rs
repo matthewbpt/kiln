@@ -204,6 +204,8 @@ async fn serve(home: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
             control_url: None,
         });
     }
+    // Listening before anything starts, so that no signal ends the server with providers running.
+    let mut stop = StopSignals::listen()?;
     let app = App::open(options)?;
     let environment_id = app.environment().environment_id.clone();
     let registry = app.default_registry();
@@ -215,7 +217,14 @@ async fn serve(home: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
         .iter()
         .map(|spec| spec.instance_id.clone())
         .collect();
-    let server = app.serve(registry).await?;
+    let processes = app.orchestrator().inner.providers.processes().clone();
+    let server = tokio::select! {
+        server = app.serve(registry) => server?,
+        _ = stop.next() => {
+            processes.shutdown().await;
+            return Ok(());
+        }
+    };
     println!(
         "kiln-server {} listening on {} (environment {environment_id}, home {})",
         env!("CARGO_PKG_VERSION"),
@@ -244,9 +253,60 @@ async fn serve(home: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
             }
         }
     });
-    tokio::signal::ctrl_c().await?;
-    server.shutdown().await;
+    stop.next().await;
+    tokio::select! {
+        () = server.shutdown() => {}
+        // Asked again: end the providers and leave the rest.
+        _ = stop.next() => processes.shutdown().await,
+    }
     Ok(())
+}
+
+/// The signals that ask Kiln to stop: SIGINT, SIGTERM and SIGHUP (the terminal went away).
+/// Caught from [`StopSignals::listen`] on, so each one is for the caller to act on.
+pub struct StopSignals {
+    received: tokio::sync::mpsc::Receiver<i32>,
+}
+
+impl StopSignals {
+    /// Needs a tokio runtime. A SIGHUP that is ignored (`nohup`) stays ignored.
+    pub fn listen() -> std::io::Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
+        let (sender, received) = tokio::sync::mpsc::channel(2);
+        let mut numbers = vec![libc::SIGINT, libc::SIGTERM];
+        if !is_ignored(libc::SIGHUP) {
+            numbers.push(libc::SIGHUP);
+        }
+        for number in numbers {
+            let mut stream = signal(SignalKind::from_raw(number))?;
+            let sender = sender.clone();
+            tokio::spawn(async move {
+                while stream.recv().await.is_some() {
+                    if sender.send(number).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+        Ok(StopSignals { received })
+    }
+
+    /// The next one.
+    pub async fn next(&mut self) -> i32 {
+        match self.received.recv().await {
+            Some(number) => number,
+            None => std::future::pending().await,
+        }
+    }
+}
+
+fn is_ignored(number: libc::c_int) -> bool {
+    // SAFETY: a null new action only reads the current one into a zeroed struct.
+    unsafe {
+        let mut current: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(number, std::ptr::null(), &mut current) == 0
+            && current.sa_sigaction == libc::SIG_IGN
+    }
 }
 
 /// The auth key in the file `source`, or on `stdin` for `-`. Never echoed anywhere.

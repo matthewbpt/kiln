@@ -110,7 +110,7 @@ async fn main() {
                    "nativeSessionId": seed_session, "seedPrompt": seed_session.as_ref().map(|_| RESUME_SEED)}),
         );
         let launcher: Arc<dyn kiln_providers::transport::Launcher> = Arc::new(
-            RecordingLauncher::new(Arc::new(ProcessLauncher), recording.clone()),
+            RecordingLauncher::new(Arc::new(ProcessLauncher::default()), recording.clone()),
         );
         let adapter = vibe_adapter(config, launcher.clone());
         (recording, adapter)
@@ -132,7 +132,7 @@ async fn main() {
                    "args": config.args(), "prompts": [prompt]}),
         );
         let launcher: Arc<dyn kiln_providers::transport::Launcher> = Arc::new(
-            RecordingLauncher::new(Arc::new(ProcessLauncher), recording.clone()),
+            RecordingLauncher::new(Arc::new(ProcessLauncher::default()), recording.clone()),
         );
         let adapter = antigravity_adapter(config, launcher.clone());
         (recording, adapter)
@@ -231,7 +231,7 @@ async fn main() {
 /// Runs one unrecorded vibe session in `cwd` that takes `prompt`, and returns its id, so a
 /// recorded session can resume it.
 async fn seed_vibe_session(config: VibeConfig, cwd: &std::path::Path, prompt: &str) -> String {
-    let adapter = vibe_adapter(config, Arc::new(ProcessLauncher));
+    let adapter = vibe_adapter(config, Arc::new(ProcessLauncher::default()));
     let input = OpenSessionInput {
         thread_id: "seed-thread".into(),
         cwd: cwd.to_path_buf(),

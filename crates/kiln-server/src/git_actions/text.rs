@@ -13,6 +13,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use kiln_providers::process::Supervisor;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt as _;
@@ -238,6 +239,7 @@ const CLAUDE_TIMEOUT: Duration = Duration::from_secs(180);
 pub struct ClaudeCli {
     program: String,
     model: String,
+    processes: Supervisor,
 }
 
 impl Default for ClaudeCli {
@@ -339,12 +341,20 @@ impl ClaudeCli {
         Self {
             program: program.into(),
             model: model.into(),
+            processes: Supervisor::default(),
         }
+    }
+
+    /// Runs the CLI under `processes`.
+    pub fn supervised(mut self, processes: Supervisor) -> Self {
+        self.processes = processes;
+        self
     }
 
     /// Runs the CLI with `prompt` on stdin and returns its `structured_output`.
     async fn ask(&self, cwd: &Path, prompt: &str, schema: &Value) -> Result<Value, String> {
-        let mut child = Command::new(&self.program)
+        let mut command = Command::new(&self.program);
+        command
             .args(["-p", "--output-format", "json", "--json-schema"])
             .arg(schema.to_string())
             .args(["--model", &self.model, "--tools", ""])
@@ -353,16 +363,17 @@ impl ClaudeCli {
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
+            .stderr(Stdio::piped());
+        let mut process = self
+            .processes
+            .spawn(&mut command)
             .map_err(|e| format!("Failed to spawn Claude CLI process: {e}"))?;
-        let mut stdin = child.stdin.take().expect("piped");
+        let mut stdin = process.child().stdin.take().expect("piped");
         let text = prompt.to_owned();
         let write = tokio::spawn(async move {
             let _ = stdin.write_all(text.as_bytes()).await;
         });
-        let output = tokio::time::timeout(CLAUDE_TIMEOUT, child.wait_with_output())
+        let output = tokio::time::timeout(CLAUDE_TIMEOUT, process.wait_with_output())
             .await
             .map_err(|_| "Claude CLI request timed out.".to_owned())?
             .map_err(|e| format!("Failed to read Claude CLI output: {e}"))?;

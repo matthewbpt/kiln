@@ -2,7 +2,7 @@
 
 How T3 reports what the agents cost and how much allowance is left, and what we serve and show.
 Reference: `packages/contracts/src/{providerUsageLimits,usage,providerRuntime}.ts`,
-`apps/web/src/components/{usage,chat}/…`, `apps/server/src/usage/`, `provider/{claude,codex}UsageLimits.ts`.
+`apps/web/src/components/{usage,chat}/…`, `apps/server/src/usage/`, `provider/{claude,codex,antigravity}UsageLimits.ts`.
 Wire frames from a real server: `fixtures/ws/oracle/usage.json` (captured by
 `crates/kiln-server/tests/usage_oracle.rs`, scrubbed of host, paths and counts).
 
@@ -27,7 +27,10 @@ Wire frames from a real server: `fixtures/ws/oracle/usage.json` (captured by
   re-reports with it. T3 also reads its model catalog; we have none, so a first turn shows tokens
   without a percentage until it ends.
 - Codex: `thread/tokenUsage/updated.tokenUsage.last.*` and `modelContextWindow`.
-- ACP / Antigravity: nothing reported (T3's ACP adapter only has it in tests).
+- Antigravity and Vibe: ACP `session/update` with `sessionUpdate: usage_update` reports
+  `used` and, when available, `size`. The adapter publishes the context measurement on the
+  current turn and keeps the separate prompt response usage for the terminal event. Vibe's
+  per-prompt counters can cover several model calls, so the composer uses the context update.
 - Domain: `ProviderInput::TokenUsage` stamps `updatedAt` (server clock) on the running turn
   (`provider-turn.updated`); the turn keeps it when it completes.
 - Client (`kiln-app/src/client/usage.rs`, port of `deriveLatestContextWindowSnapshot`): newest
@@ -48,6 +51,13 @@ Wire frames from a real server: `fixtures/ws/oracle/usage.json` (captured by
   - Codex: `account/rateLimits/read` (`rateLimitsByLimitId.codex` else `rateLimits`):
     `primary`/`secondary` → 5-hour/weekly windows (monthly for Free/Go); `individualLimit` →
     `Monthly credit limit`.
+  - Antigravity: `agy usage --json` maps group buckets to 5-hour, weekly or named windows.
+    Remaining fractions become used percentages. Epoch resets are omitted. When the ACP
+    profile stores an OAuth token, the probe copies it into an ephemeral CLI home and forces
+    file storage to read the instance's own account. A transient failure keeps the last reading.
+  - Mistral Vibe: the sibling `vibe-app-server` starts an ephemeral session and calls
+    `account/read` for that instance. A reported Vibe plan budget becomes a monthly window
+    with the reported reset. Accounts without a readable budget show an unavailable message.
 - **Periodic re-probe** (`providers::spawn_health_refresher`, T3's `ManagedServerProvider` loop):
   every `providerHealthRefreshInterval` ms (default 300000; 0 or less turns it off, rechecking the
   setting each minute) the providers are probed again in full, as at startup. Only while a
@@ -93,7 +103,18 @@ Ours (`kiln-server/src/usage/`):
   (`$CODEX_HOME` or `~/.codex`, `sessions/**/*.jsonl`, `token_count.last_token_usage`; input
   includes the cached part, reasoning is part of output). Copies of one Claude message
   (`message.id` + `requestId`) merge by the largest count of each token kind, as T3. Grok, Pi,
-  OpenCode and Antigravity are listed as `missing`.
+  and OpenCode are listed as `missing`.
+- Antigravity reads SQLite conversation metadata from the configured `ANTIGRAVITY_DATA_DIR`
+  roots or the `.gemini` and `.config` defaults, including configured `GEMINI_HOME` ACP data
+  and eligible managed profiles. Generation and step metadata supply request IDs, timestamps,
+  models, token categories and retries. Duplicate request IDs merge across those sources.
+  Effort and routing variants use the corresponding base price when available.
+- Vibe 3.2's `VIBE_HOME/logs/session/unified` journals give per-request token categories and
+  timestamps. Observed model configuration identifies the model for each recorded completion.
+  Gaps in retained journal history and entries without a reliable model or token count
+  produce a partial source. Shared canonical homes are counted once. Vibe sources and buckets
+  use the `vibe` usage kind in contract version 6. T3's forward-compatible arrays keep
+  known buckets and sources when a client does not know that kind.
 - A parsed file is kept in memory until its size or mtime changes; files older than 36 h before
   the window are skipped. A source with unreadable records or paths is `partial` and says so; a
   last line still being written is not counted as one.
@@ -104,8 +125,8 @@ Ours (`kiln-server/src/usage/`):
 - Differences from T3: no fast/ultrafast rates; no provider-reported `costUSD`; Codex's repeated
   and forked token snapshots are not de-duplicated, so re-emitted ones can overcount; Claude
   advisor iterations are not counted apart; an unlisted model does not trigger a refetch, and a
-  stale list is refreshed during the read. `awaitRefresh`, `provisional`, `maxStaleMs` and
-  `modelFilter` are accepted and have no effect (every read scans), and there is no persisted scan
+  stale list is refreshed during the read. `modelFilter` matches original model IDs before pricing aliases.
+  `awaitRefresh`, `provisional` and `maxStaleMs` are accepted but every read scans, and there is no persisted scan
   cache or `accessRequests`.
 - `tests/usage_oracle.rs::kiln_and_t3_agree_over_the_same_transcripts` (ignored; needs the T3 CLI
   and the network) compares daily and hourly buckets, costs and fingerprints with a real server.
@@ -119,10 +140,12 @@ re-fetches prices first), answers reused for 2 minutes, the merge and T3's numbe
 
 - **Context chip** in the composer footer (`12k · 59%`, amber from 80 %, red from 90 %); hovering shows
   T3's thread-details rows: the *Context* bar (compaction tick when the provider reports a threshold),
-  then the provider's windows as `label ── bar ── N% left`. The bars show **room left**; the tick is
+  then the selected provider instance's windows as `label ── bar ── N% left`. The bars show **room left**; the tick is
   where an even pace would stand (`paceRemainingPercent`); the tooltip names the pace
   (*Ahead of / On / Under pace*) and the reset (*Resets in 2h 22m · 4:05 PM*, weekday when not today).
-  Red ≤ 10 % left, amber ≤ 20 %. Model-scoped weekly windows only show for their own model.
+  Red ≤ 10 % left, amber ≤ 20 %. Model-scoped windows only show for their own model. If context
+  size is unknown, the chip and panel show the reported token count, or **Limits** when only
+  allowance is available.
 - **`/usage-limits`** (typed and sent, or picked from the `/` menu) opens a strip above the composer
   instead of sending a prompt, as T3 intercepts it; the chip also toggles it; the × closes it.
   Opening it on a reading older than a minute (or undated) sends `server.refreshProviders

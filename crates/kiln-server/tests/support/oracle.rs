@@ -155,7 +155,10 @@ impl Oracle {
             self.port
         );
         let (socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
-        Rpc::new(Ws { socket })
+        Rpc::new(Ws {
+            socket,
+            timeout: super::TIMEOUT,
+        })
     }
 }
 

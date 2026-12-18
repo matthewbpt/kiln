@@ -246,7 +246,10 @@ impl ProviderDriver for CodexDriver {
         };
         Ok(Arc::new(CodexInstance {
             id: config.instance_id,
-            adapter: Arc::new(CodexAdapter::new(adapter_config, Arc::new(ProcessLauncher))),
+            adapter: Arc::new(CodexAdapter::new(
+                adapter_config,
+                Arc::new(ProcessLauncher::new(config.processes.clone())),
+            )),
         }))
     }
 }
