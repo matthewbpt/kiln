@@ -100,6 +100,8 @@ pub(crate) struct Inner {
     pub secrets: crate::secrets::SecretRequests,
     /// Set once the server knows where it listens.
     pub mcp_endpoint: OnceLock<String>,
+    /// Names new worktree branches. Set before the server takes requests.
+    pub branch_namer: OnceLock<crate::branch_names::BranchNamer>,
     /// Whether this home may hold scratch folders (it must not sit inside a git work tree).
     pub scratch_available: OnceLock<bool>,
     bus: broadcast::Sender<EventBatch>,
@@ -171,6 +173,7 @@ impl Orchestrator {
                 home: parts.home,
                 mcp_endpoint: OnceLock::new(),
                 scratch_available: OnceLock::new(),
+                branch_namer: OnceLock::new(),
                 bus,
                 lane: Mutex::new(()),
                 locks: locks::KeyedLocks::default(),

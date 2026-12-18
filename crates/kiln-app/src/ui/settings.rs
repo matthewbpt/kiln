@@ -697,7 +697,7 @@ impl Workspace {
             ))
             .child(div().flex().child(default_picker))
             .child(heading("Text generation model", &tokens))
-            .child(hint("Writes thread titles.", &tokens))
+            .child(hint("Writes thread titles and branch names.", &tokens))
             .when_some(self.state.text_generation.as_ref(), |d, settings| {
                 d.child(div().flex().child(self.render_model_picker(
                     super::model_picker::PickerTarget::TextGeneration, cx,

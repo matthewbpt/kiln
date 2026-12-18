@@ -9,6 +9,7 @@ name = "kiln-server"
 path = "src/bin/kiln-server.rs"
 
 [dependencies]
+unicode-normalization.workspace = true
 kiln-protocol = { path = "../kiln-protocol" }
 kiln-domain = { path = "../kiln-domain" }
 kiln-store = { path = "../kiln-store" }

@@ -8,6 +8,7 @@ edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]
+unicode-normalization = "0.1"
 # Shared deps are pinned here; crates use `dep.workspace = true`.
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order"] }  # match TS insertion order; GPUI deps enable it anyway

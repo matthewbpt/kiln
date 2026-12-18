@@ -1,6 +1,6 @@
 //! Thread title context, provider routing and request-scoped outbox completion.
 
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{path::Path, time::Duration};
 
 use kiln_domain::TitleKind;
 use kiln_protocol::orchestration::{
@@ -12,14 +12,12 @@ use kiln_store::EffectRecord;
 use serde_json::{Value, json};
 
 use crate::{
-    git_actions::text::{TextGeneration, ThreadTitleInput},
     orchestrator::{DispatchError, Orchestrator},
-    settings_store::TEXT_GENERATION_MODEL,
+    text_writer::{TextWriter, Words, provider_unavailable},
 };
 
 pub(crate) struct ThreadTitles {
-    pub settings: tokio::sync::watch::Receiver<Value>,
-    pub generator: Arc<dyn TextGeneration>,
+    pub writer: TextWriter,
 }
 
 impl ThreadTitles {
@@ -95,7 +93,7 @@ impl ThreadTitles {
             })
             .unwrap_or(&orchestrator.inner.home);
         let previous = regenerate.then_some(projection.thread.title.as_str());
-        let settings = self.settings.borrow().clone();
+        let settings = self.writer.settings.borrow().clone();
         let prompt = prompt(
             &message,
             previous,
@@ -127,13 +125,14 @@ impl ThreadTitles {
             prompt: &prompt,
             schema: &schema,
             images: &images,
+            thread_source: "thread_title",
         };
         let generate = async {
             let mut delays = [2, 4].into_iter();
             loop {
-                let attempt = self.generate(
+                let attempt = self.writer.ask(
                     orchestrator,
-                    &settings[TEXT_GENERATION_MODEL],
+                    Words::ThreadTitle,
                     &projection.thread.model_selection,
                     &request,
                     &message,
@@ -221,36 +220,6 @@ impl ThreadTitles {
             }
         }
     }
-
-    async fn generate(
-        &self,
-        orchestrator: &Orchestrator,
-        selection: &Value,
-        thread_model: &kiln_protocol::orchestration::ModelSelection,
-        request: &Request<'_>,
-        message: &str,
-    ) -> Result<String, String> {
-        let providers = &orchestrator.inner.providers;
-        let mut error = "No available provider can generate a title.".to_owned();
-        let candidates =
-            providers.text_generation_candidates(selection, thread_model, orchestrator.now());
-        for candidate in &candidates {
-            let result = self
-                .generator
-                .thread_title(&ThreadTitleInput {
-                    request,
-                    message,
-                    provider: candidate,
-                    selection: &candidate.selection,
-                })
-                .await;
-            match result {
-                Err(detail) if provider_unavailable(&detail) => error = detail,
-                result => return result,
-            }
-        }
-        Err(error)
-    }
 }
 
 pub(crate) async fn failed(
@@ -295,20 +264,6 @@ async fn complete(
         Ok(_) | Err(DispatchError::Rejected(_)) => Ok(()),
         Err(error) => Err(error.to_string()),
     }
-}
-
-fn provider_unavailable(error: &str) -> bool {
-    let error = error.to_ascii_lowercase();
-    [
-        "401",
-        "403",
-        "forbidden",
-        "unauthorized",
-        "quota",
-        "usage limit",
-    ]
-    .iter()
-    .any(|needle| error.contains(needle))
 }
 
 fn clean_title(raw: &str) -> Result<String, String> {

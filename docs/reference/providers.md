@@ -29,15 +29,16 @@ server should do the same while staying wire-compatible with the T3 mobile app.
 Thread titles use the local server's `textGenerationModelSelection` and
 `threadTitleInstructions`. When the saved account or model is unavailable, the server tries
 capable default instances of Codex, Claude and Antigravity, then configured instances. A
-fallback keeps the saved selection. API `textGenerators` are outside Kiln's provider support.
+fallback keeps the saved selection. The same selection and fallbacks name new worktree
+branches (`orchestration.md` §5.1). API `textGenerators` are outside Kiln's provider support.
 
 Each request sends a prompt on stdin and expects structured JSON. Claude uses print mode,
 structured output, disabled hooks and tools, strict MCP configuration, and a fixed Kiln working
 directory. Codex uses ephemeral read-only exec, disables MCP servers listed for that account,
 and disables hooks, plugins and connectors. Both support image attachments. Antigravity uses a
 temporary ACP session, refuses tool and input requests, and is unavailable for profiles containing
-global hooks or MCP servers. Title runs have a 180-second generation timeout and do not use the
-thread's conversation session.
+global hooks or MCP servers. Title runs have a 180-second generation timeout, branch names 20 seconds;
+neither uses the thread's conversation session.
 
 ## 1. The adapter interface (provider-core)
 

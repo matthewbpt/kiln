@@ -44,6 +44,7 @@ impl Cli {
             &Request {
                 cwd: self.dir.path(),
                 kiln_home: self.dir.path(),
+                thread_source: "thread_title",
                 prompt: "A private prompt",
                 schema: &json!({"type": "object"}),
                 images,
