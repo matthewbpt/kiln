@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use kiln_server::git_actions::text::{
-    BranchNameInput, CommitInput, GeneratedCommit, GeneratedPullRequest, PullRequestInput,
+    CommitInput, GeneratedCommit, GeneratedPullRequest, PromptInput, PullRequestInput,
     TextGeneration,
 };
 use serde_json::{Value, json};
@@ -35,7 +35,7 @@ impl std::fmt::Debug for Asked {
 
 #[async_trait]
 impl TextGeneration for Model {
-    async fn branch_name(&self, input: &BranchNameInput<'_>) -> Result<String, String> {
+    async fn branch_name(&self, input: &PromptInput<'_>) -> Result<String, String> {
         let (answer, answered) = oneshot::channel();
         self.0
             .send(Asked {
@@ -257,4 +257,51 @@ async fn interrupting_while_the_model_thinks_stops_the_request_and_renames_nothi
         "{branches:?}"
     );
     assert!(s.fake.opened().is_empty(), "the agent never started");
+}
+
+#[tokio::test]
+async fn a_message_of_only_attachments_keeps_the_temporary_branch_when_the_model_fails() {
+    let mut s = setup(None, None).await;
+    let minted = s
+        .rpc
+        .ok(
+            "attachments.createUploadUrl",
+            json!({"type": "file", "name": "notes.txt", "mimeType": "text/plain", "sizeBytes": 2}),
+        )
+        .await;
+    let status = s
+        .harness
+        .http
+        .post(s.harness.url(minted["relativeUrl"].as_str().unwrap()))
+        .body("hi")
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(status, 204);
+    let launched = s
+        .rpc
+        .ok(
+            "orchestration.launchThread",
+            json!({
+                "commandId": "cmd-launch", "projectId": "project-1", "title": "Work",
+                "generateTitle": false,
+                "modelSelection": {"instanceId": "claudeAgent", "model": "fake-model"},
+                "runtimeMode": "full-access", "interactionMode": "default",
+                "workspaceStrategy": {"type": "worktree", "baseRef": "main"},
+                "initialMessage": {"text": "", "attachments": [{
+                    "type": "file", "id": minted["attachmentId"], "name": "notes.txt",
+                    "mimeType": "text/plain", "sizeBytes": 2,
+                }]},
+            }),
+        )
+        .await;
+    let thread = launched["threadId"].as_str().unwrap().to_owned();
+    s.asked().await.answer.send(Err("boom".into())).unwrap();
+    let branch = s.finished_branch(&thread).await;
+    let token = branch.strip_prefix("kiln/").unwrap();
+    assert!(
+        token.len() == 8 && token.bytes().all(|b| b.is_ascii_hexdigit()),
+        "{branch}"
+    );
 }

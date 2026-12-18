@@ -214,6 +214,7 @@ impl Orchestrator {
         let named = match naming.join_next().await {
             Some(Ok(Named::Cancelled)) => return Ok(()),
             Some(Ok(Named::As(fragment))) => Some(fragment),
+            Some(Ok(Named::Unnamed)) => None,
             Some(Err(error)) => {
                 tracing::warn!(%error, "naming a worktree branch failed");
                 None

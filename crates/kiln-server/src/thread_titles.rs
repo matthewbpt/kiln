@@ -7,13 +7,13 @@ use kiln_protocol::orchestration::{
     ChatAttachment, Command, ConversationMessage, MessageRole, TitleRegenerationOutcome,
     TitleRegenerationStatus,
 };
-use kiln_providers::text_generation::{Image, Request};
+use kiln_providers::text_generation::Request;
 use kiln_store::EffectRecord;
 use serde_json::{Value, json};
 
 use crate::{
     orchestrator::{DispatchError, Orchestrator},
-    text_writer::{TextWriter, Words, provider_unavailable},
+    text_writer::{TextWriter, Words, images, provider_unavailable},
 };
 
 pub(crate) struct ThreadTitles {
@@ -103,16 +103,7 @@ impl ThreadTitles {
                 .unwrap_or_default(),
             &attachments,
         );
-        let images = attachments
-            .iter()
-            .filter(|attachment| attachment.kind == "image")
-            .filter_map(|attachment| {
-                Some(Image {
-                    path: orchestrator.inner.attachments.resolve_path(attachment)?,
-                    mime_type: attachment.mime_type.clone(),
-                })
-            })
-            .collect::<Vec<_>>();
+        let images = images(orchestrator, &attachments);
         let schema = json!({
             "type": "object",
             "properties": {"title": {"type": "string"}, "needsRefinement": {"type": "boolean"}},

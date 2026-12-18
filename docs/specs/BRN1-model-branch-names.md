@@ -37,9 +37,11 @@ The worktree folder keeps its temporary `kiln-<hex>` name (decided 2026-12-18).
 - **Timeout and failure:** wait at most 20 s (T3's `BRANCH_NAME_TIMEOUT`). On timeout, error or no
   usable provider, use today's first-words name. Never fail the run over a name.
 - **Cancel:** interrupting the run while the name is pending stops the request and its child process.
-- **Unchanged:** a branch name the user typed is used as is. A temporary branch on a worktree that
-  already exists is renamed (with the model's name); its folder stays. Delegated tasks are named
-  from the task prompt.
+- **Unchanged:** a branch name the user typed is used as is. Delegated tasks are named from the task
+  prompt. A message with no text keeps the temporary name if the model gives none.
+- **Existing worktrees:** a preparing run whose thread already has a worktree on a temporary branch
+  (a retry) is renamed. Launching into an existing worktree renames nothing, as before this ticket;
+  T3 renames there. (Corrected during implementation: the first draft said Kiln already did.)
 
 ## Out of scope
 

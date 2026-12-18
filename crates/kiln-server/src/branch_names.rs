@@ -3,9 +3,11 @@
 
 use std::{path::Path, time::Duration};
 
+use kiln_git::actions::sanitize_branch_fragment;
 use kiln_protocol::ids::{RunId, ThreadId};
 use kiln_protocol::orchestration::{ChatAttachment, RunStatus};
-use kiln_providers::text_generation::{Image, Request};
+use kiln_providers::text_generation::Request;
+use kiln_store::{LoggedEvent, NewEvent};
 use serde_json::json;
 use tokio::sync::broadcast::error::RecvError;
 use unicode_normalization::{UnicodeNormalization as _, char::is_combining_mark};
@@ -13,7 +15,7 @@ use unicode_normalization::{UnicodeNormalization as _, char::is_combining_mark};
 use crate::{
     git_actions::text::limit,
     orchestrator::Orchestrator,
-    text_writer::{TextWriter, Words},
+    text_writer::{TextWriter, Words, images},
 };
 
 /// T3's `BRANCH_NAME_TIMEOUT`.
@@ -30,6 +32,8 @@ pub(crate) struct BranchNamer {
 pub(crate) enum Named {
     /// The fragment to use.
     As(String),
+    /// No answer and no words to fall back on: the branch keeps its temporary name.
+    Unnamed,
     /// The run stopped preparing while the model was thinking: rename nothing.
     Cancelled,
 }
@@ -46,24 +50,25 @@ impl BranchNamer {
         // Subscribed before the first look at the run, so no interrupt slips between the two.
         let mut events = orchestrator.subscribe();
         let cancelled = async {
-            loop {
-                if !still_preparing(&orchestrator, &request).await {
-                    return;
-                }
-                match events.recv().await {
-                    Ok(_) | Err(RecvError::Lagged(_)) => {}
-                    Err(RecvError::Closed) => return,
+            while still_preparing(&orchestrator, &request).await {
+                loop {
+                    match events.recv().await {
+                        Ok(batch) if batch.iter().any(|e| concerns(e, &request.thread_id)) => break,
+                        Ok(_) => {}
+                        Err(RecvError::Lagged(_)) => break,
+                        Err(RecvError::Closed) => return,
+                    }
                 }
             }
         };
         tokio::select! {
             biased;
             () = cancelled => Named::Cancelled,
-            fragment = self.fragment(&orchestrator, &request) => Named::As(fragment),
+            named = self.ask(&orchestrator, &request) => named,
         }
     }
 
-    async fn fragment(&self, orchestrator: &Orchestrator, request: &NameRequest) -> String {
+    async fn ask(&self, orchestrator: &Orchestrator, request: &NameRequest) -> Named {
         let projection = orchestrator.projection(&request.thread_id).await;
         let Some((projection, message)) = projection.ok().flatten().and_then(|projection| {
             let run = projection.runs.iter().find(|r| r.id == request.run_id)?;
@@ -74,7 +79,7 @@ impl BranchNamer {
                 .clone();
             Some((projection, message))
         }) else {
-            return first_words("");
+            return Named::Unnamed;
         };
         let project_id = projection.thread.project_id.clone();
         let root = orchestrator
@@ -89,17 +94,7 @@ impl BranchNamer {
             .filter(|path| path.is_dir())
             .unwrap_or_else(|| Path::new(&root));
         let prompt = prompt(&message.text, &message.attachments);
-        let images = message
-            .attachments
-            .iter()
-            .filter(|attachment| attachment.kind == "image")
-            .filter_map(|attachment| {
-                Some(Image {
-                    path: orchestrator.inner.attachments.resolve_path(attachment)?,
-                    mime_type: attachment.mime_type.clone(),
-                })
-            })
-            .collect::<Vec<_>>();
+        let images = images(orchestrator, &message.attachments);
         let schema = json!({
             "type": "object",
             "properties": {"branch": {"type": "string"}},
@@ -127,10 +122,14 @@ impl BranchNamer {
         .await
         .unwrap_or_else(|_| Err("Branch name generation timed out.".into()));
         match answer {
-            Ok(branch) => sanitize(&branch),
+            Ok(branch) => Named::As(sanitize(&branch)),
             Err(error) => {
                 tracing::debug!(thread = %request.thread_id, %error, "branch name generation failed");
-                first_words(&message.text)
+                if message.text.trim().is_empty() {
+                    Named::Unnamed
+                } else {
+                    Named::As(first_words(&message.text))
+                }
             }
         }
     }
@@ -148,6 +147,10 @@ async fn still_preparing(orchestrator: &Orchestrator, request: &NameRequest) -> 
             true
         }
     }
+}
+
+fn concerns(entry: &LoggedEvent, thread_id: &ThreadId) -> bool {
+    matches!(&entry.event, NewEvent::Thread(event) if event.thread_id == *thread_id)
 }
 
 /// T3's `buildBranchNamePrompt` for `static` naming.
@@ -181,35 +184,10 @@ User message:
     prompt
 }
 
-/// T3's `sanitizeBranchFragment`: at most 64 characters of `[a-z0-9/_-]`, else `update`.
+/// T3's `sanitizeBranchFragment`, diacritics folded first.
 fn sanitize(raw: &str) -> String {
-    let edge = |c: char| matches!(c, '.' | '/' | '_' | '-') || c.is_whitespace();
-    let folded: String = raw
-        .nfkd()
-        .filter(|c| !is_combining_mark(*c))
-        .collect::<String>()
-        .trim()
-        .to_lowercase()
-        .chars()
-        .filter(|c| !matches!(c, '\'' | '"' | '`'))
-        .collect();
-    let mut fragment = String::new();
-    for c in folded.trim_matches(edge).chars() {
-        let c = match c {
-            'a'..='z' | '0'..='9' | '/' | '_' => c,
-            _ => '-',
-        };
-        if !(matches!(c, '/' | '-') && fragment.ends_with(c)) {
-            fragment.push(c);
-        }
-    }
-    let fragment: String = fragment.trim_matches(edge).chars().take(64).collect();
-    let fragment = fragment.trim_end_matches(edge);
-    if fragment.is_empty() {
-        "update".into()
-    } else {
-        fragment.to_owned()
-    }
+    let folded: String = raw.nfkd().filter(|c| !is_combining_mark(*c)).collect();
+    sanitize_branch_fragment(&folded)
 }
 
 /// The name without a model: a slug of the message's first five words.

@@ -8,7 +8,6 @@ edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]
-unicode-normalization = "0.1"
 # Shared deps are pinned here; crates use `dep.workspace = true`.
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order"] }  # match TS insertion order; GPUI deps enable it anyway
@@ -23,6 +22,7 @@ iana-time-zone = "0.1"
 chrono-tz = "0.10"
 url = "2"
 unicode-segmentation = "1"
+unicode-normalization = "0.1"
 regex = "1"
 # Lookaround and backreferences, for patterns ported from T3's JavaScript (kiln-html).
 fancy-regex = "0.14"

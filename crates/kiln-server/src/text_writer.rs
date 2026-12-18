@@ -3,12 +3,12 @@
 
 use std::sync::Arc;
 
-use kiln_protocol::orchestration::ModelSelection;
-use kiln_providers::text_generation::Request;
+use kiln_protocol::orchestration::{ChatAttachment, ModelSelection};
+use kiln_providers::text_generation::{Image, Request};
 use serde_json::Value;
 
 use crate::{
-    git_actions::text::{TextGeneration, ThreadTitleInput},
+    git_actions::text::{PromptInput, TextGeneration},
     orchestrator::Orchestrator,
     settings_store::TEXT_GENERATION_MODEL,
 };
@@ -43,7 +43,7 @@ impl TextWriter {
         );
         let mut error = "No available provider can generate text.".to_owned();
         for candidate in &candidates {
-            let input = ThreadTitleInput {
+            let input = PromptInput {
                 request,
                 message,
                 provider: candidate,
@@ -60,6 +60,20 @@ impl TextWriter {
         }
         Err(error)
     }
+}
+
+/// The image attachments a model can be shown.
+pub(crate) fn images(orchestrator: &Orchestrator, attachments: &[ChatAttachment]) -> Vec<Image> {
+    attachments
+        .iter()
+        .filter(|attachment| attachment.kind == "image")
+        .filter_map(|attachment| {
+            Some(Image {
+                path: orchestrator.inner.attachments.resolve_path(attachment)?,
+                mime_type: attachment.mime_type.clone(),
+            })
+        })
+        .collect()
 }
 
 pub(crate) fn provider_unavailable(error: &str) -> bool {

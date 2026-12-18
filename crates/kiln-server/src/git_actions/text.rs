@@ -57,19 +57,16 @@ pub struct GeneratedPullRequest {
     pub body: String,
 }
 
-/// A title request, including the model selection after server-side fallback.
-pub struct ThreadTitleInput<'a> {
+/// A thread title or branch name request, including the model selection after server-side fallback.
+pub struct PromptInput<'a> {
     pub request: &'a kiln_providers::text_generation::Request<'a>,
     pub message: &'a str,
     pub(crate) provider: &'a crate::providers::TextGenerationCandidate,
     pub selection: &'a Value,
 }
 
-/// A branch name request: the same parts as a title's.
-pub type BranchNameInput<'a> = ThreadTitleInput<'a>;
-
 /// Runs the chosen provider and takes `key` from its answer.
-async fn ask_provider(input: &ThreadTitleInput<'_>, key: &str) -> Result<String, String> {
+async fn ask_provider(input: &PromptInput<'_>, key: &str) -> Result<String, String> {
     use kiln_providers::text_generation::{Provider, TIMEOUT, generate};
     let candidate = input.provider;
     let config = candidate
@@ -98,12 +95,12 @@ async fn ask_provider(input: &ThreadTitleInput<'_>, key: &str) -> Result<String,
 
 #[async_trait]
 pub trait TextGeneration: Debug + Send + Sync + 'static {
-    async fn thread_title(&self, input: &ThreadTitleInput<'_>) -> Result<String, String> {
+    async fn thread_title(&self, input: &PromptInput<'_>) -> Result<String, String> {
         ask_provider(input, "title").await
     }
 
     /// The model's words for a new worktree's branch, before they are cleaned.
-    async fn branch_name(&self, input: &BranchNameInput<'_>) -> Result<String, String> {
+    async fn branch_name(&self, input: &PromptInput<'_>) -> Result<String, String> {
         ask_provider(input, "branch").await
     }
 
@@ -224,11 +221,11 @@ fn heuristic_pull_request(input: &PullRequestInput<'_>) -> GeneratedPullRequest 
 
 #[async_trait]
 impl TextGeneration for Heuristic {
-    async fn thread_title(&self, input: &ThreadTitleInput<'_>) -> Result<String, String> {
+    async fn thread_title(&self, input: &PromptInput<'_>) -> Result<String, String> {
         Ok(crate::effects::title_from(input.message))
     }
 
-    async fn branch_name(&self, input: &BranchNameInput<'_>) -> Result<String, String> {
+    async fn branch_name(&self, input: &PromptInput<'_>) -> Result<String, String> {
         Ok(crate::branch_names::first_words(input.message))
     }
 
