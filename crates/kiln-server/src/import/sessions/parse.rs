@@ -1,5 +1,5 @@
 //! A Claude Code or Codex CLI transcript, read as a conversation (ticket IMP2, spec:
-//! `docs/specs/IMP2-cli-session-import.md`). Pure: text in, [`ParsedSession`] out.
+//! ticket IMP2 in docs/DONE.md). Pure: text in, [`ParsedSession`] out.
 //!
 //! Follows T3's `AgentSessionScanner.ts` (`parseAgentSessionRecords`): user and assistant text
 //! only; sidechain, meta and compact-summary records are skipped; Claude's command and shell

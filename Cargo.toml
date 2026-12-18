@@ -30,6 +30,8 @@ hex = "0.4"
 base64 = "0.22"
 rand = "0.9"
 tempfile = "3"
+# Repository lints read the manifests (kiln-repo-lints).
+toml = "0.8"
 # Terminal: safe bindings to libghostty-vt 1.0.1 (prebuilt on macOS, Zig 0.17 source build on Linux).
 ghostty-vt = "=0.9.0"
 portable-pty = "0.9"

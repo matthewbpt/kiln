@@ -1,0 +1,10 @@
+[package]
+name = "kiln-repo-lints"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Repository rules as tests (manifests, naming, purity, agent docs); run by `cargo test --workspace`."
+publish = false
+
+[dev-dependencies]
+toml.workspace = true

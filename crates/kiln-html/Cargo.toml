@@ -3,6 +3,7 @@ name = "kiln-html"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "html_preview / html_render: T3's page theme and bootstrap, page checks, headless Chrome over CDP."
 
 [dependencies]
 serde.workspace = true

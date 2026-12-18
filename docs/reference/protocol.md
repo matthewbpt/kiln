@@ -12,7 +12,7 @@ layer is `effect/rpc`. References to T3 Code source are `path:line` from the rep
 Effect are `effect@4.1.6 src/<path>:line`, from the npm tarball's `src/`. Anything marked
 **UNVERIFIED** was inferred rather than read in the source, or not exercised.
 
-**Companion files** (all generated from the real schemas by [`tools/`](./tools/README.md)):
+**Companion files** (all generated from the real schemas by `tools/regenerate.sh`):
 
 | file | what it is |
 |---|---|

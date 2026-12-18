@@ -6,7 +6,7 @@
 //   mkdir packages && cp -R <t3code>/packages/contracts packages/
 //   cp <this file> . && node generate-protocol-schemas.mjs <t3code> <mobile-methods.json> <docs/reference>
 // mobile-methods.json comes from mobile-reachability.py. Then run postprocess-schema.py on both
-// schema files and render-catalogue.py (see docs/reference/tools/README.md).
+// schema files and render-catalogue.py (see docs/reference/tools/regenerate.sh).
 import * as Schema from "effect/Schema";
 import * as RpcSchema from "effect/rpc/RpcSchema";
 import fs from "node:fs";

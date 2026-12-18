@@ -3,6 +3,7 @@ name = "kiln-server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "HTTP/WebSocket server, auth and pairing, RPC dispatch, effect worker, peer links."
 
 [[bin]]
 name = "kiln-server"

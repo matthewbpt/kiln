@@ -223,7 +223,7 @@ The wizard is reachable from three places:
 ## 8. CLI sessions (IMP2)
 
 A third source for the wizard: the Claude Code and Codex sessions on this computer. The spec is
-[`docs/specs/IMP2-cli-session-import.md`](../specs/IMP2-cli-session-import.md); T3's own version is
+[IMP2 spec](https://github.com/matthewbpt/kiln/blob/fa800c2/docs/specs/IMP2-cli-session-import.md) (removed; finished); T3's own version is
 `agentSessions.scan` / `import` (by project, not by session), which Kiln does not serve.
 
 Code: `kiln-server/src/import/sessions/` (`parse`, `scan`, `place`, `build`, and the two RPCs in

@@ -1,0 +1,12 @@
+{
+  "permissions": {
+    "deny": [
+      "Bash(pkill:*)",
+      "Bash(killall:*)",
+      "Edit(~/.t3/**)",
+      "Write(~/.t3/**)",
+      "Edit(~/Projects/reference/**)",
+      "Write(~/Projects/reference/**)"
+    ]
+  }
+}
