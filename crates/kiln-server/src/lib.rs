@@ -237,6 +237,7 @@ pub struct App {
     extra_routes: Option<axum::Router>,
     peer: Arc<peer::PeerSupport>,
     pull_requests: pull_requests::PullRequestSync,
+    pull_request_watcher: pull_requests::PullRequestWatcher,
     issues: issues::IssueService,
     scheduled_tasks: scheduled_tasks::ScheduledTaskService,
 }
@@ -351,6 +352,8 @@ impl App {
             .clone()
             .unwrap_or_else(|| Arc::new(pull_requests::GhCli::default()));
         let issues = issues::IssueService::new(state.orchestrator.clone(), source.clone());
+        let pull_request_watcher =
+            pull_requests::PullRequestWatcher::new(state.orchestrator.clone(), source.clone());
         let pull_requests = pull_requests::PullRequestSync::new(state.orchestrator.clone(), source);
         let scheduled_tasks = scheduled_tasks::ScheduledTaskService::new(
             state.orchestrator.clone(),
@@ -363,6 +366,7 @@ impl App {
             extra_routes: None,
             peer,
             pull_requests,
+            pull_request_watcher,
             issues,
             scheduled_tasks,
         })
@@ -568,6 +572,17 @@ impl App {
         );
         workers.push(
             self.pull_requests
+                .clone()
+                .spawn(self.state.shutdown.clone()),
+        );
+        // Watched pull requests wake their agents with what changed.
+        workers.push(
+            self.pull_request_watcher
+                .clone()
+                .watch_events(self.state.shutdown.clone()),
+        );
+        workers.push(
+            self.pull_request_watcher
                 .clone()
                 .spawn(self.state.shutdown.clone()),
         );

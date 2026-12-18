@@ -5,6 +5,7 @@
 //!   in tests.
 //! - [`PullRequestSync`] reads linked pull requests on T3's cadences, finds each branch's pull
 //!   request, links the ones an agent opens from a shell, and answers `pullRequests.*` RPCs.
+//! - [`PullRequestWatcher`] reads watched pull requests and wakes their agents with the news.
 
 mod created;
 mod discovery;
@@ -15,6 +16,7 @@ mod gh_watch;
 mod rpc;
 mod source;
 mod sync;
+mod watch;
 mod watch_calls;
 
 pub use created::{Closes, CreatedPullRequest, pull_requests_closed_by, pull_requests_created_by};
@@ -30,4 +32,5 @@ pub use source::{
 pub use sync::{
     PullRequestSync, QUIET_AFTER, QUIET_SYNC_INTERVAL, SLOW_SYNC_INTERVAL, Scope, SweepReport,
 };
+pub use watch::{PullRequestWatcher, WATCH_SWEEP_INTERVAL, WatchPassReport};
 pub use watch_calls::{WatchCall, WatchCalls};
