@@ -425,3 +425,86 @@ async fn a_new_watch_is_read_at_once_and_an_agents_own_merge_stays_quiet() {
     assert!(wakes(&mut rpc, "t").await.is_empty());
     harness.stop().await;
 }
+
+/// The agent merged the pull request while the host could not be read: the merge it made is
+/// remembered until a read answers, and the refresh's merged snapshot then ends the watch quietly.
+#[tokio::test]
+async fn an_agents_own_merge_stays_quiet_through_failed_reads() {
+    let provider = FakeProvider::new();
+    let (harness, mut rpc, fake, watcher, _repo) = manual(&provider).await;
+    let (_stop, shutdown) = tokio::sync::watch::channel(false);
+    let _events = watcher.clone().watch_events(shutdown);
+    fake.set_watch_detail(PR7, Ok(open(vec![check("test", CheckStatus::Pending)])));
+    rpc.ok("orchestration.dispatchCommand", watch("t", 7, true))
+        .await;
+    watcher.sweep(Utc::now()).await;
+
+    fake.set_watch_detail(
+        PR7,
+        Err(SourceError::NotSignedIn {
+            host: "github.com".into(),
+        }),
+    );
+    provider.script(|ctx| {
+        vec![
+            turn_running(ctx),
+            Step::Emit(ProviderEvent::TurnItemUpdated {
+                turn_item: TurnItem {
+                    id: "cmd1".into(),
+                    provider_turn_id: ctx.provider_turn_id.clone(),
+                    native_item_ref: Some("cmd1".into()),
+                    parent_item_id: None,
+                    status: ItemStatus::Completed,
+                    title: None,
+                    kind: TurnItemKind::CommandExecution {
+                        input: "gh pr merge 7 --squash".into(),
+                        output: Some("✓ Squashed and merged pull request #7\n".into()),
+                        exit_code: Some(0),
+                    },
+                },
+            }),
+            terminal(ctx, TurnStatus::Completed),
+        ]
+    });
+    let calls = fake.watch_calls().len();
+    rpc.ok(
+        "orchestration.dispatchCommand",
+        json!({"type": "message.dispatch", "commandId": "m1", "threadId": "t",
+            "messageId": "msg-1", "text": "merge it", "attachments": [],
+            "dispatchMode": {"type": "start_immediately"}, "createdBy": "user",
+            "creationSource": "mobile"}),
+    )
+    .await;
+    // The merge asks for a read, which fails.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while fake.watch_calls().len() == calls {
+        watcher.read_requested(Utc::now()).await;
+        assert!(tokio::time::Instant::now() < deadline, "never read");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(link_of(&mut rpc, "t", 7).await.get("watch").is_some());
+
+    // The pull request refresh reads it as merged; the next (failing) pass ends the watch.
+    harness
+        .server
+        .orchestrator()
+        .dispatch(
+            serde_json::from_value(json!({
+                "type": "thread.pull-request-link.sync", "commandId": "sync-1", "threadId": "t",
+                "host": "github.com", "repository": "acme/app", "number": 7, "stack": null,
+                "snapshot": {"state": "merged", "title": "Add things", "headBranch": "feature",
+                    "baseBranch": "main", "isDraft": false, "updatedAt": null,
+                    "syncedAt": "2026-11-29T11:31:00.000Z"},
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    watcher.sweep(Utc::now() + Span::minutes(3)).await;
+    assert!(link_of(&mut rpc, "t", 7).await.get("watch").is_none());
+    assert!(
+        wakes(&mut rpc, "t").await.is_empty(),
+        "no wake for its own merge"
+    );
+    harness.stop().await;
+}

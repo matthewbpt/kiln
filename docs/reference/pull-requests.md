@@ -198,7 +198,7 @@ one GraphQL `gh api graphql` read per PR (`gh_watch.rs`: state, base, head, merg
 merge-queue removal, the newest 100 checks with `isRequired`, the newest 100 comments, reviews and
 review threads). Then, per watch:
 
-- **settled or archived thread, or a subagent** → ended without a read and without a wake.
+- **settled thread or a subagent** → ended without a read and without a wake (T3's `endsWithoutRead`).
 - **merged / closed** → ended with T3's end message (`Pull request #N merged into main as abc1234
   by @x.` …), unless the agent merged or closed it itself in its last turn (`gh pr merge|close`
   naming the PR, `created.rs` `pull_requests_closed_by`): then it ends quietly.

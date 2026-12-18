@@ -139,12 +139,6 @@ pub struct PullRequestWatcher {
     inner: Arc<Inner>,
 }
 
-fn ms(at: &str) -> Option<i64> {
-    DateTime::parse_from_rfc3339(at)
-        .ok()
-        .map(|at| at.timestamp_millis())
-}
-
 fn snapshot_fingerprint(link: &PullRequestLink) -> String {
     link.snapshot.as_ref().map_or(String::new(), |s| {
         format!(
@@ -333,23 +327,32 @@ impl PullRequestWatcher {
             }
         }
 
-        let results: Vec<(usize, Vec<Held>)> = futures::stream::iter(groups)
-            .map(|group| async move { self.read_group(&group, now_ms).await })
+        let results: Vec<(Vec<ThreadId>, usize, Vec<Held>)> = futures::stream::iter(groups)
+            .map(|group| async move {
+                let threads = group.targets.iter().map(|t| t.thread_id.clone()).collect();
+                let (read, held) = self.read_group(&group, now_ms).await;
+                (threads, read, held)
+            })
             .buffer_unordered(GROUP_READS)
             .collect()
             .await;
         let mut held: Vec<Held> = vec![];
-        for (read, mut wakes) in results {
+        // Threads with a watch the host did not answer for (paused, failed, not due).
+        let mut unread: HashSet<ThreadId> = HashSet::new();
+        for (threads, read, mut wakes) in results {
             report.read += read;
             held.append(&mut wakes);
+            if read == 0 {
+                unread.extend(threads);
+            }
         }
         let (woke, ended) = self.send_held(held).await;
         report.woke += woke;
         report.ended += ended;
 
-        // A finished merge or close counts until the read after it is done.
+        // A finished merge or close counts until a read after it is done.
         let mut state = self.state();
-        for (thread, item) in released {
+        for (thread, item) in released.into_iter().filter(|(t, _)| !unread.contains(t)) {
             if let Some(items) = state.agent_ends.get_mut(&thread) {
                 items.remove(&item);
                 if items.is_empty() {
@@ -377,23 +380,23 @@ impl PullRequestWatcher {
     async fn read_group(&self, group: &Group, now_ms: i64) -> (usize, Vec<Held>) {
         let host = group.targets[0].link.key().normalized().host;
         let pause_key = (group.targets[0].project_id.clone(), host);
+        let paused = self
+            .state()
+            .paused
+            .get(&pause_key)
+            .is_some_and(|until| *until > now_ms);
+        if paused {
+            return (0, self.end_merged_snapshots(group).await);
+        }
         let due = {
             let state = self.state();
-            if state
-                .paused
-                .get(&pause_key)
-                .is_some_and(|until| *until > now_ms)
-            {
-                drop(state);
-                return (0, self.end_merged_snapshots(group));
-            }
             let checks_due = group.targets.iter().any(|t| {
                 t.watch.checks_pending.is_none()
                     || t.watch
                         .checks_awaited_since
                         .clone()
                         .flatten()
-                        .and_then(|since| ms(&since))
+                        .and_then(|since| kiln_domain::pull_request_watch::parse_ms(&since))
                         .is_some_and(|since| now_ms - since >= NO_CHECKS_MS)
             });
             match state.last_reads.get(&group.key) {
@@ -504,7 +507,7 @@ impl PullRequestWatcher {
         now_ms: i64,
     ) -> Vec<Held> {
         self.state().last_reads.remove(&group.key);
-        let mut held = self.end_merged_snapshots(group);
+        let mut held = self.end_merged_snapshots(group).await;
         let unended: Vec<&Target> = group
             .targets
             .iter()
@@ -563,30 +566,39 @@ impl PullRequestWatcher {
     }
 
     /// A merged link's watch holds its thread from settling, so it must not wait out the host.
-    fn end_merged_snapshots(&self, group: &Group) -> Vec<Held> {
-        group
-            .targets
-            .iter()
-            .filter_map(|target| {
-                let snapshot = target.link.snapshot.as_ref()?;
-                (snapshot.state == PullRequestState::Merged).then(|| Held {
-                    group: group.key.clone(),
-                    target: target.clone(),
-                    next: None,
-                    ended_watch: None,
-                    wake: end_message(
-                        target.link.number,
-                        &target.link.url,
-                        true,
-                        &snapshot.base_branch,
-                        None,
-                        None,
-                    ),
-                    includes_remarks: false,
-                })
-            })
-            .filter(|held| !self.ended_by_agent(&held.target))
-            .collect()
+    /// The agent's own merge ends quietly, as a read would (`finished`).
+    async fn end_merged_snapshots(&self, group: &Group) -> Vec<Held> {
+        let mut held = Vec::new();
+        for target in &group.targets {
+            let Some(snapshot) = target
+                .link
+                .snapshot
+                .as_ref()
+                .filter(|s| s.state == PullRequestState::Merged)
+            else {
+                continue;
+            };
+            if self.ended_by_agent(target) {
+                self.record(target, None, None, None).await;
+                continue;
+            }
+            held.push(Held {
+                group: group.key.clone(),
+                target: target.clone(),
+                next: None,
+                ended_watch: None,
+                wake: end_message(
+                    target.link.number,
+                    &target.link.url,
+                    true,
+                    &snapshot.base_branch,
+                    None,
+                    None,
+                ),
+                includes_remarks: false,
+            });
+        }
+        held
     }
 
     /// The pull request merged or closed: the watch ends, with a wake unless the agent did it.

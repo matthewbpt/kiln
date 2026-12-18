@@ -163,7 +163,7 @@ fn approval_key(check: &Check) -> String {
     workflow_run_of(check.url.as_deref()).unwrap_or_else(|| check.name.clone())
 }
 
-pub(crate) fn parse_ms(at: &str) -> Option<i64> {
+pub fn parse_ms(at: &str) -> Option<i64> {
     DateTime::parse_from_rfc3339(at)
         .ok()
         .map(|at| at.timestamp_millis())
