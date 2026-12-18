@@ -58,6 +58,9 @@ git rev-parse HEAD > "$run/start"
 # The prebuilt target, cloned copy-on-write (APFS); workspace crates rebuild for the new path.
 cp -c -R "$repo/target" "$work/target" 2>/dev/null || cp -R "$repo/target" "$work/target"
 
+# Three replicates build at once on one machine: the same share of it for each.
+export CARGO_BUILD_JOBS=4
+
 flags=(--model opus --output-format stream-json --verbose --dangerously-skip-permissions
   --setting-sources project --strict-mcp-config --mcp-config '{"mcpServers":{}}'
   --no-session-persistence --max-budget-usd 40)
