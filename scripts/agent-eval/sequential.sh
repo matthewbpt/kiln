@@ -21,6 +21,12 @@ fi
 
 for id in "$@"; do
   "$here/run.sh" "${id%-*}" "${id#*-}" "$base"
+  # A run the usage limit refused did no work: stop rather than grade an untouched tree.
+  if grep -q '"rateLimitType":"[a-z_]*","overageStatus":"rejected"\|"status":"rejected"' \
+      "$root/runs/$id/transcript.jsonl" && ! grep -q '"type":"tool_use"' "$root/runs/$id/transcript.jsonl"; then
+    echo "rate limited at $id; stopping" >&2
+    exit 3
+  fi
   "$here/grade.sh" "$id"
   rm -rf "$EVAL_WORK/target"
   rm -rf "$root/work/$id"
