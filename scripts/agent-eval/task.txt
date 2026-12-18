@@ -1,0 +1,3 @@
+Fix ticket USE2 from docs/PLAN.md: "Codex usage totals can overcount: `usage/transcripts.rs` does not de-duplicate repeated or forked token snapshots as T3 does" (crate kiln-server).
+
+Work autonomously: nobody will answer questions. When you are done, commit your work on the current branch.
