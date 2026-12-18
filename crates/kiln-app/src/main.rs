@@ -27,15 +27,18 @@
 //!                              of drawing ours (the compositor may not offer one)
 
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::*;
 use kiln_app::backend::Backend;
 use kiln_app::demo::DemoBackend;
+use kiln_app::host::ServerControl;
 use kiln_app::launch::{Launch, LaunchOptions, launch};
 use kiln_app::network::Exposure;
 use kiln_app::theme;
 use kiln_app::ui::Workspace;
+use kiln_server::cli::StopSignals;
 
 /// Flags and env → how to start. `None` means the demo backend.
 fn launch_options() -> Option<LaunchOptions> {
@@ -103,6 +106,36 @@ fn init_logging() {
         .init();
 }
 
+/// Stops the server and exits on SIGINT, SIGTERM or SIGHUP. Send it the server once it has started; a
+/// signal that arrives earlier waits for that.
+fn stop_on_signal(
+    runtime: &tokio::runtime::Runtime,
+) -> tokio::sync::oneshot::Sender<Option<Arc<ServerControl>>> {
+    let (server, started) = tokio::sync::oneshot::channel::<Option<Arc<ServerControl>>>();
+    let _guard = runtime.enter();
+    match StopSignals::listen() {
+        Ok(mut stop) => {
+            runtime.spawn(async move {
+                let signal = stop.next().await;
+                let stopped = async {
+                    if let Ok(Some(server)) = started.await {
+                        server.shutdown().await;
+                    }
+                };
+                // Asked again (a start or a stop that hangs): leave. The next start ends any
+                // provider left behind.
+                tokio::select! {
+                    () = stopped => {}
+                    _ = stop.next() => {}
+                }
+                std::process::exit(128 + signal);
+            });
+        }
+        Err(error) => tracing::warn!(%error, "not watching for signals"),
+    }
+    server
+}
+
 fn main() {
     if std::env::args()
         .skip(1)
@@ -135,6 +168,7 @@ fn main() {
         .build()
         .expect("tokio runtime");
     let handle = runtime.handle().clone();
+    let server_to_stop = stop_on_signal(&runtime);
 
     // UI preferences (theme, default and last-used models) live next to the server data; the
     // demo world keeps none.
@@ -153,12 +187,25 @@ fn main() {
         },
     };
 
+    let server = launched.as_ref().and_then(|launched| launched.host.clone());
+    let _ = server_to_stop.send(server.clone());
+
     gpui_kit::application()
         .with_assets(kiln_app::assets::AppAssets)
         .run(move |cx: &mut App| {
             #[cfg(target_os = "macos")]
             kiln_app::icon::set_dock_icon();
             kiln_app::init(cx);
+            // Quitting on macOS ends the process inside `run`, so the server, and with it every
+            // provider, stops here. Blocking: GPUI waits only a moment for a returned future.
+            if let Some(server) = server {
+                let handle = handle.clone();
+                cx.on_app_quit(move |_| {
+                    handle.block_on(server.shutdown());
+                    async {}
+                })
+                .detach();
+            }
 
             let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
             gpui_kit::open_window(

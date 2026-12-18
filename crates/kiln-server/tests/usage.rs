@@ -517,3 +517,180 @@ async fn usage_needs_diagnostics_access() {
         assert_eq!(denied["requiredPermission"], "diagnostics:read", "{denied}");
     }
 }
+
+fn usage_server_settings(home: &Path, instances: Value) {
+    std::fs::write(
+        home.join("settings.json"),
+        json!({"providerInstances": instances}).to_string(),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn antigravity_history_counts_a_conversation_once() {
+    let home = tempfile::tempdir().unwrap();
+    usage_server_settings(
+        home.path(),
+        json!({"antigravity":{"driver":"antigravity","enabled":true}}),
+    );
+    let root = home.path().join("agents/.gemini/antigravity/conversations");
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("conversation.db");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("CREATE TABLE gen_metadata (idx INTEGER, data BLOB); CREATE TABLE steps (idx INTEGER, metadata BLOB)").unwrap();
+    // Derived from T3's antigravityUsageReader tests: the step and generation
+    // share a response ID, and the retry belongs to a different model.
+    let usage = [16, 100, 24, 40, 32, 5, 40, 20, 72, 10, 90, 1, b'r'];
+    let generation = [vec![24, 246, 1, 34, usage.len() as u8], usage.to_vec()].concat();
+    let wrapper = [vec![10, generation.len() as u8], generation].concat();
+    let retry = vec![226, 1, 9, 18, 7, 8, 130, 8, 16, 12, 24, 3];
+    let step = [vec![74, usage.len() as u8], usage.to_vec(), retry].concat();
+    db.execute("INSERT INTO gen_metadata VALUES (0, ?1)", [&wrapper])
+        .unwrap();
+    db.execute("INSERT INTO steps VALUES (0, ?1)", [&step])
+        .unwrap();
+    // A later conversation can supply the name of an enum unknown to the offline map.
+    let name = b"Gemini 9 Pro";
+    let learned = [vec![24, 208, 15, 154, 1, name.len() as u8], name.to_vec()].concat();
+    let learned_db = rusqlite::Connection::open(root.join("later.db")).unwrap();
+    learned_db
+        .execute_batch("CREATE TABLE gen_metadata (idx INTEGER, data BLOB)")
+        .unwrap();
+    let learned = [vec![10, learned.len() as u8], learned].concat();
+    learned_db
+        .execute("INSERT INTO gen_metadata VALUES (0, ?1)", [&learned])
+        .unwrap();
+    let anonymous: &[u8] = &[10, 7, 24, 208, 15, 34, 2, 16, 31];
+    db.execute("INSERT INTO gen_metadata VALUES (1, ?1)", [anonymous])
+        .unwrap();
+    drop(learned_db);
+    drop(db);
+    let harness =
+        Harness::start_fake_drivers_in(home, &FakeProvider::new(), &["antigravity"]).await;
+    let mut rpc = harness.rpc().await;
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let usage = summary(&mut rpc, days(&today, &today)).await;
+    let buckets = usage["buckets"].as_array().unwrap();
+    assert_eq!(buckets.len(), 3);
+    let learned = buckets
+        .iter()
+        .find(|bucket| bucket["model"] == "gemini-9-pro")
+        .unwrap();
+    assert_eq!(learned["totals"]["uncachedInputTokens"], 31);
+    let main = buckets
+        .iter()
+        .find(|bucket| bucket["model"] == "gemini-2.5-pro")
+        .unwrap();
+    assert_eq!(
+        main["totals"],
+        json!({
+            "uncachedInputTokens":100, "cachedInputTokens":20, "cacheCreationTokens":5,
+            "outputTokens":40, "reasoningTokens":10,
+        })
+    );
+    assert_eq!(main["records"], 1);
+    let retry = buckets
+        .iter()
+        .find(|bucket| bucket["model"] == "claude-opus-4-6")
+        .unwrap();
+    assert_eq!(retry["totals"]["uncachedInputTokens"], 12);
+}
+
+#[tokio::test]
+async fn vibe_journals_keep_distinct_homes_and_report_partial_coverage() {
+    let home = tempfile::tempdir().unwrap();
+    let shared = home.path().join("shared");
+    let separate = home.path().join("separate");
+    let missing = home.path().join("missing");
+    let instance = |home: &Path| json!({"driver":"vibe","enabled":true,"config":{"homePath":home}});
+    usage_server_settings(
+        home.path(),
+        json!({
+            "vibe": instance(&shared), "vibe_shared": instance(&shared),
+            "vibe_separate": instance(&separate), "vibe_missing": instance(&missing)
+        }),
+    );
+    // Shape from Vibe 3.2.3's unified recovery journal, with conversation data removed.
+    let projection = json!({"type":"projection_delta","payload":{
+        "session_api":{"agent_config":{"completion":{"model":"devstral-2"}}}
+    }});
+    let completion = json!({"type":"core_input","payload":{"input":{
+        "determinism":{"time_unix_ms":1797327055167_i64},
+        "command":{"type":"completion_succeeded","action_id":"request-1","result":{"usage":{
+            "input_tokens":12666,"cached_input_tokens":8064,"output_tokens":43,
+            "cache_write_tokens":0,"reasoning_tokens":0,"total_tokens":12709
+        }}}
+    }}});
+    write(
+        &shared.join("logs/session/unified/session-a/journal/0000000000000001.jsonl"),
+        &[projection.clone(), completion.clone(), completion.clone()],
+    );
+    write(
+        &separate.join("logs/session/unified/session-b/journal/0000000000000001.jsonl"),
+        &[projection, completion.clone()],
+    );
+    write(
+        &separate.join("logs/session/unified/partial/journal/0000000000000001.jsonl"),
+        &[completion],
+    );
+    write(
+        &home
+            .path()
+            .join("agents/.claude/projects/demo/session.jsonl"),
+        &[assistant(
+            "claude-1",
+            "2026-12-15T11:00:00Z",
+            "claude-opus-5-5",
+            [10, 0, 0, 5],
+        )],
+    );
+    let harness =
+        Harness::start_fake_drivers_in(home, &FakeProvider::new(), &["vibe", "claudeAgent"]).await;
+    let mut rpc = harness.rpc().await;
+    let input = days("2026-12-15", "2026-12-15");
+    for _ in 0..2 {
+        let usage = summary(&mut rpc, input.clone()).await;
+        let buckets = usage["buckets"].as_array().unwrap();
+        assert_eq!(buckets.len(), 3);
+        let claude = bucket(&usage, "claude-opus-5-5");
+        assert_eq!(claude["provider"], "claude");
+        assert_eq!(claude["totals"]["outputTokens"], 5);
+        for bucket in buckets.iter().filter(|bucket| bucket["provider"] == "vibe") {
+            assert_eq!(bucket["model"], "devstral-2");
+            assert_eq!(bucket["records"], 1);
+            assert_eq!(bucket["totals"]["uncachedInputTokens"], 4602);
+            assert_eq!(bucket["totals"]["cachedInputTokens"], 8064);
+            assert_eq!(bucket["costSource"], "unpriced");
+        }
+        let sources: Vec<_> = usage["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|source| source["fingerprint"]["provider"] == "vibe")
+            .collect();
+        assert_eq!(sources.len(), 3);
+        for status in ["ok", "partial", "missing"] {
+            assert!(sources.iter().any(|source| source["status"] == status));
+        }
+    }
+    let mut filtered = input;
+    filtered["modelFilter"] = json!({"exclude":[
+        {"provider":"vibe","model":"devstral-2"},
+        {"provider":"vibe","model":"devstral-2"}
+    ]});
+    let filtered = summary(&mut rpc, filtered).await;
+    assert_eq!(filtered["buckets"].as_array().unwrap().len(), 1);
+    assert_eq!(bucket(&filtered, "claude-opus-5-5")["provider"], "claude");
+    assert_eq!(
+        filtered["modelFilter"],
+        json!({"exclude":[{"provider":"vibe","model":"devstral-2"}]})
+    );
+    assert!(
+        filtered["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|source| source["fingerprint"]["provider"] == "vibe")
+            .all(|source| source["distinctSessions"] == 0)
+    );
+}

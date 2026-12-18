@@ -19,12 +19,46 @@ pub(super) struct Record {
     pub session: String,
     /// Names the billed message, which may be written several times over.
     pub dedupe_key: Option<String>,
+    pub aliases: Vec<String>,
+    pub model_quality: ModelQuality,
+    pub timestamp_quality: TimestampQuality,
+    pub antigravity_model_id: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum ModelQuality {
+    #[default]
+    Unknown,
+    Named,
+    Offline,
+    Learned,
+    Concrete,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum TimestampQuality {
+    #[default]
+    File,
+    Conversation,
+    Request,
 }
 
 impl Record {
     /// Copies of one message can be partial: each token count is the largest seen. The first copy
     /// keeps its time, model and session, so it stays in its bucket.
     pub(super) fn absorb(&mut self, copy: &Record) {
+        if copy.model_quality > self.model_quality {
+            self.model.clone_from(&copy.model);
+            self.model_quality = copy.model_quality;
+        }
+        if copy.timestamp_quality > self.timestamp_quality
+            || (copy.timestamp_quality > TimestampQuality::File
+                && copy.timestamp_quality == self.timestamp_quality
+                && copy.at < self.at)
+        {
+            self.at = copy.at;
+            self.timestamp_quality = copy.timestamp_quality;
+        }
         let (a, b) = (&mut self.totals, &copy.totals);
         a.uncached_input_tokens = a.uncached_input_tokens.max(b.uncached_input_tokens);
         a.cached_input_tokens = a.cached_input_tokens.max(b.cached_input_tokens);
@@ -39,44 +73,88 @@ impl Record {
 pub(super) struct Transcript {
     pub records: Vec<Record>,
     pub malformed: u64,
+    pub antigravity_models: super::antigravity::ModelNames,
 }
 
 /// A transcript as read from a file of this size and modification time.
-type Parsed = (u64, SystemTime, Arc<Transcript>);
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileStamp {
+    size: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    changed: (i64, i64),
+}
+
+impl FileStamp {
+    fn read(path: &Path) -> Option<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+        let metadata = std::fs::metadata(path).ok()?;
+        Some(Self {
+            size: metadata.len(),
+            modified: metadata.modified().ok()?,
+            #[cfg(unix)]
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
+}
+
+type Stamp = (FileStamp, Option<FileStamp>);
+type Parsed = (Stamp, Arc<Transcript>);
 
 /// Parsed transcripts by path.
 #[derive(Default)]
-pub(super) struct Cache(Mutex<HashMap<PathBuf, Parsed>>);
+pub(super) struct Cache(Mutex<HashMap<(UsageProviderKind, PathBuf), Parsed>>);
 
 impl Cache {
     /// `None` when the file cannot be read.
     pub(super) fn read(&self, path: &Path, provider: UsageProviderKind) -> Option<Arc<Transcript>> {
-        let metadata = std::fs::metadata(path).ok()?;
-        let (size, modified) = (metadata.len(), metadata.modified().ok()?);
-        let held = self.0.lock().expect("transcript cache").get(path).cloned();
-        if let Some((held_size, held_modified, transcript)) = held
-            && held_size == size
-            && held_modified == modified
+        let stamp = || {
+            let file = FileStamp::read(path)?;
+            let wal = if provider == UsageProviderKind::Antigravity {
+                let mut name = path.as_os_str().to_os_string();
+                name.push("-wal");
+                FileStamp::read(Path::new(&name))
+            } else {
+                None
+            };
+            Some((file, wal))
+        };
+        let before = stamp()?;
+        let key = (provider, path.to_path_buf());
+        let held = self.0.lock().expect("transcript cache").get(&key).cloned();
+        if let Some((held_stamp, transcript)) = held
+            && held_stamp == before
         {
             return Some(transcript);
         }
-        // As T3: a stray byte spoils its line, not the file.
-        let bytes = std::fs::read(path).ok()?;
-        let text = String::from_utf8_lossy(&bytes);
-        let session = path
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let transcript = Arc::new(match provider {
-            UsageProviderKind::Codex => codex(&text, session),
-            _ => claude(&text, &session),
+        let transcript = Arc::new(if provider == UsageProviderKind::Antigravity {
+            super::antigravity::read(path)?
+        } else {
+            read_jsonl(path, provider)?
         });
-        self.0
-            .lock()
-            .expect("transcript cache")
-            .insert(path.to_path_buf(), (size, modified, transcript.clone()));
+        if transcript.malformed == 0 && stamp().as_ref() == Some(&before) {
+            self.0
+                .lock()
+                .expect("transcript cache")
+                .insert(key, (before, transcript.clone()));
+        }
         Some(transcript)
     }
+}
+
+fn read_jsonl(path: &Path, provider: UsageProviderKind) -> Option<Transcript> {
+    // As T3: a stray byte spoils its line, not the file.
+    let bytes = std::fs::read(path).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let session = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Some(match provider {
+        UsageProviderKind::Codex => codex(&text, session),
+        _ => claude(&text, &session),
+    })
 }
 
 pub(super) fn instant(value: &Value) -> Option<DateTime<Utc>> {
@@ -128,6 +206,10 @@ fn claude(text: &str, file: &str) -> Transcript {
             },
             cache_write_1h: count(&usage["cache_creation"]["ephemeral_1h_input_tokens"]),
             session: entry["sessionId"].as_str().unwrap_or(file).to_owned(),
+            aliases: Vec::new(),
+            timestamp_quality: TimestampQuality::File,
+            model_quality: ModelQuality::Unknown,
+            antigravity_model_id: 0,
             dedupe_key: (id.is_some() || request.is_some())
                 .then(|| format!("{}:{}", id.unwrap_or_default(), request.unwrap_or_default())),
         });
@@ -183,6 +265,10 @@ fn codex(text: &str, mut session: String) -> Transcript {
                     },
                     cache_write_1h: 0,
                     session: session.clone(),
+                    aliases: Vec::new(),
+                    timestamp_quality: TimestampQuality::File,
+                    model_quality: ModelQuality::Unknown,
+                    antigravity_model_id: 0,
                     dedupe_key: None,
                 });
             }

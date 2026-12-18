@@ -11,8 +11,8 @@ use crate::error::{ProviderError, Result};
 use crate::events::{
     ApprovalDecision, FailureClass, InputIntent, ItemStatus, PlanStep, PlanStepStatus,
     ProviderEvent, ProviderFailure, ProviderTurn, RequestKind, RuntimeRequest,
-    RuntimeRequestStatus, ThreadDisposition, TurnItem, TurnItemKind, TurnStatus, TurnTerminal,
-    UserInputQuestion,
+    RuntimeRequestStatus, ThreadDisposition, TokenUsage, TurnItem, TurnItemKind, TurnStatus,
+    TurnTerminal, UserInputQuestion,
 };
 use crate::pending::PendingRequests;
 use crate::provider::{RuntimeRequestResponse, TurnMessage};
@@ -77,6 +77,7 @@ pub(crate) struct ActiveTurn {
     /// in response show as interrupted.
     pub interrupted: bool,
     usage: Option<Value>,
+    context: Option<TokenUsage>,
 }
 
 /// The outcome of a permission request that needed no user.
@@ -107,6 +108,7 @@ impl ActiveTurn {
             pending: PendingRequests::default(),
             interrupted: false,
             usage: None,
+            context: None,
         };
         out.push(ProviderEvent::TurnUpdated {
             turn: turn.provider_turn(TurnStatus::Running),
@@ -132,7 +134,7 @@ impl ActiveTurn {
             status,
             model: self.model.clone(),
             native_turn_id: None,
-            token_usage: None,
+            token_usage: self.context.clone(),
         }
     }
 
@@ -178,9 +180,19 @@ impl ActiveTurn {
             "tool_call" | "tool_call_update" => self.on_tool(update, out),
             "plan" => self.on_plan(&update["entries"], out),
             "usage_update" => {
-                // A usage update without `used` and `size` (cost only) is not context usage.
-                if update["used"].is_number() && update["size"].is_number() {
-                    self.usage = Some(json!({"used": update["used"], "size": update["size"]}));
+                if let Some(used) = update["used"].as_u64() {
+                    self.usage = Some(json!({"used": used, "size": update["size"]}));
+                    let context = TokenUsage {
+                        used_tokens: used,
+                        max_tokens: update["size"].as_u64().filter(|size| *size > 0),
+                        ..Default::default()
+                    };
+                    if self.context.as_ref() != Some(&context) {
+                        self.context = Some(context);
+                        out.push(ProviderEvent::TurnUpdated {
+                            turn: self.provider_turn(TurnStatus::Running),
+                        });
+                    }
                 }
             }
             // User echoes (history replay), mode/config/command/session-info changes and

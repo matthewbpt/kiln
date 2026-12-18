@@ -11,10 +11,11 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, Command};
+use tokio::process::Command;
 use tokio::sync::mpsc;
 
 use crate::error::{ProviderError, Result};
+use crate::process::Supervisor;
 
 /// How to start a provider process.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,28 +113,19 @@ pub fn decode_line(line: &str) -> Option<Value> {
     }
 }
 
-/// Spawns the real provider binary with piped stdio.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct ProcessLauncher;
+/// Spawns the real provider binary with piped stdio, under a [`Supervisor`].
+#[derive(Debug, Clone, Default)]
+pub struct ProcessLauncher {
+    processes: Supervisor,
+}
 
-const STDERR_TAIL_LINES: usize = 40;
-
-/// Owns the child; dropping it stops the whole process group (the CLI spawns tools and MCP
-/// servers of its own), then the child itself via `kill_on_drop`.
-struct ChildGuard(Mutex<Child>);
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        if let Some(pid) = self.0.get_mut().ok().and_then(|child| child.id()) {
-            // The child leads its own group (`process_group(0)`), so its pid is the group id.
-            // SAFETY: killpg only sends a signal; a stale group id fails harmlessly with ESRCH.
-            unsafe {
-                libc::killpg(pid as libc::pid_t, libc::SIGTERM);
-            }
-        }
+impl ProcessLauncher {
+    pub fn new(processes: Supervisor) -> Self {
+        ProcessLauncher { processes }
     }
 }
+
+const STDERR_TAIL_LINES: usize = 40;
 
 #[async_trait]
 impl Launcher for ProcessLauncher {
@@ -144,17 +136,17 @@ impl Launcher for ProcessLauncher {
             .current_dir(&spec.cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            .stderr(Stdio::piped());
         for key in &spec.env_remove {
             command.env_remove(key);
         }
         command.envs(spec.env.iter().map(|(k, v)| (k, v)));
-        #[cfg(unix)]
-        command.process_group(0);
-        let mut child = command
-            .spawn()
+        let mut process = self
+            .processes
+            .spawn(&mut command)
             .map_err(|e| ProviderError::Spawn(format!("{}: {e}", spec.program.display())))?;
+        let refresh = process.refresher();
+        let child = process.child();
         let mut stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
@@ -172,7 +164,11 @@ impl Launcher for ProcessLauncher {
         let (in_tx, in_rx) = mpsc::channel::<Value>(256);
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
+            let mut refresh = Some(refresh);
             while let Ok(Some(line)) = lines.next_line().await {
+                if let Some(refresh) = refresh.take() {
+                    refresh();
+                }
                 if let Some(frame) = decode_line(&line)
                     && in_tx.send(frame).await.is_err()
                 {
@@ -194,7 +190,7 @@ impl Launcher for ProcessLauncher {
             }
         });
 
-        let mut transport = Transport::new(out_tx, in_rx, Box::new(ChildGuard(Mutex::new(child))));
+        let mut transport = Transport::new(out_tx, in_rx, Box::new(Mutex::new(process)));
         transport.diagnostics = Arc::new(move || {
             let tail = tail.lock().expect("stderr tail");
             (!tail.is_empty()).then(|| tail.iter().cloned().collect::<Vec<_>>().join("\n"))

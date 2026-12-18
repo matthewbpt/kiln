@@ -232,7 +232,7 @@ impl ProviderDriver for ClaudeDriver {
             id: config.instance_id,
             adapter: Arc::new(ClaudeAdapter::new(
                 adapter_config,
-                Arc::new(ProcessLauncher),
+                Arc::new(ProcessLauncher::new(config.processes.clone())),
             )),
         }))
     }

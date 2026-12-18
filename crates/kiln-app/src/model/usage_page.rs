@@ -58,7 +58,7 @@ pub enum Breakdown {
 }
 
 /// The providers in the order T3 presents them.
-pub const PROVIDERS: [UsageProviderKind; 8] = [
+pub const PROVIDERS: [UsageProviderKind; 9] = [
     UsageProviderKind::Codex,
     UsageProviderKind::Claude,
     UsageProviderKind::Grok,
@@ -67,6 +67,7 @@ pub const PROVIDERS: [UsageProviderKind; 8] = [
     UsageProviderKind::Antigravity,
     UsageProviderKind::Pi,
     UsageProviderKind::Muse,
+    UsageProviderKind::Vibe,
 ];
 
 pub fn provider_label(kind: UsageProviderKind) -> &'static str {
@@ -79,6 +80,7 @@ pub fn provider_label(kind: UsageProviderKind) -> &'static str {
         UsageProviderKind::Antigravity => "Antigravity",
         UsageProviderKind::Pi => "Pi",
         UsageProviderKind::Muse => "Muse Code",
+        UsageProviderKind::Vibe => "Mistral Vibe",
     }
 }
 

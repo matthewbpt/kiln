@@ -49,6 +49,7 @@ impl OptionDescriptor {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModelEntry {
     pub slug: String,
+    pub aliases: Vec<String>,
     pub name: String,
     pub is_default: bool,
     pub custom: bool,
@@ -184,6 +185,13 @@ fn descriptor(v: &Value) -> Option<OptionDescriptor> {
 fn model(v: &Value) -> Option<ModelEntry> {
     let slug = str_of(v, "slug")?.to_owned();
     Some(ModelEntry {
+        aliases: v["aliases"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
         name: str_of(v, "name").unwrap_or(&slug).to_owned(),
         is_default: v["isDefault"] == true,
         custom: v["isCustom"] == true,
@@ -355,6 +363,7 @@ impl Catalog {
                         .iter()
                         .enumerate()
                         .map(|(i, m)| ModelEntry {
+                            aliases: Vec::new(),
                             slug: (*m).to_owned(),
                             name: (*m).to_owned(),
                             is_default: i == 0,

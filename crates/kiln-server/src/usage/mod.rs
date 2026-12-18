@@ -2,11 +2,13 @@
 //! about token use, by day (or hour), provider and model (T3's `UsageService`; the wire shape is
 //! `fixtures/ws/oracle/usage.json`, captured from a real server).
 //!
-//! Claude and Codex transcripts are read; the other providers T3 knows are listed as missing.
+//! Reads Claude, Codex, Antigravity and Vibe session history.
 //! Costs come from LiteLLM's price list ([`pricing`]): a model it does not list is `unpriced`.
 
+mod antigravity;
 mod pricing;
 mod transcripts;
+mod vibe;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -29,8 +31,7 @@ use transcripts::{Record, instant};
 
 use crate::rpc::{Registry, RpcError};
 
-/// Where each provider keeps its transcripts. Only Claude's and Codex's are read; the rest name
-/// the folder in their `missing` source.
+/// The default paths for each provider history reader and the absent T3 sources.
 #[derive(Clone, Debug)]
 pub struct Roots {
     pub claude: PathBuf,
@@ -39,6 +40,7 @@ pub struct Roots {
     pub pi: PathBuf,
     pub opencode: PathBuf,
     pub antigravity: PathBuf,
+    pub vibe: PathBuf,
 }
 
 impl Roots {
@@ -51,6 +53,7 @@ impl Roots {
             pi: home.join(".pi/agent/sessions"),
             opencode: home.join(".local/share/opencode"),
             antigravity: home.join(".gemini/antigravity/conversations"),
+            vibe: home.join(".vibe/logs/session/unified"),
         }
     }
 
@@ -76,6 +79,9 @@ impl Roots {
         }
         if let Some(dir) = moved("XDG_DATA_HOME") {
             roots.opencode = dir.join("opencode");
+        }
+        if let Some(dir) = moved("VIBE_HOME") {
+            roots.vibe = dir.join(vibe::JOURNAL_ROOT);
         }
         roots
     }
@@ -203,7 +209,7 @@ struct Bucket {
 }
 
 impl Bucket {
-    fn add(&mut self, record: &Record, rates: &RateTable) {
+    fn add(&mut self, record: &Record, rates: &RateTable, provider: UsageProviderKind) {
         let (total, add) = (&mut self.totals, &record.totals);
         total.uncached_input_tokens += add.uncached_input_tokens;
         total.cached_input_tokens += add.cached_input_tokens;
@@ -214,7 +220,12 @@ impl Bucket {
         if !record.session.is_empty() {
             self.sessions.insert(record.session.clone());
         }
-        match rates.price(&record.model, &record.totals, record.cache_write_1h) {
+        let rate_model = if provider == UsageProviderKind::Antigravity {
+            antigravity::rate_model(&record.model)
+        } else {
+            &record.model
+        };
+        match rates.price(rate_model, &record.totals, record.cache_write_1h) {
             Some((cost, savings)) => {
                 let sum = self.cost.get_or_insert_default();
                 sum.input += cost.input;
@@ -231,7 +242,7 @@ impl Bucket {
     }
 }
 
-fn files_under(root: &Path, since: SystemTime) -> (Vec<PathBuf>, u64) {
+fn files_under(root: &Path, extension: &str, since: SystemTime) -> (Vec<PathBuf>, u64) {
     let mut found = Vec::new();
     let mut unread = 0;
     let mut stack = vec![root.to_path_buf()];
@@ -248,7 +259,7 @@ fn files_under(root: &Path, since: SystemTime) -> (Vec<PathBuf>, u64) {
             let path = entry.path();
             match entry.file_type() {
                 Ok(kind) if kind.is_dir() => stack.push(path),
-                Ok(_) if path.extension().is_some_and(|e| e == "jsonl") => {
+                Ok(_) if path.extension().is_some_and(|e| e == extension) => {
                     let fresh = entry
                         .metadata()
                         .and_then(|m| m.modified())
@@ -315,11 +326,111 @@ fn host_id(home: &Path) -> String {
     })
 }
 
+/// Resolve all aliases, including copies that bridge two previously unrelated IDs.
+fn deduplicate(histories: &mut [(UsageSource, u64, Vec<Record>)]) -> Vec<Vec<Record>> {
+    fn owner(parents: &mut [usize], mut index: usize) -> usize {
+        while parents[index] != index {
+            parents[index] = parents[parents[index]];
+            index = parents[index];
+        }
+        index
+    }
+
+    let mut identities = HashMap::new();
+    let mut groups: Vec<Option<(usize, Record)>> = Vec::new();
+    let mut parents = Vec::new();
+    for (source_index, (source, _, records)) in histories.iter_mut().enumerate() {
+        for record in records.drain(..) {
+            let index = groups.len();
+            parents.push(index);
+            let mut first = index;
+            for key in record.dedupe_key.iter().chain(&record.aliases) {
+                if let Some(copy) =
+                    identities.insert((source.fingerprint.provider, key.clone()), index)
+                {
+                    let previous = owner(&mut parents, copy);
+                    if previous == first {
+                        continue;
+                    }
+                    let (earlier, later) = (first.min(previous), first.max(previous));
+                    parents[later] = earlier;
+                    if later < index
+                        && let Some((_, copy)) = groups[later].take()
+                        && let Some((_, target)) = &mut groups[earlier]
+                    {
+                        target.absorb(&copy);
+                    }
+                    first = earlier;
+                }
+            }
+            if first == index {
+                groups.push(Some((source_index, record)));
+            } else {
+                if let Some((_, target)) = &mut groups[first] {
+                    target.absorb(&record);
+                }
+                groups.push(None);
+            }
+        }
+    }
+    let mut unique = vec![Vec::new(); histories.len()];
+    for (source, record) in groups.into_iter().flatten() {
+        unique[source].push(record);
+    }
+    unique
+}
+
+fn canonical_model_filter(filter: Option<Value>) -> Option<Value> {
+    let filter = filter?;
+    let mut result = serde_json::Map::new();
+    for key in ["include", "exclude"] {
+        let Some(selectors) = filter[key].as_array() else {
+            continue;
+        };
+        let selectors: BTreeMap<_, _> = selectors
+            .iter()
+            .filter_map(|selector| {
+                let model = selector["model"].as_str()?.trim();
+                let provider = selector["provider"].as_str().map(str::trim);
+                let order = json!([provider, model]).to_string();
+                let value = match provider {
+                    Some(provider) => json!({"provider":provider,"model":model}),
+                    None => json!({"model":model}),
+                };
+                Some((order, value))
+            })
+            .collect();
+        if key == "include" || !selectors.is_empty() {
+            result.insert(key.into(), Value::Array(selectors.into_values().collect()));
+        }
+    }
+    (!result.is_empty()).then_some(Value::Object(result))
+}
+
+fn matches_model(filter: Option<&Value>, provider: UsageProviderKind, model: &str) -> bool {
+    let Some(filter) = filter else {
+        return true;
+    };
+    let matches = |selector: &Value| {
+        selector["model"].as_str().map(str::trim) == Some(model.trim())
+            && selector["provider"]
+                .as_str()
+                .is_none_or(|value| value.trim() == provider.as_str())
+    };
+    filter["include"]
+        .as_array()
+        .is_none_or(|include| include.iter().any(matches))
+        && !filter["exclude"]
+            .as_array()
+            .is_some_and(|exclude| exclude.iter().any(matches))
+}
+
 struct UsageService {
     roots: Roots,
     home: PathBuf,
     prices: PriceBook,
     files: transcripts::Cache,
+    orchestrator: crate::orchestrator::Orchestrator,
 }
 
 impl UsageService {
@@ -349,6 +460,86 @@ impl UsageService {
         }
     }
 
+    fn history_roots(&self) -> Vec<(UsageProviderKind, PathBuf)> {
+        use UsageProviderKind::{Antigravity, Claude, Codex, Vibe};
+        let mut roots = vec![
+            (Claude, self.roots.claude.clone()),
+            (Codex, self.roots.codex.clone()),
+        ];
+        let registry = &self.orchestrator.inner.providers;
+        let instances = registry.enabled_environments();
+        let mut has_antigravity = false;
+        for (_, driver, environment) in &instances {
+            let env = |key: &str| {
+                environment
+                    .iter()
+                    .rev()
+                    .find(|(name, _)| name == key)
+                    .map(|(_, value)| value.as_str())
+                    .filter(|value| !value.trim().is_empty())
+            };
+            match driver.as_str() {
+                "antigravity" => {
+                    has_antigravity = true;
+                    let configured = env("ANTIGRAVITY_DATA_DIR")
+                        .map(str::to_owned)
+                        .or_else(|| std::env::var("ANTIGRAVITY_DATA_DIR").ok());
+                    let gemini_home = env("GEMINI_HOME")
+                        .map(str::to_owned)
+                        .or_else(|| std::env::var("GEMINI_HOME").ok());
+                    roots.extend(
+                        antigravity::roots(
+                            &self.roots.antigravity,
+                            configured.as_deref(),
+                            gemini_home.as_deref(),
+                            env("HOME"),
+                        )
+                        .into_iter()
+                        .map(|root| (Antigravity, root)),
+                    );
+                }
+                "vibe" => {
+                    let root = env("VIBE_HOME")
+                        .map(crate::provider_settings::expand_home)
+                        .map(PathBuf::from)
+                        .map(|home| home.join(vibe::JOURNAL_ROOT))
+                        .or_else(|| {
+                            env("HOME")
+                                .filter(|_| std::env::var_os("VIBE_HOME").is_none())
+                                .map(|home| Path::new(home).join(".vibe").join(vibe::JOURNAL_ROOT))
+                        })
+                        .unwrap_or_else(|| self.roots.vibe.clone());
+                    roots.push((Vibe, root));
+                }
+                _ => {}
+            }
+        }
+        if has_antigravity {
+            use sha2::{Digest as _, Sha256};
+            let profiles = self.home.join("providers/antigravity");
+            let disabled: HashSet<_> = registry
+                .disabled_instance_ids("antigravity")
+                .into_iter()
+                .map(|id| format!("{:x}", Sha256::digest(id.as_bytes())))
+                .collect();
+            let mut managed: Vec<_> = std::fs::read_dir(profiles)
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .filter(|entry| !disabled.contains(entry.file_name().to_string_lossy().as_ref()))
+                .map(|entry| entry.path().join("antigravity-acp"))
+                .filter(|path| path.is_dir())
+                .collect();
+            managed.sort();
+            roots.extend(managed.into_iter().map(|root| {
+                let nested = root.join("conversations");
+                (Antigravity, if nested.is_dir() { nested } else { root })
+            }));
+        }
+
+        roots
+    }
+
     fn scan(
         &self,
         input: UsageSummaryInput,
@@ -358,47 +549,62 @@ impl UsageService {
     ) -> UsageSummary {
         let started = std::time::Instant::now();
         let host = host_id(&self.home);
+        let model_filter = canonical_model_filter(input.model_filter);
         let mut buckets = BTreeMap::new();
         let mut sources = Vec::new();
-        for (provider, root) in [
-            (UsageProviderKind::Claude, &self.roots.claude),
-            (UsageProviderKind::Codex, &self.roots.codex),
-        ] {
-            let dir = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+        let mut seen_paths = HashSet::new();
+        let mut histories = Vec::new();
+        let mut antigravity_models = antigravity::ModelNames::default();
+        for (provider, root) in self.history_roots() {
+            let dir = std::fs::canonicalize(&root).unwrap_or(root);
+            if !seen_paths.insert((provider, dir.clone())) {
+                continue;
+            }
             let status = if dir.is_dir() {
                 UsageSourceStatus::Ok
             } else {
                 UsageSourceStatus::Missing
             };
             let mut source = self.source(&host, provider, &dir, status);
-            // Every copy of a message is merged before the window is applied, so a copy outside
-            // it still claims the message.
-            let mut records: Vec<Record> = Vec::new();
-            let mut seen: HashMap<String, usize> = HashMap::new();
-            let (paths, mut unread) = files_under(&dir, window.oldest_file());
+            let mut records = Vec::new();
+            let (paths, mut unread) = match provider {
+                UsageProviderKind::Antigravity => files_under(&dir, "db", SystemTime::UNIX_EPOCH),
+                UsageProviderKind::Vibe => vibe::sessions(&dir),
+                _ => files_under(&dir, "jsonl", window.oldest_file()),
+            };
             for path in paths {
-                let Some(transcript) = self.files.read(&path, provider) else {
+                let transcript = match provider {
+                    UsageProviderKind::Vibe => vibe::read(&path).map(Arc::new),
+                    _ => self.files.read(&path, provider),
+                };
+                let Some(transcript) = transcript else {
                     source.skipped_files += 1;
                     unread += 1;
                     continue;
                 };
                 source.scanned_files += 1;
                 source.malformed_records += transcript.malformed;
-                for record in &transcript.records {
-                    match &record.dedupe_key {
-                        Some(key) => match seen.get(key) {
-                            Some(&at) => records[at].absorb(record),
-                            None => {
-                                seen.insert(key.clone(), records.len());
-                                records.push(record.clone());
-                            }
-                        },
-                        None => records.push(record.clone()),
-                    }
-                }
+                antigravity_models.absorb(&transcript.antigravity_models);
+                records.extend(transcript.records.iter().cloned());
             }
+            histories.push((source, unread, records));
+        }
+        for (_, _, records) in histories
+            .iter_mut()
+            .filter(|(source, _, _)| source.fingerprint.provider == UsageProviderKind::Antigravity)
+        {
+            for record in records {
+                antigravity_models.resolve(record);
+            }
+        }
+        let unique = deduplicate(&mut histories);
+        for ((mut source, unread, _), records) in histories.into_iter().zip(unique) {
+            let provider = source.fingerprint.provider;
             let mut sessions = HashSet::new();
             for record in records.iter().filter(|r| window.holds(r.at)) {
+                if !matches_model(model_filter.as_ref(), provider, &record.model) {
+                    continue;
+                }
                 if !record.session.is_empty() {
                     sessions.insert(record.session.as_str());
                 }
@@ -408,17 +614,12 @@ impl UsageService {
                     window.hour_start(record.at),
                     provider,
                     record.model.clone(),
+                    source.fingerprint.resolved_home_path.clone(),
                 );
                 buckets
                     .entry(key)
-                    .or_insert_with(|| {
-                        (
-                            source.fingerprint.resolved_home_path.clone(),
-                            Bucket::default(),
-                        )
-                    })
-                    .1
-                    .add(record, rates);
+                    .or_insert_with(Bucket::default)
+                    .add(record, rates, provider);
             }
             source.distinct_sessions = sessions.len() as u64;
             // As T3 does: a folder with skipped records is only partly read.
@@ -437,12 +638,22 @@ impl UsageService {
             }
             sources.push(source);
         }
+        if !sources
+            .iter()
+            .any(|source| source.fingerprint.provider == UsageProviderKind::Antigravity)
+        {
+            sources.push(self.source(
+                &host,
+                UsageProviderKind::Antigravity,
+                &self.roots.antigravity,
+                UsageSourceStatus::Missing,
+            ));
+        }
         // The providers T3 reads that this server does not: listed, as T3 lists absent ones.
         for (provider, dir) in [
             (UsageProviderKind::Grok, &self.roots.grok),
             (UsageProviderKind::Pi, &self.roots.pi),
             (UsageProviderKind::Opencode, &self.roots.opencode),
-            (UsageProviderKind::Antigravity, &self.roots.antigravity),
         ] {
             sources.push(self.source(&host, provider, dir, UsageSourceStatus::Missing));
         }
@@ -450,7 +661,7 @@ impl UsageService {
         let buckets = buckets
             .into_iter()
             .map(
-                |((day, hour_start, provider, model), (source_path, b))| UsageBucket {
+                |((day, hour_start, provider, model, source_path), b)| UsageBucket {
                     day,
                     hour_start,
                     provider,
@@ -493,7 +704,7 @@ impl UsageService {
             sources,
             pricing,
             scan_duration_ms: started.elapsed().as_millis() as u64,
-            model_filter: None,
+            model_filter,
             access_requests: Vec::new(),
         }
     }
@@ -504,12 +715,14 @@ pub(crate) fn register(
     home: PathBuf,
     roots: Roots,
     prices: Arc<dyn PriceSource>,
+    orchestrator: crate::orchestrator::Orchestrator,
 ) {
     let service = Arc::new(UsageService {
         roots,
         prices: PriceBook::new(prices, &home),
         home,
         files: transcripts::Cache::default(),
+        orchestrator,
     });
     let summaries = service.clone();
     registry.register_unary(
