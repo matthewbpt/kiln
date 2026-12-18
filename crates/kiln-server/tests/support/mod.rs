@@ -466,24 +466,26 @@ pub fn fixture(path: &str) -> Value {
 }
 
 /// Whether a thread projection (`orchestration.getThreadProjection`) has settled: no run is queued
-/// or going, and every run whose end queued a checkpoint capture has its checkpoint. A run reads
-/// `completed` before its capture lands; the capture then adds a turn item, stamps `checkpointId`,
-/// moves `updatedAt` and reads the thread's projection (the domain's
-/// `awaits_checkpoint_capture`). Waiting on `completed` alone races all of that.
+/// or going, and no `completed` run still awaits its checkpoint. A run reads `completed` before its
+/// capture lands; the capture then adds a turn item, stamps `checkpointId`, moves `updatedAt` and
+/// reads the thread's projection. Waiting on `completed` alone races all of that.
+///
+/// The wire form of the domain's `awaits_checkpoint_capture`, and as narrow: an `interrupted` or
+/// `cancelled` run captures only if its provider turn ended, which the projection does not say,
+/// so those are not waited on.
 pub fn settled(projection: &Value) -> bool {
-    let captures = |run: &Value| {
-        projection["nodes"].as_array().is_some_and(|nodes| {
-            nodes
-                .iter()
-                .any(|node| node["id"] == run["rootNodeId"] && !node["checkpointScopeId"].is_null())
-        })
+    let awaits_capture = |run: &Value| {
+        run["checkpointId"].is_null()
+            && projection["nodes"].as_array().is_some_and(|nodes| {
+                nodes.iter().any(|node| {
+                    node["id"] == run["rootNodeId"] && !node["checkpointScopeId"].is_null()
+                })
+            })
     };
     projection["runs"].as_array().is_some_and(|runs| {
         runs.iter().all(|run| match run["status"].as_str() {
-            Some("failed" | "rolled_back") => true,
-            Some("completed" | "interrupted" | "cancelled") => {
-                !run["checkpointId"].is_null() || !captures(run)
-            }
+            Some("completed") => !awaits_capture(run),
+            Some("failed" | "interrupted" | "cancelled" | "rolled_back") => true,
             _ => false,
         })
     })

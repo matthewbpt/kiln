@@ -73,15 +73,15 @@ pub async fn seed(client: &EnvironmentClient) -> Value {
                 )
                 .await
                 .expect("message.dispatch");
-            wait_until_idle(client, thread_id).await;
+            wait_until_ended(client, thread_id, message_id).await;
         }
     }
     json!({"projectId": project_id})
 }
 
-/// Waits until no run of the thread is still going, so the next message, and the searches, meet a
-/// thread whose run has ended.
-async fn wait_until_idle(client: &EnvironmentClient, thread_id: &str) {
+/// Waits until the run the message started has ended, so the next message, and the searches,
+/// meet a thread with nothing going.
+async fn wait_until_ended(client: &EnvironmentClient, thread_id: &str, message_id: &str) {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         let projection = client
@@ -91,20 +91,21 @@ async fn wait_until_idle(client: &EnvironmentClient, thread_id: &str) {
             )
             .await
             .expect("orchestration.getThreadProjection");
-        let going = projection["runs"].as_array().is_some_and(|runs| {
+        let ended = projection["runs"].as_array().is_some_and(|runs| {
             runs.iter().any(|run| {
-                matches!(
-                    run["status"].as_str(),
-                    Some("preparing" | "starting" | "running" | "waiting")
-                )
+                run["userMessageId"] == message_id
+                    && matches!(
+                        run["status"].as_str(),
+                        Some("completed" | "failed" | "interrupted" | "cancelled")
+                    )
             })
         });
-        if !going {
+        if ended {
             return;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "{thread_id} still has a run going: {:#}",
+            "the run of {message_id} never ended: {:#}",
             projection["runs"]
         );
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;

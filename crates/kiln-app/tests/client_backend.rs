@@ -295,9 +295,12 @@ async fn a_remote_terminal_streams_a_servers_shell_into_the_vt_and_takes_input()
     use kiln_app::terminal::remote::{RemoteCommand, apply};
 
     let home = tempfile::tempdir().unwrap();
-    let launched = launch(
-        tokio::runtime::Handle::current(),
-        local_options(home.path()),
+    let launched = within(
+        "launching the app",
+        launch(
+            tokio::runtime::Handle::current(),
+            local_options(home.path()),
+        ),
     )
     .await
     .unwrap();
@@ -311,7 +314,9 @@ async fn a_remote_terminal_streams_a_servers_shell_into_the_vt_and_takes_input()
     options.label = Some("Build box".into());
     let app = App::open(options).unwrap();
     let registry = app.default_registry();
-    let remote = app.serve(registry).await.unwrap();
+    let remote = within("starting the remote server", app.serve(registry))
+        .await
+        .unwrap();
     let code = issue_pairing_credential(remote_home.path(), PairingOptions::default())
         .unwrap()
         .credential;
