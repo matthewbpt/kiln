@@ -21,6 +21,7 @@ Status: `todo` / `wip`. When a ticket is merged to main, move its row to [`DONE.
 | USE3 | kiln-client | Unverified: Settings → Usage may stay on "Scanning…" if a read never answers, as the requests have no timeout (`kiln-client/src/usage/mod.rs`) | todo |
 | IMG1 | kiln-app | View sent image attachments by clicking them. Spec: [`IMG1`](specs/IMG1-image-viewer.md) | todo |
 | FLK3 | kiln-app | Intermittent hang: `cargo test --workspace --no-fail-fast` sat ~17 min in `tests/client_backend.rs` `a_remote_terminal_streams_a_servers_shell_into_the_vt_and_takes_input` (seen once on 2026-12-15, MSI3 branch). Cause not found. The output wait has had a 20 s deadline since `d59fd7e` (2026-11-30), so the hang was elsewhere: in a step that had none (launching the app, starting the remote server, the first update, stopping either server; each has a 30 s deadline naming it now, so a recurrence fails saying which; the pane's sends go to an unbounded channel and cannot block), or in a synchronous call on the test's current-thread runtime, which no tokio timeout can interrupt. Not reproduced on 2026-12-17: 72/72 parallel runs (up to 14 s each) and a full workspace run beside a release build of `kiln-app` passed. The same run's `http_orchestration` timestamp failure is fixed (FLK4) | todo |
+| BRN1 | kiln-server, kiln-providers, kiln-git | Name new worktree branches with the thread-title text generation model, not the first five words of the message. Spec: [`BRN1`](specs/BRN1-model-branch-names.md) | todo |
 
 ## Backlog
 
