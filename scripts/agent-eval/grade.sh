@@ -11,7 +11,7 @@ id="$1"
 here="$(cd "$(dirname "$0")" && pwd)"
 root="${EVAL_ROOT:-/tmp/kiln-eval}"
 run="$root/runs/$id"
-work="$root/work/$id"
+work="${EVAL_WORK:-$root/work/$id}"
 cd "$work"
 export CARGO_TARGET_DIR="$work/target"
 

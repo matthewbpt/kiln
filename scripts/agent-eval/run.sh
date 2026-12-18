@@ -13,7 +13,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
 root="${EVAL_ROOT:-/tmp/kiln-eval}"
 run="$root/runs/$condition-$replicate"
-work="$root/work/$condition-$replicate"
+work="${EVAL_WORK:-$root/work/$condition-$replicate}"
 original=fa800c2 # the text as it was before this audit
 
 rm -rf "$run" "$work"
@@ -56,7 +56,8 @@ git checkout -q -b task
 git rev-parse HEAD > "$run/start"
 
 # The prebuilt target, cloned copy-on-write (APFS); workspace crates rebuild for the new path.
-cp -c -R "$repo/target" "$work/target" 2>/dev/null || cp -R "$repo/target" "$work/target"
+target="${EVAL_TARGET:-$repo/target}"
+cp -c -R "$target" "$work/target" 2>/dev/null || cp -R "$target" "$work/target"
 
 # Three replicates build at once on one machine: the same share of it for each.
 export CARGO_BUILD_JOBS=4
