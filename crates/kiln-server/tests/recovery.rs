@@ -630,7 +630,9 @@ async fn a_restart_does_not_read_delegations_that_were_already_delivered() {
     })
     .await;
     fake.release("parent");
-    wait_for(&mut rpc, &parent, |p| {
+    // Settled, checkpoints included: a capture still queued at shutdown runs after the restart
+    // and reads its thread.
+    let settled_parent = wait_for(&mut rpc, &parent, |p| {
         p["subagents"]
             .as_array()
             .unwrap()
@@ -641,8 +643,13 @@ async fn a_restart_does_not_read_delegations_that_were_already_delivered() {
                 .unwrap()
                 .iter()
                 .all(|run| run["status"] == "completed")
+            && support::settled(p)
     })
     .await;
+    for task in settled_parent["subagents"].as_array().unwrap() {
+        let child = task["childThreadId"].as_str().unwrap();
+        wait_for(&mut rpc, child, support::settled).await;
+    }
     drop(mcp);
     drop(rpc);
     let home = harness.stop().await;

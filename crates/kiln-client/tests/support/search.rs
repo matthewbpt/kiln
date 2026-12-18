@@ -5,8 +5,10 @@
 use kiln_client::environment::EnvironmentClient;
 use serde_json::{Value, json};
 
-/// Creates a project with three threads whose first messages are the searched text. A model that
-/// no provider has makes every run fail at once, so only the user messages exist.
+/// Creates a project with three threads whose first messages are the searched text. Both servers
+/// run with every provider's binary stubbed to `/usr/bin/false`, so each run fails once its session
+/// fails to open and only the user messages exist. A real provider would answer the unknown model
+/// in the thread, and the searches would count that message too.
 pub async fn seed(client: &EnvironmentClient) -> Value {
     let created = client
         .call("projects.createNew", json!({"name": "search compat"}))
@@ -71,11 +73,42 @@ pub async fn seed(client: &EnvironmentClient) -> Value {
                 )
                 .await
                 .expect("message.dispatch");
-            // Search reads the settled projection; give the failed run time to land.
-            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            wait_until_idle(client, thread_id).await;
         }
     }
     json!({"projectId": project_id})
+}
+
+/// Waits until no run of the thread is still going, so the next message, and the searches, meet a
+/// thread whose run has ended.
+async fn wait_until_idle(client: &EnvironmentClient, thread_id: &str) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let projection = client
+            .call(
+                "orchestration.getThreadProjection",
+                json!({"threadId": thread_id}),
+            )
+            .await
+            .expect("orchestration.getThreadProjection");
+        let going = projection["runs"].as_array().is_some_and(|runs| {
+            runs.iter().any(|run| {
+                matches!(
+                    run["status"].as_str(),
+                    Some("preparing" | "starting" | "running" | "waiting")
+                )
+            })
+        });
+        if !going {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{thread_id} still has a run going: {:#}",
+            projection["runs"]
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
 }
 
 /// The queries the scenario asks, with the limit when it sets one.
