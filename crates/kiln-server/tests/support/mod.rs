@@ -469,6 +469,32 @@ pub fn fixture(path: &str) -> Value {
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 
+/// Whether a thread projection (`orchestration.getThreadProjection`) has settled: no run is queued
+/// or going, and no `completed` run still awaits its checkpoint. A run reads `completed` before its
+/// capture lands; the capture then adds a turn item, stamps `checkpointId`, moves `updatedAt` and
+/// reads the thread's projection. Waiting on `completed` alone races all of that.
+///
+/// The wire form of the domain's `awaits_checkpoint_capture`, and as narrow: an `interrupted` or
+/// `cancelled` run captures only if its provider turn ended, which the projection does not say,
+/// so those are not waited on.
+pub fn settled(projection: &Value) -> bool {
+    let awaits_capture = |run: &Value| {
+        run["checkpointId"].is_null()
+            && projection["nodes"].as_array().is_some_and(|nodes| {
+                nodes.iter().any(|node| {
+                    node["id"] == run["rootNodeId"] && !node["checkpointScopeId"].is_null()
+                })
+            })
+    };
+    projection["runs"].as_array().is_some_and(|runs| {
+        runs.iter().all(|run| match run["status"].as_str() {
+            Some("completed") => !awaits_capture(run),
+            Some("failed" | "interrupted" | "cancelled" | "rolled_back") => true,
+            _ => false,
+        })
+    })
+}
+
 /// A git repository with one commit, as a project workspace.
 pub fn init_repo() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();

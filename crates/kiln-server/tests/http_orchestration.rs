@@ -5,7 +5,7 @@ mod support;
 
 use serde_json::{Value, json};
 use support::fake_provider::*;
-use support::{Harness, http_schema_validator, init_repo};
+use support::{Harness, http_schema_validator, init_repo, settled};
 
 async fn get(harness: &Harness, token: &str, path: &str, protocol: Option<&str>) -> (u16, Value) {
     let mut request = harness.http.get(harness.url(path)).bearer_auth(token);
@@ -45,18 +45,25 @@ async fn snapshots_over_http_match_the_ts_schemas_and_the_socket() {
         )
         .await;
     let thread = launched["threadId"].as_str().unwrap().to_owned();
-    for _ in 0..100 {
-        let p = rpc
+    // Settled, not just `completed`: the run's checkpoint capture would otherwise land between
+    // the reads below and move the thread's `updatedAt`.
+    let mut projection = Value::Null;
+    for _ in 0..200 {
+        projection = rpc
             .ok(
                 "orchestration.getThreadProjection",
                 json!({"threadId": thread}),
             )
             .await;
-        if p["runs"][0]["status"] == "completed" {
+        if projection["runs"][0]["status"] == "completed" && settled(&projection) {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
     }
+    assert!(
+        settled(&projection),
+        "the run never settled: {projection:#}"
+    );
 
     let (status, shell) = get(&harness, &token, "/api/orchestration/shell", Some("2")).await;
     assert_eq!(status, 200);

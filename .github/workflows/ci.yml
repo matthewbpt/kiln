@@ -60,10 +60,12 @@ jobs:
         with:
           version: 0.17.0
 
-      # Saved from main only: pull requests read that cache and would otherwise push it out.
+      # Saved from main only: pull requests read that cache and would otherwise push it out. Saved
+      # when the tests fail too, as the build they ran on is still good.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
 
       - name: Test
         timeout-minutes: 60
@@ -118,6 +120,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
 
       # This distribution's git (2.34) is the oldest Kiln runs.
       - name: Test against the oldest git
@@ -170,6 +173,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
 
       - name: Test
         timeout-minutes: 60

@@ -44,6 +44,13 @@ async fn next<T>(
         .expect("timed out waiting for an update")
 }
 
+/// `step`, failing the test with its name if it takes over 30 seconds instead of hanging the run.
+async fn within<T>(step: &str, work: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(30), work)
+        .await
+        .unwrap_or_else(|_| panic!("timed out: {step}"))
+}
+
 fn connected(update: &Update, label: &str) -> Option<Environment> {
     match update {
         Update::EnvironmentUpserted(env)
@@ -288,14 +295,17 @@ async fn a_remote_terminal_streams_a_servers_shell_into_the_vt_and_takes_input()
     use kiln_app::terminal::remote::{RemoteCommand, apply};
 
     let home = tempfile::tempdir().unwrap();
-    let launched = launch(
-        tokio::runtime::Handle::current(),
-        local_options(home.path()),
+    let launched = within(
+        "launching the app",
+        launch(
+            tokio::runtime::Handle::current(),
+            local_options(home.path()),
+        ),
     )
     .await
     .unwrap();
     let rx = launched.backend.subscribe();
-    rx.recv().await.unwrap();
+    within("the first update", rx.recv()).await.unwrap();
 
     let remote_home = tempfile::tempdir().unwrap();
     let mut options = ServerOptions::new(remote_home.path().to_path_buf());
@@ -304,7 +314,9 @@ async fn a_remote_terminal_streams_a_servers_shell_into_the_vt_and_takes_input()
     options.label = Some("Build box".into());
     let app = App::open(options).unwrap();
     let registry = app.default_registry();
-    let remote = app.serve(registry).await.unwrap();
+    let remote = within("starting the remote server", app.serve(registry))
+        .await
+        .unwrap();
     let code = issue_pairing_credential(remote_home.path(), PairingOptions::default())
         .unwrap()
         .credential;
@@ -356,8 +368,8 @@ async fn a_remote_terminal_streams_a_servers_shell_into_the_vt_and_takes_input()
 
     // Closing the tab stops the server-side shell.
     link.commands.send(RemoteCommand::Close).await.unwrap();
-    remote.shutdown().await;
-    launched.shutdown().await;
+    within("stopping the remote server", remote.shutdown()).await;
+    within("stopping the app", launched.shutdown()).await;
 }
 
 /// Project and thread management against a real server: every command is accepted and its

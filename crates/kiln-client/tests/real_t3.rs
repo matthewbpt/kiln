@@ -35,7 +35,25 @@ struct ReferenceServer {
 
 impl ReferenceServer {
     async fn start(cli: PathBuf) -> Self {
+        Self::start_in(cli, tempfile::tempdir().unwrap()).await
+    }
+
+    /// With every provider's binary `/usr/bin/false`, as the compat tests' own server has
+    /// (`support::TestServer`): a run fails without anything from the provider in its thread.
+    async fn start_with_stub_providers(cli: PathBuf) -> Self {
         let base_dir = tempfile::tempdir().unwrap();
+        let userdata = base_dir.path().join("userdata");
+        std::fs::create_dir_all(&userdata).unwrap();
+        let stub =
+            |driver: &str| json!({"driver": driver, "config": {"binaryPath": "/usr/bin/false"}});
+        let settings = json!({
+            "providerInstances": {"claudeAgent": stub("claudeAgent"), "codex": stub("codex")}
+        });
+        std::fs::write(userdata.join("settings.json"), settings.to_string()).unwrap();
+        Self::start_in(cli, base_dir).await
+    }
+
+    async fn start_in(cli: PathBuf, base_dir: tempfile::TempDir) -> Self {
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -640,7 +658,9 @@ async fn thread_search_answers_as_a_real_t3_server_does() {
         eprintln!("skipping: no t3 CLI at ~/.t3/bin/t3 (set T3_CLI)");
         return;
     };
-    let server = ReferenceServer::start(cli).await;
+    // Stubbed as ours is: a real provider would answer the unknown model in the thread, and the
+    // searches would count its message.
+    let server = ReferenceServer::start_with_stub_providers(cli).await;
     let registry = registry();
     let target = PairingTarget::from_host_and_code(
         &format!("127.0.0.1:{}", server.port),
