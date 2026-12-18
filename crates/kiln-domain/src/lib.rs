@@ -18,6 +18,7 @@ mod ids;
 mod ingest;
 mod limit_recovery;
 mod projection;
+pub mod pull_request_watch;
 mod query;
 mod rejection;
 pub mod schedule;

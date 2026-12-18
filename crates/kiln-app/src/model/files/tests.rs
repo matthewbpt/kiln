@@ -446,6 +446,7 @@ fn world() -> AppState {
         kind,
         connection: ConnectionState::Connected,
         scratch_root: None,
+        pull_request_watch: false,
     };
     let project = |id: &str, env: &str, root: &str| Project {
         id: ProjectId::new(id),

@@ -12,7 +12,10 @@
 
 use chrono::{DateTime, Utc};
 
-use super::{AppState, Command, Confirmations, EnvironmentId, ProjectChange, ProjectId, ThreadId};
+use super::{
+    AppState, Command, Confirmations, EnvironmentId, ProjectChange, ProjectId, PullRequestState,
+    ThreadId,
+};
 
 /// Something destructive the user must confirm, and what to do once they have.
 #[derive(Clone, Debug, PartialEq)]
@@ -344,6 +347,55 @@ impl AppState {
                 thread_id: id.clone(),
                 url: url.to_owned(),
             })
+    }
+
+    /// What the thread menu offers for one of its pull requests (T3's
+    /// `ThreadPullRequestsPanel`): `Some(true)` to start watching it, `Some(false)` to stop, `None`
+    /// for neither. Only an open pull request on a server that wakes agents from watches has one;
+    /// a watch starts only where `canStartThreadPullRequestWatch` allows (a live, unsettled thread
+    /// that is no subagent).
+    pub fn pull_request_watch_action(&self, id: &ThreadId, url: &str) -> Option<bool> {
+        let thread = self.threads.get(id)?;
+        self.project(&thread.project_id)
+            .and_then(|project| {
+                self.environments
+                    .iter()
+                    .find(|e| e.id == project.environment_id)
+            })
+            .filter(|environment| environment.pull_request_watch)?;
+        let link = thread
+            .pull_requests
+            .links
+            .iter()
+            .find(|link| link.url == url)
+            .filter(|link| {
+                matches!(
+                    link.display_state(),
+                    PullRequestState::Open | PullRequestState::Draft
+                )
+            })?;
+        if link.watching {
+            return Some(false);
+        }
+        let can_start = !thread.archived && !thread.activity.settled && !thread.lineage.subagent;
+        can_start.then_some(true)
+    }
+
+    /// Starts or stops watching one of the thread's pull requests: the agent wakes when its checks
+    /// finish, someone comments, or its branch conflicts. `None` when the menu would not offer it.
+    pub fn set_pull_request_watching(
+        &self,
+        id: &ThreadId,
+        url: &str,
+        watching: bool,
+    ) -> Option<Command> {
+        (self.pull_request_watch_action(id, url)? == watching).then(|| {
+            Command::SetPullRequestWatching {
+                thread_id: id.clone(),
+                url: url.to_owned(),
+                watching,
+            }
+        })
     }
 
     // ---- project settings ---------------------------------------------------------------

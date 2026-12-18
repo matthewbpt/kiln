@@ -29,7 +29,7 @@ Updated 2026-12-10.
 
 **Dogfooding gaps, nice to have** (MCP tools T3 has and Kiln lacks; checked 2026-12-03):
 
-- Pull-request tools: `pull_request_create` / `read` / `review` / `respond` / `merge` / `update`, `write_pull_request_guides`, `ci_logs`, `ci_rerun`. Watches that wake the agent are under Later.
+- Pull-request tools: `pull_request_create` / `read` / `review` / `respond` / `merge` / `update`, `write_pull_request_guides`, `ci_logs`, `ci_rerun`.
 - Scheduled-task tools (F10 left them out): `schedule_task`, `list_scheduled_tasks`, `run_scheduled_task_now`, `delete_scheduled_task`; webhook triggers.
 - More thread and orchestration tools: `t3_thread_configure`, `t3_thread_transfer`, `t3_thread_send_attachments`, `t3_queue`, `t3_pending_request`, `t3_environment_preferences_update`, `t3_workflow_stop`, `t3_attachment_*`, `t3_theme_read` / `t3_theme_set`.
 - Visual tools: the browser `preview_*` tools and `device_*` (`html_preview` / `html_render`: HTML1).
@@ -45,7 +45,6 @@ Updated 2026-12-10.
 **Later:**
 
 - Pull requests:
-  - watches that wake the agent;
   - a dialog to link a pull request by URL;
   - auto-settling threads whose pull request was found only from the branch;
   - providers other than GitHub.

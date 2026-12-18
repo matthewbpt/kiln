@@ -15,7 +15,8 @@ use super::common::{
 };
 use super::issue::IssueLinkSource;
 use super::pull_request::{
-    LinkSource, LinkedPullRequest, PullRequestSnapshot, PullRequestStack, WatchUntil,
+    LinkSource, LinkedPullRequest, PullRequestSnapshot, PullRequestStack, PullRequestWatch,
+    WatchUntil,
 };
 use super::records::Notification;
 use crate::ids::{
@@ -268,9 +269,38 @@ commands! {
         /// Whether CI was pending with no failure yet when the watch started.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         checks_pending: Option<bool>,
+        /// With `watching`, the start time of the link's last ended watch (null: none) when the
+        /// caller looked. A stopped link whose last ended watch differs was stopped since, and
+        /// stays stopped.
+        #[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]
+        expected_ended_watch: Option<Option<String>>,
         /// Links the pull request first when the thread has no visible link to it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         link: Option<WatchLinkRequest>,
+    },
+    /// Server-only (`OrchestrationV2ServerCommand`): the watch reactor records what it read of a
+    /// watched pull request, ends a watch (`watch: null`), and wakes the agent with `wake`.
+    /// Applied only while the same watch (`startedAt`) is on, so a stop or restart that lands
+    /// during the host read wins.
+    ThreadPullRequestWatchSync = "thread.pull-request-watch.sync" {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        host: String,
+        repository: String,
+        number: u64,
+        started_at: String,
+        watch: Option<PullRequestWatch>,
+        /// The watch's `checksPending` when this read started.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checks_pending_before: Option<bool>,
+        /// With `watch: null`, the state the ended watch keeps instead of its last saved one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ended_watch: Option<PullRequestWatch>,
+        /// More watches of this thread recorded together, which `wake` also reports on.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        others: Option<Vec<PullRequestWatchSyncEntry>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wake: Option<PullRequestWatchWake>,
     },
     ThreadPullRequestSync = "thread.pull-request.sync" {
         command_id: CommandId,
@@ -690,6 +720,47 @@ pub struct PullRequestSyncExpected {
     pub worktree_path: Option<String>,
     pub linked_pull_request: Option<LinkedPullRequest>,
     pub branch_pull_request: Option<LinkedPullRequest>,
+}
+
+/// One more watch a `thread.pull-request-watch.sync` records.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestWatchSyncEntry {
+    pub host: String,
+    pub repository: String,
+    pub number: u64,
+    pub started_at: String,
+    pub watch: Option<PullRequestWatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks_pending_before: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_watch: Option<PullRequestWatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub includes_remarks: Option<bool>,
+}
+
+/// One pull request's part of a wake, which stands alone once the others are outdated.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestWakeSection {
+    pub text: String,
+    pub outcome: super::records::NotificationOutcome,
+    pub summary: String,
+}
+
+/// `thread.pull-request-watch.sync`'s `wake`: the message that wakes the agent.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestWatchWake {
+    pub message_id: MessageId,
+    pub text: String,
+    pub notification: Notification,
+    /// Comments stay worth reading after a push, so the wake outlives a newer head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub includes_remarks: Option<bool>,
+    /// With `others`, each pull request's own part, in the same order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sections: Option<Vec<PullRequestWakeSection>>,
 }
 
 /// `link_request.record`'s `wake`: the notification that tells the agent how its card ended.

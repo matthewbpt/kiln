@@ -1727,6 +1727,24 @@ fn organizing_commands_dispatch_the_orchestration_commands() {
         (Some("github.com"), Some("acme/app"), Some(7)),
         "the key is the URL's, lower-cased"
     );
+    // As T3's pull request panel toggles a watch: the link's key and `watching`, nothing more.
+    let mut watch = value(&Command::SetPullRequestWatching {
+        thread_id: thread_id.clone(),
+        url: "https://github.com/Acme/App/pull/7".into(),
+        watching: true,
+    });
+    watch.as_object_mut().unwrap().remove("commandId");
+    assert_eq!(
+        watch,
+        serde_json::json!({
+            "type": "thread.pull-request.watch",
+            "threadId": thread_id.as_str(),
+            "host": "github.com",
+            "repository": "acme/app",
+            "number": 7,
+            "watching": true,
+        })
+    );
     let regenerate = value(&Command::RegenerateThreadTitle { thread_id });
     assert_eq!(regenerate["type"], "thread.metadata.update");
     assert_eq!(regenerate["regenerateTitle"], true);

@@ -1284,6 +1284,21 @@ impl Backend for DemoBackend {
                     inner.broadcast(Update::ThreadUpserted(shell));
                 }
             }
+            Command::SetPullRequestWatching {
+                thread_id,
+                url,
+                watching,
+            } => {
+                let mut inner = self.inner.lock().unwrap();
+                if let Some(mut shell) = inner.shell(&thread_id) {
+                    for link in &mut shell.pull_requests.links {
+                        if link.url == url {
+                            link.watching = watching;
+                        }
+                    }
+                    inner.broadcast(Update::ThreadUpserted(shell));
+                }
+            }
             // The demo has no model to write titles.
             Command::RegenerateThreadTitle { .. } => {}
             Command::RenameThread { thread_id, title } => {
@@ -2504,6 +2519,7 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
                 kind: EnvironmentKind::Local,
                 connection: ConnectionState::Connected,
                 scratch_root: None,
+                pull_request_watch: true,
             },
             Environment {
                 id: EnvironmentId::new("env-devbox"),
@@ -2511,6 +2527,7 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
                 kind: EnvironmentKind::Remote,
                 connection: ConnectionState::Connected,
                 scratch_root: None,
+                pull_request_watch: false,
             },
         ],
         projects: vec![

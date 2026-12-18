@@ -65,6 +65,11 @@ fn thread(id: &str, project: &str) -> ThreadShell {
 }
 
 fn state(threads: Vec<ThreadShell>) -> AppState {
+    state_where(threads, false)
+}
+
+/// `pull_request_watch`: the environment advertises `threadPullRequestWatch`.
+fn state_where(threads: Vec<ThreadShell>, pull_request_watch: bool) -> AppState {
     let mut s = AppState::default();
     s.apply(Update::Snapshot(Snapshot {
         environments: vec![Environment {
@@ -73,6 +78,7 @@ fn state(threads: Vec<ThreadShell>) -> AppState {
             kind: EnvironmentKind::Local,
             connection: ConnectionState::Connected,
             scratch_root: None,
+            pull_request_watch,
         }],
         projects: vec![project("p", "mac")],
         threads,
@@ -471,4 +477,111 @@ fn archived_tasks_stay_under_their_parent_and_out_of_the_archived_browser() {
         .map(|t| t.id.as_str())
         .collect();
     assert_eq!(ids, ["recent", "old"]);
+}
+
+fn watched_pull_request(
+    name: &str,
+    state: Option<PullRequestState>,
+    watching: bool,
+) -> ThreadShell {
+    let mut t = thread(name, "p");
+    t.pull_requests = ThreadPullRequests {
+        links: vec![PullRequestRef {
+            number: 7,
+            repository: "acme/app".into(),
+            url: "https://github.com/acme/app/pull/7".into(),
+            title: None,
+            state,
+            watching,
+        }],
+        ..ThreadPullRequests::default()
+    };
+    t
+}
+
+#[test]
+fn an_open_pull_request_of_a_live_thread_can_be_watched_and_a_watch_stopped() {
+    let url = "https://github.com/acme/app/pull/7";
+    let s = state_where(
+        vec![
+            watched_pull_request("open", Some(PullRequestState::Open), false),
+            watched_pull_request("unread", None, false),
+            watched_pull_request("watching", Some(PullRequestState::Draft), true),
+        ],
+        true,
+    );
+    assert_eq!(s.pull_request_watch_action(&tid("open"), url), Some(true));
+    assert_eq!(s.pull_request_watch_action(&tid("unread"), url), Some(true));
+    assert_eq!(
+        s.pull_request_watch_action(&tid("watching"), url),
+        Some(false)
+    );
+    assert_eq!(
+        s.set_pull_request_watching(&tid("open"), url, true),
+        Some(Command::SetPullRequestWatching {
+            thread_id: tid("open"),
+            url: url.into(),
+            watching: true,
+        })
+    );
+    assert_eq!(
+        s.set_pull_request_watching(&tid("watching"), url, false),
+        Some(Command::SetPullRequestWatching {
+            thread_id: tid("watching"),
+            url: url.into(),
+            watching: false,
+        })
+    );
+    // Nothing to change.
+    assert_eq!(s.set_pull_request_watching(&tid("open"), url, false), None);
+    assert_eq!(
+        s.set_pull_request_watching(&tid("watching"), url, true),
+        None
+    );
+    assert_eq!(
+        s.set_pull_request_watching(&tid("open"), "https://elsewhere/pull/1", true),
+        None
+    );
+}
+
+#[test]
+fn a_watch_cannot_start_where_t3_would_not_offer_it() {
+    let url = "https://github.com/acme/app/pull/7";
+    let mut archived = watched_pull_request("archived", Some(PullRequestState::Open), false);
+    archived.archived = true;
+    let mut settled = watched_pull_request("settled", Some(PullRequestState::Open), false);
+    settled.activity.settled = true;
+    let mut subagent = watched_pull_request("subagent", Some(PullRequestState::Open), false);
+    subagent.lineage.subagent = true;
+    let merged = watched_pull_request("merged", Some(PullRequestState::Merged), false);
+    let mut settled_watching = watched_pull_request("settled-watching", None, true);
+    settled_watching.activity.settled = true;
+    let s = state_where(
+        vec![archived, settled, subagent, merged, settled_watching],
+        true,
+    );
+    for name in ["archived", "settled", "subagent", "merged"] {
+        assert_eq!(s.pull_request_watch_action(&tid(name), url), None, "{name}");
+        assert_eq!(
+            s.set_pull_request_watching(&tid(name), url, true),
+            None,
+            "{name}"
+        );
+    }
+    // A settled thread's watch can still be stopped.
+    assert_eq!(
+        s.pull_request_watch_action(&tid("settled-watching"), url),
+        Some(false)
+    );
+
+    // A server without `threadPullRequestWatch` offers neither.
+    let t3 = state_where(
+        vec![
+            watched_pull_request("open", Some(PullRequestState::Open), false),
+            watched_pull_request("watching", None, true),
+        ],
+        false,
+    );
+    assert_eq!(t3.pull_request_watch_action(&tid("open"), url), None);
+    assert_eq!(t3.pull_request_watch_action(&tid("watching"), url), None);
 }

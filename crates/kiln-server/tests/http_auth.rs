@@ -330,3 +330,21 @@ async fn browser_preflights_get_upstreams_wildcard_cors() {
     let allowed = headers["access-control-allow-headers"].to_str().unwrap();
     assert!(allowed.contains("dpop") && allowed.contains("x-t3-orchestration-protocol"));
 }
+
+#[tokio::test]
+async fn the_environment_descriptor_advertises_pull_request_watches() {
+    let harness = Harness::start().await;
+    let descriptor: Value = harness
+        .http
+        .get(harness.url("/.well-known/t3/environment"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        descriptor["capabilities"]["threadPullRequestWatch"], true,
+        "T3 clients offer Watch / Stop watching only with this capability"
+    );
+}

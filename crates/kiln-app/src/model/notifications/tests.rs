@@ -510,6 +510,7 @@ fn world(threads: Vec<ThreadShell>) -> AppState {
             kind: EnvironmentKind::Local,
             connection: crate::model::ConnectionState::Connected,
             scratch_root: None,
+            pull_request_watch: false,
         }],
         projects: vec![Project {
             id: ProjectId::new("p"),

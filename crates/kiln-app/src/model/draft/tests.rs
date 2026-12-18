@@ -15,6 +15,7 @@ fn env(id: &str, label: &str, kind: EnvironmentKind, scratch: Option<&str>) -> E
         kind,
         connection: ConnectionState::Connected,
         scratch_root: scratch.map(str::to_owned),
+        pull_request_watch: false,
     }
 }
 

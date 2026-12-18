@@ -181,6 +181,7 @@ pub fn decide(
         Command::ThreadPullRequestLinkSync { .. } => pull_request::link_sync(&mut ctx, command)?,
         Command::ThreadPullRequestSync { .. } => pull_request::sync(&mut ctx, command)?,
         Command::ThreadPullRequestWatch { .. } => pull_request::watch(&mut ctx, command)?,
+        Command::ThreadPullRequestWatchSync { .. } => pull_request::watch_sync(&mut ctx, command)?,
         Command::ThreadProjectAdoptFolder { project_id, .. } => {
             thread::adopt_folder(&mut ctx, project_id)?
         }
@@ -370,6 +371,11 @@ fn target(
             ..
         }
         | ThreadPullRequestWatch {
+            command_id,
+            thread_id,
+            ..
+        }
+        | ThreadPullRequestWatchSync {
             command_id,
             thread_id,
             ..
