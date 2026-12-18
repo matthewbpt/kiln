@@ -11,7 +11,7 @@ use kiln_protocol::orchestration::{PullRequestKey, PullRequestState};
 
 use super::source::{
     Availability, BranchPullRequest, CreatedIssue, IssueQuery, IssueRead, IssueTarget, NewIssue,
-    NewPullRequest, OpenPullRequest, PullRequestSummary, SourceControl, SourceError,
+    NewPullRequest, OpenPullRequest, PullRequestSummary, SourceControl, SourceError, WatchDetail,
 };
 
 /// What a test did to the issues through the fake, in order. Nothing leaves the process.
@@ -28,6 +28,8 @@ struct State {
     branches: HashMap<String, Result<Option<BranchPullRequest>, SourceError>>,
     availability: Option<Availability>,
     summary_calls: Vec<String>,
+    watch_details: HashMap<String, Result<WatchDetail, SourceError>>,
+    watch_calls: Vec<String>,
     branch_calls: Vec<String>,
     open: HashMap<String, OpenPullRequest>,
     /// What creating a pull request answers: a URL, or why it failed.
@@ -81,6 +83,16 @@ impl FakeSourceControl {
         self.state().created.clone()
     }
 
+    /// What a watch reading `host/repository#number` answers from now on.
+    pub fn set_watch_detail(&self, key_id: &str, answer: Result<WatchDetail, SourceError>) {
+        self.state().watch_details.insert(key_id.to_owned(), answer);
+    }
+
+    /// The `host/repository#number` of every watch read, in order.
+    pub fn watch_calls(&self) -> Vec<String> {
+        self.state().watch_calls.clone()
+    }
+
     /// The `host/repository#number` of every summary read, in order.
     pub fn summary_calls(&self) -> Vec<String> {
         self.state().summary_calls.clone()
@@ -124,6 +136,22 @@ impl SourceControl for FakeSourceControl {
         state.summary_calls.push(id.clone());
         state
             .summaries
+            .get(&id)
+            .cloned()
+            .unwrap_or(Err(SourceError::NotFound))
+    }
+
+    async fn watch_detail(
+        &self,
+        _cwd: &Path,
+        key: &PullRequestKey,
+        _url: &str,
+    ) -> Result<WatchDetail, SourceError> {
+        let id = key.id();
+        let mut state = self.state();
+        state.watch_calls.push(id.clone());
+        state
+            .watch_details
             .get(&id)
             .cloned()
             .unwrap_or(Err(SourceError::NotFound))

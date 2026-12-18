@@ -236,8 +236,147 @@ pub fn pull_requests_created_by(input: &str, output: &str) -> Vec<CreatedPullReq
     created
 }
 
+/// Which pull requests a merge or close command ends (`changeRequestsClosedBy`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Closes {
+    /// A bare `gh pr merge` ends the checked-out branch's, whichever that is.
+    Any,
+    Numbers(Vec<u64>),
+}
+
+impl Closes {
+    pub fn covers(&self, number: u64) -> bool {
+        match self {
+            Closes::Any => true,
+            Closes::Numbers(numbers) => numbers.contains(&number),
+        }
+    }
+}
+
+/// A command's words with shell quotes taken off; a quoted phrase stays one word.
+fn words(command: &str) -> Vec<String> {
+    let mut words = vec![];
+    let mut current: Option<String> = None;
+    let mut quote: Option<char> = None;
+    let mut chars = command.chars();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some('"'), '\\') => {
+                if let Some(next) = chars.next() {
+                    current.get_or_insert_default().push(next);
+                }
+            }
+            (Some(_), c) => current.get_or_insert_default().push(c),
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                current.get_or_insert_default();
+            }
+            (None, c) if c.is_whitespace() => words.extend(current.take()),
+            (None, '\\') => {
+                if let Some(next) = chars.next() {
+                    current.get_or_insert_default().push(next);
+                }
+            }
+            (None, c) => current.get_or_insert_default().push(c),
+        }
+    }
+    words.extend(current);
+    words
+}
+
+/// The pull request a word names: `12`, `#12`, or a pull request URL.
+fn named_number(word: &str) -> Option<u64> {
+    let digits = word.strip_prefix('#').unwrap_or(word);
+    if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+        return digits.parse().ok();
+    }
+    if word.starts_with('-') {
+        return None;
+    }
+    let path = word.trim_end_matches('/');
+    let (_, tail) = path
+        .rsplit_once("/pull/")
+        .or_else(|| path.rsplit_once("/pulls/"))?;
+    tail.parse().ok()
+}
+
+/// Whether `input` (a shell command) merges or closes pull requests, and which
+/// (`isChangeRequestCloseCommand`, `changeRequestsClosedBy`). `None` when it does neither.
+pub fn pull_requests_closed_by(input: &str) -> Option<Closes> {
+    if !input.contains("gh") {
+        return None;
+    }
+    let script = unwrap_shell(input);
+    let mut named = vec![];
+    let mut any = false;
+    for part in segments(&script) {
+        let command = command_of(&part);
+        if !starts_with_words(&command, &["gh", "pr", "merge"])
+            && !starts_with_words(&command, &["gh", "pr", "close"])
+        {
+            continue;
+        }
+        // Each merge and close takes one pull request, so a later one is option text.
+        let mut target = None;
+        for word in words(&command).iter().skip(3) {
+            // A comment ends the command.
+            if word.starts_with('#') && named_number(word).is_none() {
+                break;
+            }
+            if let Some(number) = named_number(word) {
+                target = Some(number);
+                break;
+            }
+        }
+        match target {
+            Some(number) => named.push(number),
+            None => any = true,
+        }
+    }
+    if any {
+        Some(Closes::Any)
+    } else if named.is_empty() {
+        None
+    } else {
+        Some(Closes::Numbers(named))
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn merges_and_closes_name_their_pull_requests() {
+        use super::{Closes, pull_requests_closed_by as closed};
+        assert_eq!(
+            closed("gh pr merge 19 --squash"),
+            Some(Closes::Numbers(vec![19]))
+        );
+        assert_eq!(closed("gh pr close #7"), Some(Closes::Numbers(vec![7])));
+        assert_eq!(
+            closed("gh pr merge https://github.com/acme/app/pull/12 --auto"),
+            Some(Closes::Numbers(vec![12]))
+        );
+        assert_eq!(closed("gh pr merge --squash"), Some(Closes::Any));
+        assert_eq!(
+            closed("/bin/zsh -lc 'gh pr merge 19 --subject \"Release 20\"'"),
+            Some(Closes::Numbers(vec![19]))
+        );
+        assert_eq!(
+            closed("gh pr merge --subject \"Release 20\""),
+            Some(Closes::Any),
+            "a number inside option text names nothing"
+        );
+        assert_eq!(
+            closed("git push && gh pr merge 3 && gh pr close 4"),
+            Some(Closes::Numbers(vec![3, 4]))
+        );
+        assert_eq!(closed("gh pr view 19"), None);
+        assert_eq!(closed("echo 'gh pr merge 19'"), None);
+        assert!(Closes::Any.covers(5));
+        assert!(!Closes::Numbers(vec![3]).covers(5));
+    }
+
     use super::*;
 
     const URL: &str = "https://github.com/acme/app/pull/12";

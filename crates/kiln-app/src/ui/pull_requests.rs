@@ -123,14 +123,23 @@ pub(crate) fn header_chip(
 ) -> Option<impl IntoElement> {
     let (state, label, url) = prs.chip()?;
     let url = url.map(str::to_owned);
-    let tooltip = tooltip_text(prs).map(|text| match &url {
-        Some(url) => format!("{text}\n{url}"),
-        None => text,
-    });
+    let watching = prs.watching_tooltip();
+    let tooltip = tooltip_text(prs)
+        .map(|text| match &url {
+            Some(url) => format!("{text}\n{url}"),
+            None => text,
+        })
+        .map(|text| match &watching {
+            Some(watching) => format!("{text}\n{watching}"),
+            None => text,
+        });
+    let name = prs.chip_accessible_name()?;
     Some(
         div()
             .id(id.into())
             .test_support()
+            .role(gpui::Role::Button)
+            .aria_label(name)
             .flex()
             .items_center()
             .gap_1()
@@ -155,6 +164,14 @@ pub(crate) fn header_chip(
                 })
             })
             .child(Icon::new(state_glyph(state)).xsmall())
-            .child(div().truncate().child(label)),
+            .child(div().truncate().child(label))
+            // The agent wakes when a watched pull request changes (T3's eye in its panel).
+            .when(watching.is_some(), |d| {
+                d.child(
+                    Icon::new(gpui_kit::component::IconName::Eye)
+                        .xsmall()
+                        .text_color(tokens.muted_foreground),
+                )
+            }),
     )
 }

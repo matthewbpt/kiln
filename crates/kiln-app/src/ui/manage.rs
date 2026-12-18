@@ -94,6 +94,8 @@ pub(super) struct PullRequestMenuItem {
     pub number: u64,
     pub url: String,
     pub state: &'static str,
+    /// `Some(true)`: offer Watch for changes; `Some(false)`: offer Stop watching.
+    pub watch_action: Option<bool>,
 }
 
 type MenuBuilder = Box<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
@@ -347,6 +349,34 @@ pub(super) fn thread_menu(workspace: Entity<Workspace>, info: Rc<ThreadMenu>) ->
                                 .on_click(move |_, _, cx| cx.open_url(&url)),
                         );
                     }
+                    // Watch for changes #7 / Stop watching #7 (T3's pull request panel): the
+                    // agent wakes when checks finish, someone comments, or the branch conflicts.
+                    let watchable: Vec<_> = prs_info
+                        .pull_requests
+                        .iter()
+                        .take(8)
+                        .filter_map(|pr| Some((pr, pr.watch_action?)))
+                        .collect();
+                    if !watchable.is_empty() {
+                        menu = menu.separator();
+                    }
+                    for (pr, watching) in watchable {
+                        let (workspace, id, url) = (
+                            workspace_for_prs.clone(),
+                            prs_info.id.clone(),
+                            pr.url.clone(),
+                        );
+                        let label = if watching {
+                            format!("Watch #{} for changes", pr.number)
+                        } else {
+                            format!("Stop watching #{}", pr.number)
+                        };
+                        menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                            workspace.update(cx, |this, cx| {
+                                this.set_pull_request_watching(&id, &url, watching, cx)
+                            });
+                        }));
+                    }
                     menu = menu.separator();
                     for pr in prs_info.pull_requests.iter().take(8) {
                         let (workspace, id, url) = (
@@ -513,6 +543,7 @@ impl Workspace {
                     number: link.number,
                     url: link.url.clone(),
                     state: link.display_state().label(),
+                    watch_action: self.state.pull_request_watch_action(id, &link.url),
                 })
                 .collect(),
             issues: thread
@@ -610,6 +641,18 @@ impl Workspace {
 
     pub fn unlink_pull_request(&mut self, id: &ThreadId, url: &str, cx: &mut Context<Self>) {
         let command = self.state.unlink_pull_request(id, url);
+        self.execute(command);
+        cx.notify();
+    }
+
+    pub fn set_pull_request_watching(
+        &mut self,
+        id: &ThreadId,
+        url: &str,
+        watching: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let command = self.state.set_pull_request_watching(id, url, watching);
         self.execute(command);
         cx.notify();
     }

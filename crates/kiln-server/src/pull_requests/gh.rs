@@ -164,6 +164,15 @@ impl SourceControl for GhCli {
         }
     }
 
+    async fn watch_detail(
+        &self,
+        cwd: &Path,
+        key: &PullRequestKey,
+        _url: &str,
+    ) -> Result<super::source::WatchDetail, SourceError> {
+        self.read_for_watch(cwd, key).await
+    }
+
     async fn branch_pull_request(
         &self,
         cwd: &Path,
@@ -400,10 +409,11 @@ struct Review {
     is_minimized: bool,
 }
 
-/// A `CheckRun` (`name`, `status`, `conclusion`) or a `StatusContext` (`context`, `state`).
+/// A `CheckRun` (`name`, `status`, `conclusion`) or a `StatusContext` (`context`, `state`), as
+/// `gh pr view` or GraphQL spells it.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Check {
+pub(super) struct Check {
     name: Option<String>,
     context: Option<String>,
     workflow_name: Option<String>,
@@ -412,10 +422,15 @@ struct Check {
     state: Option<String>,
     started_at: Option<String>,
     completed_at: Option<String>,
+    pub(super) details_url: Option<String>,
+    pub(super) target_url: Option<String>,
+    pub(super) is_required: Option<bool>,
+    /// GraphQL's `checkSuite { workflowRun { workflow { name } } }`.
+    check_suite: Option<Value>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CheckStatus {
+pub(super) enum CheckStatus {
     Pending,
     Success,
     ActionRequired,
@@ -426,7 +441,7 @@ enum CheckStatus {
 }
 
 impl Check {
-    fn status(&self) -> CheckStatus {
+    pub(super) fn status(&self) -> CheckStatus {
         let status = self.status.as_deref().map(|s| s.trim().to_uppercase());
         if status
             .as_deref()
@@ -451,7 +466,7 @@ impl Check {
         }
     }
 
-    fn label(&self) -> Option<&str> {
+    pub(super) fn label(&self) -> Option<&str> {
         self.name
             .as_deref()
             .or(self.context.as_deref())
@@ -472,15 +487,26 @@ impl Check {
                 .unwrap_or(""),
         }
     }
+
+    fn workflow(&self) -> &str {
+        self.workflow_name
+            .as_deref()
+            .or_else(|| {
+                self.check_suite
+                    .as_ref()?
+                    .pointer("/workflowRun/workflow/name")?
+                    .as_str()
+            })
+            .unwrap_or("")
+    }
 }
 
-/// `rollupCheckStatuses`: one state for a pull request's checks. Re-runs repeat a check, so only
-/// the newest of each workflow + name counts (`dedupeChecks`).
-fn rollup(checks: &[Check]) -> Option<ChecksState> {
+/// Re-runs repeat a check, so only the newest of each workflow + name counts (`dedupeChecks`).
+pub(super) fn newest_checks(checks: &[Check]) -> Vec<&Check> {
     let mut newest: Vec<(&str, &str, &Check)> = vec![];
     for check in checks {
         let Some(name) = check.label() else { continue };
-        let workflow = check.workflow_name.as_deref().unwrap_or("");
+        let workflow = check.workflow();
         match newest
             .iter_mut()
             .find(|(w, n, _)| *w == workflow && *n == name)
@@ -490,7 +516,12 @@ fn rollup(checks: &[Check]) -> Option<ChecksState> {
             None => newest.push((workflow, name, check)),
         }
     }
-    let statuses: Vec<CheckStatus> = newest.iter().map(|(_, _, c)| c.status()).collect();
+    newest.into_iter().map(|(_, _, check)| check).collect()
+}
+
+/// `rollupCheckStatuses`: one state for a pull request's checks.
+fn rollup(checks: &[Check]) -> Option<ChecksState> {
+    let statuses: Vec<CheckStatus> = newest_checks(checks).iter().map(|c| c.status()).collect();
     if statuses.is_empty() {
         return None;
     }
@@ -685,6 +716,10 @@ mod tests {
             state: None,
             started_at: Some(at.into()),
             completed_at: Some(at.into()),
+            details_url: None,
+            target_url: None,
+            is_required: None,
+            check_suite: None,
         }
     }
 
@@ -738,6 +773,10 @@ mod tests {
             state: Some("FAILURE".into()),
             started_at: None,
             completed_at: None,
+            details_url: None,
+            target_url: None,
+            is_required: None,
+            check_suite: None,
         };
         assert_eq!(rollup(&[context]), Some(ChecksState::Failing));
     }

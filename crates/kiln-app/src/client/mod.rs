@@ -619,6 +619,14 @@ async fn watch_environment(shared: Arc<Shared>, client: Arc<EnvironmentClient>) 
                 let root = c.other.get("scratchWorkspaceRoot")?.as_str()?;
                 Some(root.to_owned())
             }),
+            pull_request_watch: client.config().read().as_ref().is_some_and(|c| {
+                c.environment
+                    .capabilities
+                    .other
+                    .get("threadPullRequestWatch")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+            }),
             ..map::environment(&id, &label, kind, &client.connection_state().get())
         };
         let updates = {
@@ -2418,6 +2426,7 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::RegenerateThreadTitle { thread_id }
         | Command::SetThreadAutoSettle { thread_id, .. }
         | Command::UnlinkPullRequest { thread_id, .. }
+        | Command::SetPullRequestWatching { thread_id, .. }
         | Command::UnlinkIssue { thread_id, .. }
         | Command::DeleteThread { thread_id }
         | Command::SetThreadBranch { thread_id, .. }

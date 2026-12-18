@@ -9,6 +9,7 @@ fn env(id: &str) -> Environment {
         kind: EnvironmentKind::Remote,
         connection: ConnectionState::Connected,
         scratch_root: None,
+        pull_request_watch: false,
     }
 }
 

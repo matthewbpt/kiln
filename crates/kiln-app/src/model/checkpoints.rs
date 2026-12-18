@@ -111,6 +111,7 @@ mod tests {
                 kind: EnvironmentKind::Local,
                 connection: ConnectionState::Connected,
                 scratch_root: None,
+                pull_request_watch: false,
             }],
             projects: vec![crate::model::Project {
                 id: ProjectId::new("p"),

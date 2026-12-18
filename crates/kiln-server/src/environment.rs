@@ -87,6 +87,8 @@ pub fn descriptor(
                 "linkClientPairing",
                 "linkPairingForLink",
                 "attachmentUploads",
+                // PRW1: pull request watches wake the agent.
+                "threadPullRequestWatch",
                 // Kiln-only (LINK2): delegated tasks in a worktree of their own.
                 kiln_mcp::forward::KILN_REMOTE_WORKTREE_TASKS,
             ]

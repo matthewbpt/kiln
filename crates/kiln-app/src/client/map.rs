@@ -55,6 +55,7 @@ pub fn environment(
         kind,
         connection: connection(state),
         scratch_root: None,
+        pull_request_watch: false,
     }
 }
 
@@ -2098,6 +2099,25 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
                 number: key.number,
             })
         }
+        Command::SetPullRequestWatching {
+            thread_id,
+            url,
+            watching,
+        } => {
+            let key = wire::parse_pull_request_url(url)?;
+            Some(wire::Command::ThreadPullRequestWatch {
+                command_id: command_id(),
+                thread_id: wire_ids::ThreadId::new(thread_id.as_str()),
+                host: key.host,
+                repository: key.repository,
+                number: key.number,
+                watching: *watching,
+                until: None,
+                checks_pending: None,
+                expected_ended_watch: None,
+                link: None,
+            })
+        }
         Command::RegenerateThreadTitle { thread_id } => Some(wire::Command::ThreadMetadataUpdate {
             command_id: command_id(),
             thread_id: wire_ids::ThreadId::new(thread_id.as_str()),
@@ -2557,6 +2577,10 @@ pub fn action_failure_title(command: &Command) -> Option<&'static str> {
         Command::RegenerateThreadTitle { .. } => "Failed to regenerate title",
         Command::SetThreadAutoSettle { .. } => "Failed to update auto-settle",
         Command::UnlinkPullRequest { .. } => "Failed to unlink pull request",
+        Command::SetPullRequestWatching { watching: true, .. } => "Failed to watch pull request",
+        Command::SetPullRequestWatching {
+            watching: false, ..
+        } => "Failed to stop watching pull request",
         Command::UnlinkIssue { .. } => "Failed to unlink issue",
         Command::SetProjectPinned { pinned: true, .. } => "Failed to pin project",
         Command::SetProjectPinned { pinned: false, .. } => "Failed to unpin project",

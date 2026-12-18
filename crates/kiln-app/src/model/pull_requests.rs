@@ -170,6 +170,44 @@ impl ThreadPullRequests {
         }
     }
 
+    /// How many of the links are watched (the agent wakes when they change).
+    pub fn watching(&self) -> usize {
+        self.links.iter().filter(|link| link.watching).count()
+    }
+
+    /// The watching indicator's tooltip (T3's pull request panel words it so), when any link is
+    /// watched.
+    pub fn watching_tooltip(&self) -> Option<String> {
+        let numbers: Vec<String> = self
+            .links
+            .iter()
+            .filter(|link| link.watching)
+            .map(|link| format!("#{}", link.number))
+            .collect();
+        (!numbers.is_empty()).then(|| {
+            format!(
+                "Watching {}: the agent wakes when checks finish, someone comments, or the branch conflicts",
+                numbers.join(", ")
+            )
+        })
+    }
+
+    /// The header chip's accessible name: what it says, whether a watch is on, and what a click
+    /// does.
+    pub fn chip_accessible_name(&self) -> Option<String> {
+        let (_, label, url) = self.chip()?;
+        let mut name = label;
+        match self.watching() {
+            0 => {}
+            1 if self.links.len() == 1 => name.push_str(", watching"),
+            n => name.push_str(&format!(", watching {n}")),
+        }
+        if url.is_some() {
+            name.push_str(", open in browser");
+        }
+        Some(name)
+    }
+
     /// What the header chip says: `PR #7 · Open`, with how many more the thread has.
     pub fn chip(&self) -> Option<(PullRequestState, String, Option<&str>)> {
         if let Some(current) = self.current_link() {
@@ -263,6 +301,42 @@ mod tests {
         assert_eq!(
             prs.badge_tooltip().as_deref(),
             Some("Stack of 3 pull requests, draft")
+        );
+    }
+
+    #[test]
+    fn a_watched_pull_request_says_so_in_the_chip_and_its_tooltip() {
+        let mut prs = single(PullRequestState::Open);
+        assert_eq!(prs.watching(), 0);
+        assert_eq!(prs.watching_tooltip(), None);
+        assert_eq!(
+            prs.chip_accessible_name().as_deref(),
+            Some("PR #7 · Open, open in browser")
+        );
+        prs.links[0].watching = true;
+        assert_eq!(
+            prs.watching_tooltip().as_deref(),
+            Some(
+                "Watching #7: the agent wakes when checks finish, someone comments, or the branch conflicts"
+            )
+        );
+        assert_eq!(
+            prs.chip_accessible_name().as_deref(),
+            Some("PR #7 · Open, watching, open in browser")
+        );
+        prs.links.push(PullRequestRef {
+            watching: true,
+            ..link(8, None)
+        });
+        assert_eq!(prs.watching(), 2);
+        assert_eq!(
+            prs.chip_accessible_name().as_deref(),
+            Some("PR #7 · Open +1, watching 2, open in browser")
+        );
+        assert!(
+            prs.watching_tooltip()
+                .unwrap()
+                .starts_with("Watching #7, #8:")
         );
     }
 

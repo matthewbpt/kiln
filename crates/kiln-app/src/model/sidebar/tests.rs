@@ -14,6 +14,7 @@ fn env(id: &str, kind: EnvironmentKind) -> Environment {
         kind,
         connection: ConnectionState::Connected,
         scratch_root: None,
+        pull_request_watch: false,
     }
 }
 

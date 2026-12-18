@@ -30,6 +30,12 @@ pub(crate) fn register(registry: &mut Registry, orchestrator: &Orchestrator) {
                 if let Command::LinkRequestRecord { .. } = command {
                     return Err(RpcError::defect("unknown variant `link_request.record`"));
                 }
+                // Nor record a watch's reads or wake its agent: only the watch reactor does.
+                if let Command::ThreadPullRequestWatchSync { .. } = command {
+                    return Err(RpcError::defect(
+                        "unknown variant `thread.pull-request-watch.sync`",
+                    ));
+                }
                 let wire = serde_json::to_value(&command).unwrap_or(Value::Null);
                 let command_type = command.command_type();
                 match o.dispatch(command).await {

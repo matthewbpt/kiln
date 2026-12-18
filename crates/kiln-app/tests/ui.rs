@@ -1690,6 +1690,7 @@ fn environment(id: &str, kind: kiln_app::model::EnvironmentKind) -> kiln_app::mo
         kind,
         connection: kiln_app::model::ConnectionState::Connected,
         scratch_root: None,
+        pull_request_watch: false,
     }
 }
 
@@ -3570,6 +3571,96 @@ fn a_thread_with_a_pull_request_shows_its_badge_and_a_header_chip(cx: &mut TestA
         window.click("thread-t-relay", cx);
         window.render_frame(cx);
         assert!(window.try_find("thread-pull-request").is_none());
+    });
+}
+
+/// PRW1: the thread menu's Pull requests submenu starts and stops a watch, and the header chip
+/// says so. The menu items and the chip are found by accessible name; the chip is a button whose
+/// accessible Click is its `on_click`. (The headless test platform builds no AccessKit tree.)
+#[gpui_kit::test]
+fn watching_a_pull_request_from_the_thread_menu_shows_on_the_header_chip(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestQueryExt as _;
+    let (window, workspace, commands, _, pushed) = open_with_hooks(cx);
+    let tx = pushed.borrow().clone().unwrap();
+    // The server's answer: the link's watch is on, then off.
+    let set_watching = |cx: &mut TestAppContext, watching: bool| {
+        let mut shell = workspace.read_with(cx, |ws, _| {
+            ws.state()
+                .thread(&ThreadId::new("t-sidebar"))
+                .unwrap()
+                .clone()
+        });
+        shell.pull_requests.links[0].watching = watching;
+        tx.try_send(Update::ThreadUpserted(shell)).unwrap();
+        cx.run_until_parked();
+    };
+    let pull_request_submenu = |window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+        use gpui_kit::test::TestEventExt as _;
+        let submenu = window.find_by_label("Pull requests").bounds().center();
+        window.pointer_move(submenu, None, cx);
+        window.render_frame(cx);
+    };
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        let chip = window.find_by_label("PR #482 · Open, open in browser");
+        assert_eq!(chip.role(), Some(gpui::Role::Button));
+        window.right_click("thread-t-sidebar", cx);
+    });
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        pull_request_submenu(window, cx);
+        assert!(window.try_find_by_label("Stop watching #482").is_none());
+        commands.borrow_mut().clear();
+        click_workspace_menu_item(window, "Watch #482 for changes", cx);
+        window.render_frame(cx);
+    });
+    assert_eq!(
+        commands
+            .borrow()
+            .iter()
+            .filter(|c| matches!(c, Command::SetPullRequestWatching { .. }))
+            .cloned()
+            .collect::<Vec<_>>(),
+        vec![Command::SetPullRequestWatching {
+            thread_id: ThreadId::new("t-sidebar"),
+            url: "https://github.com/pingdotgg/t3code/pull/482".into(),
+            watching: true,
+        }]
+    );
+    set_watching(cx, true);
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find_by_label("PR #482 · Open, watching, open in browser")
+                .is_some(),
+            "the chip says the pull request is watched"
+        );
+        window.right_click("thread-t-sidebar", cx);
+    });
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        pull_request_submenu(window, cx);
+        assert!(window.try_find_by_label("Watch #482 for changes").is_none());
+        commands.borrow_mut().clear();
+        click_workspace_menu_item(window, "Stop watching #482", cx);
+        window.render_frame(cx);
+    });
+    assert!(commands.borrow().iter().any(|c| matches!(
+        c,
+        Command::SetPullRequestWatching {
+            watching: false,
+            ..
+        }
+    )));
+    set_watching(cx, false);
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find_by_label("PR #482 · Open, open in browser")
+                .is_some()
+        );
     });
 }
 
@@ -7834,6 +7925,7 @@ mod usage_page {
                 kind: EnvironmentKind::Remote,
                 connection,
                 scratch_root: None,
+                pull_request_watch: false,
             })
         };
         page.push(cx, devbox(ConnectionState::Connecting));

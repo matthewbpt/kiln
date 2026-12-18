@@ -286,8 +286,16 @@ fn a_link_update_changes_the_stored_pull_request_without_moving_the_thread() {
     let created = created.clone();
     let mut update = created;
     update.id = "event:link-updated".into();
-    update.body =
-        EventBody::ThreadPullRequestLinkUpdated(Box::new(link(PullRequestState::Merged, "After")));
+    let mut watched = link(PullRequestState::Merged, "After");
+    watched.watch = Some(
+        serde_json::from_value(serde_json::json!({
+            "startedAt": "2026-11-29T11:00:00.000Z", "headSha": null, "failedChecks": [],
+            "passed": true, "remarksThrough": "2026-11-29T11:00:00.000Z", "remarkIds": [],
+            "conflicting": false, "wakes": 0, "checksPending": false,
+        }))
+        .unwrap(),
+    );
+    update.body = EventBody::ThreadPullRequestLinkUpdated(Box::new(watched));
     events.push(NewEvent::Thread(update));
     t.store
         .commit(Commit {
@@ -310,5 +318,49 @@ fn a_link_update_changes_the_stored_pull_request_without_moving_the_thread() {
     assert_eq!(
         shell.updated_at, stored.thread.updated_at,
         "the shell follows the stored thread"
+    );
+    // The fixture thread's run is still active, and T3 reports no background work then.
+    assert!(shell.active_run_id.is_some());
+    assert_eq!(shell.pending_background_tasks, Some(vec![]));
+}
+
+#[test]
+fn a_watched_pull_request_is_pending_background_work_of_an_idle_thread() {
+    use kiln_protocol::orchestration::PullRequestLink;
+
+    let t = common::open();
+    let NewEvent::Thread(mut created) = common::busiest_thread_events().remove(0) else {
+        unreachable!()
+    };
+    let EventBody::ThreadCreated(thread) = &mut created.body else {
+        unreachable!()
+    };
+    let link: PullRequestLink = serde_json::from_value(serde_json::json!({
+        "host": "github.com", "repository": "acme/app", "number": 7,
+        "url": "https://github.com/acme/app/pull/7", "source": "agent",
+        "linkedAt": "2026-11-29T11:00:00.000Z", "snapshot": null, "stack": null,
+        "watch": {
+            "startedAt": "2026-11-29T11:00:00.000Z", "headSha": null, "failedChecks": [],
+            "passed": false, "remarksThrough": "2026-11-29T11:00:00.000Z", "remarkIds": [],
+            "conflicting": false, "wakes": 0, "checksPending": true,
+        },
+    }))
+    .unwrap();
+    thread.pull_requests = Some(vec![link]);
+    t.store
+        .write_events(vec![NewEvent::Thread(created)])
+        .unwrap();
+
+    let shell = t.store.shell_snapshot().unwrap().threads.remove(0);
+    assert_eq!(shell.active_run_id, None);
+    let tasks = shell.pending_background_tasks.unwrap();
+    assert_eq!(
+        serde_json::to_value(&tasks).unwrap(),
+        serde_json::json!([{
+            "kind": "monitor",
+            "taskId": "pull-request-watch:github.com/acme/app#7",
+            "description": "Watching pull request #7",
+            "awaited": true,
+        }])
     );
 }

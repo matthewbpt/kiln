@@ -56,8 +56,9 @@ Derived (never stored):
 | `thread.pull-request.unlink` `{…key}` | Removes the link; a stack member (source `stack`, has a stack, or listed in a sibling's layers) becomes a `stack-dismissed` tombstone and loses its watch. Absent: no-op. | `thread.pull-request-synced` |
 | `thread.pull-request-link.sync` `{…key, snapshot, stack}` | Replaces that link's snapshot and stack. Does not move `updatedAt`. | `thread.pull-request-link-updated` (payload: the link) |
 | `thread.pull-request.sync` `{threadId, projectId, snapshotSequence, expected{workspaceRoot, branch, worktreePath, linkedPullRequest, branchPullRequest}, branchPullRequest, linkedPullRequest?}` | Sets `branchPullRequest` (discovery result). `linkedPullRequest` present replaces the legacy link and its `pullRequests` entry. Rejected when the project root, branch, worktree or either PR field no longer match `expected`, or (with a replacement) when the thread has had events since `snapshotSequence`. Archived threads reject. Does not move `updatedAt`. | `thread.pull-request-synced` |
-| `thread.pull-request.watch` `{…key, watching, until?, checksPending?, link?{url,source,repositoryWebUrl?}}` | Starts/stops a watch on a visible link (linking it first when `link` is given and none exists). Rejected on a subagent thread, and a watch start on a settled/archived thread. | `thread.pull-request-synced` |
-| `thread.pull-request-watch.sync`, `thread.pull-request-watch.checks-reopen` | Watch bookkeeping written by the watch reactor. | `thread.pull-request-link-updated` / `thread.pull-request-synced` |
+| `thread.pull-request.watch` `{…key, watching, until?, checksPending?, expectedEndedWatch?, link?{url,source,repositoryWebUrl?}}` | Starts/stops a watch on a visible link (linking it first when `link` is given and none exists). Rejected on a subagent thread, and a watch start on a settled/archived thread. `expectedEndedWatch` (string or null) is the stop-race guard: a start whose link has no watch and whose `endedWatch.startedAt` differs from it was stopped since the caller looked, and stays stopped (the thread is emitted unchanged). | `thread.pull-request-synced` |
+| `thread.pull-request-watch.sync` `{…key, startedAt, watch\|null, checksPendingBefore?, endedWatch?, others?[{key, startedAt, watch, checksPendingBefore?, endedWatch?, includesRemarks?}], wake?{messageId, text, notification, includesRemarks?, sections?[{text, outcome, summary}]}}` | **Server-only.** The watch reactor records a read: each entry applies only while the link's watch still has that `startedAt` (else the whole command is refused, *"The pull request watch ended or its thread settled while it was read."*); `watch: null` ends it and keeps `endedWatch`; `checksPendingBefore` restores a `checksPending` a concurrent watch call cleared. `wake` is dispatched as a message (`queue_after_active`, created by the agent, creation source server) with a `monitor` notification stamped `{kind:"monitor", pullRequest:{host, repository, number, watchStartedAt, headSha\|null, watchEnded?, section?}, otherPullRequests?}`. A wake is refused on an archived, settled or provider-native subagent thread (a quiet end still applies), and dropped when the first PR merged or closed since the read. | `thread.pull-request-link-updated` per entry, then the message's events |
+| `thread.pull-request-watch.checks-reopen` | Reopens `checksPending` after a rerun (watch reactor). Not built. | `thread.pull-request-link-updated` |
 | `thread.metadata.update {linkedPullRequest}` | Legacy: object links, `null` unlinks the single legacy link. | `thread.metadata-updated` |
 
 Deleted threads reject all of them. The projection applies `thread.pull-request-link-updated` by
@@ -175,7 +176,44 @@ A thread with no explicit link does not settle off a PR another thread links exp
 - `watch_pull_request {…target, until?}` / `unwatch_pull_request` → `{host, repository, number, url,
   watching, wasWatching, state?, checksState?, next?}`. A watch makes T3 wake the agent on failed
   checks, passed required checks, new comments or reviews, conflicts, merge or close
-  (`PullRequestWatchReactor.ts`, `pullRequestWatch.ts`, ~1500 lines).
+  (`PullRequestWatchReactor.ts`, `pullRequestWatch.ts`, ~1500 lines). Concurrent calls for one
+  link are ordered (`PullRequestWatchService`): a call overtaken by a later one returns the current
+  state without dispatching, and a start sends `expectedEndedWatch` so a stop that lands between
+  its read and its dispatch wins (`kiln-server/src/pull_requests/watch_calls.rs`).
+
+### 5.1 How a watch wakes the agent (PRW1)
+
+The rules are T3's `pullRequestWatch.ts` (afdba59e), ported as pure functions in
+`kiln-domain/src/pull_request_watch/`: `evaluate(watch, read, remarks, now)` → `Report{changes,
+next, exhausted}`, and `watch_message` / `end_message` / `give_up_message` /
+`unusable_host_message` / `combine_wakes` with T3's wake texts verbatim (they name "T3 Code" and
+its tools). Changes: checks failed (once per failure set; a rerun that fails again wakes), required
+checks passed, every check finished, no checks after `NO_CHECKS_MS`, workflow approval needed,
+new or edited remarks (comments, reviews, review comments; bots' progress notes are ignored),
+conflicts, a merge-queue removal. After `WAKE_LIMIT` (10) wakes with no head move, the watch ends.
+
+The reactor (`kiln-server/src/pull_requests/watch.rs`, `PullRequestWatcher`) sweeps every 2 minutes
+(and reads a new watch at once, from `thread.pull-request-synced` events): up to 4 reads at a time,
+one GraphQL `gh api graphql` read per PR (`gh_watch.rs`: state, base, head, mergeability, author,
+merge-queue removal, the newest 100 checks with `isRequired`, the newest 100 comments, reviews and
+review threads). Then, per watch:
+
+- **settled thread or a subagent** → ended without a read and without a wake (T3's `endsWithoutRead`).
+- **merged / closed** → ended with T3's end message (`Pull request #N merged into main as abc1234
+  by @x.` …), unless the agent merged or closed it itself in its last turn (`gh pr merge|close`
+  naming the PR, `created.rs` `pull_requests_closed_by`): then it ends quietly.
+- **open** → `evaluate`; changes become a wake; a quiet read rereads no sooner than 10 minutes
+  unless the head moved or checks are pending.
+- **rate limited** → that project's host pauses for 2 minutes, nothing counts as a failure.
+- **other read failures** (not signed in, not found, unknown host) count; the 8th in a row ends the
+  watch with T3's give-up or unusable-host message. A plain command failure does not count.
+
+Wakes for several PRs of one thread are combined into one message (`combine_wakes`, with
+`sections` and `others`); if the combined sync is refused, each is sent alone. A watched link is
+pending background work (§4): a `monitor` task `pull-request-watch:<host>/<repo>#N` ("Watching pull
+request #N"), `awaited` (holding settlement) unless every check has finished, the watch is not
+`until: merged` and the PR is not merged; none while a run is active. The environment descriptor
+advertises `threadPullRequestWatch`.
 
 ## 6. RPC
 
@@ -195,10 +233,15 @@ Linking and unlinking from the UI are plain `orchestration.dispatchCommand`s.
   or multi-PR badge opens the thread's PR list.
 - **Thread header / details** (`PullRequestThreadLinks.tsx`, `ThreadPullRequestsPanel.tsx`,
   `ChatView`): a chip for the *current* PR (§1) with the same icon/colour, number and state;
-  clicking opens the PR; a list for several links, with unlink and watch actions.
+  clicking opens the PR; a list for several links, with unlink and watch actions. With the
+  environment's `threadPullRequestWatch` capability an open PR offers *Watch* (when
+  `canStartThreadPullRequestWatch`: not archived, not settled, no settled override, not a subagent)
+  or *Stop watching*, a plain `thread.pull-request.watch {…key, watching}` dispatch; a watched one
+  shows an eye (aria-label "Watching", tooltip "Watching: the agent wakes when checks finish,
+  someone comments, or the branch conflicts").
 - Linking: "Link pull request" dialog (`LinkPullRequestDialog.tsx`) and the `#` composer trigger.
 
-## 8. Scope of this build (GH1)
+## 8. Scope of this build (GH1, PRW1)
 
 Done: types, all link/unlink/sync/watch commands and their events, projection of
 `thread.pull-request-link-updated`, the refresh sweep with T3's cadences, failure back-off and
@@ -206,7 +249,11 @@ rate-limit pause, branch → PR discovery, a shell `gh pr create` linked as `cre
 settle-on-merge/close and keep-PR rules (with per-project overrides read from `settings.json`),
 the seven link/watch MCP tools plus PR counts on thread list/read, `pullRequests.invalidate |
 reportState | linkedThreads | preview`, sidebar badge and thread header chip that open the PR, and a
-thread-menu *Pull requests* submenu (open, unlink).
+thread-menu *Pull requests* submenu (open, unlink, watch). PRW1 added the watch reactor (§5.1):
+the pure rules and wake texts, `thread.pull-request-watch.sync`, the `gh` GraphQL read, the stop-race
+guard, watch tasks in pending background work, the `threadPullRequestWatch` capability, and in the
+app *Watch #N for changes* / *Stop watching #N* in the thread menu's *Pull requests* submenu plus an
+eye on the header chip (its accessible name says "watching").
 
 Differences, by design:
 
@@ -222,9 +269,15 @@ Differences, by design:
 
 Deferred:
 
-- Watches are recorded (`watch` on the link, `watching` in tool results) but the wake reactor
-  (`PullRequestWatchReactor`) is not built, so nothing wakes the agent yet; the stop-race guard on
-  agent watches is missing for the same reason.
+- Watches (PRW1): host change feeds (T3 reacts to webhooks and its own PR mutations at once) and
+  fingerprint batching of unchanged reads; ours reads on the 2-minute sweep and when a watch starts.
+  Approval-gated workflow runs that have no check yet (T3 reads them over REST) and a merge queue
+  removal on GHES without the timeline event. Remarks are read in a window of the newest 100 per
+  kind, so an edit to an older one is missed. Rebuilding a queued wake that went stale before its
+  turn started (`currentPullRequestWatchWake`) and `thread.pull-request-watch.checks-reopen`. Thread
+  handoff does not exist here, so T3's "moved" end never happens. GitHub only.
+- The `agent-desktop` accessibility check of the watch actions (macOS Accessibility permission
+  denied); `kiln-app/tests/ui.rs` drives them by accessible name instead.
 - `thread.pull-request.sync`'s `snapshotSequence` check and replacing a merged legacy
   `linkedPullRequest` by a newly detected one (discovery never sends `linkedPullRequest`); the
   "user checked it out" exception to dropping historical branch PRs; the boot backfill and the

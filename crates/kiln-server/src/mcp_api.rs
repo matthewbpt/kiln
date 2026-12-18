@@ -33,6 +33,8 @@ pub(crate) struct OrchestratorApi {
     pub(crate) issues: Option<crate::issues::IssueService>,
     /// Shows `t3_environment_link`'s card; without it asking is unsupported.
     link_requests: Option<Arc<crate::peer::PeerLinkRequests>>,
+    /// Orders watch starts and stops so a start never undoes a later stop.
+    pub(crate) watch_calls: crate::pull_requests::WatchCalls,
 }
 
 impl OrchestratorApi {
@@ -44,6 +46,7 @@ impl OrchestratorApi {
             pull_requests: None,
             issues: None,
             link_requests: None,
+            watch_calls: Default::default(),
         }
     }
 

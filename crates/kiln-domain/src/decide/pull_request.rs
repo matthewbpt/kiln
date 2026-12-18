@@ -6,13 +6,16 @@
 //! (so a poll never counts as activity).
 
 use kiln_protocol::orchestration::{
-    Command, EventBody, LinkSource, LinkedPullRequest, PullRequestKey, PullRequestLink,
-    PullRequestSyncExpected, PullRequestWatch, ThreadChange, ThreadRelationship, WatchLinkRequest,
-    WatchUntil, legacy_key, visible_links,
+    Command, CreationSource, EventBody, LinkSource, LinkedPullRequest, MessageDispatch,
+    PullRequestKey, PullRequestLink, PullRequestSnapshot, PullRequestState,
+    PullRequestSyncExpected, PullRequestWatch, PullRequestWatchSyncEntry, SettledOverride,
+    ThreadChange, ThreadRelationship, WatchLinkRequest, WatchUntil, legacy_key, visible_links,
 };
+use serde_json::{Value, json};
 
 use crate::Rejection;
 use crate::ctx::{Ctx, Meta};
+use crate::decide::dispatch_message;
 
 fn command_key(host: &str, repository: &str, number: u64) -> PullRequestKey {
     PullRequestKey {
@@ -280,7 +283,8 @@ fn with_until(mut watch: PullRequestWatch, until: Option<WatchUntil>) -> PullReq
 }
 
 /// `thread.pull-request.watch`: starts or stops a watch on a link, linking it first when asked.
-/// Recording a watch is all this build does; nothing wakes the agent from it yet.
+/// The watch reactor reads it from then on and wakes the agent with
+/// `thread.pull-request-watch.sync`.
 pub(super) fn watch(ctx: &mut Ctx, command: &Command) -> Result<(), Rejection> {
     let Command::ThreadPullRequestWatch {
         host,
@@ -289,6 +293,7 @@ pub(super) fn watch(ctx: &mut Ctx, command: &Command) -> Result<(), Rejection> {
         watching,
         until,
         checks_pending,
+        expected_ended_watch,
         link: link_request,
         ..
     } = command
@@ -317,6 +322,17 @@ pub(super) fn watch(ctx: &mut Ctx, command: &Command) -> Result<(), Rejection> {
     let linked = thread.links();
     let dismissed = linked.iter().find(|l| l.key().same_as(&key)).cloned();
     let is_visible = |l: &PullRequestLink| l.is_visible() && l.key().same_as(&key);
+    // A start that looked before a stop landed must not undo it: the link stays stopped when its
+    // last ended watch is not the one the caller saw.
+    if *watching
+        && let Some(expected) = expected_ended_watch
+        && let Some(current) = linked.iter().find(|l| is_visible(l))
+        && current.watch.is_none()
+        && current.ended_watch.as_ref().map(|e| &e.started_at) != expected.as_ref()
+    {
+        emit_thread(ctx, linked, false);
+        return Ok(());
+    }
     let links: Vec<PullRequestLink> = match link_request {
         Some(WatchLinkRequest {
             url,
@@ -419,4 +435,197 @@ fn emit_thread(ctx: &mut Ctx, pull_requests: Vec<PullRequestLink>, touch: bool) 
         meta,
         EventBody::ThreadChanged(ThreadChange::PullRequestSynced, Box::new(next)),
     );
+}
+
+/// A merged snapshot, or one closed since the watch started, ends the watch: news read before
+/// that is old (`pullRequestSnapshotEndsWatch`). A restarted watch can see a closed snapshot from
+/// before the pull request reopened.
+fn snapshot_ends_watch(snapshot: Option<&PullRequestSnapshot>, watch_started_at: &str) -> bool {
+    let millis = |at: &str| {
+        chrono::DateTime::parse_from_rfc3339(at)
+            .ok()
+            .map(|at| at.timestamp_millis())
+    };
+    snapshot.is_some_and(|snapshot| match snapshot.state {
+        PullRequestState::Merged => true,
+        PullRequestState::Closed => {
+            matches!((millis(&snapshot.synced_at), millis(watch_started_at)), (Some(synced), Some(started)) if synced >= started)
+        }
+        PullRequestState::Open => false,
+    })
+}
+
+/// `syncedPullRequestWatch`: the reactor's read, with the `until` the agent set (only the agent
+/// sets it), and without a checks answer a push cleared while the read was in flight.
+fn synced_watch(
+    existing: Option<&PullRequestWatch>,
+    watch: Option<&PullRequestWatch>,
+    checks_pending_before: Option<bool>,
+) -> Option<PullRequestWatch> {
+    let until = existing.and_then(|e| e.until).unwrap_or(WatchUntil::Checks);
+    let watch = with_until(watch?.clone(), Some(until));
+    if checks_pending_before.is_none() || existing.and_then(|e| e.checks_pending).is_some() {
+        return Some(watch);
+    }
+    Some(PullRequestWatch {
+        checks_pending: None,
+        ..watch
+    })
+}
+
+/// `thread.pull-request-watch.sync`: records what the watch reactor read of one or more watched
+/// pull requests and wakes the agent with `wake` (`dispatchPullRequestWatchSync`).
+///
+/// Refused when any watch was stopped or restarted while it was read, when a wake would reach a
+/// settled, archived or provider-native subagent thread, or when one of several pull requests in
+/// one wake already ended (the reactor then sends each on its own). A single pull request that
+/// merged or closed since its read keeps the bookkeeping but drops the stale wake.
+pub(super) fn watch_sync(ctx: &mut Ctx, command: &Command) -> Result<(), Rejection> {
+    let Command::ThreadPullRequestWatchSync {
+        command_id,
+        host,
+        repository,
+        number,
+        started_at,
+        watch,
+        checks_pending_before,
+        ended_watch,
+        others,
+        wake,
+        ..
+    } = command
+    else {
+        unreachable!("watch_sync is called for thread.pull-request-watch.sync");
+    };
+    let primary = PullRequestWatchSyncEntry {
+        host: host.clone(),
+        repository: repository.clone(),
+        number: *number,
+        started_at: started_at.clone(),
+        watch: watch.clone(),
+        checks_pending_before: *checks_pending_before,
+        ended_watch: ended_watch.clone(),
+        includes_remarks: wake.as_ref().and_then(|w| w.includes_remarks),
+    };
+    let entries: Vec<PullRequestWatchSyncEntry> = std::iter::once(primary)
+        .chain(others.iter().flatten().cloned())
+        .collect();
+    let thread = &ctx.projection.thread;
+    let links = thread.links();
+    let link_of = |entry: &PullRequestWatchSyncEntry| {
+        let key = command_key(&entry.host, &entry.repository, entry.number);
+        visible_links(&links)
+            .find(|l| l.key().same_as(&key))
+            .cloned()
+    };
+    let inactive = thread.archived_at.is_some()
+        || thread.settled_override == Some(Some(SettledOverride::Settled))
+        || thread.settled_at.flatten().is_some()
+        || (thread.lineage.relationship_to_parent == Some(ThreadRelationship::Subagent)
+            && thread.creation_source == CreationSource::Provider);
+    let monitor_wake = wake
+        .as_ref()
+        .is_some_and(|w| w.notification.source.get("kind") == Some(&json!("monitor")));
+    let current: Vec<Option<PullRequestLink>> = entries.iter().map(link_of).collect();
+    let outdated: Vec<bool> = entries
+        .iter()
+        .zip(&current)
+        .map(|(entry, link)| {
+            monitor_wake
+                && entry.watch.is_some()
+                && snapshot_ends_watch(
+                    link.as_ref().and_then(|l| l.snapshot.as_ref()),
+                    &entry.started_at,
+                )
+        })
+        .collect();
+    let moved = entries.iter().zip(&current).any(|(entry, link)| {
+        link.as_ref()
+            .and_then(|l| l.watch.as_ref())
+            .map(|w| &w.started_at)
+            != Some(&entry.started_at)
+    });
+    if moved || (wake.is_some() && inactive) || (entries.len() > 1 && outdated.contains(&true)) {
+        return Err(Rejection::Invalid(
+            "The pull request watch ended or its thread settled while it was read.".into(),
+        ));
+    }
+    for entry in &entries {
+        let Some(existing) = link_of(entry) else {
+            continue;
+        };
+        let next = synced_watch(
+            existing.watch.as_ref(),
+            entry.watch.as_ref(),
+            entry.checks_pending_before,
+        );
+        if next == existing.watch {
+            continue;
+        }
+        let mut updated = existing;
+        if next.is_none()
+            && let Some(last) = &entry.ended_watch
+        {
+            updated.watch = Some(last.clone());
+        }
+        let updated = with_watch(updated, next);
+        let meta = Meta::thread(&ctx.projection.thread);
+        ctx.emit(
+            meta,
+            EventBody::ThreadPullRequestLinkUpdated(Box::new(updated)),
+        );
+    }
+    let Some(wake) = wake else { return Ok(()) };
+    if outdated[0] {
+        return Ok(());
+    }
+    let stamps: Vec<Value> = entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            let key = command_key(&entry.host, &entry.repository, entry.number);
+            let mut stamp = json!({
+                "host": key.host,
+                "repository": key.repository,
+                "number": key.number,
+                "watchStartedAt": entry.started_at,
+                "headSha": if entry.includes_remarks == Some(true) {
+                    Value::Null
+                } else {
+                    json!(entry.watch.as_ref().and_then(|w| w.head_sha.clone()))
+                },
+            });
+            if entry.watch.is_none() {
+                stamp["watchEnded"] = json!(true);
+            }
+            if entries.len() > 1
+                && let Some(section) = wake.sections.as_ref().and_then(|s| s.get(index))
+            {
+                stamp["section"] = json!(section);
+            }
+            stamp
+        })
+        .collect();
+    let mut notification = wake.notification.clone();
+    if monitor_wake {
+        let mut source = json!({"kind": "monitor", "pullRequest": stamps[0]});
+        if stamps.len() > 1 {
+            source["otherPullRequests"] = json!(stamps[1..]);
+        }
+        notification.source = source;
+    }
+    let message: MessageDispatch = serde_json::from_value(json!({
+        "type": "message.dispatch",
+        "commandId": command_id,
+        "threadId": ctx.projection.thread.id,
+        "messageId": wake.message_id,
+        "text": wake.text,
+        "notification": notification,
+        "attachments": [],
+        "dispatchMode": {"type": "queue_after_active"},
+        "createdBy": "agent",
+        "creationSource": "server",
+    }))
+    .map_err(|error| Rejection::Invalid(error.to_string()))?;
+    dispatch_message(ctx, &message)
 }

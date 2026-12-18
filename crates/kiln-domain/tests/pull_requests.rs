@@ -441,3 +441,315 @@ fn commands_on_a_deleted_thread_are_rejected() {
         .unwrap_err();
     assert!(matches!(error, Rejection::ThreadDeleted(_)));
 }
+
+/// Starts a watch on #`number` (linking it) and returns the watch's `startedAt`.
+fn start_watch(h: &mut Harness, number: u64) -> String {
+    h.dispatch(with_key(
+        "thread.pull-request.watch",
+        number,
+        json!({"watching": true, "link": {"url": format!("https://github.com/acme/app/pull/{number}"), "source": "agent"}}),
+    ))
+    .unwrap();
+    watch_of(h, number).unwrap()["startedAt"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn watch_of(h: &Harness, number: u64) -> Option<Value> {
+    h.projection()
+        .thread
+        .links()
+        .iter()
+        .find(|l| l.number == number)
+        .and_then(|l| l.watch.as_ref())
+        .map(|w| serde_json::to_value(w).unwrap())
+}
+
+/// The watch as the reactor read it: `startedAt` kept, everything else as read.
+fn read_watch(started_at: &str, head: &str) -> Value {
+    json!({"startedAt": started_at, "headSha": head, "failedChecks": ["lint"], "passed": false,
+        "passedChecks": [], "remarksThrough": started_at, "remarkIds": [], "conflicting": false,
+        "wakes": 0, "checksPending": false})
+}
+
+fn wake(text: &str, summary: &str) -> Value {
+    json!({"messageId": format!("message:pr-watch:{}", rand_id()), "text": text,
+        "notification": {"source": {"kind": "monitor"}, "outcome": "failed", "summary": summary}})
+}
+
+#[test]
+fn a_watch_sync_records_the_read_and_wakes_the_agent_with_a_stamped_notification() {
+    let mut h = Harness::with_thread();
+    let started = start_watch(&mut h, 7);
+    h.tick(1_000);
+    let updated_at = h.projection().thread.updated_at;
+    let plan = h
+        .dispatch(with_key(
+            "thread.pull-request-watch.sync",
+            7,
+            json!({"startedAt": started, "watch": read_watch(&started, "aaaaaaaaaa"),
+                "wake": wake("Update on pull request #7", "#7: checks failed")}),
+        ))
+        .unwrap();
+    assert_eq!(event_types(&plan)[0], "thread.pull-request-link-updated");
+    assert!(
+        event_types(&plan).contains(&"message.updated"),
+        "{:?}",
+        event_types(&plan)
+    );
+    assert!(
+        event_types(&plan).contains(&"run.created"),
+        "an idle thread starts a turn"
+    );
+    let watch = watch_of(&h, 7).unwrap();
+    assert_eq!(watch["headSha"], "aaaaaaaaaa");
+    assert_eq!(watch["failedChecks"], json!(["lint"]));
+    let message = h.projection().messages.last().unwrap();
+    assert_eq!(message.text, "Update on pull request #7");
+    let notification = serde_json::to_value(message.notification.as_ref().unwrap()).unwrap();
+    assert_eq!(
+        notification,
+        json!({"source": {"kind": "monitor", "pullRequest": {"host": "github.com",
+            "repository": "acme/app", "number": 7, "watchStartedAt": started,
+            "headSha": "aaaaaaaaaa"}},
+            "outcome": "failed", "summary": "#7: checks failed"})
+    );
+    // Bookkeeping is not activity; only the message moves the thread.
+    assert!(h.projection().thread.updated_at >= updated_at);
+}
+
+#[test]
+fn a_watch_sync_for_a_watch_that_moved_on_is_refused() {
+    let mut h = Harness::with_thread();
+    let started = start_watch(&mut h, 7);
+    let stale = "2020-01-01T00:00:00.000Z";
+    let error = h
+        .dispatch(with_key(
+            "thread.pull-request-watch.sync",
+            7,
+            json!({"startedAt": stale, "watch": read_watch(stale, "aaaaaaaaaa")}),
+        ))
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "The pull request watch ended or its thread settled while it was read."
+    );
+    assert_eq!(watch_of(&h, 7).unwrap()["startedAt"], started.as_str());
+    // A stopped watch takes no more reads either.
+    h.dispatch(with_key(
+        "thread.pull-request.watch",
+        7,
+        json!({"watching": false}),
+    ))
+    .unwrap();
+    assert!(
+        h.dispatch(with_key(
+            "thread.pull-request-watch.sync",
+            7,
+            json!({"startedAt": started, "watch": read_watch(&started, "aaaaaaaaaa")}),
+        ))
+        .is_err()
+    );
+}
+
+#[test]
+fn a_watch_sync_without_a_watch_ends_it_and_keeps_the_given_ended_state() {
+    let mut h = Harness::with_thread();
+    let started = start_watch(&mut h, 7);
+    h.dispatch(with_key(
+        "thread.pull-request-watch.sync",
+        7,
+        json!({"startedAt": started, "watch": null,
+            "endedWatch": read_watch(&started, "bbbbbbbbbb"),
+            "wake": wake("T3 Code stopped watching", "#7: stopped watching")}),
+    ))
+    .unwrap();
+    let link = &h.projection().thread.links()[0];
+    assert!(link.watch.is_none());
+    assert_eq!(
+        link.ended_watch.as_ref().unwrap().head_sha.as_deref(),
+        Some("bbbbbbbbbb")
+    );
+    let source = &h
+        .projection()
+        .messages
+        .last()
+        .unwrap()
+        .notification
+        .as_ref()
+        .unwrap()
+        .source;
+    assert_eq!(source["pullRequest"]["watchEnded"], true);
+}
+
+#[test]
+fn a_wake_never_reaches_a_settled_thread() {
+    let mut h = Harness::with_thread();
+    let started = start_watch(&mut h, 7);
+    h.dispatch(cmd("thread.settle", json!({}))).unwrap();
+    assert!(
+        h.dispatch(with_key(
+            "thread.pull-request-watch.sync",
+            7,
+            json!({"startedAt": started, "watch": read_watch(&started, "aaaaaaaaaa"),
+                "wake": wake("Update", "#7: checks failed")}),
+        ))
+        .is_err()
+    );
+    // Ending the watch quietly is still fine.
+    h.dispatch(with_key(
+        "thread.pull-request-watch.sync",
+        7,
+        json!({"startedAt": started, "watch": null}),
+    ))
+    .unwrap();
+    assert!(watch_of(&h, 7).is_none());
+}
+
+#[test]
+fn a_wake_for_a_pull_request_that_merged_since_its_read_is_dropped() {
+    let mut h = Harness::with_thread();
+    let started = start_watch(&mut h, 7);
+    h.dispatch(with_key(
+        "thread.pull-request-link.sync",
+        7,
+        json!({"snapshot": snapshot("merged", "feature", "main"), "stack": null}),
+    ))
+    .unwrap();
+    let messages = h.projection().messages.len();
+    let plan = h
+        .dispatch(with_key(
+            "thread.pull-request-watch.sync",
+            7,
+            json!({"startedAt": started, "watch": read_watch(&started, "aaaaaaaaaa"),
+                "wake": wake("Update", "#7: checks failed")}),
+        ))
+        .unwrap();
+    assert_eq!(event_types(&plan), ["thread.pull-request-link-updated"]);
+    assert_eq!(h.projection().messages.len(), messages);
+}
+
+#[test]
+fn several_pull_requests_share_one_wake_with_a_section_each() {
+    let mut h = Harness::with_thread();
+    let seven = start_watch(&mut h, 7);
+    let eight = start_watch(&mut h, 8);
+    let mut combined = wake("Both", "#7: checks failed; #8: checks passed");
+    combined["sections"] = json!([
+        {"text": "Seven", "outcome": "failed", "summary": "#7: checks failed"},
+        {"text": "Eight", "outcome": "completed", "summary": "#8: checks passed"},
+    ]);
+    combined["includesRemarks"] = json!(true);
+    let plan = h
+        .dispatch(with_key(
+            "thread.pull-request-watch.sync",
+            7,
+            json!({"startedAt": seven, "watch": read_watch(&seven, "aaaaaaaaaa"),
+                "others": [{"host": "github.com", "repository": "acme/app", "number": 8,
+                    "startedAt": eight, "watch": read_watch(&eight, "cccccccccc")}],
+                "wake": combined}),
+        ))
+        .unwrap();
+    let types = event_types(&plan);
+    assert_eq!(
+        types
+            .iter()
+            .filter(|t| **t == "thread.pull-request-link-updated")
+            .count(),
+        2
+    );
+    assert_eq!(types.iter().filter(|t| **t == "message.updated").count(), 1);
+    let source = &h
+        .projection()
+        .messages
+        .last()
+        .unwrap()
+        .notification
+        .as_ref()
+        .unwrap()
+        .source;
+    // Comments stay news after a push, so that stamp names no head.
+    assert_eq!(source["pullRequest"]["headSha"], Value::Null);
+    assert_eq!(source["pullRequest"]["section"]["text"], "Seven");
+    assert_eq!(source["otherPullRequests"][0]["number"], 8);
+    assert_eq!(source["otherPullRequests"][0]["headSha"], "cccccccccc");
+    assert_eq!(
+        source["otherPullRequests"][0]["section"]["summary"],
+        "#8: checks passed"
+    );
+
+    // One of them already merged: the whole wake is refused, so each is sent on its own.
+    h.dispatch(with_key(
+        "thread.pull-request-link.sync",
+        8,
+        json!({"snapshot": snapshot("merged", "feature", "main"), "stack": null}),
+    ))
+    .unwrap();
+    assert!(
+        h.dispatch(with_key(
+            "thread.pull-request-watch.sync",
+            7,
+            json!({"startedAt": seven, "watch": read_watch(&seven, "aaaaaaaaaa"),
+                "others": [{"host": "github.com", "repository": "acme/app", "number": 8,
+                    "startedAt": eight, "watch": read_watch(&eight, "cccccccccc")}],
+                "wake": wake("Both", "#7; #8")}),
+        ))
+        .is_err()
+    );
+}
+
+#[test]
+fn a_read_keeps_the_agents_until_and_a_checks_answer_a_push_cleared() {
+    let mut h = Harness::with_thread();
+    h.dispatch(with_key(
+        "thread.pull-request.watch",
+        7,
+        json!({"watching": true, "until": "merged", "link": {"url": URL, "source": "agent"}}),
+    ))
+    .unwrap();
+    let started = watch_of(&h, 7).unwrap()["startedAt"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // The watch had no checks answer (as after a push); the read started from one.
+    h.dispatch(with_key(
+        "thread.pull-request-watch.sync",
+        7,
+        json!({"startedAt": started, "watch": read_watch(&started, "aaaaaaaaaa"),
+            "checksPendingBefore": true}),
+    ))
+    .unwrap();
+    let watch = watch_of(&h, 7).unwrap();
+    assert_eq!(watch["until"], "merged");
+    assert!(watch.get("checksPending").is_none(), "{watch}");
+}
+
+#[test]
+fn a_start_that_looked_before_a_stop_does_not_undo_it() {
+    let mut h = Harness::with_thread();
+    let first = start_watch(&mut h, 7);
+    h.dispatch(with_key(
+        "thread.pull-request.watch",
+        7,
+        json!({"watching": false}),
+    ))
+    .unwrap();
+    // The start looked when the link had no ended watch; it has one now.
+    h.dispatch(with_key(
+        "thread.pull-request.watch",
+        7,
+        json!({"watching": true, "expectedEndedWatch": null}),
+    ))
+    .unwrap();
+    assert!(watch_of(&h, 7).is_none(), "the later stop stands");
+    // A start that saw that stop goes ahead.
+    h.tick(1_000);
+    h.dispatch(with_key(
+        "thread.pull-request.watch",
+        7,
+        json!({"watching": true, "expectedEndedWatch": first}),
+    ))
+    .unwrap();
+    assert!(watch_of(&h, 7).is_some());
+}
