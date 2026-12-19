@@ -1,6 +1,6 @@
 //! Chat attachments: uploads, signed asset URLs and the claim that moves an upload into a thread.
 //! The behaviour follows T3's `attachmentStore.ts`, `assets/AttachmentUpload.ts` and
-//! `orchestration-v2/AttachmentClaims.ts` (see `docs/reference/attachments.md`).
+//! `orchestration-v2/AttachmentClaims.ts` (see `fa800c2:docs/reference/attachments.md`).
 //!
 //! A client asks `attachments.createUploadUrl` for a slot (a `pending-…` id and a signed URL),
 //! POSTs the bytes there, then names the id in `message.dispatch`. Dispatch *claims* the pending

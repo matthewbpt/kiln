@@ -1,5 +1,5 @@
 //! Environment auth: scopes, token exchange, WS tickets, pairing (`packages/contracts/src/auth.ts`).
-//! See `docs/reference/protocol.md` §4.
+//! See `fa800c2:docs/reference/protocol.md` §4.
 
 use serde::{Deserialize, Serialize};
 

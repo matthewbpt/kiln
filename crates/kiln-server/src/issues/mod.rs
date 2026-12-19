@@ -1,5 +1,5 @@
 //! Issue tracking: reads and writes of a project's GitHub issues, and the `issues.*` RPCs and
-//! MCP tools over them. See `docs/reference/pull-requests.md` §9.
+//! MCP tools over them. See `fa800c2:docs/reference/pull-requests.md` §9.
 //!
 //! - [`IssueService`] answers through the [`crate::pull_requests::SourceControl`] seam (`gh` in
 //!   production, [`crate::pull_requests::FakeSourceControl`] in tests), keeps a read for 30 s

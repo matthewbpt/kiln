@@ -1,5 +1,5 @@
 //! Codex driver: one `codex app-server` per provider instance, serving many threads over
-//! newline-delimited JSON-RPC. See providers.md §3.
+//! newline-delimited JSON-RPC. See fa800c2:docs/reference/providers.md §3.
 
 mod elicitation;
 mod mcp_sign_in;

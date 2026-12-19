@@ -1,5 +1,5 @@
 //! Pairing: turn a pairing link (or host + code) into a stored bearer token
-//! (`docs/reference/protocol.md` §4.2–4.3).
+//! (`fa800c2:docs/reference/protocol.md` §4.2–4.3).
 
 use kiln_protocol::auth::{
     ACCESS_TOKEN_TYPE, AuthAccessTokenResult, AuthTokenExchangeRequest, BootstrapTokenType,

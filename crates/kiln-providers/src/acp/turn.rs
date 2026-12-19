@@ -1,5 +1,5 @@
 //! One active ACP turn: maps `session/update` notifications to provider events
-//! (providers.md §4.3) and holds the turn's pending approvals and questions.
+//! (fa800c2:docs/reference/providers.md §4.3) and holds the turn's pending approvals and questions.
 //! Pure: callers feed notifications and get events back.
 
 use std::collections::HashMap;

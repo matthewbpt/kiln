@@ -161,7 +161,7 @@ fn main() {
     kiln_server::login_shell::log_outcome(&shell_env);
 
     // GPUI's executors aren't tokio; backend I/O runs on this runtime and is
-    // bridged back through channels (see docs/reference/gpui-libghostty.md).
+    // bridged back through channels (see fa800c2:docs/reference/gpui-libghostty.md).
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()

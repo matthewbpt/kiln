@@ -1,5 +1,5 @@
 //! Importing Claude Code and Codex CLI sessions (ticket IMP2, spec:
-//! ticket IMP2 in docs/DONE.md).
+//! ticket IMP2 in fa800c2:docs/DONE.md).
 //!
 //! Two RPCs, scope `orchestration:operate`: `import.scanSessions` lists the sessions the enabled
 //! Claude and Codex instances left on this computer, and `import.readSession` turns one into a

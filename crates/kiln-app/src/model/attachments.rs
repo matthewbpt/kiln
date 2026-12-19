@@ -1,5 +1,5 @@
 //! Files and images a person adds to the message they are writing, and the ones a sent message
-//! carries (spec: `docs/reference/attachments.md`). Kept apart from the composer's text so the
+//! carries (spec: `fa800c2:docs/reference/attachments.md`). Kept apart from the composer's text so the
 //! other composer features (mentions, slash commands, the queue) can build beside it.
 //!
 //! The rules (what may be attached, the limits) are `kiln_client::attachments`'s; this module

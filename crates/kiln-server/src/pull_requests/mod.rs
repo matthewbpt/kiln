@@ -1,5 +1,5 @@
 //! Pull request tracking: what a thread's links say about their pull requests, kept fresh from
-//! the code host. See `docs/reference/pull-requests.md`.
+//! the code host. See `fa800c2:docs/reference/pull-requests.md`.
 //!
 //! - [`SourceControl`] is the seam to the host: [`GhCli`] in production, [`FakeSourceControl`]
 //!   in tests.

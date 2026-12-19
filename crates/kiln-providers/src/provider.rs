@@ -1,4 +1,4 @@
-//! The provider trait set (providers.md §7.2): driver → instance → adapter → session.
+//! The provider trait set (fa800c2:docs/reference/providers.md §7.2): driver → instance → adapter → session.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -168,7 +168,7 @@ pub struct OpenSessionInput {
     pub model_selection: ModelSelection,
     pub runtime_policy: RuntimePolicy,
     pub native_thread: NativeThread,
-    /// T3's own MCP server for this thread (providers.md §5).
+    /// T3's own MCP server for this thread (fa800c2:docs/reference/providers.md §5).
     pub mcp: Option<McpServerConfig>,
     /// Extra directories the agent may access besides `cwd`.
     pub additional_directories: Vec<PathBuf>,

@@ -1,5 +1,5 @@
 //! Turns a source thread's projection into one this server can hold (spec:
-//! `docs/reference/import.md` §4). Pure: no I/O but the `path_exists` probe it is handed.
+//! `fa800c2:docs/reference/import.md` §4). Pure: no I/O but the `path_exists` probe it is handed.
 //!
 //! What changes, and why:
 //! - the project id (the thread may be mapped to a project that already exists here);

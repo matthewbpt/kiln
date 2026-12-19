@@ -1,5 +1,5 @@
 //! Another environment as an import source: its shell snapshot for the catalog, then
-//! `orchestration.getThreadProjection` for each thread (spec: `docs/reference/import.md` §3).
+//! `orchestration.getThreadProjection` for each thread (spec: `fa800c2:docs/reference/import.md` §3).
 //!
 //! The projection a server sends leaves a tool's output out (`outputOmitted: true`); the full
 //! item comes from `orchestration.getTurnItem`, so it is fetched here.

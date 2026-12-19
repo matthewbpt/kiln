@@ -1,5 +1,5 @@
 //! Byte-exact response bodies. Every expected string below was captured from `t3 serve`
-//! 0.1.13's `/mcp` (see `docs/reference/mcp-and-peers.md` §1.1), except where a test says so.
+//! 0.1.13's `/mcp` (see `fa800c2:docs/reference/mcp-and-peers.md` §1.1), except where a test says so.
 //! The comparison is on raw text, so key order matters as it does on the wire.
 
 mod support;

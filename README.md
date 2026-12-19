@@ -170,7 +170,7 @@ A link is between the two servers, not this app, and each direction is its own l
 access. Linked environments (Settings → Labs) must be on at both ends. Rows come from the
 environments you added, the links either machine holds, and *Find machines* (Tailscale peers and
 `~/.ssh/config` / `known_hosts` hosts that answer as Kiln or T3 on port 3773 or 3774).
-`docs/reference/mcp-and-peers.md` §3.11 has the details and the threat model.
+`git show fa800c2:docs/reference/mcp-and-peers.md` §3.11 has the details and the threat model.
 
 - **Linking a machine you added, either way, in one click.** When this app holds sessions on both
   this computer and the other machine that may manage access (`access:write`), turning on either

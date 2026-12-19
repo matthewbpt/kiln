@@ -2,7 +2,7 @@
 //!
 //! A *link* is one-way. Environment A signs in to B's `/mcp` as an OAuth outside client with a
 //! pairing code B minted. A's agents then call B's T3 tools with A's link token, and B enforces
-//! both the link's access and the calling agent's modes. See `docs/reference/mcp-and-peers.md`.
+//! both the link's access and the calling agent's modes. See `fa800c2:docs/reference/mcp-and-peers.md`.
 //!
 //! - **Receiving** (others link to us): [`crate::oauth`] issues the sessions; the `/mcp` endpoint
 //!   accepts them through [`PeerSupport::attach`]; [`thread_routes`] serves our threads read-only.

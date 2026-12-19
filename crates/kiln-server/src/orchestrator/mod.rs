@@ -4,7 +4,7 @@
 //! pure `kiln_domain::decide`, commits events, projections, effects and receipt in one
 //! `Store::commit`, then publishes the stored events on one lane so subscribers see sequences in
 //! order. Provider reports ([`Orchestrator::ingest`]) take the same path without a receipt.
-//! See `docs/reference/orchestration.md` §0 and §2.6.
+//! See `fa800c2:docs/reference/orchestration.md` §0 and §2.6.
 
 mod ingest_map;
 mod launch;

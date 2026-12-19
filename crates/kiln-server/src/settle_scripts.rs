@@ -1,7 +1,7 @@
 //! Settle scripts: when a thread settles (by hand, by auto-settle or on merge, all
 //! `thread.settled`), its `stopOnSettle` terminals stop and the project's `runOnSettle` script runs
 //! in the thread's own worktree. T3's `ThreadSettlementService.cleanUpSettledThread` and
-//! `runSettleScript` (`docs/reference/orchestration.md` §5.2).
+//! `runSettleScript` (`fa800c2:docs/reference/orchestration.md` §5.2).
 //!
 //! The script runs as Kiln runs setup scripts ([`kiln_git::scripts::run_project_script`]), one
 //! at a time server-wide, at most once per settlement (keyed on `settledAt`). A script still

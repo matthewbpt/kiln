@@ -1,5 +1,5 @@
 //! The sidebar's local projection: projects and thread summaries kept current from
-//! `orchestration.subscribeShell` (`docs/reference/orchestration.md` §4).
+//! `orchestration.subscribeShell` (`fa800c2:docs/reference/orchestration.md` §4).
 
 use std::collections::BTreeMap;
 

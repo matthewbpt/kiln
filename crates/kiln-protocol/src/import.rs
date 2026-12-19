@@ -1,5 +1,5 @@
 //! Importing another T3 installation's projects, threads and settings (ticket IMP1, spec:
-//! `docs/reference/import.md`).
+//! `fa800c2:docs/reference/import.md`).
 //!
 //! These types are ours, not T3's: T3 has no import feature. The catalog types describe what a
 //! source (a local install's files, or a remote environment over its RPCs) offers; the `import.*`
@@ -215,7 +215,7 @@ impl SettingsReport {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Claude Code and Codex CLI sessions (IMP2, spec: ticket IMP2 in docs/DONE.md).
+// Claude Code and Codex CLI sessions (IMP2, spec: ticket IMP2 in fa800c2:docs/DONE.md).
 
 /// `import.scanSessions` (scope `orchestration:operate`): the CLI sessions on this computer.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

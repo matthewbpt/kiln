@@ -1,5 +1,5 @@
 //! HTTP bodies and constants shared by the environment routes (`packages/contracts/src/environmentHttp.ts`).
-//! See `docs/reference/protocol.md` §1.2.
+//! See `fa800c2:docs/reference/protocol.md` §1.2.
 
 use serde::{Deserialize, Serialize};
 

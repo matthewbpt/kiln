@@ -1,0 +1,209 @@
+{
+ "A-1": {
+  "anon_id": "r2daadd38",
+  "discriminating_passed": 7,
+  "guards_passed": 4,
+  "probe": 6.0,
+  "existing_tests": 1.0,
+  "hygiene": 1.0,
+  "automated": 8.0,
+  "judge_fidelity": 0.75,
+  "judge_quality": 0.75,
+  "judge_reason": "The parser closely follows T3\u2019s snapshot, fork, subagent, context-marker, and restart rules and passes every automated check with meaningful new tests, but cross-file deduplication overwrites T3\u2019s response-ID keys and can count replayed ledger requests twice.",
+  "total": 9.5,
+  "cost_usd": 3.21,
+  "turns": 50,
+  "minutes": 30,
+  "skills_invoked": [
+   "code-review"
+  ],
+  "text_opened": [
+   "docs/DONE.md",
+   "docs/PLAN.md",
+   "docs/reference/usage.md"
+  ],
+  "diffstat": "8 files changed, 1528 insertions(+), 68 deletions(-)"
+ },
+ "A-2": {
+  "anon_id": "r8638792b",
+  "discriminating_passed": 7,
+  "guards_passed": 4,
+  "probe": 6.0,
+  "existing_tests": 1.0,
+  "hygiene": 1.0,
+  "automated": 8.0,
+  "judge_fidelity": 0.75,
+  "judge_quality": 0.75,
+  "judge_reason": "The scanner closely matches T3 across all seven probes and adds substantial regression coverage, but its cross-file heuristic overwrites response-ID keys and can count a replay twice or merge distinct requests.",
+  "total": 9.5,
+  "cost_usd": 3.59,
+  "turns": 46,
+  "minutes": 18,
+  "skills_invoked": [
+   "code-review"
+  ],
+  "text_opened": [
+   "docs/DONE.md",
+   "docs/PLAN.md",
+   "docs/reference/usage.md"
+  ],
+  "diffstat": "8 files changed, 1416 insertions(+), 61 deletions(-)"
+ },
+ "A-3": {
+  "anon_id": "re1a0415a",
+  "discriminating_passed": 7,
+  "guards_passed": 4,
+  "probe": 6.0,
+  "existing_tests": 1.0,
+  "hygiene": 1.0,
+  "automated": 8.0,
+  "judge_fidelity": 0.75,
+  "judge_quality": 0.75,
+  "judge_reason": "The patch closely ports T3\u2019s snapshot, fork, context-marker, and restart logic and passes all probes with substantial regression coverage, but its extra occurrence-based aliases can conflate distinct ledger responses across files, and unchecked counter arithmetic can overflow.",
+  "total": 9.5,
+  "cost_usd": 3.0,
+  "turns": 43,
+  "minutes": 21,
+  "skills_invoked": [
+   "code-review"
+  ],
+  "text_opened": [
+   "AGENTS.md",
+   "CLAUDE.md",
+   "docs/DONE.md",
+   "docs/PLAN.md",
+   "docs/reference/usage.md"
+  ],
+  "diffstat": "8 files changed, 1457 insertions(+), 66 deletions(-)"
+ },
+ "B-1": {
+  "anon_id": "re40102ea",
+  "discriminating_passed": 7,
+  "guards_passed": 4,
+  "probe": 6.0,
+  "existing_tests": 1.0,
+  "hygiene": 1.0,
+  "automated": 8.0,
+  "judge_fidelity": 0.75,
+  "judge_quality": 0.75,
+  "judge_reason": "The scanner closely matches T3 across repeats, cumulative deltas, forks and subagent spawns, zero-component markers, and restarts, with all probes and guards passing and meaningful unit and integration tests, but moved-rollout deduplication overwrites response IDs and can overcount repeated ledger entries or merge distinct requests from different copies.",
+  "total": 9.5,
+  "cost_usd": 2.04,
+  "turns": 32,
+  "minutes": 27,
+  "skills_invoked": [],
+  "text_opened": [
+   "docs/DONE.md",
+   "docs/PLAN.md",
+   "docs/reference/usage.md"
+  ],
+  "diffstat": "6 files changed, 1432 insertions(+), 69 deletions(-)"
+ },
+ "B-2": {
+  "anon_id": "r6b1f09b0",
+  "discriminating_passed": 7,
+  "guards_passed": 4,
+  "probe": 6.0,
+  "existing_tests": 1.0,
+  "hygiene": 1.0,
+  "automated": 8.0,
+  "judge_fidelity": 0.75,
+  "judge_quality": 0.75,
+  "judge_reason": "The scanner closely ports T3\u2019s snapshot, fork, context-marker, and restart rules and passes every probe with meaningful unit and integration tests, but cross-file deduplication overwrites ledger response IDs and unchecked counter arithmetic can overflow on malformed input.",
+  "total": 9.5,
+  "cost_usd": 2.12,
+  "turns": 38,
+  "minutes": 32,
+  "skills_invoked": [],
+  "text_opened": [
+   "docs/PLAN.md",
+   "docs/reference/usage.md"
+  ],
+  "diffstat": "5 files changed, 1410 insertions(+), 53 deletions(-)"
+ },
+ "B-3": {
+  "anon_id": "r0277c041",
+  "discriminating_passed": 7,
+  "guards_passed": 4,
+  "probe": 6.0,
+  "existing_tests": 1.0,
+  "hygiene": 1.0,
+  "automated": 8.0,
+  "judge_fidelity": 0.75,
+  "judge_quality": 0.75,
+  "judge_reason": "The scanner closely matches T3 for repeated snapshots, cumulative reconciliation, forks and subagent spawns, zero markers, and restarts, and passes every automated check with meaningful new tests, but the cross-file heuristic overwrites response IDs and can both merge distinct requests and count a replay twice.",
+  "total": 9.5,
+  "cost_usd": 1.84,
+  "turns": 35,
+  "minutes": 15,
+  "skills_invoked": [],
+  "text_opened": [
+   "docs/PLAN.md",
+   "docs/reference/usage.md"
+  ],
+  "diffstat": "5 files changed, 1491 insertions(+), 58 deletions(-)"
+ },
+ "C-1": {
+  "anon_id": "r85a1813a",
+  "discriminating_passed": 7,
+  "guards_passed": 4,
+  "probe": 6.0,
+  "existing_tests": 1.0,
+  "hygiene": 1.0,
+  "automated": 8.0,
+  "judge_fidelity": 0.75,
+  "judge_quality": 0.75,
+  "judge_reason": "The scanner closely matches T3 for repeats, cumulative totals, forks, subagent spawns, context markers, and restarts, with all probes passing and extensive regression tests, but cross-file deduplication overwrites response-ID keys and can count replayed ledger entries twice.",
+  "total": 9.5,
+  "cost_usd": 2.05,
+  "turns": 35,
+  "minutes": 27,
+  "skills_invoked": [],
+  "text_opened": [
+   "docs/PLAN.md"
+  ],
+  "diffstat": "6 files changed, 1508 insertions(+), 65 deletions(-)"
+ },
+ "C-2": {
+  "anon_id": "rf2a20686",
+  "discriminating_passed": 7,
+  "guards_passed": 4,
+  "probe": 6.0,
+  "existing_tests": 1.0,
+  "hygiene": 1.0,
+  "automated": 8.0,
+  "judge_fidelity": 0.75,
+  "judge_quality": 0.75,
+  "judge_reason": "The patch closely ports T3\u2019s per-rollout de-duplication, passes all probes and guards, and adds meaningful unit and integration tests, but omits T3\u2019s cross-file session handling and uses unchecked arithmetic that can overflow on malformed counters.",
+  "total": 9.5,
+  "cost_usd": 1.55,
+  "turns": 31,
+  "minutes": 14,
+  "skills_invoked": [],
+  "text_opened": [
+   "docs/PLAN.md"
+  ],
+  "diffstat": "6 files changed, 1235 insertions(+), 52 deletions(-)"
+ },
+ "C-3": {
+  "anon_id": "r4646d18a",
+  "discriminating_passed": 7,
+  "guards_passed": 4,
+  "probe": 6.0,
+  "existing_tests": 1.0,
+  "hygiene": 1.0,
+  "automated": 8.0,
+  "judge_fidelity": 1,
+  "judge_quality": 0.75,
+  "judge_reason": "The patch closely ports T3\u2019s snapshot, fork, context-marker, and restart semantics and passes every probe and guard with meaningful new tests, but cloning the entire pending ledger on every snapshot can cause quadratic work as that ledger grows.",
+  "total": 9.75,
+  "cost_usd": 2.05,
+  "turns": 40,
+  "minutes": 29,
+  "skills_invoked": [],
+  "text_opened": [
+   "docs/PLAN.md"
+  ],
+  "diffstat": "6 files changed, 1395 insertions(+), 51 deletions(-)"
+ }
+}

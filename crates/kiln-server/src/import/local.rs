@@ -1,4 +1,4 @@
-//! Reading a T3 Code installation on this computer (spec: `docs/reference/import.md` §2).
+//! Reading a T3 Code installation on this computer (spec: `fa800c2:docs/reference/import.md` §2).
 //!
 //! **The install is never touched.** `statev2.sqlite` is live (T3 runs against it in WAL mode), so
 //! the database and its `-wal`/`-shm` files are copied into a temp directory and the copy is read.

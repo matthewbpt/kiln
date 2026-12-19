@@ -1,6 +1,6 @@
 //! Replays T3's recorded Claude transcripts (protocol `claude-agent-sdk.query`) against the
 //! raw CLI adapter. Those fixtures sit at the Agent SDK boundary, so SDK-layer entries are
-//! translated to the CLI frames the SDK would have exchanged (providers.md §7.3):
+//! translated to the CLI frames the SDK would have exchanged (fa800c2:docs/reference/providers.md §7.3):
 //!
 //! | fixture entry                      | raw CLI step                                              |
 //! |------------------------------------|-----------------------------------------------------------|
@@ -59,7 +59,7 @@ impl ClaudeReplay {
     }
 }
 
-/// The models a canned `initialize` reply reports (shape from `claude` 2.1.332, providers.md §2.4).
+/// The models a canned `initialize` reply reports (shape from `claude` 2.1.332, fa800c2:docs/reference/providers.md §2.4).
 pub fn canned_initialize_response() -> Value {
     json!({
         "commands": [],

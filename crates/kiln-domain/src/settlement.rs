@@ -11,7 +11,7 @@
 //! pull request closes, or merges with `sidebarAutoSettleOnMerge`, as long as that happened after
 //! the thread began or the user last wrote to it. One that is still open, or not read yet, holds
 //! the thread (only inactivity can settle it then), and `sidebarAutoSettleKeepPullRequests` keeps
-//! any thread with a pull request off the inactivity rule. See `docs/reference/pull-requests.md`.
+//! any thread with a pull request off the inactivity rule. See `fa800c2:docs/reference/pull-requests.md`.
 
 use chrono::{DateTime, Duration, Utc};
 use kiln_protocol::orchestration::{

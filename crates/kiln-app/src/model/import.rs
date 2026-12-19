@@ -1,4 +1,4 @@
-//! The import wizard (ticket IMP1, spec: `docs/reference/import.md` §7): bring another T3
+//! The import wizard (ticket IMP1, spec: `fa800c2:docs/reference/import.md` §7): bring another T3
 //! installation's projects, threads and settings into this app's own server.
 //!
 //! Pure state: the steps, what is picked, the dry-run summary and the client-settings mapping.

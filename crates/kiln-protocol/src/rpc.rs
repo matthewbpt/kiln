@@ -1,7 +1,7 @@
 //! Effect RPC over WebSocket with JSON serialization (`effect@4.1.6 src/rpc/RpcMessage.ts`).
 //!
 //! One text message is one JSON value: a message object, or an array of them (a batch). See
-//! `docs/reference/protocol.md` §2.
+//! `fa800c2:docs/reference/protocol.md` §2.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

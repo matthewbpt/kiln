@@ -1,4 +1,4 @@
-//! Where a session's folder belongs here (spec: ticket IMP2 in docs/DONE.md,
+//! Where a session's folder belongs here (spec: ticket IMP2 in fa800c2:docs/DONE.md,
 //! "Projects" and "Never listed").
 //!
 //! In order: the deepest existing project that contains the folder; else the main checkout of the

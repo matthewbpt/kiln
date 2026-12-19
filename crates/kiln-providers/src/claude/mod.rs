@@ -1,5 +1,5 @@
 //! Claude Code driver: spawns the `claude` CLI in stream-json mode, one process per thread,
-//! and speaks its control protocol directly (no Agent SDK). See providers.md §2.
+//! and speaks its control protocol directly (no Agent SDK). See fa800c2:docs/reference/providers.md §2.
 
 pub mod args;
 mod auth;

@@ -1,5 +1,5 @@
 //! `claude` CLI argv construction, matching what the Agent SDK's `ProcessTransport` builds from
-//! T3's `makeClaudeQueryOptions` (providers.md §2.1–2.2). Flag order follows the SDK.
+//! T3's `makeClaudeQueryOptions` (fa800c2:docs/reference/providers.md §2.1–2.2). Flag order follows the SDK.
 
 use std::path::Path;
 

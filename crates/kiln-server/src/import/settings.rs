@@ -1,4 +1,4 @@
-//! T3's `settings.json` (server settings) onto this server's (spec: `docs/reference/import.md` §6).
+//! T3's `settings.json` (server settings) onto this server's (spec: `fa800c2:docs/reference/import.md` §6).
 //!
 //! Only keys this server reads are carried over; everything else is listed as skipped so the
 //! wizard can say so. Secrets are never copied, whatever their key.

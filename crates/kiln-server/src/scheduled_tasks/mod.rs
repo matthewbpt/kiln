@@ -1,5 +1,5 @@
 //! Scheduled tasks: prompts that run on a schedule, and the `scheduledTasks.*` RPCs over them.
-//! See `docs/reference/scheduled-tasks.md`.
+//! See `fa800c2:docs/reference/scheduled-tasks.md`.
 
 mod rpc;
 mod service;

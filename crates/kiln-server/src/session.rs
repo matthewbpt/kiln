@@ -1,5 +1,5 @@
 //! One RPC connection with per-stream ack credit and interrupts. WebSocket connections also handle
-//! Effect RPC framing, ping/pong, the heartbeat and `frameParts` splitting. See `docs/reference/protocol.md` §2.
+//! Effect RPC framing, ping/pong, the heartbeat and `frameParts` splitting. See `fa800c2:docs/reference/protocol.md` §2.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};

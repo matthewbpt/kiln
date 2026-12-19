@@ -1,6 +1,6 @@
 //! `assets.createUrl` for `workspace-file` resources and the signed `GET /api/assets/…` that
 //! serves them, checked against frames captured from a real T3 server
-//! (`tests/workspace_assets_oracle.rs`; see `docs/reference/attachments.md` §5).
+//! (`tests/workspace_assets_oracle.rs`; see `fa800c2:docs/reference/attachments.md` §5).
 
 mod support;
 

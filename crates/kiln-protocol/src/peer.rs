@@ -1,5 +1,5 @@
 //! MCP client access levels, OAuth sign-in for outside MCP clients, and peer links
-//! (`packages/contracts/src/{auth,peerLink}.ts`). See `docs/reference/mcp-and-peers.md` §1–§3.
+//! (`packages/contracts/src/{auth,peerLink}.ts`). See `fa800c2:docs/reference/mcp-and-peers.md` §1–§3.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

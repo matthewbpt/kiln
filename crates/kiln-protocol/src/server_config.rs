@@ -1,6 +1,6 @@
 //! Environment identity, the server config stream and the lifecycle stream
 //! (`packages/contracts/src/environment.ts`, `packages/contracts/src/server.ts`).
-//! See `docs/reference/protocol.md` §3.3, §5, §6.
+//! See `fa800c2:docs/reference/protocol.md` §3.3, §5, §6.
 
 use std::collections::BTreeMap;
 

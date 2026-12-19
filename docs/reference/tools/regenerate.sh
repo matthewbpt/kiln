@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Regenerates ../schemas/*, ../rpc-catalogue.md and ../fixtures/* from a T3 Code checkout:
+# Regenerates ../schemas/* and ../fixtures/* from a T3 Code checkout:
 #
 #   docs/reference/tools/regenerate.sh /path/to/t3code      # the checkout is only read
 #
@@ -8,7 +8,6 @@
 #   mobile-reachability.py      the RPC methods reachable from apps/mobile (file-level, over-approximates)
 #   generate-protocol-schemas   JSON Schema (wire form) for every RPC and HTTP endpoint, plus indexes
 #   postprocess-schema.py       inline subtrees equal to one named contracts type become $refs
-#   render-catalogue.py         rpc-catalogue.md from the index and the schema
 #   build-protocol-fixtures     HTTP and WS fixtures, each encoded and decoded back with the real
 #                               schema, so a fixture that drifts from the contracts fails here
 set -euo pipefail
@@ -36,5 +35,4 @@ node generate-protocol-schemas.mjs "$T3" "$REF/schemas/mobile-reachable-methods.
 for f in ws-rpc http-api; do
   python3 -I "$TOOLS/postprocess-schema.py" "$REF/schemas/$f.schema.json" "$REF/schemas/$f.schema.json"
 done
-python3 -I "$TOOLS/render-catalogue.py" "$REF"
 node build-protocol-fixtures.mjs "$REF/fixtures"

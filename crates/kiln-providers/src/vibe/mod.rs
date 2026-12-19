@@ -1,6 +1,6 @@
 //! Mistral Vibe (vibe-acp) as an ACP flavour: how to launch its Agent Client Protocol
 //! server, how runtime modes map onto Vibe's approval policies, and how models are chosen.
-//! Checked against a live vibe-acp 3.2.3; docs/reference/providers.md §4b has the detail.
+//! Checked against a live vibe-acp 3.2.3; fa800c2:docs/reference/providers.md §4b has the detail.
 //!
 //! # Invocation
 //!

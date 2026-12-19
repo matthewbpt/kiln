@@ -1,5 +1,5 @@
 //! Attachment uploads and asset URLs, checked against frames captured from a real T3 server
-//! (`tests/attachments_oracle.rs`; see `docs/reference/attachments.md`).
+//! (`tests/attachments_oracle.rs`; see `fa800c2:docs/reference/attachments.md`).
 
 mod support;
 

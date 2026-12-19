@@ -1,5 +1,5 @@
 //! The orchestration RPC methods: commands, launches, the shell and thread streams, projections,
-//! diffs and project mutations. See `docs/reference/rpc-catalogue.md`.
+//! diffs and project mutations. See `fa800c2:docs/reference/rpc-catalogue.md`.
 
 use kiln_protocol::auth::AuthScope;
 use kiln_protocol::ids::ThreadId;

@@ -4,7 +4,7 @@
 //! each thread the commit touched (one small set of indexed queries per touched thread), so
 //! listing the sidebar is a plain scan of `shell_json`.
 //!
-//! Derivation rules follow `docs/reference/orchestration.md` §1.11: `status` is the latest run's
+//! Derivation rules follow `fa800c2:docs/reference/orchestration.md` §1.11: `status` is the latest run's
 //! stored status (`idle` with no run); the active run is the newest one still preparing, starting,
 //! running or waiting. Where upstream's SQL does something subtler (blocking-run selection,
 //! secret/link request cards, fork-visible item counts) we use the plain reading and say so.

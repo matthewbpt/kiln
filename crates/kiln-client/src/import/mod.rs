@@ -1,5 +1,5 @@
 //! Importing another T3 installation's projects, threads and settings into one of our
-//! environments (ticket IMP1, spec: `docs/reference/import.md`). UI-agnostic.
+//! environments (ticket IMP1, spec: `fa800c2:docs/reference/import.md`). UI-agnostic.
 //!
 //! - [`ImportSource`]: what a source offers. [`remote::RemoteSource`] reads another environment
 //!   over its RPCs; a local install's files are read by `kiln_server::import::local`, which the

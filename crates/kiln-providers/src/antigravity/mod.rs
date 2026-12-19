@@ -1,5 +1,5 @@
 //! Antigravity (`agy`) as an ACP flavour: how to launch `agy acp`, which session mode and
-//! permission answers T3 uses, and how models are chosen. See providers.md §4 and
+//! permission answers T3 uses, and how models are chosen. See fa800c2:docs/reference/providers.md §4 and
 //! `AntigravityAdapterV2.ts` / `AntigravityAcpSupport.ts`.
 //!
 //! # Invocation

@@ -2,7 +2,7 @@
 //! `initialize` → `session/new` handshake and drives `session/prompt` turns, mapping
 //! `session/update` notifications and `session/request_permission` requests onto provider
 //! events. Antigravity (`crate::antigravity`) is one *flavour* of it, set by [`AcpFlavor`].
-//! See providers.md §4.
+//! See fa800c2:docs/reference/providers.md §4.
 
 mod elicitation;
 mod files;

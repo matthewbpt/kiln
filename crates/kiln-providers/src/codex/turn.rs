@@ -1,5 +1,5 @@
 //! One active Codex turn: maps app-server notifications and server requests to provider
-//! events (providers.md §3.3) and holds the turn's pending approvals and questions. Pure:
+//! events (fa800c2:docs/reference/providers.md §3.3) and holds the turn's pending approvals and questions. Pure:
 //! callers feed frames and get events back, like `claude::turn`.
 
 use std::collections::HashMap;

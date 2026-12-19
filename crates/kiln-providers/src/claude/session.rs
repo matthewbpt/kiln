@@ -1,5 +1,5 @@
 //! The per-thread Claude session: one CLI process, driven by an actor task that owns the
-//! transport, the control protocol (providers.md §2.3) and the active turn.
+//! transport, the control protocol (fa800c2:docs/reference/providers.md §2.3) and the active turn.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -153,7 +153,7 @@ fn sign_in_error(error: ProviderError, detail: impl FnOnce() -> String) -> Provi
 }
 
 /// `initialize` carries what the SDK sends there rather than in argv: the system prompt
-/// append, title and prompt-suggestion opt-out (providers.md §2.2).
+/// append, title and prompt-suggestion opt-out (fa800c2:docs/reference/providers.md §2.2).
 fn initialize_request(input: &OpenSessionInput) -> Value {
     let mut request = json!({"subtype": "initialize"});
     if let Some(append) = &input.append_system_prompt {

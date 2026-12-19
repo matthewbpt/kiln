@@ -1,5 +1,5 @@
 //! Attachments a person adds to a message: what they are, whether the server takes them, and
-//! the upload and fetch calls (spec: `docs/reference/attachments.md`).
+//! the upload and fetch calls (spec: `fa800c2:docs/reference/attachments.md`).
 //!
 //! Sending is two steps, as in T3: [`EnvironmentClient::upload_attachment`] puts the bytes on
 //! the server (`attachments.createUploadUrl`, then `POST` to the signed URL) and returns the

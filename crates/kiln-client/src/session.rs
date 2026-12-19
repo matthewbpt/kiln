@@ -1,5 +1,5 @@
 //! One RPC session over WebSocket or in-process channels: request ids, unary calls, streams with `Ack` per
-//! consumed chunk, interrupts, keepalive and frame-part reassembly (`docs/reference/protocol.md`
+//! consumed chunk, interrupts, keepalive and frame-part reassembly (`fa800c2:docs/reference/protocol.md`
 //! §2). Knows nothing about HTTP, auth or what the methods mean.
 //!
 //! The socket is abstracted as a pair of channels of text frames ([`SocketIo`]) so the session is

@@ -1,4 +1,4 @@
-//! Environment identity (`docs/reference/protocol.md` §6.1) and the descriptors built from it.
+//! Environment identity (`fa800c2:docs/reference/protocol.md` §6.1) and the descriptors built from it.
 
 use std::path::Path;
 
@@ -74,7 +74,7 @@ pub fn descriptor(
             connection_probe: Some(true),
             // No DPoP yet, so no `accessTokenRenewal`: mobile pairs with bearer tokens.
             access_token_renewal: None,
-            // Peer links (docs/reference/mcp-and-peers.md §3): another environment links to this
+            // Peer links (fa800c2:docs/reference/mcp-and-peers.md §3): another environment links to this
             // one only when it enforces a linked agent's limits and keeps its work within the link.
             other: [
                 "peerLinks",

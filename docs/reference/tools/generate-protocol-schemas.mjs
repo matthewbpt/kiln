@@ -1,4 +1,4 @@
-// Regenerates docs/reference/schemas/* and docs/reference/rpc-catalogue.md from a T3 Code checkout.
+// Regenerates docs/reference/schemas/* from a T3 Code checkout.
 //
 // Setup (never inside the T3 Code checkout itself):
 //   mkdir work && cd work && echo '{"type":"module","private":true}' > package.json
@@ -6,7 +6,7 @@
 //   mkdir packages && cp -R <t3code>/packages/contracts packages/
 //   cp <this file> . && node generate-protocol-schemas.mjs <t3code> <mobile-methods.json> <docs/reference>
 // mobile-methods.json comes from mobile-reachability.py. Then run postprocess-schema.py on both
-// schema files and render-catalogue.py (see docs/reference/tools/regenerate.sh).
+// schema files (see docs/reference/tools/regenerate.sh).
 import * as Schema from "effect/Schema";
 import * as RpcSchema from "effect/rpc/RpcSchema";
 import fs from "node:fs";
@@ -114,5 +114,4 @@ fs.writeFileSync(path.join(outDir, "schemas", "http-api.schema.json"), JSON.stri
 fs.writeFileSync(path.join(outDir, "schemas", "ws-rpc-index.json"), JSON.stringify(rows, null, 1) + "\n");
 fs.writeFileSync(path.join(outDir, "schemas", "http-api-index.json"), JSON.stringify(httpRows, null, 1) + "\n");
 
-// 4. The Markdown catalogue is rendered by render-catalogue.py after postprocess-schema.py.
 console.log(`${rows.length} RPCs, ${httpRows.length} HTTP endpoints, ${Object.keys(rpcDoc.definitions).length} rpc defs`);

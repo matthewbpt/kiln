@@ -1,4 +1,4 @@
-//! Finding the CLI sessions on this computer (spec: ticket IMP2 in docs/DONE.md,
+//! Finding the CLI sessions on this computer (spec: ticket IMP2 in fa800c2:docs/DONE.md,
 //! "What is listed").
 //!
 //! Reads run on a blocking thread. A file is parsed once and kept until its size or time changes,

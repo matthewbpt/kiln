@@ -1,5 +1,5 @@
 //! Importing another T3 installation's threads and settings (ticket IMP1, spec:
-//! `docs/reference/import.md`).
+//! `fa800c2:docs/reference/import.md`).
 //!
 //! The wizard (in the app) reads a source (a local install's files, or a remote environment's
 //! RPCs) and writes into this server through the `import.*` RPCs registered here.

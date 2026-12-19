@@ -1,4 +1,4 @@
-//! One active Claude turn: maps CLI frames to provider events (providers.md §2.6) and holds
+//! One active Claude turn: maps CLI frames to provider events (fa800c2:docs/reference/providers.md §2.6) and holds
 //! the turn's pending approvals/questions. Pure: callers feed frames and get events back.
 
 use std::collections::{BTreeMap, HashMap};

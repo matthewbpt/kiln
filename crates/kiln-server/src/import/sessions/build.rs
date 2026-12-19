@@ -1,4 +1,4 @@
-//! A parsed session as a settled thread (ticket IMP2 in docs/DONE.md; its spec's "The
+//! A parsed session as a settled thread (ticket IMP2 in fa800c2:docs/DONE.md; its spec's "The
 //! thread"). Follows T3's `AgentSessionImporter.ts` and `orchestration-v2/importedHistory.ts`:
 //! run-less messages and turn items, one idle provider thread holding the session's native id,
 //! the thread set active and settled at the last activity.

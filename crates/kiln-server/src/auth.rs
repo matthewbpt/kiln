@@ -1,5 +1,5 @@
 //! Environment auth: pairing codes, bearer sessions and WS tickets, persisted in
-//! `<home>/auth.sqlite`. See `docs/reference/protocol.md` §4.
+//! `<home>/auth.sqlite`. See `fa800c2:docs/reference/protocol.md` §4.
 //!
 //! Tokens follow the TS format (`apps/server/src/auth/SessionStore.ts`):
 //! `base64url(JSON claims).base64url(HMAC-SHA256)` with a 32-byte secret kept in the database.

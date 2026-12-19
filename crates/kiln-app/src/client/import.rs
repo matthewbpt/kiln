@@ -1,4 +1,4 @@
-//! The import wizard's backend work (IMP1, spec: `docs/reference/import.md`): open a source,
+//! The import wizard's backend work (IMP1, spec: `fa800c2:docs/reference/import.md`): open a source,
 //! read its catalog, and run the chosen plan against this app's own server.
 //!
 //! A local install is read with `kiln_server::import::local` (a copy of its database; the install

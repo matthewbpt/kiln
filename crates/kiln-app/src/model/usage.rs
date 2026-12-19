@@ -1,6 +1,6 @@
 //! Usage and limits, as T3 shows them: a provider's allowance windows (`ServerProviderUsageLimits`,
 //! read from the server config), and how full a thread's context window is
-//! (`deriveLatestContextWindowSnapshot`). See `docs/reference/usage.md`.
+//! (`deriveLatestContextWindowSnapshot`). See `fa800c2:docs/reference/usage.md`.
 
 use chrono::{DateTime, Datelike, Utc};
 use serde_json::Value;

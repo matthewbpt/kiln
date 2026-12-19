@@ -1,5 +1,5 @@
 //! Establishing one authenticated RPC connection: descriptor check → WS ticket → `/ws` upgrade →
-//! first `subscribeServerConfig` snapshot (`docs/reference/protocol.md` §2.9, §4.4).
+//! first `subscribeServerConfig` snapshot (`fa800c2:docs/reference/protocol.md` §2.9, §4.4).
 
 use std::time::Duration;
 

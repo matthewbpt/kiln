@@ -1,4 +1,4 @@
-//! The terminal RPC methods (`docs/reference/rpc-catalogue.md`, "terminal").
+//! The terminal RPC methods (`fa800c2:docs/reference/rpc-catalogue.md`, "terminal").
 
 use futures::{StreamExt, stream};
 use kiln_protocol::auth::AuthScope;

@@ -1,4 +1,4 @@
-//! `import.applyThread`: one source thread, written as events (spec: `docs/reference/import.md` §4).
+//! `import.applyThread`: one source thread, written as events (spec: `fa800c2:docs/reference/import.md` §4).
 //!
 //! Every event carries the whole entity it changes and the reducer upserts by id, so a thread is
 //! imported by emitting one event per entity of its projection, as T3's own v1 importer does

@@ -1,6 +1,6 @@
 //! Pending runtime requests (approvals and questions) awaiting the user's answer.
 //!
-//! Every adapter follows the same shape (providers.md §1.6): a native callback arrives, the
+//! Every adapter follows the same shape (fa800c2:docs/reference/providers.md §1.6): a native callback arrives, the
 //! adapter records it here under its runtime request id and emits the request; the user's
 //! response takes it back out and the adapter answers the native side. A native withdrawal or
 //! the end of the turn removes the entry and the adapter reports it cancelled.

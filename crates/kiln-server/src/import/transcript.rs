@@ -1,5 +1,5 @@
 //! The earlier conversation, as context for a provider session that has none of it (spec:
-//! `docs/reference/import.md` §5).
+//! `fa800c2:docs/reference/import.md` §5).
 //!
 //! T3 does this with a *context handoff* (`full_thread_summary`) whenever the thread's provider
 //! thread has no native session ref. Handoffs are not built here, so a fresh session opened for a

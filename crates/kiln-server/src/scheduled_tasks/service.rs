@@ -16,7 +16,7 @@
 //! - deleting a task's thread deletes the task.
 //!
 //! Webhook tasks are stored, listed and have a token to rotate, but nothing receives their
-//! requests yet (see `docs/reference/scheduled-tasks.md`).
+//! requests yet (see `fa800c2:docs/reference/scheduled-tasks.md`).
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};

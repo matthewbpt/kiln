@@ -1,6 +1,6 @@
 //! `orchestration.subscribeShell` and `orchestration.subscribeThread`: a snapshot (or a replay
 //! from the client's cursor), an optional `synchronized` marker, then live updates.
-//! See `docs/reference/orchestration.md` §4.
+//! See `fa800c2:docs/reference/orchestration.md` §4.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;

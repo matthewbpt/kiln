@@ -1,6 +1,6 @@
 //! Schema and migrations.
 //!
-//! Our own file, modelled on upstream's `statev2.sqlite` (`docs/reference/orchestration.md` §3)
+//! Our own file, modelled on upstream's `statev2.sqlite` (`fa800c2:docs/reference/orchestration.md` §3)
 //! but not byte-compatible. Migrations are an append-only list; `PRAGMA user_version` is the
 //! number applied, so opening is idempotent and a database from a newer build is refused.
 //!

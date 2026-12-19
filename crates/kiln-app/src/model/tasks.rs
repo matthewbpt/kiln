@@ -4,7 +4,7 @@
 //! spawned itself) has `lineage.relationshipToParent == "subagent"`; side chats and workflow
 //! steps are marked in the same `lineage`; a task a linked environment delegated here carries
 //! `delegatedFrom`. All of them show inside their parent's view instead (`isListedThreadLineage`,
-//! `isShownUnderParent`; see `docs/reference/orchestration.md` §1.4a).
+//! `isShownUnderParent`; see `fa800c2:docs/reference/orchestration.md` §1.4a).
 //!
 //! The parent's own projection lists them as `subagents` rows: one per delegated task or native
 //! subagent, with its status, model and (for most) the child thread. Children the projection has

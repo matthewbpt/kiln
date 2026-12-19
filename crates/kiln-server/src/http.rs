@@ -1,5 +1,5 @@
 //! HTTP routes: discovery, auth (token exchange, tickets, pairing) and the `/ws` upgrade.
-//! See `docs/reference/protocol.md` §1.2, §1.3, §4, §7.
+//! See `fa800c2:docs/reference/protocol.md` §1.2, §1.3, §4, §7.
 
 use std::collections::HashMap;
 use std::sync::Arc;

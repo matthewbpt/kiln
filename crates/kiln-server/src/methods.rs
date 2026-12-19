@@ -1,4 +1,4 @@
-//! Built-in RPC methods: what a client needs to reach "ready" (`docs/reference/protocol.md` §2.9,
+//! Built-in RPC methods: what a client needs to reach "ready" (`fa800c2:docs/reference/protocol.md` §2.9,
 //! §3.2), with honest, minimal content.
 
 use std::sync::Arc;
