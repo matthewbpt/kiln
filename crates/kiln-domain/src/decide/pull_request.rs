@@ -303,6 +303,9 @@ pub(super) fn watch(ctx: &mut Ctx, command: &Command) -> Result<(), Rejection> {
     let thread = &ctx.projection.thread;
     let id = thread.id.clone();
     if *watching {
+        if crate::is_provider_native_subagent_thread(thread) {
+            return Err(Rejection::SubagentReadOnly(id));
+        }
         if thread.lineage.relationship_to_parent == Some(ThreadRelationship::Subagent) {
             return Err(Rejection::Invalid(format!(
                 "Thread {id} is a subagent; its parent thread watches pull requests."

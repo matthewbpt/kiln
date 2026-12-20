@@ -322,7 +322,7 @@ fn child_thread(
 }
 
 /// `subagentThreadTitle`: the given title or the prompt, at most 72 characters.
-pub(super) fn thread_title(
+pub(crate) fn thread_title(
     parent_title: &str,
     title: Option<&str>,
     prompt: &str,

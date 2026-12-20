@@ -29,7 +29,7 @@ pub use follow_up::{follow_up_owner_run, subagent_follow_up};
 pub use notice::completion_notification;
 pub use progress::{TaskSnapshot, TaskStatus, WorkState, task_snapshot, work_state};
 pub use remote::{RemoteTaskChild, RemoteTaskRequest, remote_complete, remote_request};
-pub(crate) use request::request;
+pub(crate) use request::{request, thread_title};
 pub use wake::wake_settled;
 
 use kiln_protocol::ids::NodeId;

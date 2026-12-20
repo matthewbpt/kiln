@@ -17,6 +17,7 @@ mod effect;
 mod ids;
 mod ingest;
 mod limit_recovery;
+mod native_subagent;
 mod projection;
 pub mod pull_request_watch;
 mod query;
@@ -38,6 +39,10 @@ pub use ingest::{ProviderInput, RollbackApplied, TurnOutcome, TurnStarted, inges
 pub use limit_recovery::{
     LIMIT_RESUME_TEXT, LimitRecoveryPrefs, MAX_OVERDUE_ARM, limit_recovery_command,
     limit_recovery_wake_at,
+};
+pub use native_subagent::{
+    SubagentInput, SubagentReport, ingest_subagent, is_provider_native_subagent_thread,
+    native_subagent_node, orphaned_subagents, subagent_child_thread,
 };
 pub use projection::{apply, empty_projection, refresh_visible_turn_items};
 pub use rejection::Rejection;

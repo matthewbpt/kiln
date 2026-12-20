@@ -62,6 +62,41 @@ pub enum ProviderEvent {
     BackgroundTasksUpdated {
         tasks: Vec<crate::background::BackgroundTask>,
     },
+    /// `subagent.updated`: a subagent the provider started on its own (Claude's `Agent` tool)
+    /// changed. A full snapshot; the orchestrator derives the row, its nodes and its child thread.
+    #[serde(rename = "subagent.updated")]
+    SubagentUpdated { subagent: NativeSubagent },
+    /// An item of a native subagent's own conversation. It belongs to the subagent's child
+    /// thread, which has no run; `turn_item.provider_turn_id` is the turn that launched it.
+    #[serde(rename = "subagent_item.updated", rename_all = "camelCase")]
+    SubagentItemUpdated {
+        task_id: String,
+        turn_item: TurnItem,
+    },
+}
+
+/// A provider-native subagent as the adapter last saw it (`OrchestrationV2Subagent` without the
+/// orchestrator's ids).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeSubagent {
+    /// The provider's task id (Claude's `task_id`).
+    pub task_id: String,
+    /// The orchestrator's turn that launched it (for a nested one, its owner's).
+    pub provider_turn_id: String,
+    /// The subagent that launched this one, by task id.
+    pub owner_task_id: Option<String>,
+    /// The provider's description of the task.
+    pub title: Option<String>,
+    pub prompt: String,
+    pub model: Option<String>,
+    /// `running`, then `completed`, `failed`, `cancelled` or `interrupted`.
+    pub status: ItemStatus,
+    pub progress: Option<String>,
+    pub result: Option<String>,
+    /// How many subagents the session had seen when this one started (1 for the first): names
+    /// an untitled one.
+    pub ordinal: usize,
 }
 
 /// `ServerProviderUsageWindow` (`providerUsageLimits.ts`), with the reset as epoch seconds.
