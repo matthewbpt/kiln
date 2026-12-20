@@ -245,7 +245,7 @@ pub(super) fn emit_delivery(ctx: &mut Ctx, plan: DeliveryPlan) -> Result<(), Rej
     Ok(())
 }
 
-pub(super) fn node_status(status: ItemStatus) -> NodeStatus {
+pub(crate) fn node_status(status: ItemStatus) -> NodeStatus {
     match status {
         ItemStatus::Completed => NodeStatus::Completed,
         ItemStatus::Failed => NodeStatus::Failed,

@@ -334,8 +334,7 @@ impl Workspace {
                     let subagent_live = this
                         .state
                         .selected()
-                        .and_then(|id| this.state.subagent_bar(id))
-                        .is_some_and(|bar| bar.is_live());
+                        .is_some_and(|id| this.state.subagent_is_live(id));
                     if this.state.background_tick(Utc::now()).is_some() || subagent_live {
                         cx.notify();
                     }

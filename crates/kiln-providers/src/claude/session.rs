@@ -749,9 +749,9 @@ impl Actor {
 
     /// Shows a frame to the subagents; whether the conversation itself still sees it.
     fn feed_subagents(&mut self, frame: &Value, out: &mut Events) -> Route {
-        let turn = self.turn.as_ref().map(|t| t.turn_id.clone());
+        let turn = self.turn.as_ref().map(|t| t.turn_id.as_str());
         self.subagents
-            .on_frame(frame, turn.as_deref(), self.model.as_deref(), out)
+            .on_frame(frame, turn, self.model.as_deref(), out)
     }
 
     /// Feeds a frame to the running turn, ending it on its terminal.

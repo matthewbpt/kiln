@@ -271,7 +271,7 @@ fn delegated_message(
 
 /// The child thread inherits the parent's settings and starts life as a fresh subagent
 /// (`makeSubagentChildThread`).
-fn child_thread(
+pub(crate) fn child_thread(
     parent: &AppThread,
     id: &kiln_protocol::ids::ThreadId,
     task_node_id: &NodeId,

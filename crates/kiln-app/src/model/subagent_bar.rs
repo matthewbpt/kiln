@@ -60,11 +60,6 @@ pub struct SubagentBar {
 }
 
 impl SubagentBar {
-    /// Whether the status counts up (the bar redraws each second while it does).
-    pub fn is_live(&self) -> bool {
-        self.run.as_ref().is_some_and(|run| run.state.is_live())
-    }
-
     /// The visible status (`formatProviderSubagentStatus`): "Working 12s", "Completed in 1m 04s".
     pub fn status(&self, now: DateTime<Utc>) -> String {
         let Some(run) = &self.run else {
@@ -131,6 +126,13 @@ impl AppState {
             Some(run) => self.subagent_runs.insert(thread, run),
             None => self.subagent_runs.remove(&thread),
         };
+    }
+
+    /// Whether a subagent thread's status counts up (the bar redraws each second while it does).
+    pub fn subagent_is_live(&self, id: &ThreadId) -> bool {
+        self.subagent_runs
+            .get(id)
+            .is_some_and(|run| run.state.is_live())
     }
 
     /// The bar for a thread its provider runs as a subagent (`isProviderNativeSubagentThread`);

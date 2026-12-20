@@ -9,11 +9,14 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
-use super::turn::{Events, tool_item_kind, tool_result_text};
+use super::turn::{
+    BlockKind, Events, apply_tool_result, block_item_id, block_kind, tool_item_kind,
+    tool_result_text,
+};
 use crate::events::{ItemStatus, NativeSubagent, ProviderEvent, TurnItem, TurnItemKind};
 
 /// The tool Claude launches a subagent with. T3 never matches `Task`.
-const AGENT_TOOL: &str = "Agent";
+pub(super) const AGENT_TOOL: &str = "Agent";
 /// Launches and owners whose frames are held until their `task_started` (`CA:5877-5878`).
 const PENDING_CAP: usize = 64;
 const PENDING_FRAME_CAP: usize = 256;
@@ -96,26 +99,22 @@ impl Subagents {
 
     /// Ends the subagents a turn launched that are still running: the turn was stopped.
     pub fn end_turn(&mut self, turn_id: &str, status: ItemStatus, out: &mut Events) {
-        let mut open: Vec<String> = self
-            .by_task
-            .values()
-            .filter(|s| s.snapshot.status == ItemStatus::Running)
-            .filter(|s| s.snapshot.provider_turn_id == turn_id)
-            .map(|s| s.snapshot.task_id.clone())
-            .collect();
-        open.sort();
-        for task_id in open {
-            self.settle(&task_id, status, None, out);
-        }
+        self.end(Some(turn_id), status, out);
     }
 
     /// Ends every subagent still running: Claude exited. A stopped turn's subagents end
     /// cancelled, the rest failed (`CA:10703-10743`).
     pub fn end_all(&mut self, status: ItemStatus, out: &mut Events) {
+        self.end(None, status, out);
+    }
+
+    /// Settles the running subagents (of `turn`, if given), in task id order.
+    fn end(&mut self, turn: Option<&str>, status: ItemStatus, out: &mut Events) {
         let mut open: Vec<String> = self
             .by_task
             .values()
             .filter(|s| s.snapshot.status == ItemStatus::Running)
+            .filter(|s| turn.is_none_or(|turn| s.snapshot.provider_turn_id == turn))
             .map(|s| s.snapshot.task_id.clone())
             .collect();
         open.sort();
@@ -372,15 +371,16 @@ impl Subagents {
         };
         let uuid = frame["uuid"].as_str().unwrap_or_default();
         let turn_id = subagent.snapshot.provider_turn_id.clone();
-        let content = message["content"].as_array().cloned().unwrap_or_default();
+        let content: &[Value] = message["content"].as_array().map_or(&[], Vec::as_slice);
         let thinking = content
             .iter()
             .filter(|b| b["type"] == "thinking")
             .filter_map(|b| b["thinking"].as_str())
             .filter(|t| !t.trim().is_empty());
         for (index, text) in thinking.enumerate() {
-            let id = format!("{uuid}:thinking:{index}");
-            let mut item = child_item(&id, &turn_id, ItemStatus::Completed, reasoning(text));
+            let id = block_item_id(uuid, BlockKind::Thinking, index);
+            let kind = block_kind(BlockKind::Thinking, text.to_owned(), false);
+            let mut item = child_item(&id, &turn_id, ItemStatus::Completed, kind);
             item.title = Some("Thinking".into());
             emit_item(task_id, item, out);
         }
@@ -397,10 +397,7 @@ impl Subagents {
                 }
                 _ => (message_id, text.clone()),
             });
-            let kind = TurnItemKind::AssistantMessage {
-                text,
-                streaming: false,
-            };
+            let kind = block_kind(BlockKind::Text, text, false);
             emit_item(
                 task_id,
                 child_item(uuid, &turn_id, ItemStatus::Completed, kind),
@@ -440,17 +437,7 @@ impl Subagents {
             else {
                 continue;
             };
-            let output = tool_result_text(&block["content"]);
-            item.status = if block["is_error"] == true {
-                ItemStatus::Failed
-            } else {
-                ItemStatus::Completed
-            };
-            match &mut item.kind {
-                TurnItemKind::CommandExecution { output: o, .. } => *o = Some(output),
-                TurnItemKind::DynamicTool { output: o, .. } => *o = Some(Value::String(output)),
-                _ => {}
-            }
+            apply_tool_result(&mut item, block);
             emit_item(task_id, item, out);
         }
     }
@@ -534,13 +521,6 @@ fn child_item(id: &str, turn_id: &str, status: ItemStatus, kind: TurnItemKind) -
         status,
         title: None,
         kind,
-    }
-}
-
-fn reasoning(text: &str) -> TurnItemKind {
-    TurnItemKind::Reasoning {
-        text: text.to_owned(),
-        streaming: false,
     }
 }
 

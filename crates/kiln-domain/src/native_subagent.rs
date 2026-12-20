@@ -8,16 +8,16 @@
 
 use kiln_protocol::ids::{self, NodeId, ProviderTurnId, RunId, ThreadId};
 use kiln_protocol::orchestration::{
-    Actor, AppThread, ConversationMessage, CreationSource, EventBody, ExecutionNode, ItemStatus,
-    KnownTurnItem, MessageRole, ModelSelection, NativeRefStrength, NodeKind, NodeStatus,
-    ProviderRef, Subagent, SubagentItem, SubagentOrigin, ThreadChange, ThreadForkedFrom,
-    ThreadLineage, ThreadProjection, ThreadRelationship, TurnItem, TurnItemBody,
+    Actor, AppThread, ConversationMessage, CreationSource, EventBody, ExecutionNode, InputIntent,
+    ItemStatus, KnownTurnItem, MessageRole, ModelSelection, NativeRefStrength, NodeKind,
+    ProviderRef, Run, Subagent, SubagentItem, SubagentOrigin, ThreadChange, ThreadProjection,
+    ThreadRelationship, TurnItem, TurnItemBody, UserMessageItem,
 };
 use kiln_protocol::time::Timestamp;
 
 use crate::build::run_item;
 use crate::ctx::{Ctx, Meta, Origin};
-use crate::delegation::thread_title;
+use crate::delegation::{child_thread, is_terminal, node_status, thread_title};
 use crate::projection::empty_projection;
 use crate::query::next_turn_item_ordinal;
 use crate::{Caps, IdSource, Plan, Rejection};
@@ -72,19 +72,32 @@ pub fn subagent_child_thread(
     parent: &ThreadProjection,
     caps: &Caps,
 ) -> Option<ThreadId> {
-    let task_id = match input {
-        SubagentInput::Updated(report) => &report.task_id,
-        SubagentInput::Item { task_id, .. } => task_id,
-    };
-    let node = native_subagent_node(caps, task_id);
-    if let Some(known) = parent.subagents.iter().find(|s| s.id == node) {
+    match input {
+        SubagentInput::Updated(report) => {
+            let node = native_subagent_node(caps, &report.task_id);
+            let known = parent.subagents.iter().find(|s| s.id == node);
+            let run = parent.runs.iter().find(|run| run.id == report.run_id);
+            child_thread_id(caps, &report.task_id, known, run)
+        }
+        SubagentInput::Item { task_id, .. } => {
+            let node = native_subagent_node(caps, task_id);
+            let known = parent.subagents.iter().find(|s| s.id == node)?;
+            known.child_thread_id.clone()
+        }
+    }
+}
+
+/// The known row's child thread, else one derived from the launching run's provider thread.
+fn child_thread_id(
+    caps: &Caps,
+    task_id: &str,
+    known: Option<&Subagent>,
+    run: Option<&Run>,
+) -> Option<ThreadId> {
+    if let Some(known) = known {
         return known.child_thread_id.clone();
     }
-    let SubagentInput::Updated(report) = input else {
-        return None;
-    };
-    let run = parent.runs.iter().find(|run| run.id == report.run_id)?;
-    let provider_thread = run.provider_thread_id.as_ref()?;
+    let provider_thread = run?.provider_thread_id.as_ref()?;
     Some(ids::subagent_thread(
         &caps.driver,
         &format!("{provider_thread}:{task_id}"),
@@ -128,30 +141,11 @@ pub fn ingest_subagent(
     }
 }
 
-fn is_open(status: ItemStatus) -> bool {
-    matches!(
-        status,
-        ItemStatus::Idle | ItemStatus::Pending | ItemStatus::Running | ItemStatus::Waiting
-    )
-}
-
-fn node_status(status: ItemStatus) -> NodeStatus {
-    match status {
-        ItemStatus::Idle => NodeStatus::Idle,
-        ItemStatus::Pending => NodeStatus::Pending,
-        ItemStatus::Running => NodeStatus::Running,
-        ItemStatus::Waiting => NodeStatus::Waiting,
-        ItemStatus::Completed => NodeStatus::Completed,
-        ItemStatus::Failed => NodeStatus::Failed,
-        ItemStatus::Cancelled => NodeStatus::Cancelled,
-        ItemStatus::Interrupted => NodeStatus::Interrupted,
-    }
-}
-
-fn task_ref(caps: &Caps, task_id: &str) -> ProviderRef {
+/// A strong reference to the provider's native id.
+fn native_ref(caps: &Caps, native_id: impl Into<String>) -> ProviderRef {
     ProviderRef {
         driver: caps.driver.clone(),
-        native_id: Some(task_id.to_owned()),
+        native_id: Some(native_id.into()),
         strength: NativeRefStrength::Strong,
         fingerprint: None,
         ordinal: None,
@@ -182,9 +176,8 @@ fn updated(
         .root_node_id
         .clone()
         .ok_or_else(|| Rejection::Invalid(format!("Run {} has no root node.", run.id)))?;
-    let child_thread_id =
-        subagent_child_thread(&SubagentInput::Updated(report.clone()), parent, caps)
-            .ok_or_else(|| Rejection::Invalid(format!("Run {} has no provider thread.", run.id)))?;
+    let child_thread_id = child_thread_id(caps, &report.task_id, known.as_ref(), Some(&run))
+        .ok_or_else(|| Rejection::Invalid(format!("Run {} has no provider thread.", run.id)))?;
     let child_root = child_root_node(caps, &report.task_id);
     let model_selection = ModelSelection {
         instance_id: parent.thread.provider_instance_id.clone(),
@@ -218,7 +211,7 @@ fn updated(
         provider_thread_id: None,
         child_thread_id: Some(child_thread_id.clone()),
         remote_child: None,
-        native_task_ref: Some(task_ref(caps, &report.task_id)),
+        native_task_ref: Some(native_ref(caps, report.task_id.as_str())),
         prompt: report.prompt.clone(),
         title: report.title.clone(),
         model: report.model.clone(),
@@ -238,11 +231,14 @@ fn updated(
         result_omitted: None,
     };
     let lifecycle_changed = known.as_ref().is_none_or(|k| k.status != report.status);
-    let provider_turn_id = parent
+    let item_id = subagent_turn_item(caps, &report.task_id);
+    let existing_item = parent
         .turn_items
         .iter()
         .filter_map(TurnItem::known)
-        .find(|item| item.id == subagent_turn_item(caps, &report.task_id))
+        .find(|item| item.id == item_id);
+    let existing_ordinal = existing_item.map(|item| item.ordinal);
+    let provider_turn_id = existing_item
         .and_then(|item| item.provider_turn_id.clone())
         .or_else(|| report.provider_turn_id.clone());
     let mut events = Vec::new();
@@ -273,17 +269,17 @@ fn updated(
                 });
             }
             events.extend(ctx.take_events());
-            ctx.projection.clone()
+            ctx.projection
         }
         None => {
-            let thread = child_thread(
-                &parent.thread,
-                &child_thread_id,
-                &node_id,
-                title,
-                model_selection.clone(),
-                now,
-            );
+            let thread = AppThread {
+                title_renamed: Some(false),
+                created_by: Actor::Agent,
+                creation_source: CreationSource::Provider,
+                provider_instance_id: model_selection.instance_id.clone(),
+                model_selection: model_selection.clone(),
+                ..child_thread(&parent.thread, &child_thread_id, &node_id, title, now)
+            };
             let mut ctx = Ctx::new(
                 empty_projection(thread.clone(), now),
                 caps,
@@ -296,7 +292,7 @@ fn updated(
                 EventBody::ThreadCreated(Box::new(thread)),
             );
             events.extend(ctx.take_events());
-            ctx.projection.clone()
+            ctx.projection
         }
     };
 
@@ -319,7 +315,7 @@ fn updated(
                 counts_for_run: false,
                 provider_thread_id: run.provider_thread_id.clone(),
                 provider_turn_id: provider_turn_id.clone(),
-                native_item_ref: Some(task_ref(caps, &report.task_id)),
+                native_item_ref: Some(native_ref(caps, report.task_id.as_str())),
                 runtime_request_id: None,
                 checkpoint_scope_id: None,
                 started_at: Some(started_at),
@@ -332,14 +328,13 @@ fn updated(
         EventBody::SubagentUpdated(Box::new(row.clone())),
     );
     let parent_events = parent_ctx.take_events();
-    let parent_projection = parent_ctx.projection.clone();
-    drop(parent_ctx);
+    let parent_projection = parent_ctx.projection;
 
     // 3-4. The child's root node, the open work a finished subagent leaves, and its prompt.
-    let mut child_ctx = Ctx::new(child_projection.clone(), caps, now, Origin::Provider, ids);
     let child_meta = Meta::thread(&child_projection.thread)
         .node(child_root.clone())
         .driver(caps.driver.clone());
+    let mut child_ctx = Ctx::new(child_projection, caps, now, Origin::Provider, ids);
     if lifecycle_changed {
         child_ctx.emit(
             child_meta.clone(),
@@ -354,7 +349,7 @@ fn updated(
                 counts_for_run: false,
                 provider_thread_id: None,
                 provider_turn_id: None,
-                native_item_ref: Some(task_ref(caps, &report.task_id)),
+                native_item_ref: Some(native_ref(caps, report.task_id.as_str())),
                 runtime_request_id: None,
                 checkpoint_scope_id: None,
                 started_at: Some(started_at),
@@ -369,22 +364,11 @@ fn updated(
         prompt(&mut child_ctx, caps, report, &parent.thread.id, &child_root);
     }
     let child_events = child_ctx.take_events();
-    drop(child_ctx);
 
     // 5. The parent's transcript card.
     let mut parent_ctx = Ctx::new(parent_projection, caps, now, Origin::Provider, ids);
-    let item_id = subagent_turn_item(caps, &report.task_id);
-    let existing = parent_ctx
-        .projection
-        .turn_items
-        .iter()
-        .filter_map(TurnItem::known)
-        .find(|item| item.id == item_id)
-        .cloned();
-    let ordinal = existing.as_ref().map_or_else(
-        || next_turn_item_ordinal(&parent_ctx.projection, &run),
-        |i| i.ordinal,
-    );
+    let ordinal =
+        existing_ordinal.unwrap_or_else(|| next_turn_item_ordinal(&parent_ctx.projection, &run));
     let mut item = run_item(
         &run,
         item_id,
@@ -407,7 +391,7 @@ fn updated(
     );
     item.node_id = Some(node_id);
     item.provider_turn_id = provider_turn_id;
-    item.native_item_ref = Some(task_ref(caps, &report.task_id));
+    item.native_item_ref = Some(native_ref(caps, report.task_id.as_str()));
     item.title = report.title.clone();
     item.started_at = Some(started_at);
     item.completed_at = completed_at;
@@ -462,18 +446,23 @@ fn prompt(
         updated_at: now,
         delegated_completion: None,
     };
-    let body: TurnItemBody = serde_json::from_value(serde_json::json!({
-        "type": "user_message",
-        "createdBy": "agent",
-        "creationSource": "provider",
-        "messageId": message_id,
-        "senderThreadId": parent_id,
-        "workflowScript": false,
-        "inputIntent": "turn_start",
-        "text": report.prompt,
-        "attachments": [],
-    }))
-    .expect("a user message body");
+    let body = TurnItemBody::UserMessage(UserMessageItem {
+        created_by: Actor::Agent,
+        creation_source: CreationSource::Provider,
+        message_id: message_id.clone(),
+        scheduled_task_id: None,
+        sender_thread_id: Some(parent_id.clone()),
+        linked_sender: None,
+        idle_compaction: None,
+        workflow_script: Some(false),
+        fresh_context: None,
+        input_intent: InputIntent::TurnStart,
+        text: report.prompt.clone(),
+        text_omitted: None,
+        context: None,
+        attachments: vec![],
+        model_switch: None,
+    });
     let item = KnownTurnItem {
         deferred_work: None,
         tool_non_execution_kind: None,
@@ -486,13 +475,7 @@ fn prompt(
         node_id: Some(root.clone()),
         provider_thread_id: None,
         provider_turn_id: None,
-        native_item_ref: Some(ProviderRef {
-            driver: caps.driver.clone(),
-            native_id: Some(native),
-            strength: NativeRefStrength::Strong,
-            fingerprint: None,
-            ordinal: None,
-        }),
+        native_item_ref: Some(native_ref(caps, native)),
         parent_item_id: None,
         ordinal: next_child_ordinal(&ctx.projection),
         status: ItemStatus::Completed,
@@ -628,7 +611,7 @@ fn settle_open_work(ctx: &mut Ctx, status: ItemStatus) {
         .turn_items
         .iter()
         .filter_map(TurnItem::known)
-        .filter(|item| is_open(item.status))
+        .filter(|item| !is_terminal(item.status))
         .cloned()
         .collect();
     for mut item in open {
@@ -652,67 +635,11 @@ fn settle_open_work(ctx: &mut Ctx, status: ItemStatus) {
                 }),
             );
         }
-        let meta = Meta::thread(&ctx.projection.thread);
-        let meta = match &item.node_id {
-            Some(node) => meta.node(node.clone()),
-            None => meta,
+        let meta = Meta {
+            node_id: item.node_id.clone(),
+            ..Meta::thread(&ctx.projection.thread)
         };
         ctx.emit(meta, EventBody::TurnItemUpdated(item.into()));
-    }
-}
-
-/// `makeSubagentChildThread`: a copy of the parent that starts life as a provider's subagent.
-fn child_thread(
-    parent: &AppThread,
-    id: &ThreadId,
-    node_id: &NodeId,
-    title: String,
-    model_selection: ModelSelection,
-    now: Timestamp,
-) -> AppThread {
-    AppThread {
-        id: id.clone(),
-        title,
-        title_regeneration: Some(None),
-        title_renamed: Some(false),
-        created_by: Actor::Agent,
-        creation_source: CreationSource::Provider,
-        provider_instance_id: model_selection.instance_id.clone(),
-        model_selection,
-        linked_pull_request: Some(None),
-        pull_requests: Some(vec![]),
-        branch_pull_request: None,
-        history_origin: None,
-        active_provider_thread_id: None,
-        delegated_from: None,
-        lineage: ThreadLineage {
-            parent_thread_id: Some(parent.id.clone()),
-            relationship_to_parent: Some(ThreadRelationship::Subagent),
-            root_thread_id: parent.lineage.root_thread_id.clone(),
-            side_chat: None,
-            workflow_step: None,
-        },
-        forked_from: Some(ThreadForkedFrom::Node {
-            node_id: node_id.clone(),
-        }),
-        created_at: now,
-        updated_at: now,
-        archived_at: None,
-        settled_override: Some(None),
-        settled_at: Some(None),
-        unsettled_at: None,
-        snoozed_until: Some(None),
-        snoozed_at: Some(None),
-        last_snooze_wake_at: None,
-        pinned_at: None,
-        pin_order_key: None,
-        active_order_key: None,
-        auto_settle_disabled_at: None,
-        guest_share: None,
-        last_visited_at: Some(None),
-        opens: None,
-        deleted_at: None,
-        ..parent.clone()
     }
 }
 
@@ -721,7 +648,7 @@ pub fn orphaned_subagents(parent: &ThreadProjection) -> Vec<SubagentReport> {
     parent
         .subagents
         .iter()
-        .filter(|row| row.origin == SubagentOrigin::ProviderNative && is_open(row.status))
+        .filter(|row| row.origin == SubagentOrigin::ProviderNative && !is_terminal(row.status))
         .filter_map(|row| {
             Some(SubagentReport {
                 run_id: row.run_id.clone()?,

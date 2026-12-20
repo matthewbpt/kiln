@@ -6,10 +6,10 @@
 //! (so a poll never counts as activity).
 
 use kiln_protocol::orchestration::{
-    Command, CreationSource, EventBody, LinkSource, LinkedPullRequest, MessageDispatch,
-    PullRequestKey, PullRequestLink, PullRequestSnapshot, PullRequestState,
-    PullRequestSyncExpected, PullRequestWatch, PullRequestWatchSyncEntry, SettledOverride,
-    ThreadChange, ThreadRelationship, WatchLinkRequest, WatchUntil, legacy_key, visible_links,
+    Command, EventBody, LinkSource, LinkedPullRequest, MessageDispatch, PullRequestKey,
+    PullRequestLink, PullRequestSnapshot, PullRequestState, PullRequestSyncExpected,
+    PullRequestWatch, PullRequestWatchSyncEntry, SettledOverride, ThreadChange, ThreadRelationship,
+    WatchLinkRequest, WatchUntil, legacy_key, visible_links,
 };
 use serde_json::{Value, json};
 
@@ -524,8 +524,7 @@ pub(super) fn watch_sync(ctx: &mut Ctx, command: &Command) -> Result<(), Rejecti
     let inactive = thread.archived_at.is_some()
         || thread.settled_override == Some(Some(SettledOverride::Settled))
         || thread.settled_at.flatten().is_some()
-        || (thread.lineage.relationship_to_parent == Some(ThreadRelationship::Subagent)
-            && thread.creation_source == CreationSource::Provider);
+        || crate::is_provider_native_subagent_thread(thread);
     let monitor_wake = wake
         .as_ref()
         .is_some_and(|w| w.notification.source.get("kind") == Some(&json!("monitor")));
