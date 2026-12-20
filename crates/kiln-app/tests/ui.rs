@@ -8386,3 +8386,247 @@ fn the_mcp_sign_in_card_opens_a_dialog_that_takes_the_address_and_settles(cx: &m
         assert!(window.try_find("mcp-sign-in-notice-1").is_some());
     });
 }
+
+// ---- image viewer (IMG1) ----------------------------------------------------------------
+
+/// A thread showing one message with three images (ids `<thread>-1…3`), their bytes pushed.
+/// A complete 1×1 PNG: the viewer reads the size from the bytes.
+const FULL_PNG: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+    0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0,
+    0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99, 0x3d, 0x1d, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+    0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+];
+
+fn open_with_three_images(cx: &mut TestAppContext) -> Hooked {
+    use kiln_app::model::{AttachmentKind, ItemId, ItemKind, MessageAttachment, TranscriptItem};
+    let hooked = open_with_hooks(cx);
+    let tx = hooked.4.borrow().clone().unwrap();
+    let image = |n: u32, name: &str| MessageAttachment {
+        id: format!("t-sidebar-{n}"),
+        name: name.into(),
+        mime_type: "image/png".into(),
+        size_bytes: PNG.len() as u64,
+        kind: AttachmentKind::Image,
+        local: None,
+    };
+    tx.try_send(Update::TranscriptLoaded {
+        thread_id: ThreadId::new("t-sidebar"),
+        items: vec![Arc::new(TranscriptItem {
+            turn: Default::default(),
+            id: ItemId::new("m1"),
+            created_at: Utc::now(),
+            kind: ItemKind::UserMessage {
+                text: "see".into(),
+                attachments: vec![
+                    image(1, "one.png"),
+                    image(2, "two.png"),
+                    image(3, "three.png"),
+                ],
+            },
+        })],
+    })
+    .unwrap();
+    cx.run_until_parked();
+    hooked
+}
+
+#[gpui_kit::test]
+fn clicking_an_image_opens_it_in_a_viewer_that_steps_wraps_and_closes(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestQueryExt as _;
+    let (window, workspace, _, _, pushed) = open_with_three_images(cx);
+    let tx = pushed.borrow().clone().unwrap();
+    for n in 1..=3 {
+        tx.try_send(Update::AttachmentLoaded {
+            attachment_id: format!("t-sidebar-{n}"),
+            result: Ok(std::sync::Arc::from(FULL_PNG)),
+        })
+        .unwrap();
+    }
+    cx.run_until_parked();
+    let step = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+        cx.update_window(window.into(), |_, window, cx| f(window, cx))
+            .unwrap();
+    };
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find_by_label("Expanded image preview").is_none());
+        let thumbnail = window.find_by_label("Preview two.png");
+        assert_eq!(thumbnail.role(), Some(gpui::Role::Button));
+        window.click("message-image-m1-1", cx);
+        window.render_frame(cx);
+        let dialog = window.find_by_label("Expanded image preview");
+        assert_eq!(dialog.role(), Some(gpui::Role::Dialog));
+        assert!(window.try_find_by_label("two.png (2/3)").is_some());
+        assert_eq!(
+            window.find_by_label("Close image preview").role(),
+            Some(gpui::Role::Button)
+        );
+        window.click("image-viewer-next", cx);
+        window.render_frame(cx);
+        assert!(window.try_find_by_label("three.png (3/3)").is_some());
+        window.click("image-viewer-next", cx);
+        window.render_frame(cx);
+        assert!(window.try_find_by_label("one.png (1/3)").is_some(), "wraps");
+        window.press("left", cx);
+        assert!(window.try_find_by_label("three.png (3/3)").is_some());
+        window.press("right", cx);
+        assert!(window.try_find_by_label("one.png (1/3)").is_some());
+        // Up and down do not change the thread behind.
+        window.press("down", cx);
+        assert_eq!(
+            workspace.read(cx).state().selected(),
+            Some(&ThreadId::new("t-sidebar"))
+        );
+        window.press("escape", cx);
+        assert!(window.try_find_by_label("Expanded image preview").is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn the_viewer_waits_for_a_loading_image_retries_a_failed_one_and_closes_every_way(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::test::TestQueryExt as _;
+    let (window, workspace, commands, _, pushed) = open_with_three_images(cx);
+    let tx = pushed.borrow().clone().unwrap();
+    let step = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+        cx.update_window(window.into(), |_, window, cx| f(window, cx))
+            .unwrap();
+    };
+    let loads = || {
+        commands
+            .borrow()
+            .iter()
+            .filter(|c| matches!(c, Command::LoadAttachment { .. }))
+            .count()
+    };
+    assert_eq!(loads(), 3, "each thumbnail is asked for once");
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        // The composer has focus, and a draft: both survive the viewer.
+        workspace
+            .read(cx)
+            .composer_focus_handle(cx)
+            .focus(window, cx);
+        window.click("message-image-m1-0", cx);
+        window.render_frame(cx);
+        assert!(window.try_find_by_label("one.png (1/3)").is_some());
+        assert!(window.try_find("image-viewer-image").is_none(), "loading");
+    });
+    tx.try_send(Update::AttachmentLoaded {
+        attachment_id: "t-sidebar-1".into(),
+        result: Err("Attachment was not found.".into()),
+    })
+    .unwrap();
+    cx.run_until_parked();
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find_by_label("Retry loading image").role(),
+            Some(gpui::Role::Button)
+        );
+        // Stepping past a failed image works.
+        window.click("image-viewer-next", cx);
+        window.render_frame(cx);
+        assert!(window.try_find_by_label("two.png (2/3)").is_some());
+        window.click("image-viewer-previous", cx);
+        window.render_frame(cx);
+        window.click("image-viewer-retry", cx);
+    });
+    assert_eq!(loads(), 4, "one new load");
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find_by_label("Retry loading image").is_none());
+    });
+    tx.try_send(Update::AttachmentLoaded {
+        attachment_id: "t-sidebar-1".into(),
+        result: Ok(std::sync::Arc::from(FULL_PNG)),
+    })
+    .unwrap();
+    cx.run_until_parked();
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+        assert!(window.try_find_by_label("Expanded image preview").is_some());
+        let view = workspace.read(cx).state().image_view();
+        assert!(
+            matches!(
+                view.as_ref().map(|v| &v.state),
+                Some(kiln_app::model::ImageState::Ready { .. })
+            ),
+            "{view:?}"
+        );
+        window.find("image-viewer-image");
+        // A click on the image keeps the viewer open; on the dark area it closes it.
+        window.click("image-viewer-image", cx);
+        window.render_frame(cx);
+        assert!(window.try_find_by_label("Expanded image preview").is_some());
+        window.click_at("image-viewer", gpui_kit::point(px(4.), px(400.)), cx);
+        window.render_frame(cx);
+        assert!(window.try_find_by_label("Expanded image preview").is_none());
+        assert!(
+            workspace
+                .read(cx)
+                .composer_focus_handle(cx)
+                .is_focused(window),
+            "focus returns to where it was"
+        );
+        // The close button closes too, and so does Enter on a focused thumbnail open it.
+        window.click("message-image-m1-0", cx);
+        window.render_frame(cx);
+        window.click("image-viewer-close", cx);
+        window.render_frame(cx);
+        assert!(window.try_find_by_label("Expanded image preview").is_none());
+        // Shift-Tab back to the thumbnail and press Enter.
+        workspace
+            .read(cx)
+            .composer_focus_handle(cx)
+            .focus(window, cx);
+        for _ in 0..60 {
+            if window.find("message-image-m1-0").focused() == Some(true) {
+                break;
+            }
+            window.focus_prev(cx);
+            window.render_frame(cx);
+        }
+        assert_eq!(window.find("message-image-m1-0").focused(), Some(true));
+        window.press("enter", cx);
+        assert!(window.try_find_by_label("Expanded image preview").is_some());
+        window.press("escape", cx);
+        assert_eq!(
+            window.find("message-image-m1-0").focused(),
+            Some(true),
+            "a keyboard open returns to the thumbnail"
+        );
+        window.press("enter", cx);
+        // Another thread closes it.
+        window.click("thread-t-relay", cx);
+        window.render_frame(cx);
+        assert!(window.try_find_by_label("Expanded image preview").is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn an_image_that_cannot_be_decoded_says_so_instead_of_showing_a_blank_screen(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::test::TestQueryExt as _;
+    let (window, _workspace, _, _, pushed) = open_with_three_images(cx);
+    let tx = pushed.borrow().clone().unwrap();
+    tx.try_send(Update::AttachmentLoaded {
+        attachment_id: "t-sidebar-1".into(),
+        result: Ok(std::sync::Arc::from(&b"not an image"[..])),
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("message-image-m1-0", cx);
+        window.render_frame(cx);
+        window.find_by_label("This image can't be displayed: one.png");
+        assert!(window.try_find_by_label("Retry loading image").is_none());
+    })
+    .unwrap();
+}

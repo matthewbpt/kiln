@@ -962,7 +962,8 @@ impl Workspace {
             .map(|target| target.query.clone());
         match &item.kind {
             ItemKind::UserMessage { text, attachments } => {
-                let attachments = self.render_message_attachments(attachments, tokens);
+                let attachments =
+                    self.render_message_attachments(&item.id, attachments, tokens, cx);
                 // "Edit from here": back to before this message (T3's pencil on a user message).
                 let can_edit = self
                     .list_thread
