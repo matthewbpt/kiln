@@ -224,10 +224,15 @@ and is named by its own id (`task-<node id>`), while the first keeps `task-<chil
   `linkedThreadFailure` text when the read fails (only `unreachable` is asked again by itself, after
   15 s; "Try again" for it and for an untyped failure) and keeps what was read through a failure.
   "Connect to interact" pairs this client with the machine over a full-access link (`peerLinks.pairClient`).
-- A native subagent with neither (Claude's Task tool: `exposesSubagentThreadIds: false`) is **not
-  clickable in T3**: its transcript card shows title, status, elapsed and a detail line, and a hover
-  card shows model, status, elapsed, workspace and `subagentDetailPreview` (280 characters of the
-  progress while going, of the result when finished). It has no transcript of its own.
+- Claude's own subagents (its `Agent` tool) **do** have a `childThreadId` in T3's orchestrator v2
+  (since 2026-10-02): `system/task_started` creates a hidden, read-only child thread with no runs
+  that mirrors the subagent's prompt, tool calls and replies, and the card opens it (corrected
+  2026-12-20; earlier versions of this note said otherwise; `exposesSubagentThreadIds: false` is read
+  by nothing). Kiln's server does not do this yet: SUB1, `docs/specs/SUB1-claude-native-subagent-threads.md`.
+- A subagent row with neither (from older servers or other providers) is not clickable in T3: its
+  transcript card shows title, status, elapsed and a detail line, and a hover card shows model,
+  status, elapsed, workspace and `subagentDetailPreview` (280 characters of the progress while
+  going, of the result when finished).
 
 Ours: Tasks view rows open the child thread, a *read* of the remote thread (`model/linked.rs`: a
 hidden stand-in thread, `linked:<via>:<env>:<thread>`, a child of the delegating thread, drawn by the
