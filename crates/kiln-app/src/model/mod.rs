@@ -46,6 +46,7 @@ pub mod search;
 pub mod settings_nav;
 pub mod sidebar;
 pub mod snooze;
+pub mod subagent_bar;
 mod tasks;
 pub mod timeline;
 mod transcript;
@@ -165,6 +166,12 @@ pub enum Update {
     TasksLoaded {
         thread_id: ThreadId,
         tasks: Vec<Task>,
+    },
+    /// Where a provider-native subagent thread's work stands, from its projection (`None`: not
+    /// started yet).
+    SubagentRunLoaded {
+        thread_id: ThreadId,
+        run: Option<subagent_bar::SubagentRun>,
     },
     /// How full a thread's context window is, from its projection (`None`: not measured).
     ContextLoaded {
@@ -1034,6 +1041,8 @@ pub struct AppState {
     linked: linked::LinkedThreads,
     /// The task each thread's Tasks view has open in its detail pane.
     task_details: HashMap<ThreadId, String>,
+    /// Where each provider-native subagent thread's work stands (see [`subagent_bar`]).
+    subagent_runs: HashMap<ThreadId, subagent_bar::SubagentRun>,
     /// Each thread's context-window fill, from its projection (see [`usage`]).
     contexts: HashMap<ThreadId, usage::ContextWindow>,
     /// The background work each thread's agent left running (see [`background`]).
@@ -1426,6 +1435,7 @@ impl AppState {
                 out.transcript_changes.push((thread_id, change));
             }
             Update::TasksLoaded { thread_id, tasks } => self.set_tasks(thread_id, tasks),
+            Update::SubagentRunLoaded { thread_id, run } => self.set_subagent_run(thread_id, run),
             Update::ContextLoaded { thread_id, context } => self.set_context(thread_id, context),
             Update::BackgroundWorkLoaded { thread_id, tasks } => {
                 self.set_background_work(thread_id, tasks)
@@ -1615,6 +1625,7 @@ impl AppState {
         self.files.forget_thread(id);
         self.transcripts.remove(id);
         self.tasks.remove(id);
+        self.subagent_runs.remove(id);
         self.background.remove(id);
         if self.background_details.as_ref() == Some(id) {
             self.background_details = None;

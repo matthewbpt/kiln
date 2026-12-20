@@ -429,6 +429,8 @@ pub struct Lineage {
     pub subagent: bool,
     pub side_chat: bool,
     pub workflow_step: bool,
+    /// `creationSource == "provider"`: the provider made the thread itself.
+    pub provider_created: bool,
     /// Set when a thread in a linked environment delegated this one.
     pub delegated_from: Option<DelegatedFrom>,
 }
@@ -445,6 +447,12 @@ impl Lineage {
     /// T3's `isListedThreadLineage`: whether the thread has its own row in thread lists.
     pub fn is_listed(&self) -> bool {
         !self.subagent && !self.side_chat && !self.workflow_step
+    }
+
+    /// T3's `isProviderNativeSubagentThread`: a subagent its provider runs, which takes no
+    /// messages.
+    pub fn provider_native(&self) -> bool {
+        self.subagent && self.provider_created
     }
 }
 

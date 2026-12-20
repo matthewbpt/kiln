@@ -310,6 +310,7 @@ fn lineage(shell: &wire::ThreadShell) -> Lineage {
         subagent: shell.lineage.relationship_to_parent == Some(wire::ThreadRelationship::Subagent),
         side_chat: shell.lineage.side_chat == Some(true),
         workflow_step: shell.lineage.workflow_step == Some(true),
+        provider_created: shell.creation_source == wire::CreationSource::Provider,
         delegated_from: shell
             .delegated_from
             .as_ref()
@@ -356,6 +357,38 @@ pub fn linked_read(state: &kiln_client::linked::LinkedThreadState) -> crate::mod
         },
         loaded: state.projection.is_some(),
     }
+}
+
+/// Where a provider-native subagent's work stands: its thread's last runless `root_turn`
+/// (`deriveProviderSubagentStatus`). `None` for any other thread, and until that node arrives.
+pub fn subagent_run(
+    projection: &wire::ThreadProjection,
+) -> Option<crate::model::subagent_bar::SubagentRun> {
+    use crate::model::subagent_bar::{SubagentRun, SubagentState as S};
+    use wire::NodeStatus as N;
+    let thread = &projection.thread;
+    if thread.lineage.relationship_to_parent != Some(wire::ThreadRelationship::Subagent)
+        || thread.creation_source != wire::CreationSource::Provider
+    {
+        return None;
+    }
+    let node = projection
+        .nodes
+        .iter()
+        .rfind(|node| node.kind == wire::NodeKind::RootTurn && node.run_id.is_none())?;
+    Some(SubagentRun {
+        state: match node.status {
+            N::Idle => S::Idle,
+            N::Pending | N::Running => S::Working,
+            N::Waiting => S::Waiting,
+            N::Completed => S::Completed,
+            N::Interrupted => S::Interrupted,
+            N::Failed => S::Failed,
+            N::Cancelled | N::RolledBack => S::Cancelled,
+        },
+        started_at: node.started_at.map(at),
+        completed_at: node.completed_at.map(at),
+    })
 }
 
 /// The delegated tasks and native subagents a thread's projection lists.
@@ -1559,7 +1592,11 @@ fn task_card(item: &wire::KnownTurnItem, s: &wire::SubagentItem) -> TaskCard {
         .flatten()
         .map(|text| first_line(text.trim()))
         .find(|line| !line.is_empty())
-        .unwrap_or("Task");
+        .unwrap_or(if s.origin == wire::SubagentOrigin::ProviderNative {
+            "Subagent"
+        } else {
+            "Task"
+        });
     // A settled task shows what it reported; a running one its progress.
     let (first, second) = if status.is_active() {
         (&s.progress, &s.result)

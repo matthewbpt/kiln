@@ -292,7 +292,11 @@ impl Workspace {
                         },
                     ),
             )
-            .child(self.render_composer(window, cx))
+            .child(match self.state.subagent_bar(&thread.id) {
+                // Its provider runs it: no composer (T3's `ProviderSubagentBar`).
+                Some(bar) => self.subagent_bar(&bar, &tokens, cx),
+                None => self.render_composer(window, cx),
+            })
             .children(self.render_terminal_dock(cx))
     }
 
@@ -746,9 +750,14 @@ impl Workspace {
             .mx(px(-8.))
             .rounded_md()
             .when_some(child, |d, child| {
-                d.cursor_pointer().hover(|s| s.bg(tokens.accent)).on_click(
-                    cx.listener(move |this, _, window, cx| this.select_thread(&child, window, cx)),
-                )
+                // T3's `Open <title>`: the card is a button to its thread.
+                d.role(gpui::Role::Button)
+                    .aria_label(format!("Open {}", card.title))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(tokens.accent))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_thread(&child, window, cx)
+                    }))
             })
             .child(
                 div()
