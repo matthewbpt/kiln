@@ -326,12 +326,16 @@ impl Workspace {
             }
         });
 
-        // The elapsed time of the open thread's background work counts seconds (T3's
-        // `tickTextContent`); nothing redraws while there is none.
+        // The elapsed time of the open thread's background work, or of the subagent it is,
+        // counts seconds (T3's `tickTextContent`); nothing redraws while there is none.
         let background_ticker = cx.spawn(async move |this, cx| {
             loop {
                 let ticking = this.update(cx, |this, cx| {
-                    if this.state.background_tick(Utc::now()).is_some() {
+                    let subagent_live = this
+                        .state
+                        .selected()
+                        .is_some_and(|id| this.state.subagent_is_live(id));
+                    if this.state.background_tick(Utc::now()).is_some() || subagent_live {
                         cx.notify();
                     }
                 });

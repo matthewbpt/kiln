@@ -210,6 +210,41 @@ a second task on the same thread (`recordSubagentFollowup`, or `RemoteDelegation
 but the earliest on a thread is a follow-up (TASK1): its row reads "Follow-up: <first line sent>"
 and is named by its own id (`task-<node id>`), while the first keeps `task-<child thread id>`.
 
+**Claude's own subagents (SUB1).** Kiln makes T3's provider-native child threads for Claude's
+`Agent` tool (not workflows, not Codex/ACP). The Claude adapter (`kiln-providers`
+`claude/subagents.rs`) routes every frame with a `parent_tool_use_id` to its subagent and keeps it
+out of the parent turn (frames arriving before their `task_started` are held, 64 owners × 256
+frames); it emits `subagent.updated` (`NativeSubagent`: task id, owner task, title, prompt, model,
+status, progress, result, ordinal) and `subagent_item.updated` (the child's prompt, thinking,
+tool calls, replies and a `task:<id>:result` item when the result is not its last reply). The
+`Agent` `tool_use` itself makes no parent tool item. The domain (`kiln-domain`
+`native_subagent.rs`, `ProviderInput::NativeSubagent`) writes, under the parent's and child's
+locks: the child `thread.created` (id `subagent_thread`: `thread:subagent:` + the first 16 hex of
+sha256 of the legacy provider-thread id, T3's), lineage `subagent`, `creationSource: provider`,
+no runs; a runless `root_turn` node on the child; the parent's `subagent` node, `subagents` row
+(`provider_native`, `childThreadId`) and `subagent` item; and on the child the prompt as a user
+message (ordinal 100) and every later item with its own ordinal, tool calls with `tool_call`
+nodes. A stop ends the run's subagents (and nested ones) `interrupted`, with their open tool calls;
+a provider exit ends them `failed` (`cancelled` after a stop); a server restart ends open
+`provider_native` rows `cancelled` (`effects.rs` `cancel_orphaned_subagents`). Background
+subagents settle only on `task_notification`; their wake reports only tasks known in the
+background roster that are not nested. `message.dispatch` and a pull-request watch on such a child
+are refused with T3's text ("This subagent is run by its provider and cannot take messages.
+Message the parent thread instead."). The app (`model/subagent_bar.rs`, `ui/linked.rs`) shows
+T3's `ProviderSubagentBar` instead of the composer for any `subagent` + `creationSource:
+provider` thread, from our server or a real T3 one: provider mark, model label (catalog name),
+raw effort when the selection has one, the status from the child's last runless `root_turn`
+(Starting / Working {elapsed} / Waiting / Completed in {elapsed} / Interrupted / Failed /
+Cancelled / Idle, ticking each second while live), "Runs on its own", and "Open parent"; a
+`Status` node reads "{model} subagent: {status}". The parent's card is a button named
+`Open <title>`. Rows and cards with a `childThreadId` open the child in the main view; F8's
+detail pane stays for rows without one. Not done: the wake notice's `childThreadId`, a parent
+tool item still made by a permission request for a subagent's tool, model aliases resolved
+through the catalog, effort in the child's `modelSelection`, resuming a finished subagent
+(SendMessage), workflows, the Stop-subagent button, the right-panel tab, the restart sweep
+for a subagent left running across a rollback (only threads with `runningSubagentCount` are
+visited), and ending subagents when the interrupt request itself fails.
+
 **Opening a task (F8).** What T3 does for a click on a task row (`ThreadRelationshipsControl.tsx`
 `RemoteSubagentRow`, `V2LifecycleRow.tsx` `SubagentTimelineLink`, `useLinkedThreadOpener` in
 `apps/web/src/state/linkedThreadView.ts`, `LinkedThreadPane.tsx`):

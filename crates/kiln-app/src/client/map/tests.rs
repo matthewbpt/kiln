@@ -3255,3 +3255,67 @@ fn mcp_sign_in_calls_the_provider_rpcs_and_shows_the_servers_detail() {
         "Couldn't sign in to linear."
     );
 }
+
+// ---- provider-native subagents (SUB1) --------------------------------------------------------
+
+/// A thread as the server makes one for a provider's own subagent, with `nodes` (each a
+/// `root_turn` with the given run id and status).
+fn native_subagent(nodes: &[(Option<&str>, &str)]) -> wire::ThreadProjection {
+    let mut value = serde_json::to_value(&projections()[0]).unwrap();
+    value["thread"]["lineage"]["relationshipToParent"] = json!("subagent");
+    value["thread"]["creationSource"] = json!("provider");
+    let template = value["nodes"][0].clone();
+    value["nodes"] = nodes
+        .iter()
+        .enumerate()
+        .map(|(i, (run, status))| {
+            let mut node = template.clone();
+            node["id"] = json!(format!("node:{i}"));
+            node["kind"] = json!("root_turn");
+            node["runId"] = json!(run);
+            node["status"] = json!(status);
+            node["startedAt"] = json!("2026-01-01T00:00:00.000Z");
+            node["completedAt"] = json!(null);
+            node
+        })
+        .collect();
+    serde_json::from_value(value).unwrap()
+}
+
+#[test]
+fn a_provider_native_subagents_work_is_its_last_runless_root_turn() {
+    use crate::model::subagent_bar::SubagentState;
+    let state = |p: &wire::ThreadProjection| subagent_run(p).map(|run| run.state);
+    assert_eq!(state(&native_subagent(&[])), None, "Starting");
+    assert_eq!(
+        state(&native_subagent(&[(None, "completed"), (None, "running")])),
+        Some(SubagentState::Working)
+    );
+    assert_eq!(
+        state(&native_subagent(&[
+            (None, "pending"),
+            (Some("run:1"), "running")
+        ])),
+        Some(SubagentState::Working),
+        "a run's root is not the subagent's"
+    );
+    assert_eq!(
+        state(&native_subagent(&[(None, "rolled_back")])),
+        Some(SubagentState::Cancelled)
+    );
+    let run = subagent_run(&native_subagent(&[(None, "interrupted")])).unwrap();
+    assert_eq!(run.state, SubagentState::Interrupted);
+    assert!(run.started_at.is_some());
+
+    // Any other thread has a composer, not the bar.
+    assert_eq!(subagent_run(&projections()[0]), None);
+}
+
+#[test]
+fn a_subagent_thread_its_provider_made_is_provider_native() {
+    let mut shell = shell().threads[0].clone();
+    shell.lineage.relationship_to_parent = Some(wire::ThreadRelationship::Subagent);
+    assert!(!thread_shell(&shell, false).lineage.provider_native());
+    shell.creation_source = wire::CreationSource::Provider;
+    assert!(thread_shell(&shell, false).lineage.provider_native());
+}

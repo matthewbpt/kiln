@@ -271,7 +271,7 @@ fn delegated_message(
 
 /// The child thread inherits the parent's settings and starts life as a fresh subagent
 /// (`makeSubagentChildThread`).
-fn child_thread(
+pub(crate) fn child_thread(
     parent: &AppThread,
     id: &kiln_protocol::ids::ThreadId,
     task_node_id: &NodeId,
@@ -322,7 +322,7 @@ fn child_thread(
 }
 
 /// `subagentThreadTitle`: the given title or the prompt, at most 72 characters.
-pub(super) fn thread_title(
+pub(crate) fn thread_title(
     parent_title: &str,
     title: Option<&str>,
     prompt: &str,

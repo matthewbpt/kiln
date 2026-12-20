@@ -156,6 +156,17 @@ fn a_native_subagent_thread_maps_to_an_app_thread() {
     );
 }
 
+/// `deriveSubagentThread` (`IdAllocator.ts`): the legacy id hashed to a short one. The vector is
+/// T3's own function run on this input.
+#[test]
+fn a_claude_subagent_thread_id_is_the_hashed_legacy_id() {
+    let native = "provider-thread:provider:claudeAgent:native-thread:pending%3Arun%3Athread%3A35bed2b5-5a61-4fc0-9b02-7fff2942fe0a%3Aordinal%3A1:ab14e8153b756e342";
+    assert_eq!(
+        ids::subagent_thread(&claude(), native).as_str(),
+        "thread:subagent:add636937efecf79"
+    );
+}
+
 #[test]
 fn run_signal_turn_item_nests_the_run_id() {
     let run = RunId::from("run:thread:7f5228cc-4e29-4983-b4e6-fb4d7b5e85dd:ordinal:1");

@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde_json::{Map, Value, json};
 
+use super::subagents::AGENT_TOOL;
 use super::usage;
 use crate::error::{ProviderError, Result};
 use crate::events::{
@@ -29,7 +30,7 @@ pub const PLAN_CAPTURED_MESSAGE: &str = "The client captured your proposed plan.
 pub const AUTH_FAILURE_MESSAGE: &str = "Claude could not authenticate. For subscription login, run `claude auth login` on this environment's machine, then start a new thread. For API-key authentication, check this instance's configured credentials.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum BlockKind {
+pub(super) enum BlockKind {
     Text,
     Thinking,
 }
@@ -163,7 +164,6 @@ impl ActiveTurn {
         let item = self.item(
             format!("user:{}", message.message_id),
             None,
-            None,
             ItemStatus::Completed,
             TurnItemKind::UserMessage {
                 message_id: message.message_id.clone(),
@@ -189,7 +189,6 @@ impl ActiveTurn {
         let mut item = self.item(
             id.clone(),
             Some(&id),
-            None,
             ItemStatus::Completed,
             TurnItemKind::SystemNotice {
                 message: format!(
@@ -208,6 +207,10 @@ impl ActiveTurn {
         self.interrupted = true;
     }
 
+    pub fn is_interrupted(&self) -> bool {
+        self.interrupted
+    }
+
     fn steer_event(&self, message_id: &str, status: SteerStatus) -> ProviderEvent {
         ProviderEvent::SteerUpdated {
             provider_turn_id: self.turn_id.clone(),
@@ -220,7 +223,6 @@ impl ActiveTurn {
         &self,
         id: String,
         native: Option<&str>,
-        parent: Option<&str>,
         status: ItemStatus,
         kind: TurnItemKind,
     ) -> TurnItem {
@@ -228,7 +230,7 @@ impl ActiveTurn {
             id,
             provider_turn_id: self.turn_id.clone(),
             native_item_ref: native.map(String::from),
-            parent_item_id: parent.map(String::from),
+            parent_item_id: None,
             status,
             title: None,
             kind,
@@ -251,25 +253,25 @@ impl ActiveTurn {
         }
     }
 
-    /// Feeds one SDK message (`stream_event`, `assistant`, `user`, `system`, `result`, …).
-    /// Returns the terminal once the turn has ended.
+    /// Feeds one SDK message (`stream_event`, `assistant`, `user`, `system`, `result`, …) of
+    /// the conversation itself: a subagent's frames go to its child thread instead
+    /// ([`super::subagents`]). Returns the terminal once the turn has ended.
     pub fn on_message(&mut self, frame: &Value, out: &mut Events) -> Option<TurnTerminal> {
-        let parent = frame["parent_tool_use_id"].as_str();
+        if !frame["parent_tool_use_id"].is_null() {
+            return None;
+        }
         match frame["type"].as_str()? {
-            // Subagent token streams are not surfaced; their snapshots are.
-            "stream_event" if parent.is_none() => self.on_stream_event(&frame["event"], out),
+            "stream_event" => self.on_stream_event(&frame["event"], out),
             "assistant" => {
-                if parent.is_none() {
-                    if let Some(uuid) = frame["uuid"].as_str() {
-                        self.cursor = Some(uuid.to_owned());
-                    }
-                    self.assistant_limit = assistant_rate_limit(frame);
+                if let Some(uuid) = frame["uuid"].as_str() {
+                    self.cursor = Some(uuid.to_owned());
                 }
-                self.on_assistant(&frame["message"], parent, out)
+                self.assistant_limit = assistant_rate_limit(frame);
+                self.on_assistant(&frame["message"], out)
             }
             "user" => self.on_tool_results(frame, out),
             "result" => return self.on_result(frame, out),
-            "system" if parent.is_none() => self.on_system(frame, out),
+            "system" => self.on_system(frame, out),
             _ => {}
         }
         None
@@ -294,7 +296,6 @@ impl ActiveTurn {
         let mut item = self.item(
             uuid.to_owned(),
             Some(uuid),
-            None,
             ItemStatus::Running,
             TurnItemKind::Compaction {
                 before_token_count: None,
@@ -321,7 +322,6 @@ impl ActiveTurn {
                 let item = self.item(
                     uuid.to_owned(),
                     Some(uuid),
-                    None,
                     ItemStatus::Running,
                     TurnItemKind::Compaction {
                         before_token_count: None,
@@ -464,40 +464,32 @@ impl ActiveTurn {
         let item = self.item(
             id.to_string(),
             Some(message_id),
-            None,
             ItemStatus::Running,
             item_kind,
         );
         self.publish(item, out);
     }
 
-    fn on_assistant(&mut self, message: &Value, parent: Option<&str>, out: &mut Events) {
+    fn on_assistant(&mut self, message: &Value, out: &mut Events) {
         let message_id = message["id"].as_str().unwrap_or_default().to_string();
-        // A subagent's messages fill its own context, not this conversation's. A message that
-        // streamed already reported richer usage; the snapshot covers one that did not.
-        if parent.is_none()
-            && self.message_usage.as_ref().map(|(id, _)| id.as_str()) != Some(message_id.as_str())
-        {
+        // A message that streamed already reported richer usage; the snapshot covers one that
+        // did not.
+        if self.message_usage.as_ref().map(|(id, _)| id.as_str()) != Some(message_id.as_str()) {
             self.message_usage = Some((message_id.clone(), message["usage"].clone()));
             self.report_usage(&message["usage"], out);
         }
         for block in message["content"].as_array().into_iter().flatten() {
             match block["type"].as_str() {
-                Some("text") => self.backfill_block(
-                    &message_id,
-                    BlockKind::Text,
-                    block["text"].as_str(),
-                    parent,
-                    out,
-                ),
+                Some("text") => {
+                    self.backfill_block(&message_id, BlockKind::Text, block["text"].as_str(), out)
+                }
                 Some("thinking") => self.backfill_block(
                     &message_id,
                     BlockKind::Thinking,
                     block["thinking"].as_str(),
-                    parent,
                     out,
                 ),
-                Some("tool_use") => self.start_tool_call(block, parent, out),
+                Some("tool_use") => self.start_tool_call(block, out),
                 _ => {}
             }
         }
@@ -509,7 +501,6 @@ impl ActiveTurn {
         message_id: &str,
         kind: BlockKind,
         text: Option<&str>,
-        parent: Option<&str>,
         out: &mut Events,
     ) {
         let counts = self
@@ -529,34 +520,29 @@ impl ActiveTurn {
         let item = self.item(
             block_item_id(message_id, kind, index),
             Some(message_id),
-            parent,
             ItemStatus::Completed,
             block_kind(kind, text.to_string(), false),
         );
         self.publish(item, out);
     }
 
-    fn start_tool_call(&mut self, block: &Value, parent: Option<&str>, out: &mut Events) {
+    fn start_tool_call(&mut self, block: &Value, out: &mut Events) {
         let Some(id) = block["id"].as_str() else {
             return;
         };
         let name = block["name"].as_str().unwrap_or_default();
-        self.ensure_tool_call(id, name, &block["input"], parent, out);
+        self.ensure_tool_call(id, name, &block["input"], out);
     }
 
-    fn ensure_tool_call(
-        &mut self,
-        id: &str,
-        name: &str,
-        input: &Value,
-        parent: Option<&str>,
-        out: &mut Events,
-    ) {
-        if self.items.contains_key(id) || name == ASK_USER_QUESTION || name == EXIT_PLAN_MODE {
+    fn ensure_tool_call(&mut self, id: &str, name: &str, input: &Value, out: &mut Events) {
+        // A subagent launch is its `subagent` item, not a tool call (`CA:12748`).
+        if self.items.contains_key(id)
+            || matches!(name, ASK_USER_QUESTION | EXIT_PLAN_MODE | AGENT_TOOL)
+        {
             return;
         }
         let kind = tool_item_kind(name, input);
-        let mut item = self.item(id.to_string(), Some(id), parent, ItemStatus::Running, kind);
+        let mut item = self.item(id.to_string(), Some(id), ItemStatus::Running, kind);
         item.title = Some(name.to_string());
         self.publish(item, out);
     }
@@ -569,20 +555,7 @@ impl ActiveTurn {
             let Some(id) = block["tool_use_id"].as_str() else {
                 continue;
             };
-            let output = tool_result_text(&block["content"]);
-            let failed = block["is_error"] == true;
-            self.update(id, out, |item| {
-                item.status = if failed {
-                    ItemStatus::Failed
-                } else {
-                    ItemStatus::Completed
-                };
-                match &mut item.kind {
-                    TurnItemKind::CommandExecution { output: o, .. } => *o = Some(output),
-                    TurnItemKind::DynamicTool { output: o, .. } => *o = Some(Value::String(output)),
-                    _ => {}
-                }
-            });
+            self.update(id, out, |item| apply_tool_result(item, block));
         }
     }
 
@@ -848,7 +821,6 @@ impl ActiveTurn {
                 let item = self.item(
                     format!("{tool_use_id}:plan"),
                     Some(&tool_use_id),
-                    None,
                     ItemStatus::Completed,
                     TurnItemKind::ProposedPlan {
                         markdown: markdown.to_string(),
@@ -864,7 +836,7 @@ impl ActiveTurn {
             }));
         }
 
-        self.ensure_tool_call(&tool_use_id, &tool_name, &input, None, out);
+        self.ensure_tool_call(&tool_use_id, &tool_name, &input, out);
         let item_id = format!("{tool_use_id}:request");
         let (kind, item_kind) = if tool_name == ASK_USER_QUESTION {
             (
@@ -912,13 +884,7 @@ impl ActiveTurn {
             None,
             None,
         ));
-        let mut item = self.item(
-            item_id,
-            Some(&tool_use_id),
-            None,
-            ItemStatus::Waiting,
-            item_kind,
-        );
+        let mut item = self.item(item_id, Some(&tool_use_id), ItemStatus::Waiting, item_kind);
         item.title = Some(tool_name);
         self.publish(item, out);
         self.pending.insert(tool_use_id, entry);
@@ -1179,7 +1145,7 @@ fn classify_tool(name: &str) -> ToolClassification {
     ToolClassification { item, request_kind }
 }
 
-fn tool_item_kind(name: &str, input: &Value) -> TurnItemKind {
+pub(super) fn tool_item_kind(name: &str, input: &Value) -> TurnItemKind {
     let text = |key: &str| input[key].as_str().map(String::from);
     match classify_tool(name).item {
         ToolItem::Command => TurnItemKind::CommandExecution {
@@ -1232,7 +1198,7 @@ fn todo_steps(input: &Value) -> Vec<PlanStep> {
         .collect()
 }
 
-fn tool_result_text(content: &Value) -> String {
+pub(super) fn tool_result_text(content: &Value) -> String {
     match content {
         Value::String(s) => s.clone(),
         Value::Array(blocks) => blocks
@@ -1244,7 +1210,22 @@ fn tool_result_text(content: &Value) -> String {
     }
 }
 
-fn block_item_id(message_id: &str, kind: BlockKind, index: usize) -> String {
+/// Ends a tool call with its `tool_result` block: failed or completed, with its output.
+pub(super) fn apply_tool_result(item: &mut TurnItem, block: &Value) {
+    let output = tool_result_text(&block["content"]);
+    item.status = if block["is_error"] == true {
+        ItemStatus::Failed
+    } else {
+        ItemStatus::Completed
+    };
+    match &mut item.kind {
+        TurnItemKind::CommandExecution { output: o, .. } => *o = Some(output),
+        TurnItemKind::DynamicTool { output: o, .. } => *o = Some(Value::String(output)),
+        _ => {}
+    }
+}
+
+pub(super) fn block_item_id(message_id: &str, kind: BlockKind, index: usize) -> String {
     let kind = match kind {
         BlockKind::Text => "text",
         BlockKind::Thinking => "thinking",
@@ -1252,7 +1233,7 @@ fn block_item_id(message_id: &str, kind: BlockKind, index: usize) -> String {
     format!("{message_id}:{kind}:{index}")
 }
 
-fn block_kind(kind: BlockKind, text: String, streaming: bool) -> TurnItemKind {
+pub(super) fn block_kind(kind: BlockKind, text: String, streaming: bool) -> TurnItemKind {
     match kind {
         BlockKind::Text => TurnItemKind::AssistantMessage { text, streaming },
         BlockKind::Thinking => TurnItemKind::Reasoning { text, streaming },

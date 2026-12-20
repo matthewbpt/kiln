@@ -902,6 +902,7 @@ async fn mirror_thread(shared: Arc<Shared>, thread_id: ThreadId, subscription: T
     // A failure that was already there when the thread opened is old news.
     let mut told_failure: Option<Option<String>> = None;
     let mut tasks: Option<Vec<Task>> = None;
+    let mut subagent_run: Option<Option<crate::model::subagent_bar::SubagentRun>> = None;
     let mut queue: Option<crate::model::ThreadQueue> = None;
     let mut context: Option<Option<crate::model::usage::ContextWindow>> = None;
     let mut background: Option<Vec<crate::model::background::BackgroundTask>> = None;
@@ -940,6 +941,16 @@ async fn mirror_thread(shared: Arc<Shared>, thread_id: ThreadId, subscription: T
             shared.broadcast(Update::TasksLoaded {
                 thread_id: thread_id.clone(),
                 tasks: next_tasks,
+            });
+        }
+        let next_run = state.read().projection.as_ref().map(map::subagent_run);
+        if let Some(next_run) = next_run
+            && subagent_run.as_ref() != Some(&next_run)
+        {
+            subagent_run = Some(next_run.clone());
+            shared.broadcast(Update::SubagentRunLoaded {
+                thread_id: thread_id.clone(),
+                run: next_run,
             });
         }
         let next_context = state.read().projection.as_ref().map(usage::context_window);

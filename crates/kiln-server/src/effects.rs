@@ -319,7 +319,16 @@ pub(crate) async fn recover(
         Err(error) => tracing::error!(%error, "outbox reconciliation failed"),
     }
     match orphaned {
-        Ok(snapshot) => interrupt_orphaned_runs(orchestrator, snapshot.threads).await,
+        Ok(snapshot) => {
+            let busy: Vec<_> = snapshot
+                .threads
+                .iter()
+                .filter(|thread| thread.running_subagent_count.is_some())
+                .map(|thread| thread.id.clone())
+                .collect();
+            interrupt_orphaned_runs(orchestrator, snapshot.threads).await;
+            cancel_orphaned_subagents(orchestrator, busy).await;
+        }
         Err(error) => tracing::error!(%error, "could not list threads to interrupt their runs"),
     }
     // Results that landed just before the old process died, and the wakes they should cause.
@@ -348,6 +357,26 @@ async fn interrupt_orphaned_runs(
             }
             Err(error) => {
                 tracing::warn!(thread = %thread.id, %error, "could not interrupt an orphaned run")
+            }
+        }
+    }
+}
+
+/// Ends `cancelled` the provider-native subagents the old process left running: their provider
+/// died with it (`ProviderRuntimeRecoveryService.ts:905-930`).
+async fn cancel_orphaned_subagents(
+    orchestrator: &Orchestrator,
+    threads: Vec<kiln_protocol::ids::ThreadId>,
+) {
+    for thread_id in threads {
+        let Ok(Some(projection)) = orchestrator.projection(&thread_id).await else {
+            continue;
+        };
+        for report in kiln_domain::orphaned_subagents(&projection) {
+            let task_id = report.task_id.clone();
+            let input = kiln_domain::SubagentInput::Updated(report);
+            if let Err(error) = orchestrator.ingest_subagent(&thread_id, &input).await {
+                tracing::warn!(thread = %thread_id, task_id, %error, "could not end an orphaned subagent");
             }
         }
     }

@@ -85,6 +85,10 @@ pub enum ProviderInput {
     BackgroundTasks {
         tasks: Vec<kiln_protocol::orchestration::PendingBackgroundTask>,
     },
+    /// A subagent the provider runs itself changed. It writes to its child thread as well, so it
+    /// goes through [`crate::ingest_subagent`], which also takes that thread; [`ingest`]
+    /// refuses it.
+    NativeSubagent(crate::SubagentInput),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -162,6 +166,12 @@ pub fn ingest(
         ProviderInput::BackgroundTasks { tasks } => background_tasks(&mut ctx, tasks),
         ProviderInput::FailureResetKnown { run_id, reset_at } => {
             failure_reset_known(&mut ctx, run_id, reset_at)?
+        }
+        ProviderInput::NativeSubagent(_) => {
+            return Err(Rejection::Invalid(
+                "A native subagent report also writes its child thread: use ingest_subagent."
+                    .into(),
+            ));
         }
     }
     Ok(ctx.finish())

@@ -516,6 +516,18 @@ Verified live against `claude` 2.1.333 (Haiku) and T3's recordings
 - The background roster (`task_started` / `background_tasks_changed` / `task_notification`) is
   reported as `ProviderEvent::BackgroundTasksUpdated` → the provider thread's
   `pendingBackgroundTasks`; `t3_background_wait` marks entries `awaited`.
+- Claude's own subagents (SUB1, `claude/subagents.rs`): an `Agent` `tool_use` is remembered,
+  `system/task_started` (not `local_bash`) starts a subagent (its model is the launch's `model`,
+  else its owner's; `spawn_depth > 1` marks it nested), `task_progress` sets its progress while
+  running (not for backgrounded ones), and `task_notification` settles it (`completed`; `stopped` →
+  `cancelled`; anything else `failed`; its summary is the result). A foreground one also settles on
+  its `tool_result` (an `isAsync` / `async_launched` ack does not). Frames with a non-null
+  `parent_tool_use_id` belong to the subagent and never reach the parent turn. Reported as
+  `ProviderEvent::SubagentUpdated { subagent: NativeSubagent }` and
+  `ProviderEvent::SubagentItemUpdated { task_id, turn_item }` (runless items for the child
+  thread: thinking as `<uuid>:thinking:<i>`, replies by message uuid, tool calls, and
+  `task:<id>:result`). A stop or exit ends open subagents (`interrupted` for a stop, else
+  `failed`/`cancelled`).
 - Compaction (`/compact` or automatic): `status: compacting`, `status: null, compact_result`,
   `system/init`, `compact_boundary {compact_metadata: {trigger, pre_tokens, post_tokens, …}}`, a
   synthetic `user` summary (`isSynthetic: true`, not shown), `<local-command-stdout>`, and an empty

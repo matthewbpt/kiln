@@ -7,15 +7,15 @@
 
 use std::collections::{HashMap, HashSet};
 
-use kiln_domain::{ProviderInput, TurnOutcome};
+use kiln_domain::{ProviderInput, SubagentInput, SubagentReport, TurnOutcome};
 use kiln_protocol::ids::{
     ProviderDriverKind, ProviderSessionId, RunId, ThreadId, approval_node,
     message_from_provider_item, root_node, turn_item_from_provider_item,
 };
 use kiln_protocol::orchestration::{
-    ConversationMessage, NativeRefStrength, ProviderFailure, ProviderFailureClass, ProviderRef,
-    ProviderSession, ProviderSessionStatus, ProviderTurnTokenUsage, RuntimeRequest, TurnItem,
-    TurnItemBody,
+    ConversationMessage, ItemStatus, NativeRefStrength, ProviderFailure, ProviderFailureClass,
+    ProviderRef, ProviderSession, ProviderSessionStatus, ProviderTurnTokenUsage, RuntimeRequest,
+    TurnItem, TurnItemBody,
 };
 use kiln_protocol::time::Timestamp;
 use kiln_providers::events::{
@@ -35,6 +35,8 @@ pub(crate) struct EventMapper {
     provider_session_id: ProviderSessionId,
     /// Provider turn id → the run it executes.
     runs: HashMap<String, RunId>,
+    /// Every turn's run, ended or not: a background subagent outlives the turn that launched it.
+    launched: HashMap<String, RunId>,
     /// Finished turns that failed on a usage limit with no known reset: their reset may still
     /// be reported (`UsageLimitResetKnown`).
     unreset_limits: HashMap<String, RunId>,
@@ -56,6 +58,7 @@ impl EventMapper {
             driver,
             provider_session_id,
             runs: HashMap::new(),
+            launched: HashMap::new(),
             unreset_limits: HashMap::new(),
             first_seen: HashMap::new(),
             requests: HashMap::new(),
@@ -118,6 +121,8 @@ impl EventMapper {
 
     /// Tells the mapper which run a provider turn executes. Must precede the turn's events.
     pub fn register_turn(&mut self, provider_turn_id: &str, run_id: RunId) {
+        self.launched
+            .insert(provider_turn_id.to_owned(), run_id.clone());
         self.runs.insert(provider_turn_id.to_owned(), run_id);
     }
 
@@ -237,6 +242,33 @@ impl EventMapper {
                     .collect();
                 vec![ProviderInput::BackgroundTasks { tasks }]
             }
+            ProviderEvent::SubagentUpdated { subagent } => {
+                let Some(run_id) = self.launched.get(&subagent.provider_turn_id).cloned() else {
+                    tracing::debug!(
+                        task_id = subagent.task_id,
+                        "subagent of an unknown turn; dropped"
+                    );
+                    return vec![];
+                };
+                vec![ProviderInput::NativeSubagent(SubagentInput::Updated(
+                    SubagentReport {
+                        run_id,
+                        provider_turn_id: Some(subagent.provider_turn_id.as_str().into()),
+                        task_id: subagent.task_id,
+                        owner_task_id: subagent.owner_task_id,
+                        title: subagent.title,
+                        prompt: subagent.prompt,
+                        model: subagent.model,
+                        status: item_status(subagent.status),
+                        progress: subagent.progress,
+                        result: subagent.result,
+                        ordinal: subagent.ordinal,
+                    },
+                ))]
+            }
+            ProviderEvent::SubagentItemUpdated { task_id, turn_item } => {
+                self.subagent_item(task_id, &turn_item, now)
+            }
             // The session pump starts the wake's run itself.
             ProviderEvent::WakeRequested { .. }
             | ProviderEvent::SteerUpdated { .. }
@@ -300,6 +332,32 @@ impl EventMapper {
                 }]
             }
         }
+    }
+
+    /// An item of a native subagent's conversation; the core moves it into the child thread.
+    fn subagent_item(
+        &mut self,
+        task_id: String,
+        item: &ProviderItem,
+        now: Timestamp,
+    ) -> Vec<ProviderInput> {
+        let Some(run_id) = self.launched.get(&item.provider_turn_id).cloned() else {
+            return vec![];
+        };
+        let Some(TurnItem::Known(known)) = self.wire_item(item, &run_id, now) else {
+            return vec![];
+        };
+        let message = match &known.body {
+            TurnItemBody::AssistantMessage(m) => {
+                self.assistant_message(&known, m.message_id.as_str(), &m.text, m.streaming, now)
+            }
+            _ => None,
+        };
+        vec![ProviderInput::NativeSubagent(SubagentInput::Item {
+            task_id,
+            item: TurnItem::Known(known),
+            message,
+        })]
     }
 
     fn assistant_message(
@@ -468,6 +526,20 @@ impl EventMapper {
                 None
             }
         }
+    }
+}
+
+fn item_status(status: kiln_providers::events::ItemStatus) -> ItemStatus {
+    use kiln_providers::events::ItemStatus as Provider;
+    match status {
+        Provider::Idle => ItemStatus::Idle,
+        Provider::Pending => ItemStatus::Pending,
+        Provider::Running => ItemStatus::Running,
+        Provider::Waiting => ItemStatus::Waiting,
+        Provider::Completed => ItemStatus::Completed,
+        Provider::Failed => ItemStatus::Failed,
+        Provider::Cancelled => ItemStatus::Cancelled,
+        Provider::Interrupted => ItemStatus::Interrupted,
     }
 }
 

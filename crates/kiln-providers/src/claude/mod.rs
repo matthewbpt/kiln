@@ -7,6 +7,7 @@ mod mcp;
 pub mod models;
 pub mod replay;
 mod session;
+mod subagents;
 mod turn;
 mod usage;
 
@@ -327,7 +328,7 @@ pub static CLAUDE_CAPABILITIES: ProviderCapabilities = ProviderCapabilities {
     subagents: SubagentCapabilities {
         supports_subagents: true,
         exposes_subagent_thread_ids: false,
-        emits_subagent_lifecycle: false,
+        emits_subagent_lifecycle: true,
         can_wait_for_subagents: false,
         can_close_subagents: false,
         can_fork_subagent_thread: false,
