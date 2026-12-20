@@ -582,6 +582,12 @@ pub(super) fn metadata_update(ctx: &mut Ctx, command: &Command) -> Result<(), Re
         unreachable!("metadata_update is called for thread.metadata.update");
     };
     if continuation.is_some() {
+        // A continuation would message the thread: refused as a send is (`ORC:308-315`).
+        if crate::is_provider_native_subagent_thread(&ctx.projection.thread) {
+            return Err(Rejection::SubagentReadOnly(
+                ctx.projection.thread.id.clone(),
+            ));
+        }
         return Err(Rejection::Unsupported(
             "thread.metadata.update continuation".into(),
         ));

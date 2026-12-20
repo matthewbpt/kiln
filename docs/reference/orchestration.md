@@ -241,7 +241,9 @@ Cancelled / Idle, ticking each second while live), "Runs on its own", and "Open 
 detail pane stays for rows without one. Not done: the wake notice's `childThreadId`, a parent
 tool item still made by a permission request for a subagent's tool, model aliases resolved
 through the catalog, effort in the child's `modelSelection`, resuming a finished subagent
-(SendMessage), workflows, the Stop-subagent button and the right-panel tab.
+(SendMessage), workflows, the Stop-subagent button, the right-panel tab, the restart sweep
+for a subagent left running across a rollback (only threads with `runningSubagentCount` are
+visited), and ending subagents when the interrupt request itself fails.
 
 **Opening a task (F8).** What T3 does for a click on a task row (`ThreadRelationshipsControl.tsx`
 `RemoteSubagentRow`, `V2LifecycleRow.tsx` `SubagentTimelineLink`, `useLinkedThreadOpener` in

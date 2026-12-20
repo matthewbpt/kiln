@@ -178,6 +178,16 @@ fn updated(
         .ok_or_else(|| Rejection::Invalid(format!("Run {} has no root node.", run.id)))?;
     let child_thread_id = child_thread_id(caps, &report.task_id, known.as_ref(), Some(&run))
         .ok_or_else(|| Rejection::Invalid(format!("Run {} has no provider thread.", run.id)))?;
+    // Only this parent's own provider-run subagent is ever written through here.
+    if let Some(existing) = child
+        && (!is_provider_native_subagent_thread(&existing.thread)
+            || existing.thread.lineage.parent_thread_id.as_ref() != Some(&parent.thread.id))
+    {
+        return Err(Rejection::Invalid(format!(
+            "Thread {child_thread_id} is not a subagent of {}.",
+            parent.thread.id
+        )));
+    }
     let child_root = child_root_node(caps, &report.task_id);
     let model_selection = ModelSelection {
         instance_id: parent.thread.provider_instance_id.clone(),

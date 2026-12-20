@@ -336,6 +336,27 @@ fn the_child_takes_no_messages() {
         rejection.to_string(),
         "This subagent is run by its provider and cannot take messages. Message the parent thread instead."
     );
+
+    // A metadata update that would continue the thread is a send too.
+    let command = serde_json::from_value(json!({
+        "type": "thread.metadata.update",
+        "commandId": "cmd-continue-child",
+        "threadId": child.thread.id,
+        "continuation": {"messageId": "m-continue", "text": "and then?"},
+    }))
+    .unwrap();
+    let rejection = kiln_domain::decide(
+        &command,
+        Some(&child),
+        &world.parent.caps,
+        world.parent.now(),
+        &mut world.parent.ids,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(rejection, Rejection::SubagentReadOnly(_)),
+        "{rejection:?}"
+    );
 }
 
 #[test]
@@ -404,4 +425,17 @@ fn a_nested_subagent_hangs_off_its_owner_and_lives_under_the_root_thread() {
             .map(|id| id.as_str()),
         Some(THREAD)
     );
+}
+
+#[test]
+fn a_thread_that_is_not_this_parents_subagent_is_never_taken_over() {
+    let mut world = World::new();
+    // Something else already sits at the subagent's thread id: a plain thread.
+    let mut stranger = running_thread().projection().clone();
+    stranger.thread.id = world.child_id();
+    world.child = Some(stranger);
+    let refused = world
+        .ingest(SubagentInput::Updated(report(ItemStatus::Running)))
+        .unwrap_err();
+    assert!(matches!(refused, Rejection::Invalid(_)), "{refused:?}");
 }

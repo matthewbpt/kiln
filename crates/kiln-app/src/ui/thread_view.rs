@@ -753,6 +753,8 @@ impl Workspace {
                 // T3's `Open <title>`: the card is a button to its thread.
                 d.role(gpui::Role::Button)
                     .aria_label(format!("Open {}", card.title))
+                    // A tab stop: Enter or Space on it is a click.
+                    .tab_index(0)
                     .cursor_pointer()
                     .hover(|s| s.bg(tokens.accent))
                     .on_click(cx.listener(move |this, _, window, cx| {
