@@ -3382,6 +3382,10 @@ fn the_viewer_closes_when_its_message_goes_away_or_another_thread_opens() {
     });
     assert!(s.image_view().is_none());
 
+    s.apply(Update::TranscriptLoaded {
+        thread_id: ThreadId::new("a1"),
+        items: vec![user_message("m1", vec![server_image("a1-1", "one.png")])],
+    });
     s.open_image(&ItemId::new("m1"), 0);
     assert!(s.image_view().is_some());
     s.select(&ThreadId::new("a2"));
