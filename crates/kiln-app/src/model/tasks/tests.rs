@@ -90,10 +90,11 @@ fn task(id: &str, child: Option<&str>, status: TaskStatus) -> Task {
         status,
         native: false,
         machine: None,
-        follow_up: false,
+        tree: Default::default(),
+        depth: 0,
+        child_count: 0,
         remote: None,
         started_at: Some(t(1)),
-        summary: None,
         detail: None,
     }
 }
@@ -155,10 +156,7 @@ fn working_tasks_come_first_then_the_newest() {
         child("cc", "app", "p"),
     ]);
     load(&mut s, "p", vec![a, b, c]);
-    assert_eq!(
-        titles(&s.tasks(&ThreadId::new("p"))),
-        ["task b", "task c", "task a"]
-    );
+    assert_eq!(titles(&s.tasks(&ThreadId::new("p"))), ["cb", "cc", "ca"]);
 }
 
 #[test]
@@ -172,7 +170,7 @@ fn the_projection_row_wins_and_its_child_is_not_listed_twice() {
 
     let tasks = s.tasks(&ThreadId::new("p"));
     assert_eq!(tasks.len(), 1);
-    assert_eq!(tasks[0].title, "Review");
+    assert_eq!(tasks[0].title, "c1");
     assert_eq!(tasks[0].status, TaskStatus::Done);
     assert_eq!(tasks[0].machine.as_deref(), Some("Mac"));
 }
@@ -226,7 +224,13 @@ fn a_child_lists_its_own_children() {
         child("c", "app", "p"),
         child("g", "app", "c"),
     ]);
-    assert_eq!(s.tasks(&ThreadId::new("p")).len(), 1);
+    let tree = s.tasks(&ThreadId::new("p"));
+    assert_eq!(
+        tree.iter()
+            .map(|task| (task.id.as_str(), task.depth, task.child_count))
+            .collect::<Vec<_>>(),
+        [("c", 0, 1), ("g", 1, 0)]
+    );
     let grand = s.tasks(&ThreadId::new("c"));
     assert_eq!(grand.len(), 1);
     assert_eq!(grand[0].child, Some(ThreadId::new("g")));
@@ -605,7 +609,6 @@ fn native_with_detail() -> Task {
         prompt: "Find every caller of the sidebar builder.".into(),
         progress: Some("Searching the workspace".into()),
         result: None,
-        completed_at: None,
     });
     row
 }
@@ -680,23 +683,20 @@ fn elapsed_time_runs_until_the_task_ended() {
         elapsed_label(&row, t(0) + chrono::Duration::seconds(45)).as_deref(),
         Some("45s")
     );
-    assert_eq!(elapsed_label(&row, t(3)).as_deref(), Some("3m 0s"));
+    assert_eq!(elapsed_label(&row, t(3)).as_deref(), Some("3m"));
     assert_eq!(elapsed_label(&row, t(65)).as_deref(), Some("1h 5m"));
+    assert_eq!(elapsed_label(&row, t(605)).as_deref(), Some("10h"));
     row.status = TaskStatus::Done;
-    row.detail.as_mut().unwrap().completed_at = Some(t(2));
+    row.tree.completed_at = Some(t(2));
     assert_eq!(
         elapsed_label(&row, t(30)).as_deref(),
-        Some("2m 0s"),
+        Some("2m"),
         "stops at its end"
     );
 }
 
-/// TASK1, from the live Tasks panel: "HTML1" and "SET1" each listed twice (one Failed on the
-/// usage limit, one Done), and "LINK1" twice. They are follow-ups: the parent sent to the
-/// finished child again, which T3 records as a fresh task on the same child. The later rows are
-/// marked as follow-ups of the first, so two rows with one title read as two runs of one task.
 #[test]
-fn a_follow_up_sent_to_the_same_child_is_marked_as_one() {
+fn local_and_remote_follow_ups_collapse_into_one_row_per_thread() {
     let mut s = world(vec![thread("p", "app"), child("c-html", "app", "p")]);
     let mut first = task("n-html", Some("c-html"), TaskStatus::Failed);
     first.title = "HTML1".into();
@@ -723,31 +723,103 @@ fn a_follow_up_sent_to_the_same_child_is_marked_as_one() {
     );
 
     let tasks = s.tasks(&ThreadId::new("p"));
-    let follow_up = |id: &str| tasks.iter().find(|t| t.id == id).unwrap().follow_up;
-    assert!(!follow_up("n-html"));
-    assert!(follow_up("n-html-send"));
-    assert!(!follow_up("n-prov"));
-    assert!(follow_up("n-prov-send"));
-    assert!(!follow_up("n-other"));
-}
-
-#[test]
-fn a_follow_up_says_what_was_sent_on_one_line() {
-    let mut t = task("n", Some("c"), TaskStatus::Working);
-    assert_eq!(follow_up_label(&t), None);
-    t.follow_up = true;
-    assert_eq!(follow_up_label(&t).as_deref(), Some("Follow-up"));
-    t.detail = Some(TaskDetail {
-        prompt: "  Continue where you left off.\nThe limit has reset.".into(),
-        ..Default::default()
-    });
     assert_eq!(
-        follow_up_label(&t).as_deref(),
-        Some("Follow-up: Continue where you left off.")
+        tasks
+            .iter()
+            .map(|task| (task.id.as_str(), task.status))
+            .collect::<Vec<_>>(),
+        [
+            ("n-prov-send", TaskStatus::Working),
+            ("n-html-send", TaskStatus::Done),
+            ("n-other", TaskStatus::Done)
+        ]
     );
 }
 
-// ---- counting without building the list ---------------------------------------------------
+#[test]
+fn nested_native_rows_attach_to_the_launcher_node_of_a_shell_child() {
+    let mut launcher = child("shell", "app", "p");
+    launcher.title = "Subagent: /root/kiln/review_code".into();
+    launcher.lineage.launcher_node = Some("node-launcher".into());
+    launcher.activity.run_completed_at = Some(t(1));
+    let mut s = world(vec![thread("p", "app"), launcher]);
+    let mut nested = task("nested", None, TaskStatus::Waiting);
+    nested.native = true;
+    nested.tree.parent_node = Some("node-launcher".into());
+    let mut newer = task("newer", None, TaskStatus::Done);
+    newer.tree.updated_at = Some(t(8));
+    load(&mut s, "p", vec![newer, nested]);
+    let rows = s.tasks(&ThreadId::new("p"));
+    assert_eq!(
+        rows.iter()
+            .map(|row| (row.id.as_str(), row.depth, row.child_count))
+            .collect::<Vec<_>>(),
+        [("shell", 0, 1), ("nested", 1, 0), ("newer", 0, 0)],
+    );
+    assert_eq!(rows[0].title, "Review Code");
+    assert_eq!(summarize_tasks(&rows), "1 working · 2 done · 3 subagents");
+}
+
+#[test]
+fn rolled_back_rows_and_their_shell_branches_are_excluded() {
+    let mut hidden = child("hidden", "app", "p");
+    hidden.archived = true;
+    let mut side = child("side", "app", "p");
+    side.lineage.side_chat = true;
+    let mut s = world(vec![
+        thread("p", "app"),
+        child("reverted", "app", "p"),
+        child("nested", "app", "reverted"),
+        hidden,
+        side,
+    ]);
+    let mut reverted = task("rolled-back", Some("reverted"), TaskStatus::Working);
+    reverted.tree.rolled_back = true;
+    load(
+        &mut s,
+        "p",
+        vec![reverted.clone(), task("a", None, TaskStatus::Failed)],
+    );
+    let rows = s.tasks(&ThreadId::new("p"));
+    assert_eq!(titles(&rows), ["task a"]);
+    assert_eq!(summarize_tasks(&rows), "1 failed · 1 subagent");
+
+    load(
+        &mut s,
+        "p",
+        vec![reverted, task("kept", Some("reverted"), TaskStatus::Done)],
+    );
+    let rows = s.tasks(&ThreadId::new("p"));
+    assert_eq!(
+        rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+        ["kept", "nested"]
+    );
+}
+
+#[test]
+fn a_removed_child_stays_hidden_until_its_shell_returns() {
+    let child = child("c", "app", "p");
+    let mut s = world(vec![thread("p", "app"), child.clone()]);
+    let parent = ThreadId::new("p");
+    load(&mut s, "p", vec![task("row", Some("c"), TaskStatus::Done)]);
+    assert_eq!(s.tasks(&parent).len(), 1);
+    s.apply(Update::ThreadRemoved(child.id.clone()));
+    assert!(s.tasks(&parent).is_empty());
+    s.apply(Update::ThreadUpserted(child));
+    assert_eq!(s.tasks(&parent).len(), 1);
+}
+
+#[test]
+fn a_queued_follow_up_does_not_inherit_the_last_runs_elapsed_time() {
+    let mut shell = child("child", "app", "p");
+    shell.activity.subagent_status = Some(TaskStatus::Queued);
+    shell.activity.run_started_at = Some(t(1));
+    shell.activity.run_completed_at = Some(t(3));
+    let s = world(vec![thread("p", "app"), shell]);
+    let rows = s.tasks(&ThreadId::new("p"));
+    assert_eq!(rows[0].status_label(), "Queued");
+    assert_eq!(elapsed_label(&rows[0], t(5)), None);
+}
 
 /// The counts must say what the full list says.
 fn assert_counts_match(s: &AppState, parent: &str) -> TaskCounts {
@@ -783,7 +855,7 @@ fn counts_follow_the_list_across_upserts_and_removals() {
         done,
         child("g", "app", "c1"),
     ]);
-    assert_eq!(assert_counts_match(&s, "p"), counts(2, 1));
+    assert_eq!(assert_counts_match(&s, "p"), counts(3, 2));
     assert_eq!(assert_counts_match(&s, "c1"), counts(1, 1));
 
     // A projection row for one child, and a native subagent without a thread.
@@ -794,19 +866,19 @@ fn counts_follow_the_list_across_upserts_and_removals() {
         "p",
         vec![task("n1", Some("c1"), TaskStatus::Done), native],
     );
-    assert_eq!(assert_counts_match(&s, "p"), counts(3, 1));
+    assert_eq!(assert_counts_match(&s, "p"), counts(4, 2));
 
     let mut waiting = child("c3", "app", "p");
     waiting.has_pending_approval = true;
     s.apply(Update::ThreadUpserted(waiting));
-    assert_eq!(assert_counts_match(&s, "p"), counts(4, 2));
+    assert_eq!(assert_counts_match(&s, "p"), counts(5, 3));
 
     s.apply(Update::ThreadRemoved(ThreadId::new("c3")));
     s.apply(Update::ThreadRemoved(ThreadId::new("c2")));
-    assert_eq!(assert_counts_match(&s, "p"), counts(2, 1));
+    assert_eq!(assert_counts_match(&s, "p"), counts(3, 2));
     // Its projection rows go with the parent; the child still running under it stays.
     s.apply(Update::ThreadRemoved(ThreadId::new("p")));
-    assert_eq!(assert_counts_match(&s, "p"), counts(1, 1));
+    assert_eq!(assert_counts_match(&s, "p"), counts(2, 2));
 }
 
 #[test]

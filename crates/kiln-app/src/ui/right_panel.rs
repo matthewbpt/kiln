@@ -90,6 +90,8 @@ impl Workspace {
 
     pub(super) fn render_right_panel(
         &mut self,
+        tasks: &[crate::model::Task],
+        working: usize,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
@@ -101,22 +103,21 @@ impl Workspace {
         let (toolbar, body) = match panel.view {
             PanelView::Changes => self.render_changes_view(cx),
             PanelView::Files => self.render_files_view(&tokens, cx),
-            PanelView::Tasks => self.render_tasks_view(&tokens, cx),
+            PanelView::Tasks => self.render_tasks_view(tasks, &tokens, cx),
         };
-        let working = self
-            .state
-            .selected()
-            .map_or(0, |thread| self.state.active_task_count(thread));
         let tasks_label = if working > 0 {
-            format!("Tasks · {working}")
+            format!("Subagents · {working}")
         } else {
-            "Tasks".to_owned()
+            "Subagents".to_owned()
         };
         let tab = |view: PanelView, id: &'static str, label: String| {
             let active = panel.view == view;
             div()
                 .id(id)
                 .test_support()
+                .role(gpui::Role::Button)
+                .aria_label(label.clone())
+                .tab_index(0)
                 .flex()
                 .flex_none()
                 .items_center()

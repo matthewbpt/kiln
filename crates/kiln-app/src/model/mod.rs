@@ -109,8 +109,8 @@ pub use scheduled::{
 };
 pub use sidebar::{GroupKey, RowTriage, SidebarGroup, SidebarList, SidebarRow, SidebarShelf};
 pub use tasks::{
-    RemoteTask, Task, TaskCounts, TaskDetail, TaskStatus, detail_preview, display_title,
-    elapsed_label, follow_up_label,
+    RemoteTask, Task, TaskCounts, TaskDetail, TaskStatus, TaskTreeInfo, compact_duration,
+    detail_preview, display_title, elapsed_label, summarize_tasks,
 };
 pub use transcript::{Transcript, TranscriptChange};
 pub use types::*;
@@ -1037,6 +1037,8 @@ pub struct AppState {
     mcp_sign_ins: HashMap<(ThreadId, String), McpSignInPhase>,
     /// The subagent rows each thread's projection lists (see [`tasks`]).
     tasks: HashMap<ThreadId, Vec<Task>>,
+    /// Removed child shells may still be referenced by a live parent's projection.
+    removed_task_threads: HashMap<ThreadId, Option<EnvironmentId>>,
     /// Threads of linked environments read through another (see [`linked`]).
     linked: linked::LinkedThreads,
     /// The task each thread's Tasks view has open in its detail pane.
@@ -1221,6 +1223,8 @@ impl AppState {
                 self.checkpoints = snapshot.checkpoints.into_iter().collect();
                 let threads = &self.threads;
                 self.tasks.retain(|id, _| threads.contains_key(id));
+                self.removed_task_threads
+                    .retain(|id, _| !threads.contains_key(id));
                 self.pending_send.clear();
                 self.drop_orphaned_draft();
                 out.added_project = self.take_pending_project_if_present();
@@ -1338,6 +1342,7 @@ impl AppState {
                 self.pending_send.remove(&shell.id);
                 out.launched = self.finish_launch(&shell);
                 let id = shell.id.clone();
+                self.removed_task_threads.remove(&id);
                 self.threads.insert(id.clone(), shell);
                 self.want_issues(&id);
             }
@@ -1408,6 +1413,14 @@ impl AppState {
                 // here stays (as archived) unless it is being deleted.
                 let deleting = self.deleting.remove(&id);
                 if deleting || !self.threads.get(&id).is_some_and(|t| t.archived) {
+                    if !self.is_linked(&id)
+                        && self.threads.get(&id).is_some_and(|shell| {
+                            shell.lineage.subagent || shell.lineage.delegated_from.is_some()
+                        })
+                    {
+                        let env = self.environment_of(&id).map(|env| env.id.clone());
+                        self.removed_task_threads.insert(id.clone(), env);
+                    }
                     self.remove_thread(&id);
                 }
             }
