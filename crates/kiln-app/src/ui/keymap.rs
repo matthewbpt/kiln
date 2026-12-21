@@ -17,11 +17,11 @@ use super::workspaces::SwitchWorkspace;
 use super::{
     CloseFileTab, CloseOverlay, ComposerMenuAccept, ComposerMenuDismiss, ComposerMenuNext,
     ComposerMenuPrevious, FindInFile, NewTerminal, NewThread, NewThreadInCurrentProject,
-    NewThreadWithoutProject, NextFileTab, OpenEditor, OpenFilePalette, OpenSettings, PaletteNext,
-    PalettePrevious, PreviousFileTab, Quit, SelectNextThread, SelectPreviousThread,
-    SettingsSectionFirst, SettingsSectionLast, SettingsSectionNext, SettingsSectionPrevious,
-    ToggleCommandPalette, ToggleDiff, ToggleFiles, ToggleSettled, ToggleTerminal, ToggleUsage,
-    UsagePeriod,
+    NewThreadWithoutProject, NextFileTab, NextImage, OpenEditor, OpenFilePalette, OpenSettings,
+    PaletteNext, PalettePrevious, PreviousFileTab, PreviousImage, Quit, SelectNextThread,
+    SelectPreviousThread, SettingsSectionFirst, SettingsSectionLast, SettingsSectionNext,
+    SettingsSectionPrevious, ToggleCommandPalette, ToggleDiff, ToggleFiles, ToggleSettled,
+    ToggleTerminal, ToggleUsage, UsagePeriod, ViewerFocusNext, ViewerFocusPrevious,
 };
 
 /// The key context of the terminal pane (see `terminal_pane.rs`).
@@ -154,6 +154,13 @@ fn table() -> Vec<Spec> {
             .named("Accept Composer Suggestion"),
         spec("escape", ComposerMenuDismiss, Some("ComposerMenu > Input"))
             .named("Dismiss Composer Suggestions"),
+        // The image viewer's keys win over the workspace's thread navigation and the composer.
+        spec("left", PreviousImage, Some("ImageViewer")).named("Previous Image"),
+        spec("right", NextImage, Some("ImageViewer")).named("Next Image"),
+        spec("up", NoAction, Some("ImageViewer")),
+        spec("down", NoAction, Some("ImageViewer")),
+        spec("tab", ViewerFocusNext, Some("ImageViewer")),
+        spec("shift-tab", ViewerFocusPrevious, Some("ImageViewer")),
         spec("escape", CloseOverlay, Some("Palette > Input")).named("Close Overlay"),
         spec("escape", CloseOverlay, Some("Settings > Input")).named("Close Overlay"),
         // Settings' nav: the arrow keys step through its sections (a text field keeps them).

@@ -21,6 +21,7 @@ pub mod draft;
 pub mod editor;
 pub mod files;
 pub mod git_actions;
+pub mod image_viewer;
 pub mod import;
 pub mod issues;
 pub mod link_card;
@@ -85,6 +86,7 @@ pub use git_actions::{
     Cta, DefaultBranchCopy, GitAction, GitActionResult, GitFile, GitNotice, GitPullRequest,
     GitStatus, MenuItem, MenuKind, Quick, RunRequest, ThreadGit,
 };
+pub use image_viewer::{ImageState, ImageView};
 pub use issues::{IssueRef, IssueStatus, IssueTone, ThreadIssues};
 pub use link_card::{LinkAnswer, LinkCard, LinkCardStatus};
 pub use linked::{LinkedHistory, LinkedRead, LinkedThread, RemoteOpening, linked_thread_id};
@@ -1093,6 +1095,8 @@ pub struct AppState {
     composer_reset: Option<String>,
     /// Thumbnails of the images messages carry, by attachment id.
     previews: HashMap<String, Preview>,
+    /// The image open in the viewer (IMG1).
+    image_viewer: Option<image_viewer::OpenImage>,
     /// What each linked issue looked like when last read.
     issue_states: issues::IssueStates,
     /// Fetches the model wants made; the view hands them to the backend.
