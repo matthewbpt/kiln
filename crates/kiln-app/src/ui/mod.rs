@@ -17,6 +17,7 @@ mod editor;
 mod environment_dialog;
 mod files;
 mod git_actions;
+mod image_viewer;
 mod import_wizard;
 mod issues;
 mod keymap;
@@ -99,6 +100,10 @@ actions!(
         SelectPreviousThread,
         ToggleSettled,
         CloseOverlay,
+        PreviousImage,
+        NextImage,
+        ViewerFocusNext,
+        ViewerFocusPrevious,
         ComposerMenuNext,
         ComposerMenuPrevious,
         ComposerMenuAccept,
@@ -223,6 +228,12 @@ pub struct Workspace {
     settings_nav: crate::model::settings_nav::SettingsNav,
     /// Settings' own focus, so its nav takes the arrow keys.
     settings_focus: FocusHandle,
+    /// The image viewer's controls, and what had focus before it opened (`Some` while open; the
+    /// inner `None` when nothing had).
+    viewer_focus: image_viewer::ViewerFocus,
+    viewer_return_focus: Option<Option<FocusHandle>>,
+    /// Focus of each image thumbnail in the transcript, by element id.
+    thumbnail_focus: HashMap<SharedString, FocusHandle>,
     /// Settings → Usage: what it shows and what it has read.
     usage: crate::model::usage_page::UsagePage,
     usage_filter: Option<usage_page::UsageFilter>,
@@ -326,12 +337,19 @@ impl Workspace {
             }
         });
 
-        // The elapsed time of the open thread's background work counts seconds (T3's
-        // `tickTextContent`); nothing redraws while there is none.
+        // The elapsed time of the open thread's background work, or of the subagent it is,
+        // counts seconds (T3's `tickTextContent`); nothing redraws while there is none.
         let background_ticker = cx.spawn(async move |this, cx| {
             loop {
                 let ticking = this.update(cx, |this, cx| {
-                    if this.state.background_tick(Utc::now()).is_some() {
+                    let subagent_live = this
+                        .state
+                        .selected()
+                        .is_some_and(|id| this.state.subagent_is_live(id));
+                    if this.state.background_tick(Utc::now()).is_some()
+                        || subagent_live
+                        || this.state.right_panel().shows_tasks()
+                    {
                         cx.notify();
                     }
                 });
@@ -441,6 +459,9 @@ impl Workspace {
             settings_open: false,
             settings_nav: Default::default(),
             settings_focus: cx.focus_handle(),
+            viewer_focus: image_viewer::ViewerFocus::new(cx),
+            viewer_return_focus: None,
+            thumbnail_focus: HashMap::new(),
             usage: Default::default(),
             usage_filter: None,
             scheduled: None,
@@ -990,6 +1011,11 @@ impl Workspace {
     }
 
     fn has_dialog_open(&self) -> bool {
+        self.other_dialog_open() || self.image_viewer_open()
+    }
+
+    /// Any full-window dialog but the image viewer, which closes when one opens.
+    fn other_dialog_open(&self) -> bool {
         self.settings_open
             || self.scheduled.is_some()
             || self.branch_picker.is_some()
@@ -1013,6 +1039,8 @@ impl Workspace {
             self.close_confirm(cx);
         } else if self.state.pending_revert().is_some() {
             self.close_revert(cx);
+        } else if self.image_viewer_open() {
+            self.close_image_viewer(window, cx);
         } else if self.inline_rename.is_some() {
             self.cancel_inline_rename(window, cx);
         } else if self.custom_snooze.is_some() {
@@ -1130,6 +1158,7 @@ impl Render for Workspace {
         if self.worktree_picker.is_some() && !self.state.draft_worktrees_open() {
             self.close_worktree_picker(window, cx);
         }
+        self.sync_image_viewer(window, cx);
         let tokens = *cx.tokens();
         self.chrome = window_frame::Chrome::of(window, cx);
         let radii = gpui_kit::component::window_corner_radii(window, cx);
@@ -1139,7 +1168,12 @@ impl Render for Workspace {
             .rounded_tl(radii.top_left)
             .rounded_bl(radii.bottom_left);
         let window_controls = self.render_window_controls(&tokens, window, cx);
-        let main = self.render_main(window, cx);
+        let tasks = self
+            .state
+            .selected()
+            .map_or_else(Vec::new, |id| self.state.tasks(id));
+        let task_counts = crate::model::TaskCounts::of(&tasks);
+        let main = self.render_main(task_counts, window, cx);
         let main = if self.right_panel_shown() {
             main
         } else {
@@ -1242,7 +1276,7 @@ impl Render for Workspace {
                     ),
             )
             .child(main)
-            .children(self.render_right_panel(window, cx))
+            .children(self.render_right_panel(&tasks, task_counts.active, window, cx))
             .children(window_controls)
             .when(self.settings_open, |d| {
                 d.child(self.render_settings(window, cx))
@@ -1293,6 +1327,9 @@ impl Render for Workspace {
             })
             .when(self.state.pending_revert().is_some(), |d| {
                 d.child(self.render_revert(window, cx))
+            })
+            .when_some(self.state.image_view(), |d, view| {
+                d.child(self.render_image_viewer(view, window, cx))
             })
             .when(!self.state.toasts().is_empty(), |d| {
                 d.child(self.render_toasts(cx))

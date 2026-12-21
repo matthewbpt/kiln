@@ -23,8 +23,19 @@ impl CodexReplay {
                 transcript.protocol
             )));
         }
-        let steps = translate(&transcript.entries);
-        let script = ReplayScript::new(steps, Box::new(|_| None));
+        let steps = translate(&transcript.entries, &transcript.metadata);
+        let model = transcript.metadata["model"].clone();
+        let records_model_lookup = transcript.entries.iter().any(|entry| {
+            matches!(entry, TranscriptEntry::ExpectOutbound { frame, .. } if frame["method"] == "thread/read")
+        });
+        let script = ReplayScript::new(
+            steps,
+            Box::new(move |frame| {
+                (!records_model_lookup && frame["method"] == "thread/read").then(|| {
+                json!({"id": frame["id"], "result": {"thread": {"id": frame["params"]["threadId"]}, "model": model}})
+            })
+            }),
+        );
         Ok(Self { transcript, script })
     }
 
@@ -93,7 +104,7 @@ fn launch_step() -> ReplayStep {
     }
 }
 
-fn translate(entries: &[TranscriptEntry]) -> Vec<ReplayStep> {
+fn translate(entries: &[TranscriptEntry], metadata: &Value) -> Vec<ReplayStep> {
     let mut steps = vec![launch_step()];
     for (index, entry) in entries.iter().enumerate() {
         match entry {
@@ -116,7 +127,7 @@ fn translate(entries: &[TranscriptEntry]) -> Vec<ReplayStep> {
             }),
             TranscriptEntry::ExpectOutbound { label, frame } => steps.push(ReplayStep::Expect {
                 label: label.clone().unwrap_or_default(),
-                frame: relax(frame.clone()),
+                frame: relax(frame.clone(), metadata),
                 reply: None,
             }),
         }
@@ -125,12 +136,22 @@ fn translate(entries: &[TranscriptEntry]) -> Vec<ReplayStep> {
 }
 
 /// Wildcards what the adapter chooses itself and the recording pinned another way.
-fn relax(mut frame: Value) -> Value {
+fn relax(mut frame: Value, metadata: &Value) -> Value {
     match frame["method"].as_str() {
         Some("initialize") => {
             frame["params"]["clientInfo"]["version"] = json!("<any>");
         }
-        Some("thread/start" | "thread/resume") => {
+        Some("thread/start" | "thread/resume") if frame["params"]["config"].is_object() => {
+            if let Some(config) = frame["params"]["config"].as_object_mut() {
+                for key in metadata["recorderThreadConfigKeys"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                {
+                    config.remove(key);
+                }
+            }
             frame["params"]["config"]["shell_environment_policy.set.T3CODE_THREAD_ID"] =
                 json!("<any>");
         }

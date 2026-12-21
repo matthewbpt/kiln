@@ -13,13 +13,14 @@ use tokio::task::JoinHandle;
 use super::args::permission_mode;
 use super::mcp::{McpStatus, parse_statuses, pasted_url};
 use super::models::reported_models;
+use super::subagents::{Route, Subagents};
 use super::turn::{ActiveTurn, Events};
 use super::usage;
 use crate::background::{
     BackgroundKind, BackgroundReport, BackgroundTask, NoticeOutcome, WakeNotice,
 };
 use crate::error::{ProviderError, Result};
-use crate::events::{ProviderEvent, ProviderSessionState, SessionStatus};
+use crate::events::{ItemStatus, ProviderEvent, ProviderSessionState, SessionStatus, TurnStatus};
 use crate::models::ProviderModel;
 use base64::Engine as _;
 
@@ -87,6 +88,7 @@ impl ClaudeSession {
             reports: Vec::new(),
             controls: HashMap::new(),
             mcp: McpSignIns::default(),
+            subagents: Subagents::default(),
         };
         let initialize = initialize_request(input);
         let actor = tokio::spawn(actor.run(command_rx, initialize));
@@ -317,6 +319,8 @@ struct Actor {
     /// Callers waiting on a control request's reply, by request id.
     controls: HashMap<String, oneshot::Sender<Result<Value>>>,
     mcp: McpSignIns,
+    /// Claude's own subagents and their child threads' conversations.
+    subagents: Subagents,
 }
 
 /// Which MCP servers need a sign-in, and which of those the thread was told about.
@@ -376,6 +380,9 @@ impl Actor {
                     Some(command) => self.on_command(command).await,
                     // The session handle was closed: dropping the transport stops the process.
                     None => {
+                        let mut out = Vec::new();
+                        self.subagents.end_all(ItemStatus::Cancelled, &mut out);
+                        self.emit(out);
                         self.session_status(SessionStatus::Stopped, None);
                         return;
                     }
@@ -638,6 +645,7 @@ impl Actor {
                     .map(|i| self.background.remove(i));
                 let changed = running.is_some();
                 let running = running.or_else(|| self.ended.remove(task_id));
+                let known = running.is_some();
                 let tool_use_id = frame["tool_use_id"].as_str();
                 let report = BackgroundReport {
                     kind: running.as_ref().map_or_else(
@@ -653,7 +661,9 @@ impl Actor {
                     },
                     exit_code: frame["summary"].as_str().and_then(exit_code),
                 };
-                if self.turn.is_none() {
+                // Only background work reports back; a subagent's own reports to it, not the
+                // root (`CA:11593-11603`).
+                if self.turn.is_none() && known && !self.subagents.is_nested(task_id) {
                     self.reports.push(report);
                 }
                 if changed {
@@ -737,9 +747,20 @@ impl Actor {
         self.emit(vec![ProviderEvent::WakeRequested { notice, detail }]);
     }
 
+    /// Shows a frame to the subagents; whether the conversation itself still sees it.
+    fn feed_subagents(&mut self, frame: &Value, out: &mut Events) -> Route {
+        let turn = self.turn.as_ref().map(|t| t.turn_id.as_str());
+        self.subagents
+            .on_frame(frame, turn, self.model.as_deref(), out)
+    }
+
     /// Feeds a frame to the running turn, ending it on its terminal.
     fn feed_turn(&mut self, frame: &Value) {
         let mut out = Vec::new();
+        if self.feed_subagents(frame, &mut out) == Route::Consumed {
+            self.emit(out);
+            return;
+        }
         let terminal = self
             .turn
             .as_mut()
@@ -747,6 +768,14 @@ impl Actor {
         if let Some(terminal) = terminal {
             if let Some(turn) = self.turn.take() {
                 self.context_window = turn.context_window().or(self.context_window);
+            }
+            // A stopped turn stops the subagents it launched (`ORC:13248-13310`).
+            if terminal.status == TurnStatus::Interrupted {
+                self.subagents.end_turn(
+                    &terminal.provider_turn_id,
+                    ItemStatus::Interrupted,
+                    &mut out,
+                );
             }
             out.push(ProviderEvent::TurnTerminal(terminal));
         }
@@ -776,6 +805,12 @@ impl Actor {
         self.control_request(json!({"subtype": "interrupt"}))
             .await?;
         self.active_turn(turn_id)?.mark_interrupted();
+        // A stop ends the subagents the turn launched at once (`ORC:13248-13310`), whatever
+        // Claude does next.
+        let mut out = Vec::new();
+        self.subagents
+            .end_turn(turn_id, ItemStatus::Interrupted, &mut out);
+        self.emit(out);
         Ok(())
     }
 
@@ -836,7 +871,14 @@ impl Actor {
                     self.request_mcp_status().await;
                 }
                 if self.turn.is_none() {
-                    self.on_idle_frame(frame);
+                    // A background subagent keeps working between turns: its child thread
+                    // fills in as it goes.
+                    let mut out = Vec::new();
+                    let route = self.feed_subagents(&frame, &mut out);
+                    self.emit(out);
+                    if route == Route::Parent {
+                        self.on_idle_frame(frame);
+                    }
                 } else {
                     self.feed_turn(&frame);
                 }
@@ -936,11 +978,20 @@ impl Actor {
             self.fail_handshake();
             return;
         }
+        let mut out = Vec::new();
+        // Subagents still running died with Claude: cancelled if their turn was stopped.
+        let stopped = self.turn.as_ref().is_some_and(ActiveTurn::is_interrupted);
+        let status = if stopped {
+            ItemStatus::Cancelled
+        } else {
+            ItemStatus::Failed
+        };
+        self.subagents.end_all(status, &mut out);
         let Some(mut turn) = self.turn.take() else {
+            self.emit(out);
             self.session_status(SessionStatus::Stopped, None);
             return;
         };
-        let mut out = Vec::new();
         let terminal = turn.on_exit(self.transport.diagnostics(), &mut out);
         let failed = terminal.failure.clone();
         out.push(ProviderEvent::TurnTerminal(terminal));

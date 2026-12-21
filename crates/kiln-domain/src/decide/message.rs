@@ -5,7 +5,7 @@ use kiln_protocol::ids::{CommandId, RunId};
 use kiln_protocol::orchestration::{
     Actor, CreationSource, DeliveryIntent, DispatchMode, EventBody, InputIntent, MessageDispatch,
     ProviderThread, ProviderTurnStatus, Run, RunStatus, SettledOverride, ThreadChange,
-    ThreadProjection, ThreadRelationship,
+    ThreadProjection,
 };
 
 use crate::build::{
@@ -30,19 +30,14 @@ enum Mode {
 }
 
 pub(crate) fn dispatch(ctx: &mut Ctx, message: &MessageDispatch) -> Result<(), Rejection> {
-    reject_unsupported(message)?;
     let thread = &ctx.projection.thread;
+    // A provider-native subagent is read-only: it cannot receive messages (`ORC:7362-7381`).
+    if crate::is_provider_native_subagent_thread(thread) {
+        return Err(Rejection::SubagentReadOnly(thread.id.clone()));
+    }
+    reject_unsupported(message)?;
     if thread.archived_at.is_some() {
         return Err(Rejection::ThreadArchived(thread.id.clone()));
-    }
-    // A provider-native subagent is read-only: it cannot receive messages.
-    if thread.lineage.relationship_to_parent == Some(ThreadRelationship::Subagent)
-        && thread.creation_source == CreationSource::Provider
-    {
-        return Err(Rejection::Invalid(format!(
-            "Thread {} is a provider-native subagent and takes no messages.",
-            thread.id
-        )));
     }
     if message.model_selection.as_ref().is_some_and(|selection| {
         selection.instance_id != ctx.projection.thread.provider_instance_id

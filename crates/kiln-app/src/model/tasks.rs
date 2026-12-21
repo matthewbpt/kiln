@@ -10,7 +10,7 @@
 //! subagent, with its status, model and (for most) the child thread. Children the projection has
 //! not told us about yet still show, built from their shell.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 
@@ -25,6 +25,10 @@ mod tests;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TaskStatus {
     Working,
+    Queued,
+    Starting,
+    Idle,
+    Reverted,
     Waiting,
     Done,
     Failed,
@@ -34,16 +38,23 @@ pub enum TaskStatus {
 impl TaskStatus {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Working => "Working",
+            Self::Working => "Running",
+            Self::Queued => "Queued",
+            Self::Starting => "Starting",
+            Self::Idle => "Idle",
+            Self::Reverted => "Reverted",
             Self::Waiting => "Waiting",
             Self::Done => "Done",
             Self::Failed => "Failed",
-            Self::Cancelled => "Cancelled",
+            Self::Cancelled => "Stopped",
         }
     }
 
     pub fn is_active(self) -> bool {
-        matches!(self, Self::Working | Self::Waiting)
+        matches!(
+            self,
+            Self::Working | Self::Waiting | Self::Starting | Self::Queued
+        )
     }
 }
 
@@ -63,7 +74,6 @@ pub struct TaskDetail {
     pub prompt: String,
     pub progress: Option<String>,
     pub result: Option<String>,
-    pub completed_at: Option<DateTime<Utc>>,
 }
 
 /// One entry of a thread's Tasks list.
@@ -81,21 +91,53 @@ pub struct Task {
     pub native: bool,
     /// The machine it runs on; filled in by [`AppState::tasks`].
     pub machine: Option<String>,
-    /// A later task on the same thread as an earlier one: the parent sent to its finished child
-    /// again, which T3 records as a fresh task (`recordSubagentFollowup`,
-    /// `RemoteDelegation.followUp`). Filled in by [`AppState::tasks`].
-    pub follow_up: bool,
+    pub tree: TaskTreeInfo,
+    pub depth: usize,
+    pub child_count: usize,
     pub remote: Option<RemoteTask>,
     pub started_at: Option<DateTime<Utc>>,
-    /// The result, or how far it got.
-    pub summary: Option<String>,
     /// What the projection's subagent row says, when the task came from one.
     pub detail: Option<TaskDetail>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TaskTreeInfo {
+    pub parent_node: Option<String>,
+    pub updated_at: Option<DateTime<Utc>>,
+    pub completed_at: Option<DateTime<Utc>>,
+    pub rolled_back: bool,
+    pub branch: Option<String>,
+    pub needs_input: Option<bool>,
+}
+
+impl Task {
+    pub fn status_label(&self) -> &'static str {
+        match self.tree.needs_input {
+            Some(true) => "Needs input",
+            Some(false) => "Needs approval",
+            None => self.status.label(),
+        }
+    }
+
+    fn sort_time(&self) -> Option<DateTime<Utc>> {
+        self.started_at
+            .max(self.tree.completed_at)
+            .max(self.tree.updated_at)
+    }
 }
 
 impl TaskStatus {
     /// The status of a task built from its child's shell, whose thread status is `status`.
     fn of_shell(shell: &ThreadShell, status: ThreadStatus) -> Self {
+        if status != ThreadStatus::Waiting
+            && let Some(status) = shell.activity.subagent_status
+        {
+            return status;
+        }
+        Self::sidebar_shell_status(shell, status)
+    }
+
+    fn sidebar_shell_status(shell: &ThreadShell, status: ThreadStatus) -> Self {
         match status {
             ThreadStatus::Running => Self::Working,
             ThreadStatus::Waiting => Self::Waiting,
@@ -122,6 +164,15 @@ pub struct TaskCounts {
     pub active: usize,
 }
 
+impl TaskCounts {
+    pub fn of(rows: &[Task]) -> Self {
+        Self {
+            total: rows.len(),
+            active: rows.iter().filter(|task| task.status.is_active()).count(),
+        }
+    }
+}
+
 impl Task {
     fn from_shell(shell: &ThreadShell, status: ThreadStatus) -> Self {
         Self {
@@ -131,12 +182,23 @@ impl Task {
             provider: Some(shell.model.provider),
             model: Some(shell.model.model.clone()),
             status: TaskStatus::of_shell(shell, status),
-            native: false,
+            native: shell.lineage.provider_created,
             machine: None,
-            follow_up: false,
+            tree: TaskTreeInfo {
+                updated_at: Some(shell.updated_at),
+                completed_at: (!TaskStatus::of_shell(shell, status).is_active())
+                    .then_some(shell.activity.run_completed_at)
+                    .flatten(),
+                ..Default::default()
+            },
+            depth: 0,
+            child_count: 0,
             remote: None,
-            started_at: Some(shell.created_at),
-            summary: None,
+            started_at: if TaskStatus::of_shell(shell, status).is_active() {
+                shell.activity.activity_run_started_at
+            } else {
+                shell.activity.run_started_at.or(Some(shell.created_at))
+            },
             detail: None,
         }
     }
@@ -151,22 +213,42 @@ fn task_thread(task: &Task) -> Option<(&str, &str)> {
     }
 }
 
-/// Marks every task but the first (earliest started) on each thread as a follow-up.
-fn mark_follow_ups(tasks: &mut [Task]) {
-    let earlier = |a: &Task, b: &Task| (a.started_at, &a.id) < (b.started_at, &b.id);
-    let follow_ups: Vec<bool> = tasks
-        .iter()
-        .map(|task| {
-            task_thread(task).is_some_and(|thread| {
-                tasks
-                    .iter()
-                    .any(|other| task_thread(other) == Some(thread) && earlier(other, task))
-            })
-        })
-        .collect();
-    for (task, follow_up) in tasks.iter_mut().zip(follow_ups) {
-        task.follow_up = follow_up;
+fn preferred_task(candidate: &Task, current: &Task) -> bool {
+    let running = |task: &Task| matches!(task.status, TaskStatus::Working | TaskStatus::Waiting);
+    let time = |task: &Task| task.started_at.or(task.tree.updated_at);
+    if candidate.remote.is_some() {
+        let rank = |task: &Task| {
+            if task.status.is_active() {
+                if task.status == TaskStatus::Queued {
+                    1
+                } else {
+                    2
+                }
+            } else {
+                0
+            }
+        };
+        (
+            rank(candidate),
+            time(candidate),
+            candidate.tree.updated_at,
+            &candidate.id,
+        ) >= (
+            rank(current),
+            time(current),
+            current.tree.updated_at,
+            &current.id,
+        )
+    } else {
+        (running(candidate), time(candidate)) >= (running(current), time(current))
     }
+}
+
+struct TreeEntry {
+    task: Task,
+    parent: ThreadId,
+    launcher: Option<String>,
+    sort_time: Option<DateTime<Utc>>,
 }
 
 impl AppState {
@@ -183,15 +265,17 @@ impl AppState {
         for child in self.threads.values() {
             if let Some(parent) = self.task_parent(&child.id)
                 && selected != Some(&parent.id)
-                && !child.archived
-                && !self.is_linked(&child.id)
+                && self.visible_task_shell(child)
                 && let Some(status) = self.thread_status(&child.id)
             {
-                match TaskStatus::of_shell(child, status) {
+                match TaskStatus::sidebar_shell_status(child, status) {
                     TaskStatus::Waiting => {
                         waiting.insert(&parent.id);
                     }
-                    TaskStatus::Working if parent.activity.running_subagent_count.is_none() => {
+                    status
+                        if status.is_active()
+                            && parent.activity.running_subagent_count.is_none() =>
+                    {
                         parents.insert(&parent.id);
                     }
                     _ => {}
@@ -206,17 +290,23 @@ impl AppState {
                 .get(&parent.id)
                 .into_iter()
                 .flatten()
-                .map(|task| task.status);
+                .filter(|task| !task.tree.rolled_back)
+                .map(|task| match task.status {
+                    TaskStatus::Idle => TaskStatus::Working,
+                    status => status,
+                });
             let shells = self
                 .shell_tasks(&parent.id)
-                .filter(|(child, _)| !child.archived)
-                .map(|(child, status)| TaskStatus::of_shell(child, status));
+                .map(|(child, status)| TaskStatus::sidebar_shell_status(child, status));
             for status in projected.chain(shells) {
                 match status {
                     TaskStatus::Waiting => {
                         waiting.insert(&parent.id);
                     }
-                    TaskStatus::Working if parent.activity.running_subagent_count.is_none() => {
+                    status
+                        if status.is_active()
+                            && parent.activity.running_subagent_count.is_none() =>
+                    {
                         parents.insert(&parent.id);
                     }
                     _ => {}
@@ -236,46 +326,196 @@ impl AppState {
         }
     }
 
-    /// The tasks and subagents `parent` started: working ones first, then the newest.
+    /// The selected projection supplies its own agents. Further descendants come from the full
+    /// shell stream, so opening the tree never subscribes to another thread's projection.
     pub fn tasks(&self, parent: &ThreadId) -> Vec<Task> {
-        let mut tasks = self.tasks.get(parent).cloned().unwrap_or_default();
-        let from_shells: Vec<Task> = self
-            .shell_tasks(parent)
-            .map(|(shell, status)| Task::from_shell(shell, status))
-            .collect();
-        tasks.extend(from_shells);
-        for task in &mut tasks {
-            task.machine = self.task_machine(task);
+        let projected = self.tasks.get(parent).map_or(&[][..], Vec::as_slice);
+        let mut latest = HashMap::new();
+        let mut rolled_back = HashSet::new();
+        let mut entries = Vec::new();
+        for task in projected {
+            if task.tree.rolled_back {
+                rolled_back.extend(task_thread(task));
+            } else if let Some(key) = task_thread(task) {
+                let current = latest.entry(key).or_insert(task);
+                if preferred_task(task, current) {
+                    *current = task;
+                }
+            } else {
+                entries.push(self.tree_entry(task.clone(), parent, None, Some(task.id.clone())));
+            }
         }
-        mark_follow_ups(&mut tasks);
-        tasks.sort_by(|a, b| {
-            b.status
-                .is_active()
-                .cmp(&a.status.is_active())
-                .then(b.started_at.cmp(&a.started_at))
-                .then(a.id.cmp(&b.id))
-        });
-        tasks
+        for task in latest.values() {
+            if self.task_thread_hidden(task) || task.child.as_ref() == Some(parent) {
+                continue;
+            }
+            let shell = task.child.as_ref().and_then(|id| self.threads.get(id));
+            entries.push(self.tree_entry((*task).clone(), parent, shell, Some(task.id.clone())));
+        }
+
+        // Index lineage once, then walk only the selected family. A projected child can arrive
+        // before its shell and still acts as a parent for any descendants already in the stream.
+        let mut children_by_owner = HashMap::<_, Vec<_>>::new();
+        for shell in self
+            .threads
+            .values()
+            .filter(|shell| self.visible_task_shell(shell))
+        {
+            let owner = if shell.lineage.subagent {
+                shell.lineage.parent.as_ref()
+            } else {
+                self.task_parent(&shell.id).map(|owner| &owner.id)
+            };
+            let Some(owner) = owner.filter(|owner| *owner != &shell.id) else {
+                continue;
+            };
+            let key = ("", shell.id.as_str());
+            let shadowed_remote = owner == parent
+                && shell.lineage.delegated_from.is_some()
+                && self.environment_of(&shell.id).is_some_and(|env| {
+                    let key = (env.id.as_str(), shell.id.as_str());
+                    latest.contains_key(&key) || rolled_back.contains(&key)
+                });
+            if !latest.contains_key(&key) && !rolled_back.contains(&key) && !shadowed_remote {
+                children_by_owner.entry(owner).or_default().push(shell);
+            }
+        }
+        let mut owners = vec![parent.clone()];
+        owners.extend(entries.iter().filter_map(|entry| entry.task.child.clone()));
+        let mut seen: HashSet<_> = owners.iter().cloned().collect();
+        let mut cursor = 0;
+        while let Some(owner) = owners.get(cursor).cloned() {
+            for shell in children_by_owner.remove(&owner).into_iter().flatten() {
+                if seen.insert(shell.id.clone()) {
+                    let status = self.thread_status(&shell.id).unwrap_or(ThreadStatus::Idle);
+                    entries.push(self.tree_entry(
+                        Task::from_shell(shell, status),
+                        &owner,
+                        Some(shell),
+                        shell.lineage.launcher_node.clone(),
+                    ));
+                    owners.push(shell.id.clone());
+                }
+            }
+            cursor += 1;
+        }
+        flatten_tree(entries, parent)
     }
 
-    /// How many tasks of `parent` are still going (the Tasks tab's badge).
+    fn tree_entry(
+        &self,
+        mut task: Task,
+        owner: &ThreadId,
+        shell: Option<&ThreadShell>,
+        launcher: Option<String>,
+    ) -> TreeEntry {
+        let mut sort_time = task.sort_time();
+        if let Some(shell) = shell {
+            let shell_title = display_title(shell.title.trim());
+            if !shell_title.is_empty() {
+                task.title = shell_title;
+            }
+            task.provider = task.provider.or(Some(shell.model.provider));
+            if task.model.is_none() {
+                task.model = Some(shell.model.model.clone());
+            }
+            let own_branch = self
+                .threads
+                .get(owner)
+                .and_then(|parent| parent.branch.as_ref());
+            task.tree.branch = shell
+                .branch
+                .clone()
+                .filter(|branch| Some(branch) != own_branch);
+            sort_time = sort_time
+                .max(Some(shell.created_at))
+                .max(Some(shell.updated_at));
+            let later_run = shell
+                .activity
+                .run_started_at
+                .max(shell.activity.run_requested_at)
+                > task
+                    .tree
+                    .completed_at
+                    .or(task.tree.updated_at)
+                    .or(task.started_at);
+            if !task.status.is_active()
+                && (shell.activity.run_active
+                    || shell.activity.subagent_status == Some(TaskStatus::Queued)
+                    || later_run)
+            {
+                let live = Task::from_shell(shell, shell.status());
+                task.status = live.status;
+                task.started_at = live.started_at;
+                task.tree.completed_at = live.tree.completed_at;
+                if let Some(detail) = &mut task.detail {
+                    detail.progress = None;
+                    detail.result = None;
+                }
+            }
+            task.tree.needs_input = shell
+                .activity
+                .pending_request
+                .as_ref()
+                .map(|request| request.is_question)
+                .or(shell.has_pending_approval.then_some(false));
+            if task.tree.needs_input.is_some() {
+                task.status = TaskStatus::Waiting;
+            } else if self.pending_send.contains(&shell.id) {
+                task.status = TaskStatus::Working;
+                task.started_at = None;
+                task.tree.completed_at = None;
+            }
+            task.tree.updated_at = Some(shell.updated_at);
+        }
+        if task.title.trim().is_empty() {
+            task.title = "Subagent".into();
+        }
+        task.machine = self.task_machine(&task);
+        TreeEntry {
+            task,
+            parent: owner.clone(),
+            launcher,
+            sort_time,
+        }
+    }
+
     pub fn active_task_count(&self, parent: &ThreadId) -> usize {
         self.task_counts(parent).active
     }
 
-    /// What [`Self::tasks`] counts, without building the list (the UI reads it every frame).
     pub fn task_counts(&self, parent: &ThreadId) -> TaskCounts {
-        let rows = self.tasks.get(parent).map_or(&[][..], Vec::as_slice);
-        let from_shells = self
-            .shell_tasks(parent)
-            .map(|(shell, status)| TaskStatus::of_shell(shell, status));
-        rows.iter().map(|task| task.status).chain(from_shells).fold(
-            TaskCounts::default(),
-            |counts, status| TaskCounts {
-                total: counts.total + 1,
-                active: counts.active + usize::from(status.is_active()),
-            },
-        )
+        TaskCounts::of(&self.tasks(parent))
+    }
+
+    fn visible_task_shell(&self, shell: &ThreadShell) -> bool {
+        !shell.archived && !shell.lineage.side_chat && !self.is_linked(&shell.id)
+    }
+
+    fn task_thread_hidden(&self, task: &Task) -> bool {
+        if let Some(id) = &task.child {
+            return self.removed_task_threads.contains_key(id)
+                || self
+                    .threads
+                    .get(id)
+                    .is_some_and(|shell| !self.visible_task_shell(shell));
+        }
+        let Some(remote) = &task.remote else {
+            return false;
+        };
+        let id = ThreadId::new(&remote.thread_id);
+        let same_environment = |env: &super::EnvironmentId| env.as_str() == remote.environment_id;
+        self.removed_task_threads
+            .get(&id)
+            .and_then(Option::as_ref)
+            .is_some_and(same_environment)
+            || (self
+                .environment_of(&id)
+                .is_some_and(|env| same_environment(&env.id))
+                && self
+                    .threads
+                    .get(&id)
+                    .is_some_and(|shell| !self.visible_task_shell(shell)))
     }
 
     /// The children of `parent` its projection does not list (yet), with their thread status:
@@ -298,8 +538,7 @@ impl AppState {
             })
             // A projection row for the child wins.
             .filter(move |thread| !rows.iter().any(|t| t.child.as_ref() == Some(&thread.id)))
-            // A read of a task on another machine is that task's row already.
-            .filter(|thread| !self.is_linked(&thread.id))
+            .filter(|thread| self.visible_task_shell(thread))
             .map(|thread| {
                 let status = self.thread_status(&thread.id).unwrap_or(ThreadStatus::Idle);
                 (thread, status)
@@ -449,40 +688,53 @@ pub fn detail_preview(
     Some(format!("{}…", cut.trim_end()))
 }
 
-/// The line a follow-up row shows: that it is one, and the first line of what was sent.
-pub fn follow_up_label(task: &Task) -> Option<String> {
-    if !task.follow_up {
-        return None;
-    }
-    let sent = task
-        .detail
-        .as_ref()
-        .and_then(|d| d.prompt.trim().lines().next())
-        .map(str::trim)
-        .filter(|line| !line.is_empty());
-    Some(match sent {
-        Some(line) => format!("Follow-up: {line}"),
-        None => "Follow-up".to_owned(),
-    })
-}
-
-/// How long a task ran, or has been running: "45s", "3m 12s", "1h 5m".
+/// How long an agent ran, or has been running.
 pub fn elapsed_label(task: &Task, now: DateTime<Utc>) -> Option<String> {
     let started = task.started_at?;
-    let end = match task.status.is_active() {
-        true => now,
-        false => task
-            .detail
-            .as_ref()
-            .and_then(|d| d.completed_at)
-            .unwrap_or(now),
+    let end = if task.status.is_active() {
+        now
+    } else {
+        task.tree.completed_at.or(task.tree.updated_at)?
     };
-    let seconds = (end - started).num_seconds().max(0);
-    Some(match seconds {
+    Some(compact_duration((end - started).num_seconds().max(0)))
+}
+
+pub fn compact_duration(seconds: i64) -> String {
+    match seconds {
         0..=59 => format!("{seconds}s"),
-        60..=3599 => format!("{}m {}s", seconds / 60, seconds % 60),
-        _ => format!("{}h {}m", seconds / 3600, seconds % 3600 / 60),
-    })
+        60..=3599 => format!("{}m", seconds / 60),
+        3600..=35999 => format!("{}h {}m", seconds / 3600, seconds % 3600 / 60),
+        _ => format!("{}h", seconds / 3600),
+    }
+}
+
+pub fn summarize_tasks(tasks: &[Task]) -> String {
+    let mut counts = [0; 5];
+    for task in tasks {
+        let index = match task.status {
+            TaskStatus::Queued
+            | TaskStatus::Starting
+            | TaskStatus::Working
+            | TaskStatus::Waiting => 0,
+            TaskStatus::Done => 1,
+            TaskStatus::Failed => 2,
+            TaskStatus::Cancelled | TaskStatus::Reverted => 3,
+            TaskStatus::Idle => 4,
+        };
+        counts[index] += 1;
+    }
+    counts
+        .into_iter()
+        .zip(["working", "done", "failed", "stopped", "idle"])
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, label)| format!("{count} {label}"))
+        .chain(std::iter::once(format!(
+            "{} subagent{}",
+            tasks.len(),
+            if tasks.len() == 1 { "" } else { "s" }
+        )))
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 impl AppState {
@@ -498,7 +750,97 @@ impl AppState {
 
     /// The task whose detail the Tasks view shows for `parent`, as it stands now.
     pub fn task_detail(&self, parent: &ThreadId) -> Option<Task> {
-        let id = self.task_details.get(parent)?;
-        self.tasks(parent).into_iter().find(|task| &task.id == id)
+        self.task_detail_from(parent, &self.tasks(parent)).cloned()
     }
+
+    pub fn task_detail_from<'a>(&self, parent: &ThreadId, tasks: &'a [Task]) -> Option<&'a Task> {
+        let id = self.task_details.get(parent)?;
+        tasks.iter().find(|task| &task.id == id)
+    }
+}
+
+/// Resolve launcher and lineage edges, then aggregate and sort the branches bottom-up.
+/// The traversal is iterative so deep families do not consume the call stack.
+fn flatten_tree(entries: Vec<TreeEntry>, root: &ThreadId) -> Vec<Task> {
+    let root_index = entries.len();
+    let mut children = vec![Vec::new(); root_index + 1];
+    let by_thread: HashMap<_, _> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| Some((entry.task.child.as_ref()?, index)))
+        .collect();
+    let by_launcher: HashMap<_, _> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| &entry.parent == root && entry.task.remote.is_none())
+        .filter_map(|(index, entry)| Some((entry.launcher.as_deref()?, index)))
+        .collect();
+    for (index, entry) in entries.iter().enumerate() {
+        let native_parent = entry
+            .task
+            .tree
+            .parent_node
+            .as_deref()
+            .filter(|_| entry.task.native && entry.task.remote.is_none())
+            .and_then(|id| by_launcher.get(id).copied())
+            .filter(|&parent| index != parent);
+        let lineage_parent = if &entry.parent == root {
+            Some(root_index)
+        } else {
+            by_thread.get(&entry.parent).copied()
+        };
+        if let Some(parent) = native_parent.or(lineage_parent) {
+            children[parent].push(index);
+        }
+    }
+
+    let mut order = vec![root_index];
+    let mut cursor = 0;
+    while let Some(&index) = order.get(cursor) {
+        order.extend(&children[index]);
+        cursor += 1;
+    }
+
+    let mut active = vec![false; root_index];
+    for index in order.into_iter().rev() {
+        children[index].sort_by(|&a, &b| {
+            let key = |n: usize| {
+                let task = &entries[n].task;
+                match (&task.child, &task.remote) {
+                    (Some(child), _) => ("thread", "", child.as_str()),
+                    (_, Some(remote)) => (
+                        "remote",
+                        remote.environment_id.as_str(),
+                        remote.thread_id.as_str(),
+                    ),
+                    _ => ("subagent", "", task.id.as_str()),
+                }
+            };
+            active[b]
+                .cmp(&active[a])
+                .then(entries[b].sort_time.cmp(&entries[a].sort_time))
+                .then(key(a).cmp(&key(b)))
+        });
+        if index != root_index {
+            active[index] = entries[index].task.status.is_active()
+                || children[index].iter().any(|&child| active[child]);
+        }
+    }
+
+    let mut entries: Vec<_> = entries.into_iter().map(|entry| Some(entry.task)).collect();
+    let mut pending = vec![(root_index, 0)];
+    let mut rows = Vec::new();
+    while let Some((index, depth)) = pending.pop() {
+        let depth = if index == root_index {
+            depth
+        } else {
+            let mut row = entries[index].take().expect("each row has one parent");
+            row.depth = depth;
+            row.child_count = children[index].len();
+            rows.push(row);
+            depth + 1
+        };
+        pending.extend(children[index].iter().rev().map(|&child| (child, depth)));
+    }
+    rows
 }

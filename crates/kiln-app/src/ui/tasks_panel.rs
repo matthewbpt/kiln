@@ -1,4 +1,4 @@
-//! The Tasks view of the right panel: the tasks and subagents the selected thread started.
+//! The Subagents view of the right panel, including descendants of the selected thread’s agents.
 //!
 //! Tasks are not in the thread list (T3 keeps them inside their parent). This is where they are
 //! found and opened: each row names the task, the model it runs on, the machine and how far it
@@ -14,18 +14,18 @@ use super::Workspace;
 use super::diff_panel::centered;
 use super::right_panel::TOOLBAR_HEIGHT;
 use crate::model::{
-    PanelView, RemoteOpening, Task, TaskCounts, TaskStatus, ThreadId, detail_preview,
-    elapsed_label, follow_up_label,
+    PanelView, RemoteOpening, Task, TaskCounts, TaskStatus, ThreadId, compact_duration,
+    detail_preview, elapsed_label, summarize_tasks,
 };
 use crate::theme::Tokens;
 
 fn status_color(status: TaskStatus, tokens: &Tokens) -> Hsla {
     match status {
-        TaskStatus::Working => tokens.info,
-        TaskStatus::Waiting => tokens.warning_foreground,
+        status if status.is_active() => tokens.info,
         TaskStatus::Done => tokens.success,
         TaskStatus::Failed => tokens.error_foreground,
-        TaskStatus::Cancelled => tokens.muted_foreground,
+        TaskStatus::Idle => tokens.muted_foreground.opacity(0.5),
+        _ => tokens.muted_foreground.opacity(0.6),
     }
 }
 
@@ -100,9 +100,10 @@ impl Workspace {
         self.open_task(&parent, &task, window, cx);
     }
 
-    /// The Tasks view's toolbar (how many tasks, how many going) and body.
+    /// The Subagents tree and its footer, or the selected agent’s detail pane.
     pub(super) fn render_tasks_view(
         &mut self,
+        tasks: &[Task],
         tokens: &Tokens,
         cx: &mut Context<Self>,
     ) -> (Option<Div>, AnyElement) {
@@ -113,174 +114,296 @@ impl Workspace {
                     div()
                         .text_sm()
                         .text_color(tokens.muted_foreground)
-                        .child("Select a thread to see its tasks."),
+                        .child("Select a thread to see its subagents."),
                     tokens,
                 ),
             );
         };
-        if let Some(task) = self.state.task_detail(&thread) {
-            return self.render_task_detail(&thread, &task, tokens, cx);
+        if let Some(task) = self.state.task_detail_from(&thread, tasks) {
+            return self.render_task_detail(&thread, task, tokens, cx);
         }
-        let tasks = self.state.tasks(&thread);
-        let working = tasks.iter().filter(|t| t.status.is_active()).count();
-        let summary = match (tasks.len(), working) {
-            (0, _) => String::new(),
-            (n, 0) => format!("{n} task{}", if n == 1 { "" } else { "s" }),
-            (n, w) => format!("{n} task{} · {w} working", if n == 1 { "" } else { "s" }),
-        };
-
-        let body: AnyElement = if tasks.is_empty() {
+        let now = chrono::Utc::now();
+        let body = if tasks.is_empty() {
             centered(
                 div()
-                    .max_w(px(300.))
+                    .id("subagents-empty")
+                    .test_support()
                     .text_sm()
-                    .text_center()
                     .text_color(tokens.muted_foreground)
-                    .child("No tasks yet. Tasks and subagents this thread starts show up here."),
+                    .child("No subagents yet"),
                 tokens,
             )
         } else {
             let rows = tasks
                 .iter()
-                .map(|task| self.task_row(&thread, task, tokens, cx));
+                .map(|task| self.task_row(&thread, task, now, tokens, cx));
+            let footer = summarize_tasks(tasks);
             div()
-                .id("tasks-list")
-                .test_support()
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
                 .flex()
                 .flex_col()
-                .p_2()
-                .gap_1()
-                .children(rows)
+                .flex_1()
+                .min_h_0()
+                .child(
+                    div()
+                        .id("tasks-list")
+                        .test_support()
+                        .role(gpui::Role::List)
+                        .aria_label("Subagents")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .p_2()
+                        .children(rows),
+                )
+                .child(
+                    div()
+                        .id("subagents-footer")
+                        .test_support()
+                        .role(gpui::Role::Label)
+                        .aria_label(footer.clone())
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .h(px(TOOLBAR_HEIGHT))
+                        .px_3()
+                        .border_t_1()
+                        .border_color(tokens.border)
+                        .text_xs()
+                        .text_color(tokens.muted_foreground)
+                        .child(footer),
+                )
                 .into_any_element()
         };
-        let toolbar = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .h(px(TOOLBAR_HEIGHT))
-            .px_3()
-            .border_b_1()
-            .border_color(tokens.border)
-            .text_xs()
-            .text_color(tokens.muted_foreground)
-            .child(summary);
-        (Some(toolbar), body)
+        (None, body)
     }
 
     fn task_row(
         &self,
         parent: &ThreadId,
         task: &Task,
+        now: chrono::DateTime<chrono::Utc>,
         tokens: &Tokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let color = status_color(task.status, tokens);
         let openable = Self::task_opens(task).then(|| (parent.clone(), task.clone()));
-        let detail = task_detail(task);
-        let kind = match (task.native, &task.remote) {
-            (true, _) => Some("Subagent"),
-            (false, Some(_)) => Some("Runs on another machine"),
-            _ => None,
+        let row_id = task
+            .child
+            .as_ref()
+            .map_or(task.id.as_str(), ThreadId::as_str);
+        let indent = task.depth.min(3) as f32 * 20.;
+        let status = task.status_label();
+        let elapsed = elapsed_label(task, now);
+        let trailing = match elapsed {
+            Some(elapsed) if task.status.is_active() || task.status == TaskStatus::Failed => {
+                format!("{status} · {elapsed}")
+            }
+            Some(elapsed) => elapsed,
+            None => status.to_owned(),
         };
-        let follow_up = follow_up_label(task);
-        // A follow-up shares its thread with the task before it, so it is named by its own id.
-        let row_id = match (&task.child, task.follow_up) {
-            (Some(child), false) => child.as_str(),
-            _ => task.id.as_str(),
+        let trailing_color = if task.status.is_active() || task.status == TaskStatus::Failed {
+            status_color(task.status, tokens)
+        } else {
+            tokens.muted_foreground
         };
+        let preview = task.detail.as_ref().and_then(|detail| {
+            detail_preview(
+                task.status,
+                detail.result.as_deref(),
+                detail.progress.as_deref(),
+            )
+        });
+        let age = (!task.status.is_active() && task.status != TaskStatus::Idle)
+            .then_some(task.tree.updated_at)
+            .flatten()
+            .map(|at| {
+                let seconds = (now - at).num_seconds().max(0);
+                if seconds >= 86_400 {
+                    format!("{}d ago", seconds / 86_400)
+                } else {
+                    format!("{} ago", compact_duration(seconds))
+                }
+            });
+        let remote_badge = match &task.remote {
+            Some(remote) => Some(task.machine.as_deref().unwrap_or(&remote.environment_id)),
+            None => task
+                .child
+                .as_ref()
+                .and_then(|id| self.state.thread(id))
+                .filter(|shell| shell.lineage.delegated_from.is_some())
+                .and(task.machine.as_deref()),
+        }
+        .map(|machine| format!("on {machine}"));
         div()
             .id(SharedString::from(format!("task-{row_id}")))
             .test_support()
+            .relative()
             .flex()
-            .flex_col()
-            .gap_1()
-            .px_3()
+            .items_start()
+            .gap_2()
+            .pl(px(8. + indent))
+            .pr_2()
             .py_2()
             .rounded_md()
-            .border_1()
-            .border_color(tokens.border)
-            .when(openable.is_some(), |d| {
-                d.cursor_pointer().hover(|s| s.bg(tokens.accent))
+            .when(task.depth > 0, |row| {
+                row.child(
+                    div()
+                        .absolute()
+                        .left(px(indent - 7.))
+                        .top_0()
+                        .w(px(10.))
+                        .h(px(20.))
+                        .border_l_1()
+                        .border_b_1()
+                        .border_color(tokens.border),
+                )
             })
             .when_some(openable, |d, (parent, task)| {
-                d.on_click(cx.listener(move |this, _, window, cx| {
-                    this.open_task(&parent, &task, window, cx)
-                }))
+                d.role(gpui::Role::Button)
+                    .aria_label(format!("Open {}, {status}", task.title))
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(tokens.accent))
+                    .focus_visible(|s| s.bg(tokens.accent))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_task(&parent, &task, window, cx)
+                    }))
             })
             .child(
                 div()
+                    .id(SharedString::from(format!("task-avatar-{row_id}")))
+                    .test_support()
+                    .relative()
+                    .flex_none()
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .child(div().flex_none().size(px(8.)).rounded_full().bg(color))
+                    .justify_center()
+                    .size(px(24.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(tokens.border)
+                    .bg(tokens.muted)
+                    .child(super::model_picker::provider_mark(
+                        task.provider,
+                        px(14.),
+                        tokens.foreground,
+                    ))
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(task.title.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_xs()
-                            .text_color(color)
-                            .child(task.status.label()),
+                            .absolute()
+                            .bottom(px(-1.))
+                            .right(px(-1.))
+                            .size(px(8.))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(tokens.background)
+                            .bg(status_color(task.status, tokens)),
                     ),
             )
             .child(
                 div()
-                    .truncate()
-                    .text_xs()
-                    .text_color(tokens.muted_foreground)
-                    .child(detail),
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(task.title.clone()),
+                            )
+                            .when(task.child_count > 0, |line| {
+                                line.child(
+                                    div()
+                                        .id(SharedString::from(format!("task-children-{row_id}")))
+                                        .test_support()
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .text_xs()
+                                        .text_color(tokens.muted_foreground)
+                                        .child(
+                                            Icon::new(gpui_kit::assets::IconName::GitFork).xsmall(),
+                                        )
+                                        .child(task.child_count.to_string()),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_xs()
+                                    .text_color(trailing_color)
+                                    .child(trailing),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_xs()
+                            .text_color(tokens.muted_foreground)
+                            .children(task.model.clone().map(|model| {
+                                div().flex_none().max_w(px(140.)).truncate().child(model)
+                            }))
+                            .children(task.tree.branch.clone().map(|branch| {
+                                div()
+                                    .max_w(px(95.))
+                                    .truncate()
+                                    .rounded_sm()
+                                    .px_1()
+                                    .bg(tokens.muted)
+                                    .child(branch)
+                            }))
+                            .children(remote_badge.map(|badge| {
+                                div()
+                                    .max_w(px(110.))
+                                    .truncate()
+                                    .rounded_sm()
+                                    .px_1()
+                                    .bg(tokens.muted)
+                                    .child(badge)
+                            }))
+                            .child(div().flex_1().min_w_0().truncate().children(preview.map(
+                                |preview| {
+                                    if task.model.is_some()
+                                        || task.tree.branch.is_some()
+                                        || task.remote.is_some()
+                                    {
+                                        format!("· {preview}")
+                                    } else {
+                                        preview
+                                    }
+                                },
+                            )))
+                            .children(age.map(|age| div().flex_none().child(age))),
+                    ),
             )
-            .when_some(follow_up, |d, label| {
-                d.child(
-                    div()
-                        .id(SharedString::from(format!("task-follow-up-{}", task.id)))
-                        .test_support()
-                        .truncate()
-                        .text_xs()
-                        .text_color(tokens.muted_foreground)
-                        .child(label),
-                )
-            })
-            .when_some(kind, |d, kind| {
-                d.child(
-                    div()
-                        .text_xs()
-                        .text_color(tokens.muted_foreground)
-                        .child(kind),
-                )
-            })
-            .when_some(task.summary.clone(), |d, summary| {
-                d.child(
-                    div()
-                        .truncate()
-                        .text_xs()
-                        .text_color(tokens.muted_foreground)
-                        .child(summary),
-                )
-            })
             .into_any_element()
     }
 
     /// The thread header's Tasks button, with how many tasks are still going.
     pub(super) fn tasks_button(
         &self,
-        thread: &ThreadId,
+        counts: TaskCounts,
         tokens: &Tokens,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let TaskCounts {
             total,
             active: working,
-        } = self.state.task_counts(thread);
+        } = counts;
         if total == 0 && !self.tasks_view_open() {
             return None;
         }
@@ -289,6 +412,9 @@ impl Workspace {
             div()
                 .id("toggle-tasks")
                 .test_support()
+                .role(gpui::Role::Button)
+                .aria_label("Subagents")
+                .tab_index(0)
                 .flex_none()
                 .flex()
                 .items_center()
@@ -306,15 +432,14 @@ impl Workspace {
                 .when(active, |d| d.bg(tokens.accent))
                 .hover(|s| s.bg(tokens.accent))
                 .tooltip(|window, cx| {
-                    gpui_kit::component::tooltip::Tooltip::new("Tasks and subagents")
-                        .build(window, cx)
+                    gpui_kit::component::tooltip::Tooltip::new("Subagents").build(window, cx)
                 })
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_tasks(cx)))
                 .child(Icon::new(IconName::Bot).small())
                 .child(if working > 0 {
                     format!("{working} working")
                 } else {
-                    format!("{total} task{}", if total == 1 { "" } else { "s" })
+                    format!("{total} subagent{}", if total == 1 { "" } else { "s" })
                 })
                 .into_any_element(),
         )
@@ -334,6 +459,9 @@ impl Workspace {
             div()
                 .id("back-to-parent")
                 .test_support()
+                .role(gpui::Role::Button)
+                .aria_label(format!("Back to {title}"))
+                .tab_index(0)
                 .flex_none()
                 .flex()
                 .items_center()
@@ -391,6 +519,9 @@ impl Workspace {
                 div()
                     .id("task-detail-back")
                     .test_support()
+                    .role(gpui::Role::Button)
+                    .aria_label("Back to Subagents")
+                    .tab_index(0)
                     .flex()
                     .items_center()
                     .gap_1()
@@ -404,7 +535,7 @@ impl Workspace {
                         cx.notify();
                     }))
                     .child(Icon::new(IconName::ArrowLeft).small())
-                    .child("Tasks"),
+                    .child("Subagents"),
             );
         let origin = if task.native {
             "Started by the provider's own subagent tool"

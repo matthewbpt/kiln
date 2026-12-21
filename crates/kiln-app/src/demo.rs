@@ -1890,6 +1890,7 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
     sidebar_thread.worktree_path = Some("~/.t3/worktrees/kiln/ui1".into());
     sidebar_thread.runtime_mode = RuntimeMode::ApprovalRequired;
     sidebar_thread.has_pending_approval = true;
+    sidebar_thread.activity.running_subagent_count = Some(4);
 
     sidebar_thread.pull_requests = demo_pull_requests(&[(482, PullRequestState::Open)]);
     sidebar_thread.issues =
@@ -1977,7 +1978,7 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
     );
     remote.branch = Some("chore/tokio-bump".into());
 
-    // Tasks the sidebar thread started: they are not in the thread list, only in its Tasks view.
+    // The sidebar thread’s Subagents tree.
     let task_of = |id: &str, parent: &str, title: &str, model: &ModelSelection| {
         let mut task = shell(id, "p-kiln", title, 4, model);
         task.lineage = Lineage {
@@ -1994,15 +1995,19 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
         &codex,
     );
     task_layout.session = Some(SessionStatus::Running);
+    task_layout.activity.run_started_at = Some(mins(4));
     let mut task_tests = task_of(
         "t-task-tests",
         "t-sidebar",
         "Write the thread list tests",
         &ModelSelection::new(ProviderKind::ClaudeAgent, "claude-sonnet-5-5"),
     );
+    task_tests.activity.run_started_at = Some(mins(8));
     task_tests.activity.run_completed_at = Some(mins(6));
     let mut task_composer = task_of("t-task-composer", "t-sidebar", "Port the composer", &codex);
     task_composer.session = Some(SessionStatus::Error);
+    task_composer.activity.run_started_at = Some(mins(9));
+    task_composer.activity.run_completed_at = Some(mins(4));
     task_composer.last_error = Some("Provider exited with status 1".into());
     let mut task_nested = task_of(
         "t-task-nested",
@@ -2011,6 +2016,7 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
         &codex,
     );
     task_nested.session = Some(SessionStatus::Running);
+    task_nested.activity.run_started_at = Some(mins(2));
 
     let item = |id: &str, kind: ItemKind| TranscriptItem {
         turn: Default::default(),
@@ -2692,10 +2698,15 @@ pub fn demo_tasks() -> Vec<Task> {
             status: TaskStatus::Done,
             native: true,
             machine: None,
-            follow_up: false,
+            tree: crate::model::TaskTreeInfo {
+                completed_at: Some(Utc::now() - chrono::Duration::minutes(7)),
+                updated_at: Some(Utc::now() - chrono::Duration::minutes(7)),
+                ..Default::default()
+            },
+            depth: 0,
+            child_count: 0,
             remote: None,
             started_at: Some(Utc::now() - chrono::Duration::minutes(9)),
-            summary: Some("Three call sites, all in ui/sidebar.rs".into()),
             detail: Some(TaskDetail {
                 prompt: "Find every caller of the sidebar builder and report which crate and \
                     function each one sits in. Read only; change nothing."
@@ -2707,7 +2718,6 @@ pub fn demo_tasks() -> Vec<Task> {
                      for the list of listed threads"
                         .into(),
                 ),
-                completed_at: Some(Utc::now() - chrono::Duration::minutes(7)),
             }),
         },
         Task {
@@ -2719,14 +2729,15 @@ pub fn demo_tasks() -> Vec<Task> {
             status: TaskStatus::Working,
             native: false,
             machine: None,
-            follow_up: false,
+            tree: Default::default(),
+            depth: 0,
+            child_count: 0,
             remote: Some(RemoteTask {
                 environment_id: "env-devbox".into(),
                 thread_id: "far-bench".into(),
                 label: None,
             }),
             started_at: Some(Utc::now() - chrono::Duration::minutes(2)),
-            summary: None,
             detail: None,
         },
         // A machine the demo pretends is not answering.
@@ -2739,14 +2750,15 @@ pub fn demo_tasks() -> Vec<Task> {
             status: TaskStatus::Working,
             native: false,
             machine: None,
-            follow_up: false,
+            tree: Default::default(),
+            depth: 0,
+            child_count: 0,
             remote: Some(RemoteTask {
                 environment_id: "env-offline".into(),
                 thread_id: "far-profile".into(),
                 label: Some("Build box".into()),
             }),
             started_at: Some(Utc::now() - chrono::Duration::minutes(4)),
-            summary: None,
             detail: None,
         },
     ]

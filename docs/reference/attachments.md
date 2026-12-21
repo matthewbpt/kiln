@@ -120,9 +120,10 @@ Behaviour notes:
 - Uploads happen when the message is sent, one after another; if one fails the message is not sent
   and the ones already up are deleted. A new-thread draft keeps its attachments until the server has
   the thread, so a refused launch can be resent.
+- Clicking a sent image's thumbnail (or Enter/Space on it) opens it in a full-window viewer (IMG1, `model/image_viewer.rs`, `ui/image_viewer.rs`): the bytes the thumbnail already has, contained and never scaled up, with its name and `(n/m)`; arrows and Left/Right step through that message's images, Escape, the close button or the backdrop close it. A loading or failed image shows a card (Retry asks for a new asset URL), undecodable bytes say so. Only user-message images open. Screenshot: `img/image-viewer.png`.
 - The transcript shows images as 128 px thumbnails (a fixed size, so a row's height does not change
   when the bytes arrive) and files as chips with name and size. A message sent from this computer
-  keeps the bytes it already has; others fetch them through `assets.createUrl`.
+  keeps the bytes it already has (matched to the server's copy by position, then name and size); others fetch them through `assets.createUrl`.
 - Verified against a real T3 server (`kiln-client/tests/real_t3.rs`, `--ignored`): our client uploads
   an image and a file, the real server claims them into the thread, and serves the image back.
 
@@ -137,7 +138,7 @@ Screenshots: `img/attachments-composer.png`, `img/attachments-sent.png`
   when an upload URL is minted (as T3 does) and not at startup.
 - `attachment.cleanup` on thread delete (the effect type is reserved in the outbox; files stay).
 - Question-answer attachments (`attachmentsByQuestionId`) and `t3_attachment_*` MCP tools.
-- Pasted-text attachments (`source: pasted-text`), snap-shot sources, video previews, image zoom,
+- Pasted-text attachments (`source: pasted-text`), snap-shot sources, video previews, image zoom and pan in the viewer, opening composer or agent-reply images,
   HEIC conversion, restoring drafts' attachments across restarts.
 - Drag and drop targets only the composer card (T3 also accepts drops over the thread).
 - A message whose upload fails is not sent, and its composer has already been emptied: the files are

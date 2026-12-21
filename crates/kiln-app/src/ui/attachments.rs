@@ -12,7 +12,7 @@ use gpui_kit::*;
 
 use super::Workspace;
 use crate::model::files::format_bytes;
-use crate::model::{AttachmentKind, ComposerAttachment, ComposerTarget, MessageAttachment};
+use crate::model::{AttachmentKind, ComposerAttachment, ComposerTarget, ItemId, MessageAttachment};
 use crate::theme::{ActiveTokens as _, Tokens};
 
 /// Side of a thumbnail, in the composer and in the transcript (fixed, so a message's height is
@@ -243,17 +243,20 @@ impl Workspace {
     /// What a sent message carries: thumbnails for images, chips for the rest.
     pub(super) fn render_message_attachments(
         &mut self,
+        message: &ItemId,
         attachments: &[MessageAttachment],
         tokens: &Tokens,
+        cx: &mut Context<Self>,
     ) -> Option<Div> {
         if attachments.is_empty() {
             return None;
         }
+        let mut position = 0;
         let tiles: Vec<AnyElement> = attachments
             .iter()
             .map(|attachment| match attachment.kind {
                 AttachmentKind::Image => {
-                    match self.state.attachment_preview(attachment) {
+                    let tile = match self.state.attachment_preview(attachment) {
                         Some(bytes) => {
                             let image =
                                 self.image_for(&attachment.id, &attachment.mime_type, &bytes);
@@ -267,7 +270,33 @@ impl Workspace {
                             tokens,
                         )
                         .into_any_element(),
-                    }
+                    };
+                    // A button that opens the image large (IMG1); `position` counts images only.
+                    let (open, at) = (message.clone(), position);
+                    position += 1;
+                    let id = SharedString::from(format!("message-image-{}-{at}", message.as_str()));
+                    let focus = self
+                        .thumbnail_focus
+                        .entry(id.clone())
+                        .or_insert_with(|| cx.focus_handle().tab_stop(true))
+                        .clone();
+                    div()
+                        .id(id)
+                        .test_support()
+                        .track_focus(&focus)
+                        .role(Role::Button)
+                        .aria_label(format!("Preview {}", attachment.name))
+                        .tab_stop(true)
+                        .flex_none()
+                        .cursor_pointer()
+                        .rounded_lg()
+                        .hover(|s| s.opacity(0.85))
+                        .focus_visible(|s| s.border_2().border_color(tokens.primary))
+                        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                            this.open_image(&open, at, event.is_keyboard(), window, cx)
+                        }))
+                        .child(tile)
+                        .into_any_element()
                 }
                 AttachmentKind::File => {
                     file_chip(&attachment.name, attachment.size_bytes, tokens).into_any_element()

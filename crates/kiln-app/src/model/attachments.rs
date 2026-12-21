@@ -185,13 +185,37 @@ impl MessageAttachment {
 }
 
 /// The server's copy of a message replaces the one shown while it was sent: keep the bytes this
-/// computer already has, so the thumbnails do not blink.
+/// computer already has, so the thumbnails do not blink. The server keeps the order, so the
+/// attachment at the same place with the same name and size is the same picture; one that moved
+/// falls back to the first unclaimed match by name and size.
 pub fn carry_local_bytes(shown: &[MessageAttachment], incoming: &mut [MessageAttachment]) {
-    for attachment in incoming.iter_mut().filter(|a| a.local.is_none()) {
-        attachment.local = shown
-            .iter()
-            .find(|s| s.name == attachment.name && s.size_bytes == attachment.size_bytes)
-            .and_then(|s| s.local.clone());
+    let same = |s: &MessageAttachment, a: &MessageAttachment| {
+        s.name == a.name && s.size_bytes == a.size_bytes
+    };
+    let mut claimed = vec![false; shown.len()];
+    let mut matched: Vec<Option<usize>> = vec![None; incoming.len()];
+    for (ix, attachment) in incoming.iter().enumerate() {
+        if attachment.local.is_none() && shown.get(ix).is_some_and(|s| same(s, attachment)) {
+            claimed[ix] = true;
+            matched[ix] = Some(ix);
+        }
+    }
+    for (ix, attachment) in incoming.iter().enumerate() {
+        if attachment.local.is_none() && matched[ix].is_none() {
+            matched[ix] = shown
+                .iter()
+                .enumerate()
+                .find(|(at, s)| !claimed[*at] && same(s, attachment))
+                .map(|(at, _)| {
+                    claimed[at] = true;
+                    at
+                });
+        }
+    }
+    for (attachment, from) in incoming.iter_mut().zip(matched) {
+        if let Some(from) = from {
+            attachment.local = shown[from].local.clone();
+        }
     }
 }
 
@@ -298,5 +322,25 @@ mod tests {
         carry_local_bytes(&shown, &mut incoming);
         assert_eq!(incoming[0].local.as_deref(), Some(&b"png"[..]));
         assert!(!incoming[0].needs_fetch());
+    }
+
+    #[test]
+    fn two_attachments_alike_in_name_and_size_each_keep_their_own_bytes() {
+        let mut list = ComposerAttachments::default();
+        list.add("shot.png", "image/png", bytes(b"aaa")).unwrap();
+        list.add("shot.png", "image/png", bytes(b"bbb")).unwrap();
+        let (_, shown) = list.take();
+        let from_server = |id: &str| MessageAttachment {
+            id: id.into(),
+            name: "shot.png".into(),
+            mime_type: "image/png".into(),
+            size_bytes: 3,
+            kind: AttachmentKind::Image,
+            local: None,
+        };
+        let mut incoming = vec![from_server("t-1"), from_server("t-2")];
+        carry_local_bytes(&shown, &mut incoming);
+        assert_eq!(incoming[0].local.as_deref(), Some(&b"aaa"[..]));
+        assert_eq!(incoming[1].local.as_deref(), Some(&b"bbb"[..]));
     }
 }

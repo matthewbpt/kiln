@@ -3214,3 +3214,180 @@ fn sign_in_progress_is_kept_per_thread() {
     s.select(&ThreadId::new("b1"));
     assert_eq!(s.mcp_sign_in_phase("linear"), McpSignInPhase::Needed);
 }
+
+// ---- image viewer (IMG1) ---------------------------------------------------------------
+
+fn server_image(id: &str, name: &str) -> MessageAttachment {
+    MessageAttachment {
+        id: id.into(),
+        name: name.into(),
+        mime_type: "image/png".into(),
+        size_bytes: 11,
+        kind: AttachmentKind::Image,
+        local: None,
+    }
+}
+
+fn user_message(id: &str, attachments: Vec<MessageAttachment>) -> Arc<TranscriptItem> {
+    Arc::new(TranscriptItem {
+        turn: Default::default(),
+        id: ItemId::new(id),
+        created_at: t(1),
+        kind: ItemKind::UserMessage {
+            text: "see".into(),
+            attachments,
+        },
+    })
+}
+
+/// Thread a1 selected, showing message m1 with three images and a file.
+fn viewer_state() -> AppState {
+    let mut s = state();
+    s.select(&ThreadId::new("a1"));
+    let file = MessageAttachment {
+        id: "a1-file-txt".into(),
+        name: "n.txt".into(),
+        kind: AttachmentKind::File,
+        ..server_image("", "")
+    };
+    s.apply(Update::ItemUpserted {
+        thread_id: ThreadId::new("a1"),
+        item: user_message(
+            "m1",
+            vec![
+                server_image("a1-1", "one.png"),
+                file,
+                server_image("a1-2", "two.png"),
+                server_image("a1-3", "three.png"),
+            ],
+        ),
+    });
+    s.take_attachment_loads();
+    s
+}
+
+#[test]
+fn an_image_opens_in_the_viewer_and_stepping_wraps_around_the_messages_images() {
+    let mut s = viewer_state();
+    assert!(s.image_view().is_none());
+    s.open_image(&ItemId::new("m1"), 1);
+    let view = s.image_view().expect("open");
+    assert_eq!(
+        (view.name.as_str(), view.position, view.count),
+        ("two.png", 1, 3)
+    );
+    assert_eq!(view.state, ImageState::Loading);
+    s.step_image(1);
+    assert_eq!(s.image_view().unwrap().name, "three.png");
+    s.step_image(1);
+    assert_eq!(s.image_view().unwrap().name, "one.png");
+    s.step_image(-1);
+    assert_eq!(s.image_view().unwrap().name, "three.png");
+    s.close_image();
+    assert!(s.image_view().is_none());
+}
+
+#[test]
+fn the_viewer_shows_what_the_thumbnail_has_and_retry_asks_again_only_after_a_failure() {
+    let mut s = viewer_state();
+    s.open_image(&ItemId::new("m1"), 0);
+    assert_eq!(s.retry_image(), None, "still loading: nothing to retry");
+    s.apply(Update::AttachmentLoaded {
+        attachment_id: "a1-1".into(),
+        result: Err("Attachment was not found.".into()),
+    });
+    assert_eq!(
+        s.image_view().unwrap().state,
+        ImageState::Failed("Attachment was not found.".into())
+    );
+    assert_eq!(
+        s.retry_image(),
+        Some(Command::LoadAttachment {
+            thread_id: ThreadId::new("a1"),
+            attachment: server_image("a1-1", "one.png"),
+        })
+    );
+    assert_eq!(s.image_view().unwrap().state, ImageState::Loading);
+    assert_eq!(s.retry_image(), None, "one retry per failure");
+    s.apply(Update::AttachmentLoaded {
+        attachment_id: "a1-1".into(),
+        result: Ok(png()),
+    });
+    assert_eq!(
+        s.image_view().unwrap().state,
+        ImageState::Ready {
+            bytes: png(),
+            mime_type: "image/png".into()
+        }
+    );
+}
+
+#[test]
+fn the_viewer_stays_on_the_same_image_when_the_servers_copy_replaces_a_just_sent_message() {
+    let mut s = state();
+    let a1 = ThreadId::new("a1");
+    s.select(&a1);
+    s.add_composer_attachment("a.png", "image/png", png())
+        .unwrap();
+    s.add_composer_attachment(
+        "b.png",
+        "image/png",
+        std::sync::Arc::from(&b"\x89PNG\r\n\x1a\nyyyy"[..]),
+    )
+    .unwrap();
+    let Some(Command::SendMessage { message_id, .. }) = s.submit_composer(t(10)) else {
+        panic!("a send");
+    };
+    s.open_image(&message_id, 1);
+    let before = s.image_view().unwrap();
+    assert_eq!((before.name.as_str(), before.position), ("b.png", 1));
+    assert!(
+        matches!(before.state, ImageState::Ready { .. }),
+        "no wait: the bytes are here"
+    );
+    // The server's copy has other ids; the viewer neither closes nor moves.
+    let copy = |id: &str, name: &str, size: u64| MessageAttachment {
+        size_bytes: size,
+        ..server_image(id, name)
+    };
+    s.apply(Update::ItemUpserted {
+        thread_id: a1.clone(),
+        item: Arc::new(TranscriptItem {
+            turn: Default::default(),
+            id: message_id,
+            created_at: t(10),
+            kind: ItemKind::UserMessage {
+                text: String::new(),
+                attachments: vec![
+                    copy("a1-9", "a.png", png().len() as u64),
+                    copy("a1-10", "b.png", png().len() as u64 + 2),
+                ],
+            },
+        }),
+    });
+    let after = s.image_view().expect("still open");
+    assert_eq!((after.name.as_str(), after.position), ("b.png", 1));
+    assert!(matches!(after.state, ImageState::Ready { .. }));
+    assert!(s.take_attachment_loads().is_empty());
+}
+
+#[test]
+fn the_viewer_closes_when_its_message_goes_away_or_another_thread_opens() {
+    let mut s = viewer_state();
+    s.open_image(&ItemId::new("m1"), 0);
+    // A rewind replaces the transcript without the message.
+    s.apply(Update::TranscriptLoaded {
+        thread_id: ThreadId::new("a1"),
+        items: vec![],
+    });
+    assert!(s.image_view().is_none());
+
+    s.apply(Update::TranscriptLoaded {
+        thread_id: ThreadId::new("a1"),
+        items: vec![user_message("m1", vec![server_image("a1-1", "one.png")])],
+    });
+    s.open_image(&ItemId::new("m1"), 0);
+    assert!(s.image_view().is_some());
+    s.select(&ThreadId::new("a2"));
+    assert!(s.image_view().is_none());
+}

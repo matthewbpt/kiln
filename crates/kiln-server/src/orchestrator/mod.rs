@@ -758,6 +758,9 @@ impl Orchestrator {
         thread_id: &ThreadId,
         input: ProviderInput,
     ) -> Result<(), DispatchError> {
+        if let ProviderInput::NativeSubagent(subagent) = &input {
+            return self.ingest_subagent(thread_id, subagent).await;
+        }
         let _guard = self.lock_thread(thread_id.as_str()).await;
         let id = thread_id.clone();
         let projection = self
@@ -773,6 +776,53 @@ impl Orchestrator {
         let plan = kiln_domain::ingest(&input, &projection, &caps, self.now(), &mut UuidIds)
             .map_err(|rejection| DispatchError::Rejected(rejection.to_string()))?;
         if plan.events.is_empty() && plan.effects.is_empty() {
+            return Ok(());
+        }
+        self.commit(Self::plan_commit(plan, thread_id, None))
+            .await?;
+        Ok(())
+    }
+
+    /// Commits what a provider reported about one of its own subagents: it writes the parent
+    /// and the subagent's child thread, so both are locked, the parent first (as delegated
+    /// children are).
+    pub(crate) async fn ingest_subagent(
+        &self,
+        thread_id: &ThreadId,
+        input: &kiln_domain::SubagentInput,
+    ) -> Result<(), DispatchError> {
+        let _guard = self.lock_thread(thread_id.as_str()).await;
+        let id = thread_id.clone();
+        let parent = self
+            .blocking(move |store| store.thread_projection(&id))
+            .await?
+            .ok_or_else(|| DispatchError::Rejected(format!("Thread {thread_id} was not found.")))?;
+        let caps = self.caps(
+            thread_id,
+            parent.thread.provider_instance_id.as_str(),
+            self.workspace_root_of(parent.thread.project_id.as_str())
+                .await?,
+        );
+        let child_id =
+            kiln_domain::subagent_child_thread(input, &parent, &caps).ok_or_else(|| {
+                DispatchError::Rejected(format!(
+                    "A subagent of thread {thread_id} has no child thread."
+                ))
+            })?;
+        let _child_guard = self.lock_thread(child_id.as_str()).await;
+        let child = self
+            .blocking(move |store| store.thread_projection(&child_id))
+            .await?;
+        let plan = kiln_domain::ingest_subagent(
+            input,
+            &parent,
+            child.as_ref(),
+            &caps,
+            self.now(),
+            &mut UuidIds,
+        )
+        .map_err(|rejection| DispatchError::Rejected(rejection.to_string()))?;
+        if plan.events.is_empty() {
             return Ok(());
         }
         self.commit(Self::plan_commit(plan, thread_id, None))

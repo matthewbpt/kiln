@@ -517,6 +517,18 @@ Verified live against `claude` 2.1.333 (Haiku) and T3's recordings
 - The background roster (`task_started` / `background_tasks_changed` / `task_notification`) is
   reported as `ProviderEvent::BackgroundTasksUpdated` → the provider thread's
   `pendingBackgroundTasks`; `t3_background_wait` marks entries `awaited`.
+- Claude's own subagents (SUB1, `claude/subagents.rs`): an `Agent` `tool_use` is remembered,
+  `system/task_started` (not `local_bash`) starts a subagent (its model is the launch's `model`,
+  else its owner's; `spawn_depth > 1` marks it nested), `task_progress` sets its progress while
+  running (not for backgrounded ones), and `task_notification` settles it (`completed`; `stopped` →
+  `cancelled`; anything else `failed`; its summary is the result). A foreground one also settles on
+  its `tool_result` (an `isAsync` / `async_launched` ack does not). Frames with a non-null
+  `parent_tool_use_id` belong to the subagent and never reach the parent turn. Reported as
+  `ProviderEvent::SubagentUpdated { subagent: NativeSubagent }` and
+  `ProviderEvent::SubagentItemUpdated { task_id, turn_item }` (runless items for the child
+  thread: thinking as `<uuid>:thinking:<i>`, replies by message uuid, tool calls, and
+  `task:<id>:result`). A stop or exit ends open subagents (`interrupted` for a stop, else
+  `failed`/`cancelled`).
 - Compaction (`/compact` or automatic): `status: compacting`, `status: null, compact_result`,
   `system/init`, `compact_boundary {compact_metadata: {trigger, pre_tokens, post_tokens, …}}`, a
   synthetic `user` summary (`isSynthetic: true`, not shown), `<local-command-stdout>`, and an empty
@@ -667,6 +679,30 @@ or permanent approval and the reply adds `_meta.persist` (`session` or `always`)
 and cancel reply with the action alone. When Codex reports `serverRequest/resolved`, the
 adapter releases the pending request without replying again. Turn settlement cancels any
 remaining approval.
+
+### 3.4 Codex native subagents (SUB3)
+
+Completed v1 `spawnAgent` calls register each receiver thread. In v2,
+`subAgentActivity` with `kind: "started"` registers the child on either item snapshot.
+The app-server router claims a child's thread for its parent's session as soon as it
+sees the spawn event. It replays buffered notifications after the spawn and routes
+later requests to the same session. Each child has its own Codex turn state and uses
+the ordinary item mapping for commands, file changes, reasoning, messages and tools.
+The first v1 prompt comes from the spawn call. Native user-message echoes appear in
+the child from its second turn onward.
+
+The parent's card follows the child's commands or tools and final answer, with result
+and status updates from Codex's collaboration tools. Model selection comes from the
+spawn or a bounded `thread/read` lookup with a `thread/resume` fallback. Codex settings
+updates and reroutes can replace it. The child does not inherit the parent's reasoning
+effort in the projection.
+
+The session tracks active descendants as background work and interrupts their native
+turns on stop, including turns that start after the stop. A completed or failed direct
+child can wake its idle parent with its result as a new message. A later turn on an
+existing child moves the card to the current parent run and clears its previous result.
+Requests from descendants are shown under their top-level ancestor on the root
+thread, and answers use the original Codex JSON-RPC request id.
 
 ---
 
