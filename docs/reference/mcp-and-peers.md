@@ -577,7 +577,7 @@ it.
 | `t3_queue` | `either` | Queued messages: list, read (`reads`); edit, cancel, reorder, promote_to_steer (`writesThreads`). `beforeRunId: null` means "to the end", though the schema advertises a plain string. |
 | `t3_pending_request` | `either` | Pending user questions: list, read, respond. Cannot approve permission requests. |
 | `t3_thread_configure` | `either` | `{ environmentId?, threadId?, modelSelection? }`. Without `modelSelection`: `{threadId, modelSelection, runtimeMode, interactionMode}`. With it: sets provider, model and options (`{sequence}`); another instance dispatches `provider.switch`. |
-| `t3_thread_transfer` | `either` | fork, merge_back, status (context transfer): `status` is `reads`, `fork` and `merge_back` are `writesThreads` over `[threadId, targetThreadId]` (`handlers.ts:165-216`). Specs: ORC10, ORC11. |
+| `t3_thread_transfer` | `either` | fork, merge_back, status (context transfer): `status` is `reads`, `fork` and `merge_back` are `writesThreads` over `[threadId, targetThreadId]` (`handlers.ts:165-216`). Specs: #47, #48. |
 | `t3_thread_search` | `reads` | Search by title, branch, PR, project, then message text. |
 | `run_scheduled_task_now` | `writesEnvironment` | Starts a scheduled task now and returns its thread. |
 | `t3_submit_output` | `actsAsCaller` | Returns structured output against an `outputSchema`. |
