@@ -246,9 +246,7 @@ fn normalise_answers(
             let value = match value {
                 Value::String(_) => value.clone(),
                 Value::Array(_) if strings(value) => value.clone(),
-                Value::Object(wrapped)
-                    if wrapped.len() == 1 && wrapped.get("answers").is_some_and(strings) =>
-                {
+                Value::Object(wrapped) if wrapped.get("answers").is_some_and(strings) => {
                     wrapped["answers"].clone()
                 }
                 _ => return Err(Rejection::InvalidAnswers),

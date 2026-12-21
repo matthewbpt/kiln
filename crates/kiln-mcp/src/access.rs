@@ -307,6 +307,38 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_into_a_broader_turn_is_refused_with_the_turn_modes() {
+        let thread = ThreadId::new("thr-1");
+        let limits = Modes {
+            runtime_mode: RuntimeMode::Auto,
+            interaction_mode: InteractionMode::Default,
+        };
+        let started = |runtime_mode, interaction_mode| Modes {
+            runtime_mode,
+            interaction_mode,
+        };
+        assert!(
+            assert_turn_within_limits(
+                limits,
+                &thread,
+                started(RuntimeMode::Auto, InteractionMode::Default)
+            )
+            .is_ok()
+        );
+        let denied = assert_turn_within_limits(
+            limits,
+            &thread,
+            started(RuntimeMode::FullAccess, InteractionMode::Default),
+        )
+        .unwrap_err();
+        assert_eq!(denied.code, FailureCode::RuntimeModeEscalationDenied);
+        assert_eq!(
+            denied.message,
+            "Thread thr-1 now runs in full-access/default mode, above this caller's. Its user changed it while this call ran."
+        );
+    }
+
+    #[test]
     fn a_target_above_the_callers_limits_is_refused_with_upstreams_message() {
         let limits = Modes {
             runtime_mode: RuntimeMode::Auto,
