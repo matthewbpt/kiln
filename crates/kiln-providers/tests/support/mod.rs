@@ -136,6 +136,7 @@ pub fn describe(event: &ProviderEvent) -> Option<String> {
     Some(match v["type"].as_str().unwrap() {
         "provider_session.updated" => format!("session {}", s(&v["session"]["status"])),
         // Context measurements are checked on their own (`token_usages`).
+        "turn_token_usage.updated" => return None,
         "provider_turn.updated" if !v["turn"]["tokenUsage"].is_null() => return None,
         "provider_turn.updated" => {
             format!("turn {} {}", s(&v["turn"]["id"]), s(&v["turn"]["status"]))

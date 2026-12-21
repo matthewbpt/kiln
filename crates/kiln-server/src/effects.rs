@@ -323,7 +323,14 @@ pub(crate) async fn recover(
             let busy: Vec<_> = snapshot
                 .threads
                 .iter()
-                .filter(|thread| thread.running_subagent_count.is_some())
+                .filter(|thread| {
+                    thread.running_subagent_count.is_some()
+                        || thread.lineage.relationship_to_parent
+                            == Some(kiln_protocol::orchestration::ThreadRelationship::Subagent)
+                            && thread.creation_source
+                                == kiln_protocol::orchestration::CreationSource::Provider
+                            && thread.active_provider_thread_id.is_some()
+                })
                 .map(|thread| thread.id.clone())
                 .collect();
             interrupt_orphaned_runs(orchestrator, snapshot.threads).await;
@@ -377,6 +384,29 @@ async fn cancel_orphaned_subagents(
             let input = kiln_domain::SubagentInput::Updated(report);
             if let Err(error) = orchestrator.ingest_subagent(&thread_id, &input).await {
                 tracing::warn!(thread = %thread_id, task_id, %error, "could not end an orphaned subagent");
+            }
+        }
+        if let Some(active) = projection.provider_threads.iter().find(|thread| {
+            thread.driver.as_str() == "codex"
+                && Some(&thread.id) == projection.thread.active_provider_thread_id.as_ref()
+        }) && let Some(tasks) = active.pending_background_tasks.as_ref()
+        {
+            let remaining: Vec<_> = tasks
+                .iter()
+                .filter(|task| {
+                    task.kind != kiln_protocol::orchestration::PendingBackgroundTaskKind::Subagent
+                })
+                .cloned()
+                .collect();
+            if remaining.len() != tasks.len()
+                && let Err(error) = orchestrator
+                    .ingest(
+                        &thread_id,
+                        ProviderInput::BackgroundTasks { tasks: remaining },
+                    )
+                    .await
+            {
+                tracing::warn!(%thread_id, %error, "could not clear the orphaned Codex child roster");
             }
         }
     }
@@ -918,9 +948,9 @@ impl OrchestratorEffects {
                     if is_dismissed_sign_in_notice(&event, &orchestrator.inner.home) {
                         continue;
                     }
-                    let inputs = live.mapper.lock().unwrap().map(event, now);
+                    let (target, inputs) = live.mapper.lock().unwrap().map_routed(event, now);
                     for input in inputs {
-                        if let Err(error) = orchestrator.ingest(&thread_id, input).await {
+                        if let Err(error) = orchestrator.ingest(&target, input).await {
                             tracing::warn!(%thread_id, %error, "provider input rejected");
                         }
                     }
@@ -1077,16 +1107,21 @@ impl OrchestratorEffects {
             .await
             .map_err(text)?;
         // A deleted thread has nobody left to hear an answer.
-        let run_is_open = projection.is_some_and(|p| {
+        let can_respond = projection.is_some_and(|p| {
             p.runtime_requests
                 .iter()
                 .find(|request| request.id == request_id)
                 .and_then(|request| p.nodes.iter().find(|node| node.id == request.node_id))
-                .and_then(|node| node.run_id.as_ref())
-                .and_then(|run_id| p.runs.iter().find(|run| &run.id == run_id))
-                .is_some_and(run_is_open)
+                .is_some_and(|node| {
+                    kiln_domain::is_native_subagent_request(&p, node)
+                        || node
+                            .run_id
+                            .as_ref()
+                            .and_then(|run_id| p.runs.iter().find(|run| &run.id == run_id))
+                            .is_some_and(run_is_open)
+                })
         });
-        if !run_is_open {
+        if !can_respond {
             return Ok(());
         }
         let live = self

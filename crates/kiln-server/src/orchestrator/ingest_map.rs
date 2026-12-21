@@ -7,15 +7,17 @@
 
 use std::collections::{HashMap, HashSet};
 
-use kiln_domain::{ProviderInput, SubagentInput, SubagentReport, TurnOutcome};
+use kiln_domain::{
+    NativeSubagentThread, ProviderInput, SubagentInput, SubagentReport, TurnOutcome,
+};
 use kiln_protocol::ids::{
-    ProviderDriverKind, ProviderSessionId, RunId, ThreadId, approval_node,
+    self as ids, ProviderDriverKind, ProviderSessionId, RunId, ThreadId, approval_node,
     message_from_provider_item, root_node, turn_item_from_provider_item,
 };
 use kiln_protocol::orchestration::{
     ConversationMessage, ItemStatus, NativeRefStrength, ProviderFailure, ProviderFailureClass,
-    ProviderRef, ProviderSession, ProviderSessionStatus, ProviderTurnTokenUsage, RuntimeRequest,
-    TurnItem, TurnItemBody,
+    ProviderRef, ProviderSession, ProviderSessionStatus, ProviderTurn, ProviderTurnStatus,
+    ProviderTurnTokenUsage, RuntimeRequest, TurnItem, TurnItemBody,
 };
 use kiln_protocol::time::Timestamp;
 use kiln_providers::events::{
@@ -41,6 +43,7 @@ pub(crate) struct EventMapper {
     /// be reported (`UsageLimitResetKnown`).
     unreset_limits: HashMap<String, RunId>,
     first_seen: HashMap<String, Timestamp>,
+    codex_children: HashMap<String, (ThreadId, String)>,
     requests: HashMap<String, PendingRequest>,
     opened: HashSet<String>,
     /// The session's record as last reported; updates are applied onto it.
@@ -61,6 +64,7 @@ impl EventMapper {
             launched: HashMap::new(),
             unreset_limits: HashMap::new(),
             first_seen: HashMap::new(),
+            codex_children: HashMap::new(),
             requests: HashMap::new(),
             opened: HashSet::new(),
             session: None,
@@ -136,12 +140,46 @@ impl EventMapper {
         self.runs.values().cloned().collect()
     }
 
+    pub fn map_routed(
+        &mut self,
+        event: ProviderEvent,
+        now: Timestamp,
+    ) -> (ThreadId, Vec<ProviderInput>) {
+        let target = match &event {
+            ProviderEvent::CodexSubagentUpdated { subagent } => subagent
+                .parent_native_thread_id
+                .as_ref()
+                .map(|parent| ids::subagent_thread(&self.driver, parent)),
+            ProviderEvent::CodexSubagentItem {
+                native_thread_id, ..
+            } => self
+                .codex_children
+                .get(native_thread_id)
+                .map(|(parent, _)| parent.clone()),
+            _ => None,
+        }
+        .unwrap_or_else(|| self.thread_id.clone());
+        (target, self.map(event, now))
+    }
+
     pub fn map(&mut self, event: ProviderEvent, now: Timestamp) -> Vec<ProviderInput> {
         match event {
-            ProviderEvent::TurnItemUpdated { turn_item } => self.item(&turn_item, now),
+            ProviderEvent::TurnItemUpdated { turn_item } => self.item(&turn_item, now, None),
             ProviderEvent::RuntimeRequestUpdated { runtime_request } => {
-                self.request(&runtime_request, now)
+                self.request(&runtime_request, now, None)
             }
+            ProviderEvent::TurnTokenUsageUpdated {
+                provider_turn_id,
+                usage,
+            } => self
+                .runs
+                .get(&provider_turn_id)
+                .map(|run_id| ProviderInput::TurnTokenUsage {
+                    run_id: run_id.clone(),
+                    usage,
+                })
+                .into_iter()
+                .collect(),
             ProviderEvent::TurnTerminal(terminal) => {
                 let Some(run_id) = self.runs.remove(&terminal.provider_turn_id) else {
                     return vec![];
@@ -205,18 +243,7 @@ impl EventMapper {
                 };
                 vec![ProviderInput::TokenUsage {
                     run_id,
-                    usage: ProviderTurnTokenUsage {
-                        used_tokens: usage.used_tokens,
-                        max_tokens: Some(usage.max_tokens),
-                        input_tokens: Some(usage.input_tokens),
-                        cached_input_tokens: Some(usage.cached_input_tokens),
-                        output_tokens: Some(usage.output_tokens),
-                        reasoning_output_tokens: Some(usage.reasoning_output_tokens),
-                        prompt_cache_ttl_ms: usage.prompt_cache_ttl_ms,
-                        auto_compact_threshold: None,
-                        prompt_cache_expires_at: None,
-                        updated_at: now.to_string(),
-                    },
+                    usage: wire_token_usage(&usage, now),
                 }]
             }
             ProviderEvent::BackgroundTasksUpdated { tasks } => {
@@ -252,7 +279,8 @@ impl EventMapper {
                 };
                 vec![ProviderInput::NativeSubagent(SubagentInput::Updated(
                     SubagentReport {
-                        run_id,
+                        run_id: Some(run_id),
+                        native_thread: None,
                         provider_turn_id: Some(subagent.provider_turn_id.as_str().into()),
                         task_id: subagent.task_id,
                         owner_task_id: subagent.owner_task_id,
@@ -268,6 +296,135 @@ impl EventMapper {
             }
             ProviderEvent::SubagentItemUpdated { task_id, turn_item } => {
                 self.subagent_item(task_id, &turn_item, now)
+            }
+            ProviderEvent::CodexSubagentUpdated { subagent } => {
+                let parent = subagent
+                    .parent_native_thread_id
+                    .as_ref()
+                    .map(|id| ids::subagent_thread(&self.driver, id));
+                let (run_id, parent_turn_id) = if parent.is_some() {
+                    (
+                        None,
+                        ids::provider_turn(&self.driver, &subagent.parent_provider_turn_id),
+                    )
+                } else {
+                    let Some(run_id) = self.launched.get(&subagent.parent_provider_turn_id) else {
+                        return vec![];
+                    };
+                    (
+                        Some(run_id.clone()),
+                        subagent.parent_provider_turn_id.as_str().into(),
+                    )
+                };
+                self.codex_children.insert(
+                    subagent.native_thread_id.clone(),
+                    (
+                        parent.unwrap_or_else(|| self.thread_id.clone()),
+                        subagent.native_item_id.clone(),
+                    ),
+                );
+                let turn = subagent.turn.as_ref().map(|turn| {
+                    let native = turn.native_turn_id.as_deref().unwrap_or(&turn.id);
+                    let status = match turn.status {
+                        TurnStatus::Pending => ProviderTurnStatus::Pending,
+                        TurnStatus::Running => ProviderTurnStatus::Running,
+                        TurnStatus::Completed => ProviderTurnStatus::Completed,
+                        TurnStatus::Interrupted => ProviderTurnStatus::Interrupted,
+                        TurnStatus::Failed => ProviderTurnStatus::Failed,
+                        TurnStatus::Cancelled => ProviderTurnStatus::Cancelled,
+                    };
+                    ProviderTurn {
+                        id: ids::provider_turn(&self.driver, native),
+                        provider_thread_id: ids::provider_thread(
+                            &self.driver,
+                            None,
+                            &subagent.native_thread_id,
+                        ),
+                        node_id: ids::node_from_provider_item(
+                            &self.driver,
+                            &format!("{native}:thread-root"),
+                        ),
+                        run_attempt_id: None,
+                        native_turn_ref: Some(strong_ref(&self.driver, native)),
+                        native_thread_ref: Some(strong_ref(
+                            &self.driver,
+                            &subagent.native_thread_id,
+                        )),
+                        ordinal: subagent.turn_ordinal,
+                        status,
+                        started_at: None,
+                        completed_at: None,
+                        token_usage: turn
+                            .token_usage
+                            .as_ref()
+                            .map(|usage| wire_token_usage(usage, now)),
+                        turn_token_usage: subagent.turn_token_usage.clone(),
+                        model: turn.model.clone().or_else(|| subagent.model.clone()),
+                        prompt_dropped: None,
+                    }
+                });
+                vec![ProviderInput::NativeSubagent(SubagentInput::Updated(
+                    SubagentReport {
+                        run_id,
+                        native_thread: Some(NativeSubagentThread {
+                            id: subagent.native_thread_id,
+                            spawn_item_id: subagent.spawn_item_id,
+                            effort: subagent.effort,
+                            turn,
+                            recovering: false,
+                        }),
+                        provider_turn_id: Some(parent_turn_id),
+                        task_id: subagent.native_item_id,
+                        owner_task_id: None,
+                        title: subagent.title,
+                        prompt: subagent.prompt,
+                        model: subagent.model,
+                        status: item_status(subagent.status),
+                        progress: subagent.progress,
+                        result: subagent.result,
+                        ordinal: subagent.ordinal,
+                    },
+                ))]
+            }
+            ProviderEvent::CodexSubagentItem {
+                native_thread_id,
+                turn_item,
+            } => self.codex_subagent_item(&native_thread_id, &turn_item, now),
+            ProviderEvent::CodexSubagentRequest {
+                parent_item_id,
+                provider_turn_id,
+                event,
+            } => {
+                let Some(run_id) = self.launched.get(&provider_turn_id).cloned() else {
+                    return vec![];
+                };
+                let mut inputs = match *event {
+                    ProviderEvent::RuntimeRequestUpdated {
+                        mut runtime_request,
+                    } => {
+                        if runtime_request.status
+                            == kiln_providers::events::RuntimeRequestStatus::Cancelled
+                        {
+                            return vec![ProviderInput::RuntimeRequestCancelled {
+                                request_id: runtime_request.id.into(),
+                            }];
+                        }
+                        runtime_request.provider_turn_id = provider_turn_id;
+                        self.request(&runtime_request, now, Some(run_id))
+                    }
+                    ProviderEvent::TurnItemUpdated { mut turn_item } => {
+                        turn_item.provider_turn_id = provider_turn_id;
+                        self.item(&turn_item, now, Some(run_id))
+                    }
+                    _ => return vec![],
+                };
+                for input in &mut inputs {
+                    if let ProviderInput::RuntimeRequestOpened { parent_node_id, .. } = input {
+                        *parent_node_id =
+                            Some(ids::node_from_provider_item(&self.driver, &parent_item_id));
+                    }
+                }
+                inputs
             }
             // The session pump starts the wake's run itself.
             ProviderEvent::WakeRequested { .. }
@@ -287,16 +444,21 @@ impl EventMapper {
         run
     }
 
-    fn item(&mut self, item: &ProviderItem, now: Timestamp) -> Vec<ProviderInput> {
+    fn item(
+        &mut self,
+        item: &ProviderItem,
+        now: Timestamp,
+        owner_run: Option<RunId>,
+    ) -> Vec<ProviderInput> {
         // The domain owns the user's message (it wrote it when the prompt was dispatched); the
         // adapter's echo carries no author or attachments, so it would not decode anyway.
         if matches!(item.kind, ProviderItemKind::UserMessage { .. }) {
             return vec![];
         }
-        let Some(run_id) = self.run_of(&item.provider_turn_id) else {
+        let Some(run_id) = owner_run.or_else(|| self.run_of(&item.provider_turn_id)) else {
             return vec![];
         };
-        let Some(wire) = self.wire_item(item, &run_id, now) else {
+        let Some(wire) = self.wire_item(item, Some(&run_id), now) else {
             return vec![];
         };
         let known = match &wire {
@@ -344,13 +506,59 @@ impl EventMapper {
         let Some(run_id) = self.launched.get(&item.provider_turn_id).cloned() else {
             return vec![];
         };
-        let Some(TurnItem::Known(known)) = self.wire_item(item, &run_id, now) else {
+        let Some(TurnItem::Known(known)) = self.wire_item(item, Some(&run_id), now) else {
             return vec![];
         };
         let message = match &known.body {
             TurnItemBody::AssistantMessage(m) => {
                 self.assistant_message(&known, m.message_id.as_str(), &m.text, m.streaming, now)
             }
+            _ => None,
+        };
+        vec![ProviderInput::NativeSubagent(SubagentInput::Item {
+            task_id,
+            item: TurnItem::Known(known),
+            message,
+        })]
+    }
+
+    fn codex_subagent_item(
+        &mut self,
+        native_thread_id: &str,
+        item: &ProviderItem,
+        now: Timestamp,
+    ) -> Vec<ProviderInput> {
+        let Some((_, task_id)) = self.codex_children.get(native_thread_id).cloned() else {
+            return vec![];
+        };
+        let thread_id = ids::subagent_thread(&self.driver, native_thread_id);
+        let mut item = item.clone();
+        item.provider_turn_id =
+            ids::provider_turn(&self.driver, &item.provider_turn_id).to_string();
+        let Some(TurnItem::Known(known)) = self.wire_item(&item, None, now) else {
+            return vec![];
+        };
+        let message = match &known.body {
+            TurnItemBody::AssistantMessage(body) => self.assistant_message(
+                &known,
+                body.message_id.as_str(),
+                &body.text,
+                body.streaming,
+                now,
+            ),
+            TurnItemBody::UserMessage(body) => serde_json::from_value(json!({
+                "createdBy": "agent",
+                "creationSource": "provider",
+                "id": body.message_id,
+                "threadId": thread_id,
+                "role": "user",
+                "text": body.text,
+                "attachments": [],
+                "streaming": false,
+                "createdAt": known.started_at.unwrap_or(now),
+                "updatedAt": now,
+            }))
+            .ok(),
             _ => None,
         };
         vec![ProviderInput::NativeSubagent(SubagentInput::Item {
@@ -391,13 +599,14 @@ impl EventMapper {
         &mut self,
         request: &kiln_providers::events::RuntimeRequest,
         now: Timestamp,
+        owner_run: Option<RunId>,
     ) -> Vec<ProviderInput> {
         use kiln_providers::events::RuntimeRequestStatus;
         if request.status != RuntimeRequestStatus::Pending {
             // Resolution and cancellation are the domain's: a response command or the turn's end.
             return vec![];
         }
-        let Some(run_id) = self.run_of(&request.provider_turn_id) else {
+        let Some(run_id) = owner_run.or_else(|| self.run_of(&request.provider_turn_id)) else {
             return vec![];
         };
         let native = request
@@ -447,6 +656,7 @@ impl EventMapper {
             self.opened.insert(request_id.to_owned());
             return vec![ProviderInput::RuntimeRequestOpened {
                 run_id: run_id.clone(),
+                parent_node_id: None,
                 request: entry.request.expect("checked"),
                 body: entry.body.expect("checked"),
             }];
@@ -458,7 +668,7 @@ impl EventMapper {
     fn wire_item(
         &mut self,
         item: &ProviderItem,
-        run_id: &RunId,
+        run_id: Option<&RunId>,
         now: Timestamp,
     ) -> Option<TurnItem> {
         let mut value = serde_json::to_value(item).ok()?;
@@ -469,7 +679,7 @@ impl EventMapper {
         object.insert("id".into(), json!(derived(&item.id)));
         object.insert("threadId".into(), json!(self.thread_id));
         object.insert("runId".into(), json!(run_id));
-        object.insert("nodeId".into(), json!(root_node(run_id)));
+        object.insert("nodeId".into(), json!(run_id.map(root_node)));
         object.insert("providerThreadId".into(), Value::Null);
         object.insert(
             "nativeItemRef".into(),
@@ -494,6 +704,15 @@ impl EventMapper {
         );
         object.insert("updatedAt".into(), json!(now));
         match object.get("type").and_then(Value::as_str) {
+            Some("user_message") if run_id.is_none() => {
+                object.insert(
+                    "messageId".into(),
+                    json!(message_from_provider_item(&self.driver, &item.id)),
+                );
+                object.insert("createdBy".into(), json!("agent"));
+                object.insert("creationSource".into(), json!("provider"));
+                object.insert("attachments".into(), json!([]));
+            }
             Some("assistant_message") => {
                 object.insert(
                     "messageId".into(),
@@ -526,6 +745,34 @@ impl EventMapper {
                 None
             }
         }
+    }
+}
+
+fn strong_ref(driver: &ProviderDriverKind, native: &str) -> ProviderRef {
+    ProviderRef {
+        driver: driver.clone(),
+        native_id: Some(native.to_owned()),
+        strength: NativeRefStrength::Strong,
+        fingerprint: None,
+        ordinal: None,
+    }
+}
+
+fn wire_token_usage(
+    usage: &kiln_providers::events::TokenUsage,
+    now: Timestamp,
+) -> ProviderTurnTokenUsage {
+    ProviderTurnTokenUsage {
+        used_tokens: usage.used_tokens,
+        max_tokens: Some(usage.max_tokens),
+        input_tokens: Some(usage.input_tokens),
+        cached_input_tokens: Some(usage.cached_input_tokens),
+        prompt_cache_ttl_ms: usage.prompt_cache_ttl_ms,
+        output_tokens: Some(usage.output_tokens),
+        reasoning_output_tokens: Some(usage.reasoning_output_tokens),
+        auto_compact_threshold: None,
+        prompt_cache_expires_at: None,
+        updated_at: now.to_string(),
     }
 }
 
@@ -998,7 +1245,7 @@ mod tests {
                         ProviderEvent::TurnItemUpdated { turn_item } => turn_item,
                         _ => unreachable!(),
                     },
-                    &"run-1".into(),
+                    Some(&"run-1".into()),
                     now(),
                 );
                 assert!(wire.is_some(), "{kind:?} / {status:?} did not decode");
@@ -1153,7 +1400,7 @@ mod tests {
                     kinds.insert(kind.to_string());
                     if !matches!(turn_item.kind, TurnItemKind::UserMessage { .. })
                         && mapper
-                            .wire_item(turn_item, &"run-1".into(), now())
+                            .wire_item(turn_item, Some(&"run-1".into()), now())
                             .is_none()
                     {
                         dropped.push(format!("{turn_item:?}"));

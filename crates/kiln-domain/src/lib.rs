@@ -41,15 +41,16 @@ pub use limit_recovery::{
     limit_recovery_wake_at,
 };
 pub use native_subagent::{
-    SubagentInput, SubagentReport, ingest_subagent, is_provider_native_subagent_thread,
-    native_subagent_node, orphaned_subagents, subagent_child_thread,
+    NativeSubagentThread, SubagentInput, SubagentReport, ingest_subagent,
+    is_native_subagent_request, is_provider_native_subagent_thread, native_subagent_node,
+    orphaned_subagents, subagent_child_thread,
 };
 pub use projection::{apply, empty_projection, refresh_visible_turn_items};
 pub use rejection::Rejection;
 pub use settlement::{
     AutoSettleRules, auto_settlement_at, is_auto_settlement_candidate, is_snoozed,
 };
-pub use shell::{running_subagent_count, thread_shell};
+pub use shell::{runless_shell_status, running_subagent_count, thread_shell};
 
 use kiln_protocol::orchestration::DomainEvent;
 

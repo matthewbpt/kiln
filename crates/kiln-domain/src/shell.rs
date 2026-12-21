@@ -8,13 +8,32 @@
 use std::collections::{HashMap, HashSet};
 
 use kiln_protocol::orchestration::{
-    ErrorItem, ItemStatus, MessageRole, PendingBackgroundTask, PendingBackgroundTaskKind,
-    PendingRuntimeRequestSummary, ProviderFailure, ProviderFailureClass, ResponseCapability, Run,
-    RunStatus, RuntimeRequest, RuntimeRequestKind, RuntimeRequestStatus, ShellThreadStatus,
-    SubagentOrigin, ThreadProjection, ThreadShell, TurnItem, TurnItemBody, TurnItemVisibility,
+    ErrorItem, ExecutionNode, ItemStatus, MessageRole, NodeKind, NodeStatus, PendingBackgroundTask,
+    PendingBackgroundTaskKind, PendingRuntimeRequestSummary, ProviderFailure, ProviderFailureClass,
+    ResponseCapability, Run, RunStatus, RuntimeRequest, RuntimeRequestKind, RuntimeRequestStatus,
+    ShellThreadStatus, SubagentOrigin, ThreadProjection, ThreadShell, TurnItem, TurnItemBody,
+    TurnItemVisibility,
 };
 
 use crate::query::{latest_executed_run, stop_reached};
+
+/// A native child has a provider root node in place of a run.
+pub fn runless_shell_status(roots: impl IntoIterator<Item = ExecutionNode>) -> ShellThreadStatus {
+    let latest = roots
+        .into_iter()
+        .filter(|node| node.kind == NodeKind::RootTurn && node.run_id.is_none())
+        .max_by_key(|node| node.started_at);
+    match latest.map(|node| node.status) {
+        Some(NodeStatus::Pending | NodeStatus::Running) => ShellThreadStatus::Running,
+        Some(NodeStatus::Waiting) => ShellThreadStatus::Waiting,
+        Some(NodeStatus::Completed) => ShellThreadStatus::Completed,
+        Some(NodeStatus::Interrupted) => ShellThreadStatus::Interrupted,
+        Some(NodeStatus::Failed) => ShellThreadStatus::Failed,
+        Some(NodeStatus::Cancelled) => ShellThreadStatus::Cancelled,
+        Some(NodeStatus::RolledBack) => ShellThreadStatus::RolledBack,
+        Some(NodeStatus::Idle) | None => ShellThreadStatus::Idle,
+    }
+}
 
 /// T3's shell tally includes unfinished app-owned and native work after the parent run ends.
 pub fn running_subagent_count<'a>(
@@ -157,7 +176,16 @@ pub fn thread_shell(projection: &ThreadProjection) -> ThreadShell {
         ),
         activity_run_status: Some(activity_run.map(|run| run.status)),
         blocked_on_thread_wait: Some(false),
-        status: latest_run.map_or(ShellThreadStatus::Idle, |run| shell_status(run.status)),
+        status: latest_run.map_or_else(
+            || {
+                if crate::is_provider_native_subagent_thread(thread) {
+                    runless_shell_status(projection.nodes.iter().cloned())
+                } else {
+                    ShellThreadStatus::Idle
+                }
+            },
+            |run| shell_status(run.status),
+        ),
         last_error: Some(last_error),
         last_error_class: Some(last_error_class),
         last_error_code: Some(last_error_code),

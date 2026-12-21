@@ -1320,3 +1320,295 @@ async fn a_message_with_an_image_reaches_codex_as_a_text_item_and_a_data_url() {
     replay.script.finished().await.unwrap();
     session.close().await;
 }
+
+#[tokio::test]
+async fn native_subagent_replay_keeps_child_replies_out_of_the_parent() {
+    let replay = codex::replay("subagent_v2");
+    let (session, mut events) = codex::open(&replay, RuntimeMode::FullAccess).await;
+    session
+        .start_turn(turn("turn-1", "msg-1", &replay.prompts()[0]))
+        .await
+        .unwrap();
+    let seen = collect_turn(&mut events).await;
+    replay.script.finished().await.unwrap();
+
+    let events: Vec<_> = seen.iter().map(json_of).collect();
+    assert!(
+        events.iter().any(|e| e["type"] == "codex_subagent.updated"
+            && e["subagent"]["title"] == "/root/say_hello"
+            && e["subagent"]["status"] == "completed"),
+        "{events:?}"
+    );
+}
+
+fn native_fixture(name: &str) -> Vec<Value> {
+    let path = format!(
+        "{}/tests/fixtures/codex/{name}.ndjson",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn replay_frames(frames: &[Value]) -> kiln_providers::codex::replay::CodexReplay {
+    let transcript = frames
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    kiln_providers::codex::replay::CodexReplay::parse(&transcript, WORKSPACE).unwrap()
+}
+
+#[tokio::test]
+async fn codex_child_progress_uses_its_running_command_and_replays_early_turn_start() {
+    let mut frames = native_fixture("subagent");
+    let spawn = frames
+        .iter()
+        .position(|entry| {
+            entry["frame"]["method"] == "item/completed"
+                && entry["frame"]["params"]["item"]["tool"] == "spawnAgent"
+        })
+        .unwrap();
+    let child_id = frames[spawn]["frame"]["params"]["item"]["receiverThreadIds"][0].clone();
+    let start = frames
+        .iter()
+        .position(|entry| {
+            entry["frame"]["method"] == "turn/started"
+                && entry["frame"]["params"]["threadId"] == child_id
+        })
+        .unwrap();
+    let frame = frames.remove(start);
+    frames.insert(spawn, frame);
+
+    let replay = replay_frames(&frames);
+    let (session, mut events) = codex::open(&replay, RuntimeMode::FullAccess).await;
+    session
+        .start_turn(turn("root", "message", &replay.prompts()[0]))
+        .await
+        .unwrap();
+    let seen = collect_turn(&mut events).await;
+    replay.script.finished().await.unwrap();
+    let child_reports: Vec<_> = seen
+        .iter()
+        .filter_map(|event| match event {
+            ProviderEvent::CodexSubagentUpdated { subagent }
+                if child_id == subagent.native_thread_id =>
+            {
+                Some(subagent.as_ref())
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(child_reports[0].turn.is_none());
+    assert!(child_reports.iter().any(|child| {
+        child
+            .turn
+            .as_ref()
+            .is_some_and(|turn| turn.status == TurnStatus::Running)
+    }));
+    assert!(child_reports.iter().any(|child| {
+        child
+            .progress
+            .as_deref()
+            .is_some_and(|progress| progress.contains("package.json"))
+    }));
+    assert!(
+        child_reports
+            .last()
+            .unwrap()
+            .result
+            .as_deref()
+            .unwrap()
+            .contains("effect-codex-app-server")
+    );
+    session.close().await;
+}
+
+#[tokio::test]
+async fn a_background_codex_child_only_wakes_a_successfully_completed_root() {
+    for (root_status, child_status, wake) in [
+        (
+            "completed",
+            "completed",
+            Some("Subagent completed: /root/say_hello\n\nResult:\nHello."),
+        ),
+        (
+            "completed",
+            "failed",
+            Some("Subagent failed: /root/say_hello\n\nResult:\nHello."),
+        ),
+        ("failed", "completed", None),
+    ] {
+        let mut frames = native_fixture("subagent_v2");
+        let replay = replay_frames(&frames);
+        let root_id = replay.native_thread_id().unwrap();
+        let root_end = frames
+            .iter()
+            .position(|entry| {
+                entry["frame"]["method"] == "turn/completed"
+                    && entry["frame"]["params"]["threadId"] == root_id
+            })
+            .unwrap();
+        let child_end = frames
+            .iter()
+            .position(|entry| {
+                entry["frame"]["method"] == "turn/completed"
+                    && entry["frame"]["params"]["threadId"] != root_id
+            })
+            .unwrap();
+        let mut root_end = frames.remove(root_end);
+        root_end["frame"]["params"]["turn"]["status"] = json!(root_status);
+        frames[child_end]["frame"]["params"]["turn"]["status"] = json!(child_status);
+        frames.insert(child_end, root_end);
+        let replay = replay_frames(&frames);
+        let (session, mut events) = codex::open(&replay, RuntimeMode::FullAccess).await;
+        session
+            .start_turn(turn("root", "message", &replay.prompts()[0]))
+            .await
+            .unwrap();
+        let before = collect_turn(&mut events).await;
+        assert!(
+            !before
+                .iter()
+                .any(|event| matches!(event, ProviderEvent::WakeRequested { .. }))
+        );
+        let after = collect_until(&mut events, |event| {
+            matches!(event, ProviderEvent::BackgroundTasksUpdated { tasks } if tasks.is_empty())
+        }).await;
+        let details: Vec<_> = after
+            .iter()
+            .filter_map(|event| match event {
+                ProviderEvent::WakeRequested { detail, .. } => detail.as_deref(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(details, wake.into_iter().collect::<Vec<_>>());
+        replay.script.finished().await.unwrap();
+        session.close().await;
+    }
+}
+
+#[tokio::test]
+async fn a_codex_child_that_starts_after_stop_is_interrupted() {
+    let mut frames = native_fixture("subagent");
+    let root_end = frames
+        .iter()
+        .rfind(|entry| entry["frame"]["method"] == "turn/completed")
+        .unwrap()["frame"]["params"]
+        .clone();
+    let spawn = frames
+        .iter()
+        .position(|entry| {
+            entry["frame"]["method"] == "item/completed"
+                && entry["frame"]["params"]["item"]["tool"] == "spawnAgent"
+        })
+        .unwrap();
+    let child_id = frames[spawn]["frame"]["params"]["item"]["receiverThreadIds"][0].clone();
+    let start = frames
+        .iter()
+        .find(|entry| {
+            entry["frame"]["method"] == "turn/started"
+                && entry["frame"]["params"]["threadId"] == child_id
+        })
+        .unwrap()
+        .clone();
+    frames.truncate(spawn + 1);
+    let child_turn = &start["frame"]["params"]["turn"]["id"];
+    frames.extend([
+        json!({"type": "expect_outbound", "frame": {"id": 7, "method": "turn/interrupt",
+            "params": {"threadId": root_end["threadId"], "turnId": root_end["turn"]["id"]}}}),
+        json!({"type": "emit_inbound", "frame": {"id": 7, "result": {}}}),
+        json!({"type": "emit_inbound", "frame": {"method": "turn/completed", "params": root_end}}),
+        start.clone(),
+        json!({"type": "expect_outbound", "frame": {"id": 8, "method": "turn/interrupt",
+            "params": {"threadId": child_id, "turnId": child_turn}}}),
+        json!({"type": "emit_inbound", "frame": {"id": 8, "result": {}}}),
+        json!({"type": "emit_inbound", "frame": {"method": "turn/completed",
+            "params": {"threadId": child_id, "turn": {"id": child_turn, "status": "interrupted"}}}}),
+    ]);
+    let replay = replay_frames(&frames);
+    let (session, mut events) = codex::open(&replay, RuntimeMode::FullAccess).await;
+    session
+        .start_turn(turn("root", "message", &replay.prompts()[0]))
+        .await
+        .unwrap();
+    collect_until(&mut events, |event| {
+        matches!(event, ProviderEvent::CodexSubagentUpdated { .. })
+    })
+    .await;
+    session.interrupt_turn("root").await.unwrap();
+    collect_turn(&mut events).await;
+    let seen = collect_until(&mut events, |event| {
+        matches!(
+            event, ProviderEvent::CodexSubagentUpdated { subagent }
+            if subagent.turn.as_ref().is_some_and(|turn| turn.status == TurnStatus::Interrupted)
+        )
+    })
+    .await;
+    let Some(ProviderEvent::CodexSubagentUpdated { subagent }) = seen.last() else {
+        panic!("no child")
+    };
+    assert_eq!(
+        subagent.status,
+        kiln_providers::events::ItemStatus::Interrupted
+    );
+    replay.script.finished().await.unwrap();
+    session.close().await;
+}
+
+#[tokio::test]
+async fn codex_reads_the_child_model_and_falls_back_to_resume_without_parent_effort() {
+    let mut frames = native_fixture("subagent_v2");
+    let spawn = frames
+        .iter()
+        .position(|entry| {
+            entry["frame"]["method"] == "item/started"
+                && entry["frame"]["params"]["item"]["kind"] == "started"
+        })
+        .unwrap();
+    let child = frames[spawn]["frame"]["params"]["item"]["agentThreadId"].clone();
+    frames.splice(spawn + 1..spawn + 1, [
+        json!({"type": "expect_outbound", "frame": {"id": 7, "method": "thread/read",
+            "params": {"threadId": child, "includeTurns": false}}}),
+        json!({"type": "emit_inbound", "frame": {"id": 7, "error": {"code": -32602, "message": "no model"}}}),
+        json!({"type": "expect_outbound", "frame": {"id": 8, "method": "thread/resume",
+            "params": {"threadId": child, "excludeTurns": true}}}),
+        json!({"type": "emit_inbound", "frame": {"id": 8, "result": {"thread": {"id": child}, "model": "child-model"}}}),
+    ]);
+    for entry in &mut frames {
+        if entry["type"] == "expect_outbound" && entry["frame"]["method"] == "turn/start" {
+            entry["frame"]["params"]["effort"] = json!("high");
+            entry["frame"]["params"]["collaborationMode"]["settings"]["reasoning_effort"] =
+                json!("high");
+        }
+    }
+    let replay = replay_frames(&frames);
+    let mut input = codex::session_input(&replay, RuntimeMode::FullAccess);
+    input.model_selection = input.model_selection.with_option(
+        "reasoningEffort",
+        kiln_providers::models::OptionValue::Text("high".into()),
+    );
+    let (session, mut events) = codex::adapter(&replay).open_session(input).await.unwrap();
+    session
+        .start_turn(turn("root", "message", &replay.prompts()[0]))
+        .await
+        .unwrap();
+    let seen = collect_until(&mut events, |event| matches!(
+        event, ProviderEvent::CodexSubagentUpdated { subagent } if subagent.model.as_deref() == Some("child-model")
+    )).await;
+    assert!(seen.iter().all(|event| match event {
+        ProviderEvent::CodexSubagentUpdated { subagent } => subagent.effort.is_none(),
+        _ => true,
+    }));
+    replay.script.finished().await.unwrap();
+    if !seen
+        .iter()
+        .any(|event| matches!(event, ProviderEvent::TurnTerminal(_)))
+    {
+        let _ = collect_turn(&mut events).await;
+    }
+    session.close().await;
+}

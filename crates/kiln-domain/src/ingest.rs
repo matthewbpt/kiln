@@ -5,8 +5,8 @@
 //! turn ended); this module owns every status transition they cause.
 
 use kiln_protocol::ids::{
-    CheckpointScopeId, CommandId, ProviderTurnId, RunId, approval_turn_item, run_signal_turn_item,
-    turn_item_from_provider_item,
+    CheckpointScopeId, CommandId, NodeId, ProviderTurnId, RunId, RuntimeRequestId,
+    approval_turn_item, run_signal_turn_item, turn_item_from_provider_item,
 };
 use kiln_protocol::orchestration::{
     Checkpoint, CheckpointItem, ConversationMessage, ErrorItem, EventBody, ExecutionNode,
@@ -40,8 +40,12 @@ pub enum ProviderInput {
     /// `approval_request` or `user_input_request` turn item body.
     RuntimeRequestOpened {
         run_id: RunId,
+        parent_node_id: Option<NodeId>,
         request: RuntimeRequest,
         body: TurnItemBody,
+    },
+    RuntimeRequestCancelled {
+        request_id: RuntimeRequestId,
     },
     /// The provider measured how full the run's context window is. Lands on the turn that is
     /// running (`OrchestrationV2ProviderTurn.tokenUsage`); a measurement with no turn is dropped.
@@ -49,8 +53,15 @@ pub enum ProviderInput {
         run_id: RunId,
         usage: ProviderTurnTokenUsage,
     },
+    TurnTokenUsage {
+        run_id: RunId,
+        usage: serde_json::Value,
+    },
     /// The turn ended.
-    TurnCompleted { run_id: RunId, outcome: TurnOutcome },
+    TurnCompleted {
+        run_id: RunId,
+        outcome: TurnOutcome,
+    },
     /// The provider session's own state changed (its phase, a failure, or its end).
     SessionUpdated(Box<ProviderSession>),
     /// The `checkpoint.capture` effect landed a checkpoint for a finished run.
@@ -79,7 +90,10 @@ pub enum ProviderInput {
     /// T3 re-emits the limited failure item with `resetAt`). Fills the run's failure item, so the
     /// thread's `usageLimitResetAt` and recovery follow. A failure that is not an unreset usage
     /// limit is left alone.
-    FailureResetKnown { run_id: RunId, reset_at: String },
+    FailureResetKnown {
+        run_id: RunId,
+        reset_at: String,
+    },
     /// The background work the thread's provider session still runs past its turns, in full
     /// (the active provider thread's `pendingBackgroundTasks`). Not tied to a run.
     BackgroundTasks {
@@ -142,10 +156,22 @@ pub fn ingest(
         } => item_updated(&mut ctx, run_id, item, message.as_ref())?,
         ProviderInput::RuntimeRequestOpened {
             run_id,
+            parent_node_id,
             request,
             body,
-        } => request_opened(&mut ctx, run_id, request, body)?,
+        } => request_opened(&mut ctx, run_id, parent_node_id.as_ref(), request, body)?,
+        ProviderInput::RuntimeRequestCancelled { request_id } => {
+            request_cancelled(&mut ctx, request_id)
+        }
         ProviderInput::TokenUsage { run_id, usage } => token_usage(&mut ctx, run_id, usage)?,
+        ProviderInput::TurnTokenUsage { run_id, usage } => {
+            let run = find_run(&ctx, run_id)?;
+            if let Some(mut turn) = running_turn(&ctx.projection, &run).cloned() {
+                turn.turn_token_usage = Some(usage.clone());
+                let meta = provider_meta(&ctx, &run);
+                ctx.emit(meta, EventBody::ProviderTurnUpdated(Box::new(turn)));
+            }
+        }
         ProviderInput::TurnCompleted { run_id, outcome } => {
             turn_completed(&mut ctx, run_id, outcome)?
         }
@@ -362,11 +388,14 @@ fn item_updated(
 fn request_opened(
     ctx: &mut Ctx,
     run_id: &RunId,
+    parent_node_id: Option<&NodeId>,
     request: &RuntimeRequest,
     body: &TurnItemBody,
 ) -> Result<(), Rejection> {
     let run = find_run(ctx, run_id)?;
-    if !is_active(&run) {
+    if !is_active(&run)
+        && !crate::native_subagent::native_subagent_parent(&ctx.projection, parent_node_id)
+    {
         return Err(Rejection::Invalid(format!(
             "Run {} is {} and cannot open a request.",
             run.id,
@@ -398,7 +427,7 @@ fn request_opened(
         id: request.node_id.clone(),
         thread_id: run.thread_id.clone(),
         run_id: Some(run.id.clone()),
-        parent_node_id: Some(root.clone()),
+        parent_node_id: Some(parent_node_id.cloned().unwrap_or_else(|| root.clone())),
         root_node_id: root,
         kind,
         status: NodeStatus::Waiting,
@@ -429,6 +458,55 @@ fn request_opened(
     ctx.emit(meta.clone(), EventBody::NodeUpdated(node));
     ctx.emit(meta, EventBody::TurnItemUpdated(item.into()));
     Ok(())
+}
+
+fn request_cancelled(ctx: &mut Ctx, request_id: &RuntimeRequestId) {
+    let Some(mut request) = ctx
+        .projection
+        .runtime_requests
+        .iter()
+        .find(|request| {
+            &request.id == request_id && request.status == RuntimeRequestStatus::Pending
+        })
+        .cloned()
+    else {
+        return;
+    };
+    let node = ctx
+        .projection
+        .nodes
+        .iter()
+        .find(|node| node.id == request.node_id)
+        .cloned();
+    let item_id = approval_turn_item(request_id);
+    let item = ctx
+        .projection
+        .turn_items
+        .iter()
+        .filter_map(TurnItem::known)
+        .find(|item| item.id == item_id)
+        .cloned();
+    let now = ctx.now;
+    let meta = Meta {
+        run_id: node.as_ref().and_then(|node| node.run_id.clone()),
+        ..Meta::thread(&ctx.projection.thread)
+            .node(request.node_id.clone())
+            .driver(ctx.caps.driver.clone())
+    };
+    request.status = RuntimeRequestStatus::Cancelled;
+    request.resolved_at = Some(now);
+    ctx.emit(meta.clone(), EventBody::RuntimeRequestUpdated(request));
+    if let Some(mut node) = node {
+        node.status = NodeStatus::Cancelled;
+        node.completed_at = Some(now);
+        ctx.emit(meta.clone(), EventBody::NodeUpdated(node));
+    }
+    if let Some(mut item) = item {
+        item.status = ItemStatus::Cancelled;
+        item.completed_at = Some(now);
+        item.updated_at = now;
+        ctx.emit(meta, EventBody::TurnItemUpdated(item.into()));
+    }
 }
 
 struct Ending {
@@ -504,17 +582,22 @@ fn turn_completed(ctx: &mut Ctx, run_id: &RunId, outcome: &TurnOutcome) -> Resul
         ctx.emit(meta.clone(), EventBody::ProviderTurnUpdated(Box::new(turn)));
     }
 
-    // Requests still waiting on a person die with the turn that asked.
+    let keep_child_requests = matches!(outcome, TurnOutcome::Completed);
+    let stays_open = |projection: &ThreadProjection, node: &ExecutionNode| {
+        keep_child_requests && crate::is_native_subagent_request(projection, node)
+    };
+    // A native child can keep working on its own turn after the root completes.
     let open_requests: Vec<RuntimeRequest> = ctx
         .projection
         .runtime_requests
         .iter()
         .filter(|request| request.status == RuntimeRequestStatus::Pending)
         .filter(|request| {
-            ctx.projection
-                .nodes
-                .iter()
-                .any(|node| node.id == request.node_id && node.run_id.as_ref() == Some(&run.id))
+            ctx.projection.nodes.iter().any(|node| {
+                node.id == request.node_id
+                    && node.run_id.as_ref() == Some(&run.id)
+                    && !stays_open(&ctx.projection, node)
+            })
         })
         .cloned()
         .collect();
@@ -529,6 +612,13 @@ fn turn_completed(ctx: &mut Ctx, run_id: &RunId, outcome: &TurnOutcome) -> Resul
         .nodes
         .iter()
         .filter(|node| node.run_id.as_ref() == Some(&run.id) && node.id != root_id)
+        .filter(|node| !stays_open(&ctx.projection, node))
+        .filter(|node| {
+            !ctx.projection.subagents.iter().any(|row| {
+                row.id == node.id
+                    && row.origin == kiln_protocol::orchestration::SubagentOrigin::ProviderNative
+            })
+        })
         .filter(|node| {
             matches!(
                 node.status,
@@ -548,6 +638,10 @@ fn turn_completed(ctx: &mut Ctx, run_id: &RunId, outcome: &TurnOutcome) -> Resul
         .iter()
         .filter_map(TurnItem::known)
         .filter(|item| item.run_id.as_ref() == Some(&run.id) && is_open(item.status))
+        .filter(|item| !ctx.projection.nodes.iter().any(|node| {
+            Some(&node.id) == item.node_id.as_ref() && stays_open(&ctx.projection, node)
+        }))
+        .filter(|item| !matches!(&item.body, TurnItemBody::Subagent(row) if row.origin == kiln_protocol::orchestration::SubagentOrigin::ProviderNative))
         .cloned()
         .collect();
     for mut item in open_items {

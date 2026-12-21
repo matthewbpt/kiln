@@ -6,13 +6,14 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
 use super::elicitation;
 use super::mcp_sign_in;
 use super::policy::{ThreadParams, thread_params, turn_policy, turn_start_params};
 use super::reset::{is_sharing_cap_code, message_reset_at, usage_limit_reset_at};
 use super::server::{AppServer, Routed};
+use super::subagents::{self, Subagents};
 use super::turn::{ActiveTurn, Events, RequestAction, RequestPolicy};
 use crate::error::{ProviderError, Result};
 use crate::events::{
@@ -102,6 +103,9 @@ impl CodexSession {
             title: input.title.clone(),
             events,
             turn: None,
+            turn_usage: Default::default(),
+            subagents: Subagents::default(),
+            model_reads: JoinSet::new(),
             unreset_limit: None,
             allowance: Vec::new(),
             mcp_notices: McpNotices::default(),
@@ -140,6 +144,10 @@ impl ProviderSession for CodexSession {
 
     async fn start_turn(&self, input: TurnInput) -> Result<()> {
         self.call(|tx| Command::StartTurn(input, tx)).await
+    }
+
+    async fn start_wake_turn(&self, input: TurnInput) -> Result<()> {
+        self.start_turn(input).await
     }
 
     async fn steer_turn(&self, input: SteerInput) -> Result<()> {
@@ -252,6 +260,9 @@ struct Actor {
     title: Option<String>,
     events: mpsc::UnboundedSender<ProviderEvent>,
     turn: Option<ActiveTurn>,
+    turn_usage: super::usage::TurnUsage,
+    subagents: Subagents,
+    model_reads: JoinSet<(String, Option<Value>)>,
     /// Request kinds the user approved "for the session".
     allowance: Vec<RequestKind>,
     mcp_notices: McpNotices,
@@ -314,6 +325,20 @@ impl Actor {
     ) {
         loop {
             tokio::select! {
+                result = self.model_reads.join_next(), if !self.model_reads.is_empty() => {
+                    let mut out = Vec::new();
+                    if let Some(Ok((id, Some(reply)))) = result
+                        && let Some(child) = self.subagents.children.get_mut(&id)
+                        && child.report.model.is_none()
+                    {
+                        child.model(
+                            reply["model"].as_str().or_else(|| reply["thread"]["model"].as_str()),
+                            reply["reasoningEffort"].as_str(),
+                            &mut out,
+                        );
+                    }
+                    self.emit(out);
+                },
                 command = commands.recv() => match command {
                     Some(command) => self.on_command(command).await,
                     // The session handle was closed.
@@ -346,6 +371,8 @@ impl Actor {
     /// The session handle was closed: stop a turn still running, so Codex does not keep
     /// working (and the orchestrator still gets its terminal).
     async fn on_closed(&mut self) {
+        self.interrupt_children().await;
+        self.finish_children(crate::events::ItemStatus::Interrupted);
         if let Some(mut turn) = self.turn.take() {
             let params = json!({"threadId": self.native_thread_id, "turnId": turn.native_turn_id});
             let stopped = self
@@ -451,6 +478,8 @@ impl Actor {
             .ok_or_else(|| ProviderError::Protocol("turn/start returned no turn id".into()))?;
         // Sent with the first turn only; Codex keeps it for the thread.
         self.instructions = None;
+        self.subagents.stopping = false;
+        self.turn_usage.start();
         self.server
             .set_active_turn(&self.native_thread_id, Some(native_turn_id));
         let mut out = Vec::new();
@@ -518,7 +547,10 @@ impl Actor {
     async fn interrupt(&mut self, turn_id: &str) -> Result<()> {
         let native_turn_id = self.active_turn(turn_id)?.native_turn_id.clone();
         let params = json!({"threadId": self.native_thread_id, "turnId": native_turn_id});
-        self.control_call("turn/interrupt", params).await?;
+        self.subagents.stopping = true;
+        let root_result = self.control_call("turn/interrupt", params).await;
+        self.interrupt_children().await;
+        root_result?;
         let processes = match self.turn.as_mut() {
             Some(turn) => {
                 turn.mark_interrupted();
@@ -539,13 +571,76 @@ impl Actor {
         Ok(())
     }
 
+    async fn interrupt_children(&mut self) {
+        let turns: Vec<_> = self
+            .subagents
+            .children
+            .iter_mut()
+            .filter_map(|(id, child)| {
+                let active = child.active.as_mut()?;
+                active.mark_interrupted();
+                Some((id.clone(), active.native_turn_id.clone()))
+            })
+            .collect();
+        for (thread, turn) in turns {
+            self.interrupt_child(&thread, &turn).await;
+        }
+    }
+
+    async fn interrupt_child(&self, thread: &str, turn: &str) {
+        let params = json!({"threadId": thread, "turnId": turn});
+        if let Err(error) = self.control_call("turn/interrupt", params).await {
+            tracing::debug!(%error, thread, turn, "could not interrupt a Codex child");
+        }
+    }
+
+    fn finish_children(&mut self, status: crate::events::ItemStatus) {
+        let mut out = Vec::new();
+        for child in self.subagents.children.values_mut() {
+            child.finish(status, &mut out);
+        }
+        if !self.subagents.children.is_empty() {
+            out.push(self.subagents.background());
+        }
+        self.emit(out);
+    }
+
     async fn respond(&mut self, response: RuntimeRequestResponse) -> Result<()> {
         let mut out = Vec::new();
-        let turn = self
+        let request_id = &response.request_id;
+        let (rpc_id, result, kind) = if let Some(turn) = self
             .turn
             .as_mut()
-            .ok_or_else(|| ProviderError::UnknownRuntimeRequest(response.request_id.clone()))?;
-        let (rpc_id, result, kind) = turn.respond(&response, &mut out)?;
+            .filter(|turn| turn.has_request(request_id))
+        {
+            turn.respond(&response, &mut out)?
+        } else {
+            let child_id = self
+                .subagents
+                .children
+                .iter()
+                .find(|(_, child)| {
+                    child
+                        .active
+                        .as_ref()
+                        .is_some_and(|turn| turn.has_request(request_id))
+                })
+                .map(|(id, _)| id.clone())
+                .ok_or_else(|| ProviderError::UnknownRuntimeRequest(request_id.clone()))?;
+            let owner = self.subagents.request_owner(&child_id);
+            let child = self
+                .subagents
+                .children
+                .get_mut(&child_id)
+                .expect("matched a child");
+            let result = child
+                .active
+                .as_mut()
+                .expect("matched an active request")
+                .respond(&response, &mut out)?;
+            wrap_child_requests(owner.as_ref(), &mut out);
+            result
+        };
         self.emit(out);
         // "For the session" approvals stand for later requests of the same kind.
         if matches!(
@@ -573,6 +668,20 @@ impl Actor {
                     self.emit(out);
                     return;
                 }
+                self.on_subagent_notification(&method, &params, &mut out)
+                    .await;
+                if params["threadId"]
+                    .as_str()
+                    .is_some_and(|id| id != self.native_thread_id)
+                {
+                    self.emit(out);
+                    return;
+                }
+                self.turn_usage.notify(
+                    &method,
+                    &params,
+                    self.turn.as_ref().map(|turn| turn.native_turn_id.as_str()),
+                );
                 let terminal = self
                     .turn
                     .as_mut()
@@ -590,8 +699,21 @@ impl Actor {
                         .filter(|f| f.class == FailureClass::UsageLimit && f.reset_at.is_none())
                         .filter(|f| !is_sharing_cap_code(f.code.as_deref()))
                         .map(|_| terminal.provider_turn_id.clone());
+                    if terminal.status != crate::events::TurnStatus::Completed {
+                        self.subagents
+                            .non_completed_root_turns
+                            .insert(terminal.provider_turn_id.clone());
+                    }
+                    if terminal.status == crate::events::TurnStatus::Interrupted {
+                        self.subagents.stopping = true;
+                        self.finish_children(crate::events::ItemStatus::Interrupted);
+                    }
                     self.turn = None;
                     self.server.set_active_turn(&self.native_thread_id, None);
+                    out.push(ProviderEvent::TurnTokenUsageUpdated {
+                        provider_turn_id: terminal.provider_turn_id.clone(),
+                        usage: self.turn_usage.complete(terminal.status),
+                    });
                     out.push(ProviderEvent::TurnTerminal(terminal));
                 }
                 self.emit(out);
@@ -616,6 +738,110 @@ impl Actor {
                 }
             }
             Routed::Closed => {}
+        }
+    }
+
+    async fn on_subagent_notification(&mut self, method: &str, params: &Value, out: &mut Events) {
+        let Some(thread) = params["threadId"].as_str() else {
+            return;
+        };
+        let before = out.len();
+        let registered = self.subagents.observe_spawn(
+            method,
+            params,
+            &self.native_thread_id,
+            self.turn.as_ref(),
+            out,
+        );
+        if !registered.is_empty() {
+            if let Some(parent) = self.subagents.children.get_mut(thread) {
+                parent.usage.has_subagents = true;
+            } else {
+                self.turn_usage.has_subagents = true;
+            }
+        }
+        for id in registered {
+            if self.subagents.children[&id].report.model.is_none() {
+                let peer = self.server.peer.clone();
+                self.model_reads.spawn(async move {
+                    let model = read_child_model(&peer, &id).await;
+                    (id, model)
+                });
+            }
+        }
+        self.subagents.observe_status(method, params, out);
+        let parent_native = self
+            .subagents
+            .children
+            .get(thread)
+            .and_then(|child| child.report.parent_native_thread_id.clone());
+        let parent_turn = if let Some(parent) = &parent_native {
+            self.subagents
+                .children
+                .get(parent)
+                .and_then(|child| child.active.as_ref())
+        } else {
+            self.turn.as_ref()
+        }
+        .map(|turn| turn.turn_id.clone());
+        let request_owner = self.subagents.request_owner(thread);
+        if let Some(child) = self.subagents.children.get_mut(thread) {
+            child.usage.notify(
+                method,
+                params,
+                child
+                    .active
+                    .as_ref()
+                    .map(|turn| turn.native_turn_id.as_str()),
+            );
+            let start = out.len();
+            match method {
+                "turn/started" => {
+                    if let Some(native) = params["turn"]["id"].as_str() {
+                        let started = child.start(native, parent_turn.as_deref(), out);
+                        if started && self.subagents.stopping {
+                            if let Some(turn) = child.active.as_mut() {
+                                turn.mark_interrupted();
+                            }
+                            self.interrupt_child(thread, native).await;
+                        }
+                    }
+                }
+                "thread/settings/updated" => child.model(
+                    params["threadSettings"]["model"].as_str(),
+                    params["threadSettings"]["effort"].as_str(),
+                    out,
+                ),
+                _ => {
+                    if method == "model/rerouted" {
+                        child.model(params["toModel"].as_str(), None, out);
+                    }
+                    let ended = child.notify(method, params, out);
+                    let mut events = out.split_off(start);
+                    wrap_child_requests(request_owner.as_ref(), &mut events);
+                    out.extend(events);
+                    if method == "turn/completed" && child.active.is_none() {
+                        self.server.set_active_turn(thread, None);
+                    }
+                    if ended
+                        && parent_native.is_none()
+                        && self.turn.is_none()
+                        && !self
+                            .subagents
+                            .non_completed_root_turns
+                            .contains(&child.report.parent_provider_turn_id)
+                        && !self.subagents.stopping
+                    {
+                        out.extend(subagents::wake(&child.report));
+                    }
+                }
+            }
+        }
+        if out[before..]
+            .iter()
+            .any(|event| matches!(event, ProviderEvent::CodexSubagentUpdated { .. }))
+        {
+            out.push(self.subagents.background());
         }
     }
 
@@ -655,15 +881,37 @@ impl Actor {
         }
 
         let full_access = self.runtime_policy.runtime_mode == RuntimeMode::FullAccess;
-        let action = match self.turn.as_mut() {
-            Some(turn) if params["turnId"].as_str() == Some(turn.native_turn_id.as_str()) => {
-                let mut policy = RequestPolicy {
-                    full_access,
-                    allowance: &mut self.allowance,
-                };
-                turn.on_request(&id, method, params, &mut policy, &mut out)
+        let thread = params["threadId"].as_str().unwrap_or_default();
+        let owner = self.subagents.request_owner(thread);
+        let child = self.subagents.children.get_mut(thread);
+        let root = self.turn.as_mut();
+        let action = if let Some(child) = child {
+            match child.active.as_mut() {
+                Some(turn)
+                    if !self.subagents.stopping
+                        && params["turnId"].as_str() == Some(&turn.native_turn_id) =>
+                {
+                    let mut policy = RequestPolicy {
+                        full_access: full_access && turn.runtime_mode == RuntimeMode::FullAccess,
+                        allowance: &mut self.allowance,
+                    };
+                    let action = turn.on_request(&id, method, params, &mut policy, &mut out);
+                    wrap_child_requests(owner.as_ref(), &mut out);
+                    action
+                }
+                _ => RequestAction::Unsupported,
             }
-            _ => RequestAction::Unsupported,
+        } else {
+            match root {
+                Some(turn) if params["turnId"].as_str() == Some(&turn.native_turn_id) => {
+                    let mut policy = RequestPolicy {
+                        full_access,
+                        allowance: &mut self.allowance,
+                    };
+                    turn.on_request(&id, method, params, &mut policy, &mut out)
+                }
+                _ => RequestAction::Unsupported,
+            }
         };
         self.emit(out);
         let peer = &self.server.peer;
@@ -689,26 +937,54 @@ impl Actor {
             tracing::warn!(%server_name, mode = %params["mode"], "cancelled an unsupported MCP elicitation");
             return Some(elicitation::cancel());
         };
-        let Some(turn) = self.turn.as_mut().filter(|turn| {
-            if params["turnId"].is_null() {
-                params["threadId"].as_str() == Some(&self.native_thread_id)
-            } else {
-                params["turnId"].as_str() == Some(&turn.native_turn_id)
-            }
-        }) else {
+        let named = params["turnId"].as_str();
+        let thread = params["threadId"].as_str();
+        let child_id = self.subagents.children.iter().find_map(|(id, child)| {
+            child
+                .active
+                .as_ref()
+                .filter(|turn| {
+                    named.map_or(thread == Some(&turn.native_thread_id), |id| {
+                        id == turn.native_turn_id
+                    })
+                })
+                .map(|_| id.clone())
+        });
+        let owner = child_id
+            .as_deref()
+            .and_then(|id| self.subagents.request_owner(id));
+        let turn = match child_id {
+            Some(id) if !self.subagents.stopping => self
+                .subagents
+                .children
+                .get_mut(&id)
+                .and_then(|child| child.active.as_mut()),
+            Some(_) => None,
+            None => self.turn.as_mut().filter(|turn| {
+                named.map_or(thread == Some(&self.native_thread_id), |id| {
+                    id == turn.native_turn_id
+                })
+            }),
+        };
+        let Some(turn) = turn else {
             tracing::warn!(%server_name, "cancelled an MCP elicitation without an active Codex turn");
             return Some(elicitation::cancel());
         };
-
-        // Kiln has no registry of MCP tool calls waiting on a person's approval.
         if turn.runtime_mode == RuntimeMode::FullAccess {
             return Some(result);
         }
         turn.open_elicitation(id, params, elicitation, out);
+        wrap_child_requests(owner.as_ref(), out);
         None
     }
 
     fn on_exit(&mut self) {
+        let status = if self.subagents.stopping {
+            crate::events::ItemStatus::Interrupted
+        } else {
+            crate::events::ItemStatus::Cancelled
+        };
+        self.finish_children(status);
         let diagnostics = self.server.peer.diagnostics();
         let Some(mut turn) = self.turn.take() else {
             self.session_status(SessionStatus::Stopped, None);
@@ -723,6 +999,59 @@ impl Actor {
             Some(failure) => self.session_status(SessionStatus::Error, Some(failure.message)),
             None => self.session_status(SessionStatus::Stopped, None),
         }
+    }
+}
+
+async fn read_child_model(peer: &crate::jsonrpc::JsonRpcPeer, thread: &str) -> Option<Value> {
+    let timeout = std::time::Duration::from_secs(5);
+    tokio::time::timeout(timeout, async {
+        let read = peer
+            .request_with_timeout(
+                "thread/read",
+                json!({
+                    "threadId": thread, "includeTurns": false,
+                }),
+                timeout,
+            )
+            .await
+            .ok();
+        if read.as_ref().is_some_and(|reply| {
+            reply["model"]
+                .as_str()
+                .or_else(|| reply["thread"]["model"].as_str())
+                .is_some_and(|model| !model.trim().is_empty())
+        }) {
+            return read;
+        }
+        peer.request_with_timeout(
+            "thread/resume",
+            json!({
+                "threadId": thread, "excludeTurns": true,
+            }),
+            timeout,
+        )
+        .await
+        .ok()
+    })
+    .await
+    .ok()
+    .flatten()
+    .filter(|reply| reply["thread"]["id"].as_str() == Some(thread))
+}
+
+fn wrap_child_requests(owner: Option<&(String, String)>, out: &mut Events) {
+    let Some((owner, turn_id)) = owner else {
+        return;
+    };
+    for event in out.iter_mut().filter(|event| {
+        matches!(event, ProviderEvent::RuntimeRequestUpdated { .. })
+            || matches!(event, ProviderEvent::TurnItemUpdated { turn_item } if subagents::is_request_item(&turn_item.kind))
+    }) {
+        *event = ProviderEvent::CodexSubagentRequest {
+            parent_item_id: owner.clone(),
+            provider_turn_id: turn_id.clone(),
+            event: Box::new(event.clone()),
+        };
     }
 }
 
@@ -812,6 +1141,9 @@ mod tests {
             title: None,
             events: mpsc::unbounded_channel().0,
             turn: None,
+            turn_usage: Default::default(),
+            subagents: Subagents::default(),
+            model_reads: JoinSet::new(),
             unreset_limit: None,
             allowance: Vec::new(),
             mcp_notices: McpNotices::default(),

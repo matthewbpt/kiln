@@ -61,7 +61,8 @@ pub(crate) struct ActiveTurn {
     pub turn_id: String,
     pub native_turn_id: String,
     pub runtime_mode: RuntimeMode,
-    native_thread_id: String,
+    pub(super) native_thread_id: String,
+    mirror_user_messages: bool,
     model: Option<String>,
     items: HashMap<String, TurnItem>,
     /// Items in the order they first appeared, so settling is deterministic.
@@ -86,10 +87,32 @@ impl ActiveTurn {
         message: &TurnMessage,
         out: &mut Events,
     ) -> Self {
-        let mut turn = Self {
+        let mut turn = Self::new(
+            turn_id,
+            native_turn_id,
+            native_thread_id,
+            runtime_mode,
+            model,
+        );
+        out.push(ProviderEvent::TurnUpdated {
+            turn: turn.provider_turn(TurnStatus::Running),
+        });
+        turn.user_message(message, InputIntent::TurnStart, out);
+        turn
+    }
+
+    pub(super) fn new(
+        turn_id: &str,
+        native_turn_id: &str,
+        native_thread_id: &str,
+        runtime_mode: RuntimeMode,
+        model: Option<String>,
+    ) -> Self {
+        Self {
             turn_id: turn_id.to_string(),
             native_turn_id: native_turn_id.to_string(),
             native_thread_id: native_thread_id.to_string(),
+            mirror_user_messages: false,
             runtime_mode,
             model,
             items: HashMap::new(),
@@ -100,15 +123,18 @@ impl ActiveTurn {
             failure: None,
             usage: None,
             token_usage: None,
-        };
-        out.push(ProviderEvent::TurnUpdated {
-            turn: turn.provider_turn(TurnStatus::Running),
-        });
-        turn.user_message(message, InputIntent::TurnStart, out);
-        turn
+        }
     }
 
-    fn provider_turn(&self, status: TurnStatus) -> ProviderTurn {
+    pub(super) fn mirror_user_messages(&mut self, mirror: bool) {
+        self.mirror_user_messages = mirror;
+    }
+
+    pub(super) fn has_request(&self, id: &str) -> bool {
+        self.pending.contains(id)
+    }
+
+    pub(super) fn provider_turn(&self, status: TurnStatus) -> ProviderTurn {
         ProviderTurn {
             id: self.turn_id.clone(),
             native_thread_id: self.native_thread_id.clone(),
@@ -326,8 +352,27 @@ impl ActiveTurn {
                 );
                 self.publish(published, out);
             }
-            // The user's own prompt is published by `start`/`steer_sent`; other item types
-            // (compaction, images, subagents) are not mapped yet.
+            "userMessage" if completed && self.mirror_user_messages => {
+                let text = item["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|part| part["type"] == "text")
+                    .filter_map(|part| part["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let item = self.item(
+                    id.to_owned(),
+                    Some(id),
+                    ItemStatus::Completed,
+                    TurnItemKind::UserMessage {
+                        message_id: id.to_owned(),
+                        input_intent: InputIntent::TurnStart,
+                        text,
+                    },
+                );
+                self.publish(item, out);
+            }
             _ => {}
         }
     }
