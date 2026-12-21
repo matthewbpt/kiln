@@ -543,7 +543,7 @@ impl T3Api for OrchestratorApi {
         Ok(self.project_json(&project))
     }
 
-    async fn assert_live_project_caller(&self, caller: &CallerContext) -> Result<(), McpFailure> {
+    async fn assert_live_caller(&self, caller: &CallerContext) -> Result<(), McpFailure> {
         crate::mcp_projects::assert_live_caller(self, caller).await
     }
 
@@ -1427,6 +1427,14 @@ impl T3Api for OrchestratorApi {
         input: ThreadOrganizeInput,
     ) -> ToolResult {
         self.thread_organize_impl(caller, input).await
+    }
+
+    async fn pending_request(
+        &self,
+        caller: &CallerContext,
+        input: PendingRequestInput,
+    ) -> ToolResult {
+        self.pending_request_impl(caller, input).await
     }
 
     async fn thread_update(&self, caller: &CallerContext, input: ThreadUpdateInput) -> ToolResult {

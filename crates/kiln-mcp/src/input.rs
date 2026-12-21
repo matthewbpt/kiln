@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use crate::caller::Modes;
-use kiln_protocol::ids::{NodeId, ProjectId, RunId, ThreadId};
+use kiln_protocol::ids::{NodeId, ProjectId, RunId, RuntimeRequestId, ThreadId};
 use kiln_protocol::orchestration::{
     CompletionWake, InteractionMode, LinkedThread, ModelSelection, RuntimeMode, WorkspaceStrategy,
 };
@@ -394,6 +394,47 @@ pub struct ThreadOrganizeInput {
     pub action: OrganizeAction,
     /// Required by `snooze`.
     pub snoozed_until: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingRequestAction {
+    List,
+    Read,
+    Respond,
+}
+
+/// `t3_pending_request` as sent; the tool layer turns it into [`PendingRequestInput`].
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingRequestWire {
+    pub action: PendingRequestAction,
+    pub thread_id: Option<ThreadId>,
+    pub request_id: Option<RuntimeRequestId>,
+    pub answers: Option<serde_json::Map<String, Value>>,
+}
+
+/// `t3_pending_request` once its required fields are checked. `thread_id` `None` is the
+/// calling thread.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(
+    tag = "action",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum PendingRequestInput {
+    List {
+        thread_id: Option<ThreadId>,
+    },
+    Read {
+        thread_id: Option<ThreadId>,
+        request_id: RuntimeRequestId,
+    },
+    Respond {
+        thread_id: Option<ThreadId>,
+        request_id: RuntimeRequestId,
+        answers: serde_json::Map<String, Value>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]

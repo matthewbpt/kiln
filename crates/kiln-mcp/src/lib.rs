@@ -34,7 +34,8 @@ pub mod tokens;
 pub mod tools;
 
 pub use access::{
-    Access, Visibility, assert_target_within_limits, resolve_interaction_mode, resolve_runtime_mode,
+    Access, Visibility, assert_target_within_limits, assert_turn_within_limits,
+    resolve_interaction_mode, resolve_runtime_mode,
 };
 pub use api::{ForwardedSend, T3Api, ToolResult};
 pub use caller::{CallerContext, Capability, ClientCaller, Modes, ThreadCaller};

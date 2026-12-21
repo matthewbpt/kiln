@@ -200,3 +200,53 @@ fn a_thread_waiting_on_an_approval_cannot_be_settled() {
         "Thread thread-1 is waiting on an approval or question. Answer it before settling."
     );
 }
+
+#[test]
+fn a_native_answers_object_is_stored_and_forwarded_as_the_bare_array() {
+    let mut h = running_thread();
+    h.ingest(question_opened(1, "rr-1", live_capability()))
+        .unwrap();
+    let plan = h
+        .dispatch(respond(
+            "rr-1",
+            json!({"answers": {"q": {"answers": ["A", "B"]}, "r": "x", "s": ["y"]}}),
+        ))
+        .unwrap();
+    let expected = json!({"q": ["A", "B"], "r": "x", "s": ["y"]});
+    assert_eq!(
+        serde_json::to_value(h.projection().runtime_requests[0].answers.clone()).unwrap(),
+        expected
+    );
+    let kiln_domain::Effect::RuntimeRequestRespond { answers, .. } = &plan.effects[0].request
+    else {
+        panic!("a respond effect");
+    };
+    assert_eq!(serde_json::to_value(answers).unwrap(), expected);
+    let item = h.item_of(|b| matches!(b, TurnItemBody::UserInputRequest(_)))[0];
+    let TurnItemBody::UserInputRequest(body) = &item.body else {
+        unreachable!()
+    };
+    assert_eq!(body.question_answer.as_ref().unwrap()["answers"], expected);
+}
+
+#[test]
+fn other_answer_values_are_rejected_without_events() {
+    let mut h = running_thread();
+    h.ingest(question_opened(1, "rr-1", live_capability()))
+        .unwrap();
+    for bad in [
+        json!(3),
+        json!({"answers": "A"}),
+        json!({"other": ["A"]}),
+        json!([1]),
+    ] {
+        let error = h
+            .dispatch(respond("rr-1", json!({"answers": {"q": bad}})))
+            .unwrap_err();
+        assert_eq!(error, Rejection::InvalidAnswers);
+    }
+    assert_eq!(
+        h.projection().runtime_requests[0].status,
+        RuntimeRequestStatus::Pending
+    );
+}

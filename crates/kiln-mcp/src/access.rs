@@ -250,6 +250,31 @@ pub fn assert_target_within_limits(
     })
 }
 
+/// Refuses an answer into a turn that started in broader modes than the caller's limits: the
+/// thread was lowered since, but the turn keeps the modes it started with (`escalationDenied`).
+pub fn assert_turn_within_limits(
+    limits: Modes,
+    target: &ThreadId,
+    started: Modes,
+) -> Result<(), McpFailure> {
+    let code = if started.runtime_mode > limits.runtime_mode {
+        FailureCode::RuntimeModeEscalationDenied
+    } else if interaction_rank(started.interaction_mode) > interaction_rank(limits.interaction_mode)
+    {
+        FailureCode::InteractionModeEscalationDenied
+    } else {
+        return Ok(());
+    };
+    Err(McpFailure::new(
+        code,
+        format!(
+            "Thread {target} now runs in {}/{} mode, above this caller's. Its user changed it while this call ran.",
+            name(&started.runtime_mode),
+            name(&started.interaction_mode),
+        ),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

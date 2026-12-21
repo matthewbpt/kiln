@@ -39,8 +39,9 @@ pub trait T3Api: Send + Sync + 'static {
 
     async fn project_read(&self, caller: &CallerContext, input: ProjectReadInput) -> ToolResult;
 
-    /// Project writes require a live caller on both the local and forwarding paths.
-    async fn assert_live_project_caller(&self, _caller: &CallerContext) -> Result<(), McpFailure> {
+    /// Project writes and `t3_pending_request respond` require a live calling thread (outside
+    /// clients have none and pass), on both the local and forwarding paths.
+    async fn assert_live_caller(&self, _caller: &CallerContext) -> Result<(), McpFailure> {
         Ok(())
     }
 
@@ -255,6 +256,16 @@ pub trait T3Api: Send + Sync + 'static {
     /// implementation checks the target thread against `caller.limits` for the link tools.
     async fn issues(&self, _caller: &CallerContext, _call: IssueCall) -> ToolResult {
         Err(unsupported("Issue tracking"))
+    }
+
+    /// `t3_pending_request` after access checks and required-field checks. Returns the action's
+    /// result (`{requestIds}`, `{requestId, questions}` or `{sequence}`).
+    async fn pending_request(
+        &self,
+        _caller: &CallerContext,
+        _input: PendingRequestInput,
+    ) -> ToolResult {
+        Err(unsupported("Answering pending requests"))
     }
 
     /// Renames a thread or regenerates its title.

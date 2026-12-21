@@ -34,6 +34,7 @@ enum ToolId {
     CreateThreads,
     ThreadUpdate,
     ThreadOrganize,
+    PendingRequest,
     WorktreeHandoff,
     ThreadList,
     ThreadRead,
@@ -199,6 +200,14 @@ const TABLE: &[(&str, ToolId, Access, Visibility, Option<Capability>)] = &[
         "t3_thread_organize",
         ToolId::ThreadOrganize,
         Access::WritesThreads,
+        Visibility::Everyone,
+        Some(Capability::Orchestration),
+    ),
+    // `Access::Reads` is the default; `respond` writes ([`Tool::access_for`]).
+    (
+        "t3_pending_request",
+        ToolId::PendingRequest,
+        Access::Reads,
         Visibility::Everyone,
         Some(Capability::Orchestration),
     ),
@@ -493,6 +502,19 @@ impl Tool {
         )
     }
 
+    /// The access this call needs. Most tools have one level; `t3_pending_request` reads except
+    /// when it responds (`McpToolAccess.either`).
+    fn access_for(&self, arguments: &Map<String, Value>) -> Access {
+        match self.id {
+            ToolId::PendingRequest if Self::responds(arguments) => Access::WritesThreads,
+            _ => self.access,
+        }
+    }
+
+    fn responds(arguments: &Map<String, Value>) -> bool {
+        arguments.get("action").and_then(Value::as_str) == Some("respond")
+    }
+
     /// Validates `arguments` and runs the tool.
     ///
     /// The outer `Err` is a malformed call (JSON-RPC `-32602`); the inner result is the tool's
@@ -595,9 +617,18 @@ impl Tool {
             let access = if writes_project {
                 Access::ForwardsProjectWrite
             } else {
-                self.access
+                self.access_for(&arguments)
             };
-            if let Err(denied) = access::check(caller, access, self.capability) {
+            if self.id == ToolId::PendingRequest
+                && Self::responds(&arguments)
+                && let Err(denied) =
+                    check_pending_respond(api, caller, access, self.capability).await
+            {
+                return Ok(Err(denied));
+            }
+            if self.id != ToolId::PendingRequest
+                && let Err(denied) = access::check(caller, access, self.capability)
+            {
                 return Ok(Err(denied));
             }
             if self.id == ToolId::ThreadLaunch {
@@ -633,7 +664,12 @@ impl Tool {
         if writes_project && let Err(denied) = check_project_caller(api, caller).await {
             return Ok(Err(denied));
         }
-        if let Err(denied) = access::check(caller, self.access, self.capability) {
+        let access = self.access_for(&arguments);
+        if self.id == ToolId::PendingRequest && Self::responds(&arguments) {
+            if let Err(denied) = check_pending_respond(api, caller, access, self.capability).await {
+                return Ok(Err(denied));
+            }
+        } else if let Err(denied) = access::check(caller, access, self.capability) {
             return Ok(Err(denied));
         }
         self.dispatch(api, forwarder, html, caller, Value::Object(arguments))
@@ -835,6 +871,42 @@ impl Tool {
                 }
                 api.thread_organize(caller, input).await
             }
+            ToolId::PendingRequest => {
+                let wire: PendingRequestWire = parse(arguments)?;
+                fn required<T>(value: Option<T>, name: &str) -> Result<T, McpFailure> {
+                    value.ok_or_else(|| {
+                        McpFailure::invalid_request(format!("This action needs `{name}`."))
+                    })
+                }
+                let input = match wire.action {
+                    PendingRequestAction::List => PendingRequestInput::List {
+                        thread_id: wire.thread_id,
+                    },
+                    PendingRequestAction::Read => PendingRequestInput::Read {
+                        thread_id: wire.thread_id,
+                        request_id: match required(wire.request_id, "requestId") {
+                            Ok(id) => id,
+                            Err(failure) => return Ok(Err(failure)),
+                        },
+                    },
+                    PendingRequestAction::Respond => {
+                        let request_id = match required(wire.request_id, "requestId") {
+                            Ok(id) => id,
+                            Err(failure) => return Ok(Err(failure)),
+                        };
+                        let answers = match required(wire.answers, "answers") {
+                            Ok(answers) => answers,
+                            Err(failure) => return Ok(Err(failure)),
+                        };
+                        PendingRequestInput::Respond {
+                            thread_id: wire.thread_id,
+                            request_id,
+                            answers,
+                        }
+                    }
+                };
+                api.pending_request(caller, input).await
+            }
             ToolId::ThreadUpdate => {
                 let input: ThreadUpdateInput = parse(arguments)?;
                 if (input.action == UpdateAction::Rename) != input.title.is_some() {
@@ -980,10 +1052,22 @@ pub fn tool_result(result: ToolResult) -> Value {
     }
 }
 
+/// What `t3_pending_request respond` checks before its handler: the access level, then that the
+/// calling thread still owns a live run.
+async fn check_pending_respond(
+    api: &dyn T3Api,
+    caller: &CallerContext,
+    access: Access,
+    capability: Option<Capability>,
+) -> Result<(), McpFailure> {
+    access::check(caller, access, capability)?;
+    api.assert_live_caller(caller).await
+}
+
 async fn check_project_caller(api: &dyn T3Api, caller: &CallerContext) -> Result<(), McpFailure> {
     access::refuse_read_only_client(caller)?;
     access::check(caller, Access::Reads, Some(Capability::Orchestration))?;
-    api.assert_live_project_caller(caller).await
+    api.assert_live_caller(caller).await
 }
 
 #[cfg(test)]
@@ -1015,6 +1099,7 @@ mod tests {
                 "t3_environment_unlink",
                 "t3_thread_search",
                 "t3_thread_organize",
+                "t3_pending_request",
                 "t3_thread_launch",
                 "t3_project_list",
                 "t3_project_read",

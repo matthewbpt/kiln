@@ -303,7 +303,7 @@ impl T3Api for FakeT3Api {
         )))
     }
 
-    async fn assert_live_project_caller(&self, _caller: &CallerContext) -> Result<(), McpFailure> {
+    async fn assert_live_caller(&self, _caller: &CallerContext) -> Result<(), McpFailure> {
         Ok(())
     }
 
@@ -586,6 +586,21 @@ impl T3Api for FakeT3Api {
         assert_target_within_limits(caller.limits, &target.id, target.modes)?;
         self.assert_same_link(caller, &target.id)?;
         Ok(json!({"commandId": "cmd-organize", "sequence": 1}))
+    }
+
+    async fn pending_request(
+        &self,
+        caller: &CallerContext,
+        input: PendingRequestInput,
+    ) -> ToolResult {
+        self.record("t3_pending_request", caller, &input, None)?;
+        Ok(match input {
+            PendingRequestInput::List { .. } => json!({"requestIds": []}),
+            PendingRequestInput::Read { request_id, .. } => {
+                json!({"requestId": request_id, "questions": []})
+            }
+            PendingRequestInput::Respond { .. } => json!({"sequence": 1}),
+        })
     }
 
     async fn thread_update(&self, caller: &CallerContext, input: ThreadUpdateInput) -> ToolResult {
