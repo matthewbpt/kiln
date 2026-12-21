@@ -1,4 +1,4 @@
-//! Finding the CLI sessions on this computer (spec: `docs/specs/IMP2-cli-session-import.md`,
+//! Finding the CLI sessions on this computer (spec: IMP2 (see `docs/DONE.md`),
 //! "What is listed").
 //!
 //! Reads run on a blocking thread. A file is parsed once and kept until its size or time changes,

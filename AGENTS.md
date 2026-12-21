@@ -20,8 +20,9 @@ match the TypeScript implementation's wire behaviour exactly.
   Never modify it.
 - Our distilled specs: `docs/reference/*.md` (protocol, orchestration, providers, MCP & peer links,
   GPUI/libghostty). Read the ones relevant to your task before coding. Fix them if you find them wrong.
-- The plan and open tickets (in progress, todo, backlog): `docs/PLAN.md`. Finished tickets move to
-  `docs/DONE.md`; don't read it whole, search it by ticket id when you need a feature's history.
+- Open tickets (in progress, todo, backlog) are GitHub issues (`gh issue list`); the issue body is the
+  spec. When a ticket is merged, close its issue and add its row to `docs/DONE.md` (don't read that
+  whole; search it by ticket id when you need a feature's history).
 
 ## Compatibility oracle: a real T3 server
 
@@ -58,7 +59,7 @@ Shared dependency versions go in the root `[workspace.dependencies]`.
 
 ## How we work (implementor agents)
 
-1. Read your ticket in `docs/PLAN.md` (or the brief you were given) and the relevant `docs/reference` docs.
+1. Read your ticket (a GitHub issue, `gh issue view <n>`) (or the brief you were given) and the relevant `docs/reference` docs.
 2. Implement with the `tdd` skill (red → green, vertical slices). The seams listed in your brief are
    **pre-agreed by the orchestrator** — treat them as confirmed by the user; don't stop to ask. If you
    must add a seam, pick it yourself and note it in your final report.

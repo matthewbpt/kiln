@@ -1,4 +1,4 @@
-//! Where a session's folder belongs here (spec: `docs/specs/IMP2-cli-session-import.md`,
+//! Where a session's folder belongs here (spec: IMP2 (see `docs/DONE.md`),
 //! "Projects" and "Never listed").
 //!
 //! In order: the deepest existing project that contains the folder; else the main checkout of the

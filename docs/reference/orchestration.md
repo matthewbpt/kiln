@@ -269,7 +269,7 @@ visited), and ending subagents when the interrupt request itself fails.
   (since 2026-10-02): `system/task_started` creates a hidden, read-only child thread with no runs
   that mirrors the subagent's prompt, tool calls and replies, and the card opens it (corrected
   2026-12-20; earlier versions of this note said otherwise; `exposesSubagentThreadIds: false` is read
-  by nothing). Kiln's server does not do this yet: SUB1, `docs/specs/SUB1-claude-native-subagent-threads.md`.
+  by nothing). Kiln's server does not do this yet: SUB1, see `docs/DONE.md`.
 - A subagent row with neither (from older servers or other providers) is not clickable in T3: its
   transcript card shows title, status, elapsed and a detail line, and a hover card shows model,
   status, elapsed, workspace and `subagentDetailPreview` (280 characters of the progress while
@@ -434,7 +434,7 @@ provider:
   `tokenUsage?`, `turnTokenUsage?` and `model?`.
 - `ContextHandoff` (`:1314`) and `ContextTransfer` (`:274`): fork, provider switch and merge-back
   context. A thread's `contextTransfers` hold those it is the source **or** the target of
-  (`ProjectionStore.ts:4731`). Fork: `docs/specs/ORC10-t3-thread-transfer.md`. Merge-back: `docs/specs/ORC11-t3-thread-merge-back.md`.
+  (`ProjectionStore.ts:4731`). Fork: issues for ORC10 on GitHub. Merge-back: issues for ORC11 on GitHub.
 - `CheckpointScope` and `Checkpoint`: see §5.3.
 
 ### 1.10 Provider capabilities and steering
@@ -511,7 +511,7 @@ produces. Mapping simple thread mutations to events is mechanical
 | `thread.mark-unread` | — | `thread.marked-unread` |
 | `thread.metadata.update` | `title?`, `regenerateTitle?`, `branch?`, `worktreePath?`, `expectedWorktreePath?`, `expectedBranch?`, `continuation?{messageId,text}`, `expectedEmpty?`, `limitRecovery?`, `linkedPullRequest?` | `thread.metadata-updated`; `continuation` also dispatches a queued message in the same commit |
 | `thread.runtime-mode.set` / `thread.interaction-mode.set` / `thread.model-selection.set` | the mode or selection | `thread.runtime-mode-updated` / `thread.interaction-mode-updated` / `thread.model-selection-updated` |
-| `provider.switch` | `modelSelection` | `thread.provider-switched` and a detach of the old provider's sessions; rejected while a run is active or the session has background work (`Orchestrator.ts:4906-4995`). `thread.model-selection.set` with another instance does the same (checks at `:4890-5000`). `message.dispatch` with another instance emits `thread.provider-switched` itself and writes the handoff in the same command (`:8628-8655`, `:9880-10100`); during an active run it is queued, not refused. Specified in `docs/specs/ORC12-t3-provider-switch.md` (defer) |
+| `provider.switch` | `modelSelection` | `thread.provider-switched` and a detach of the old provider's sessions; rejected while a run is active or the session has background work (`Orchestrator.ts:4906-4995`). `thread.model-selection.set` with another instance does the same (checks at `:4890-5000`). `message.dispatch` with another instance emits `thread.provider-switched` itself and writes the handoff in the same command (`:8628-8655`, `:9880-10100`); during an active run it is queued, not refused. Specified in issues for ORC12 on GitHub (defer) |
 | `thread.title.regeneration.complete` | `requestId`, `title?`, `outcome? {status, message?}` | `thread.metadata-updated` only for the current request. Clears `titleRegeneration`, records `lastTitleRegeneration` for explicit regeneration, and marks a generated title with `titleRenamed: false`. |
 | `provider-session.detach` | `providerSessionId`, `reason?` | `provider-session.detached` and a `provider-session.detach` effect |
 | `message.dispatch` | see §2.4 | `message.updated`, `turn-item.updated`, `run.created`/`run.updated`, `run-attempt.created`, `node.updated`, `provider-thread.updated`, `checkpoint-scope.created`, and effects such as `provider-turn.start` |
@@ -529,7 +529,7 @@ produces. Mapping simple thread mutations to events is mechanical
 | `thread.user-input.dismiss` | `requestId` | cancels a question |
 | `checkpoint.rollback` | `scopeId`, `checkpointId`, `restoreFiles?` | `thread.metadata-updated` (`rollbackRequestId`), `checkpoint.rollback-requested`, effect `provider-thread.rollback` (§5.4) |
 | `thread.fork` | `createdBy`, `creationSource`, `sourceThreadId`, `targetThreadId`, `sourcePoint` (`latest_stable`, `{run,runId}` or `{checkpoint,checkpointId}`), `title?`, `sideChat?`, `createdAt?` | on the target: `thread.created` (lineage fork), `context-transfer.created` (`pending`). No effect, and no `fork` turn item event: that row is synthesized in `visibleTurnItems` on read (`ProjectionStore.ts:1649`). The context is copied by the fork's first message |
-| `thread.merge_back` | like fork, without `title` and `sideChat` | on the target, which must be the source's direct parent: `context-transfer.updated` (`superseded`) for earlier pending merges of the same fork, then `context-transfer.created` (`pending`). Applied by the target's next message, which consumes it (`docs/specs/ORC11-t3-thread-merge-back.md`) (defer) |
+| `thread.merge_back` | like fork, without `title` and `sideChat` | on the target, which must be the source's direct parent: `context-transfer.updated` (`superseded`) for earlier pending merges of the same fork, then `context-transfer.created` (`pending`). Applied by the target's next message, which consumes it (issues for ORC11 on GitHub) (defer) |
 | `delegated_task.request` | `parentThreadId`, `parentRunId`, `parentNodeId`, `task`, `title?`, `modelSelection`, `runtimeMode`, `interactionMode`, `workspaceStrategy?`, `completionWake?`, `createdAt?` | child `thread.created` plus its first run, `subagent.updated` and a subagent turn item on the parent (defer) |
 | `delegated_task.wake-policy` / `.completion-delivery.acknowledge` / `.completion-delivery.dispose`, `thread.created.record` | — | delegation bookkeeping (defer) |
 | `thread.pull-request.*`, `thread.issue.*`, `thread.guest-share.close`, `thread.guest-message.dismiss` | — | integrations (defer) |

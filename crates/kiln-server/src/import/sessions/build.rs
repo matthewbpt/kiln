@@ -1,4 +1,4 @@
-//! A parsed session as a settled thread (spec: `docs/specs/IMP2-cli-session-import.md`, "The
+//! A parsed session as a settled thread (IMP2, "The
 //! thread"). Follows T3's `AgentSessionImporter.ts` and `orchestration-v2/importedHistory.ts`:
 //! run-less messages and turn items, one idle provider thread holding the session's native id,
 //! the thread set active and settled at the last activity.
