@@ -95,3 +95,17 @@ instance for this check.
   unification anyway). JSON object key order is insertion order — test against that, and run
   `cargo test --workspace` (not just `-p <crate>`) since feature unification changes behaviour.
 - If `Cargo.lock` conflicts when rebasing/merging, take either side and let cargo regenerate it.
+
+## Agent skills
+
+### Issue tracker
+
+Issues live in GitHub Issues (`matthewbpt/kiln`, via `gh`). See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Default vocabulary: `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: root `GLOSSARY.md` + `docs/adr/`. See `docs/agents/domain.md`.
