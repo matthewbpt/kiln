@@ -9,6 +9,7 @@ pub mod replay;
 mod reset;
 mod server;
 mod session;
+mod subagents;
 mod turn;
 pub mod usage;
 
@@ -294,7 +295,7 @@ impl ProviderInstance for CodexInstance {
 }
 
 /// `CodexProviderCapabilitiesV2` (`CodexAdapterV2.ts:355-452`), with the operations this
-/// adapter does not implement yet (rollback, fork, snapshot reads, subagents) switched off.
+/// adapter does not implement yet (rollback, fork, snapshot reads) switched off.
 pub static CODEX_CAPABILITIES: ProviderCapabilities = ProviderCapabilities {
     sessions: SessionCapabilities {
         supports_multiple_provider_threads_per_session: true,
@@ -309,7 +310,7 @@ pub static CODEX_CAPABILITIES: ProviderCapabilities = ProviderCapabilities {
         can_rollback_thread: false,
         can_fork_thread: false,
         can_fork_from_turn: false,
-        can_fork_from_subagent_thread: false,
+        can_fork_from_subagent_thread: true,
         exposes_native_thread_id: true,
     },
     turns: TurnCapabilities {
@@ -345,7 +346,7 @@ pub static CODEX_CAPABILITIES: ProviderCapabilities = ProviderCapabilities {
         supports_apply_patch_approval: false,
         approvals_have_native_request_ids: true,
         approval_callbacks_are_live_only: true,
-        approvals_can_originate_from_subagents: false,
+        approvals_can_originate_from_subagents: true,
     },
     planning: PlanningCapabilities {
         emits_plan_updated: true,
@@ -355,12 +356,12 @@ pub static CODEX_CAPABILITIES: ProviderCapabilities = ProviderCapabilities {
         plan_deltas_have_item_ids: true,
     },
     subagents: SubagentCapabilities {
-        supports_subagents: false,
-        exposes_subagent_thread_ids: false,
-        emits_subagent_lifecycle: false,
-        can_wait_for_subagents: false,
-        can_close_subagents: false,
-        can_fork_subagent_thread: false,
+        supports_subagents: true,
+        exposes_subagent_thread_ids: true,
+        emits_subagent_lifecycle: true,
+        can_wait_for_subagents: true,
+        can_close_subagents: true,
+        can_fork_subagent_thread: true,
     },
     context: ContextCapabilities {
         accepts_system_context: true,

@@ -272,6 +272,27 @@ fn session_status(status: wire::ShellThreadStatus) -> Option<SessionStatus> {
     }
 }
 
+fn shell_task_status(shell: &wire::ThreadShell) -> TaskStatus {
+    use wire::{RunStatus as R, ShellThreadStatus as S};
+    match shell.activity_run_status.flatten() {
+        Some(R::Preparing | R::Starting) => TaskStatus::Starting,
+        Some(R::Queued) => TaskStatus::Queued,
+        Some(R::Running) => TaskStatus::Working,
+        Some(R::Waiting) => TaskStatus::Waiting,
+        _ => match shell.status {
+            S::Idle => TaskStatus::Idle,
+            S::Preparing | S::Starting => TaskStatus::Starting,
+            S::Queued => TaskStatus::Queued,
+            S::Running => TaskStatus::Working,
+            S::Waiting => TaskStatus::Waiting,
+            S::Completed => TaskStatus::Done,
+            S::Interrupted | S::Cancelled => TaskStatus::Cancelled,
+            S::Failed => TaskStatus::Failed,
+            S::RolledBack => TaskStatus::Reverted,
+        },
+    }
+}
+
 fn at(timestamp: kiln_protocol::time::Timestamp) -> DateTime<Utc> {
     timestamp.as_datetime()
 }
@@ -308,8 +329,13 @@ fn lineage(shell: &wire::ThreadShell) -> Lineage {
             .as_ref()
             .map(|id| ThreadId::new(id.as_str())),
         subagent: shell.lineage.relationship_to_parent == Some(wire::ThreadRelationship::Subagent),
+        launcher_node: match &shell.forked_from {
+            Some(wire::ThreadForkedFrom::Node { node_id }) => Some(node_id.as_str().to_owned()),
+            _ => None,
+        },
         side_chat: shell.lineage.side_chat == Some(true),
         workflow_step: shell.lineage.workflow_step == Some(true),
+        provider_created: shell.creation_source == wire::CreationSource::Provider,
         delegated_from: shell
             .delegated_from
             .as_ref()
@@ -358,8 +384,46 @@ pub fn linked_read(state: &kiln_client::linked::LinkedThreadState) -> crate::mod
     }
 }
 
+/// Where a provider-native subagent's work stands: its thread's last runless `root_turn`
+/// (`deriveProviderSubagentStatus`). `None` for any other thread, and until that node arrives.
+pub fn subagent_run(
+    projection: &wire::ThreadProjection,
+) -> Option<crate::model::subagent_bar::SubagentRun> {
+    use crate::model::subagent_bar::{SubagentRun, SubagentState as S};
+    use wire::NodeStatus as N;
+    let thread = &projection.thread;
+    if thread.lineage.relationship_to_parent != Some(wire::ThreadRelationship::Subagent)
+        || thread.creation_source != wire::CreationSource::Provider
+    {
+        return None;
+    }
+    let node = projection
+        .nodes
+        .iter()
+        .rfind(|node| node.kind == wire::NodeKind::RootTurn && node.run_id.is_none())?;
+    Some(SubagentRun {
+        state: match node.status {
+            N::Idle => S::Idle,
+            N::Pending | N::Running => S::Working,
+            N::Waiting => S::Waiting,
+            N::Completed => S::Completed,
+            N::Interrupted => S::Interrupted,
+            N::Failed => S::Failed,
+            N::Cancelled | N::RolledBack => S::Cancelled,
+        },
+        started_at: node.started_at.map(at),
+        completed_at: node.completed_at.map(at),
+    })
+}
+
 /// The delegated tasks and native subagents a thread's projection lists.
 pub fn tasks(projection: &wire::ThreadProjection) -> Vec<Task> {
+    let rolled_back: std::collections::HashSet<_> = projection
+        .runs
+        .iter()
+        .filter(|run| run.status == wire::RunStatus::RolledBack)
+        .map(|run| &run.id)
+        .collect();
     projection
         .subagents
         .iter()
@@ -373,13 +437,17 @@ pub fn tasks(projection: &wire::ThreadProjection) -> Vec<Task> {
                     label: text("label"),
                 })
             });
-            let title = [subagent.title.as_deref(), Some(subagent.prompt.as_str())]
-                .into_iter()
-                .flatten()
-                .map(|text| first_line(text.trim()))
-                .find(|line| !line.is_empty())
-                .unwrap_or("Task");
-            let title = crate::model::display_title(title);
+            let title = [
+                subagent.title.as_deref(),
+                Some(first_line(subagent.prompt.trim())),
+            ]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(crate::model::display_title)
+            .find(|text| !text.is_empty())
+            .unwrap_or_else(|| "Subagent".into());
             Task {
                 id: subagent.id.as_str().to_owned(),
                 title,
@@ -397,20 +465,24 @@ pub fn tasks(projection: &wire::ThreadProjection) -> Vec<Task> {
                 status: task_status(subagent.status),
                 native: subagent.origin == wire::SubagentOrigin::ProviderNative,
                 machine: None,
-                follow_up: false,
+                tree: crate::model::TaskTreeInfo {
+                    parent_node: Some(subagent.parent_node_id.as_str().to_owned()),
+                    updated_at: Some(at(subagent.updated_at)),
+                    completed_at: subagent.completed_at.map(at),
+                    rolled_back: subagent
+                        .run_id
+                        .as_ref()
+                        .is_some_and(|id| rolled_back.contains(id)),
+                    ..Default::default()
+                },
+                depth: 0,
+                child_count: 0,
                 remote,
                 started_at: subagent.started_at.map(at),
-                summary: subagent
-                    .result
-                    .as_deref()
-                    .or(subagent.progress.as_deref())
-                    .map(|text| first_line(text.trim()).to_owned())
-                    .filter(|line| !line.is_empty()),
                 detail: Some(crate::model::TaskDetail {
                     prompt: subagent.prompt.clone(),
                     progress: subagent.progress.clone(),
                     result: subagent.result.clone(),
-                    completed_at: subagent.completed_at.map(at),
                 }),
             }
         })
@@ -420,7 +492,9 @@ pub fn tasks(projection: &wire::ThreadProjection) -> Vec<Task> {
 fn task_status(status: wire::ItemStatus) -> TaskStatus {
     use wire::ItemStatus as S;
     match status {
-        S::Idle | S::Pending | S::Running => TaskStatus::Working,
+        S::Idle => TaskStatus::Idle,
+        S::Pending => TaskStatus::Queued,
+        S::Running => TaskStatus::Working,
         S::Waiting => TaskStatus::Waiting,
         S::Completed => TaskStatus::Done,
         S::Failed => TaskStatus::Failed,
@@ -561,6 +635,8 @@ fn thread_activity(shell: &wire::ThreadShell) -> ThreadActivity {
             .flatten()
             .and_then(|opens| serde_json::from_value(opens).ok()),
         run_requested_at: flat(&shell.latest_run_requested_at),
+        activity_run_started_at: flat(&shell.activity_run_started_at),
+        subagent_status: Some(shell_task_status(shell)),
         run_started_at: flat(&shell.latest_run_started_at),
         run_completed_at: flat(&shell.latest_run_completed_at),
         // Agents also post in the user role; only what the user wrote counts when the server
@@ -1559,7 +1635,11 @@ fn task_card(item: &wire::KnownTurnItem, s: &wire::SubagentItem) -> TaskCard {
         .flatten()
         .map(|text| first_line(text.trim()))
         .find(|line| !line.is_empty())
-        .unwrap_or("Task");
+        .unwrap_or(if s.origin == wire::SubagentOrigin::ProviderNative {
+            "Subagent"
+        } else {
+            "Task"
+        });
     // A settled task shows what it reported; a running one its progress.
     let (first, second) = if status.is_active() {
         (&s.progress, &s.result)

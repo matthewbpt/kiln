@@ -326,6 +326,8 @@ pub struct ThreadActivity {
     /// How often and from which searches the user opened the thread (ranks search results).
     pub opens: Option<kiln_search::ThreadOpens>,
     pub run_requested_at: Option<DateTime<Utc>>,
+    pub activity_run_started_at: Option<DateTime<Utc>>,
+    pub subagent_status: Option<super::TaskStatus>,
     pub run_started_at: Option<DateTime<Utc>>,
     /// When the latest run reached a terminal status.
     pub run_completed_at: Option<DateTime<Utc>>,
@@ -427,8 +429,11 @@ pub struct Lineage {
     pub parent: Option<ThreadId>,
     /// `relationshipToParent == "subagent"`: a task or subagent of `parent`.
     pub subagent: bool,
+    pub launcher_node: Option<String>,
     pub side_chat: bool,
     pub workflow_step: bool,
+    /// `creationSource == "provider"`: the provider made the thread itself.
+    pub provider_created: bool,
     /// Set when a thread in a linked environment delegated this one.
     pub delegated_from: Option<DelegatedFrom>,
 }
@@ -445,6 +450,12 @@ impl Lineage {
     /// T3's `isListedThreadLineage`: whether the thread has its own row in thread lists.
     pub fn is_listed(&self) -> bool {
         !self.subagent && !self.side_chat && !self.workflow_step
+    }
+
+    /// T3's `isProviderNativeSubagentThread`: a subagent its provider runs, which takes no
+    /// messages.
+    pub fn provider_native(&self) -> bool {
+        self.subagent && self.provider_created
     }
 }
 

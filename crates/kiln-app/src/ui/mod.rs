@@ -337,12 +337,19 @@ impl Workspace {
             }
         });
 
-        // The elapsed time of the open thread's background work counts seconds (T3's
-        // `tickTextContent`); nothing redraws while there is none.
+        // The elapsed time of the open thread's background work, or of the subagent it is,
+        // counts seconds (T3's `tickTextContent`); nothing redraws while there is none.
         let background_ticker = cx.spawn(async move |this, cx| {
             loop {
                 let ticking = this.update(cx, |this, cx| {
-                    if this.state.background_tick(Utc::now()).is_some() {
+                    let subagent_live = this
+                        .state
+                        .selected()
+                        .is_some_and(|id| this.state.subagent_is_live(id));
+                    if this.state.background_tick(Utc::now()).is_some()
+                        || subagent_live
+                        || this.state.right_panel().shows_tasks()
+                    {
                         cx.notify();
                     }
                 });
@@ -1161,7 +1168,12 @@ impl Render for Workspace {
             .rounded_tl(radii.top_left)
             .rounded_bl(radii.bottom_left);
         let window_controls = self.render_window_controls(&tokens, window, cx);
-        let main = self.render_main(window, cx);
+        let tasks = self
+            .state
+            .selected()
+            .map_or_else(Vec::new, |id| self.state.tasks(id));
+        let task_counts = crate::model::TaskCounts::of(&tasks);
+        let main = self.render_main(task_counts, window, cx);
         let main = if self.right_panel_shown() {
             main
         } else {
@@ -1264,7 +1276,7 @@ impl Render for Workspace {
                     ),
             )
             .child(main)
-            .children(self.render_right_panel(window, cx))
+            .children(self.render_right_panel(&tasks, task_counts.active, window, cx))
             .children(window_controls)
             .when(self.settings_open, |d| {
                 d.child(self.render_settings(window, cx))

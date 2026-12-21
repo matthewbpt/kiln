@@ -43,6 +43,7 @@ pub(crate) enum Routed {
 }
 
 struct ThreadRoute {
+    owner: String,
     sender: mpsc::UnboundedSender<Routed>,
     active_turn_id: Option<String>,
 }
@@ -60,6 +61,57 @@ struct Routes {
 }
 
 impl Routes {
+    fn notification(&mut self, thread: String, routed: Routed) {
+        let mut pending = std::collections::VecDeque::from([(thread, routed)]);
+        while let Some((thread, routed)) = pending.pop_front() {
+            if let Some(route) = self.threads.get_mut(&thread) {
+                let Routed::Notification { method, params } = &routed else {
+                    continue;
+                };
+                if method == "turn/started" {
+                    route.active_turn_id = params["turn"]["id"].as_str().map(str::to_owned);
+                }
+                let sender = route.sender.clone();
+                let owner = route.owner.clone();
+                let children: Vec<_> = super::subagents::spawned(method, &params["item"])
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect();
+                let _ = sender.send(routed);
+                for child in children {
+                    if self.threads.contains_key(&child) || self.released.contains(&child) {
+                        continue;
+                    }
+                    self.threads.insert(
+                        child.clone(),
+                        ThreadRoute {
+                            owner: owner.clone(),
+                            sender: sender.clone(),
+                            active_turn_id: None,
+                        },
+                    );
+                    for early in self
+                        .unclaimed
+                        .remove(&child)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .rev()
+                    {
+                        pending.push_front((child.clone(), early));
+                    }
+                }
+            } else if !self.released.contains(&thread)
+                && (self.unclaimed.len() < UNCLAIMED_THREADS
+                    || self.unclaimed.contains_key(&thread))
+            {
+                let buffer = self.unclaimed.entry(thread).or_default();
+                if buffer.len() < UNCLAIMED_PER_THREAD {
+                    buffer.push(routed);
+                }
+            }
+        }
+    }
+
     fn update_rate_limits(&mut self, update: &Value) -> bool {
         let Some(snapshot) = merge_rate_limits(self.rate_limits.as_ref(), update) else {
             return false;
@@ -206,9 +258,7 @@ impl AppServer {
         let (tx, rx) = mpsc::unbounded_channel();
         let mut routes = self.routes.lock().expect("routes");
         routes.released.remove(thread_id);
-        for early in routes.unclaimed.remove(thread_id).unwrap_or_default() {
-            let _ = tx.send(early);
-        }
+        let early = routes.unclaimed.remove(thread_id).unwrap_or_default();
         // The process may have exited between the thread's response and this call.
         if self.peer.is_closed() {
             let _ = tx.send(Routed::Closed);
@@ -216,10 +266,14 @@ impl AppServer {
         routes.threads.insert(
             thread_id.to_string(),
             ThreadRoute {
+                owner: thread_id.to_owned(),
                 sender: tx,
                 active_turn_id: None,
             },
         );
+        for notification in early {
+            routes.notification(thread_id.to_owned(), notification);
+        }
         rx
     }
 
@@ -232,7 +286,16 @@ impl AppServer {
 
     pub fn unregister(&self, thread_id: &str) {
         let mut routes = self.routes.lock().expect("routes");
-        routes.threads.remove(thread_id);
+        let children: Vec<_> = routes
+            .threads
+            .iter()
+            .filter(|(_, route)| route.owner == thread_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for child in children {
+            routes.threads.remove(&child);
+            routes.released.insert(child);
+        }
         routes.unclaimed.remove(thread_id);
         routes.released.insert(thread_id.to_string());
     }
@@ -268,7 +331,10 @@ async fn route(
                     let update = &params["rateLimits"];
                     if routes.update_rate_limits(update) {
                         let windows = usage_windows(update);
-                        for route in routes.threads.values() {
+                        for (id, route) in &routes.threads {
+                            if *id != route.owner {
+                                continue;
+                            }
                             let _ = route.sender.send(Routed::Usage(windows.clone()));
                         }
                     }
@@ -288,34 +354,10 @@ async fn route(
                     tracing::debug!(method, "ignoring a thread-less Codex notification");
                     continue;
                 };
-                let mut routes = routes.lock().expect("routes");
-                let turn_started = if method == "turn/started" {
-                    params["turn"]["id"].as_str().map(str::to_owned)
-                } else {
-                    None
-                };
-                let routed = Routed::Notification { method, params };
-                let released = routes.released.contains(&thread);
-                match routes.threads.get_mut(&thread) {
-                    Some(route) => {
-                        // This notification can arrive before the actor receives the start reply.
-                        if route.active_turn_id.is_none() {
-                            route.active_turn_id = turn_started;
-                        }
-                        let _ = route.sender.send(routed);
-                    }
-                    None if released => {}
-                    None => {
-                        if routes.unclaimed.len() < UNCLAIMED_THREADS
-                            || routes.unclaimed.contains_key(&thread)
-                        {
-                            let buffer = routes.unclaimed.entry(thread).or_default();
-                            if buffer.len() < UNCLAIMED_PER_THREAD {
-                                buffer.push(routed);
-                            }
-                        }
-                    }
-                }
+                routes
+                    .lock()
+                    .expect("routes")
+                    .notification(thread, Routed::Notification { method, params });
             }
             Inbound::Request { id, method, params } => {
                 let route = {

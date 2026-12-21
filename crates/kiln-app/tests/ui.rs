@@ -3821,7 +3821,8 @@ fn delegated_children_are_not_in_the_thread_list(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn the_tasks_view_lists_the_threads_tasks_and_opens_one_with_a_way_back(cx: &mut TestAppContext) {
+fn the_subagents_view_opens_a_grandchild_with_a_way_back_to_its_parent(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestQueryExt as _;
     let (window, workspace, _, _, pushed) = open_with_hooks(cx);
     // The thread's projection also lists a native subagent, which has no thread to open.
     let tx = pushed.borrow().clone().unwrap();
@@ -3852,34 +3853,86 @@ fn the_tasks_view_lists_the_threads_tasks_and_opens_one_with_a_way_back(cx: &mut
                 "{task} is not listed"
             );
         }
-        // A child's own task is not the parent's.
-        assert!(window.try_find("task-t-task-nested").is_none());
+        let list = window.find_all_by_label("Subagents");
+        assert!(
+            list.iter()
+                .any(|entry| entry.role() == Some(gpui::Role::List))
+        );
+        let grandchild = window.find_by_label("Open Measure row heights at 3 widths, Running");
+        assert_eq!(grandchild.role(), Some(gpui::Role::Button));
+        assert!(window.try_find("task-children-t-task-layout").is_some());
+        assert_eq!(
+            window
+                .find_by_label("4 working · 2 done · 1 failed · 7 subagents")
+                .role(),
+            Some(gpui::Role::Label),
+        );
+        let ancestor = window
+            .try_find("task-avatar-t-task-layout")
+            .unwrap()
+            .bounds();
+        let nested = window
+            .try_find("task-avatar-t-task-nested")
+            .unwrap()
+            .bounds();
+        assert_eq!(nested.origin.x - ancestor.origin.x, px(20.));
+        assert!(nested.origin.y > ancestor.origin.y);
 
-        window.click("task-t-task-layout", cx);
+        window.click("task-t-task-nested", cx);
         window.render_frame(cx);
         assert_eq!(
             workspace.read(cx).state().selected(),
-            Some(&ThreadId::new("t-task-layout"))
+            Some(&ThreadId::new("t-task-nested"))
         );
-        // Opened from its parent: the view lists the child's own task, and the header leads back.
-        assert!(window.try_find("task-t-task-nested").is_some());
+        assert!(window.try_find("subagents-empty").is_some());
         assert!(window.try_find("back-to-parent").is_some());
         window.click("back-to-parent", cx);
         window.render_frame(cx);
         assert_eq!(
             workspace.read(cx).state().selected(),
-            Some(&ThreadId::new("t-sidebar"))
+            Some(&ThreadId::new("t-task-layout"))
         );
-        assert!(window.try_find("back-to-parent").is_none());
+        assert!(window.try_find("back-to-parent").is_some());
     })
     .unwrap();
 }
 
-/// TASK1: a task the parent sent to again lists twice (as HTML1 and SET1 did after a usage-limit
-/// failure): the later row is its own row, marked as a follow-up with what was sent, and both
-/// open the same thread.
 #[gpui_kit::test]
-fn a_follow_up_task_has_its_own_row_marked_as_a_follow_up(cx: &mut TestAppContext) {
+fn the_sidebar_badge_follows_the_shell_running_subagent_count(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestQueryExt as _;
+    let (window, workspace, _, _, pushed) = open_with_hooks(cx);
+    let tx = pushed.borrow().clone().unwrap();
+    let mut parent = workspace.read_with(cx, |workspace, _| {
+        workspace
+            .state()
+            .thread(&ThreadId::new("t-sidebar"))
+            .unwrap()
+            .clone()
+    });
+    parent.activity.running_subagent_count = Some(2);
+    tx.try_send(Update::ThreadUpserted(parent.clone())).unwrap();
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find_by_label("2 subagents running").role(),
+            Some(gpui::Role::Label)
+        );
+    })
+    .unwrap();
+
+    parent.activity.running_subagent_count = Some(0);
+    tx.try_send(Update::ThreadUpserted(parent)).unwrap();
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("running-subagents-t-sidebar").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn a_follow_up_keeps_the_child_threads_single_row(cx: &mut TestAppContext) {
     use kiln_app::model::{Task, TaskDetail, TaskStatus};
     let (window, workspace, _, _, pushed) = open_with_hooks(cx);
     let tx = pushed.borrow().clone().unwrap();
@@ -3892,10 +3945,11 @@ fn a_follow_up_task_has_its_own_row_marked_as_a_follow_up(cx: &mut TestAppContex
         status,
         native: false,
         machine: None,
-        follow_up: false,
+        tree: Default::default(),
+        depth: 0,
+        child_count: 0,
         remote: None,
         started_at: Some(Utc::now() - chrono::Duration::minutes(minutes)),
-        summary: None,
         detail: Some(TaskDetail {
             prompt: prompt.into(),
             ..Default::default()
@@ -3919,13 +3973,11 @@ fn a_follow_up_task_has_its_own_row_marked_as_a_follow_up(cx: &mut TestAppContex
         window.render_frame(cx);
         window.click("toggle-tasks", cx);
         window.render_frame(cx);
-        // The first keeps the child's row id; the follow-up has its own, and says what it is.
         assert!(window.try_find("task-t-task-layout").is_some());
-        assert!(window.try_find("task-node-html-send").is_some());
-        assert!(window.try_find("task-follow-up-node-html-send").is_some());
-        assert!(window.try_find("task-follow-up-node-html").is_none());
+        assert!(window.try_find("task-node-html-send").is_none());
+        assert!(window.try_find("task-node-html").is_none());
 
-        window.click("task-node-html-send", cx);
+        window.click("task-t-task-layout", cx);
         window.render_frame(cx);
         assert_eq!(
             workspace.read(cx).state().selected(),
@@ -5933,6 +5985,7 @@ fn a_finished_turn_shows_collapsed_and_opens_on_click(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn a_task_card_opens_the_tasks_thread(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestQueryExt as _;
     let (window, workspace, _, _, _) = open_sized(cx, size(px(1200.), px(1400.)));
     step_in(cx, window, &|window, cx| {
         window.render_frame(cx);
@@ -5940,12 +5993,106 @@ fn a_task_card_opens_the_tasks_thread(cx: &mut TestAppContext) {
         window.render_frame(cx);
         window.click("turn-fold-run-r1", cx);
         window.render_frame(cx);
+        // SUB1: the card is a button named as T3 names it, whose accessible Click is `on_click`.
+        let card = window.find_by_label("Open Measure row heights at 3 widths");
+        assert_eq!(card.role(), Some(gpui::Role::Button));
         window.click("task-card-task-layout", cx);
         assert_eq!(
             workspace.read(cx).state().selected(),
             Some(&ThreadId::new("t-task-layout"))
         );
     });
+}
+
+/// SUB1: a subagent its provider runs (as a real T3 server pushes one: `subagent` lineage,
+/// `creationSource: provider`) has no composer. T3's subagent bar stands there: its model, how
+/// it is going, "Runs on its own", and "Open parent", which goes back to the parent.
+#[gpui_kit::test]
+fn a_provider_native_subagent_shows_the_subagent_bar_instead_of_the_composer(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::test::TestQueryExt as _;
+    use kiln_app::model::subagent_bar::{SubagentRun, SubagentState};
+    let (window, workspace, _, _, pushed) = open_with_hooks(cx);
+    let tx = pushed.borrow().clone().unwrap();
+    let mut native = workspace.read_with(cx, |ws, _| {
+        ws.state()
+            .thread(&ThreadId::new("t-task-layout"))
+            .unwrap()
+            .clone()
+    });
+    native.id = ThreadId::new("thread:subagent:add636937efecf79");
+    native.title = "Explore the parser".into();
+    native.model = kiln_app::model::ModelSelection::new(
+        kiln_app::model::ProviderKind::ClaudeAgent,
+        "claude-haiku-4-5",
+    );
+    native.lineage.provider_created = true;
+    tx.try_send(Update::ThreadUpserted(native.clone())).unwrap();
+    let started = chrono::Utc::now() - chrono::Duration::seconds(30);
+    tx.try_send(Update::SubagentRunLoaded {
+        thread_id: native.id.clone(),
+        run: Some(SubagentRun {
+            state: SubagentState::Working,
+            started_at: Some(started),
+            completed_at: None,
+        }),
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        // A delegated task keeps its composer.
+        window.click("thread-t-sidebar", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("composer-card").is_some());
+        assert!(window.try_find("subagent-bar").is_none());
+    });
+    step_in(cx, window, &|window, cx| {
+        workspace.update(cx, |ws, cx| ws.select_thread(&native.id, window, cx));
+        window.render_frame(cx);
+        assert!(window.try_find("composer-card").is_none(), "no composer");
+        assert!(window.try_find("subagent-bar").is_some());
+        assert!(window.try_find("back-to-parent").is_some());
+        let status = window.find_by_label("claude-haiku-4-5 subagent: Working");
+        assert_eq!(status.role(), Some(gpui::Role::Status));
+        let open_parent = window.find_by_label("Open parent");
+        assert_eq!(open_parent.role(), Some(gpui::Role::Button));
+    });
+    let status = workspace.read_with(cx, |ws, _| {
+        ws.state()
+            .subagent_bar(&native.id)
+            .unwrap()
+            .status(started + chrono::Duration::seconds(30))
+    });
+    assert_eq!(status, "Working 30s");
+
+    // It finishes: the line says so.
+    tx.try_send(Update::SubagentRunLoaded {
+        thread_id: native.id.clone(),
+        run: Some(SubagentRun {
+            state: SubagentState::Completed,
+            started_at: Some(started),
+            completed_at: Some(started + chrono::Duration::seconds(12)),
+        }),
+    })
+    .unwrap();
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find_by_label("claude-haiku-4-5 subagent: Completed")
+                .is_some()
+        );
+        window.click("subagent-open-parent", cx);
+        window.render_frame(cx);
+    });
+    assert_eq!(
+        workspace.read_with(cx, |ws, _| ws.state().selected().cloned()),
+        Some(ThreadId::new("t-sidebar"))
+    );
 }
 
 #[gpui_kit::test]

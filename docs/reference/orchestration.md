@@ -192,23 +192,64 @@ Verified against t3code (`R` = `packages/contracts/src/orchestrationV2.ts`, `TS`
 - Note: T3 hides *every* `subagent` thread, including
   provider-native ones, not just `delegate_task` ones (and side chats / workflow steps too); and
   T3's own surface for them is the thread-details "Agents/lineage" section plus subagent cards in
-  the transcript and a right-panel tab, not a dedicated sidebar list.
+  the transcript and the right-panel Subagents tab. The sidebar shows a running-subagent count.
 
-**Our client (UI12).** `crates/kiln-app` reads the same wire fields: `ThreadShell.lineage`
+**Our client (UI12, SUB2).** `crates/kiln-app` reads the same wire fields: `ThreadShell.lineage`
 (`parentThreadId`, `relationshipToParent`, `sideChat`, `workflowStep`) and `delegatedFrom`;
 `Lineage::is_listed` is `isListedThreadLineage`, `AppState::is_listed` adds the
 `delegatedUnderParent` rule (parent thread known, in the delegating environment, not archived).
-The sidebar, keyboard navigation and palette use it. The right panel has a Tasks view: rows come
-from the selected thread's `subagents` projection rows (status, model, `remoteChild`, origin),
-plus children found by lineage in the shell list that the projection has not reported yet.
-Clicking a row selects the child thread in the main view; the child's header shows a way back to
-its parent (`task_parent`), and the sidebar highlights the parent's row. Left out: opening a
-`remoteChild` task (its thread lives on another machine; T3 reads it through the relay) and
-Subagent rows without a `childThreadId` (listed, not clickable). A send to a finished child makes
-a second task on the same thread (`recordSubagentFollowup`, or `RemoteDelegation.followUp` for a
-`remoteChild`), so one title can list twice, say Failed on a usage limit and then Done. Every task
-but the earliest on a thread is a follow-up (TASK1): its row reads "Follow-up: <first line sent>"
-and is named by its own id (`task-<node id>`), while the first keeps `task-<child thread id>`.
+The sidebar, keyboard navigation and palette use it. The right panel's **Subagents** tab
+joins the selected thread's `subagents` and `runs` projection rows to the shell list. Follow-up
+rows collapse by child thread, and remote rows by environment and thread. The tree nests
+provider-native agents by launcher node and follows shell lineage for deeper descendants.
+It excludes rolled-back agents and shells referenced only by rolled-back rows. A branch with
+active work sorts first, and the footer counts the whole tree.
+
+The tree depends on a full shell subscription. Kiln leaves `omitIdleSubagents` unset when
+connecting to Kiln or T3 servers, so it can build the family from the shell stream and the
+selected projection without calling `orchestration.getThreadFamily`.
+
+Selecting a child opens its thread in the main view. The header goes back to its immediate
+lineage parent, while the sidebar highlights the nearest listed ancestor. Remote agents use
+the linked read path below, and a threadless native agent opens its detail pane in the tab.
+The sidebar bot badge reads `runningSubagentCount` from the listed thread's shell.
+
+![A Subagents tree with a nested child](img/subagents-tree.png)
+
+**Claude's own subagents (SUB1).** Kiln makes T3's provider-native child threads for Claude's
+`Agent` tool. The Claude adapter (`kiln-providers`
+`claude/subagents.rs`) routes every frame with a `parent_tool_use_id` to its subagent and keeps it
+out of the parent turn (frames arriving before their `task_started` are held, 64 owners × 256
+frames); it emits `subagent.updated` (`NativeSubagent`: task id, owner task, title, prompt, model,
+status, progress, result, ordinal) and `subagent_item.updated` (the child's prompt, thinking,
+tool calls, replies and a `task:<id>:result` item when the result is not its last reply). The
+`Agent` `tool_use` itself makes no parent tool item. The domain (`kiln-domain`
+`native_subagent.rs`, `ProviderInput::NativeSubagent`) writes, under the parent's and child's
+locks: the child `thread.created` (id `subagent_thread`: `thread:subagent:` + the first 16 hex of
+sha256 of the legacy provider-thread id, T3's), lineage `subagent`, `creationSource: provider`,
+no runs; a runless `root_turn` node on the child; the parent's `subagent` node, `subagents` row
+(`provider_native`, `childThreadId`) and `subagent` item; and on the child the prompt as a user
+message (ordinal 100) and every later item with its own ordinal, tool calls with `tool_call`
+nodes. A stop ends the run's subagents (and nested ones) `interrupted`, with their open tool calls;
+a provider exit ends them `failed` (`cancelled` after a stop); a server restart ends open
+`provider_native` rows `cancelled` (`effects.rs` `cancel_orphaned_subagents`). Background
+subagents settle only on `task_notification`; their wake reports only tasks known in the
+background roster that are not nested. `message.dispatch` and a pull-request watch on such a child
+are refused with T3's text ("This subagent is run by its provider and cannot take messages.
+Message the parent thread instead."). The app (`model/subagent_bar.rs`, `ui/linked.rs`) shows
+T3's `ProviderSubagentBar` instead of the composer for any `subagent` + `creationSource:
+provider` thread, from our server or a real T3 one: provider mark, model label (catalog name),
+raw effort when the selection has one, the status from the child's last runless `root_turn`
+(Starting / Working {elapsed} / Waiting / Completed in {elapsed} / Interrupted / Failed /
+Cancelled / Idle, ticking each second while live), "Runs on its own", and "Open parent"; a
+`Status` node reads "{model} subagent: {status}". The parent's card is a button named
+`Open <title>`. Rows and cards with a `childThreadId` open the child in the main view; F8's
+detail pane stays for rows without one. Not done: the wake notice's `childThreadId`, a parent
+tool item still made by a permission request for a subagent's tool, model aliases resolved
+through the catalog, effort in the child's `modelSelection`, resuming a finished subagent
+(SendMessage), workflows, the Stop-subagent button, the right-panel tab, the restart sweep
+for a subagent left running across a rollback (only threads with `runningSubagentCount` are
+visited), and ending subagents when the interrupt request itself fails.
 
 **Opening a task (F8).** What T3 does for a click on a task row (`ThreadRelationshipsControl.tsx`
 `RemoteSubagentRow`, `V2LifecycleRow.tsx` `SubagentTimelineLink`, `useLinkedThreadOpener` in
@@ -224,10 +265,15 @@ and is named by its own id (`task-<node id>`), while the first keeps `task-<chil
   `linkedThreadFailure` text when the read fails (only `unreachable` is asked again by itself, after
   15 s; "Try again" for it and for an untyped failure) and keeps what was read through a failure.
   "Connect to interact" pairs this client with the machine over a full-access link (`peerLinks.pairClient`).
-- A native subagent with neither (Claude's Task tool: `exposesSubagentThreadIds: false`) is **not
-  clickable in T3**: its transcript card shows title, status, elapsed and a detail line, and a hover
-  card shows model, status, elapsed, workspace and `subagentDetailPreview` (280 characters of the
-  progress while going, of the result when finished). It has no transcript of its own.
+- Claude's own subagents (its `Agent` tool) **do** have a `childThreadId` in T3's orchestrator v2
+  (since 2026-10-02): `system/task_started` creates a hidden, read-only child thread with no runs
+  that mirrors the subagent's prompt, tool calls and replies, and the card opens it (corrected
+  2026-12-20; earlier versions of this note said otherwise; `exposesSubagentThreadIds: false` is read
+  by nothing). Kiln's server does not do this yet: SUB1, `docs/specs/SUB1-claude-native-subagent-threads.md`.
+- A subagent row with neither (from older servers or other providers) is not clickable in T3: its
+  transcript card shows title, status, elapsed and a detail line, and a hover card shows model,
+  status, elapsed, workspace and `subagentDetailPreview` (280 characters of the progress while
+  going, of the result when finished).
 
 Ours: Tasks view rows open the child thread, a *read* of the remote thread (`model/linked.rs`: a
 hidden stand-in thread, `linked:<via>:<env>:<thread>`, a child of the delegating thread, drawn by the
@@ -243,6 +289,21 @@ The `delegatedUnderParent` rule (a remote child is hidden only when the delegati
 environment is enabled in this client and the parent is not archived) holds by construction: this
 client has no per-environment disable switch, so every registered environment counts as enabled, and
 `AppState::is_listed` already requires the parent thread to be known in that environment.
+
+**Codex's own subagents (SUB3).** A Codex child has its own provider thread and a
+provider turn for each native turn, with `runAttemptId: null` and a runless
+`root_turn` node. Its provider thread becomes the child's `activeProviderThreadId`
+and records the launching provider thread and turn in `forkedFrom`. The parent's
+card belongs to the spawning turn and references the child's provider thread.
+Nested cards live on the thread that launched them. Their `runId` is null, and
+`lineage.rootThreadId` still names the top-level thread. The shell can derive the
+child's activity from its runless roots. A restart cancels open child turns and
+clears the orphaned background roster.
+
+Children reuse the read-only transcript and subagent bar from SUB1. Approvals and
+questions are projected on the root thread under the top-level subagent node, with
+the root run and provider turn. The reply returns through the child turn in the
+shared Codex session.
 
 ### 1.5 Run (one user turn) and RunAttempt
 
@@ -333,7 +394,11 @@ It also holds `decision?`, `feedback?` and `answers?` once answered. When a prov
 request, the adapter writes a node (`approval_request` or `user_input_request`, status `waiting`),
 the runtime request and the matching turn item, for example
 `apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts:5132-5150`. The client answers with
-`runtime-request.respond`, which enqueues a `runtime-request.respond` effect. The shell summarizes
+`runtime-request.respond`, which enqueues a `runtime-request.respond` effect. For a `user_input`
+request the decider first decodes `answers` as `Record<string, string | string[] | {answers:
+string[]}>` and stores `{answers: [...]}` values as the bare array; any other value fails the
+command (`Orchestrator.ts:733-742`, `:11812-11820`). The `message` capability's checks ("Answer each
+question before sending.") follow at `:11829-11904`. The shell summarizes
 the oldest pending request as `pendingRuntimeRequest {id, kind, createdAt, blocking?, userOnly?}`
 (`:2397`).
 
@@ -368,7 +433,8 @@ provider:
 - `ProviderTurn` (`:1358`): one native turn, with `ordinal` unique per provider thread, `status`,
   `tokenUsage?`, `turnTokenUsage?` and `model?`.
 - `ContextHandoff` (`:1314`) and `ContextTransfer` (`:274`): fork, provider switch and merge-back
-  context. **Defer.**
+  context. A thread's `contextTransfers` hold those it is the source **or** the target of
+  (`ProjectionStore.ts:4731`). Fork: `docs/specs/ORC10-t3-thread-transfer.md`. Merge-back: `docs/specs/ORC11-t3-thread-merge-back.md`.
 - `CheckpointScope` and `Checkpoint`: see §5.3.
 
 ### 1.10 Provider capabilities and steering
@@ -445,7 +511,7 @@ produces. Mapping simple thread mutations to events is mechanical
 | `thread.mark-unread` | — | `thread.marked-unread` |
 | `thread.metadata.update` | `title?`, `regenerateTitle?`, `branch?`, `worktreePath?`, `expectedWorktreePath?`, `expectedBranch?`, `continuation?{messageId,text}`, `expectedEmpty?`, `limitRecovery?`, `linkedPullRequest?` | `thread.metadata-updated`; `continuation` also dispatches a queued message in the same commit |
 | `thread.runtime-mode.set` / `thread.interaction-mode.set` / `thread.model-selection.set` | the mode or selection | `thread.runtime-mode-updated` / `thread.interaction-mode-updated` / `thread.model-selection-updated` |
-| `provider.switch` | `modelSelection` | `thread.provider-switched` plus a context handoff (defer) |
+| `provider.switch` | `modelSelection` | `thread.provider-switched` and a detach of the old provider's sessions; rejected while a run is active or the session has background work (`Orchestrator.ts:4906-4995`). `thread.model-selection.set` with another instance does the same (checks at `:4890-5000`). `message.dispatch` with another instance emits `thread.provider-switched` itself and writes the handoff in the same command (`:8628-8655`, `:9880-10100`); during an active run it is queued, not refused. Specified in `docs/specs/ORC12-t3-provider-switch.md` (defer) |
 | `thread.title.regeneration.complete` | `requestId`, `title?`, `outcome? {status, message?}` | `thread.metadata-updated` only for the current request. Clears `titleRegeneration`, records `lastTitleRegeneration` for explicit regeneration, and marks a generated title with `titleRenamed: false`. |
 | `provider-session.detach` | `providerSessionId`, `reason?` | `provider-session.detached` and a `provider-session.detach` effect |
 | `message.dispatch` | see §2.4 | `message.updated`, `turn-item.updated`, `run.created`/`run.updated`, `run-attempt.created`, `node.updated`, `provider-thread.updated`, `checkpoint-scope.created`, and effects such as `provider-turn.start` |
@@ -456,14 +522,14 @@ produces. Mapping simple thread mutations to events is mechanical
 | `run.interrupt` | `runId`, `reason?`, `holdQueue?` | `turn-item.updated` (`run_interrupt_request`) and effect `provider-turn.interrupt`; the run ends `interrupted` when the provider confirms |
 | `thread.stop` | `reason?`, `stopDelegatedTasks?` | interrupts the active run, holds the queue, stops delegated tasks (`delegated-tasks.stop` effect); succeeds even with no events |
 | `subagent.stop` | `runId`, `subagentId` | interrupts that subagent |
-| `queued-message.promote-to-steer` | `queuedRunId`, `targetRunId` | turns a queued run into a steer of the active run |
+| `queued-message.promote-to-steer` | `queuedRunId`, `targetRunId` | cancels the queued run and steers its message into the target. A target that is not running its turn yet parks it instead (`steerWhenReadyRunId`); a slash command, or a compacting target, only moves it to the head of the queue, and may interrupt the target (`Orchestrator.ts:12234-12510`) |
 | `queue.resume` | — | clears `queueHeld` and starts the next queued run |
 | `queued-run.start` / `queued-run.cancel` / `queued-run.reorder` / `queued-run.edit` | `runId` (+ `beforeRunId\|null` / + `text`, `attachments?`, `modelSelection?`, `context?`) | run status and position updates |
 | `runtime-request.respond` | `requestId`, `decision?`, `feedback?`, `answers?`, `attachmentsByQuestionId?` | `runtime-request.updated` (resolved), node and turn item updates, effect `runtime-request.respond` |
 | `thread.user-input.dismiss` | `requestId` | cancels a question |
 | `checkpoint.rollback` | `scopeId`, `checkpointId`, `restoreFiles?` | `thread.metadata-updated` (`rollbackRequestId`), `checkpoint.rollback-requested`, effect `provider-thread.rollback` (§5.4) |
-| `thread.fork` | `createdBy`, `creationSource`, `sourceThreadId`, `targetThreadId`, `sourcePoint` (`latest_stable`, `{run,runId}` or `{checkpoint,checkpointId}`), `title?`, `sideChat?`, `createdAt?` | `thread.created` (lineage fork), `context-transfer.created`, a `fork` turn item |
-| `thread.merge_back` | like fork | context transfer to the target (defer) |
+| `thread.fork` | `createdBy`, `creationSource`, `sourceThreadId`, `targetThreadId`, `sourcePoint` (`latest_stable`, `{run,runId}` or `{checkpoint,checkpointId}`), `title?`, `sideChat?`, `createdAt?` | on the target: `thread.created` (lineage fork), `context-transfer.created` (`pending`). No effect, and no `fork` turn item event: that row is synthesized in `visibleTurnItems` on read (`ProjectionStore.ts:1649`). The context is copied by the fork's first message |
+| `thread.merge_back` | like fork, without `title` and `sideChat` | on the target, which must be the source's direct parent: `context-transfer.updated` (`superseded`) for earlier pending merges of the same fork, then `context-transfer.created` (`pending`). Applied by the target's next message, which consumes it (`docs/specs/ORC11-t3-thread-merge-back.md`) (defer) |
 | `delegated_task.request` | `parentThreadId`, `parentRunId`, `parentNodeId`, `task`, `title?`, `modelSelection`, `runtimeMode`, `interactionMode`, `workspaceStrategy?`, `completionWake?`, `createdAt?` | child `thread.created` plus its first run, `subagent.updated` and a subagent turn item on the parent (defer) |
 | `delegated_task.wake-policy` / `.completion-delivery.acknowledge` / `.completion-delivery.dispose`, `thread.created.record` | — | delegation bookkeeping (defer) |
 | `thread.pull-request.*`, `thread.issue.*`, `thread.guest-share.close`, `thread.guest-message.dismiss` | — | integrations (defer) |
@@ -653,7 +719,9 @@ Code anchors:
 
 `dispatchWithReceipt` (`Orchestrator.ts:16990-17069`) takes these keyed locks:
 - `threadDispatch.withLock(commandThreadId)` for every command.
-- `thread.fork` also locks the source thread.
+- `thread.fork` and `thread.merge_back` lock the **target** (`commandThreadId`, `Orchestrator.ts:726`),
+  which is also the receipt's aggregate. `thread.fork` takes the source's dispatch lock first; the
+  source thread itself does not change.
 - `thread.delete`, `thread.archive` and `thread.unarchive` also lock each live side chat;
   `thread.delete` additionally takes a global deletion lock.
 - `message.dispatch` goes through a per-thread `messageIntake` lock first, to keep send order.

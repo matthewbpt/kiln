@@ -28,7 +28,12 @@ use crate::theme::{ActiveTokens as _, Tokens};
 pub(crate) const CONTENT_MAX_WIDTH: f32 = 736.;
 
 impl Workspace {
-    pub(super) fn render_main(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_main(
+        &mut self,
+        task_counts: crate::model::TaskCounts,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let tokens = *cx.tokens();
         let main = div()
             .flex()
@@ -167,7 +172,7 @@ impl Workspace {
                 claim_press(div().flex().flex_none().items_center().gap_3())
                     .children(self.editor_control(&thread.id, cx))
                     .children(self.git_actions_control(&thread.id, &tokens, cx))
-                    .children(self.tasks_button(&thread.id, &tokens, cx))
+                    .children(self.tasks_button(task_counts, &tokens, cx))
                     .child(
                         div()
                             .id("toggle-right-panel")
@@ -292,7 +297,11 @@ impl Workspace {
                         },
                     ),
             )
-            .child(self.render_composer(window, cx))
+            .child(match self.state.subagent_bar(&thread.id) {
+                // Its provider runs it: no composer (T3's `ProviderSubagentBar`).
+                Some(bar) => self.subagent_bar(&bar, &tokens, cx),
+                None => self.render_composer(window, cx),
+            })
             .children(self.render_terminal_dock(cx))
     }
 
@@ -746,9 +755,16 @@ impl Workspace {
             .mx(px(-8.))
             .rounded_md()
             .when_some(child, |d, child| {
-                d.cursor_pointer().hover(|s| s.bg(tokens.accent)).on_click(
-                    cx.listener(move |this, _, window, cx| this.select_thread(&child, window, cx)),
-                )
+                // T3's `Open <title>`: the card is a button to its thread.
+                d.role(gpui::Role::Button)
+                    .aria_label(format!("Open {}", card.title))
+                    // A tab stop: Enter or Space on it is a click.
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(tokens.accent))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_thread(&child, window, cx)
+                    }))
             })
             .child(
                 div()

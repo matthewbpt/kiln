@@ -18,6 +18,12 @@ pub enum ProviderEvent {
     /// `provider_turn.updated`.
     #[serde(rename = "provider_turn.updated")]
     TurnUpdated { turn: ProviderTurn },
+    /// The final per-turn token counts, distinct from the current context size.
+    #[serde(rename = "turn_token_usage.updated")]
+    TurnTokenUsageUpdated {
+        provider_turn_id: String,
+        usage: Value,
+    },
     /// `turn_item.updated`: a full snapshot of one item; streaming items re-send it per delta.
     #[serde(rename = "turn_item.updated", rename_all = "camelCase")]
     TurnItemUpdated { turn_item: TurnItem },
@@ -62,6 +68,87 @@ pub enum ProviderEvent {
     BackgroundTasksUpdated {
         tasks: Vec<crate::background::BackgroundTask>,
     },
+    /// `subagent.updated`: a subagent the provider started on its own (Claude's `Agent` tool)
+    /// changed. A full snapshot; the orchestrator derives the row, its nodes and its child thread.
+    #[serde(rename = "subagent.updated")]
+    SubagentUpdated { subagent: NativeSubagent },
+    /// An item of a native subagent's own conversation. It belongs to the subagent's child
+    /// thread, which has no run; `turn_item.provider_turn_id` is the turn that launched it.
+    #[serde(rename = "subagent_item.updated", rename_all = "camelCase")]
+    SubagentItemUpdated {
+        task_id: String,
+        turn_item: TurnItem,
+    },
+    /// A direct child finished after its root turn. The server derives the wake text and ids.
+    #[serde(rename = "codex_subagent.wake")]
+    CodexSubagentWake { subagent: Box<CodexSubagent> },
+    /// A Codex child has its own provider thread and runless provider turns.
+    #[serde(rename = "codex_subagent.updated")]
+    CodexSubagentUpdated { subagent: Box<CodexSubagent> },
+    #[serde(rename = "codex_subagent.item")]
+    CodexSubagentItem {
+        native_thread_id: String,
+        turn_item: TurnItem,
+    },
+    /// A child's request takes effect on the owning root run.
+    #[serde(rename = "codex_subagent.request")]
+    CodexSubagentRequest {
+        parent_item_id: String,
+        provider_turn_id: String,
+        event: Box<CodexChildRequestEvent>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum CodexChildRequestEvent {
+    Request(RuntimeRequest),
+    Item(TurnItem),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexSubagent {
+    pub native_thread_id: String,
+    pub parent_native_thread_id: Option<String>,
+    pub parent_provider_turn_id: String,
+    pub native_item_id: String,
+    pub spawn_item_id: String,
+    pub title: Option<String>,
+    pub prompt: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub status: ItemStatus,
+    pub progress: Option<String>,
+    pub result: Option<String>,
+    pub ordinal: usize,
+    pub turn_ordinal: u64,
+    pub turn: Option<ProviderTurn>,
+    pub turn_token_usage: Option<Value>,
+}
+
+/// A provider-native subagent as the adapter last saw it (`OrchestrationV2Subagent` without the
+/// orchestrator's ids).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeSubagent {
+    /// The provider's task id (Claude's `task_id`).
+    pub task_id: String,
+    /// The orchestrator's turn that launched it (for a nested one, its owner's).
+    pub provider_turn_id: String,
+    /// The subagent that launched this one, by task id.
+    pub owner_task_id: Option<String>,
+    /// The provider's description of the task.
+    pub title: Option<String>,
+    pub prompt: String,
+    pub model: Option<String>,
+    /// `running`, then `completed`, `failed`, `cancelled` or `interrupted`.
+    pub status: ItemStatus,
+    pub progress: Option<String>,
+    pub result: Option<String>,
+    /// How many subagents the session had seen when this one started (1 for the first): names
+    /// an untitled one.
+    pub ordinal: usize,
 }
 
 /// `ServerProviderUsageWindow` (`providerUsageLimits.ts`), with the reset as epoch seconds.

@@ -69,6 +69,7 @@ icon_assets!(
         Archive,
         // The sidebar rows: a thread's branch, and the snooze and wake controls.
         GitBranch,
+        GitFork,
         Clock,
         AlarmClockOff,
     ]

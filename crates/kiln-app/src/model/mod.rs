@@ -47,6 +47,7 @@ pub mod search;
 pub mod settings_nav;
 pub mod sidebar;
 pub mod snooze;
+pub mod subagent_bar;
 mod tasks;
 pub mod timeline;
 mod transcript;
@@ -110,8 +111,8 @@ pub use scheduled::{
 };
 pub use sidebar::{GroupKey, RowTriage, SidebarGroup, SidebarList, SidebarRow, SidebarShelf};
 pub use tasks::{
-    RemoteTask, Task, TaskCounts, TaskDetail, TaskStatus, detail_preview, display_title,
-    elapsed_label, follow_up_label,
+    RemoteTask, Task, TaskCounts, TaskDetail, TaskStatus, TaskTreeInfo, compact_duration,
+    detail_preview, display_title, elapsed_label, summarize_tasks,
 };
 pub use transcript::{Transcript, TranscriptChange};
 pub use types::*;
@@ -167,6 +168,12 @@ pub enum Update {
     TasksLoaded {
         thread_id: ThreadId,
         tasks: Vec<Task>,
+    },
+    /// Where a provider-native subagent thread's work stands, from its projection (`None`: not
+    /// started yet).
+    SubagentRunLoaded {
+        thread_id: ThreadId,
+        run: Option<subagent_bar::SubagentRun>,
     },
     /// How full a thread's context window is, from its projection (`None`: not measured).
     ContextLoaded {
@@ -1032,10 +1039,14 @@ pub struct AppState {
     mcp_sign_ins: HashMap<(ThreadId, String), McpSignInPhase>,
     /// The subagent rows each thread's projection lists (see [`tasks`]).
     tasks: HashMap<ThreadId, Vec<Task>>,
+    /// Removed child shells may still be referenced by a live parent's projection.
+    removed_task_threads: HashMap<ThreadId, Option<EnvironmentId>>,
     /// Threads of linked environments read through another (see [`linked`]).
     linked: linked::LinkedThreads,
     /// The task each thread's Tasks view has open in its detail pane.
     task_details: HashMap<ThreadId, String>,
+    /// Where each provider-native subagent thread's work stands (see [`subagent_bar`]).
+    subagent_runs: HashMap<ThreadId, subagent_bar::SubagentRun>,
     /// Each thread's context-window fill, from its projection (see [`usage`]).
     contexts: HashMap<ThreadId, usage::ContextWindow>,
     /// The background work each thread's agent left running (see [`background`]).
@@ -1216,6 +1227,8 @@ impl AppState {
                 self.checkpoints = snapshot.checkpoints.into_iter().collect();
                 let threads = &self.threads;
                 self.tasks.retain(|id, _| threads.contains_key(id));
+                self.removed_task_threads
+                    .retain(|id, _| !threads.contains_key(id));
                 self.pending_send.clear();
                 self.drop_orphaned_draft();
                 out.added_project = self.take_pending_project_if_present();
@@ -1333,6 +1346,7 @@ impl AppState {
                 self.pending_send.remove(&shell.id);
                 out.launched = self.finish_launch(&shell);
                 let id = shell.id.clone();
+                self.removed_task_threads.remove(&id);
                 self.threads.insert(id.clone(), shell);
                 self.want_issues(&id);
             }
@@ -1403,6 +1417,14 @@ impl AppState {
                 // here stays (as archived) unless it is being deleted.
                 let deleting = self.deleting.remove(&id);
                 if deleting || !self.threads.get(&id).is_some_and(|t| t.archived) {
+                    if !self.is_linked(&id)
+                        && self.threads.get(&id).is_some_and(|shell| {
+                            shell.lineage.subagent || shell.lineage.delegated_from.is_some()
+                        })
+                    {
+                        let env = self.environment_of(&id).map(|env| env.id.clone());
+                        self.removed_task_threads.insert(id.clone(), env);
+                    }
                     self.remove_thread(&id);
                 }
             }
@@ -1430,6 +1452,7 @@ impl AppState {
                 out.transcript_changes.push((thread_id, change));
             }
             Update::TasksLoaded { thread_id, tasks } => self.set_tasks(thread_id, tasks),
+            Update::SubagentRunLoaded { thread_id, run } => self.set_subagent_run(thread_id, run),
             Update::ContextLoaded { thread_id, context } => self.set_context(thread_id, context),
             Update::BackgroundWorkLoaded { thread_id, tasks } => {
                 self.set_background_work(thread_id, tasks)
@@ -1619,6 +1642,7 @@ impl AppState {
         self.files.forget_thread(id);
         self.transcripts.remove(id);
         self.tasks.remove(id);
+        self.subagent_runs.remove(id);
         self.background.remove(id);
         if self.background_details.as_ref() == Some(id) {
             self.background_details = None;

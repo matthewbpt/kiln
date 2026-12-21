@@ -2223,6 +2223,25 @@ fn the_projections_subagents_become_tasks() {
 }
 
 #[test]
+fn the_projection_marks_subagents_owned_by_rolled_back_runs() {
+    let mut projection = projections()
+        .into_iter()
+        .find(|p| !p.subagents.is_empty() && !p.runs.is_empty())
+        .expect("a projection with delegated tasks and runs");
+    let run = &mut projection.runs[0];
+    run.status = wire::RunStatus::RolledBack;
+    projection.subagents[0].run_id = Some(run.id.clone());
+    let subagent = &projection.subagents[0];
+    let row = tasks(&projection).remove(0);
+    assert!(row.tree.rolled_back);
+    assert_eq!(
+        row.tree.parent_node.as_deref(),
+        Some(subagent.parent_node_id.as_str())
+    );
+    assert_eq!(row.tree.updated_at, Some(at(subagent.updated_at)));
+}
+
+#[test]
 fn a_native_subagent_and_a_remote_task_are_told_apart() {
     let mut projection = projections()
         .into_iter()
@@ -3254,4 +3273,68 @@ fn mcp_sign_in_calls_the_provider_rpcs_and_shows_the_servers_detail() {
         mcp_sign_in_error("linear", &MutationError::Defect(json!("boom"))),
         "Couldn't sign in to linear."
     );
+}
+
+// ---- provider-native subagents (SUB1) --------------------------------------------------------
+
+/// A thread as the server makes one for a provider's own subagent, with `nodes` (each a
+/// `root_turn` with the given run id and status).
+fn native_subagent(nodes: &[(Option<&str>, &str)]) -> wire::ThreadProjection {
+    let mut value = serde_json::to_value(&projections()[0]).unwrap();
+    value["thread"]["lineage"]["relationshipToParent"] = json!("subagent");
+    value["thread"]["creationSource"] = json!("provider");
+    let template = value["nodes"][0].clone();
+    value["nodes"] = nodes
+        .iter()
+        .enumerate()
+        .map(|(i, (run, status))| {
+            let mut node = template.clone();
+            node["id"] = json!(format!("node:{i}"));
+            node["kind"] = json!("root_turn");
+            node["runId"] = json!(run);
+            node["status"] = json!(status);
+            node["startedAt"] = json!("2026-01-01T00:00:00.000Z");
+            node["completedAt"] = json!(null);
+            node
+        })
+        .collect();
+    serde_json::from_value(value).unwrap()
+}
+
+#[test]
+fn a_provider_native_subagents_work_is_its_last_runless_root_turn() {
+    use crate::model::subagent_bar::SubagentState;
+    let state = |p: &wire::ThreadProjection| subagent_run(p).map(|run| run.state);
+    assert_eq!(state(&native_subagent(&[])), None, "Starting");
+    assert_eq!(
+        state(&native_subagent(&[(None, "completed"), (None, "running")])),
+        Some(SubagentState::Working)
+    );
+    assert_eq!(
+        state(&native_subagent(&[
+            (None, "pending"),
+            (Some("run:1"), "running")
+        ])),
+        Some(SubagentState::Working),
+        "a run's root is not the subagent's"
+    );
+    assert_eq!(
+        state(&native_subagent(&[(None, "rolled_back")])),
+        Some(SubagentState::Cancelled)
+    );
+    let run = subagent_run(&native_subagent(&[(None, "interrupted")])).unwrap();
+    assert_eq!(run.state, SubagentState::Interrupted);
+    assert!(run.started_at.is_some());
+
+    // Any other thread has a composer, not the bar.
+    assert_eq!(subagent_run(&projections()[0]), None);
+}
+
+#[test]
+fn a_subagent_thread_its_provider_made_is_provider_native() {
+    let mut shell = shell().threads[0].clone();
+    shell.lineage.relationship_to_parent = Some(wire::ThreadRelationship::Subagent);
+    assert!(!thread_shell(&shell, false).lineage.provider_native());
+    shell.creation_source = wire::CreationSource::Provider;
+    assert!(thread_shell(&shell, false).lineage.provider_native());
 }
