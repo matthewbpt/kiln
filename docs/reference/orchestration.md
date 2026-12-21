@@ -192,23 +192,29 @@ Verified against t3code (`R` = `packages/contracts/src/orchestrationV2.ts`, `TS`
 - Note: T3 hides *every* `subagent` thread, including
   provider-native ones, not just `delegate_task` ones (and side chats / workflow steps too); and
   T3's own surface for them is the thread-details "Agents/lineage" section plus subagent cards in
-  the transcript and a right-panel tab, not a dedicated sidebar list.
+  the transcript and the right-panel Subagents tab. The sidebar shows a running-subagent count.
 
-**Our client (UI12).** `crates/kiln-app` reads the same wire fields: `ThreadShell.lineage`
+**Our client (UI12, SUB2).** `crates/kiln-app` reads the same wire fields: `ThreadShell.lineage`
 (`parentThreadId`, `relationshipToParent`, `sideChat`, `workflowStep`) and `delegatedFrom`;
 `Lineage::is_listed` is `isListedThreadLineage`, `AppState::is_listed` adds the
 `delegatedUnderParent` rule (parent thread known, in the delegating environment, not archived).
-The sidebar, keyboard navigation and palette use it. The right panel has a Tasks view: rows come
-from the selected thread's `subagents` projection rows (status, model, `remoteChild`, origin),
-plus children found by lineage in the shell list that the projection has not reported yet.
-Clicking a row selects the child thread in the main view; the child's header shows a way back to
-its parent (`task_parent`), and the sidebar highlights the parent's row. Left out: opening a
-`remoteChild` task (its thread lives on another machine; T3 reads it through the relay) and
-Subagent rows without a `childThreadId` (listed, not clickable). A send to a finished child makes
-a second task on the same thread (`recordSubagentFollowup`, or `RemoteDelegation.followUp` for a
-`remoteChild`), so one title can list twice, say Failed on a usage limit and then Done. Every task
-but the earliest on a thread is a follow-up (TASK1): its row reads "Follow-up: <first line sent>"
-and is named by its own id (`task-<node id>`), while the first keeps `task-<child thread id>`.
+The sidebar, keyboard navigation and palette use it. The right panel's **Subagents** tab
+joins the selected thread's `subagents` and `runs` projection rows to the shell list. Follow-up
+rows collapse by child thread, and remote rows by environment and thread. The tree nests
+provider-native agents by launcher node and follows shell lineage for deeper descendants.
+It excludes rolled-back agents and shells referenced only by rolled-back rows. A branch with
+active work sorts first, and the footer counts the whole tree.
+
+The tree depends on a full shell subscription. Kiln leaves `omitIdleSubagents` unset when
+connecting to Kiln or T3 servers, so it can build the family from the shell stream and the
+selected projection without calling `orchestration.getThreadFamily`.
+
+Selecting a child opens its thread in the main view. The header goes back to its immediate
+lineage parent, while the sidebar highlights the nearest listed ancestor. Remote agents use
+the linked read path below, and a threadless native agent opens its detail pane in the tab.
+The sidebar bot badge reads `runningSubagentCount` from the listed thread's shell.
+
+![A Subagents tree with a nested child](img/subagents-tree.png)
 
 **Claude's own subagents (SUB1).** Kiln makes T3's provider-native child threads for Claude's
 `Agent` tool. The Claude adapter (`kiln-providers`

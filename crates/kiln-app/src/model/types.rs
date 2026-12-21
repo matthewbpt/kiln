@@ -326,6 +326,8 @@ pub struct ThreadActivity {
     /// How often and from which searches the user opened the thread (ranks search results).
     pub opens: Option<kiln_search::ThreadOpens>,
     pub run_requested_at: Option<DateTime<Utc>>,
+    pub activity_run_started_at: Option<DateTime<Utc>>,
+    pub subagent_status: Option<super::TaskStatus>,
     pub run_started_at: Option<DateTime<Utc>>,
     /// When the latest run reached a terminal status.
     pub run_completed_at: Option<DateTime<Utc>>,
@@ -427,6 +429,7 @@ pub struct Lineage {
     pub parent: Option<ThreadId>,
     /// `relationshipToParent == "subagent"`: a task or subagent of `parent`.
     pub subagent: bool,
+    pub launcher_node: Option<String>,
     pub side_chat: bool,
     pub workflow_step: bool,
     /// `creationSource == "provider"`: the provider made the thread itself.

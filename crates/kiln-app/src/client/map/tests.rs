@@ -2223,6 +2223,25 @@ fn the_projections_subagents_become_tasks() {
 }
 
 #[test]
+fn the_projection_marks_subagents_owned_by_rolled_back_runs() {
+    let mut projection = projections()
+        .into_iter()
+        .find(|p| !p.subagents.is_empty() && !p.runs.is_empty())
+        .expect("a projection with delegated tasks and runs");
+    let run = &mut projection.runs[0];
+    run.status = wire::RunStatus::RolledBack;
+    projection.subagents[0].run_id = Some(run.id.clone());
+    let subagent = &projection.subagents[0];
+    let row = tasks(&projection).remove(0);
+    assert!(row.tree.rolled_back);
+    assert_eq!(
+        row.tree.parent_node.as_deref(),
+        Some(subagent.parent_node_id.as_str())
+    );
+    assert_eq!(row.tree.updated_at, Some(at(subagent.updated_at)));
+}
+
+#[test]
 fn a_native_subagent_and_a_remote_task_are_told_apart() {
     let mut projection = projections()
         .into_iter()
