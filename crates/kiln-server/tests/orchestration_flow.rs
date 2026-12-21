@@ -412,7 +412,7 @@ struct ScriptedTitles(tokio::sync::mpsc::UnboundedSender<TitleCall>);
 impl kiln_server::git_actions::text::TextGeneration for ScriptedTitles {
     async fn thread_title(
         &self,
-        input: &kiln_server::git_actions::text::ThreadTitleInput<'_>,
+        input: &kiln_server::git_actions::text::PromptInput<'_>,
     ) -> Result<String, String> {
         let (reply, result) = tokio::sync::oneshot::channel();
         self.0

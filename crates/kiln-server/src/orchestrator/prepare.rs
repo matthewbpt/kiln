@@ -13,46 +13,14 @@ use kiln_protocol::orchestration::{
     Command, ProviderFailure, ProviderFailureClass, Run, RunStatus, WorkspaceStrategy,
 };
 use serde_json::{Value, json};
+use tokio::task::JoinSet;
 
 use super::Orchestrator;
+use crate::branch_names::{NameRequest, Named};
 
 /// A setup script that runs longer than this fails the launch.
 const SETUP_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const FAILURE_CODE: &str = "workspace_preparation_failed";
-
-/// The name a temporary worktree branch is renamed to: `<prefix>/<slug>`, as T3's
-/// `formatGeneratedBranchName` in its default `static` mode makes `t3/<slug>`. T3 has a model
-/// name the branch from the first message (2-6 words); its first words stand in for that here.
-/// [`kiln_git::worktree::rename_branch`] then avoids a taken name, as T3 does.
-pub(crate) fn generated_branch_name(prefix: &str, message: &str) -> String {
-    format!("{prefix}/{}", branch_fragment(message))
-}
-
-/// `sanitizeBranchFragment`: a slug of the first words of the message.
-fn branch_fragment(text: &str) -> String {
-    let lowered = text.to_lowercase();
-    let mut slug = String::new();
-    for word in lowered.split_whitespace().take(5) {
-        let cleaned: String = word
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-            .collect();
-        let cleaned = cleaned.trim_matches('-');
-        if !cleaned.is_empty() {
-            if !slug.is_empty() {
-                slug.push('-');
-            }
-            slug.push_str(cleaned);
-        }
-    }
-    let slug: String = slug.chars().take(48).collect();
-    let slug = slug.trim_matches('-').to_owned();
-    if slug.is_empty() {
-        "update".into()
-    } else {
-        slug
-    }
-}
 
 struct Prepared {
     worktree: PathBuf,
@@ -166,16 +134,40 @@ impl Orchestrator {
             .map_err(|e| e.to_string())?
             .ok_or("The project no longer exists.")?;
         let root = PathBuf::from(&project.workspace_root);
-        let message = projection
+        let (message, has_attachments) = projection
             .messages
             .iter()
             .find(|m| m.id == run.user_message_id)
-            .map(|m| m.text.clone())
+            .map(|m| (m.text.clone(), !m.attachments.is_empty()))
             .unwrap_or_default();
         let key = |step: &str| format!("{}:{step}", run_id);
 
         let mut worktree = projection.thread.worktree_path.clone().map(PathBuf::from);
         let mut branch = projection.thread.branch.clone();
+        let prefix = crate::server_settings::worktree_branch_prefix(&self.inner.home);
+        // Asked now, so that the model thinks while the worktree is made. Dropping `naming`
+        // stops the request.
+        let mut naming = JoinSet::new();
+        let creating = worktree.is_none()
+            && matches!(
+                run.workspace_preparation,
+                Some(WorkspaceStrategy::Worktree { .. })
+            );
+        let temporary = branch.as_deref().map_or(creating, |branch| {
+            kiln_git::worktree::is_temporary_worktree_branch(branch, &prefix)
+        });
+        if temporary
+            && (creating || worktree.is_some())
+            && (!message.trim().is_empty() || has_attachments)
+            && let Some(namer) = self.inner.branch_namer.get().cloned()
+        {
+            let this = self.clone();
+            let request = NameRequest {
+                thread_id: thread_id.clone(),
+                run_id: run_id.clone(),
+            };
+            naming.spawn(async move { namer.name(this, request).await });
+        }
         if let Some(WorkspaceStrategy::Worktree {
             base_ref,
             start_from_origin,
@@ -219,12 +211,19 @@ impl Orchestrator {
 
         // A generated `kiln/<hex>` (or T3's `t3/<hex>`) branch gets a name that says what the
         // thread is for, under the same prefix.
-        let prefix = crate::server_settings::worktree_branch_prefix(&self.inner.home);
-        if let (Some(cwd), Some(old)) = (worktree.as_deref(), branch.clone())
-            && kiln_git::worktree::is_temporary_worktree_branch(&old, &prefix)
-            && !message.trim().is_empty()
+        let named = match naming.join_next().await {
+            Some(Ok(Named::Cancelled)) => return Ok(()),
+            Some(Ok(Named::As(fragment))) => Some(fragment),
+            Some(Ok(Named::Unnamed)) => None,
+            Some(Err(error)) => {
+                tracing::warn!(%error, "naming a worktree branch failed");
+                None
+            }
+            None => None,
+        };
+        if let (Some(cwd), Some(old), Some(fragment)) = (worktree.as_deref(), branch.clone(), named)
         {
-            let wanted = generated_branch_name(&prefix, &message);
+            let wanted = format!("{prefix}/{fragment}");
             match kiln_git::worktree::rename_branch(cwd, &old, &wanted).await {
                 Ok(renamed) if renamed != old => {
                     let update = self
@@ -379,33 +378,5 @@ async fn run_setup_script(
                 }
             ))
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::generated_branch_name;
-
-    #[test]
-    fn a_generated_name_is_the_prefix_then_a_slug_of_the_message() {
-        // T3: `formatGeneratedBranchName(<slug of the first message>, {mode: "static", prefix})`.
-        assert_eq!(
-            generated_branch_name("kiln", "Ticket ORC2 for the Kiln repo: resumed delegate"),
-            "kiln/ticket-orc2-for-the-kiln"
-        );
-        assert_eq!(
-            generated_branch_name("team", "Fix the login bug"),
-            "team/fix-the-login-bug"
-        );
-    }
-
-    #[test]
-    fn a_generated_name_falls_back_to_update_and_stays_short() {
-        assert_eq!(generated_branch_name("kiln", "!!! ???"), "kiln/update");
-        let long = "a".repeat(200);
-        let name = generated_branch_name("kiln", &long);
-        assert!(name.starts_with("kiln/a"), "{name}");
-        // `sanitizeBranchFragment` keeps at most 64 characters after the prefix.
-        assert!(name.len() <= "kiln/".len() + 64, "{name}");
     }
 }

@@ -1111,6 +1111,12 @@ The flow in `apps/server/src/orchestration-v2/ThreadLaunchService.ts`:
    **Kiln:** the prefix is ours, `kiln/<8 hex>`, or `worktreeBranchPrefix` from
    `<home>/settings.json` (`kiln-server/src/server_settings.rs`; never sent to clients). T3's
    `t3/<hex>`, `t3-<hex>` and `t3code…` names stay recognised as temporary whatever the prefix.
+   **Kiln:** the branch is named by the title model (`textGenerationModelSelection`, same
+   fallbacks; `kiln-server/src/branch_names.rs`), with T3's `static` prompt and cleaning. The
+   request starts with preparation and is given 20 s; on failure or timeout the fragment is the
+   message's first five words. Interrupting the run stops the request. The worktree folder keeps
+   the temporary name. Not ported: the branch naming settings, and T3's renaming of a temporary
+   branch when launching into an existing worktree.
    **Kiln:** with `"worktreeManager": "worktrunk"` in `<home>/settings.json`, step 3's
    `git branch` + `git worktree add` becomes `wt switch --create <branch> --base <startRef> --no-cd
    --format json` (`kiln-git/src/worktrunk.rs`): worktrunk's `worktree-path` template picks the

@@ -13,6 +13,7 @@
 mod access;
 pub mod attachments;
 pub mod auth;
+mod branch_names;
 mod capability_models;
 pub mod cli;
 pub mod editor;
@@ -54,6 +55,7 @@ pub mod settle_scripts;
 pub mod settlement;
 pub mod tailnet;
 pub mod terminal;
+mod text_writer;
 mod thread_search;
 mod thread_titles;
 pub mod usage;
@@ -121,8 +123,10 @@ pub struct ServerOptions {
     pub ssh_host: Option<editor::SshHost>,
     /// How pull requests are read from their code host. `None`: the GitHub CLI (`gh`).
     pub source_control: Option<Arc<dyn pull_requests::SourceControl>>,
-    /// Overrides the writers for git actions and thread titles.
+    /// Overrides the writers for git actions, thread titles and branch names.
     pub text_generation: Option<Arc<dyn git_actions::text::TextGeneration>>,
+    /// How long a new worktree's branch waits for a model to name it.
+    pub branch_name_timeout: std::time::Duration,
     /// What scheduled tasks read time and their zone from. `None`: the system's.
     pub scheduler: Option<scheduled_tasks::SchedulerOptions>,
     /// How long one settle script holds the server-wide settle slot before the next may start.
@@ -163,6 +167,7 @@ impl ServerOptions {
             ssh_host: None,
             source_control: None,
             text_generation: None,
+            branch_name_timeout: branch_names::TIMEOUT,
             scheduler: None,
             settle_script_slot_timeout: settle_scripts::SLOT_TIMEOUT,
             terminal_env: None,
@@ -475,17 +480,25 @@ impl App {
         // checkouts.
         orchestrator.inner.providers.processes().recover().await;
         // Settled before the first request can start a run for recovery to interrupt.
+        let writer = text_writer::TextWriter {
+            settings: self.state.settings.subscribe(),
+            generator: self.options.text_generation.clone().unwrap_or_else(|| {
+                Arc::new(
+                    git_actions::text::ClaudeCli::default()
+                        .supervised(orchestrator.inner.providers.processes().clone()),
+                )
+            }),
+        };
+        let _ = orchestrator
+            .inner
+            .branch_namer
+            .set(branch_names::BranchNamer {
+                writer: writer.clone(),
+                timeout: self.options.branch_name_timeout,
+            });
         let effect_handler = Arc::new(effects::OrchestratorEffects {
             orchestrator: orchestrator.clone(),
-            titles: thread_titles::ThreadTitles {
-                settings: self.state.settings.subscribe(),
-                generator: self.options.text_generation.clone().unwrap_or_else(|| {
-                    Arc::new(
-                        git_actions::text::ClaudeCli::default()
-                            .supervised(orchestrator.inner.providers.processes().clone()),
-                    )
-                }),
-            },
+            titles: thread_titles::ThreadTitles { writer },
         });
         let settling = effects::recover(&orchestrator, effect_handler.as_ref()).await;
         let mcp = kiln_mcp::McpServer::new(

@@ -57,41 +57,51 @@ pub struct GeneratedPullRequest {
     pub body: String,
 }
 
-/// A title request, including the model selection after server-side fallback.
-pub struct ThreadTitleInput<'a> {
+/// A thread title or branch name request, including the model selection after server-side fallback.
+pub struct PromptInput<'a> {
     pub request: &'a kiln_providers::text_generation::Request<'a>,
     pub message: &'a str,
     pub(crate) provider: &'a crate::providers::TextGenerationCandidate,
     pub selection: &'a Value,
 }
 
+/// Runs the chosen provider and takes `key` from its answer.
+async fn ask_provider(input: &PromptInput<'_>, key: &str) -> Result<String, String> {
+    use kiln_providers::text_generation::{Provider, TIMEOUT, generate};
+    let candidate = input.provider;
+    let config = candidate
+        .config
+        .as_ref()
+        .ok_or("The provider has no CLI configuration.")?;
+    let selection =
+        serde_json::from_value(input.selection.clone()).map_err(|error| error.to_string())?;
+    let answer = generate(
+        Provider {
+            driver: &candidate.driver,
+            config,
+            version: candidate.version.as_deref(),
+            models: &candidate.models,
+        },
+        &selection,
+        input.request,
+        TIMEOUT,
+    )
+    .await?;
+    answer[key]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| format!("The provider returned no {key}."))
+}
+
 #[async_trait]
 pub trait TextGeneration: Debug + Send + Sync + 'static {
-    async fn thread_title(&self, input: &ThreadTitleInput<'_>) -> Result<String, String> {
-        use kiln_providers::text_generation::{Provider, TIMEOUT, generate};
-        let candidate = input.provider;
-        let config = candidate
-            .config
-            .as_ref()
-            .ok_or("The provider has no CLI configuration.")?;
-        let selection =
-            serde_json::from_value(input.selection.clone()).map_err(|error| error.to_string())?;
-        let answer = generate(
-            Provider {
-                driver: &candidate.driver,
-                config,
-                version: candidate.version.as_deref(),
-                models: &candidate.models,
-            },
-            &selection,
-            input.request,
-            TIMEOUT,
-        )
-        .await?;
-        answer["title"]
-            .as_str()
-            .map(str::to_owned)
-            .ok_or_else(|| "The provider returned no title.".into())
+    async fn thread_title(&self, input: &PromptInput<'_>) -> Result<String, String> {
+        ask_provider(input, "title").await
+    }
+
+    /// The model's words for a new worktree's branch, before they are cleaned.
+    async fn branch_name(&self, input: &PromptInput<'_>) -> Result<String, String> {
+        ask_provider(input, "branch").await
     }
 
     async fn commit_message(&self, input: &CommitInput<'_>) -> Result<GeneratedCommit, String>;
@@ -211,8 +221,12 @@ fn heuristic_pull_request(input: &PullRequestInput<'_>) -> GeneratedPullRequest 
 
 #[async_trait]
 impl TextGeneration for Heuristic {
-    async fn thread_title(&self, input: &ThreadTitleInput<'_>) -> Result<String, String> {
+    async fn thread_title(&self, input: &PromptInput<'_>) -> Result<String, String> {
         Ok(crate::effects::title_from(input.message))
+    }
+
+    async fn branch_name(&self, input: &PromptInput<'_>) -> Result<String, String> {
+        Ok(crate::branch_names::first_words(input.message))
     }
 
     async fn commit_message(&self, input: &CommitInput<'_>) -> Result<GeneratedCommit, String> {
@@ -249,7 +263,7 @@ impl Default for ClaudeCli {
 }
 
 /// `text` cut to `max` characters, with a note when it was cut.
-pub(super) fn limit(text: &str, max: usize) -> String {
+pub(crate) fn limit(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_owned();
     }

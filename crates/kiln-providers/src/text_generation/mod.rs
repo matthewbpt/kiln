@@ -33,6 +33,8 @@ pub struct Request<'a> {
     pub prompt: &'a str,
     pub schema: &'a Value,
     pub images: &'a [Image],
+    /// What Codex records the run as: `thread_title` or `branch_name`.
+    pub thread_source: &'a str,
 }
 
 pub struct Provider<'a> {
@@ -371,7 +373,7 @@ async fn codex(
         .and_then(codex_version)
         .is_some_and(|version| version >= (0, 150))
     {
-        command.args(["--thread-source", "thread_title"]);
+        command.args(["--thread-source", request.thread_source]);
     }
     for image in request.images {
         command.arg("--image").arg(&image.path);
