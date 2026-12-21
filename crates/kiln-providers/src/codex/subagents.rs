@@ -6,9 +6,7 @@ use serde_json::Value;
 
 use super::turn::{ActiveTurn, Events};
 use super::usage::TurnUsage;
-use crate::background::{
-    BackgroundKind, BackgroundReport, BackgroundTask, NoticeOutcome, WakeNotice,
-};
+use crate::background::{BackgroundKind, BackgroundTask};
 use crate::events::{CodexSubagent, ItemStatus, ProviderEvent, TurnItemKind, TurnStatus};
 use crate::provider::RuntimeMode;
 
@@ -34,8 +32,7 @@ pub(super) fn spawned<'a>(method: &str, item: &'a Value) -> Vec<&'a str> {
 #[derive(Default)]
 pub(super) struct Subagents {
     pub children: BTreeMap<String, Child>,
-    pub stopping: bool,
-    pub non_completed_root_turns: HashSet<String>,
+    pub non_completed_turns: BTreeMap<String, TurnStatus>,
 }
 
 pub(super) struct Child {
@@ -43,6 +40,9 @@ pub(super) struct Child {
     pub active: Option<ActiveTurn>,
     pub usage: TurnUsage,
     runtime_mode: RuntimeMode,
+    pub ancestors: Vec<String>,
+    root_item_id: String,
+    seen_turns: HashSet<String>,
 }
 
 impl Child {
@@ -52,41 +52,44 @@ impl Child {
         });
     }
 
-    pub fn model(&mut self, model: Option<&str>, effort: Option<&str>, out: &mut Events) {
+    pub fn model(&mut self, model: Option<&str>, effort: Option<Option<&str>>, out: &mut Events) {
         let model = model
-            .filter(|model| !model.trim().is_empty())
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
             .map(str::to_owned);
-        let effort = effort.map(str::to_owned);
+        let effort = effort.map(|effort| {
+            effort
+                .map(str::trim)
+                .filter(|effort| !effort.is_empty())
+                .map(str::to_owned)
+        });
         if model
             .as_ref()
             .is_some_and(|model| Some(model) != self.report.model.as_ref())
             || effort
                 .as_ref()
-                .is_some_and(|effort| Some(effort) != self.report.effort.as_ref())
+                .is_some_and(|effort| effort != &self.report.effort)
         {
             self.report.model = model.or_else(|| self.report.model.take());
-            self.report.effort = effort.or_else(|| self.report.effort.take());
+            if let Some(effort) = effort {
+                self.report.effort = effort;
+            }
             self.publish(out);
         }
     }
 
-    pub fn start(&mut self, native: &str, parent_turn: Option<&str>, out: &mut Events) -> bool {
-        if self
-            .report
-            .turn
-            .as_ref()
-            .is_some_and(|turn| turn.native_turn_id.as_deref() == Some(native))
-        {
-            return false;
+    pub fn see_turn(&mut self, native: &str) -> bool {
+        self.seen_turns.insert(native.to_owned())
+    }
+
+    pub fn start(&mut self, native: &str, ancestors: Vec<String>, out: &mut Events) {
+        if let Some(parent_turn) = ancestors.last() {
+            self.report.parent_provider_turn_id = parent_turn.clone();
         }
+        self.ancestors = ancestors;
         self.report.turn_ordinal += 1;
         self.usage.start();
         self.report.turn_token_usage = None;
-        if self.report.turn_ordinal > 1
-            && let Some(parent_turn) = parent_turn
-        {
-            self.report.parent_provider_turn_id = parent_turn.to_owned();
-        }
         self.report.status = ItemStatus::Running;
         self.report.result = None;
         self.report.progress = None;
@@ -101,13 +104,15 @@ impl Child {
         self.report.turn = Some(turn.provider_turn(TurnStatus::Running));
         self.active = Some(turn);
         self.publish(out);
-        true
     }
 
-    pub fn notify(&mut self, method: &str, params: &Value, out: &mut Events) -> bool {
-        let Some(turn) = self.active.as_mut() else {
-            return false;
-        };
+    pub fn notify(
+        &mut self,
+        method: &str,
+        params: &Value,
+        out: &mut Events,
+    ) -> Option<(String, TurnStatus)> {
+        let turn = self.active.as_mut()?;
         let mut child_events = Vec::new();
         let terminal = turn.on_notification(method, params, &mut child_events);
         let mut changed = false;
@@ -157,30 +162,37 @@ impl Child {
         if let Some(terminal) = terminal {
             self.report.turn = Some(turn.provider_turn(terminal.status));
             self.report.turn_token_usage = Some(self.usage.complete(terminal.status));
+            let native_turn_id = turn.native_turn_id.clone();
             self.active = None;
             let status = match terminal.status {
                 TurnStatus::Completed => ItemStatus::Completed,
                 TurnStatus::Failed => ItemStatus::Failed,
                 TurnStatus::Interrupted => ItemStatus::Interrupted,
                 TurnStatus::Cancelled => ItemStatus::Cancelled,
-                TurnStatus::Pending | TurnStatus::Running => return false,
+                TurnStatus::Pending | TurnStatus::Running => return None,
             };
             if is_open(self.report.status) {
                 self.report.status = status;
             }
             self.publish(out);
-            return true;
+            return Some((native_turn_id, terminal.status));
         }
         if changed {
             self.publish(out);
         }
-        false
+        None
     }
 
     pub fn finish(&mut self, status: ItemStatus, out: &mut Events) {
         let was_active = self.active.is_some();
         if let Some(mut turn) = self.active.take() {
-            turn.on_close(&mut Vec::new());
+            let mut settled = Vec::new();
+            turn.on_close(&mut settled);
+            out.extend(
+                settled
+                    .into_iter()
+                    .filter(|event| matches!(event, ProviderEvent::RuntimeRequestUpdated { .. })),
+            );
             let turn_status = if status == ItemStatus::Interrupted {
                 TurnStatus::Interrupted
             } else {
@@ -199,6 +211,28 @@ impl Child {
 }
 
 impl Subagents {
+    pub fn active_ancestors(
+        &self,
+        parent: Option<&str>,
+        root: Option<&ActiveTurn>,
+    ) -> Option<Vec<String>> {
+        match parent {
+            None => Some(vec![root?.turn_id.clone()]),
+            Some(parent) => {
+                let child = self.children.get(parent)?;
+                let mut ancestors = child.ancestors.clone();
+                ancestors.push(child.active.as_ref()?.turn_id.clone());
+                Some(ancestors)
+            }
+        }
+    }
+
+    pub fn interrupted(&self, ancestors: &[String]) -> bool {
+        ancestors
+            .iter()
+            .any(|id| self.non_completed_turns.get(id) == Some(&TurnStatus::Interrupted))
+    }
+
     pub fn observe_spawn(
         &mut self,
         method: &str,
@@ -224,6 +258,14 @@ impl Subagents {
         }
         let parent_turn_id = parent_turn.turn_id.clone();
         let runtime_mode = parent_turn.runtime_mode;
+        let parent_native = (parent != root).then_some(parent);
+        let Some(ancestors) = self.active_ancestors(parent_native, root_turn) else {
+            return vec![];
+        };
+        let root_item_id = parent_native
+            .and_then(|id| self.children.get(id))
+            .map(|child| child.root_item_id.clone());
+
         let item = &params["item"];
         let mut registered = Vec::new();
         for (index, id) in spawned(method, item).into_iter().enumerate() {
@@ -240,12 +282,13 @@ impl Subagents {
             } else {
                 index + 1
             };
+            let native_item_id = format!("{spawn_id}:{id}");
             let child = Child {
                 report: CodexSubagent {
                     native_thread_id: id.to_owned(),
                     parent_native_thread_id: (parent != root).then(|| parent.to_owned()),
                     parent_provider_turn_id: parent_turn_id.clone(),
-                    native_item_id: format!("{spawn_id}:{id}"),
+                    native_item_id: native_item_id.clone(),
                     spawn_item_id: spawn_id.to_owned(),
                     title: item["agentPath"].as_str().map(str::to_owned),
                     prompt: item["prompt"].as_str().unwrap_or_default().into(),
@@ -265,6 +308,9 @@ impl Subagents {
                 active: None,
                 usage: TurnUsage::default(),
                 runtime_mode,
+                ancestors: ancestors.clone(),
+                root_item_id: root_item_id.clone().unwrap_or(native_item_id),
+                seen_turns: HashSet::new(),
             };
             child.publish(out);
             self.children.insert(id.to_owned(), child);
@@ -344,14 +390,8 @@ impl Subagents {
     }
 
     pub fn request_owner(&self, native: &str) -> Option<(String, String)> {
-        let mut child = self.children.get(native)?;
-        while let Some(parent) = &child.report.parent_native_thread_id {
-            child = self.children.get(parent)?;
-        }
-        Some((
-            child.report.native_item_id.clone(),
-            child.report.parent_provider_turn_id.clone(),
-        ))
+        let child = self.children.get(native)?;
+        Some((child.root_item_id.clone(), child.ancestors.first()?.clone()))
     }
 
     pub fn background(&self) -> ProviderEvent {
@@ -388,31 +428,4 @@ pub(super) fn is_open(status: ItemStatus) -> bool {
         status,
         ItemStatus::Idle | ItemStatus::Pending | ItemStatus::Running | ItemStatus::Waiting
     )
-}
-
-pub(super) fn wake(child: &CodexSubagent) -> Option<ProviderEvent> {
-    let (status, outcome) = match child.status {
-        ItemStatus::Completed => ("completed", NoticeOutcome::Completed),
-        ItemStatus::Failed => ("failed", NoticeOutcome::Failed),
-        _ => return None,
-    };
-    let label = child
-        .title
-        .as_deref()
-        .or_else(|| (!child.prompt.is_empty()).then_some(child.prompt.as_str()))
-        .unwrap_or(&child.native_thread_id);
-    let mut detail = format!("Subagent {status}: {label}");
-    if let Some(result) = &child.result {
-        detail.push_str("\n\nResult:\n");
-        detail.push_str(result);
-    }
-    Some(ProviderEvent::WakeRequested {
-        notice: WakeNotice::from_reports(&[BackgroundReport {
-            kind: BackgroundKind::Subagent,
-            label: Some(label.to_owned()),
-            outcome,
-            exit_code: None,
-        }]),
-        detail: Some(detail),
-    })
 }

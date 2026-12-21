@@ -325,6 +325,7 @@ pub(crate) async fn recover(
                 .iter()
                 .filter(|thread| {
                     thread.running_subagent_count.is_some()
+                        || thread.pending_runtime_request.is_some()
                         || thread.lineage.relationship_to_parent
                             == Some(kiln_protocol::orchestration::ThreadRelationship::Subagent)
                             && thread.creation_source
@@ -384,6 +385,24 @@ async fn cancel_orphaned_subagents(
             let input = kiln_domain::SubagentInput::Updated(report);
             if let Err(error) = orchestrator.ingest_subagent(&thread_id, &input).await {
                 tracing::warn!(thread = %thread_id, task_id, %error, "could not end an orphaned subagent");
+            }
+        }
+        for request in &projection.runtime_requests {
+            if request.status == kiln_protocol::orchestration::RuntimeRequestStatus::Pending
+                && projection.nodes.iter().any(|node| {
+                    node.id == request.node_id
+                        && kiln_domain::is_native_subagent_request(&projection, node)
+                })
+                && let Err(error) = orchestrator
+                    .ingest(
+                        &thread_id,
+                        ProviderInput::RuntimeRequestCancelled {
+                            request_id: request.id.clone(),
+                        },
+                    )
+                    .await
+            {
+                tracing::warn!(%thread_id, %error, "could not cancel an orphaned child request");
             }
         }
         if let Some(active) = projection.provider_threads.iter().find(|thread| {
@@ -933,7 +952,28 @@ impl OrchestratorEffects {
                     if let kiln_providers::events::ProviderEvent::WakeRequested { notice, detail } =
                         &event
                     {
-                        dispatch_wake(&orchestrator, &thread_id, notice, detail.as_deref()).await;
+                        dispatch_wake(
+                            &orchestrator,
+                            &thread_id,
+                            serde_json::json!(notice),
+                            detail.as_deref(),
+                            CreationSource::Provider,
+                        )
+                        .await;
+                        continue;
+                    }
+                    if let kiln_providers::events::ProviderEvent::CodexSubagentWake { subagent } =
+                        &event
+                    {
+                        let (notice, detail) = codex_subagent_wake(subagent);
+                        dispatch_wake(
+                            &orchestrator,
+                            &thread_id,
+                            notice,
+                            Some(&detail),
+                            CreationSource::Server,
+                        )
+                        .await;
                         continue;
                     }
                     if let kiln_providers::events::ProviderEvent::UsageLimitsUpdated { windows } =
@@ -1555,11 +1595,52 @@ impl OrchestratorEffects {
 /// starts a run, at once on an idle thread or after the active one
 /// (`ProviderContinuationService.dispatchContinuation`). Its text is what the provider said
 /// about it; its notification is what the transcript shows.
+fn codex_subagent_wake(subagent: &kiln_providers::events::CodexSubagent) -> (Value, String) {
+    use kiln_providers::background::{BackgroundKind, BackgroundReport, NoticeOutcome, WakeNotice};
+    let (status, outcome) = if subagent.status == kiln_providers::events::ItemStatus::Failed {
+        ("failed", NoticeOutcome::Failed)
+    } else {
+        ("completed", NoticeOutcome::Completed)
+    };
+    let id = ids::node_from_provider_item(&"codex".into(), &subagent.native_item_id);
+    let label = [
+        subagent.title.as_deref().unwrap_or_default(),
+        &subagent.prompt,
+    ]
+    .into_iter()
+    .map(str::trim)
+    .find(|label| !label.is_empty())
+    .unwrap_or(id.as_str());
+    let mut detail = format!("Subagent {status}: {label}");
+    if let Some(result) = subagent
+        .result
+        .as_deref()
+        .map(str::trim)
+        .filter(|result| !result.is_empty())
+    {
+        detail.push_str("\n\nResult:\n");
+        detail.push_str(result);
+    }
+    let notice = WakeNotice::from_reports(&[BackgroundReport {
+        kind: BackgroundKind::Subagent,
+        label: Some(label.to_owned()),
+        outcome,
+        exit_code: None,
+    }]);
+    let mut notice = serde_json::json!(notice);
+    notice["source"]["childThreadId"] = serde_json::json!(ids::subagent_thread(
+        &"codex".into(),
+        &subagent.native_thread_id,
+    ));
+    (notice, detail)
+}
+
 async fn dispatch_wake(
     orchestrator: &Orchestrator,
     thread_id: &ThreadId,
-    notice: &kiln_providers::background::WakeNotice,
+    notice: Value,
     detail: Option<&str>,
+    source: CreationSource,
 ) {
     let message_id = format!("message:provider-continuation:{}", uuid::Uuid::new_v4());
     let command = serde_json::from_value(serde_json::json!({
@@ -1572,7 +1653,7 @@ async fn dispatch_wake(
         "attachments": [],
         "dispatchMode": {"type": "queue_after_active"},
         "createdBy": "agent",
-        "creationSource": "provider",
+        "creationSource": source,
     }));
     let command = match command {
         Ok(command) => command,

@@ -334,7 +334,12 @@ impl ActiveTurn {
             // Codex streams nothing for a file change until it settles, so only the end counts.
             "fileChange" if completed => self.on_file_change_item(id, item, status, out),
             "mcpToolCall" | "dynamicToolCall" => {
-                let published = self.item(id.to_string(), Some(id), status, tool_item_kind(item));
+                let mut published =
+                    self.item(id.to_string(), Some(id), status, tool_item_kind(item));
+                published.title = item["title"]
+                    .as_str()
+                    .filter(|title| !title.is_empty())
+                    .map(str::to_owned);
                 self.publish(published, out);
             }
             "webSearch" => {

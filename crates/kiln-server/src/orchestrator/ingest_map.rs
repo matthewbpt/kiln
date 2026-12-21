@@ -264,6 +264,13 @@ impl EventMapper {
                                 json!(turn_item_from_provider_item(&self.driver, id)),
                             );
                         }
+                        if self.driver.as_str() == "codex"
+                            && let Some((_, child)) = task.task_id.rsplit_once(':')
+                            && self.codex_children.contains_key(child)
+                        {
+                            value["childThreadId"] =
+                                json!(ids::subagent_thread(&self.driver, child));
+                        }
                         serde_json::from_value(value).ok()
                     })
                     .collect();
@@ -399,9 +406,9 @@ impl EventMapper {
                     return vec![];
                 };
                 let mut inputs = match *event {
-                    ProviderEvent::RuntimeRequestUpdated {
+                    kiln_providers::events::CodexChildRequestEvent::Request(
                         mut runtime_request,
-                    } => {
+                    ) => {
                         if runtime_request.status
                             == kiln_providers::events::RuntimeRequestStatus::Cancelled
                         {
@@ -412,11 +419,10 @@ impl EventMapper {
                         runtime_request.provider_turn_id = provider_turn_id;
                         self.request(&runtime_request, now, Some(run_id))
                     }
-                    ProviderEvent::TurnItemUpdated { mut turn_item } => {
+                    kiln_providers::events::CodexChildRequestEvent::Item(mut turn_item) => {
                         turn_item.provider_turn_id = provider_turn_id;
                         self.item(&turn_item, now, Some(run_id))
                     }
-                    _ => return vec![],
                 };
                 for input in &mut inputs {
                     if let ProviderInput::RuntimeRequestOpened { parent_node_id, .. } = input {
@@ -428,6 +434,7 @@ impl EventMapper {
             }
             // The session pump starts the wake's run itself.
             ProviderEvent::WakeRequested { .. }
+            | ProviderEvent::CodexSubagentWake { .. }
             | ProviderEvent::SteerUpdated { .. }
             | ProviderEvent::UsageLimitsUpdated { .. } => vec![],
         }

@@ -548,6 +548,17 @@ async fn assert_codex_child(
         provider["forkedFrom"]["providerThreadId"],
         parent["thread"]["activeProviderThreadId"]
     );
+    let launching_provider = parent["providerThreads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|thread| thread["id"] == provider["forkedFrom"]["providerThreadId"])
+        .unwrap();
+    assert!(provider["providerSessionId"].is_string());
+    assert_eq!(
+        provider["providerSessionId"],
+        launching_provider["providerSessionId"]
+    );
     let roots: Vec<_> = child["nodes"]
         .as_array()
         .unwrap()
@@ -738,6 +749,7 @@ async fn codex_fixtures_project_read_only_children_and_nested_lineage() {
                 .iter()
                 .all(|thread| thread["status"] == "completed")
         );
+        assert_runless_history(&harness);
         harness.stop().await;
     }
 }
@@ -815,11 +827,84 @@ async fn codex_child_and_grandchild_approvals_answer_the_native_request() {
             .unwrap();
         assert_eq!(command["status"], "completed");
         assert!(!types(&writer).contains(&"approval_request"));
+        assert_runless_history(&harness);
         harness.stop().await;
     }
 }
 
 /// Holds the recorded root, child and grandchild turns open just before the approval.
+fn assert_runless_history(harness: &Harness) {
+    use kiln_protocol::orchestration::{EventBody, NodeKind, TurnItemBody};
+    let events: Vec<_> = harness
+        .server
+        .orchestrator()
+        .store()
+        .read_events_after(0, None, None)
+        .unwrap()
+        .into_iter()
+        .filter_map(|logged| logged.into_stored())
+        .map(|stored| stored.event)
+        .collect();
+    for child in events.iter().filter_map(|event| match &event.body {
+        EventBody::ThreadCreated(thread)
+            if kiln_domain::is_provider_native_subagent_thread(thread) =>
+        {
+            Some(thread)
+        }
+        _ => None,
+    }) {
+        let own: Vec<_> = events
+            .iter()
+            .filter(|event| event.thread_id == child.id)
+            .collect();
+        assert!(own.iter().all(|event| event.run_id.is_none()));
+        let roots: Vec<_> = own
+            .iter()
+            .enumerate()
+            .filter_map(|(index, event)| match &event.body {
+                EventBody::NodeUpdated(node) if node.kind == NodeKind::RootTurn => {
+                    Some((index, node.status))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            roots[0].1,
+            kiln_protocol::orchestration::NodeStatus::Running
+        );
+        let first_item = own.iter().position(|event| matches!(&event.body,
+            EventBody::TurnItemUpdated(item) if item.known().is_some_and(|item| !matches!(item.body, TurnItemBody::UserMessage(_)))
+        )).unwrap();
+        assert!(roots[0].0 < first_item);
+        let activity = |value: Value| {
+            let status = value.as_str().unwrap();
+            if matches!(status, "idle" | "pending" | "running" | "waiting") {
+                "active".to_owned()
+            } else {
+                status.to_owned()
+            }
+        };
+        let mut root_activity: Vec<_> = roots
+            .iter()
+            .map(|(_, status)| activity(json!(status)))
+            .collect();
+        root_activity.dedup();
+        let mut row_activity: Vec<_> = events
+            .iter()
+            .filter_map(|event| match &event.body {
+                EventBody::SubagentUpdated(row)
+                    if row.child_thread_id.as_ref() == Some(&child.id) =>
+                {
+                    Some(activity(json!(row.status)))
+                }
+                _ => None,
+            })
+            .collect();
+        row_activity.dedup();
+        assert_eq!(root_activity, row_activity, "{}", child.id);
+    }
+}
+
 fn codex_nested_running() -> Vec<Value> {
     let mut started = 0;
     codex_fixture("subagent_v2_nested_approval")
@@ -915,6 +1000,19 @@ async fn codex_stop_interrupts_each_native_descendant_turn() {
     harness.stop().await;
 }
 
+fn snapshot_codex_home(harness: &Harness) -> tempfile::TempDir {
+    // Capture durable state before graceful shutdown can interrupt the children.
+    let restart_home = tempfile::tempdir().unwrap();
+    rusqlite::Connection::open(harness.home.path().join("state.sqlite"))
+        .unwrap()
+        .execute(
+            "VACUUM INTO ?1",
+            [restart_home.path().join("state.sqlite").to_str().unwrap()],
+        )
+        .unwrap();
+    restart_home
+}
+
 #[tokio::test]
 async fn codex_restart_cancels_runless_turns_at_every_depth() {
     let repo = init_repo();
@@ -927,15 +1025,7 @@ async fn codex_restart_cancels_runless_turns_at_every_depth() {
     let mut rpc = harness.rpc().await;
     let root = launch_codex(&mut rpc, repo.path(), &replay, "full-access").await;
     let (_, child, grandchild) = open_codex_tree(&mut rpc, &root).await;
-    // Capture the durable state as it stands before graceful shutdown can interrupt the children.
-    let restart_home = tempfile::tempdir().unwrap();
-    rusqlite::Connection::open(harness.home.path().join("state.sqlite"))
-        .unwrap()
-        .execute(
-            "VACUUM INTO ?1",
-            [restart_home.path().join("state.sqlite").to_str().unwrap()],
-        )
-        .unwrap();
+    let restart_home = snapshot_codex_home(&harness);
     drop(rpc);
     harness.stop().await;
 
@@ -991,7 +1081,7 @@ async fn codex_child_approval_stays_answerable_after_the_root_completes() {
         frames.truncate(ask + 2);
         let root_end_position = if already_completed { ask } else { ask + 1 };
         frames.insert(root_end_position, root_end);
-        frames.push(json!({"type": "runtime_exit"}));
+        frames.push(json!({"type": "runtime_exit", "status": "success"}));
         let replay = kiln_providers::codex::replay::CodexReplay::parse(
             &codex_frames(&frames),
             repo.path().to_str().unwrap(),
@@ -1004,6 +1094,16 @@ async fn codex_child_approval_stays_answerable_after_the_root_completes() {
             p["runs"][0]["status"] == "completed" && p["runtimeRequests"][0]["status"] == "pending"
         })
         .await;
+        if already_completed {
+            let recovered = start_codex_in(snapshot_codex_home(&harness), &replay.script).await;
+            let mut recovered_rpc = recovered.rpc().await;
+            let after = wait_for(&mut recovered_rpc, &root, |p| {
+                p["runtimeRequests"][0]["status"] == "cancelled"
+            })
+            .await;
+            assert_eq!(after["subagents"][0]["status"], "cancelled");
+            recovered.stop().await;
+        }
         rpc.ok(
             "orchestration.dispatchCommand",
             json!({
@@ -1015,4 +1115,87 @@ async fn codex_child_approval_stays_answerable_after_the_root_completes() {
         replay.script.finished().await.unwrap();
         harness.stop().await;
     }
+}
+
+#[tokio::test]
+async fn codex_sends_a_wake_message_when_a_direct_child_finishes_after_the_root() {
+    let repo = init_repo();
+    let mut frames: Vec<Value> = codex_fixture("subagent_v2")
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    frames.retain(|entry| entry["type"] != "runtime_exit");
+    let root_end = frames
+        .iter()
+        .rposition(|entry| entry["frame"]["method"] == "turn/completed")
+        .unwrap();
+    let root_end = frames.remove(root_end);
+    let child_end = frames
+        .iter()
+        .position(|entry| entry["frame"]["method"] == "turn/completed")
+        .unwrap();
+    let child_id = frames[child_end]["frame"]["params"]["threadId"].clone();
+    frames.insert(child_end, root_end.clone());
+    let spawn = frames
+        .iter()
+        .position(|entry| {
+            entry["frame"]["method"] == "item/started"
+                && entry["frame"]["params"]["item"]["kind"] == "started"
+        })
+        .unwrap();
+    frames.splice(spawn + 1..spawn + 1, [
+        json!({"type": "expect_outbound", "frame": {
+            "id": 7, "method": "thread/read", "params": {"threadId": child_id, "includeTurns": false},
+        }}),
+        json!({"type": "emit_inbound", "frame": {
+            "id": 7, "result": {"thread": {"id": child_id, "model": "gpt-6-luna"}},
+        }}),
+    ]);
+    let details = "Subagent completed: /root/say_hello\n\nResult:\nHello.";
+    let mut wake = frames
+        .iter()
+        .find(|entry| {
+            entry["type"] == "expect_outbound" && entry["frame"]["method"] == "turn/start"
+        })
+        .unwrap()
+        .clone();
+    wake["frame"]["id"] = json!(9);
+    wake["frame"]["params"]["input"][0]["text"] = json!(details);
+    let mut ended = root_end;
+    ended["frame"]["params"]["turn"]["id"] = json!("wake-turn");
+    frames.extend([
+        json!({"type": "expect_outbound", "frame": {
+            "id": 8, "method": "config/read", "params": {"cwd": "<workspace>", "includeLayers": false}
+        }}),
+        json!({"type": "emit_inbound", "frame": {"id": 8, "result": {"config": {}, "origins": {}}}}),
+        wake,
+        json!({"type": "emit_inbound", "frame": {"id": 9, "result": {
+            "turn": {"id": "wake-turn", "status": "inProgress", "items": [], "error": null},
+        }}}),
+        ended,
+    ]);
+    let replay = kiln_providers::codex::replay::CodexReplay::parse(
+        &codex_frames(&frames),
+        repo.path().to_str().unwrap(),
+    )
+    .unwrap();
+    let harness = start_codex(&replay.script).await;
+    let mut rpc = harness.rpc().await;
+    let root = launch_codex(&mut rpc, repo.path(), &replay, "full-access").await;
+    let parent = wait_for(&mut rpc, &root, |p| p["runs"][1]["status"] == "completed").await;
+    replay.script.finished().await.unwrap();
+    let wake = parent["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["text"] == details)
+        .unwrap();
+    assert_eq!(wake["creationSource"], "server");
+    assert_eq!(wake["notification"]["source"]["kind"], "subagent");
+    assert_eq!(
+        wake["notification"]["source"]["childThreadId"],
+        parent["subagents"][0]["childThreadId"]
+    );
+    assert_eq!(wake["notification"]["outcome"], "completed");
+    harness.stop().await;
 }

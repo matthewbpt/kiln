@@ -1433,12 +1433,12 @@ async fn a_background_codex_child_only_wakes_a_successfully_completed_root() {
         (
             "completed",
             "completed",
-            Some("Subagent completed: /root/say_hello\n\nResult:\nHello."),
+            Some(kiln_providers::events::ItemStatus::Completed),
         ),
         (
             "completed",
             "failed",
-            Some("Subagent failed: /root/say_hello\n\nResult:\nHello."),
+            Some(kiln_providers::events::ItemStatus::Failed),
         ),
         ("failed", "completed", None),
     ] {
@@ -1473,7 +1473,7 @@ async fn a_background_codex_child_only_wakes_a_successfully_completed_root() {
         assert!(
             !before
                 .iter()
-                .any(|event| matches!(event, ProviderEvent::WakeRequested { .. }))
+                .any(|event| matches!(event, ProviderEvent::CodexSubagentWake { .. }))
         );
         let after = collect_until(&mut events, |event| {
             matches!(event, ProviderEvent::BackgroundTasksUpdated { tasks } if tasks.is_empty())
@@ -1481,7 +1481,11 @@ async fn a_background_codex_child_only_wakes_a_successfully_completed_root() {
         let details: Vec<_> = after
             .iter()
             .filter_map(|event| match event {
-                ProviderEvent::WakeRequested { detail, .. } => detail.as_deref(),
+                ProviderEvent::CodexSubagentWake { subagent } => {
+                    assert_eq!(subagent.title.as_deref(), Some("/root/say_hello"));
+                    assert_eq!(subagent.result.as_deref(), Some("Hello."));
+                    Some(subagent.status)
+                }
                 _ => None,
             })
             .collect();
@@ -1540,23 +1544,24 @@ async fn a_codex_child_that_starts_after_stop_is_interrupted() {
     })
     .await;
     session.interrupt_turn("root").await.unwrap();
-    collect_turn(&mut events).await;
-    let seen = collect_until(&mut events, |event| {
-        matches!(
-            event, ProviderEvent::CodexSubagentUpdated { subagent }
-            if subagent.turn.as_ref().is_some_and(|turn| turn.status == TurnStatus::Interrupted)
-        )
-    })
-    .await;
-    let Some(ProviderEvent::CodexSubagentUpdated { subagent }) = seen.last() else {
-        panic!("no child")
-    };
-    assert_eq!(
-        subagent.status,
-        kiln_providers::events::ItemStatus::Interrupted
-    );
+    let mut seen = collect_turn(&mut events).await;
     replay.script.finished().await.unwrap();
     session.close().await;
+    while let Some(event) = events.recv().await {
+        seen.push(event);
+    }
+    let reports: Vec<_> = seen
+        .iter()
+        .filter_map(|event| match event {
+            ProviderEvent::CodexSubagentUpdated { subagent } => Some(subagent.as_ref()),
+            _ => None,
+        })
+        .collect();
+    assert!(reports.iter().all(|report| report.turn.is_none()));
+    assert_eq!(
+        reports.last().unwrap().status,
+        kiln_providers::events::ItemStatus::Interrupted
+    );
 }
 
 #[tokio::test]
@@ -1610,5 +1615,123 @@ async fn codex_reads_the_child_model_and_falls_back_to_resume_without_parent_eff
     {
         let _ = collect_turn(&mut events).await;
     }
+    session.close().await;
+}
+
+#[tokio::test]
+async fn stopping_a_later_root_turn_leaves_an_earlier_turns_child_running() {
+    let source = native_fixture("subagent_continue");
+    let child_start = source
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry["frame"]["method"] == "turn/started")
+        .nth(1)
+        .unwrap()
+        .0;
+    let first_root_end = source
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry["frame"]["method"] == "turn/completed")
+        .nth(1)
+        .unwrap()
+        .0;
+    let second_start = source
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry["frame"]["method"] == "turn/started")
+        .nth(2)
+        .unwrap()
+        .0;
+    let second_end = source
+        .iter()
+        .rev()
+        .find(|entry| entry["frame"]["method"] == "turn/completed")
+        .unwrap()
+        .clone();
+    let mut frames = source[..=child_start].to_vec();
+    frames.extend_from_slice(&source[first_root_end..=second_start]);
+    let root = &second_end["frame"]["params"];
+    let child = &source[child_start]["frame"]["params"];
+    frames.extend([
+        json!({"type": "expect_outbound", "frame": {"id": 9, "method": "turn/interrupt",
+            "params": {"threadId": root["threadId"], "turnId": root["turn"]["id"]}}}),
+        json!({"type": "emit_inbound", "frame": {"id": 9, "result": {}}}),
+        second_end,
+        // The child's turn is interrupted only when the session itself closes.
+        json!({"type": "expect_outbound", "frame": {"id": 10, "method": "turn/interrupt",
+            "params": {"threadId": child["threadId"], "turnId": child["turn"]["id"]}}}),
+        json!({"type": "emit_inbound", "frame": {"id": 10, "result": {}}}),
+    ]);
+    let replay = replay_frames(&frames);
+    let (session, mut events) = codex::open(&replay, RuntimeMode::FullAccess).await;
+    session
+        .start_turn(turn("root-1", "message-1", &replay.prompts()[0]))
+        .await
+        .unwrap();
+    let first = collect_turn(&mut events).await;
+    assert!(first.iter().any(
+        |event| matches!(event, ProviderEvent::CodexSubagentUpdated { subagent }
+        if subagent.turn.as_ref().is_some_and(|turn| turn.status == TurnStatus::Running))
+    ));
+    session
+        .start_turn(turn("root-2", "message-2", &replay.prompts()[1]))
+        .await
+        .unwrap();
+    session.interrupt_turn("root-2").await.unwrap();
+    let second = collect_turn(&mut events).await;
+    assert!(
+        !second
+            .iter()
+            .any(|event| matches!(event, ProviderEvent::CodexSubagentUpdated { .. }))
+    );
+    session.close().await;
+    replay.script.finished().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_codex_childs_settings_can_clear_its_effort_and_replace_its_model() {
+    let mut frames = native_fixture("subagent_continue");
+    let spawn = frames
+        .iter()
+        .position(|entry| {
+            entry["frame"]["method"] == "item/completed"
+                && entry["frame"]["params"]["item"]["tool"] == "spawnAgent"
+        })
+        .unwrap();
+    let child = frames[spawn]["frame"]["params"]["item"]["receiverThreadIds"][0].clone();
+    frames.insert(
+        spawn + 1,
+        json!({"type": "emit_inbound", "frame": {
+            "method": "thread/settings/updated", "params": {
+                "threadId": child, "threadSettings": {"model": "updated-child", "effort": null},
+            }
+        }}),
+    );
+    let replay = replay_frames(&frames);
+    let (session, mut events) = codex::open(&replay, RuntimeMode::FullAccess).await;
+    session
+        .start_turn(turn("root-1", "message-1", &replay.prompts()[0]))
+        .await
+        .unwrap();
+    let first = collect_turn(&mut events).await;
+    let reports: Vec<_> = first
+        .iter()
+        .filter_map(|event| match event {
+            ProviderEvent::CodexSubagentUpdated { subagent } => Some(subagent.as_ref()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reports[0].effort.as_deref(), Some("medium"));
+    assert_eq!(
+        reports.last().unwrap().model.as_deref(),
+        Some("updated-child")
+    );
+    assert!(reports.last().unwrap().effort.is_none());
+    session
+        .start_turn(turn("root-2", "message-2", &replay.prompts()[1]))
+        .await
+        .unwrap();
+    collect_turn(&mut events).await;
+    replay.script.finished().await.unwrap();
     session.close().await;
 }

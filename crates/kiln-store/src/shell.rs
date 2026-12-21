@@ -59,7 +59,9 @@ pub(crate) fn derive(conn: &Connection, thread: AppThread) -> Result<ThreadShell
     let active = runs.iter().rev().find(|r| is_active(r.status));
 
     let status: ShellThreadStatus = match latest {
-        None if kiln_domain::is_provider_native_subagent_thread(&thread) => {
+        None if kiln_domain::is_provider_native_subagent_thread(&thread)
+            && thread.active_provider_thread_id.is_some() =>
+        {
             kiln_domain::runless_shell_status(decode_all(payloads(
                 conn,
                 "SELECT payload_json FROM projection_nodes WHERE thread_id = ?1 AND kind = 'root_turn' ORDER BY rowid",

@@ -476,6 +476,12 @@ fn updated(
             }),
         );
     }
+    if native.is_none() {
+        parent_ctx.emit(
+            meta.clone(),
+            EventBody::SubagentUpdated(Box::new(row.clone())),
+        );
+    }
     events.extend(parent_ctx.take_events());
     let parent_projection = parent_ctx.projection;
 
@@ -490,8 +496,21 @@ fn updated(
             native,
             &child_root,
             &row,
-            parent_provider_thread_id.clone(),
-            provider_turn_id.clone(),
+            parent_provider_thread_id.as_ref().map(|id| {
+                let session = parent
+                    .provider_threads
+                    .iter()
+                    .find(|thread| &thread.id == id)
+                    .and_then(|thread| thread.provider_session_id.clone());
+                provider_thread::Launch {
+                    forked_from: kiln_protocol::orchestration::ProviderThreadForkedFrom {
+                        provider_thread_id: id.clone(),
+                        provider_turn_id: provider_turn_id.clone(),
+                        checkpoint_id: None,
+                    },
+                    session_id: session,
+                }
+            }),
         );
     } else if lifecycle_changed {
         child_ctx.emit(
@@ -550,10 +569,12 @@ fn updated(
             EventBody::ProviderThreadUpdated(Box::new(provider)),
         );
     }
-    parent_ctx.emit(
-        meta.clone(),
-        EventBody::SubagentUpdated(Box::new(row.clone())),
-    );
+    if native.is_some() {
+        parent_ctx.emit(
+            meta.clone(),
+            EventBody::SubagentUpdated(Box::new(row.clone())),
+        );
+    }
     let ordinal = existing_item.map_or_else(
         || {
             run.map_or_else(

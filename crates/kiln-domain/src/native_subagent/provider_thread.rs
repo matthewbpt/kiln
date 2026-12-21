@@ -1,6 +1,6 @@
 //! A Codex child's provider conversation and runless roots.
 
-use kiln_protocol::ids::{self, NodeId, ProviderTurnId};
+use kiln_protocol::ids::{self, NodeId};
 use kiln_protocol::orchestration::{
     EventBody, ExecutionNode, ItemStatus, NodeKind, ProviderThread, ProviderThreadForkedFrom,
     ProviderThreadStatus, ProviderTurnStatus, Subagent,
@@ -10,13 +10,17 @@ use super::{NativeSubagentThread, native_ref};
 use crate::ctx::{Ctx, Meta};
 use crate::delegation::{is_terminal, node_status};
 
+pub(super) struct Launch {
+    pub forked_from: ProviderThreadForkedFrom,
+    pub session_id: Option<ids::ProviderSessionId>,
+}
+
 pub(super) fn project(
     ctx: &mut Ctx,
     native: &NativeSubagentThread,
     first_root: &NodeId,
     row: &Subagent,
-    parent_thread: Option<ids::ProviderThreadId>,
-    parent_turn: Option<ProviderTurnId>,
+    launch: Option<Launch>,
 ) {
     let now = ctx.now;
     let driver = &ctx.caps.driver;
@@ -82,7 +86,7 @@ pub(super) fn project(
         id: provider_id.clone(),
         driver: driver.clone(),
         provider_instance_id: thread.provider_instance_id.clone(),
-        provider_session_id: None,
+        provider_session_id: launch.as_ref().and_then(|launch| launch.session_id.clone()),
         app_thread_id: Some(thread.id.clone()),
         owner_node_id: None,
         native_thread_ref: Some(native_ref(ctx.caps, native.id.as_str())),
@@ -91,11 +95,7 @@ pub(super) fn project(
         first_run_ordinal: None,
         last_run_ordinal: None,
         handoff_ids: vec![],
-        forked_from: parent_thread.map(|provider_thread_id| ProviderThreadForkedFrom {
-            provider_thread_id,
-            provider_turn_id: parent_turn,
-            checkpoint_id: None,
-        }),
+        forked_from: launch.map(|launch| launch.forked_from),
         pending_background_tasks: None,
         context_usage: None,
         native_metadata: None,

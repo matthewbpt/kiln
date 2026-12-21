@@ -178,7 +178,9 @@ pub fn thread_shell(projection: &ThreadProjection) -> ThreadShell {
         blocked_on_thread_wait: Some(false),
         status: latest_run.map_or_else(
             || {
-                if crate::is_provider_native_subagent_thread(thread) {
+                if crate::is_provider_native_subagent_thread(thread)
+                    && thread.active_provider_thread_id.is_some()
+                {
                     runless_shell_status(projection.nodes.iter().cloned())
                 } else {
                     ShellThreadStatus::Idle

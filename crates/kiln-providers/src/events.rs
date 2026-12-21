@@ -79,6 +79,9 @@ pub enum ProviderEvent {
         task_id: String,
         turn_item: TurnItem,
     },
+    /// A direct child finished after its root turn. The server derives the wake text and ids.
+    #[serde(rename = "codex_subagent.wake")]
+    CodexSubagentWake { subagent: Box<CodexSubagent> },
     /// A Codex child has its own provider thread and runless provider turns.
     #[serde(rename = "codex_subagent.updated")]
     CodexSubagentUpdated { subagent: Box<CodexSubagent> },
@@ -92,8 +95,15 @@ pub enum ProviderEvent {
     CodexSubagentRequest {
         parent_item_id: String,
         provider_turn_id: String,
-        event: Box<ProviderEvent>,
+        event: Box<CodexChildRequestEvent>,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum CodexChildRequestEvent {
+    Request(RuntimeRequest),
+    Item(TurnItem),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
