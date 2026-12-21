@@ -355,6 +355,7 @@ pub fn approval_opened(
     }))
     .unwrap();
     ProviderInput::RuntimeRequestOpened {
+        parent_node_id: None,
         run_id: run,
         request,
         body: serde_json::from_value(json!({

@@ -25,7 +25,6 @@ Status: `todo` / `wip`. When a ticket is merged to main, move its row to [`DONE.
 | QTE2 | kiln-app, kiln-server | Cite selected assistant output with an optional comment and a link back to its source. Builds on QTE1. Spec: [`QTE2`](specs/QTE2-assistant-citations.md) | todo |
 | QTE3 | kiln-app | Add a file or folder from the Files tree to the current composer. Spec: [`QTE3`](specs/QTE3-file-tree-mentions.md) | todo |
 | QTE4 | kiln-app, kiln-server | Add a diff line range and review comment to the current composer. Builds on QTE1. Spec: [`QTE4`](specs/QTE4-diff-review-context.md) | todo |
-| SUB3 | kiln-providers, kiln-domain, kiln-server | Codex's own subagents (`spawnAgent` / `subAgentActivity`) as read-only child threads with their own provider thread and turns, as SUB1 did for Claude: rows, cards, child approvals on the parent, wakes, interrupting descendants, continued agents. Replays T3's six recorded Codex subagent fixtures. Spec: [`SUB3`](specs/SUB3-codex-native-subagent-threads.md) | todo |
 | SUB4 | kiln-providers, kiln-domain, kiln-server | Antigravity's own subagents (`invoke_subagent`, `start_subagent`, `swarm add`) as read-only child threads, filled from agy's local session files; adds the generic ACP flavour hook for subagents. Needs a real agy recording first. Spec: [`SUB4`](specs/SUB4-antigravity-native-subagent-threads.md) | todo |
 
 ## Backlog

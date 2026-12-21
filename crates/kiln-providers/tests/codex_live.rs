@@ -8,14 +8,12 @@ use std::time::Duration;
 use kiln_providers::codex::CodexDriver;
 use kiln_providers::events::{ProviderEvent, TurnItemKind, TurnStatus};
 use kiln_providers::models::ModelSelection;
-use kiln_providers::provider::{InstanceConfig, NativeThread, ProviderDriver, RuntimeMode};
+use kiln_providers::provider::{
+    EventStream, InstanceConfig, NativeThread, ProviderDriver, ProviderSession, RuntimeMode,
+};
 use support::{collect_turn, describe_all, policy, session_input, turn};
 
-#[tokio::test]
-#[ignore = "spawns the real codex CLI and makes a model call"]
-async fn live_codex_completes_a_trivial_turn() {
-    let cwd = std::env::temp_dir().join(format!("kiln-codex-live-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&cwd).unwrap();
+async fn open_live(cwd: &std::path::Path) -> (Box<dyn ProviderSession>, EventStream) {
     let instance = CodexDriver
         .create(InstanceConfig {
             instance_id: "codex-live".into(),
@@ -24,7 +22,7 @@ async fn live_codex_completes_a_trivial_turn() {
         .await
         .unwrap();
 
-    let models = instance.list_models(cwd.clone()).await.unwrap();
+    let models = instance.list_models(cwd.to_path_buf()).await.unwrap();
     println!(
         "models: {:?}",
         models.iter().map(|m| &m.slug).collect::<Vec<_>>()
@@ -39,10 +37,17 @@ async fn live_codex_completes_a_trivial_turn() {
         NativeThread::start_new(),
         policy(RuntimeMode::ApprovalRequired),
     );
-    input.cwd = cwd.clone();
+    input.cwd = cwd.to_path_buf();
     input.model_selection = ModelSelection::new(model.slug.clone());
     input.append_system_prompt = None;
-    let (session, mut events) = instance.adapter().open_session(input).await.unwrap();
+    instance.adapter().open_session(input).await.unwrap()
+}
+
+#[tokio::test]
+#[ignore = "spawns the real codex CLI and makes a model call"]
+async fn live_codex_completes_a_trivial_turn() {
+    let cwd = tempfile::tempdir().unwrap();
+    let (session, mut events) = open_live(cwd.path()).await;
     println!("native thread: {}", session.native_thread_id());
     session
         .start_turn(turn("live-1", "msg-1", "Reply with exactly: kiln live ok"))
@@ -74,5 +79,40 @@ async fn live_codex_completes_a_trivial_turn() {
         .collect();
     assert!(reply.contains("kiln live ok"), "reply: {reply}");
     session.close().await;
-    let _ = std::fs::remove_dir_all(&cwd);
+}
+
+#[tokio::test]
+#[ignore = "spawns real Codex agents and makes model calls"]
+async fn live_codex_reports_a_native_child_and_its_result() {
+    let cwd = tempfile::tempdir().unwrap();
+    let (session, mut events) = open_live(cwd.path()).await;
+    session.start_turn(turn(
+        "live-subagent", "msg-1",
+        r#"Use Codex's native spawn_agent tool to spawn exactly one child. Ask it to reply with exactly "kiln native child ok". Wait for it and echo its reply."#,
+    )).await.unwrap();
+    let seen = tokio::time::timeout(
+        Duration::from_secs(180),
+        support::collect_until(&mut events, |event| {
+            matches!(
+                event, ProviderEvent::CodexSubagentUpdated { subagent }
+                if subagent.turn.as_ref().is_some_and(|turn| turn.status == TurnStatus::Completed)
+            )
+        }),
+    )
+    .await
+    .expect("child finished in time");
+    let Some(ProviderEvent::CodexSubagentUpdated { subagent }) = seen.last() else {
+        panic!("no native child completed");
+    };
+    assert_eq!(subagent.result.as_deref(), Some("kiln native child ok"));
+    assert_ne!(subagent.native_thread_id, session.native_thread_id());
+    if !seen
+        .iter()
+        .any(|event| matches!(event, ProviderEvent::TurnTerminal(_)))
+    {
+        tokio::time::timeout(Duration::from_secs(180), collect_turn(&mut events))
+            .await
+            .expect("parent finished in time");
+    }
+    session.close().await;
 }

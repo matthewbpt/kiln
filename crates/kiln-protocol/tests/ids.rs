@@ -175,3 +175,11 @@ fn run_signal_turn_item_nests_the_run_id() {
         "turn-item:run:run%3Athread%3A7f5228cc-4e29-4983-b4e6-fb4d7b5e85dd%3Aordinal%3A1:signal:interrupt-request"
     );
 }
+
+#[test]
+fn codex_subagent_thread_uses_the_child_native_thread_id() {
+    assert_eq!(
+        ids::subagent_thread(&"codex".into(), "01a0d5ff-5f36-77f1-afa9-cc3dd93018dc",).as_str(),
+        "thread:subagent:c7e538cd63191064",
+    );
+}

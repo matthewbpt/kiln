@@ -679,6 +679,30 @@ and cancel reply with the action alone. When Codex reports `serverRequest/resolv
 adapter releases the pending request without replying again. Turn settlement cancels any
 remaining approval.
 
+### 3.4 Codex native subagents (SUB3)
+
+Completed v1 `spawnAgent` calls register each receiver thread. In v2,
+`subAgentActivity` with `kind: "started"` registers the child on either item snapshot.
+The app-server router claims a child's thread for its parent's session as soon as it
+sees the spawn event. It replays buffered notifications after the spawn and routes
+later requests to the same session. Each child has its own Codex turn state and uses
+the ordinary item mapping for commands, file changes, reasoning, messages and tools.
+The first v1 prompt comes from the spawn call. Native user-message echoes appear in
+the child from its second turn onward.
+
+The parent's card follows the child's commands or tools and final answer, with result
+and status updates from Codex's collaboration tools. Model selection comes from the
+spawn or a bounded `thread/read` lookup with a `thread/resume` fallback. Codex settings
+updates and reroutes can replace it. The child does not inherit the parent's reasoning
+effort in the projection.
+
+The session tracks active descendants as background work and interrupts their native
+turns on stop, including turns that start after the stop. A completed or failed direct
+child can wake its idle parent with its result as a new message. A later turn on an
+existing child moves the card to the current parent run and clears its previous result.
+Requests from descendants are shown under their top-level ancestor on the root
+thread, and answers use the original Codex JSON-RPC request id.
+
 ---
 
 ## 4. Antigravity driver (ACP)

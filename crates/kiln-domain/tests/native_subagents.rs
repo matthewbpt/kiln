@@ -19,7 +19,8 @@ const TASK: &str = "a35c9b7d354c20172";
 
 fn report(status: ItemStatus) -> SubagentReport {
     SubagentReport {
-        run_id: run_id(1),
+        run_id: Some(run_id(1)),
+        native_thread: None,
         provider_turn_id: Some("provider-turn:1".into()),
         task_id: TASK.into(),
         owner_task_id: None,

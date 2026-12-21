@@ -217,7 +217,7 @@ The sidebar bot badge reads `runningSubagentCount` from the listed thread's shel
 ![A Subagents tree with a nested child](img/subagents-tree.png)
 
 **Claude's own subagents (SUB1).** Kiln makes T3's provider-native child threads for Claude's
-`Agent` tool (not workflows, not Codex/ACP). The Claude adapter (`kiln-providers`
+`Agent` tool. The Claude adapter (`kiln-providers`
 `claude/subagents.rs`) routes every frame with a `parent_tool_use_id` to its subagent and keeps it
 out of the parent turn (frames arriving before their `task_started` are held, 64 owners × 256
 frames); it emits `subagent.updated` (`NativeSubagent`: task id, owner task, title, prompt, model,
@@ -289,6 +289,21 @@ The `delegatedUnderParent` rule (a remote child is hidden only when the delegati
 environment is enabled in this client and the parent is not archived) holds by construction: this
 client has no per-environment disable switch, so every registered environment counts as enabled, and
 `AppState::is_listed` already requires the parent thread to be known in that environment.
+
+**Codex's own subagents (SUB3).** A Codex child has its own provider thread and a
+provider turn for each native turn, with `runAttemptId: null` and a runless
+`root_turn` node. Its provider thread becomes the child's `activeProviderThreadId`
+and records the launching provider thread and turn in `forkedFrom`. The parent's
+card belongs to the spawning turn and references the child's provider thread.
+Nested cards live on the thread that launched them. Their `runId` is null, and
+`lineage.rootThreadId` still names the top-level thread. The shell can derive the
+child's activity from its runless roots. A restart cancels open child turns and
+clears the orphaned background roster.
+
+Children reuse the read-only transcript and subagent bar from SUB1. Approvals and
+questions are projected on the root thread under the top-level subagent node, with
+the root run and provider turn. The reply returns through the child turn in the
+shared Codex session.
 
 ### 1.5 Run (one user turn) and RunAttempt
 
