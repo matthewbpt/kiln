@@ -20,7 +20,7 @@
 //! `--send TEXT` sends TEXT from the composer (repeat it for several messages; with `--demo`).
 //! `--compose TEXT` types TEXT in the composer (`@ma` and `/` open the suggestion popup); `--queue`
 //! shows the thread working with two messages queued behind it.
-//! `--diff` / `--files` / `--tasks` open the right panel on Changes / Files / Tasks;
+//! `--diff` / `--files` / `--tasks` open the right panel on Changes / Files / Subagents;
 //! `--open-task ID` clicks a task of the selected thread (a detail pane, or a read through a link).
 //! `--open-link HREF` clicks a transcript link (`crates/x.rs:42`); `--expand-tools` opens the
 //! folded turns, tool groups and tool calls' output.

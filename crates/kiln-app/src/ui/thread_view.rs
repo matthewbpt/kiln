@@ -28,7 +28,12 @@ use crate::theme::{ActiveTokens as _, Tokens};
 pub(crate) const CONTENT_MAX_WIDTH: f32 = 736.;
 
 impl Workspace {
-    pub(super) fn render_main(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_main(
+        &mut self,
+        task_counts: crate::model::TaskCounts,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let tokens = *cx.tokens();
         let main = div()
             .flex()
@@ -167,7 +172,7 @@ impl Workspace {
                 claim_press(div().flex().flex_none().items_center().gap_3())
                     .children(self.editor_control(&thread.id, cx))
                     .children(self.git_actions_control(&thread.id, &tokens, cx))
-                    .children(self.tasks_button(&thread.id, &tokens, cx))
+                    .children(self.tasks_button(task_counts, &tokens, cx))
                     .child(
                         div()
                             .id("toggle-right-panel")

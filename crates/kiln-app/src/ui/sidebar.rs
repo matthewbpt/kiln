@@ -908,6 +908,40 @@ impl Workspace {
             .gap_2()
             .min_w_0()
             .child(title)
+            .when_some(
+                thread
+                    .activity
+                    .running_subagent_count
+                    .filter(|&count| count > 0),
+                |line, count| {
+                    let label = format!(
+                        "{count} subagent{} running",
+                        if count == 1 { "" } else { "s" },
+                    );
+                    line.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "running-subagents-{}",
+                                thread.id.as_str()
+                            )))
+                            .test_support()
+                            .role(gpui::Role::Label)
+                            .aria_label(label.clone())
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_xs()
+                            .text_color(tokens.info)
+                            .tooltip(move |window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new(label.clone())
+                                    .build(window, cx)
+                            })
+                            .child(Icon::new(IconName::Bot).xsmall())
+                            .child(count.to_string()),
+                    )
+                },
+            )
             .when(row.done, |d| {
                 d.child(
                     div()
