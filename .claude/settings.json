@@ -5,8 +5,8 @@
       "Bash(killall:*)",
       "Edit(~/.t3/userdata/**)",
       "Write(~/.t3/userdata/**)",
-      "Edit(~/Projects/reference/**)",
-      "Write(~/Projects/reference/**)"
+      "Edit(~/projects/reference/**)",
+      "Write(~/projects/reference/**)"
     ]
   }
 }

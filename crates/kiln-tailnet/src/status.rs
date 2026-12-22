@@ -125,12 +125,12 @@ mod tests {
     fn a_running_node_gives_its_magicdns_name_and_addresses() {
         let json = r#"{"BackendState":"Running","AuthURL":"",
             "TailscaleIPs":["100.101.102.103","fd7a:115c:a1e0::1"],
-            "Self":{"HostName":"kiln","DNSName":"kiln.tail89b665.ts.net.",
+            "Self":{"HostName":"kiln","DNSName":"kiln.tail1234.ts.net.",
                     "TailscaleIPs":["100.101.102.103","fd7a:115c:a1e0::1"]}}"#;
         assert_eq!(
             Status::from_ipn_json(json),
             Some(Status::Running {
-                dns_name: "kiln.tail89b665.ts.net".into(),
+                dns_name: "kiln.tail1234.ts.net".into(),
                 ips: vec![
                     "100.101.102.103".parse().unwrap(),
                     "fd7a:115c:a1e0::1".parse().unwrap()

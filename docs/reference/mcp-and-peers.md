@@ -5,7 +5,7 @@ its MCP endpoint, which tools it advertises, how delegation wakes a parent threa
 environments link to each other. The goal is wire compatibility with T3 environments and the T3
 apps.
 
-- Source: read-only clone at `/Users/matthew/Projects/reference/t3code`. Every `path:line` below
+- Source: read-only clone at `~/projects/reference/t3code`. Every `path:line` below
   is relative to that clone's root.
 - Effect's own MCP server is vendored at `.repos/effect/packages/effect/src/ai/`. T3 uses it
   unmodified, so its behaviour is part of the wire contract.
@@ -1499,7 +1499,7 @@ id, retries once on `404`, and parses JSON or SSE `data:` lines.
   inheritance, output schemas); `peers.rs` (history route, pairing); `oracle_peers.rs` (ignored):
   our agent delegates to a real `t3 serve` (`T3_ORACLE_RUN_AGENT=1` also runs a real one-word task
   on `claude-haiku-5-5` and checks our task completes with its reply).
-- **Cross-machine smoke** (macOS ↔ `matthew-yoga`, tailnet): `kiln-server` built on Linux from the
+- **Cross-machine smoke** (macOS ↔ `office-yoga`, tailnet): `kiln-server` built on Linux from the
   branch; `kiln-server --home H serve --host <tailnet-ip> --port 3795` there, `environment link-code
   --access auto --base-url http://<tailnet-ip>:3795` printed a code, `kiln-server environment link
   http://<tailnet-ip>:3795 --pairing-code <code> --access auto` on the Mac linked, `environment list`

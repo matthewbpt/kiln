@@ -15,7 +15,7 @@
    "runtimeMode": "full-access",
    "interactionMode": "default",
    "branch": "t3/1ed7528b",
-   "worktreePath": "/var/folders/h2/q1dpy9c12clbxwlqw562j7b80000gn/T/.tmpJ9y6hV/worktrees/.tmpWEkZYq/t3-1ed7528b-c713e0f547a7e01b",
+   "worktreePath": "/var/folders/xx/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx/T/.tmpJ9y6hV/worktrees/.tmpWEkZYq/t3-1ed7528b-c713e0f547a7e01b",
    "pullRequests": [],
    "activeProviderThreadId": "provider-thread:provider:claudeAgent:native-thread:pending%3Arun%3Athread%3Athread%253Aproject%253Aproject-1%253Aeff92495-fb2b-4a16-93d5-5ee354a7dfe2%3Aordinal%3A1",
    "lineage": {
@@ -248,7 +248,7 @@
     "driver": "claudeAgent",
     "providerInstanceId": "claudeAgent",
     "status": "ready",
-    "cwd": "/var/folders/h2/q1dpy9c12clbxwlqw562j7b80000gn/T/.tmpJ9y6hV/worktrees/.tmpWEkZYq/t3-1ed7528b-c713e0f547a7e01b",
+    "cwd": "/var/folders/xx/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx/T/.tmpJ9y6hV/worktrees/.tmpWEkZYq/t3-1ed7528b-c713e0f547a7e01b",
     "model": "haiku",
     "capabilities": {
      "sessions": {
@@ -784,7 +784,7 @@
     "kind": "root_run",
     "ordinalWithinParent": 0,
     "advancesAppRunCount": true,
-    "cwd": "/var/folders/h2/q1dpy9c12clbxwlqw562j7b80000gn/T/.tmpJ9y6hV/worktrees/.tmpWEkZYq/t3-1ed7528b-c713e0f547a7e01b",
+    "cwd": "/var/folders/xx/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx/T/.tmpJ9y6hV/worktrees/.tmpWEkZYq/t3-1ed7528b-c713e0f547a7e01b",
     "createdAt": "2026-12-01T12:23:49.414Z"
    }
   ],
@@ -1159,7 +1159,7 @@
    "runtimeMode": "full-access",
    "interactionMode": "default",
    "branch": "t3/1ed7528b",
-   "worktreePath": "/var/folders/h2/q1dpy9c12clbxwlqw562j7b80000gn/T/.tmpJ9y6hV/worktrees/.tmpWEkZYq/t3-1ed7528b-c713e0f547a7e01b",
+   "worktreePath": "/var/folders/xx/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx/T/.tmpJ9y6hV/worktrees/.tmpWEkZYq/t3-1ed7528b-c713e0f547a7e01b",
    "pullRequests": [],
    "activeProviderThreadId": "provider-thread:provider:claudeAgent:native-thread:pending%3Arun%3Athread%3Athread%253Aproject%253Aproject-1%253Aeff92495-fb2b-4a16-93d5-5ee354a7dfe2%3Aordinal%3A1",
    "lineage": {
@@ -1353,7 +1353,7 @@
     "driver": "claudeAgent",
     "providerInstanceId": "claudeAgent",
     "status": "ready",
-    "cwd": "/var/folders/h2/q1dpy9c12clbxwlqw562j7b80000gn/T/.tmpJ9y6hV/worktrees/.tmpWEkZYq/t3-1ed7528b-c713e0f547a7e01b",
+    "cwd": "/var/folders/xx/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx/T/.tmpJ9y6hV/worktrees/.tmpWEkZYq/t3-1ed7528b-c713e0f547a7e01b",
     "model": "haiku",
     "capabilities": {
      "sessions": {
@@ -1768,7 +1768,7 @@
     "kind": "root_run",
     "ordinalWithinParent": 0,
     "advancesAppRunCount": true,
-    "cwd": "/var/folders/h2/q1dpy9c12clbxwlqw562j7b80000gn/T/.tmpJ9y6hV/worktrees/.tmpWEkZYq/t3-1ed7528b-c713e0f547a7e01b",
+    "cwd": "/var/folders/xx/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx/T/.tmpJ9y6hV/worktrees/.tmpWEkZYq/t3-1ed7528b-c713e0f547a7e01b",
     "createdAt": "2026-12-01T12:23:49.414Z"
    }
   ],
@@ -2022,7 +2022,7 @@
    "runtimeMode": "full-access",
    "interactionMode": "default",
    "branch": "t3/1ed7528b",
-   "worktreePath": "/var/folders/h2/q1dpy9c12clbxwlqw562j7b80000gn/T/.tmpJ9y6hV/worktrees/.tmpWEkZYq/t3-1ed7528b-c713e0f547a7e01b",
+   "worktreePath": "/var/folders/xx/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx/T/.tmpJ9y6hV/worktrees/.tmpWEkZYq/t3-1ed7528b-c713e0f547a7e01b",
    "pullRequests": [],
    "activeProviderThreadId": "provider-thread:provider:claudeAgent:native-thread:pending%3Arun%3Athread%3Athread%253Aproject%253Aproject-1%253Aeff92495-fb2b-4a16-93d5-5ee354a7dfe2%3Aordinal%3A1",
    "lineage": {
@@ -2258,7 +2258,7 @@
     "driver": "claudeAgent",
     "providerInstanceId": "claudeAgent",
     "status": "ready",
-    "cwd": "/var/folders/h2/q1dpy9c12clbxwlqw562j7b80000gn/T/.tmpJ9y6hV/worktrees/.tmpWEkZYq/t3-1ed7528b-c713e0f547a7e01b",
+    "cwd": "/var/folders/xx/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx/T/.tmpJ9y6hV/worktrees/.tmpWEkZYq/t3-1ed7528b-c713e0f547a7e01b",
     "model": "haiku",
     "capabilities": {
      "sessions": {
@@ -2794,7 +2794,7 @@
     "kind": "root_run",
     "ordinalWithinParent": 0,
     "advancesAppRunCount": true,
-    "cwd": "/var/folders/h2/q1dpy9c12clbxwlqw562j7b80000gn/T/.tmpJ9y6hV/worktrees/.tmpWEkZYq/t3-1ed7528b-c713e0f547a7e01b",
+    "cwd": "/var/folders/xx/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx/T/.tmpJ9y6hV/worktrees/.tmpWEkZYq/t3-1ed7528b-c713e0f547a7e01b",
     "createdAt": "2026-12-01T12:23:53.911Z"
    }
   ],

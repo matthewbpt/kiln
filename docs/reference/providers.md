@@ -3,7 +3,7 @@
 Research notes for Kiln: how T3 Code drives its agent providers, and how a Rust
 server should do the same while staying wire-compatible with the T3 mobile app.
 
-- Reference checkout: `/Users/matthew/Projects/reference/t3code` at `1068d8a6`. Every path below
+- Reference checkout: `~/projects/reference/t3code` at `1068d8a6`. Every path below
   is relative to that checkout unless it starts with `~` or `/`.
 - Installed CLIs checked on 2026-11-28: `claude` 2.1.332, `agy` 1.4.0. `codex` 0.172.0 was
   verified on 2026-11-29 (Linux): the §3 handshake, `model/list`, `thread/start` and a turn work as

@@ -2271,7 +2271,7 @@ fn new_thread_opens_the_project_chooser_and_a_number_key_starts_a_draft_in_that_
     );
     assert!(matches!(
         commands.borrow().last(),
-        Some(Command::LoadRefs { cwd, .. }) if cwd == "~/Projects/reference/t3code"
+        Some(Command::LoadRefs { cwd, .. }) if cwd == "~/projects/reference/t3code"
     ));
 }
 
@@ -2332,7 +2332,7 @@ fn the_first_send_from_a_draft_launches_the_thread_and_the_server_report_opens_i
     // The project's machine answers with its refs.
     tx.try_send(Update::RefsLoaded {
         environment_id: EnvironmentId::new("env-local"),
-        cwd: "~/Projects/kiln".into(),
+        cwd: "~/projects/kiln".into(),
         query: String::new(),
         cursor: 0,
         result: Ok(RefList {
@@ -2432,7 +2432,7 @@ fn the_draft_names_a_new_worktree_from_the_picker_row(cx: &mut TestAppContext) {
         .unwrap()
         .try_send(Update::RefsLoaded {
             environment_id: EnvironmentId::new("env-local"),
-            cwd: "~/Projects/kiln".into(),
+            cwd: "~/projects/kiln".into(),
             query: String::new(),
             cursor: 0,
             result: Ok(refs_page(0, 1, None, 1)),
@@ -2820,7 +2820,7 @@ fn a_repository_on_two_machines_is_one_chooser_row_and_the_machine_picker_lists_
         assert_eq!(
             rows,
             [
-                ("This Mac", "~/Projects/kiln"),
+                ("This Mac", "~/projects/kiln"),
                 ("devbox", "/srv/api-server")
             ]
         );
@@ -2873,7 +2873,7 @@ fn the_base_branch_picker_searches_and_pages_through_a_large_repository(cx: &mut
     });
     let refs_for = |query: &str, cursor: u64, list: kiln_app::model::RefList| Update::RefsLoaded {
         environment_id: EnvironmentId::new("env-local"),
-        cwd: "~/Projects/kiln".into(),
+        cwd: "~/projects/kiln".into(),
         query: query.to_owned(),
         cursor,
         result: Ok(list),
@@ -7543,7 +7543,7 @@ fn the_existing_worktree_picker_names_controls_and_launches_the_keyboard_pick(
     use kiln_app::model::{EnvironmentId, WorkspacePlan};
     let (window, workspace, commands, _, pushed) = open_with_hooks(cx);
     let tx = pushed.borrow().clone().unwrap();
-    let root = "~/Projects/kiln";
+    let root = "~/projects/kiln";
     let folder = "someone-727679a9-with-a-deliberately-long-checkout-folder-name";
     let path = format!("/work/manual/{folder}");
     step_in(cx, window, &|window, cx| {

@@ -37,7 +37,7 @@ pub fn device_name(text: &str) -> Option<String> {
     (!name.is_empty()).then(|| name.to_owned())
 }
 
-/// The device name when none is chosen: `kiln-<machine>` (`kiln-matthew-macbook`), so the
+/// The device name when none is chosen: `kiln-<machine>` (`kiln-office-macbook`), so the
 /// machines of one tailnet do not all ask for `kiln`.
 pub fn default_device_name(machine: &str) -> String {
     device_name(&format!("kiln-{machine}")).unwrap_or_else(|| "kiln".to_owned())
@@ -218,13 +218,10 @@ mod tests {
 
     #[test]
     fn the_default_device_name_carries_the_machine_name() {
+        assert_eq!(default_device_name("office-macbook"), "kiln-office-macbook");
         assert_eq!(
-            default_device_name("matthew-macbook"),
-            "kiln-matthew-macbook"
-        );
-        assert_eq!(
-            default_device_name("Matt's MacBook Pro"),
-            "kiln-matt-s-macbook-pro"
+            default_device_name("Ada's MacBook Pro"),
+            "kiln-ada-s-macbook-pro"
         );
         assert_eq!(default_device_name(""), "kiln");
         assert!(default_device_name(&"m".repeat(80)).len() <= 63);

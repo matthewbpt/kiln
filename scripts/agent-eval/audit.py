@@ -52,7 +52,7 @@ for run in sorted((root / "runs").iterdir()):
                 if name in ("Read", "Grep", "Glob", "Bash"):
                     opened.add(match)
             for path in OUTSIDE.findall(text):
-                if not path.startswith(work) and "Projects/reference/t3code" not in path:
+                if not path.startswith(work) and "projects/reference/t3code" not in path:
                     outside.add(path[:120])
     report[run.name] = {
         "init_skills": init.get("skills"),

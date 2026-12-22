@@ -1,7 +1,7 @@
 # Full-text thread search (F9)
 
 How T3 Code searches thread messages, what we copied, and where we differ. Sources (read-only clone at
-`~/Projects/reference/t3code`): `packages/contracts/src/threadSearch.ts`, `OrchestrationV2SearchThreads*` in
+`~/projects/reference/t3code`): `packages/contracts/src/threadSearch.ts`, `OrchestrationV2SearchThreads*` in
 `orchestrationV2.ts`, `packages/shared/src/paletteSearch.ts`, `apps/server/src/orchestration-v2/ThreadSearch.ts`,
 `messageSearchIndex.ts`, `apps/web/src/components/CommandPaletteThreadItems.tsx`, `chat/threadFindStore.ts`,
 `packages/client-runtime/src/state/threadSearch.ts`.
