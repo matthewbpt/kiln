@@ -31,6 +31,7 @@ use crate::theme::{ActiveTokens as _, Tokens};
 
 /// What the ids of quote chips in the composer start with.
 const CHIP: &str = "t3-citation-chip:";
+const COMMENT_TOO_LONG: &str = "Keep the comment under 8,000 characters.";
 /// How long the quoted words stay lit in the response they came from (T3's pulse).
 const HIGHLIGHT_TIME: Duration = Duration::from_secs(3);
 
@@ -694,7 +695,8 @@ impl Workspace {
                             .role(Role::Alert)
                             .text_xs()
                             .text_color(tokens.error_foreground)
-                            .child("Keep the comment under 8,000 characters."),
+                            .aria_label(COMMENT_TOO_LONG)
+                            .child(COMMENT_TOO_LONG),
                     )
                 })
                 .child(
@@ -807,7 +809,17 @@ impl Workspace {
                                     tokens,
                                 ))
                                 .when_some(citation.comment.clone(), |d, comment| {
-                                    d.child(div().text_sm().child(comment))
+                                    d.child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "citation-comment-{}",
+                                                key.as_str()
+                                            )))
+                                            .role(Role::Paragraph)
+                                            .aria_label(format!("Comment: {comment}"))
+                                            .text_sm()
+                                            .child(comment),
+                                    )
                                 })
                                 .child(
                                     Button::new(SharedString::from(format!(
@@ -932,7 +944,7 @@ impl Workspace {
                 .id("citation-notice")
                 .test_support()
                 .role(Role::Alert)
-                .aria_label(notice.title)
+                .aria_label(format!("{}. {}", notice.title, notice.detail))
                 .flex()
                 .flex_none()
                 .items_start()
@@ -983,6 +995,9 @@ fn quote_block(id: impl Into<ElementId>, text: &str, tokens: &Tokens) -> impl In
     div()
         .id(id)
         .test_support()
+        // Plain text is not in the accessibility tree by itself.
+        .role(Role::Blockquote)
+        .aria_label(format!("Quote: {text}"))
         .max_w_full()
         .max_h(px(160.))
         .overflow_y_scroll()

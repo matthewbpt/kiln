@@ -9196,6 +9196,8 @@ fn a_sent_quote_opens_and_leads_back_to_the_words_it_came_from(cx: &mut TestAppC
                 .try_find_by_label("Cited response: sure?, hide quote")
                 .is_some()
         );
+        // What it opened can be read, not only seen.
+        assert!(window.try_find_by_label("Quote: mutex").is_some());
         window.click("citation-source-u-1#quote-0", cx);
     });
     frame(cx, window);
@@ -9212,7 +9214,7 @@ fn a_sent_quote_opens_and_leads_back_to_the_words_it_came_from(cx: &mut TestAppC
         window.click("citation-source-u-1#quote-1", cx);
         assert!(
             window
-                .try_find_by_label("The cited response is unavailable")
+                .try_find_by_label("The cited response is unavailable. It may have been removed. The selected text is still saved in your citation.")
                 .is_some()
         );
         assert!(window.try_find("citation-notice-quote").is_some());
@@ -9239,7 +9241,7 @@ fn a_quote_whose_words_changed_shows_the_response_and_the_saved_words(cx: &mut T
     step_in(cx, window, &|window, _| {
         assert!(
             window
-                .try_find_by_label("The quoted text has changed")
+                .try_find_by_label("The quoted text has changed. Showing the source response. The saved quote is unchanged.")
                 .is_some()
         );
     });

@@ -40,6 +40,6 @@ As built for [#23](https://github.com/matthewbpt/kiln/issues/23).
 
 Not done: citing in linked threads and subagents (no composer there), T3's side chat and read-aloud on the same toolbar, its limit of 120,000 characters on an expanded message, and leaving a quote's link out of the thread search text.
 
-Not verified: the `agent-desktop` accessibility check on a running Kiln (macOS Accessibility permission denied). The headless UI tests check names and pointer and keyboard activation.
+Checked with headless `agent-desktop` on an isolated demo Kiln: Cite, the comment field and its buttons, the chips, Go to source and the notice have names, and their accessibility Click does what the pointer does. Quotes and comments are named groups, since plain text is not in the tree. The selection itself was made by the example (`--cite offer --hold 600` keeps the window open), because headless mode cannot drag.
 
 Screenshots: `docs/reference/img/cite-offer.png`, `cite-comment.png`, `cite-sent.png` (`cargo run -p kiln-app --example screenshot -- out.png --demo --select-thread t-sidebar --cite offer|comment|sent`).
