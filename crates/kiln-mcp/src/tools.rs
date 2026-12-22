@@ -7,6 +7,7 @@
 use std::sync::OnceLock;
 
 use jsonschema::Validator;
+use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 
@@ -530,7 +531,10 @@ impl Tool {
         let action = arguments.get("action").and_then(Value::as_str);
         match self.id {
             ToolId::PendingRequest => action == Some("respond"),
-            ToolId::Queue => !matches!(action, Some("list" | "read")),
+            ToolId::Queue => arguments
+                .get("action")
+                .and_then(|action| QueueAction::deserialize(action).ok())
+                .is_none_or(QueueAction::writes),
             _ => false,
         }
     }

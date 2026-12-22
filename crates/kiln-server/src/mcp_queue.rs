@@ -1,6 +1,7 @@
 //! `t3_queue`: a thread's queued messages, listed, read and changed through the commands the
 //! desktop app sends.
 
+use kiln_domain::run_message;
 use kiln_mcp::input::{QueueAction, QueueInput};
 use kiln_mcp::{CallerContext, McpFailure, ToolResult, assert_turn_within_limits};
 use kiln_protocol::ids::RunId;
@@ -20,7 +21,7 @@ impl OrchestratorApi {
     pub(crate) async fn queue_impl(&self, caller: &CallerContext, input: QueueInput) -> ToolResult {
         let thread_id = target_thread(caller, input.thread_id.as_ref())?;
         let projection = self.live_projection(&thread_id).await?;
-        let writes = !matches!(input.action, QueueAction::List | QueueAction::Read);
+        let writes = input.action.writes();
         let own = caller.thread.as_ref().map(|t| &t.thread_id) == Some(&thread_id);
         if writes
             && !own
@@ -71,13 +72,6 @@ impl OrchestratorApi {
     }
 }
 
-fn message_of<'a>(projection: &'a ThreadProjection, run: &Run) -> Option<&'a ConversationMessage> {
-    projection
-        .messages
-        .iter()
-        .find(|message| message.id == run.user_message_id)
-}
-
 fn entry(run: &Run, message: &ConversationMessage, max_chars: usize) -> Value {
     let cut = message.text.char_indices().nth(max_chars).map(|(at, _)| at);
     json!({
@@ -94,7 +88,7 @@ fn list(projection: &ThreadProjection, cursor: u64, limit: u64) -> Value {
         .iter()
         .skip(usize::try_from(cursor).unwrap_or(usize::MAX))
         .take(usize::try_from(limit).unwrap_or(usize::MAX))
-        .filter_map(|run| Some(entry(run, message_of(projection, run)?, LIST_CHARS)))
+        .filter_map(|run| Some(entry(run, run_message(projection, run)?, LIST_CHARS)))
         .collect();
     let next = (end < runs.len() as u64).then_some(end);
     json!({"items": items, "nextCursor": next})
@@ -110,7 +104,7 @@ fn queued<'a>(projection: &'a ThreadProjection, run_id: &RunId) -> Option<&'a Ru
 fn read(projection: &ThreadProjection, run_id: Option<&RunId>) -> ToolResult {
     let run_id = run_id.ok_or_else(|| McpFailure::needs("queuedRunId"))?;
     queued(projection, run_id)
-        .and_then(|run| Some(entry(run, message_of(projection, run)?, READ_CHARS)))
+        .and_then(|run| Some(entry(run, run_message(projection, run)?, READ_CHARS)))
         .ok_or_else(|| McpFailure::invalid_request(NOT_FOUND))
 }
 
@@ -120,6 +114,6 @@ fn signs_out(projection: &ThreadProjection, run_id: Option<&RunId>, text: &str) 
     text.trim().eq_ignore_ascii_case("/logout")
         && run_id
             .and_then(|id| queued(projection, id))
-            .and_then(|run| message_of(projection, run))
+            .and_then(|run| run_message(projection, run))
             .is_none_or(|message| message.attachments.is_empty())
 }

@@ -84,7 +84,7 @@ pub(crate) fn queue_position(run: &Run) -> u64 {
 }
 
 /// The message the run was started for.
-pub(crate) fn run_message<'a>(
+pub fn run_message<'a>(
     projection: &'a ThreadProjection,
     run: &Run,
 ) -> Option<&'a ConversationMessage> {
@@ -221,10 +221,7 @@ pub(crate) fn status_name(status: RunStatus) -> String {
 /// The provider instance a queued run starts on (`queuedRunModelSelection`): the thread's pick
 /// for a message that named no model, else its own.
 pub(crate) fn queued_instance(projection: &ThreadProjection, run: &Run) -> ProviderInstanceId {
-    let follows_thread = projection
-        .messages
-        .iter()
-        .find(|message| message.id == run.user_message_id)
+    let follows_thread = run_message(projection, run)
         .is_some_and(|message| message.follows_thread_selection == Some(true));
     if follows_thread {
         projection.thread.model_selection.instance_id.clone()

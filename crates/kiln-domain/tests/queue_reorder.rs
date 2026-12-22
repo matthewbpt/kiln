@@ -151,9 +151,10 @@ fn a_completion_starts_in_request_order_between_messages() {
     queue(&mut h, "m2", json!({}));
     queue(&mut h, "m3", completion());
     queue(&mut h, "m4", json!({}));
-    // m2 moves behind m4: the completion asked for before m4 now leads it.
-    h.dispatch(reorder(2, None)).unwrap();
-    assert_eq!(starts_next(&mut h), 3);
+    // This gives the completion the first position; it was still asked for after m2.
+    let plan = h.dispatch(reorder(4, None)).unwrap();
+    assert_eq!(positions(&plan), [(3, 1), (2, 2)]);
+    assert_eq!(starts_next(&mut h), 2);
 }
 
 #[test]

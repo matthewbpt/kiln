@@ -5,7 +5,10 @@ mod support;
 
 use std::time::Duration;
 
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use support::fake_provider::*;
 use support::mcp::Mcp;
 use support::{Harness, init_repo};
@@ -536,4 +539,64 @@ async fn a_caller_may_list_but_not_steer_into_a_turn_above_its_limits() {
     assert!(scene.fake.steers().is_empty());
     let projection = scene.projection().await;
     assert_eq!(run(&projection, &queued)["status"], "queued");
+}
+
+/// Signs an outside MCP client in over OAuth, as Claude Code does.
+async fn outside_client(harness: &Harness) -> Mcp {
+    const REDIRECT: &str = "http://127.0.0.1/callback";
+    let post = |path: &str| harness.http.post(harness.url(path));
+    let registered: Value = post("/oauth/mcp/register")
+        .json(&json!({"client_name": "outsider", "redirect_uris": [REDIRECT]}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let verifier = "v".repeat(43);
+    let resource = format!("{}/mcp", harness.base);
+    let decided: Value = post("/oauth/mcp/decision")
+        .json(&json!({
+            "authorization": {
+                "response_type": "code", "client_id": registered["client_id"],
+                "redirect_uri": REDIRECT, "state": "s", "resource": resource,
+                "code_challenge": URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes())),
+                "code_challenge_method": "S256",
+            },
+            "decision": {"_tag": "pairing-code", "access": "full-access",
+                         "code": harness.pair(None)},
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let redirect = url::Url::parse(decided["redirectTo"].as_str().unwrap()).unwrap();
+    let (_, code) = redirect.query_pairs().find(|(k, _)| k == "code").unwrap();
+    let token: Value = post("/oauth/mcp/token")
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", code.as_ref()),
+            ("redirect_uri", REDIRECT),
+            ("client_id", registered["client_id"].as_str().unwrap()),
+            ("code_verifier", verifier.as_str()),
+            ("resource", resource.as_str()),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bearer = format!("Bearer {}", token["access_token"].as_str().unwrap());
+    Mcp::connect(&resource, &bearer).await
+}
+
+#[tokio::test]
+async fn an_outside_client_has_to_name_the_thread() {
+    let scene = scene().await;
+    let mut outsider = outside_client(&scene.harness).await;
+    let refused = outsider.tool(TOOL, json!({"action": "list"})).await;
+    assert_eq!(refusal(refused).0, "target_required");
 }

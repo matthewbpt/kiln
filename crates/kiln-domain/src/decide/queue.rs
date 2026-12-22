@@ -267,15 +267,9 @@ pub(super) fn start(ctx: &mut Ctx, run_id: &RunId) -> Result<(), Rejection> {
         .iter()
         .find(|run| &run.id == run_id && run.status == RunStatus::Queued)
         .cloned();
-    let automatic = selected.as_ref().is_none_or(|run| {
-        ctx.projection
-            .messages
-            .iter()
-            .find(|message| message.id == run.user_message_id)
-            .is_none_or(|message| {
-                message.delegated_completion.is_some() || message.notification.is_some()
-            })
-    });
+    let automatic = selected
+        .as_ref()
+        .is_none_or(|run| run_message(&ctx.projection, run).is_none_or(is_automatic_delivery));
     if automatic || blocking_run(&ctx.projection).is_some() {
         return Err(Rejection::Invalid(
             "A queued user message can only be sent now while the thread is stopped.".into(),

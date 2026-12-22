@@ -450,6 +450,12 @@ pub enum QueueAction {
     PromoteToSteer,
 }
 
+impl QueueAction {
+    pub fn writes(self) -> bool {
+        !matches!(self, Self::List | Self::Read)
+    }
+}
+
 /// `t3_queue` as sent; the tool layer turns it into [`QueueInput`].
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
