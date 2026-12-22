@@ -365,6 +365,10 @@ fn a_sent_message_shows_its_mentions_by_name() {
         ["a.rs", "b.md"]
     );
     assert_eq!(mentions_as_names("plain"), ("plain".to_owned(), vec![]));
+    let cited = "Why [Assistant quote](t3-citation://v1/e/t/m?text=a+%5Bmutex%5D&start=0&end=9&prefix=&suffix=)?";
+    let (shown, marks) = mentions_as_names(cited);
+    assert_eq!(shown, "Why “a [mutex]”?");
+    assert_eq!(&shown[marks[0].clone()], "“a [mutex]”");
 }
 
 #[test]

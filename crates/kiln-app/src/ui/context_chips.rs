@@ -2,6 +2,7 @@
 //! composer (click it to read the excerpt), and the chips a sent message shows. The rules are
 //! `model::composer_context`'s.
 
+use gpui_kit::component::input::InlineToken;
 use gpui_kit::component::{Icon, IconName, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -77,8 +78,7 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Puts a link at the composer's remembered caret as a chip, with a space on each side if the
-    /// text around it has none.
+    /// Puts a link at the composer's remembered caret as a chip.
     fn insert_composer_reference(
         &mut self,
         reference: &str,
@@ -88,28 +88,46 @@ impl Workspace {
         let Some(link) = terminal_links(reference).into_iter().next() else {
             return;
         };
-        self.composer.update(cx, |composer, cx| {
+        let token = InlineToken::new(
+            wire::href("terminal", &link.context_id),
+            reference.to_owned(),
+        )
+        .with_label(link.label);
+        self.insert_composer_token(token, window, cx);
+    }
+
+    /// Puts a chip at the composer's remembered caret, with a space on each side if the text
+    /// around it has none. Returns which spaces it added, or `None` if the chip did not go in.
+    pub(super) fn insert_composer_token(
+        &mut self,
+        token: InlineToken,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(bool, bool)> {
+        let spaces = self.composer.update(cx, |composer, cx| {
             let text = composer.value().to_string();
             let at = composer.cursor().min(text.len());
-            let spaced_before = at == 0 || text[..at].ends_with(char::is_whitespace);
-            let spaced_after = text[at..].starts_with(char::is_whitespace);
-            if !spaced_before {
+            let before = at != 0 && !text[..at].ends_with(char::is_whitespace);
+            let after = !text[at..].starts_with(char::is_whitespace);
+            if before {
                 composer.insert(" ", window, cx);
             }
             let at = composer.cursor();
-            let token = gpui_kit::component::input::InlineToken::new(
-                wire::href("terminal", &link.context_id),
-                reference.to_owned(),
-            )
-            .with_label(link.label.clone());
-            if composer
+            composer
                 .replace_range_with_token(at..at, token, window, cx)
-                .is_ok()
-                && !spaced_after
-            {
+                .ok()?;
+            if after {
                 composer.insert(" ", window, cx);
             }
+            Some((before, after))
         });
+        self.composer_text_replaced(cx);
+        spaces
+    }
+
+    /// The composer's text was changed for the user: the draft follows, and the suggestion
+    /// popup looks again.
+    pub(super) fn composer_text_replaced(&mut self, cx: &App) {
         let value = self.composer.read(cx).value().to_string();
         self.state.set_draft(value);
         self.menu_synced = None;

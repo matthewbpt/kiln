@@ -57,6 +57,8 @@ icon_assets!(
         Slash,
         Sparkles,
         X,
+        // Quotes of assistant responses.
+        MessageSquareQuote,
         // Settings' nav (T3's section icons).
         ChartColumn,
         Bot,
@@ -115,6 +117,8 @@ mod tests {
         let icon = AppAssets.load(crate::icon::SIDEBAR_ICON).unwrap().unwrap();
         assert_eq!(&icon[1..4], b"PNG");
         assert!(AppAssets.load("icons/file-code.svg").unwrap().is_some());
+        let quote = "icons/message-square-quote.svg";
+        assert!(AppAssets.load(quote).unwrap().is_some());
     }
 
     #[test]

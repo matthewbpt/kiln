@@ -15,6 +15,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::Workspace;
+use super::citations::{chip_label, citation_token, is_citation_chip, quote_icon};
 use super::files::file_icon;
 use super::{ComposerMenuAccept, ComposerMenuDismiss, ComposerMenuNext, ComposerMenuPrevious};
 use crate::model::composer_menu::TriggerKind;
@@ -55,6 +56,11 @@ pub(super) fn content_with_mentions(text: &str) -> InputContent {
                 (link.range, token)
             }),
     );
+    tokens.extend(
+        kiln_protocol::assistant_citation::collect(text)
+            .into_iter()
+            .map(|quote| (quote.range, citation_token(&quote.citation))),
+    );
     tokens.sort_by_key(|(range, _)| range.start);
     for (range, token) in tokens {
         if let Ok(next) = content.clone().with_token(range, token) {
@@ -70,6 +76,9 @@ pub(super) fn mention_chip(
     cx: &App,
 ) -> AnyElement {
     let tokens = *cx.tokens();
+    if is_citation_chip(context.token()) {
+        return citation_chip(context, &tokens);
+    }
     let path = context.token().id().to_string();
     if path.starts_with("t3-context://") {
         return InputToken::new(context)
@@ -79,6 +88,43 @@ pub(super) fn mention_chip(
     let (icon, color) = file_icon(icon_kind(&path), false, &tokens);
     InputToken::new(context)
         .icon(icon.text_color(color))
+        .into_any_element()
+}
+
+/// A quote's chip. Its accessible name says what it is, which [`InputToken`] would show as well.
+fn citation_chip(
+    context: &gpui_kit::component::input::InlineTokenContext,
+    tokens: &Tokens,
+) -> AnyElement {
+    div()
+        .id("composer-citation-chip")
+        .test_support()
+        .flex()
+        .items_center()
+        .gap_1()
+        .px_1()
+        .h(context.line_height())
+        .max_w(context.available_width().min(px(320.)))
+        .rounded_md()
+        .border_1()
+        .border_color(if context.is_selected() {
+            tokens.primary
+        } else {
+            tokens.border
+        })
+        .bg(tokens.muted)
+        .child(
+            quote_icon()
+                .size_3()
+                .flex_none()
+                .text_color(tokens.muted_foreground),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .child(chip_label(context.token())),
+        )
         .into_any_element()
 }
 

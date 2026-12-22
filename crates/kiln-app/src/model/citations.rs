@@ -1,0 +1,249 @@
+//! Quotes of assistant responses (spec: `docs/reference/selection-quotes.md`): citing selected
+//! words of the open thread, and going back from a quote to the response it came from.
+//!
+//! A quote is a link in the message's text that holds everything ([`AssistantCitation`]), so
+//! drafts, queued messages and sent ones need nothing beside the text. Opening one selects its
+//! thread and then waits, or asks for earlier turns, until the response is there: the view calls
+//! [`AppState::step_citation`] after each update and scrolls when it answers [`CitationStep::Show`].
+
+pub use kiln_protocol::assistant_citation::AssistantCitation;
+
+use super::linked::LinkedHistory;
+use super::{AppState, Command, ItemKind, ThreadId};
+
+/// How many pages of earlier turns opening one quote may load (T3's `MAX_CITATION_PAGES`).
+const MAX_PAGES: usize = 20;
+
+/// What a proposed plan's item puts above the plan itself, as it renders. T3 shows the plan
+/// alone, so positions in it count from after this.
+const PLAN_HEADING: &str = "Proposed plan\n";
+
+/// A quoted response being opened.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct CitationJump {
+    thread: ThreadId,
+    citation: AssistantCitation,
+    /// The thread, or the page asked for, has yet to answer.
+    waiting: bool,
+    pages: usize,
+}
+
+/// What opening a quote needs next.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CitationStep {
+    /// Nothing is being opened, or its thread is still loading.
+    Wait,
+    /// Load earlier turns, then ask again.
+    Load(Command),
+    /// The response is this item of the open thread's transcript.
+    Show {
+        item: usize,
+        citation: AssistantCitation,
+    },
+}
+
+/// Why a quote could not be shown where it came from. The quote itself is always kept.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CitationNotice {
+    pub title: &'static str,
+    pub detail: &'static str,
+    pub quote: String,
+}
+
+/// The part of a response's rendered text that quotes count positions in: its byte offset and
+/// the text.
+pub fn quotable_text<'a>(kind: &ItemKind, rendered: &'a str) -> (usize, &'a str) {
+    let offset = match kind {
+        ItemKind::ProposedPlan { .. } if rendered.starts_with(PLAN_HEADING) => PLAN_HEADING.len(),
+        _ => 0,
+    };
+    // The renderer ends every block with a line break; T3 has none after the last.
+    (offset, rendered[offset..].trim_end_matches('\n'))
+}
+
+impl AppState {
+    /// Whether responses of the open thread can be cited: there is a composer to put the quote
+    /// in, and no question is waiting (its answer is plain text).
+    pub fn can_cite(&self) -> bool {
+        self.can_add_terminal_to_chat()
+            && self
+                .selected
+                .as_ref()
+                .is_some_and(|id| !self.is_linked(id) && self.subagent_bar(id).is_none())
+    }
+
+    /// The quote of the bytes `range` of the `rendered` text of the open thread's response `item`.
+    /// `None` when it cannot be cited or holds no words.
+    pub fn cite(
+        &self,
+        item: &super::ItemId,
+        rendered: &str,
+        range: std::ops::Range<usize>,
+    ) -> Option<AssistantCitation> {
+        if !self.can_cite() {
+            return None;
+        }
+        let thread = self.selected.as_ref()?;
+        let kind = &self.transcript(thread).get(item)?.kind;
+        if !is_response(kind) {
+            return None;
+        }
+        let (offset, text) = quotable_text(kind, rendered);
+        let within = |at: usize| at.saturating_sub(offset).min(text.len());
+        AssistantCitation::from_selection(
+            self.environment_of(thread)?.id.as_str(),
+            thread.as_str(),
+            item.as_str(),
+            text,
+            within(range.start)..within(range.end),
+        )
+    }
+
+    /// Starts opening the response `citation` quotes: its thread is selected (over a link when
+    /// only a linked environment has it), and [`Self::step_citation`] does the rest.
+    pub fn open_citation(&mut self, citation: &AssistantCitation) {
+        self.citation_notice = None;
+        self.citation_jump = None;
+        let previous = self.selected.clone();
+        let thread = previous.as_ref().and_then(|from| {
+            self.thread_in_environment(from, &citation.environment_id, &citation.thread_id)
+        });
+        let Some(thread) = thread else {
+            return self.citation_unavailable(citation);
+        };
+        self.clear_find_target();
+        self.select(&thread);
+        self.citation_jump = Some(CitationJump {
+            // A thread that was not on screen is read again: what is held of it may be old.
+            waiting: previous.as_ref() != Some(&thread),
+            thread,
+            citation: citation.clone(),
+            pages: 0,
+        });
+    }
+
+    /// What the quote being opened needs now. Once the response is found, or cannot be, nothing
+    /// is being opened any more.
+    pub fn step_citation(&mut self) -> CitationStep {
+        let Some(mut jump) = self.citation_jump.take() else {
+            return CitationStep::Wait;
+        };
+        if self.selected.as_ref() != Some(&jump.thread) {
+            return CitationStep::Wait; // The user went elsewhere.
+        }
+        let items = self.transcript(&jump.thread).items();
+        if let Some(item) = items
+            .iter()
+            .position(|item| item.id.as_str() == jump.citation.message_id)
+        {
+            if !is_response(&items[item].kind) {
+                self.citation_failed(
+                    &jump.citation,
+                    "The citation does not refer to an assistant response",
+                    "The selected text is still saved in your citation.",
+                );
+                return CitationStep::Wait;
+            }
+            return CitationStep::Show {
+                item,
+                citation: jump.citation,
+            };
+        }
+        let mut load = None;
+        if let Some(linked) = self.linked(&jump.thread) {
+            let read = &linked.read;
+            let failed = read.error.is_some() && !read.loaded
+                || read.history == LinkedHistory::Failed && jump.pages > 0 && !jump.waiting;
+            let settled = read.loaded
+                && read.history != LinkedHistory::Loading
+                && !(jump.waiting && jump.pages > 0);
+            if failed || (settled && read.more_history && jump.pages >= MAX_PAGES) {
+                self.citation_failed(
+                    &jump.citation,
+                    "Could not load the cited response",
+                    "Load earlier turns, then open the citation to try again. Your saved quote is unchanged.",
+                );
+                return CitationStep::Wait;
+            }
+            if settled {
+                load = self.load_earlier_linked(&jump.thread);
+                if load.is_none() {
+                    self.citation_unavailable(&jump.citation);
+                    return CitationStep::Wait;
+                }
+                jump.pages += 1;
+                jump.waiting = true;
+            }
+        } else if !jump.waiting && self.transcripts.contains_key(&jump.thread) {
+            // Our own threads are held whole.
+            self.citation_unavailable(&jump.citation);
+            return CitationStep::Wait;
+        }
+        self.citation_jump = Some(jump);
+        load.map_or(CitationStep::Wait, CitationStep::Load)
+    }
+
+    /// `thread` was read again (`transcript`), or how its read is going changed.
+    pub(super) fn citation_thread_changed(&mut self, thread: &ThreadId, transcript: bool) {
+        let loading = self
+            .linked(thread)
+            .map(|linked| linked.read.history == LinkedHistory::Loading);
+        if let Some(jump) = &mut self.citation_jump
+            && &jump.thread == thread
+        {
+            jump.waiting &= match loading {
+                // A page's turns come first, then its read saying it is in.
+                Some(loading) => loading,
+                None => !transcript,
+            };
+        }
+    }
+
+    /// The response was opened, but the quoted words are not in it any more, or more than once.
+    pub fn citation_text_changed(&mut self, citation: &AssistantCitation) {
+        self.citation_failed(
+            citation,
+            "The quoted text has changed",
+            "Showing the source response. The saved quote is unchanged.",
+        );
+    }
+
+    fn citation_unavailable(&mut self, citation: &AssistantCitation) {
+        self.citation_failed(
+            citation,
+            "The cited response is unavailable",
+            "It may have been removed. The selected text is still saved in your citation.",
+        );
+    }
+
+    fn citation_failed(
+        &mut self,
+        citation: &AssistantCitation,
+        title: &'static str,
+        detail: &'static str,
+    ) {
+        self.citation_notice = Some(CitationNotice {
+            title,
+            detail,
+            quote: citation.text.clone(),
+        });
+    }
+
+    pub fn citation_notice(&self) -> Option<&CitationNotice> {
+        self.citation_notice.as_ref()
+    }
+
+    pub fn dismiss_citation_notice(&mut self) {
+        self.citation_notice = None;
+    }
+}
+
+fn is_response(kind: &ItemKind) -> bool {
+    matches!(
+        kind,
+        ItemKind::AssistantMessage { .. } | ItemKind::ProposedPlan { .. }
+    )
+}
+
+#[cfg(test)]
+mod tests;
